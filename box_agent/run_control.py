@@ -322,6 +322,11 @@ class PermissionBroker:
     async def negotiate(self, permission_request: Mapping[str, object]) -> bool:
         if self._cancelled:
             return False
+        target = None
+        if self._grant_store is not None and permission_request.get("scope") == "filesystem":
+            target = await asyncio.to_thread(GrantStore.filesystem_target, permission_request)
+            if self._cancelled or (target is not None and self._grant_store.prompt_path_denied(target)):
+                return False
         request_id = str(permission_request.get("request_id") or uuid4().hex)
         if request_id in self._pending:
             raise ValueError("permission request_id is already pending")
@@ -356,6 +361,10 @@ class PermissionBroker:
                     return False
             grant_scope = await future
             if grant_scope is None or self._cancelled:
+                return False
+            if grant_scope == "reject":
+                if self._grant_store is not None and target is not None:
+                    self._grant_store.deny_prompt_path(target)
                 return False
             if self._grant_store is not None:
                 return self._grant_store.apply_permission_grant(request, grant_scope)
@@ -403,7 +412,8 @@ class PermissionBroker:
             support_key = "temporary_supported" if grant_scope == "prompt" else "persistent_supported"
             if request.get(support_key, True) is False:
                 raise ValueError("permission response option is not supported by this request")
-        future.set_result(grant_scope)
+        # None is reserved for a cancelled or unanswered request.
+        future.set_result(grant_scope or "reject")
         return True
 
     def cancel(self) -> None:

@@ -778,3 +778,11 @@ async def test_rejected_compound_call_reports_no_steps_ran(tmp_path):
     assert path.read_text() == "original"
     assert "No part of this tool call ran" in result.error
     assert "separate" in result.error
+
+
+def test_assignment_does_not_hide_deletion_of_previous_path(tmp_path):
+    from box_agent.tools.chat_references import Mutation, mutations
+
+    target = tmp_path / "report.docx"
+    code = f"p = Path({str(target)!r})\np: Path\np = p.unlink()"
+    assert mutations("execute_code", {"code": code}, tmp_path) == [Mutation(target, "delete")]

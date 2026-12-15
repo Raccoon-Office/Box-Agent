@@ -57,12 +57,33 @@
 | 方向 / 功能 | 当前字段和限制 | 示例块 | 应使用参数 |
 |---|---|---|---|
 | U / 用户文字 | `type:"text",text:string`；有序块保存在 input_facts；纯文字视图以换行连接 text | `{"type":"text","text":"分析报表"}` | 保留 text 原文；统一有序块持久化，不将派生资料写回原文 |
-| U / 已准备文件 | `type:"resource_link",uri,name,mimeType?,title?,size?`；只读取当前工作区可读普通文件；最多 520 links；大小以实际 stat 为准 | `{"type":"resource_link","uri":"file:///workspace/sales.csv","name":"销售.csv","mimeType":"text/csv","size":128}` | 保留标准 link；共享层生成 SHA-256 版本；云资源联调暂缓 |
+| U / 已准备文件 | `type:"resource_link",uri,name,mimeType?,title?,size?`；读取会话有权访问的普通文件，包括已授权的工作区外原件；最多 520 links；大小以实际 stat 为准 | `{"type":"resource_link","uri":"file:///workspace/sales.csv","name":"销售.csv","mimeType":"text/csv","size":128}` | 保留标准 link 和原路径，不复制原件；共享层生成 SHA-256 版本；云资源联调暂缓 |
 | U / 内联图片 | `type:"image",data:Base64,mimeType,uri?`；当前转换读取 data 与 MIME，不能将 uri-only 当作已支持 | `{"type":"image","mimeType":"image/png","data":"<替换为有效PNG的Base64>"}` | 保留标准 image，共享资源准备已实现；示例 data 是说明占位，不能直接发送 |
 | U / 旧图片路径 | `_meta.image_attachment_paths`，别名 `imageAttachmentPaths`，最多取 6 条 | `{"image_attachment_paths":["/workspace/a.png"]}` | 新生产者迁移到 image 或图片 resource_link，避免重复发送；图片 link 已复用共享视觉准备，Lab 每个图片附件仅发送一个 link |
 | U / 其他 SDK 内容 | `resource`、`audio` 等不是本实现已完成的业务输入 | 不提供可执行示例 | 本期不把它们列为支持能力，后续按需接入 |
 
-文件拒绝远程 authority、非 file scheme、query/fragment、非法编码、父目录、工作区外路径、符号链接逃逸、硬链接及非普通文件；检查 PermissionEngine。URI/name 长度上限分别 16384/1024，title≤1024，MIME≤256。资源不是上传指令或额外授权。原始跨类型块顺序保存在 input_facts.blocks；模型投影是派生视图，不承诺与原始块一一同形。
+文件拒绝远程 authority、非 file scheme、query/fragment、非法编码、父目录、硬链接及非普通文件。受限会话按 PermissionEngine 检查真实目标路径，工作区外原件需要宿主单文件授权、已有目录授权或策略允许，符号链接不能绕过目标权限；明确启用 `unrestricted_filesystem` / `full_access` 的会话沿用现有文件系统访问模式。无权限引擎且未启用无限制访问时仍限于工作区。附件准备、补充输入、版本复核和模型采纳使用同一会话权限；内容变化仅提示模型，授权撤销仍拒绝尚未采纳的输入。URI/name 长度上限分别 16384/1024，title≤1024，MIME≤256。资源 link 本身不是上传指令或额外授权，不因选中一个文件自动授权其目录；工具写回仍受原有写权限检查。原始跨类型块顺序保存在 input_facts.blocks；模型投影是派生视图，不承诺与原始块一一同形。
+
+可信宿主可在 `session/prompt` 和 `_inject` 的 `_meta.attachment_file_grants` 提供当前会话原件绝对路径清单（最多 10000 项）。输入校验使用候选清单，主请求接纳或补充输入成功入队后才替换会话授权快照；拒绝或重复的请求不改变授权和已读版本；空数组撤销附件授权，缺省保留旧宿主行为。授权只匹配确切普通文件，读写时复核真实路径、类型和链接数，不授权父目录、相邻文件或其他会话；不覆盖内置技能写保护及其他操作保护。注册仅解析元数据，不在 ACP 协议事件循环批量读取磁盘。清单由桌面主进程从会话归属记录产生，渲染端同名字段被丢弃；恢复会话及后续消息由宿主重发清单，URI、正文或模型输出均不能产生授权。完整权限模式继续沿用用户既有选择。
+
+#### 原件写回的版本检查
+
+单文件授权与已读版本分开保存。准备输入元数据、检查权限和执行 Bash 命令均不刷新已读版本。检测和摘要计算在工具工作线程中执行，完整权限模式也保留版本检查。
+
+文件名大小写不同的路径只有在文件系统确认指向同一文件时才共用写回版本。版本匹配不会扩大原路径授权。原件变化、移走或撤销授权后，Agent 仍可用 `write_file(content="", cancel=true)` 放弃当前路径的未提交草稿，再另存其他文件。
+
+Jupyter 内核在授权清单变化时更新路径索引。每次执行结束只通过独立的结构化消息回传本次读取或写入的原件状态，不占用用户输出预览，也不会因历史附件过多而丢失其他已读版本。内核超时或清理写句柄失败时，仍会使无法确认的已读版本失效。
+
+- `read_file` 读取文本原件后记录文件身份与内容摘要。失败或越界的分页读取不刷新版本。
+- `execute_code` 中，受支持的 Python 只读文件流成功读到内容后才记录版本。空文件允许从起点实际读取并确认文件为空。仅打开或关闭、请求读取零字节、读取失败、读到旧句柄中的缓存内容均不能把新版本标为已读。未能确认读取时，Agent 可以用 `read_file` 或重新打开并读取原件后再试。
+- `write_file`、`append_file`、`edit_file` 和 `staged_file_write` 提交前比较版本。分段写入固定开始版本，重读后需重新开始事务。检测到原件变化或缺失时返回 `ATTACHMENT_EXTERNAL_CHANGED`，未读取时返回 `ATTACHMENT_READ_REQUIRED`。冲突仅阻止本次写入，Agent 可告知用户、重读最新版或继续其他操作，无需申请目录权限。
+- 在 POSIX 系统上，`write_file` 与 `staged_file_write` 的暂存文件按 `0600` 创建。新文件默认仅限当前用户访问。替换已有普通文件前，按提交时的原件恢复所有者所属组及读写执行权限，不复制 setuid、setgid 等特殊位。macOS 和 Linux 同时处理文件访问控制列表。所有者不匹配或无法保留访问权限时，仅本次保存失败。跨卷复制在目标卷上使用同样的保护。
+- Bash 仅针对本次命令能定位到的原件进行写前检查，包括绝对和相对路径、显式通配符、重定向及直接调用的工作区小脚本中的路径字面量。对涉及原件的未知命令（例如 `perl -pi`）按可能写入处理。可确认的只读命令和受支持的 Python 另存不刷新原件版本。未提及原件的独立命令不枚举或校验历史附件。
+- Jupyter 在每次独立打开原件写入时复核版本。同一 cell 再次保存前应关闭写句柄并读取已保存内容。每次 `execute_code` 返回前关闭本次原件的可写流及已跟踪的可写描述符，包括代码发生异常时。跨 cell 保留变量、只读句柄和普通工作区输出。无法跟踪的原件写入入口仅拒绝该操作，Agent 可改用受支持的文件流或另存。清理失败时保留已产生的输出，不自动重试结果不明的写入。
+
+**并发边界**　检测到冲突时，工具返回原因，由 Agent 结合用户意图决定是否重读、覆盖或另存。检查发生在命令启动或打开写句柄时，无法保证发现随后发生的并发修改。脚本分析限于可解析的命令及直接调用的工作区脚本（普通 UTF-8 文件，最多 64 KiB），无法穷举运行时拼接的路径、子进程及原生扩展的写入。此类写入仍可能无提示覆盖外部修改。
+
+2026-12-10 macOS arm64 验收：单文件授权、撤销、未选邻居拒绝、跨会话隔离、失效文件及链接边界均有自动回归。配套 `apps/office-desktop/tests/probes/attachment-reference-live.mjs --model-config <config.yaml> [--model-auth <auth.json>]` 使用已安装冻结运行时，在标准权限、无额外目录授权且拒绝所有权限升级请求时完成真实模型原地写回；未授权与撤销后的输入拒绝，同进程第二会话仍正常回复。原生 DOCX/XLSX 编辑保存、TXT/DOCX/XLSX/PNG 移动后的预览/发送拒绝及删除附件/会话保留源文件均通过。源码模式可传 `--runtime-executable <Box-Agent/.venv/bin/box-agent-acp>`。开发客户端已重启，主窗口标准权限下真实模型写回和历史原件预览通过；三语缺失态及取消编辑/禁用重发实机检查见桌面功能清单。未发布，未覆盖其他平台。
 
 ### 2.2 稳定会话身份与 load 消费规则
 
@@ -91,7 +112,7 @@ Lab 在本次 load 内缓冲、按 eventId 去重，成功后以事务提交助�
 
 Session Log 的有效 user/message 同时保存原文字段和 `input_facts`：schemaVersion、id、fingerprint、有序 blocks、context、workspace、policy、resourceImages，以及准备后的图片引用/分析回执。内联图片块保存摘要和 imageIndex，图片字节走既有图片存储。`input/context` 仅诊断；恢复不依赖这条诊断记录。语言、资料指导、连接器和图片分析提示在模型投影时派生，不改写用户原文。这里的内部字段不是客户端应发送的新 ACP 参数。
 
-文件事实生成 `version:{algorithm:"sha256",digest}`，准备候选及提交请求前复核；有效响应前重试继续核验原版本。变化返回 `INPUT_RESOURCE_VERSION_CHANGED`，无法读取或验证返回 `INPUT_RESOURCE_VERSION_UNAVAILABLE`。这不是整个工作区的不可变快照；有效响应后的普通工具访问仍遵循共享工作区语义。候选 `request/context.inputContext.phase:candidate` 不等于已采用，提交时 `input/adopted` 才记录采用。
+文件事实生成 `version:{algorithm:"sha256",digest}`，准备候选及提交请求前复核；有效响应前重试继续核验原版本。读取过程中发生变化时，以 `changedDuringRead:true` 标明摘要仅对应当时读到的字节。内容变化时向模型提供临时 `INPUT_RESOURCE_VERSION_CHANGED` 提示，由模型决定沿用上下文或读取新版；不改写原始输入，不刷新写回基线。无法读取或验证仍返回 `INPUT_RESOURCE_VERSION_UNAVAILABLE`。这不是整个工作区的不可变快照；有效响应后的普通工具访问仍遵循共享工作区语义。候选 `request/context.inputContext.phase:candidate` 不等于已采用，提交时 `input/adopted` 才记录采用。
 
 新结构化日志包含不可忽略的 `input/contract`，旧运行包不能读取这种新日志；旧纯文字日志保持可读，不猜拆历史提示词。回滚运行包前必须考虑此持久格式约束。
 

@@ -381,19 +381,24 @@ class Mutation:
 
 def _iter_top_level_nodes(node: ast.AST) -> Iterable[ast.AST]:
     """Walk module-level executable AST nodes, skipping unexecuted def/class/lambda bodies."""
-    yield node
+    # A call on the RHS still sees the previous binding (doc = Document(doc)).
+    assignment = isinstance(node, (ast.Assign, ast.AnnAssign))
+    if not assignment:
+        yield node
     for child in ast.iter_child_nodes(node):
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         yield from _iter_top_level_nodes(child)
+    if assignment:
+        yield node
 
 
-def _python_mutations(code: str, root: Path) -> list[Mutation]:
-    """Resolve top-level literal/assigned deletion paths without flagging unexecuted defs."""
+def _python_file_calls(code: str):
+    """Resolve literal and assigned paths without executing user code."""
     try:
         tree = ast.parse(code)
-    except SyntaxError:
-        return []
+    except (SyntaxError, ValueError, RecursionError):
+        return
     values: dict[str, str] = {}
     path_objects: set[str] = set()
     filesystem_modules = {"os", "shutil"}
@@ -402,7 +407,7 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
     for node in nodes:
         if isinstance(node, ast.Import):
             filesystem_modules.update(alias.asname or alias.name for alias in node.names if alias.name in {"os", "shutil"})
-        elif isinstance(node, ast.ImportFrom) and node.module in {"os", "shutil"}:
+        elif isinstance(node, ast.ImportFrom) and node.module in {"os", "shutil", "docx", "openpyxl", "pandas", "zipfile", "pptx"}:
             imported_calls.update((alias.asname or alias.name, alias.name) for alias in node.names)
 
     def is_path(node):
@@ -410,7 +415,11 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
             isinstance(node, ast.Name) and node.id in path_objects
             or isinstance(node, ast.Call) and (
                 isinstance(node.func, ast.Name) and node.func.id == "Path"
-                or isinstance(node.func, ast.Attribute) and node.func.attr == "Path"
+                or isinstance(node.func, ast.Attribute) and (
+                    node.func.attr == "Path"
+                    or (node.func.attr == "home" and getattr(node.func.value, "id", "") == "Path")
+                    or (node.func.attr == "expanduser" and is_path(node.func.value))
+                )
             )
             or isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and is_path(node.left)
         )
@@ -424,6 +433,12 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
             left, right = value(node.left), value(node.right)
             if left is not None and right is not None:
                 return left + right if isinstance(node.op, ast.Add) else str(Path(left) / right)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "home" and getattr(node.func.value, "id", "") == "Path":
+                return str(Path.home())
+            if node.func.attr == "expanduser":
+                raw = value(node.args[0] if node.args else node.func.value)
+                return os.path.expanduser(raw) if raw else None
         if isinstance(node, ast.Call) and node.args:
             name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
             if name in {"Path", "str", "join"}:
@@ -432,16 +447,21 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
                     return str(Path(*parts))
         return None
 
-    result = []
     for node in nodes:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            if node.value is None:  # A bare annotation leaves the binding intact.
+                continue
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 if isinstance(target, ast.Name):
                     if (resolved := value(node.value)) is not None:
                         values[target.id] = resolved
+                    else:
+                        values.pop(target.id, None)
                     if is_path(node.value):
                         path_objects.add(target.id)
+                    else:
+                        path_objects.discard(target.id)
         if not isinstance(node, ast.Call):
             continue
         name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
@@ -455,6 +475,46 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
             if not is_path(owner) and not (isinstance(owner, ast.Name) and owner.id in filesystem_modules):
                 continue
         args = [value(arg) for arg in node.args]
+        kwargs = {kw.arg: value(kw.value) for kw in node.keywords}
+        yield name, receiver, args, kwargs
+
+
+# Reader names map to the parameter used when the path is passed by keyword.
+_PYTHON_READERS = {
+    "Document": "docx", "load_workbook": "filename", "Presentation": "pptx",
+    "ZipFile": "file", "PdfReader": "stream", "open": "file",
+    "read_excel": "io", "ExcelFile": "path_or_buffer",
+    "read_csv": "filepath_or_buffer", "read_table": "filepath_or_buffer",
+    "read_json": "path_or_buf", "read_parquet": "path",
+}
+
+
+def python_read_paths(code: str, root: Path) -> Iterable[Path]:
+    """Preflight statically identifiable reads before a retryable kernel call."""
+    for name, receiver, args, kwargs in _python_file_calls(code):
+        if receiver and name in {"read_bytes", "read_text", "open"}:
+            path = receiver
+        elif name in _PYTHON_READERS:
+            path = args[0] if args else kwargs.get(_PYTHON_READERS[name])
+        else:
+            continue
+        if not path or "\x00" in path:
+            continue
+        if name in {"open", "ZipFile"}:
+            index = 0 if receiver else 1
+            mode = args[index] if len(args) > index else kwargs.get("mode")
+            if mode and mode.startswith(("w", "x", "a")):
+                continue
+        if path.lower().startswith("file:"):
+            if local := _local_path(path, root, root):
+                yield local
+        elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", path):
+            yield root / path
+
+
+def _python_mutations(code: str, root: Path) -> list[Mutation]:
+    result = []
+    for name, receiver, args, _ in _python_file_calls(code):
         targets: list[tuple[str | None, str]] = []
         if name in {"unlink", "rmdir", "remove", "rmtree"}:
             targets = [(receiver or (args[0] if args else None), "delete")]

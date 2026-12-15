@@ -318,7 +318,7 @@ async def test_host_error_before_send_cancellation_does_not_leave_unretrieved_fu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish", ["reply", "cancel_last"])
-async def test_shared_permission_rpc_stays_live_until_last_waiter_finishes(tmp_path, finish):
+async def test_shared_permission_rpc_stays_live_until_last_waiter_finishes(tmp_path, finish, monkeypatch):
     from acp.schema import RequestPermissionResponse
     from box_agent.acp import _PermissionNegotiator
     from box_agent.tools.permissions import GrantStore
@@ -337,12 +337,30 @@ async def test_shared_permission_rpc_stays_live_until_last_waiter_finishes(tmp_p
         negotiator = _PermissionNegotiator(Host(), "a", grants)
         params = {"scope": "filesystem", "requested_scope": "user_home",
                   "path": str(tmp_path), "reason": "Read test directory"}
+        # A second path lookup must not leave the second caller unregistered
+        # when the first caller cancels an already visible permission prompt.
+        release_lookup = asyncio.Event()
+        to_thread = asyncio.to_thread
+        lookups = 0
+
+        async def stagger_lookup(func, *args, **kwargs):
+            nonlocal lookups
+            if func is GrantStore.filesystem_target:
+                lookups += 1
+                if lookups == 2:
+                    await release_lookup.wait()
+            return await to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", stagger_lookup)
         first = asyncio.create_task(negotiator.negotiate(params))
         second = asyncio.create_task(negotiator.negotiate(params))
         wire = await asyncio.wait_for(link.sent.get(), 2)
         first.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await first
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release_lookup.set()
         assert not second.done()
         assert list(link.connection._pending) == [wire["id"]]
         future = link.connection._pending[wire["id"]]

@@ -8577,6 +8577,12 @@ async def test_acp_implicit_restricted_mode_reads_owned_skill_references(acp_per
             result = await reader.execute(path=str(target))
             assert result.success, result.error
             assert proof in result.content
+        external = Path.home() / "Downloads" / "新人培训教材.docx"
+        external.parent.mkdir(exist_ok=True)
+        external.touch()
+        request = await tools["execute_code"].execute(code=f"docx.Document({str(external)!r})")
+        assert request.permission_request == (await reader.execute(path=str(external))).permission_request
+        assert request.permission_request["path"] == str(external)
         assert reader._perm is not None
         assert reader._perm is tools["write_file"]._perm is tools["bash"]._perm
         assert reader.allow_full_access is False
@@ -10584,3 +10590,61 @@ async def test_acp_sends_partial_receipts_only_to_hosts_that_declare_support(tmp
         assert raw["outcome"] == "blocked" and raw["partial"] is True
     assert raw["changes"][0]["reference"] == "output.pptx"
     assert raw["knownLimitations"] == ["Slide 4 overflows by 30px."]
+
+
+async def test_rejected_and_duplicate_inputs_preserve_attachment_grants(tmp_path, policy_connection):
+    host, _, client = policy_connection
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    async def new_session():
+        reply = await client.send_request("session/new", {"cwd": str(workspace), "mcpServers": []})
+        return reply["sessionId"]
+
+    sid = await new_session()
+    state = host._sessions[sid]
+    store = state.grant_store
+    target = tmp_path / "original.txt"
+    target.write_text("original")
+    meta = {"attachment_file_grants": [str(target)]}
+    link = {"type": "resource_link", "uri": target.as_uri(), "name": target.name, "mimeType": "text/plain"}
+    await client.send_request("session/prompt", {
+        "sessionId": sid, "_meta": meta, "prompt": [{"type": "text", "text": "hello"}, link],
+    })
+    assert store.has_attachment_file_grant(target)
+    store.attachment_versions.observe(target)
+    with pytest.raises(RequestError):
+        await client.send_request("session/prompt", {
+            "sessionId": sid, "_meta": {"attachment_file_grants": []},
+            "prompt": [dict(link, uri=(tmp_path / "missing.txt").as_uri())],
+        })
+    assert store.has_attachment_file_grant(target)
+    assert store.attachment_versions.check_write(target) is None
+    peer = await new_session()
+    reply = await asyncio.wait_for(client.send_request("session/prompt", {
+        "sessionId": peer, "prompt": [{"type": "text", "text": "hello"}],
+    }), 5)
+    assert reply["stopReason"] == "end_turn"
+    state.turn_active = True
+    try:
+        args = {"sessionId": sid, "text": "more", "injectionId": "one", "_meta": meta}
+        assert (await host.ext_method("inject", args))["ok"]
+        revoke = dict(args, injectionId="two", _meta={"attachment_file_grants": []})
+        assert (await host.ext_method("inject", dict(revoke, text="")))["error"] == "empty_text"
+        assert store.has_attachment_file_grant(target)
+        assert (await host.ext_method("inject", revoke))["ok"]
+        assert not store.has_attachment_file_grant(target)
+        assert (await host.ext_method("inject", args))["deduplicated"]
+        assert not store.has_attachment_file_grant(target)
+        invalid = dict(args, injectionId="three", text="")
+        assert (await host.ext_method("inject", invalid))["error"] == "empty_text"
+        assert not store.has_attachment_file_grant(target)
+        accepted = {"sessionId": sid, "prompt": [link], "injectionId": "four", "_meta": meta}
+        assert (await host.ext_method("inject", accepted))["ok"]
+        assert store.has_attachment_file_grant(target)
+    finally:
+        state.turn_active = False
+    inactive = dict(revoke, injectionId="five")
+    assert (await host.ext_method("inject", inactive))["error"] == "no_active_turn"
+    assert store.has_attachment_file_grant(target)

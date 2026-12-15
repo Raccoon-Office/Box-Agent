@@ -626,3 +626,61 @@ async def test_image_child_waits_in_current_turn_without_parallel_batch_timeout(
     assert network.await_count == (callback.await_count if approved else 0)
     done = [event for event in events if isinstance(event, DoneEvent)]
     assert done[-1].stop_reason is StopReason.END_TURN
+
+
+async def test_child_python_preserves_parent_attachment_edits_and_can_continue(isolated_python):
+    from pathlib import Path
+    from box_agent.tools.attachment_versions import AttachmentVersions
+
+    parent = isolated_python
+    workspace = Path(parent.workspace_dir)
+    workspace.mkdir(parents=True, exist_ok=True)
+    original = workspace / 'original.txt'
+    original.write_text('before')
+    versions = AttachmentVersions()
+    versions.replace([str(original)])
+    parent._attachment_versions = versions
+    try:
+        read = await parent.execute(f"from pathlib import Path\np = Path({str(original)!r})\nold = p.read_text()")
+        assert read.success, read.error
+        original.write_text('external edit')
+        blocked = await parent.execute("p.write_text(old)")
+        assert not blocked.success and 'ATTACHMENT_EXTERNAL_CHANGED' in blocked.error
+
+        async def stream(*, messages, **kwargs):
+            outputs = [message.content for message in messages if message.role == 'tool']
+            if not outputs:
+                code = f"from pathlib import Path\np = Path({str(original)!r})\np.write_text('stale child output')"
+            elif len(outputs) == 1:
+                assert 'ATTACHMENT_EXTERNAL_CHANGED' in outputs[0]
+                assert original.read_text() == 'external edit'
+                code = "Path('independent.txt').write_text('other work completed')"
+            elif len(outputs) == 2:
+                assert (workspace / 'independent.txt').read_text() == 'other work completed'
+                assert original.read_text() == 'external edit'
+                code = "latest = p.read_text(); p.write_text(latest + ' fresh child edit')"
+            else:
+                assert original.read_text() == 'external edit fresh child edit'
+                yield StreamEvent(type='text', delta='completed after preserving external edit')
+                yield StreamEvent(type='finish', finish_reason='stop')
+                return
+            yield StreamEvent(type='finish', finish_reason='tool_use', tool_calls=[ToolCall(
+                id=f'attachment-child-{len(outputs)}', type='function',
+                function=FunctionCall(name='execute_code', arguments={'code': code}),
+            )])
+
+        llm = AsyncMock()
+        llm.generate_stream = stream
+        delegated = SubAgentTool(llm=llm, parent_tools={'execute_code': parent}, workspace_dir=parent.workspace_dir)
+        result = await delegated.execute(task='Update the original with Python, preserving external edits', required_tools=['execute_code'])
+        assert result.success, result.error
+        assert 'completed after preserving external edit' in result.content
+        assert result.raw_output['tool_calls'] == 3
+        assert list(parent._sessions) == [parent._session_key(parent.session_id)]
+        # Child writes invalidate the shared baseline rather than a private copy.
+        stale_parent = await parent.execute("p.write_text(old)")
+        assert not stale_parent.success and 'ATTACHMENT_READ_REQUIRED' in stale_parent.error
+        continued = await parent.execute("assert p.read_text() == 'external edit fresh child edit'; print('parent still usable')")
+        assert continued.success, continued.error
+    finally:
+        await parent.shutdown_owned_sessions()

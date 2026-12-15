@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import re
+from pathlib import Path
 
 from .shell_inspection import inspect_shell_command
 
@@ -426,3 +427,148 @@ def mask_python_non_path_literals(command: str) -> str:
     for start, end in sorted(set(spans), reverse=True):
         command = command[:start] + ' ' * (end - start) + command[end:]
     return command
+
+
+def python_argument_literals(command, inspection, invocation):
+    """Yield string data only for matching selected attachments, never as general grants."""
+    if not _python_invocation(invocation, inspection):
+        return
+    arguments = invocation.arguments
+    if '-c' in arguments:
+        index = arguments.index('-c') + 1
+        try:
+            sources = [invocation.resolve_argument(index, arguments[index])]
+        except (IndexError, ValueError):
+            return
+    elif any(r.operator == '<<' and inspection.invocations[r.invocation_index] is invocation
+             for r in inspection.redirections):
+        sources = [code for _, code in _python_sources(command)]
+    else:
+        return
+    for code in sources:
+        if len(code) > 65536:
+            continue
+        try:
+            tree = ast.parse(code)
+        except (ValueError, SyntaxError, RecursionError):
+            continue
+        for node in ast.walk(tree):
+            if _text(node) and node.value and '\x00' not in node.value:
+                yield node.value
+
+
+_ATTACHMENT_IMPORTS = {
+    ('docx', 'Document'): 'constructor',
+    ('pptx', 'Presentation'): 'constructor',
+    ('openpyxl', 'Workbook'): 'constructor',
+    ('openpyxl', 'load_workbook'): 'constructor',
+    ('pathlib', 'Path'): 'path_constructor',
+    ('io', 'open'): 'open',
+    ('builtins', 'open'): 'open',
+}
+_DOCUMENT_EDITS = {
+    'add_heading', 'add_paragraph', 'add_table', 'add_page_break', 'add_section',
+    'create_sheet', 'remove_sheet',
+}
+
+
+def python_attachment_readonly(command: str, target: str, workspace_dir: str | None) -> bool:
+    """Recognize simple reads and Office saves to a different literal path.
+
+    Only one direct inline invocation is eligible. Track the receiver of each
+    call instead of inferring safety from a method name or from missing writes.
+    Unknown flow, callbacks and rebinding retain the write check.
+    """
+    sources = list(_python_sources(command))
+    if len(sources) != 1:
+        return False
+    return python_source_readonly(sources[0][1], target, workspace_dir)
+
+
+def python_source_readonly(code: str, target: str, workspace_dir: str | None) -> bool:
+    """Recognize the same limited read-only forms in inline and local Python."""
+    if len(code) > 65536:
+        return False
+    try:
+        tree = ast.parse(code)
+        cwd = Path(workspace_dir or Path.cwd()).resolve()
+        original = Path(target).resolve()
+        return _readonly_statements(tree.body, cwd, original)
+    except (SyntaxError, ValueError, OSError, RuntimeError):
+        return False
+
+
+def _readonly_statements(statements: list[ast.stmt], cwd: Path, original: Path) -> bool:
+    bindings = {'open': 'open', 'print': 'pure', 'str': 'pure', 'len': 'pure', 'repr': 'pure'}
+
+    def bind(name: str, kind: str | None) -> bool:
+        if not kind or name in bindings:
+            return False
+        bindings[name] = kind
+        return True
+
+    def expression(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Constant):
+            return 'value'
+        if isinstance(node, ast.Name):
+            return bindings.get(node.id)
+        if not isinstance(node, ast.Call) or any(k.arg is None for k in node.keywords):
+            return None
+        if any(expression(arg) != 'value' for arg in [*node.args, *(k.value for k in node.keywords)]):
+            return None
+
+        func = node.func
+        kind = bindings.get(func.id) if isinstance(func, ast.Name) else None
+        mode_index = 1
+        if isinstance(func, ast.Attribute):
+            receiver = expression(func.value)
+            if receiver in {'io', 'builtins', 'path'} and func.attr == 'open':
+                kind = 'open'
+                mode_index = 0 if receiver == 'path' else 1
+            elif receiver == 'path' and func.attr in {'read_text', 'read_bytes'}:
+                return 'value'
+            elif receiver == 'reader' and func.attr in {'read', 'readline', 'readlines', 'close'}:
+                return 'value'
+            elif receiver == 'document':
+                if func.attr in _DOCUMENT_EDITS:
+                    return 'value'
+                if (func.attr == 'save' and len(node.args) == 1 and not node.keywords
+                        and _text(node.args[0]) and (cwd / node.args[0].value).resolve() != original):
+                    return 'value'
+        if kind == 'open':
+            modes = node.args[mode_index:mode_index + 1] + [k.value for k in node.keywords if k.arg == 'mode']
+            if all(_text(mode) and mode.value in {'r', 'rt', 'tr', 'rb', 'br'} for mode in modes):
+                return 'reader'
+        return {'constructor': 'document', 'path_constructor': 'path', 'pure': 'value'}.get(kind)
+
+    pending = list(reversed(statements))
+    while pending:
+        statement = pending.pop()
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                if alias.name not in {'io', 'builtins'} or not bind(alias.asname or alias.name, alias.name):
+                    return False
+        elif isinstance(statement, ast.ImportFrom) and not statement.level:
+            for alias in statement.names:
+                if not bind(alias.asname or alias.name, _ATTACHMENT_IMPORTS.get((statement.module, alias.name))):
+                    return False
+        elif (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+              and isinstance(statement.targets[0], ast.Name)):
+            kind = expression(statement.value)
+            if kind not in {'value', 'document', 'reader', 'path'} or not bind(statement.targets[0].id, kind):
+                return False
+        elif isinstance(statement, ast.With):
+            for item in statement.items:
+                if expression(item.context_expr) != 'reader':
+                    return False
+                if item.optional_vars is not None and (
+                    not isinstance(item.optional_vars, ast.Name) or not bind(item.optional_vars.id, 'reader')
+                ):
+                    return False
+            pending.extend(reversed(statement.body))
+        elif isinstance(statement, ast.Expr):
+            if not expression(statement.value):
+                return False
+        else:
+            return False
+    return True

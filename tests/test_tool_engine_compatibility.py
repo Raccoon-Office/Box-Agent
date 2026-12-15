@@ -660,6 +660,14 @@ def _assert_schema_contract(tools, profile):
             }
         if tool.name in _COMPACT_EXECUTOR_DESCRIPTIONS:
             entry["schema"]["description"] = _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
+        if tool.name == "execute_code":
+            anchor = "Use only application-managed Python."
+            assert entry["schema"]["description"].count(anchor) == 1
+            entry["schema"]["description"] = entry["schema"]["description"].replace(anchor, (
+                "Read selected originals before editing. Their writable handles are closed at the end of each execute_code call, including on errors. "
+                "Open, write and close an original in the same call; do not reuse its writable handles across cells. "
+                "Before another save, close all writers and read the completed content again, even in the same call.\n" + anchor
+            ))
         if tool.name == "request_user_decision":
             anchor = "yourself. Do not use it for missing facts; use request_user_input instead. "
             assert entry["schema"]["description"].count(anchor) == 1

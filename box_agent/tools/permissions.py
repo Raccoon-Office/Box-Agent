@@ -21,13 +21,15 @@ permission_request payload format (canonical, matches box-agent-permissions.md):
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import logging
 import os
 import re
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Container, Mapping
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,6 +39,7 @@ from pydantic import BaseModel
 
 from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
+from .attachment_versions import AttachmentVersions
 from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
@@ -47,7 +50,11 @@ from .shell_inspection import (
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
 )
-from .python_shell_inspection import mask_python_non_path_literals
+from .python_shell_inspection import (
+    mask_python_non_path_literals,
+    python_argument_literals,
+    python_source_readonly,
+)
 
 if TYPE_CHECKING:
     from box_agent.config import Config
@@ -401,6 +408,24 @@ class PermissionEngine:
             allowed=False, reason=f"Unknown capability: {capability}"
         )
 
+    def is_attachment_file(self, target: Path) -> bool:
+        return bool(self._grant_store and str(target.resolve()) in self._grant_store.attachment_versions)
+
+    @property
+    def attachment_versions(self) -> AttachmentVersions | None:
+        return self._grant_store.attachment_versions if self._grant_store else None
+
+    def with_attachment_grants(self, grants: GrantStore) -> PermissionEngine:
+        """Use candidate grants for input validation without changing live tools."""
+
+        engine = copy(self)
+        engine._grant_store = grants
+        return engine
+
+    def record_attachment_write(self, target: Path, digest: str | None = None) -> None:
+        if self._grant_store:
+            self._grant_store.attachment_versions.record_write(target.resolve(), digest)
+
     # ── filesystem ──
 
     def _check_filesystem(
@@ -412,6 +437,23 @@ class PermissionEngine:
             resolved = path.resolve(strict=False)
         except (OSError, RuntimeError, ValueError):
             return PermissionDecision(allowed=False, reason=f"Access denied: cannot resolve {path}")
+
+        if self._grant_store:
+            # Refusing A must survive a later directory grant from approving B.
+            if self._grant_store.prompt_path_denied(resolved):
+                # New input is prepared before the previous prompt is retired.
+                # Only an exact host attachment grant can admit the new link.
+                if (operation == "read" and tool_name == "input_resource"
+                        and self._grant_store.has_attachment_file_grant(resolved)):
+                    return PermissionDecision(allowed=True)
+                return PermissionDecision(
+                    allowed=False,
+                    reason=f"Access denied for this prompt: {path}. Do not retry via another tool.",
+                )
+            versions = self._grant_store.attachment_versions
+            if operation == "write":
+                if error := versions.check_write(resolved):
+                    return PermissionDecision(allowed=False, reason=error)
 
         if operation == "write" and self._builtin_skills_dir:
             if error := builtin_skill_write_error(resolved, self._builtin_skills_dir):
@@ -425,6 +467,9 @@ class PermissionEngine:
             return PermissionDecision(allowed=True)
 
         if tool_name == "bash" and self._is_bash_product_path(path):
+            return PermissionDecision(allowed=True)
+
+        if self._grant_store and self._grant_store.has_attachment_file_grant(resolved):
             return PermissionDecision(allowed=True)
 
         # Directory-level grants take precedence over scope checks. These are
@@ -617,12 +662,15 @@ class GrantStore:
         self._prompt_grants: set[tuple[str, str]] = set()
         self._session_dirs: set[Path] = set()
         self._prompt_dirs: set[Path] = set()
+        self._prompt_denials: set[Path] = set()
+        self._attachment_files: frozenset[str] = frozenset()
+        self.attachment_versions = AttachmentVersions()
 
     # ── capability-style grants ──
 
     @property
     def has_session_grants(self) -> bool:
-        return bool(self._session_grants or self._session_dirs)
+        return bool(self._session_grants or self._session_dirs or self._attachment_files)
 
     def has_grant(self, scope: str, requested_scope: str) -> bool:
         key = (scope, requested_scope)
@@ -635,6 +683,49 @@ class GrantStore:
             self._session_grants.add(key)
         else:
             self._prompt_grants.add(key)
+
+    def preview_attachment_files(self, paths: object) -> GrantStore:
+        """Share existing directory policy but isolate the candidate file snapshot."""
+
+        preview = copy(self)
+        preview.attachment_versions = AttachmentVersions()
+        preview.replace_attachment_files(paths)
+        return preview
+
+    def accept_attachment_files(self, preview: GrantStore) -> None:
+        self._attachment_files = preview._attachment_files
+        self.attachment_versions.replace(self._attachment_files)
+
+    def replace_attachment_files(self, paths: object) -> None:
+        """Trusted host snapshot of exact session-owned attachments, never directories."""
+        if not isinstance(paths, list) or len(paths) > 10000:
+            raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
+        checked: set[str] = set()
+        for value in paths:
+            if not isinstance(value, str) or not value or len(value) > 16384:
+                raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
+            target = Path(value)
+            if not target.is_absolute():
+                raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
+            # Admission only parses host metadata. Disk validation belongs to
+            # the protected read/write, not the shared ACP event loop.
+            # Host paths are canonical. WindowsPath equality would merge distinct
+            # files in directories that explicitly enable case sensitivity.
+            checked.add(str(target))
+        self._attachment_files = frozenset(checked)
+        self.attachment_versions.replace(checked)
+
+    def has_attachment_file_grant(self, target: Path) -> bool:
+        # PermissionEngine resolves user spelling before this check; compare the
+        # resulting canonical spelling without WindowsPath's case folding.
+        if str(target) not in self._attachment_files:
+            return False
+        try:
+            info = target.stat()
+            return (str(target.resolve(strict=True)) == str(target)
+                    and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     # ── filesystem directory grants ──
 
@@ -676,10 +767,28 @@ class GrantStore:
                 pass
         return False
 
+    @staticmethod
+    def filesystem_target(request: Mapping[str, object]) -> Path | None:
+        path = request.get("path")
+        if request.get("scope") != "filesystem" or not path:
+            return None
+        try:
+            return Path(str(path)).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def deny_prompt_path(self, target: Path) -> None:
+        """Remember the resolved target across tools, never its siblings."""
+        self._prompt_denials.add(target)
+
+    def prompt_path_denied(self, target: Path) -> bool:
+        return target in self._prompt_denials
+
     def clear_prompt_grants(self) -> None:
         """Called at the start of each prompt to reset prompt-level grants."""
         self._prompt_grants.clear()
         self._prompt_dirs.clear()
+        self._prompt_denials.clear()
 
     def apply_permission_grant(
         self, request: Mapping[str, object], grant_scope: str,
@@ -946,11 +1055,101 @@ def _soffice_path_argument(value: str) -> str:
     return value
 
 
+def attachment_command_may_write(
+    command: str, target: str, workspace_dir: str | None,
+    *, environment: dict[str, str] | None = None,
+) -> bool:
+    """An unknown command is not evidence that a selected original is read-only.
+
+    Output redirects are checked separately by the shell operand scanner.
+    """
+    from .python_shell_inspection import python_attachment_readonly
+
+    inspection = inspect_shell_command(command, environment=environment)
+    if inspection.ambiguous_regions or inspection.substitutions or not inspection.invocations:
+        return True
+    readers = {'cat', 'head', 'tail', 'wc', 'ls', 'stat', 'pwd', 'grep', 'diff',
+               'echo', 'printf', 'true', 'false', 'cd'}
+    for invocation in inspection.invocations:
+        if invocation.prefix or invocation.indirect:
+            return True
+        # A workspace executable such as ./cat need not be the system utility.
+        executable = invocation.executable
+        if '/' in executable:
+            if executable.rsplit('/', 1)[0] not in {'/bin', '/usr/bin'}:
+                return True
+            executable = executable.rsplit('/', 1)[1]
+        if executable in readers and not invocation.dynamic_executable_sources:
+            continue
+        if len(inspection.invocations) == 1:
+            return not python_attachment_readonly(command, target, workspace_dir)
+        return True
+    return False
+
+
+def _workspace_script_writes(invocation, executable, cwd: Path, workspace: Path, selected: Container[str]):
+    """Inspect one explicitly invoked local script, never its imports or child scripts."""
+    program = Path(executable).name.lower().removesuffix(".exe")
+    if program in {"sh", "bash", "zsh", "dash", "node", "perl"} or re.fullmatch(r"python[0-9.]*", program):
+        if not invocation.arguments or invocation.arguments[0].startswith("-"):
+            return
+        operand = invocation.expand_argument(0, invocation.arguments[0])
+    elif "/" in executable and executable.endswith((".sh", ".bash", ".py", ".pl", ".js")):
+        operand = executable
+    else:
+        return
+
+    # Do not inspect external paths, devices, pipes or large/binary payloads.
+    limit = 65536
+    try:
+        script = (cwd / operand).resolve(strict=True)
+        if not script.is_relative_to(workspace):
+            return
+        info = script.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+            return
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(script, flags), "rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return
+            data = stream.read(limit + 1)
+        if len(data) > limit or b"\0" in data:
+            return
+        source = data.decode("utf-8")
+    except (OSError, RuntimeError, ValueError):
+        return
+
+    # Only classify a literal when it names a selected original. Do not
+    # derive any directory grants or follow further scripts from its contents.
+    is_shell = program in {"sh", "bash", "zsh", "dash"} or script.suffix in {".sh", ".bash"}
+    is_python = program.startswith("python") or script.suffix == ".py"
+    literals = set(extract_absolute_paths(source))
+    literals.update(match[2] for match in _QUOTED_SEGMENT_RE.finditer(source))
+    if is_shell:
+        parsed = inspect_shell_command(source)
+        literals.update(redirect.expand_target() for redirect in parsed.redirections if ">" in redirect.operator)
+        for nested in parsed.invocations:
+            literals.update(nested.arguments)
+    for literal in literals:
+        try:
+            target = str((cwd / literal).resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if target not in selected:
+            continue
+        if is_python and python_source_readonly(source, target, str(cwd)):
+            continue
+        if is_shell and not parsed.redirections and not attachment_command_may_write(source, target, str(cwd)):
+            continue
+        yield target
+
+
 def extract_relative_shell_paths(
     command: str,
     workspace_dir: str | Path | None,
     *,
     environment: Mapping[str, str] | None = None,
+    attachment_files: Container[str] = frozenset(),
 ) -> dict[str, bool]:
     """Resolve relative operands and record shell path read/write roles.
 
@@ -1001,6 +1200,24 @@ def extract_relative_shell_paths(
         directories[changes] = current
         return current
 
+    def include_attachment(value: str, changes: tuple[str, ...], *, write: bool = False,
+                           pattern: str | None = None) -> None:
+        # Check only the operands and explicit shell globs in this invocation.
+        # A bare workspace filename can itself be an original.
+        if not value or '\x00' in value:
+            return
+        for cwd in working_directories(changes):
+            candidates = (value,)
+            if pattern and glob.has_magic(pattern):
+                candidates = glob.iglob(pattern, root_dir=cwd)
+            for candidate in candidates:
+                try:
+                    key = str((cwd / candidate).resolve())
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                if key in attachment_files:
+                    paths[key] = paths.get(key, False) or write
+
     def include(
         value: str, changes: tuple[str, ...], *, write: bool = False, force: bool = False,
         absolute: bool = True, path_operand: bool = False,
@@ -1029,6 +1246,14 @@ def extract_relative_shell_paths(
                 key = str(target)
                 paths[key] = paths.get(key, False) or write
 
+    if attachment_files:
+        # A quoted name inside an interpreter payload is not a shell operand.
+        # Match it only against selected originals, including unquoted heredocs.
+        literals = {m[2] for m in _QUOTED_SEGMENT_RE.finditer(mask_data_heredoc_bodies(command))}
+        for changes in {i.directory_changes for i in inspection.invocations}:
+            for literal in literals:
+                include_attachment(literal, changes)
+
     for invocation in inspection.invocations:
         working_directories(invocation.directory_changes)
         executable = invocation.expand_word(invocation.executable_index, invocation.executable)
@@ -1049,8 +1274,16 @@ def extract_relative_shell_paths(
         )
         if soffice and UNRESOLVED_DIRECTORY in invocation.directory_changes:
             raise ValueError("Cannot verify LibreOffice path: unresolved working directory; use a separate Bash call")
-        if name in {"echo", "printf", "write-output", "write-host"}:
+        if name in {"echo", "printf", "write-output", "write-host"} and (
+            not attachment_files or invocation.executable in {"echo", "printf", "write-output", "write-host"}
+        ):
             continue  # Their arguments are text; redirections are checked below.
+        if attachment_files:
+            for cwd in working_directories(invocation.directory_changes):
+                for target in _workspace_script_writes(invocation, executable, cwd, initial, attachment_files):
+                    paths[target] = True
+            for literal in python_argument_literals(command, inspection, invocation):
+                include_attachment(literal, invocation.directory_changes)
         changes_directory = name in {"cd", "set-location", "pushd"}
         writes = not changes_directory and bool(
             _MUTATING_SHELL_COMMAND_RE.search(invocation.raw_segment)
@@ -1075,6 +1308,11 @@ def extract_relative_shell_paths(
             if index == symbolic_target:
                 continue
             expanded = invocation.expand_argument(index, argument)
+            if attachment_files and expanded:
+                include_attachment(expanded, invocation.directory_changes, write=writes,
+                                   pattern=invocation.expand_argument(index, argument, glob_pattern=True))
+                if '=' in expanded:
+                    include_attachment(expanded.partition('=')[2], invocation.directory_changes, write=writes)
             soffice_argument = argument in _SOFFICE_REFERENCES
             if soffice_argument:
                 word_index = invocation.executable_index + 1 + index
@@ -1119,6 +1357,9 @@ def extract_relative_shell_paths(
         if redirect.operator.endswith("&") and (redirect.target.isdigit() or redirect.target == "-"):
             continue
         target = redirect.expand_target()
+        if attachment_files and redirect.operator not in {'<<', '<<-', '<<<'}:
+            include_attachment(target, redirect.directory_changes, write='>' in redirect.operator,
+                               pattern=redirect.target_glob_pattern())
         soffice_target = redirect.target in _SOFFICE_REFERENCES
         if soffice_target:
             target = _expand_soffice_fallback(

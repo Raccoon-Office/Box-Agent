@@ -1471,6 +1471,17 @@ def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> 
     return source
 
 
+def _preview_input_grants(
+    state: SessionState, meta: dict,
+) -> tuple[PermissionEngine | None, GrantStore | None]:
+    """Validate links against the proposed snapshot before accepting an input."""
+    engine = state.permission_engine
+    if "attachment_file_grants" not in meta or not state.grant_store:
+        return engine, None
+    preview = state.grant_store.preview_attachment_files(meta["attachment_file_grants"])
+    return engine.with_attachment_grants(preview) if engine else None, preview
+
+
 class BoxACPAgent:
     """Minimal ACP adapter wrapping the existing Agent runtime."""
 
@@ -3730,8 +3741,10 @@ class BoxACPAgent:
             original_request(input_value.user_text, context),
             _meta_string(meta, "ui_language", "uiLanguage").lower(),
         ) if self._input_policy is not None and not state.utility_session else None)
+        input_engine, preview = _preview_input_grants(state, meta)
         prepared_input, _ = prepare_user_input(
-            input_value, state.agent.workspace_dir, state.permission_engine, local_reply=policy_reply,
+            input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
+            allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
         )
         context = prepared_input["context"]
         if edit is not None:
@@ -3798,6 +3811,8 @@ class BoxACPAgent:
                         log_store.append("input/context", {"turn_id": turn_id, **context}, ignorable=True)
 
                 await run_session_write(log_store, bind_input)
+            if preview is not None:
+                state.grant_store.accept_attachment_files(preview)
             # Routing, memory refresh and final QA handoff run outside the
             # main model iterator. Their tasks inherit this prompt's writer.
             turn_id = turn_id or f"{session_id}-turn-{state.turn_counter + 1}"
@@ -4550,7 +4565,10 @@ class BoxACPAgent:
         input_value = UserInput(tuple(params.prompt), context,
                                 _meta_string(prompt_meta, "turn_id", "turnId") or None)
         if prepared_input is None:
-            prepared_input, _ = prepare_user_input(input_value, state.agent.workspace_dir, state.permission_engine)
+            prepared_input, _ = prepare_user_input(
+                input_value, state.agent.workspace_dir, state.permission_engine,
+                allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
+            )
         prepared_input["policy"] = {"ui_language": ui_language,
                                     "user_decision_response": user_decision_response,
                                     "turn_hints": not state.utility_session}
@@ -5245,14 +5263,21 @@ class BoxACPAgent:
                 ]
                 if not isinstance(blocks, list) or (structured and "resources" in params):
                     raise ValueError("INVALID_INPUT_BLOCKS")
+                host_meta = params.get("_meta") or {}
+                input_engine, preview = _preview_input_grants(state, host_meta)
                 value = UserInput(tuple(blocks), params.get("_meta") or {}, injection_id)
                 local_reply = (self._input_policy.reply_for(
                     original_request(value.user_text, value.context),
                     _meta_string(params.get("_meta") or {}, "ui_language", "uiLanguage").lower(),
                 ) if self._input_policy is not None and not state.utility_session else None)
                 from box_agent.injections import submit_user_input
-                return submit_user_input(value, agent=state.agent, queue=state.inject_queue,
-                                         active=state.turn_active, local_reply=local_reply)
+                receipt = submit_user_input(
+                    value, agent=state.agent, queue=state.inject_queue,
+                    active=state.turn_active, local_reply=local_reply, permission_engine=input_engine,
+                )
+                if preview is not None and not receipt.get("deduplicated"):
+                    state.grant_store.accept_attachment_files(preview)
+                return receipt
             except (ValueError, TypeError) as exc:
                 return {"error": str(exc), "injectionId": injection_id}
         if method == "cancel_inject":
@@ -7352,7 +7377,13 @@ class _PermissionNegotiator:
             async with self._prompt_lock:
                 return await self._negotiate_once(permission_request.copy())
 
-        key = self._request_key(permission_request)
+        # Register identical waiters before any filesystem I/O. Otherwise a
+        # cancellation can retire their shared RPC while a peer resolves its path.
+        key = (
+            str(permission_request.get("scope", "")),
+            str(permission_request.get("requested_scope", "")),
+            str(permission_request.get("path") or ""),
+        )
         async with self._inflight_lock:
             task = self._inflight.get(key)
             if task is None:
@@ -7389,24 +7420,14 @@ class _PermissionNegotiator:
         if self._inflight.get(key) is task:
             self._inflight.pop(key, None)
 
-    @staticmethod
-    def _request_key(permission_request: dict) -> tuple[str, str, str]:
-        scope = str(permission_request.get("scope", ""))
-        requested_scope = str(permission_request.get("requested_scope", ""))
-        raw_path = permission_request.get("path", "")
-        path = str(raw_path) if raw_path else ""
-        if path:
-            try:
-                path = str(Path(path).expanduser().resolve())
-            except (OSError, RuntimeError):
-                pass
-        return scope, requested_scope, path
-
     async def _negotiate_serialized(self, permission_request: dict) -> bool:
+        target = None
+        if permission_request.get("scope") == "filesystem":
+            target = await asyncio.to_thread(GrantStore.filesystem_target, permission_request)
         async with self._prompt_lock:
-            return await self._negotiate_once(permission_request)
+            return await self._negotiate_once(permission_request, target)
 
-    async def _negotiate_once(self, permission_request: dict) -> bool:
+    async def _negotiate_once(self, permission_request: dict, target: Path | None = None) -> bool:
         """Negotiate one permission request. Returns ``True`` if granted."""
         scope = permission_request.get("scope", "")
         requested_scope = permission_request.get("requested_scope", "")
@@ -7418,10 +7439,8 @@ class _PermissionNegotiator:
         # Safety requests are intentionally never cached: every dangerous
         # command needs an explicit one-shot decision.
         if scope == "filesystem" and path_hint:
-            try:
-                target = Path(path_hint).expanduser().resolve()
-            except (OSError, RuntimeError):
-                target = None
+            if target is not None and self._store.prompt_path_denied(target):
+                return False
             if target is not None and self._store.has_filesystem_dir_grant(target):
                 log.info(
                     "permission/grant_hit",
@@ -7442,6 +7461,7 @@ class _PermissionNegotiator:
         # Build ACP RequestPermissionRequest
         from acp.schema import (
             AllowedOutcome,
+            DeniedOutcome,
             PermissionOption,
             ToolCallUpdate,
         )
@@ -7498,6 +7518,14 @@ class _PermissionNegotiator:
                 message=f"request_permission failed: {exc}",
             )
             return False
+
+        # Desktop maps the Reject button to ACP cancelled. A transport
+        # failure, timeout or cancelled coroutine has no such host decision.
+        if target is not None and (
+            isinstance(response.outcome, DeniedOutcome)
+            or isinstance(response.outcome, AllowedOutcome) and response.outcome.option_id == "reject"
+        ):
+            self._store.deny_prompt_path(target)
 
         if isinstance(response.outcome, AllowedOutcome):
             if response.outcome.option_id == "reject":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import hashlib
 import math
@@ -21,6 +22,7 @@ from ..file_tools import _binary_file_error, _decode_text, _encoding_parameter, 
 from ..safety import validate_path_in_workspace
 
 if TYPE_CHECKING:
+    from ..attachment_versions import AttachmentVersions
     from ..permissions import PermissionEngine
 
 
@@ -452,22 +454,38 @@ class ReadTool(Tool):
             default_page = offset is None and limit is None and not refresh
             offset, limit = _normalize_read_pagination(offset, limit)
             file_path = self._resolve_file_path(path)
-            validation_error = self._validate_readable_file(file_path, path)
+            validation_error = await asyncio.to_thread(self._validate_readable_file, file_path, path)
             if validation_error:
                 return validation_error
 
-            return await run_session_io(
+            versions = getattr(self, "_attachment_versions", None)
+            if versions is None and self._perm:
+                versions = getattr(self._perm, "attachment_versions", None)
+            # Publish the observation only when the worker has returned to a live caller.
+            observed: dict[str, tuple[int, int, str]] = {}
+            result = await run_session_io(
                 self._read_page, file_path, path, offset, limit, default_page, byte_offset, encoding,
+                versions, observed,
             )
+            if result.success and versions:
+                for key, version in observed.items():
+                    if key in versions.selected:
+                        versions.observed[key] = version
+            return result
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))
 
     def _read_page(
         self, file_path: Path, path: str, offset: int, limit: int, default_page: bool,
         byte_offset: int | None, encoding: str,
+        versions: AttachmentVersions | None, observed: dict[str, tuple[int, int, str]],
     ) -> ToolResult:
+        key = versions.key(str(file_path.resolve())) if versions else None
+        track = key is not None
         start = offset - 1
         with open(file_path, "rb") as stream:
+            if track:
+                identity = os.fstat(stream.fileno())
             if encoding == "gbk":
                 if stream.read(3) == codecs.BOM_UTF8:
                     encoding = "utf-8"
@@ -477,7 +495,22 @@ class ReadTool(Tool):
                     return ToolResult(success=False, error="byte_offset must be a non-negative integer.")
                 if encoding == "auto":
                     encoding = _sample_encoding(stream, byte_offset=byte_offset)
-                return self._read_fragment_result(file_path, stream, byte_offset, encoding)
+                result = self._read_fragment_result(file_path, stream, byte_offset, encoding)
+                if track and (result.raw_output["selected_char_count"]
+                              or (byte_offset == 0 and not identity.st_size)):
+                    # A byte fragment has no full-file digest. Reject a newer
+                    # snapshot if the open file changed during the read.
+                    from ..attachment_versions import file_version
+
+                    try:
+                        version = file_version(file_path)
+                    except OSError:
+                        return result
+                    after = os.fstat(stream.fileno())
+                    if (version[:2] == (identity.st_dev, identity.st_ino)
+                            and (identity.st_mtime_ns, identity.st_size) == (after.st_mtime_ns, after.st_size)):
+                        observed[key] = version
+                return result
             try:
                 page = _scan_read_page(stream, offset, limit, encoding)
             except UnicodeDecodeError:
@@ -487,7 +520,10 @@ class ReadTool(Tool):
                 stream.seek(0)
                 page = _scan_read_page(stream, offset, limit)
             if page.selected_chars > MAX_READ_CHARS:
-                return self._read_fragment_result(file_path, stream, page.start_byte, page.encoding)
+                result = self._read_fragment_result(file_path, stream, page.start_byte, page.encoding)
+                if track and result.raw_output["selected_char_count"]:
+                    observed[key] = (identity.st_dev, identity.st_ino, page.content_version)
+                return result
 
         selected_lines = page.lines
         selected_char_count = page.selected_chars
@@ -544,6 +580,8 @@ class ReadTool(Tool):
                 builtin_skills_dir=self._builtin_skills_dir,
             ),
         )
+        if track and (selected_line_count or (offset == 1 and not identity.st_size)):
+            observed[key] = (identity.st_dev, identity.st_ino, page.content_version)
         return ToolResult(
             success=True,
             content=content,

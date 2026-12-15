@@ -26,7 +26,11 @@ from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
 from .base import Tool, ToolResult, current_tool_run_control
+from .kernel_attachment_guard import (
+    ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
+)
 from .output_capture import CapturedOutput, OutputCapture, bound_output_text
+from .permissions import FILESYSTEM_READ, PermissionEngine
 from .python_environment import probe_python
 from .process_cleanup import await_cleanup, start_cleanup
 from .skill_scratch import (
@@ -204,7 +208,9 @@ async def _start_sandbox_kernel(
         raise RuntimeError(f"Sandbox kernel startup failed: {exc}") from exc
 
 
-def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, command_guard="") -> str:
+def _kernel_write_guard_setup_code(
+    workspace: Path, reference_policy=None, command_guard="", attachment_versions=None, *, reuse_selection=False,
+) -> str:
     """Build kernel code that confines user writes to artifact/internal roots."""
     roots = (
         workspace.resolve(),
@@ -214,9 +220,11 @@ def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, comma
     )
     encoded_roots = json.dumps([str(root) for root in roots])
     protected, allowed_deletions = reference_policy or ([], [])
+    attachment_setup = kernel_attachment_setup(attachment_versions, reuse_selection=reuse_selection)
     return f"""
 import os as _box_guard_os
 import sys as _box_guard_sys
+{attachment_setup}
 if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
     def _box_agent_audit_path(path, directory=-1):
         if directory in (-1, None):
@@ -246,6 +254,8 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
         if not isinstance(raw_path, str):
             return True
         resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(raw_path))
+        if resolved in _box_guard_sys._box_attachment_selected:
+            return True
         for root in getattr(_box_guard_sys, "_box_agent_write_roots", ()):
             try:
                 if _box_guard_os.path.commonpath((resolved, root)) == root:
@@ -255,6 +265,7 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
         return False
 
     def _box_agent_require_writable(path, operation="write"):
+        _box_attachment_check_write(path)
         if not _box_agent_path_is_writable(path):
             raise PermissionError(
                 "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE: writes are limited to "
@@ -291,21 +302,18 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
             flags = args[2] if len(args) > 2 else 0
             writes = (
                 isinstance(mode, str) and any(char in mode for char in "wax+")
-            ) or (
-                isinstance(flags, int)
-                and bool(
-                    flags
-                    & (
-                        _box_guard_os.O_WRONLY
-                        | _box_guard_os.O_RDWR
-                        | _box_guard_os.O_CREAT
-                        | _box_guard_os.O_TRUNC
-                        | _box_guard_os.O_APPEND
-                    )
-                )
-            )
+            ) or _box_open_flags_write(flags)
             if writes:
                 _box_agent_require_writable(args[0])
+                _box_attachment_require_tracked_open(args[0])
+        elif event == "mmap.__new__" and len(args) >= 3:
+            if args[0] in getattr(_box_guard_sys, "_box_attachment_write_fds", {{}}) and args[2] not in (1, 3):
+                raise PermissionError("ATTACHMENT_HANDLE_UNTRACKED: Writable mappings of originals can outlive a cell. Use file writes in one execute_code call; read-only or copy-on-write mappings remain available.")
+        elif event == "fcntl.fcntl" and len(args) >= 2:
+            module = _box_guard_sys.modules.get("fcntl")
+            duplicates = (getattr(module, "F_DUPFD", None), getattr(module, "F_DUPFD_CLOEXEC", None))
+            if args[0] in getattr(_box_guard_sys, "_box_attachment_write_fds", {{}}) and args[1] in duplicates:
+                raise PermissionError("ATTACHMENT_HANDLE_UNTRACKED: Duplicate original file descriptors with os.dup or os.dup2 so they are finalized with this execute_code call.")
         elif event == "os.mkdir" and args:
             path = _box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1)
             if not _box_agent_path_is_writable(path):
@@ -338,7 +346,13 @@ _box_guard_sys._box_agent_chat_delete = {allowed_deletions!r}
 
 _KERNEL_WRITE_GUARD_DISABLE_CODE = """
 import sys as _box_guard_sys
-_box_guard_sys._box_agent_write_guard_enabled = False
+try:
+    if '_box_attachment_finalize_writers' in globals():
+        _box_attachment_finalize_writers()
+finally:
+    _box_guard_sys._box_agent_write_guard_enabled = False
+    if '_box_attachment_restore_openers' in globals():
+        _box_attachment_restore_openers()
 """
 
 
@@ -348,18 +362,47 @@ def _execute_with_kernel_write_guard(
     timeout: int,
     reference_policy=None,
     scratch_dir: str | None = None,
+    attachment_versions=None,
 ) -> tuple[str, list[str], Optional[str]]:
+    guard_disabled = False
     try:
-        setup = _kernel_write_guard_setup_code(session.workspace, reference_policy)
+        snapshot = attachment_versions.snapshot() if attachment_versions else None
+        selected = snapshot.selected if snapshot else None
+        # Grant replacement publishes a new set. Reuse the index in this
+        # kernel only after a successful setup with the very same selection.
+        reuse = bool(selected) and getattr(session, "_attachment_selection", None) is selected
+        session._attachment_selection = None
+        setup = _kernel_write_guard_setup_code(
+            session.workspace, reference_policy, attachment_versions=snapshot, reuse_selection=reuse,
+        )
         if scratch_dir is not None and scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
             # A cleanup handoff can retire the directory inherited at kernel startup.
             setup += f"\n_box_guard_os.environ[{SKILL_SCRATCH_ENV!r}] = {scratch_dir!r}\n"
         setup_result = session.execute(setup, timeout=min(timeout, 10))
         if setup_result[2] is not None:
             return setup_result
-        return session.execute(code, timeout)
+        session._attachment_selection = selected
+        result = session.execute(code, timeout)
+        if selected:
+            updates = {}
+            if result[2] == KERNEL_EXEC_TIMEOUT:
+                state = ("", [], result[2])
+            else:
+                state = session.execute(
+                    _KERNEL_WRITE_GUARD_DISABLE_CODE + KERNEL_ATTACHMENT_STATE,
+                    timeout=5, attachment_updates=updates,
+                )
+                guard_disabled = True
+            if state[2]:
+                # A busy or failed kernel cannot confirm which writers closed.
+                updates = dict.fromkeys(snapshot.observed)
+            accept_kernel_versions(attachment_versions, snapshot, updates)
+            if state[2] and result[2] != KERNEL_EXEC_TIMEOUT:
+                result = (result[0], result[1], '\n'.join(filter(None, (result[2], state[2]))))
+        return result
     finally:
-        session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE, timeout=5)
+        if not guard_disabled:
+            session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE, timeout=5)
 
 # Whitelist of pip package names allowed for on-demand installation in
 # frozen/runtime mode.  Packages NOT in this set are rejected with a clear
@@ -1321,7 +1364,9 @@ except ImportError:
         except Exception:
             return False
 
-    def execute(self, code: str, timeout: int = 60) -> tuple[str, list[str], Optional[str]]:
+    def execute(
+        self, code: str, timeout: int = 60, *, attachment_updates: dict | None = None,
+    ) -> tuple[str, list[str], Optional[str]]:
         """Execute code and return (stdout, images, error)."""
         if self._kc is None:
             return "", [], "Kernel not initialized"
@@ -1382,6 +1427,8 @@ except ImportError:
 
                     elif msg_type in ("display_data", "execute_result"):
                         data = content.get("data", {})
+                        if attachment_updates is not None and isinstance(data.get(ATTACHMENT_UPDATES_MIME), dict):
+                            attachment_updates.update(data[ATTACHMENT_UPDATES_MIME])
                         if "image/png" in data:
                             images.append("[PNG Image]")
 
@@ -1754,6 +1801,7 @@ class JupyterSandboxTool(Tool):
         runtime_env: Mapping[str, str] | None = None,
         process_owner_id: str | None = None,
         skill_scratch_dir: SessionSkillScratch | None = None,
+        permission_engine: PermissionEngine | None = None,
     ):
         """Initialize sandbox tool.
 
@@ -1764,6 +1812,7 @@ class JupyterSandboxTool(Tool):
                 persistent kernels. Model-provided session IDs never cross it.
         """
         self.workspace_dir = workspace_dir
+        self._perm = permission_engine
         self.runtime_env = dict(runtime_env or {})
         self.runtime_env.pop("BOX_AGENT_OUTPUT_DIR", None)
         self._skill_scratch_dir = skill_scratch_dir
@@ -1780,8 +1829,12 @@ class JupyterSandboxTool(Tool):
             runtime_env=self.runtime_env,
             process_owner_id=f"{self.process_owner_id or '__default__'}:{child_id}",
             skill_scratch_dir=self._skill_scratch_dir,
+            permission_engine=self._perm,
         )
         child._requires_subprocess = True
+        # Kernels are isolated, but attachment grants and read versions belong
+        # to the shared conversation, including later refreshes/revocations.
+        child._attachment_versions = getattr(self, "_attachment_versions", None)
         if self.runtime_preparer is not None:
             prepare_runtime = self.runtime_preparer
 
@@ -1991,7 +2044,7 @@ class JupyterSandboxTool(Tool):
     ) -> tuple[str, list[str], Optional[str]]:
         if isinstance(session, JupyterKernelSession):
             scratch_dir = self.runtime_env.get(SKILL_SCRATCH_ENV) if self._skill_scratch_dir is not None else None
-            return _execute_with_kernel_write_guard(session, code, timeout, reference_policy, scratch_dir)
+            return _execute_with_kernel_write_guard(session, code, timeout, reference_policy, scratch_dir, getattr(self, "_attachment_versions", None))
         return session.execute(code, timeout)
 
     @property
@@ -2001,6 +2054,7 @@ class JupyterSandboxTool(Tool):
     @property
     def description(self) -> str:
         return """Execute Python in a persistent Jupyter kernel for analysis, calculations and plots. Variables and imports persist within a session. Use print() for visible results. Read allowed inputs; durable writes are confined to the session cwd. For large static content use ordered write_file chunks.
+Read selected originals before editing. Their writable handles are closed at the end of each execute_code call, including on errors. Open, write and close an original in the same call; do not reuse its writable handles across cells. Before another save, close all writers and read the completed content again, even in the same call.
 Use only application-managed Python. If needed, call local_environment(action="ensure", capability="python") or wait for its installer. Do not use or install alternate runtimes. Check imports before installing packages; in a shell use that interpreter's `-m pip`.
 If the user forbids installation, do not install packages or trigger environment provisioning. Use existing compatible capabilities or report the blocker. An uncaught ModuleNotFoundError may trigger auto-install: use importlib.util.find_spec only for top-level module names (no dots), then catch ImportError without re-raising. Finding a spec does not verify transitive dependencies."""
 
@@ -2039,6 +2093,19 @@ If the user forbids installation, do not install packages or trigger environment
             },
             "required": ["code"],
         }
+
+    def _check_file_reads(self, code: str) -> ToolResult | None:
+        from .chat_references import python_read_paths
+
+        root = Path(self.workspace_dir).expanduser()
+        for path in dict.fromkeys(map(str, python_read_paths(code, root))):
+            decision = self._perm.check(FILESYSTEM_READ, {"path": path}, tool_name=self.name)
+            if not decision.allowed:
+                return ToolResult(
+                    success=False, error=decision.reason,
+                    permission_request=decision.permission_request,
+                )
+        return None
 
     async def execute(
         self,
@@ -2105,6 +2172,13 @@ If the user forbids installation, do not install packages or trigger environment
                     "for a focused repair. Read-only inspection remains allowed."
                 ),
             )
+
+        # Negotiation retries the entire call. Never run a cell to discover
+        # a permission request: earlier statements may already have effects.
+        if self._perm is not None and self.workspace_dir:
+            blocked = await asyncio.to_thread(self._check_file_reads, code)
+            if blocked is not None:
+                return blocked
 
         if python_path is not None and not python_path.strip():
             python_path = None
