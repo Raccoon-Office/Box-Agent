@@ -27,13 +27,17 @@ MOTION_ROOT = SKILLS_ROOT / "dynamic-motion-design"
         ("raccoon-poster-media", "制作小浣熊动态海报"),
     ],
 )
-def test_dynamic_skills_are_discoverable_and_can_be_explicitly_loaded(name, query):
-    loader = SkillLoader(sources=[(SKILLS_ROOT, "builtin")])
+def test_dynamic_skills_are_available_only_after_market_install(name, query):
+    builtin_loader = SkillLoader(sources=[(SKILLS_ROOT, "builtin")])
+    builtin_loader.discover_skills()
+    assert builtin_loader.get_skill(name) is None
+
+    loader = SkillLoader(sources=[(SKILLS_ROOT / name, "user")])
     loader.discover_skills()
 
     skill = loader.get_skill(name)
     assert skill is not None
-    assert skill.source == "builtin"
+    assert skill.source == "user"
     assert skill.skill_path == SKILLS_ROOT / name / "SKILL.md"
     assert not skill.broken
     assert name in {item.name for item in loader.filter_by_query(query)}

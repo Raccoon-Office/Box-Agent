@@ -15,7 +15,6 @@ EXPECTED_BUILTIN_SKILLS = {
     "data-analysis-workflow": "data-analysis-workflow/SKILL.md",
     "data-dashboard": "data-dashboard/SKILL.md",
     "docx": "document-skills/docx/SKILL.md",
-    "dynamic-motion-design": "dynamic-motion-design/SKILL.md",
     "html-templates": "html-templates/SKILL.md",
     "mcp-config": "mcp-config/SKILL.md",
     "memory-guide": "memory-guide/SKILL.md",
@@ -27,7 +26,6 @@ EXPECTED_BUILTIN_SKILLS = {
     **{name: f"presentation-design/skills/{name}/SKILL.md" for name in
        ("sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl")},
     "code-engineering": "code-engineering/SKILL.md",
-    "raccoon-poster-media": "raccoon-poster-media/SKILL.md",
     "research-synthesis": "research-synthesis/SKILL.md",
     "roadmap": "roadmap/SKILL.md",
     "scheduled-task": "scheduled-task/SKILL.md",
@@ -76,7 +74,9 @@ def test_builtin_memory_guide_shows_core_memory_append_and_forget_workflows():
     ("skill_name", "relative_path"),
     [
         ("artifacts-builder", "artifacts-builder/SKILL.md"),
+        ("dynamic-motion-design", "dynamic-motion-design/SKILL.md"),
         ("midu-writing", "midu-writing/SKILL.md"),
+        ("raccoon-poster-media", "raccoon-poster-media/SKILL.md"),
         ("dev-code-init", "superpowers/dev-code-init/SKILL.md"),
         ("zhihu", "zhihu/SKILL.md"),
         ("viral-topic", "viral-topic/SKILL.md"),

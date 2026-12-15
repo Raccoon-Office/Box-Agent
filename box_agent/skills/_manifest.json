@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "box_agent_version": "1.0.8",
-  "generated_at": "2026-12-15T09:55:46Z",
+  "generated_at": "2026-12-15T18:14:16Z",
   "skills": [
     {
       "name": "browser-use",
@@ -38,10 +38,6 @@
     {
       "name": "xlsx",
       "path": "document-skills/xlsx/SKILL.md"
-    },
-    {
-      "name": "dynamic-motion-design",
-      "path": "dynamic-motion-design/SKILL.md"
     },
     {
       "name": "html-templates",
@@ -106,10 +102,6 @@
     {
       "name": "sn-ppt-tools",
       "path": "presentation-suite/skills/sn-ppt-tools/SKILL.md"
-    },
-    {
-      "name": "raccoon-poster-media",
-      "path": "raccoon-poster-media/SKILL.md"
     },
     {
       "name": "research-synthesis",
