@@ -104,7 +104,7 @@ async def test_query_results_keep_native_exit_codes_and_model_diagnostics(tmp_pa
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("windows", "bundled", "stderr", "expected"), [
     (True, False, b"", False), (True, True, b"", True),
-    (False, False, b"warning" * 10000, False),
+    pytest.param(False, False, b"warning" * 10000, False, id="long-stderr"),
 ])
 async def test_query_exit_respects_shell_mode_and_stderr_before_truncation(tmp_path, monkeypatch, windows, bundled, stderr, expected):
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
@@ -314,7 +314,7 @@ async def test_windows_existing_tool_refreshes_shell_after_host_install(tmp_path
 
     monkeypatch.setattr(bash_tool_module.platform, "system", lambda: "Windows")
     monkeypatch.setattr(bash_tool_module, "bundled_win_bash", lambda: None)
-    binary = tmp_path / "PortableGit" / "usr" / "bin" / "bash.exe"
+    binary = tmp_path / "O'Neill" / "PortableGit" / "usr" / "bin" / "bash.exe"
     tool = BashTool(workspace_dir=str(tmp_path), runtime_env={
         "BOX_AGENT_BUNDLED_BASH": str(binary), "PATH": "",
     })
@@ -333,7 +333,8 @@ async def test_windows_existing_tool_refreshes_shell_after_host_install(tmp_path
     assert "Execute bash commands" in tool.description
     assert offered.matches_target(tool)
     await tool._create_subprocess("printf OK")
-    assert spawn.call_args.args[:2] == (str(binary), "-c")
+    assert spawn.call_args.args == ("bash.exe", "-c", "set -o pipefail\nprintf OK")
+    assert spawn.call_args.kwargs["executable"] == str(binary)
     assert str(binary.parent) in spawn.call_args.kwargs["env"]["PATH"]
     assert "new-path" in spawn.call_args.kwargs["env"]["PATH"]
 
@@ -342,6 +343,26 @@ async def test_windows_existing_tool_refreshes_shell_after_host_install(tmp_path
     assert tool.shell_name == "PowerShell"
     await tool._create_subprocess("Write-Output OK")
     assert spawn.call_args.args[0] == tool._powershell_executable
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Git for Windows integration")
+@pytest.mark.asyncio
+async def test_windows_bash_in_apostrophe_path_returns_real_output_and_exit_code(tmp_path, posix_shell):
+    import _winapi
+
+    binary = bash_tool_module.bundled_win_bash()
+    link = tmp_path / "O'Neill"
+    _winapi.CreateJunction(str(binary.parents[2]), str(link))
+    try:
+        tool = BashTool(workspace_dir=str(tmp_path), runtime_env={
+            "BOX_AGENT_BUNDLED_BASH": str(link / "usr" / "bin" / "bash.exe"),
+        })
+        failed = await tool.invoke({"command": "printf ran; exit 7", "timeout": 7})
+        assert not failed.success and failed.exit_code == 7 and failed.stdout == "ran"
+        ok = await tool.invoke({"command": "printf next", "timeout": 7})
+        assert ok.success and ok.stdout == "next"
+    finally:
+        link.rmdir()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell integration")

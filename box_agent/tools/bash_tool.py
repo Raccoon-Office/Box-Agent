@@ -1258,8 +1258,11 @@ class BashTool(Tool):
                     redact_diagnostic_text(spawn_env.get("PATH", ""))[:200],
                 )
                 guarded_command = f"set -o pipefail\n{command}"
+                # MSYS can parse an apostrophe in argv[0] as a quote and
+                # swallow -c. Keep the real executable separate from argv.
                 return await create_owned_windows_subprocess(
-                    self._bundled_win_bash, "-c", guarded_command,
+                    "bash.exe", "-c", guarded_command,
+                    executable=self._bundled_win_bash,
                     stdin=asyncio.subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     stdout=asyncio.subprocess.PIPE,
