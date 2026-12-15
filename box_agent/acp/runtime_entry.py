@@ -58,11 +58,12 @@ def main() -> None:
     if sys.argv[1:2] == [INSPECT_STANDARD_PLUGIN_ARG]:
         from box_agent.plugins.standard_package import inspect_standard_plugin
 
-        diagnostics = sys.argv[3:] == ["--with-diagnostics"]
+        cloud = sys.argv[3:] == ["--with-diagnostics", "--for-cloud"]
+        diagnostics = cloud or sys.argv[3:] == ["--with-diagnostics"]
         if len(sys.argv) < 3 or not sys.argv[2] or (len(sys.argv) > 3 and not diagnostics):
-            raise SystemExit(f"Usage: {INSPECT_STANDARD_PLUGIN_ARG} <selected-directory> [--with-diagnostics]")
+            raise SystemExit(f"Usage: {INSPECT_STANDARD_PLUGIN_ARG} <selected-directory> [--with-diagnostics [--for-cloud]]")
         try:
-            plan = inspect_standard_plugin(sys.argv[2])
+            plan = inspect_standard_plugin(sys.argv[2], for_cloud=cloud)
         except (ValueError, OSError) as exc:
             raise SystemExit(f"Invalid standard plugin: {exc}") from None
         # Legacy hosts ignore unknown fields and would report a normal installation.

@@ -1281,7 +1281,6 @@ async def test_connection_lost_before_publication_is_not_registered(
     }.items():
         monkeypatch.setattr(mcp_loader, name, value)
     monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
-    monkeypatch.setattr(mcp_loader, "_resolve_registered_sources", lambda _: {conn.name: definition})
     monkeypatch.setattr(mcp_loader, "_build_connection", lambda _: conn)
     connect = conn.connect
 
@@ -1295,7 +1294,8 @@ async def test_connection_lost_before_publication_is_not_registered(
     monkeypatch.setattr(conn, "connect", connect_then_lose_transport)
     if operation == "startup":
         config = tmp_path / "mcp.json"
-        config.write_text("{}", encoding="utf-8")
+        config.write_text(json.dumps({"mcpServers": {conn.name: definition.config}}), encoding="utf-8")
+        monkeypatch.setenv("BOX_AGENT_USER_MCP_CONFIG_PATH", str(config))
         assert await mcp_loader.load_mcp_tools_async(str(config)) == []
     else:
         assert (await mcp_loader.reconnect_mcp_server(conn.name))["success"] is False

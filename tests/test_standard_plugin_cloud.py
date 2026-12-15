@@ -1,5 +1,6 @@
 """Paired Linux cloud resources, using isolated homes and trusted stdio fixtures only."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -20,7 +21,7 @@ from box_agent.tools import mcp_loader
 from box_agent.tools.mcp_sources import configured_mcp_sources, resolve_mcp_sources
 from tests.acp_host.probe import AcpHostProbe
 from tests.test_acp_history_edit import CaptureLLM, adapter
-from tests.test_standard_plugin_mcp_reconcile import ECHO, write_servers
+from tests.test_standard_plugin_mcp_reconcile import ECHO, SERVER, pause_first_projection_read, write_servers
 
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux cloud resource layout")
@@ -295,6 +296,38 @@ async def test_bad_cloud_launch_never_runs_or_claims_package(cloud, monkeypatch,
     assert not list(home.rglob("count")) and not list(temporary.iterdir())
 
 
+@pytest.mark.parametrize("separator", [",", ";"])
+async def test_validate_complete_data_path_and_reject_ambiguous_embedded_tail(cloud, separator):
+    home, primary, user = cloud
+    source, wire = publish(cloud)
+    data = home / "standard-plugin-data/cloud-echo" / INSTALL
+    for parent in (data.parent.parent, data.parent, data):
+        parent.mkdir(mode=0o700)
+    component = f"cache{separator}v2"
+    link = data / component
+    link.symlink_to(home, target_is_directory=True)
+    path = source / "mcp.json"
+    config = json.loads(path.read_text())
+
+    def update(value):
+        config["mcpServers"]["echo"]["args"] = [value]
+        path.write_text(json.dumps(config))
+        wire[CLOUD]["digest"] = digest(source)
+        write_servers(user, {"echo": wire})
+
+    value = "${PLUGIN_DATA}/" + component + "/state"
+    update(value)
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    assert mcp_loader.get_mcp_status()[0]["state"] == "failed"
+    link.unlink()
+    update("--cache=" + value)
+    assert not (await mcp_loader.reconnect_mcp_server("echo"))["success"]
+    assert not (data / "count").exists()
+    update(value)
+    assert (await mcp_loader.reconnect_mcp_server("echo"))["success"]
+    assert (await report())["args"] == [str(link / "state")]
+
+
 async def test_data_only_unversioned_skill_and_reconnect(cloud, monkeypatch):
     home, primary, user = cloud
     source, wire = publish(cloud)
@@ -328,8 +361,135 @@ async def test_data_only_unversioned_skill_and_reconnect(cloud, monkeypatch):
     (source / "资源").write_bytes(b"tampered")
     assert not (await asyncio.wait_for(mcp_loader.reconnect_mcp_server("echo"), 10))["success"]
     assert not mcp_loader.get_mcp_tools_for_server("echo") and not Path(first["root"]).exists()
-    assert "standardCloud" not in mcp_loader.get_mcp_status()[0]
+    row, = mcp_loader.get_mcp_status()
+    assert "standardCloud" not in row and "standardPackage" not in row
+    assert row["standardCloudFailure"] == {**wire[CLOUD], "activation": ACTIVE}
     assert (Path(first["data"]) / "count").read_text() == "1"
+
+
+@pytest.mark.parametrize("operation", ["startup", "reconnect", "reconcile"])
+async def test_disconnect_supersedes_pending_user_source_read(cloud, monkeypatch, operation):
+    home, primary, user = cloud
+    if operation == "startup":
+        write_servers(primary, {"peer": SERVER})
+        request = mcp_loader.load_mcp_tools_async(str(primary))
+    else:
+        await mcp_loader.load_mcp_tools_async(str(primary))
+        request = (mcp_loader.reconnect_mcp_server("echo") if operation == "reconnect"
+                   else mcp_loader.reconcile_mcp_sources("user"))
+    publish(cloud)
+    started, release = pause_first_projection_read(user, monkeypatch)
+    pending = asyncio.create_task(request)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await mcp_loader.disconnect_mcp_server("echo"))["success"]
+    finally:
+        release.set()
+        result = await asyncio.wait_for(pending, 5)
+    if operation == "startup":
+        assert mcp_loader.get_mcp_tools_for_server("peer")
+    else:
+        assert not result["success"] and (result.get("busy") or result.get("superseded")), result
+    assert not list(home.rglob("count")) and not mcp_loader.get_mcp_tools_for_server("echo")
+
+
+async def test_stale_user_removal_cannot_retire_new_system_owner(cloud, monkeypatch):
+    _, primary, user = cloud
+    publish(cloud)
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    write_servers(user, {})
+    started, release = pause_first_projection_read(user, monkeypatch)
+    pending = asyncio.create_task(mcp_loader.reconcile_mcp_sources("user"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        write_servers(primary, {"echo": SERVER})
+        assert (await asyncio.wait_for(mcp_loader.reconnect_mcp_server("echo"), 3))["success"]
+    finally:
+        release.set()
+        result = await asyncio.wait_for(pending, 5)
+    assert result.get("busy"), result
+    row, = mcp_loader.get_mcp_status()
+    assert row["owner"] == "system" and row["state"] == "connected"
+
+
+@pytest.mark.parametrize("cold", [True, False])
+async def test_disconnect_during_snapshot_prevents_spawn(cloud, monkeypatch, cold):
+    home, primary, user = cloud
+    if not cold:
+        await mcp_loader.load_mcp_tools_async(str(primary))
+    publish(cloud)
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    original, read = os.statvfs, Path.read_text
+    workers = []
+
+    def pause(path):
+        workers.append(threading.get_ident())
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return original(path)
+
+    def observe(path, *args, **kwargs):
+        if path == user and started.is_set():
+            workers.append(threading.get_ident())
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "statvfs", pause)
+    monkeypatch.setattr(Path, "read_text", observe)
+    pending = asyncio.create_task(mcp_loader.load_mcp_tools_async(str(primary)) if cold
+                                  else mcp_loader.reconnect_mcp_server("echo"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await mcp_loader.disconnect_mcp_server("echo"))["success"]
+    finally:
+        release.set()
+        await asyncio.wait_for(pending, 5)
+    assert not list(home.rglob("count"))
+    assert mcp_loader.get_mcp_status()[0]["state"] == "disabled"
+    assert len(workers) == 2 and workers[0] == workers[1] != threading.get_ident()
+
+
+async def test_stalled_preparations_leave_prompt_executor_free_and_cleanup_after_cancel(cloud, monkeypatch):
+    home, primary, user = cloud
+    source, wire = publish(cloud)
+    temp = home.parent / "snapshots"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    config = json.loads((source / "mcp.json").read_text())
+    server = config["mcpServers"]["echo"]
+    config["mcpServers"] = {f"echo{i}": server for i in range(12)}
+    (source / "mcp.json").write_text(json.dumps(config))
+    wire[CLOUD]["digest"] = digest(source)
+    write_servers(user, dict.fromkeys(config["mcpServers"], wire))
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    started, release = asyncio.Event(), threading.Event()
+    original = os.statvfs
+    copies = []
+
+    def stall(path):
+        copies.append(path)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return original(path)
+
+    monkeypatch.setattr(os, "statvfs", stall)
+    pending = asyncio.create_task(mcp_loader.load_mcp_tools_async(str(primary)))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(asyncio.to_thread(lambda: None), 1)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, 2)
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+    for _ in range(100):
+        if not list(temp.iterdir()):
+            break
+        await asyncio.sleep(0.02)
+    assert 1 <= len(copies) <= 4 and not list(temp.iterdir())
+    assert not list(home.rglob("count"))
 
 
 async def test_stalled_volume_does_not_multiply_status_probes(cloud, monkeypatch):
