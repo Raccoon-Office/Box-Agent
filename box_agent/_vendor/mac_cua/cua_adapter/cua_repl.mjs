@@ -303,8 +303,7 @@ if (process.argv.includes('--self-test')) {
         }
         #bindTab(result) {
             if (result.notice) write(result.notice);
-            else if (result.state.mode === 'managed') writeBrowserState(result.state);
-            else write(result.state);
+            else writeBrowserState(result.state);
             return exposeBrowserMethods(new Tab(result.handle), this.#tabMethods);
         }
         async getTab(targetId) {

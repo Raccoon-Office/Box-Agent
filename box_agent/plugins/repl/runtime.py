@@ -289,6 +289,8 @@ class ReplRuntime:
                     )
             if realm.service is None:
                 realm.service = self._service(capability, mode, realm)
+            if mode and realm.service.browser is not None:
+                realm.service.browser.retain_dom_baseline(self.agent.messages)
             realm.cell = {"loop": asyncio.get_running_loop(), "contextvars": contextvars.copy_context(),
                           "context": context or ToolInvocationContext(), "cancelled": threading.Event(),
                           "deadline": time.monotonic() + timeout_ms / 1000,

@@ -31,7 +31,7 @@
       "source_sha256": "25e57e74ff2fbf094850cbc8773a56a650f05cef2a2ee7139221c9ee0187b269"
     },
     "cua_adapter/cua_repl.mjs": {
-      "sha256": "bf981154ae3c3d831bc899ad6414cec9fa94f202e31e1e0c4c73404569334a94",
+      "sha256": "9494d449284f0076aa5dcc35fb58b304a3f37cb808bd21fd788d58a19be109df",
       "source_sha256": "2b741784ffe7ec633906f6b46454273d87b578af46bb4a7d862f6829aeb2a947"
     },
     "cua_adapter/cua_service.py": {
@@ -127,6 +127,10 @@
     {
       "file": "0019-host-confined-worker-command.patch",
       "sha256": "e08aaa70e18706f01a68f88ed104458634acd868fbb3dccb58c81bd3888f9181"
+    },
+    {
+      "file": "0020-emit-user-browser-observation-text.patch",
+      "sha256": "c43266d1403160f4369f64c0643c94df47ded96df21a9d5c2e580a91c462dd09"
     }
   ],
   "source_branch": "dev/codex_v2.0",

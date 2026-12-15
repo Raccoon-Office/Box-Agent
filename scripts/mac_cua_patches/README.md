@@ -34,6 +34,8 @@ and patched SHA-256 hashes. Never edit the generated vendor files directly.
   or its legacy domain on older runtimes.
 - 0018: point browser text-entry errors to a fresh field ref and `tab.fill()`.
 - 0019: accept a host-supplied confined worker command and isolate its output descriptors.
+- 0020: emit user-browser binding snapshots as observation text, preserving the
+  full snapshot and its ID as a baseline for subsequent DOM diffs.
 
 All patches are local, not submitted upstream. On upgrade, compare contracts,
 remove patches already incorporated upstream, regenerate and run the REPL tests.
