@@ -9,7 +9,7 @@ from box_agent.agent_session import AgentSession
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.schema import Message
 from box_agent.session_log import SessionLog, SessionLogIncompatible
-from box_agent.tools.browser_intent import has_recent_successful_browser_context
+from box_agent.tools.browser_intent import BrowserToolIntentPolicy
 from box_agent.tools.file_tools import WriteTool
 
 
@@ -68,17 +68,20 @@ def test_unknown_tool_protocol_is_rejected_without_recovery(tmp_path):
         SessionLog.open(tmp_path / "logs", session_id="session", cwd=tmp_path, recover=True)
 
 
-def test_runtime_catalog_does_not_change_browser_previous_turn(tmp_path):
+def test_runtime_catalog_does_not_change_bound_browser_target():
+    binding = "dddddddd-aaaa-4444-9999-000000000001:17"
     messages = [Message(role="user", content="Look at the current browser tab"),
                 Message(role="user", source="runtime", content="Skill catalog"),
-                Message(role="tool", name="browser_get_tabs", tool_call_id="tabs", content="Success"),
+                Message(role="tool", name="user_browser_snapshot", tool_call_id="tabs", content="Success",
+                        user_browser_tab=binding),
                 Message(role="assistant", content="Here is the current tab."),
                 Message(role="user", content="Continue"),
                 Message(role="user", source="runtime", content="New catalog")]
-    # Use a real gated browser-context name from the policy.
-    from box_agent.tools.browser_intent import _BROWSER_CONTEXT_TOOLS
-    messages[2].name = sorted(_BROWSER_CONTEXT_TOOLS)[0]
-    assert has_recent_successful_browser_context(messages)
+    policy = BrowserToolIntentPolicy.for_turn(current_turn_text=None, messages=messages)
+    arguments, expected = policy.prepare_call(
+        "user_browser_snapshot", {}, {"properties": {"expected_tab": {"type": "string"}}},
+    )
+    assert arguments == {"expected_tab": binding} and expected == binding
 
 
 def test_write_tool_root_changes_do_not_mutate_its_schema(tmp_path):

@@ -165,10 +165,10 @@ async def test_without_repl_configured_browsers_remain_callable_except_for_stric
         assert (managed.calls, user.calls) == ((1, 1) if expected else (0, 0))
         if expected:
             model.found = None
-            session.agent.add_user_message("把一公里换算成米")
+            session.agent.add_user_message("请再次核对已配置的两个浏览器")
             _ = [event async for event in session.run_events()]
-            assert model.found is not None and user.name not in model.found
-            assert user.calls == 1
+            assert model.found is not None and user.name in model.found
+            assert (managed.calls, user.calls) == (2, 2)
         else:
             assert "Node" in session.agent.system_prompt and "repair" in session.agent.system_prompt
     finally:

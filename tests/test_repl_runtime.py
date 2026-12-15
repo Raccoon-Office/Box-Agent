@@ -16,6 +16,7 @@ import pytest
 from box_agent.plugins.repl.runtime import Realm, ReplRuntime
 from box_agent.plugins.repl.tools import create_tools
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
+from box_agent.tools.browser_intent import BrowserToolIntentPolicy
 from box_agent.tools.browser_runtime_scope import (
     current_browser_host_binding, set_browser_host_binding, reset_browser_host_binding,
 )
@@ -411,19 +412,18 @@ async def test_reconnected_backend_rejects_old_refs_before_click(runtime):
 
 
 @pytest.mark.asyncio
-async def test_user_backend_still_requires_current_page_intent(runtime):
+async def test_user_backend_accepts_browser_requests_without_fixed_phrase_matching(runtime):
     snapshot = RecordingTool("user_browser_snapshot", json.dumps({"ok": True, "data": {"elements": [{"ref": "snapshot:e4"}]}}))
     click = RecordingTool("user_browser_click")
     runtime.agent.tools = {t.name: t for t in (snapshot, click)}
-    denied = await js(runtime, "let b = await cua.getBrowser('user'); await b.getTab('current')", "user")
-    assert not denied.success and snapshot.calls == []
-    runtime.turn_text = "点击当前页面中的展开按钮"
-    result = await js(runtime, "let t = await b.getTab('current');", "user")
+    runtime.turn_text = "查看我的Google浏览器打开的页面"
+    result = await js(runtime, "let b = await cua.getBrowser('user'); let t = await b.getTab('current');", "user")
     assert result.success, result.error
     ref = next(iter(runtime.realms["user"].service.browser.refs))
     result = await js(runtime, f"await t.click('{ref}');", "user")
     assert result.success, result.error
     assert click.calls[0][0] == {"ref": "snapshot:e4"}
+
 
 
 @pytest.mark.asyncio
@@ -442,14 +442,14 @@ async def test_user_confirmed_url_read_returns_gateway_body_without_active_page_
     assert navigate.calls == [({"url": url}, None)]
     assert result.raw_output["operations"] == [{"tool": navigate.name, "success": True}]
     assert (await js(runtime, "nodeRepl.write(page.title)", "user")).content == body["title"]
-    denied = await js(runtime, "await b.getTab('current')", "user")
-    assert "CURRENT_PAGE_INTENT_REQUIRED" in denied.error
-    assert not snapshot.calls and not read.calls
+    observed = await js(runtime, "await b.getTab('current')", "user")
+    assert observed.success, observed.error
+    assert len(snapshot.calls) == 1 and not read.calls
 
     navigate.content = '{"ok":false,"error":"url_mismatch"}'
     mismatch = await js(runtime, f"await b.openAndRead('{url}')", "user")
     assert not mismatch.success and "url_mismatch" in mismatch.error
-    assert not snapshot.calls and not read.calls
+    assert len(snapshot.calls) == 1 and not read.calls
 
     managed = await js(runtime, "nodeRepl.write(typeof (await cua.getBrowser('managed')).openAndRead)")
     assert managed.success and managed.content.splitlines()[-1] == "undefined"
@@ -465,17 +465,28 @@ async def test_user_confirmed_url_read_returns_gateway_body_without_active_page_
 
 @pytest.mark.asyncio
 async def test_user_read_text_uses_only_the_current_page_connector(runtime):
-    snapshot = RecordingTool("user_browser_snapshot", '{"ok":true,"data":{"elements":[{"ref":"snapshot:e1"}]}}')
+    from box_agent.schema import Message
+
+    identity = "dddddddd-aaaa-4444-9999-000000000001:17"
+    snapshot = RecordingTool("user_browser_snapshot", json.dumps({
+        "ok": True, "source": "browser_connector",
+        "data": {"tabBinding": identity, "elements": [{"ref": "snapshot:e1"}]},
+    }))
     body = {"mode": "full", "url": "https://example.test/article", "title": "Article",
-            "content": "The body contains a unique phrase.", "truncated": False}
+            "content": "The body contains a unique phrase.", "truncated": False,
+            "metadata": {"tabBinding": identity}}
     envelope = {"ok": True, "source": "browser_connector", "session_id": "private",
                 "data": body}
     read = RecordingTool("user_browser_read_current_page", json.dumps(envelope))
-    read.parameters = {"type": "object", "additionalProperties": False}
+    read.parameters = {"type": "object", "properties": {"expected_tab": {"type": "string"}},
+                       "additionalProperties": False}
     click = RecordingTool("user_browser_click")
     runtime.agent.tools = {tool.name: tool for tool in (snapshot, read, click)}
     runtime.turn_text = "读一下我浏览器当前标签页的正文"
-    assert (await js(runtime, "var b = await cua.getBrowser('user'); var t = await b.getTab('current');", "user")).success
+    observed = await js(runtime, "var b = await cua.getBrowser('user'); var t = await b.getTab('current');", "user")
+    assert observed.success and observed._user_browser_tab == identity
+    runtime.agent.messages.append(Message(role="tool", name="browser_repl_js", content=observed.content,
+                                          user_browser_tab=observed._user_browser_tab))
     ref = next(iter(runtime.realms["user"].service.browser.refs))
 
     token = set_browser_host_binding("current-turn")
@@ -485,7 +496,7 @@ async def test_user_read_text_uses_only_the_current_page_connector(runtime):
         reset_browser_host_binding(token)
     assert result.success and body["content"] in result.content and body["url"] in result.content
     assert 'session_id' not in result.content
-    assert read.calls == [({}, "current-turn")]
+    assert read.calls == [({"expected_tab": identity}, "current-turn")]
     assert result.raw_output["operations"] == [{"tool": read.name, "success": True}]
     stale = await js(runtime, f"await t.click('{ref}');", "user")
     assert not stale.success and "StaleObservation" in stale.error and not click.calls
@@ -493,21 +504,26 @@ async def test_user_read_text_uses_only_the_current_page_connector(runtime):
     injected = await js(runtime, "await t.readText({url: 'https://other.test', tabId: 2});", "user")
     assert not injected.success and "InvalidArguments" in injected.error
     assert len(read.calls) == 1
-    runtime.turn_text = "写一首诗"
-    denied = await js(runtime, "await t.readText();", "user")
-    assert not denied.success and len(read.calls) == 1
+    runtime.turn_text = "把刚才的文章内容逐项对照"
+    continued = await js(runtime, "await t.readText();", "user")
+    assert continued.success and len(read.calls) == 2
 
     runtime.turn_text = "继续读当前页面"
     envelope["data"] = {"mode": "chunked", "title": "Long article", "outline": [{"heading": "First part"}],
-                        "summaryHint": "Partial material", "truncated": True}
+                        "summaryHint": "Partial material", "truncated": True,
+                        "metadata": {"tabBinding": identity}}
     read.content = json.dumps(envelope)
     partial = await js(runtime, "await t.readText();", "user")
     assert partial.success and "First part" in partial.content and "truncated: true" in partial.content
     envelope["source"] = "playwright"
     read.content = json.dumps(envelope)
     wrong_source = await js(runtime, "await t.readText();", "user")
-    assert not wrong_source.success and "InvalidPageText" in wrong_source.error
-    read.content = '{"ok":false,"error":"extension_not_connected","retryable":true}'
+    assert not wrong_source.success and "BROWSER_TARGET_MISMATCH" in wrong_source.error
+
+    async def unavailable(**arguments):
+        return ToolResult(success=False, error="extension_not_connected")
+
+    read.execute = unavailable
     disconnected = await js(runtime, "await t.readText();", "user")
     assert not disconnected.success and "extension_not_connected" in disconnected.error
 
@@ -1161,6 +1177,9 @@ async def test_interrupted_browser_backend_releases_operation_lock(runtime, canc
         "cancelled": asyncio.Event(),
         "context": ToolInvocationContext(),
         "receipts": [],
+        "browser_policy": BrowserToolIntentPolicy.for_turn(
+            current_turn_text=runtime.turn_text, messages=runtime.agent.messages,
+        ),
     })
     deadline = time.monotonic() + (5 if cancel_externally else 0.1)
     call = runtime._invoke(realm, tool.name, {}, deadline, None)

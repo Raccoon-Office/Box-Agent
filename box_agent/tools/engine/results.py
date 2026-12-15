@@ -25,6 +25,7 @@ from ...tool_result_storage import (
     is_persisted_output,
 )
 from ..base import Tool, ToolResult
+from ..browser_intent import commit_browser_target
 from ..browser_result_adapter import _playwright_model_content, _trace_safe_tool_raw_output
 from ..file_result_adapter import (
     _context_resource_history_decision,
@@ -307,6 +308,7 @@ def process_tool_result(
         pipeline_input.messages.append(tool_message)
     else:
         pipeline_input.commit_result(tool_message, result_event, pipeline_input.step)
+    commit_browser_target(tool_message, result_event.success)
     if pipeline_input.correction_observer is not None:
         try:
             correction_notice = pipeline_input.correction_observer(

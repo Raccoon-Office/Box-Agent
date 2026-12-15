@@ -37,6 +37,18 @@ def test_browser_guides_scope_click_options_and_redirect_recovery_to_their_modes
     assert "button: 'right'" not in user
 
 
+def test_current_tab_guidance_distinguishes_managed_and_user_browsers():
+    managed = manual("browser", "managed")
+    user = manual("browser", "user")
+    skill = (SKILLS_ROOT / "browser-use/SKILL.md").read_text(encoding="utf-8")
+    assert "follows the active page" in managed
+    for guide in (user, skill):
+        assert "follows the active page" not in guide
+        assert "let the user switch tabs" not in guide
+        assert "return to the original tab" in guide
+        assert "open the requested URL in a new tab" in guide
+
+
 def test_browser_use_skill_is_packaged_as_builtin() -> None:
     manifest = json.loads((SKILLS_ROOT / "_manifest.json").read_text(encoding="utf-8"))
     entries = {item["name"]: item for item in manifest["skills"]}
@@ -101,7 +113,10 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
     assert "browser_repl_js" in rendered.system_prompt
     assert "explicitly delegate available `managed_browser_*` tools" in rendered.system_prompt
     assert "User-browser tools, native CUA and both REPL interfaces stay" in rendered.system_prompt
-    assert "user_browser_" not in rendered.system_prompt
+    assert 'tool_search({"server_name":"browser-gateway"})' in rendered.system_prompt
+    assert 'tool_search({"server_name":"playwright"})' in rendered.system_prompt
+    assert "page_target" not in rendered.system_prompt
+    assert "return to the original tab" in rendered.system_prompt
     assert "managed browser automation" in rendered.system_prompt
     assert "visible real browser" in rendered.system_prompt
     assert 'mcp_config(action="set_browser_mode", mode="headed")' in rendered.system_prompt
@@ -124,7 +139,7 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
     assert "submitting retain their confirmation requirements" in rendered.system_prompt
     assert "Browser checks do not require desktop control" in rendered.system_prompt
     assert "use the managed browser unless the user specifies another browser" in rendered.system_prompt
-    assert "`playwright` (managed) or `browser-gateway` (user)" in rendered.system_prompt
+    assert "MCP server names, not connector IDs" in rendered.system_prompt
     assert "Browser REPL requires repair" in rendered.system_prompt
     assert "Obtain consent before using the real browser" not in rendered.system_prompt
     assert "Ask for affirmative consent" not in rendered.system_prompt

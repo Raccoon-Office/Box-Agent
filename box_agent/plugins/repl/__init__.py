@@ -59,9 +59,6 @@ class RunBinding:
     def __init__(self, run):
         self.run = run
         self.runtimes = []
-        self._agent = None
-        self._original_run_events = None
-        self._had_run_events = False
 
     def install_agent(self, agent):
         from .tools import ReplTool
@@ -82,56 +79,11 @@ class RunBinding:
         search = agent.tools.get("tool_search")
         if search is not None:
             search.model_tool_filter = allowed
-        # Bind at the run boundary, not on shared MCPTool instances. New tasks
-        # inherit the policy without leaking it into another session or turn.
-        if self._agent is None and callable(getattr(agent, "run_events", None)):
-            from box_agent.tools.browser_intent import BrowserToolIntentPolicy
-            original = agent.run_events
-            self._had_run_events = "run_events" in vars(agent)
-            self._original_run_events = vars(agent).get("run_events")
-            self._agent = agent
-
-            def bound_run_events(*args, **kwargs):
-                policy = BrowserToolIntentPolicy.for_turn(
-                    current_turn_text=self.run.options.current_turn_text, messages=agent.messages,
-                )
-                return _BrowserIntentEvents(original(*args, **kwargs), policy)
-
-            agent.run_events = bound_run_events
-
     def close(self):
-        if self._agent is not None:
-            if self._had_run_events:
-                self._agent.run_events = self._original_run_events
-            else:
-                del self._agent.run_events
-            self._agent = None
         for runtime in self.runtimes:
             runtime.agent = None
             runtime.turn_text = None
         self.runtimes.clear()
-
-
-class _BrowserIntentEvents:
-    """Bind per pull so anext and aclose can safely run in different tasks."""
-
-    def __init__(self, events, policy):
-        self.events = events.__aiter__()
-        self.policy = policy
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        from box_agent.tools.browser_intent import bind_browser_intent
-        with bind_browser_intent(self.policy):
-            return await self.events.__anext__()
-
-    async def aclose(self):
-        from box_agent.tools.browser_intent import bind_browser_intent
-        if close := getattr(self.events, "aclose", None):
-            with bind_browser_intent(self.policy):
-                await close()
 
 
 def plugin_descriptors():

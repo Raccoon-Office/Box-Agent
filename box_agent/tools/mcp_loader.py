@@ -1219,21 +1219,29 @@ class MCPTool(Tool):
         context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         if self._server_name == "browser-gateway":
-            from .browser_intent import current_browser_intent, user_tab_receipt
+            from .browser_intent import BrowserToolIntentPolicy, current_browser_intent
 
-            policy = current_browser_intent()
-            expected_tab = None
+            policy = current_browser_intent() or BrowserToolIntentPolicy.for_turn(
+                current_turn_text=None, messages=[],
+            )
+            if self.name.startswith("user_browser_"):
+                await policy.load_target()
             try:
-                if policy is not None:
-                    arguments, expected_tab = policy.prepare_call(self.name, arguments, self.parameters)
+                arguments, expected_tab = policy.prepare_call(self.name, arguments, self.parameters)
             except ValueError as exc:
                 result = ToolResult(success=False, error=str(exc))
                 result._invocation_rejected = True
                 return result
             result = await super().invoke(arguments, context=context)
+            if not result.success and result.error == "tab_mismatch":
+                # Model history and the REPL consume error, not the Gateway's full response.
+                result.error = (
+                    "tab_mismatch: Return to the previously selected tab if available. "
+                    "Do not replay input automatically."
+                )
             if result.success and not result.permission_request:
                 try:
-                    user_tab_receipt(result, self.name, expected_tab)
+                    policy.record_result(result, self.name, arguments, expected_tab)
                 except ValueError as exc:
                     return ToolResult(success=False, error=str(exc))
             return result

@@ -9,6 +9,7 @@ from box_agent.plugins.repl import RunBinding
 from box_agent.plugins.repl.runtime import ReplRuntime, Realm
 from box_agent.plugins.repl.tools import create_tools
 from box_agent.schema import FunctionCall, Message, ToolCall
+from box_agent.tools.browser_intent import BrowserToolIntentPolicy
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
@@ -117,22 +118,26 @@ async def test_previous_refs_and_direct_readiness_are_rejected_after_repl_bindin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deferred", [True, False])
-async def test_hidden_browser_is_callable_internally_with_existing_policy(tmp_path, deferred):
+async def test_browser_is_callable_internally_without_sentence_matching(tmp_path, deferred):
     import threading
     import time
     from box_agent.tools.base import ToolInvocationContext
     _, _, _, gui, runtime, agent, engine, binding = setup(tmp_path, deferred=deferred)
     binding.install_agent(agent)
     engine.prepare_tools()
-    realm = Realm(cell={"cancelled": threading.Event(), "context": ToolInvocationContext(), "receipts": []})
+    realm = Realm(cell={
+        "cancelled": threading.Event(), "context": ToolInvocationContext(), "receipts": [],
+        "browser_policy": BrowserToolIntentPolicy.for_turn(
+            current_turn_text=runtime.turn_text, messages=agent.messages,
+        ),
+    })
     result, _ = await runtime._invoke(realm, gui[0].name, {}, time.monotonic() + 10, None)
     assert result.success and gui[0].calls == 1
     result, _ = await runtime._invoke(realm, gui[1].name, {}, time.monotonic() + 10, None)
     assert result.success and gui[1].calls == 1
-    runtime.turn_text = "写一首诗"
-    with pytest.raises(ValueError):
-        await runtime._invoke(realm, gui[1].name, {}, time.monotonic() + 10, None)
-    assert gui[1].calls == 1
+    runtime.turn_text = "查看我的Google浏览器打开的页面"
+    result, _ = await runtime._invoke(realm, gui[1].name, {}, time.monotonic() + 10, None)
+    assert result.success and gui[1].calls == 2
 
 
 @pytest.mark.asyncio

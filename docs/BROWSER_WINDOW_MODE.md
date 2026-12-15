@@ -14,19 +14,62 @@ REPL can set `BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL=1` to require repair
 if Node or the required worker sandbox is unavailable. A browser action error
 does not change the session's entrypoint.
 
-Across both browser interfaces, a current-page user-browser follow-up such as “继续” uses the tab identity returned by a
-successful connector operation in the immediately preceding turn. The extension
-checks the active tab before reading or acting. Switching to another tab, even
-one with the same URL, requires returning to the original tab or explicitly
-asking to use the current page. Older connectors can still handle explicit
-current-page requests but cannot authorize an implicit continuation.
+The main model selects the browser from the latest user request, the shared
+Web Access Routing policy and the task's existing target. Tool visibility is
+not a natural-language classifier: ordinary questions, negated requests and
+quoted examples do not call for reading an active tab. The browser-use Skill
+covers execution after that choice; no separate intent model is called.
+
+When no Browser REPL is available, discover the selected backend with
+`tool_search({"server_name":"browser-gateway"})` for the user browser, or
+`tool_search({"server_name":"playwright"})` for the managed browser. These are
+server names, not connector IDs. An empty keyword search does not establish
+unavailability. Do not bypass connection failures or denials through a different
+browser, native desktop control or shell automation.
+
+The first current-page operation may observe the active user-browser tab.
+Both browser interfaces then require the session's connector-attested tab,
+regardless of follow-up wording. The model cannot replace it by selecting
+the active page. A different active tab fails only the affected operation
+and leaves the binding intact. The user can return to the original tab. An explicit
+URL can still open a new target. A successful page operation without a tab
+identity leaves the target unknown, so later current-page requests fail
+without reading whichever tab happens to be active.
+
+The session keeps the user-browser target in memory. The first operation
+in each turn uses that state directly, even after context compaction. The
+native store updates it as tool results are recorded and rebuilds it while
+opening the session or applying a history revision. Clearing history clears
+the target. There is no separate state file or per-turn history lookup.
+
+Only a connector receipt supplies a tab identity. For older nested calls, the
+dispatched action distinguishes a cached section from a live read even if
+the result was moved to a file. A section can supply a fallback only when no
+live operation has been recorded. A completed page operation without an
+identity leaves the target unknown. Failed calls and managed-browser work
+leave the target unchanged.
+
+If the process stops after dispatching a live user-page operation or a user-mode
+REPL cell and no result was recorded, recovery marks the target unknown.
+This also applies to operations routed through `call_tool`. Undispatched calls
+and cached section reads preserve the previous target.
+
+Cancelled REPL calls retain receipts for completed page operations through the
+normal tool-result history, including when worker cleanup outlasts the cancellation
+grace period. The call remains cancelled; late cleanup cannot change its saved
+receipt or authorize replaying an unfinished action.
+This scope is installed by the public runtime composition boundary,
+including direct Agent.run_events() without the REPL plugin. A successful URL
+open invalidates the session's existing user Tab handles and refs, even when
+direct tools open multiple URLs before the REPL runs again. Acquire a new Tab
+before reading or acting on it.
 This requires the matching Gateway, Electron daemon and extension protocol:
 the daemon creates an opaque connection/tab binding, and the extension checks
 the active Chrome tab ID before scripting. Extension reconnection invalidates
 old bindings. Page metadata cannot supply that identity. Long-read results keep
-their Gateway `session_id` for `browser_read_section`. Cached sections retain the
-attested identity of the page they came from, so a section-only turn can continue
-that binding. This does not claim that the cached page is still active. URL-based
+their Gateway `session_id` for `browser_read_section`. A cached section may
+identify its source tab but cannot replace a different session target or
+restore a missing identity after a page operation. URL-based
 reads/open operations do not require a previous-page binding. `session_call`
 declares and receives `expected_tab` inside `args`, alongside its read parameters.
 Connection loss or replacement after dispatch reports `connector_interrupted`
@@ -38,6 +81,8 @@ cancellation. A shared-context MCP tool is rejected for delegation before any
 browser work; the parent can still use it. User-browser tools, native CUA and both mutable REPL interfaces
 remain parent-only. No browser tools are delegated by default.
 
+In managed mode, `getTab('current')` follows the active Playwright page.
+For work that must stay on one page, bind its ID from `listTabs()` instead.
 The paired desktop MCP adapter attaches a host-owned context and Page identity
 to each managed tab. Fixed REPL handles carry that identity through selection
 and every read/input call. The adapter checks the actual captured Playwright Tab
@@ -66,8 +111,8 @@ or fixed App tools. `ensure_cua_ready` remains available without a native REPL
 to prepare the selected interface. Native desktop tools remain parent-only.
 
 Deploy the matching desktop client, extension and bundled MCP adapter before
-Box-Agent. Older connectors support explicit current-page requests but cannot
-attest implicit continuations; stock managed MCP cannot attest fixed handles.
+Box-Agent. Older connectors support the first current-page request but cannot
+attest subsequent bound reads; stock managed MCP cannot attest fixed handles.
 Source tests and component builds alone do not verify an installed host or GUI.
 
 `mcp_config(action="inspect_browser")` reports the connected runtime's current
