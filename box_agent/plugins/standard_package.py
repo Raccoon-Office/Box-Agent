@@ -11,7 +11,7 @@ import stat
 
 import yaml
 
-from .standard_formats import MCP_SCHEMA, Dialect, adapt_server, component_warnings, native_manifest
+from .standard_formats import LEGACY, NATIVE, PackageFormat, native_version_metadata, select_manifest, validate_native_skill
 
 
 STANDARD_TOOL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}")
@@ -58,11 +58,19 @@ class _MetadataReader:
             text = original.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         else:
             text = path.read_text(encoding="utf-8")
-        # Fingerprint only metadata already read, never scripts or absolute paths.
+        self._record(text)
+        return text
+
+    def _record(self, text: str) -> None:
         data = text.encode("utf-8")
         self.digest.update(len(data).to_bytes(8, "big"))
         self.digest.update(data)
-        return text
+
+    def start_native_version(self, manifest: dict) -> None:
+        # Only the manifest has been read. Replace its raw contribution, not the
+        # byte budget or the host's independent whole-tree authorization digest.
+        self.digest = hashlib.sha256()
+        self._record(json.dumps(native_version_metadata(manifest), sort_keys=True))
 
     def read_json(self, path: Path) -> dict:
         try:
@@ -142,21 +150,18 @@ def _skill_name(text: str, *, native_directory: str | None = None) -> str:
     if not isinstance(description, str) or not description.strip():
         raise ValueError("Invalid SKILL.md frontmatter")
     name = _identifier(metadata.get("name"), "Skill name")
-    if native_directory is not None and (
-        name != native_directory or len(name) > 64 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
-        or len(description) > 1024
-    ):
-        raise ValueError("Invalid Agent Skill metadata")
+    if native_directory is not None:
+        validate_native_skill(metadata, native_directory)
     return name
 
 
 def _skills(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
-            dialect: Dialect, warnings: set[str]) -> list[dict]:
+            dialect: PackageFormat, warnings: set[str]) -> list[dict]:
     prefix = _relative(manifest.get("skills", "skills")).as_posix()
     collection = entries.get(prefix)
     if not collection or not collection.is_dir():
         if "skills" in manifest or collection:
-            if dialect == "legacy":
+            if dialect is LEGACY:
                 raise ValueError("Missing skills directory")
             warnings.add("INVALID_SKILL")
         return []
@@ -164,15 +169,15 @@ def _skills(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
     for relative, path in sorted(entries.items()):
         if not relative.startswith(prefix + "/") or path.name.casefold() != "skill.md":
             continue
-        if dialect == "native" and relative.count("/") != 2:
+        if dialect is NATIVE and relative.count("/") != 2:
             continue  # Only skills/<name>/SKILL.md, not nested assets or examples.
         try:
             if path.name != "SKILL.md":
                 raise ValueError("Skill filename must be SKILL.md on every target")
-            directory = path.parent.name if dialect == "native" else None
+            directory = path.parent.name if dialect is NATIVE else None
             name = _skill_name(reader.read_text(path), native_directory=directory)
         except (ValueError, OSError):
-            if dialect == "legacy":
+            if dialect is LEGACY:
                 raise
             warnings.add("INVALID_SKILL")
             continue
@@ -182,8 +187,7 @@ def _skills(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
     return sorted(skills.values(), key=lambda s: s["name"])
 
 
-def _slots(value: object, *, entries: dict[str, Path] | None = None,
-           owned: set[str] | None = None) -> list[dict]:
+def _slots(value: object, *, entries: dict[str, Path] | None = None) -> list[dict]:
     if not isinstance(value, list) or len(value) > 32:
         raise ValueError("Expected a bounded list of slots")
     slots = []
@@ -195,7 +199,7 @@ def _slots(value: object, *, entries: dict[str, Path] | None = None,
         if kind == "composer_toggle":
             field = "skill"
             target = _identifier(slot.get(field), "slot Skill")
-            if len(target) > 128 or (owned is not None and target not in owned):
+            if len(target) > 128:
                 raise ValueError("Invalid composer slot Skill")
         elif kind == "aux_pane":
             field = "tool"
@@ -291,42 +295,18 @@ def _validate_server(entries: dict[str, Path], name: str, definition: object, *,
         _mcp_value(entries, value)
 
 
-def _server_map(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
-                dialect: Dialect, warnings: set[str]) -> dict:
-    if dialect == "native":
-        if "mcp.json" not in entries:
-            return {}
-        config = reader.read_json(entries["mcp.json"])
-        if config.keys() != {"$schema", "mcpServers"} or config["$schema"] != MCP_SCHEMA:
-            raise ValueError("Invalid Agent Plugins MCP config")
-        servers = config["mcpServers"]
-    elif "mcpServers" in manifest:
-        servers = manifest["mcpServers"]
-        if isinstance(servers, str):
-            relative = _relative(servers)
-            if relative.name.casefold() == ".app.json":
-                warnings.add("PLATFORM_REQUIRED")
-                return {}
-            path = entries.get(relative.as_posix())
-            if path is None:
-                raise ValueError("Missing declared MCP config")
-            servers = reader.read_json(path).get("mcpServers")
-    else:
-        configs = [entries[k] for k in (".mcp.json", "mcp_config.json") if k in entries]
-        if len(configs) > 1:
-            raise ValueError("Ambiguous default MCP config")
-        servers = reader.read_json(configs[0]).get("mcpServers") if configs else {}
-    if not isinstance(servers, dict):
-        raise ValueError("Expected an mcpServers object")
-    return servers
-
-
 def _servers(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
-             dialect: Dialect, warnings: set[str]) -> dict:
+             dialect: PackageFormat, warnings: set[str]) -> dict:
+    def read_config(source: str) -> dict:
+        path = entries.get(_relative(source).as_posix())
+        if path is None:
+            raise ValueError("Missing declared MCP config")
+        return reader.read_json(path)
+
     try:
-        servers = _server_map(entries, manifest, reader, dialect, warnings)
+        servers = dialect.server_map(manifest, entries.keys(), read_config, warnings)
     except (ValueError, OSError):
-        if dialect == "legacy":
+        if dialect is LEGACY:
             raise
         warnings.add("INVALID_MCP")
         return {}
@@ -337,13 +317,12 @@ def _servers(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
             _identifier(name, "MCP server name")
             if counts[name.casefold()] > 1:
                 raise ValueError("Duplicate MCP server")
-            if dialect != "legacy":
-                definition = adapt_server(definition, dialect, warnings)
-                if definition is None:
-                    continue
-            _validate_server(entries, name, definition, native=dialect == "native")
+            definition = dialect.adapt_server(definition, warnings)
+            if definition is None:
+                continue
+            _validate_server(entries, name, definition, native=dialect is NATIVE)
         except (ValueError, OSError):
-            if dialect == "legacy":
+            if dialect is LEGACY:
                 raise
             warnings.add("INVALID_MCP")
             continue
@@ -351,24 +330,43 @@ def _servers(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
     return result
 
 
-def _manifest(entries: dict[str, Path], reader: _MetadataReader) -> tuple[dict, Dialect]:
-    # A root schema is authoritative even if a compatibility manifest is also present.
-    claude = ".claude-plugin/plugin.json"
-    codex = ".codex-plugin/plugin.json"
-    if "plugin.json" in entries:
-        manifest = reader.read_json(entries["plugin.json"])
-        if "$schema" in manifest:
-            return manifest, "native"
-        if claude in entries:
-            raise ValueError("Ambiguous legacy plugin manifest")
-        return manifest, "legacy"
-    if codex not in entries and claude not in entries:
-        raise ValueError("Missing plugin manifest")
-    manifest = reader.read_json(entries[codex if codex in entries else claude])
-    schema = manifest.get("$schema")
-    if isinstance(schema, str) and schema.startswith("https://agent-plugins.org/"):
-        raise ValueError("Agent Plugins requires a root manifest")
-    return manifest, "codex" if codex in entries else "claude"
+def _apply_product_extension(plan: dict, entries: dict[str, Path], manifest: dict, dialect: PackageFormat,
+                             warnings: set[str], *, for_cloud: bool) -> None:
+    """Resolve product declarations against surviving resources, never discover more."""
+    extensions = manifest.get("extensions")
+    raccoon = extensions.get("com.raccoon", {}) if isinstance(extensions, dict) else {}
+    if not isinstance(raccoon, dict):
+        raise ValueError("Expected a com.raccoon extension object")
+
+    # Previous hosts used a top-level admission veto. Keep it for old formats and
+    # cloud admission/reinspection only; it is not a native discovery rule.
+    requirements = [raccoon]
+    if dialect is not NATIVE or (for_cloud and manifest.get("requiredCapabilities", []) != []):
+        requirements.append(manifest)
+    for declaration in requirements:
+        if "requiredCapabilities" not in declaration:
+            continue
+        required = declaration["requiredCapabilities"]
+        if not isinstance(required, list) or not all(isinstance(c, str) and c.strip() for c in required):
+            raise ValueError("Expected a list of required capability names")
+        plan.setdefault("requiredCapabilities", []).extend(required)
+
+    if "slots" not in raccoon:
+        return
+    slots = _slots(raccoon["slots"], entries=entries)
+    owned = {s["name"] for s in plan["skills"]}
+    if dialect is LEGACY:
+        if any(s["type"] == "composer_toggle" and s["skill"] not in owned for s in slots):
+            raise ValueError("Invalid composer slot Skill")
+    else:
+        slots = [s for s in slots if (s["type"] == "composer_toggle" and s["skill"] in owned)
+                 or (s["type"] == "aux_pane" and plan["mcpServers"])]
+        if len(slots) != len(raccoon["slots"]):
+            warnings.add("UNSUPPORTED_COMPONENTS")
+    if slots:
+        if max(len(plan["id"]), len(plan["version"])) > 128:
+            raise ValueError("Invalid projected package identity")
+        plan["slots"] = slots
 
 
 def inspect_standard_plugin(directory: str | Path, *, cloud_activation: str | None = None,
@@ -381,28 +379,24 @@ def inspect_standard_plugin(directory: str | Path, *, cloud_activation: str | No
         if _is_link(info) or not stat.S_ISDIR(info.st_mode):
             raise ValueError("Select a package directory, not a file or link")
         entries = _package_entries(root)
-        manifest, dialect = _manifest(entries, reader)
+        raw, dialect = select_manifest(entries.keys(), lambda key: reader.read_json(entries[key]))
     except OSError:
         raise ValueError("Cannot read package directory or manifest") from None
-    warnings = component_warnings(manifest, set(entries), dialect)
-    if dialect == "native":
-        # Native local previews ignore non-schema fields. Cloud admission and launch
-        # must instead pass requirements through the common validation below.
-        required = manifest.get("requiredCapabilities", [])
-        manifest = native_manifest(manifest, warnings)
-        if for_cloud and required != []:
-            manifest["requiredCapabilities"] = required
+    warnings: set[str] = set()
+    manifest = dialect.manifest(raw, entries.keys(), warnings)
     name = _identifier(manifest.get("name"), "manifest name")
     if manifest.get("id", name) != name:
         raise ValueError("Ambiguous manifest id/name")
     version = manifest.get("version")
-    if dialect == "legacy" or "version" in manifest:
+    if dialect is NATIVE and "version" not in manifest:
+        reader.start_native_version(raw)
+    if dialect is LEGACY or "version" in manifest:
         try:
             _identifier(version, "version")
-            if dialect == "native" and len(version) > 128:
+            if dialect is NATIVE and len(version) > 128:
                 raise ValueError("Invalid projected package identity")
         except ValueError:
-            if dialect != "native" or not isinstance(version, str):
+            if dialect is not NATIVE or not isinstance(version, str):
                 raise
             # Native versions are arbitrary strings; only the host identity must be portable.
             data = b"agent-plugins:version\0" + version.encode("utf-8", "surrogatepass")
@@ -413,25 +407,7 @@ def inspect_standard_plugin(directory: str | Path, *, cloud_activation: str | No
         "id": name, "version": version or "unversioned-" + reader.digest.hexdigest(),
         "skills": skills, "mcpServers": servers,
     }
-    extensions = manifest.get("extensions")
-    raccoon = extensions.get("com.raccoon") if isinstance(extensions, dict) else None
-    if isinstance(extensions, dict) and "com.raccoon" in extensions and not isinstance(raccoon, dict):
-        raise ValueError("Expected a com.raccoon extension object")
-    if isinstance(raccoon, dict) and "slots" in raccoon:
-        slots = _slots(raccoon["slots"], entries=entries, owned={s["name"] for s in plan["skills"]})
-        if dialect == "native" and not servers:
-            slots = [slot for slot in slots if slot["type"] != "aux_pane"]
-        if dialect != "legacy" and len(slots) != len(raccoon["slots"]):
-            warnings.add("UNSUPPORTED_COMPONENTS")
-        if slots:
-            if max(len(name), len(plan["version"])) > 128:
-                raise ValueError("Invalid projected package identity")
-            plan["slots"] = slots
-    if "requiredCapabilities" in manifest:
-        required = manifest["requiredCapabilities"]
-        if not isinstance(required, list) or not all(isinstance(c, str) and c.strip() for c in required):
-            raise ValueError("Expected a list of required capability names")
-        plan["requiredCapabilities"] = required
+    _apply_product_extension(plan, entries, raw, dialect, warnings, for_cloud=for_cloud)
     if warnings:
         plan["warnings"] = sorted(warnings)
     return plan
