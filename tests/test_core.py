@@ -7833,7 +7833,7 @@ async def test_parallel_two_tools_artifacts_no_duplicates(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_conflicting_chunk_blocks_only_same_batch_tail_for_that_file(tmp_path):
+async def test_conflicting_chunk_requires_original_replay_before_later_tail(tmp_path):
     def write(call_id, index, content, final, path="a.txt"):
         return ToolCall(id=call_id, type="function", function=FunctionCall(
             name="write_file", arguments={
@@ -7845,21 +7845,27 @@ async def test_conflicting_chunk_blocks_only_same_batch_tail_for_that_file(tmp_p
         LLMResponse(content="", finish_reason="tool", tool_calls=[write("start", 0, "first-", False)]),
         LLMResponse(content="", finish_reason="tool", tool_calls=[
             write("conflict", 0, "different-", False),
+            write("premature", 0, "first-", False),
             write("stale", 1, "wrong-tail", True),
             write("independent", 0, "other", True, "b.txt"),
         ]),
+        LLMResponse(content="", finish_reason="tool", tool_calls=[write("later", 1, "wrong-tail", True)]),
+        LLMResponse(content="", finish_reason="tool", tool_calls=[write("confirm", 0, "first-", False)]),
         LLMResponse(content="", finish_reason="tool", tool_calls=[write("retry", 1, "last", True)]),
         LLMResponse(content="done", finish_reason="stop"),
     ])
     msgs = _msgs()
     events = await collect(run_agent_loop(
         llm=llm, messages=msgs, tools={"write_file": WriteTool(workspace_dir=str(tmp_path))},
-        max_steps=5, workspace_dir=str(tmp_path),
+        max_steps=8, workspace_dir=str(tmp_path),
     ))
     results = [event for event in events if isinstance(event, ToolCallResult)]
-    assert [result.success for result in results] == [True, False, False, True, True]
-    assert results[2].raw_output["next_chunk_index"] == 1
+    assert [result.success for result in results] == [True, False, False, False, True, False, True, True]
+    for index in (2, 3, 5):
+        assert results[index].raw_output["replay_chunk_index"] == 0
+        assert results[index].raw_output["next_chunk_index"] == 1
+    assert results[6].raw_output["duplicate"]
     assert any(m.role == "tool" and "WRITE_FILE_CHUNK_CONFLICT" in m.content
-               and "chunk_index=1" in m.content for m in msgs)
+               and "chunk_index=0" in m.content and "replay" in m.content.lower() for m in msgs)
     assert (tmp_path / "a.txt").read_text() == "first-last"
     assert (tmp_path / "b.txt").read_text() == "other"

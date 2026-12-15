@@ -93,7 +93,11 @@ async def test_uncommitted_write_can_be_abandoned_without_deleting_target(tmp_pa
     assert rejected.raw_output["transaction_state"] == ("discarded" if damaged else "active")
     issue, = await checks.check()
     assert issue.code == "WRITE_FILE_UNCOMMITTED"
-    assert f"continue with chunk_index={0 if damaged else 1}" in issue.message
+    if damaged:
+        assert "continue with chunk_index=0" in issue.message
+    else:
+        assert "replay" in issue.message.lower() and "chunk_index=0" in issue.message
+        assert "cancel=true" in issue.message
 
     cancelled = await tool.invoke(
         {"path": "build.js", "content": "", "cancel": True}, context=context,
