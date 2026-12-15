@@ -81,3 +81,37 @@ def test_preview_rejects_symlinks_outside_project(tmp_path):
         pytest.skip('directory symlinks unavailable')
     draw(root, 'link/escape', '--frames', '0', success=False)
     assert not (tmp_path / 'escape').exists()
+
+
+def test_syntax_error_names_the_script_line(tmp_path):
+    project(tmp_path)
+    (tmp_path / 'scene.js').write_text("({canvas}) => {\n  return t => {\n  }\n  else {}\n}\n")
+    result = draw(tmp_path, 'checks/bad', '--frames', '0', success=False)
+    assert 'SyntaxError' in result.stderr and 'scene.js 第 4 行' in result.stderr
+
+
+def test_slide_template_moves_each_page_and_blends_the_transition(tmp_path):
+    template = DRAW.parents[1] / 'assets/slides.js'
+    (tmp_path / 'scene.js').write_text(template.read_text(encoding='utf-8'), encoding='utf-8')
+    Image.new('RGB', (320, 180), (220, 30, 30)).save(tmp_path / 'red.png')
+    slides = ('[{"image":"red","title":"甲"},'
+              '{"event":"next","colors":["#1e3cdc","#1e3cdc"],"glyph":"乙","transition":"wipe"}]')
+    shot = ('{"script":"scene.js","width":160,"height":90,"duration":2,"fps":12,"images":{"red":"red.png"},'
+            '"events":[{"id":"next","time":1}],"options":{"fade":0.5,"particles":"none","thread":false,'
+            '"slides":' + slides + '}}')
+    (tmp_path / 'shot.json').write_text(shot, encoding='utf-8')
+    draw(tmp_path, 'checks/a', '--frames', '4', '6', '12', '18')
+
+    def colour(frame):
+        with Image.open(tmp_path / f'checks/a/frame-{frame:05}.png') as image:
+            return image.convert('RGB').resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+
+    first, later, middle, second = map(colour, (4, 6, 12, 18))
+    assert first[0] > 2 * first[2] and second[2] > 2 * second[0]
+    # The first page keeps moving instead of holding a still frame.
+    with Image.open(tmp_path / 'checks/a/frame-00004.png') as a, Image.open(tmp_path / 'checks/a/frame-00006.png') as b:
+        assert a.tobytes() != b.tobytes()
+    assert middle not in (later, second)
+    (tmp_path / 'shot.json').write_text(shot.replace('"image":"red"', '"image":"blue"'), encoding='utf-8')
+    result = draw(tmp_path, 'checks/b', '--frames', '0', success=False)
+    assert 'blue' in result.stderr

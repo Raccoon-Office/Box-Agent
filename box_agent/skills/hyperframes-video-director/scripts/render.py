@@ -241,7 +241,8 @@ missing evidence or changed content. Audio alignment does not verify visual cues
         env.setdefault("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", browser)
     inputs = [str(video)] if args.scene else [str(source), "--video", str(video)]
     result = subprocess.run([
-        sys.executable, str(checker), *inputs, "--contact", str(args.contact),
+        # Absolute paths let the caller open the sheet without guessing the base directory.
+        sys.executable, str(checker), *inputs, "--contact", str(args.contact.resolve()),
         "--fps", str(args.fps), *checks,
     ], env=env, stdout=subprocess.PIPE if args.report else None)
     if args.report:
@@ -254,6 +255,7 @@ missing evidence or changed content. Audio alignment does not verify visual cues
                 report.write(result.stdout)
         except (ValueError, OSError) as exc:
             parser.error(f"Cannot save checker report: {exc}")
+    print(f"成片 {video}\n拼图 {args.contact.resolve()}", file=sys.stderr, flush=True)
     return result.returncode
 
 

@@ -23,7 +23,7 @@ from three import open_browser
 
 HTML = '<meta charset="utf-8"><link rel="icon" href="data:,"><canvas></canvas>'
 POLICY = "default-src 'none'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'"
-BOOT = """async ({width, height, fps, duration, options, events, urls}) => {
+BOOT = """async ({width, height, fps, duration, options, events, urls, script}) => {
   const canvas = document.querySelector('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -43,7 +43,21 @@ BOOT = """async ({width, height, fps, duration, options, events, urls}) => {
     if (!found) throw Error('events 中没有 ' + id);
     return found.time;
   };
-  const init = (await import('/scene.js')).default;
+  let init;
+  try { init = (await import('/scene.js')).default; }
+  catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    // A dynamic import hides the position. Parse once more as a script tag to find it.
+    const line = await new Promise(done => {
+      addEventListener('error', e => done(e.lineno), {once: true});
+      const tag = document.createElement('script');
+      tag.type = 'module';
+      tag.src = '/scene.js?syntax';
+      tag.onload = tag.onerror = () => done(0);
+      document.head.append(tag);
+    });
+    throw SyntaxError(err.message + (line ? `，位于 ${script} 第 ${line} 行` : ''));
+  }
   if (typeof init !== 'function') throw Error('脚本应为单个初始化函数表达式');
   const draw = await init({canvas,images,width,height,fps,duration,options,event});
   if (typeof draw !== 'function') throw Error('初始化函数应返回逐帧绘图函数');
@@ -72,6 +86,7 @@ def read_scene(root, name):
     layers = [dict(type='image', file=f) for f in images.values()]
     assets = scene_files(root, {'layers': layers})
     settings['urls'] = {k: layer['url'] for k, layer in zip(images, layers)}
+    settings['script'] = config['script']
     return settings, 'export default ' + script.read_text(encoding='utf-8-sig'), assets
 
 
@@ -121,7 +136,7 @@ def render(args):
         url = route.request.url
         if url == HOST:
             route.fulfill(content_type='text/html', body=HTML, headers={'Content-Security-Policy': POLICY})
-        elif url == HOST + 'scene.js':
+        elif url in (HOST + 'scene.js', HOST + 'scene.js?syntax'):
             route.fulfill(content_type='text/javascript', body=module)
         elif url in assets:
             path, mime = assets[url]

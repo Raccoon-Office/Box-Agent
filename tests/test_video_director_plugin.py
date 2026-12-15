@@ -70,6 +70,10 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     finish = (plugin.get_skill(DIRECTOR).skill_path.parent / "references/finish.md").read_text(encoding="utf-8")
     for option in ("--audio-cue", "audio_alignment", "--expect-motion", "contact_id"):
         assert option in finish and option not in body
+    # A bare topic gets a short slideshow from the shipped template, not a long drawn film.
+    assert "未指定时长做 15 秒" in body and "图片幻灯片" in body
+    template = plugin.get_skill(DIRECTOR).skill_path.parent / "assets/slides.js"
+    assert template.is_file() and str(template) in body
     for name in ("assembly", "three", "recording", "motion", "finish", "package"):
         assert str(plugin.get_skill(DIRECTOR).skill_path.parent / f"references/{name}.md") in body
 
