@@ -1,4 +1,9 @@
-"""Inspect the movement or proportional bars of a local HTML animation."""
+"""Plugin usage: check_motion.py MOVIE --contact review.png [--expect-motion START END]
+render.py runs these checks with the export. Inspect its JSON and contact sheet first.
+For a separate timing check use --review-at SEC or --audio-cue SEC FULL_LENGTH_STEM.
+Cue matching concerns audio only. Check the adjacent frames for the actual action.
+Also supports local HTML animation and proportional bar checks. See --help for options.
+"""
 
 from __future__ import annotations
 
@@ -317,6 +322,44 @@ async def check_controls(page, args, sample: dict) -> dict:
     return {"replayed": replayed, "paused": paused, "seek_moved": moved and await slider.input_value() != held}
 
 
+# Chromium can cancel a successful metadata range request. Check actual media
+# readiness, probing lazy local sources off-DOM without touching page playback.
+_CHECK_MEDIA = """async () => {
+  const checks = new Map();
+  for (const item of document.querySelectorAll('audio,video')) {
+    const url = item.currentSrc || item.src;
+    if (!url.startsWith('file:') || new URL(url).host || item.srcObject) continue;
+    if (item.error) return ['Cannot decode media ' + url.slice(-135)];
+    if (item.readyState < HTMLMediaElement.HAVE_FUTURE_DATA)
+      checks.set(item.localName + ':' + url, [item.localName, url]);
+  }
+  function check([tag, url]) {
+    return new Promise(resolve => {
+      const probe = document.createElement(tag);
+      const timer = setTimeout(() => finish('Media load timed out '), 5000);
+      function finish(reason) {
+        clearTimeout(timer);
+        probe.oncanplay = probe.onerror = null;
+        probe.removeAttribute('src');
+        probe.load();
+        resolve(reason && reason + url.slice(-135));
+      }
+      probe.oncanplay = () => finish('');
+      probe.onerror = () => finish('Cannot decode media ');
+      probe.preload = 'auto';
+      probe.src = url;
+    });
+  }
+  // Repeated clips share one check. Limit simultaneous decoders on long edits.
+  const sources = [...checks.values()], issues = [];
+  for (let i = 0; i < sources.length && issues.length < 3; i += 4) {
+    const batch = await Promise.all(sources.slice(i, i + 4).map(check));
+    issues.push(...batch.filter(Boolean));
+  }
+  return issues;
+}"""
+
+
 async def observe(browser, args, width):
     page = await browser.new_page(viewport={"width": width, "height": 844}, offline=True,
                                   service_workers="block", accept_downloads=False)
@@ -327,6 +370,8 @@ async def observe(browser, args, width):
             errors.append(message[:160])
 
     def failed_request(request) -> None:
+        if request.resource_type == "media" and request.failure == "net::ERR_ABORTED":
+            return
         if request.url.startswith("file:"):
             record_error(f"Failed to load {request.url[-140:]}")
 
@@ -339,6 +384,8 @@ async def observe(browser, args, width):
         await page.goto(args.file.resolve().as_uri(), wait_until="domcontentloaded")
         await page.wait_for_load_state("load")
         await page.evaluate("() => document.fonts.ready.then(() => true)")
+        for issue in await page.evaluate(_CHECK_MEDIA):
+            record_error(issue)
         if not args.target and not args.bars:
             return {"width": width, "source": str(args.file), "check": "offline_load",
                     "issues": errors + await missing_references(page, errors)}
@@ -384,15 +431,215 @@ async def run(args):
             await browser.close()
 
 
+def motion_windows(expected, duration, rate, frames):
+    """Sample each requested shot independently. An exclusive end avoids the next cut."""
+    if len(expected) > 32:
+        raise ValueError("use at most 32 motion windows per check")
+    windows = []
+    for start, end in expected or [(0, duration)]:
+        if not 0 <= start < end <= duration + 1e-6:
+            raise ValueError("motion windows require 0 <= start < end <= video duration")
+        first = math.ceil(start * rate - 1e-6)
+        stop = min(frames, math.ceil(end * rate - 1e-6)) if expected else frames
+        if expected and stop - first < 2:
+            raise ValueError("motion window must include at least two frames")
+        # Include a consecutive pair as well as evenly spaced frames, so a
+        # periodic action is less likely to land on the same pose at every sample.
+        indices = {first + round((stop - first - 1) * i / 11) for i in range(12)}
+        indices.add(min(first + 1, stop - 1))
+        windows.append((start, end, sorted(indices)))
+    return windows
+
+
+def has_visible_motion(images):
+    """Require three distinct views when possible, not just a cut or codec noise."""
+    views = []
+    for image in images:
+        # A small moving object can change a local patch while the global mean stays flat.
+        if all(sum(abs(x - y) > 8 for x, y in zip(image, view)) >= 12 for view in views):
+            views.append(image)
+            if len(views) == 3:
+                return True
+    return len(images) == len(views) == 2
+
+
+_AUDIO_HZ = 8000
+
+
+def _audio_samples(file, start, length):
+    """Keep the track timestamp relative to the seek point, including delayed audio."""
+    import subprocess
+    import numpy as np
+
+    raw = subprocess.run([
+        os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+        "-ss", f"{start:.6f}", "-i", str(file), "-map", "0:a:0", "-t", str(length),
+        "-af", f"aresample={_AUDIO_HZ}:first_pts=0:cutoff=0.65", "-ac", "1", "-f", "f32le", "pipe:1",
+    ], capture_output=True, check=True, timeout=10).stdout
+    return np.frombuffer(raw, dtype="<f4")
+
+
+def _audio_scores(actual, excerpt):
+    """Normalise each possible offset separately to tolerate gain and AAC changes."""
+    import numpy as np
+
+    sums = np.cumsum(np.r_[0., actual ** 2], dtype=float)
+    energies = sums[len(excerpt):] - sums[:-len(excerpt)]
+    floor = len(excerpt) * 1e-8
+    return np.correlate(actual, excerpt, "valid") / np.sqrt(
+        max(np.dot(excerpt, excerpt), floor) * np.maximum(energies, floor)
+    )
+
+
+def audio_cue(source, stem, when, duration, rate, video_start):
+    """Look for a distinct attack near the event on an isolated full-length stem."""
+    report = {"time": when, "stem": str(stem), "status": "inconclusive",
+              "onset_s": None, "export_onset_s": None, "offset_ms": None, "correlation": None}
+    if stem.samefile(source):
+        return {**report, "reason": "source and reference are the same file"}
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        if exc.name != "numpy":
+            raise
+        return {**report, "reason": "NumPy unavailable"}
+
+    start = max(0., when - .5)
+    length = min(when + .5, duration) - start
+    reference = _audio_samples(stem.resolve(), start, length)
+    # A 10 ms block must rise at least 10 dB above the preceding 50 ms.
+    # Ignore faint resampling pre-ringing immediately before a strong attack.
+    # A sustained tone, silence or multiple separate attacks give no reliable onset.
+    block = _AUDIO_HZ // 100
+    power = np.mean(reference[:len(reference) // block * block].reshape(-1, block) ** 2, axis=1)
+    attacks = [i for i in range(5, len(power)) if abs(start + i / 100 - when) <= .1
+               and power[i] > max(1e-7, 10 * np.median(power[i - 5:i]), .01 * power[i:i + 3].max())]
+    if not attacks or attacks[-1] - attacks[0] > 3:
+        return {**report, "reason": "no distinct stem attack near requested time"}
+    report["onset_s"] = round(start + attacks[0] / 100, 4)
+    left = (attacks[0] - 4) * block
+    excerpt = reference[left:left + 14 * block]
+    actual = _audio_samples(source, start + video_start, length)
+    if len(excerpt) < 8 * block or len(actual) < len(excerpt) + 2 * block:
+        return {**report, "reason": "insufficient audio near cue"}
+    scores = _audio_scores(actual, excerpt)
+    if not np.isfinite(scores).all():
+        return {**report, "reason": "non-finite audio near cue"}
+    best = int(scores.argmax())
+    others = scores[np.abs(np.arange(scores.size) - best) > block // 2]
+    report["correlation"] = round(float(scores[best]), 4)
+    # The soundtrack can contain other stems. Never fail the export on a cue estimate.
+    if scores[best] < .65 or scores[best] - others.max() < .04:
+        return {**report, "reason": "weak or ambiguous match in exported audio"}
+    offset = best - left
+    report.update(status="shifted" if abs(offset) > _AUDIO_HZ / rate + .5 else "matched",
+                  offset_ms=offset * 1000 / _AUDIO_HZ,
+                  export_onset_s=round(report["onset_s"] + offset / _AUDIO_HZ, 4))
+    return report
+
+
+def audio_alignment(source: str, mix: Path, duration: float, rate: float, video_start: float) -> dict:
+    """Compare the exported track with a finished mix, not sound cues with visual events."""
+
+    report = {"status": "inconclusive", "offset_ms": None, "correlation": None,
+              "matched_windows": 0, "sampled_windows": 0}
+    if mix.samefile(source):
+        return {**report, "reason": "source and reference are the same file"}
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        if exc.name != "numpy":
+            raise
+        return {**report, "reason": "NumPy unavailable; use the managed Python for audio comparison"}
+
+    hz = _AUDIO_HZ
+    count = min(3, max(1, int(duration)))
+    length = min(duration / count, 1.5)
+
+    # Compare a fixed central excerpt against all shifts up to ±375 ms.
+    matches = []
+    for start in np.linspace(0, duration - length, count):
+        reference = _audio_samples(mix.resolve(), start, length)
+        actual = _audio_samples(source, start + video_start, length)
+        n = min(reference.size, actual.size)
+        if n < max(hz // 4, length * hz * .9):
+            continue
+        margin = n // 4
+        excerpt = reference[margin:n - margin]
+        energy = np.dot(excerpt, excerpt)
+        if energy < len(excerpt) * 1e-8:
+            continue
+        scores = _audio_scores(actual[:n], excerpt)
+        best = int(scores.argmax())
+        # Reject unrelated signals and ambiguous peaks (e.g. a sustained tone).
+        others = scores[np.abs(np.arange(scores.size) - best) > hz * .003]
+        if scores[best] >= .8 and scores[best] - others.max() >= .05:
+            matches.append((best - margin, float(scores[best])))
+
+    report.update(matched_windows=len(matches), sampled_windows=count)
+    if len(matches) < min(2, count):
+        return report
+    offsets, scores = zip(*matches)
+    # Positive offsets mean the exported sound arrives later. Allow sample rounding.
+    shifted = [abs(offset) > hz / rate + .5 for offset in offsets]
+    if max(offsets) - min(offsets) > hz * .002 or any(shifted) != all(shifted):
+        return report
+    return {**report, "status": "shifted" if all(shifted) else "aligned",
+            "offset_ms": float(np.median(offsets)) * 1000 / hz, "correlation": round(min(scores), 4)}
+
+
+def frame_times(source):
+    """Presentation time of every decoded frame, relative to the first one."""
+    import subprocess
+
+    raw = subprocess.run([
+        os.getenv("HYPERFRAMES_FFPROBE_PATH") or "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", source,
+    ], capture_output=True, check=True, timeout=90).stdout
+    times = [float(f.get("best_effort_timestamp_time", "nan")) for f in json.loads(raw).get("frames", [])]
+    if not times or any(not math.isfinite(t) for t in times):
+        raise ValueError("could not read frame times of a variable-frame-rate video")
+    return [t - times[0] for t in times]
+
+
+def label_contact(png, samples, columns, rows, seconds):
+    """Label event samples without covering pixels or decoding the movie again."""
+    import io
+    try:
+        from PIL import Image, ImageDraw
+    except ModuleNotFoundError as exc:
+        if exc.name != "PIL":
+            raise
+        return png  # Standalone checker: the JSON still identifies every cell.
+
+    with Image.open(io.BytesIO(png)) as sheet:
+        w, h = sheet.width // columns, sheet.height // rows
+        result = Image.new("RGB", (sheet.width, sheet.height + 22 * rows), "#13181e")
+        draw = ImageDraw.Draw(result)
+        for i, frame in enumerate(samples):
+            x, y = i % columns * w, i // columns * h
+            top = i // columns * (h + 22)
+            result.paste(sheet.crop((x, y, x + w, y + h)), (x, top))
+            label = f"#{frame}   {seconds[i]:.3f} s"
+            draw.text((x + 6, top + h + 4), label, fill="#e2ebf1")
+        buffer = io.BytesIO()
+        result.save(buffer, "PNG")
+        return buffer.getvalue()
+
+
 def inspect_video(path: Path, args) -> dict:
     """Read the final encoded stream and decode a contact sheet for visual review."""
+    from bisect import bisect_right
     from fractions import Fraction
+    import hashlib
     import subprocess
+    from tempfile import TemporaryDirectory
 
     source = str(path.resolve())
     probe = subprocess.run([
         os.getenv("HYPERFRAMES_FFPROBE_PATH") or "ffprobe", "-v", "error", "-of", "json",
-        "-show_entries", "stream=codec_type,codec_name,width,height,avg_frame_rate,duration,nb_frames:format=duration",
+        "-show_entries", "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration,"
+                         "nb_frames,start_time,pix_fmt,sample_rate,channels:format=duration,start_time",
         source,
     ], capture_output=True, check=True, timeout=20)
     info = json.loads(probe.stdout)
@@ -400,7 +647,8 @@ def inspect_video(path: Path, args) -> dict:
     rate = float(Fraction(stream["avg_frame_rate"]))
     duration = float(stream.get("duration") or info["format"]["duration"])
     size = [stream["width"], stream["height"]]
-    audio = any(s["codec_type"] == "audio" for s in info["streams"])
+    audio_stream = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
+    audio = audio_stream is not None
     issues = []
     if args.size and args.size != size:
         issues.append("unexpected frame size")
@@ -413,7 +661,61 @@ def inspect_video(path: Path, args) -> dict:
     if args.silent and audio:
         issues.append("unexpected audio track")
 
-    extra = {}
+    frames = max(1, int(stream.get("nb_frames") or round(duration * rate)))
+    windows = motion_windows(args.expect_motion, duration, rate, frames)
+    count = getattr(args, "contact_samples", None) or 5
+    cues = dict.fromkeys((float(t), Path(stem)) for t, stem in getattr(args, "audio_cue", []))
+    review = set(args.review_at).union(t for t, _ in cues)
+    if max(len(args.review_at), len(cues), len(review)) > 12 or any(not 0 <= t <= duration for t in review):
+        raise ValueError("choose at most 12 review times within the video")
+    for _, stem in cues:
+        if not stem.is_file():
+            raise ValueError(f"missing audio cue stem: {stem}")
+    # Frame index / average fps is not a timestamp for variable-frame-rate video.
+    variable = stream["avg_frame_rate"] != stream.get("r_frame_rate")
+    times = frame_times(source) if variable and (review or count > 5) else None
+    total = len(times) if times else frames
+    samples = {round((total - 1) * i / (count - 1)) for i in range(count)}
+    for t in review:
+        # Use the frame on screen at t. A long hold keeps showing its first frame.
+        center = max(0, bisect_right(times, t + 1e-4) - 1) if times else min(frames - 1, round(t * rate))
+        samples.update(range(max(0, center - 1), min(total, center + 2)))
+    samples = sorted(samples)
+    seconds = [times[n] if times else n / rate for n in samples]
+    columns = len(samples) if len(samples) <= 5 else math.ceil(math.sqrt(len(samples)))
+    rows = math.ceil(len(samples) / columns)
+    extra = {"contact_frames": samples, "contact_columns": columns, "bytes": path.stat().st_size,
+             "pix_fmt": stream.get("pix_fmt"), "frames": frames if stream.get("nb_frames") else None}
+    if times:
+        extra["contact_times"] = [round(t, 3) for t in seconds]
+    if audio_stream:
+        extra["audio_stream"] = {k: audio_stream.get(k) for k in ("codec_name", "sample_rate", "channels")}
+    mix = getattr(args, "reference_mix", None)
+    if mix and not mix.is_file():
+        raise ValueError(f"missing reference mix: {mix}")
+    if args.require_audio or mix or cues:
+        if not audio:
+            issues.append("missing required audio track")
+        else:
+            # Check the actual player-facing track. A stream header alone can
+            # describe an empty or corrupt payload. No PCM is buffered here.
+            decoded = subprocess.run([
+                os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-v", "error", "-xerror",
+                "-abort_on", "empty_output", "-i", source, "-map", "0:a:0", "-f", "null", "-",
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+            if decoded.returncode:
+                issues.append("could not decode required audio track")
+            elif mix or cues:
+                video_start = max(0., float(stream.get("start_time", 0)) - float(info["format"].get("start_time", 0)))
+                if mix:
+                    alignment = audio_alignment(source, mix, duration, rate, video_start)
+                    extra["audio_alignment"] = alignment
+                    if alignment["status"] == "shifted":
+                        issues.append("exported audio offset from reference mix exceeds one frame "
+                                      f"({alignment['offset_ms']:+g} ms)")
+                if cues:
+                    extra["audio_cues"] = [audio_cue(source, stem, t, duration, rate, video_start)
+                                           for t, stem in cues]
     if args.steady_region:
         # Only test a region the author declares invariant. Sample every frame
         # at three bytes per frame so a brief cast between contact frames is visible.
@@ -437,18 +739,51 @@ def inspect_video(path: Path, args) -> dict:
         if change(peak) > 3:
             issues.append(f"colour shift in declared steady region at frame {peak // 3}")
 
-    frames = int(stream.get("nb_frames") or round(duration * rate))
-    samples = sorted({round((frames - 1) * i / 4) for i in range(5)})
     select = "+".join(f"eq(n,{n})" for n in samples)
-    sheet = subprocess.run([
-        os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-v", "error", "-xerror", "-i", source,
-        "-map", "0:v:0", "-vf", f"select='{select}',scale=320:-2,tile={len(samples)}x1",
-        "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
-    ], capture_output=True, check=True, timeout=90)
+    # Share the contact sheet's decode. Normalize variable frame times on the probe
+    # branch only, keeping the contact sheet tied to the original decoded frames.
+    indices = sorted({n for _, _, shot in windows for n in shot})
+    # Limit expression depth even for a long list of short shots (FFmpeg 8).
+    terms = [f"eq(n,{n})" for n in indices]
+    probe_select = "+".join("(" + "+".join(terms[i:i + 24]) + ")" for i in range(0, len(terms), 24))
+    clock = f"setpts=PTS-STARTPTS,fps={rate}," if variable else ""
+    graph = (f"[0:v:0]split[view][probe];[view]select='{select}',scale=320:-2:flags=bicubic,"
+             f"tile={columns}x{rows}:nb_frames={len(samples)}[sheet];"
+             f"[probe]{clock}select='{probe_select}',scale=96:54:flags=area[thumbs]")
+    with TemporaryDirectory() as tmp:
+        thumbs = Path(tmp) / "samples.rgb"
+        sheet = subprocess.run([
+            os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-v", "error", "-xerror", "-i", source,
+            "-filter_complex", graph, "-map", "[sheet]", "-frames:v", "1", "-f", "image2pipe",
+            "-vcodec", "png", "pipe:1", "-map", "[thumbs]", "-vsync", "0", "-pix_fmt", "rgb24",
+            "-frames:v", str(len(indices)), "-f", "rawvideo", str(thumbs),
+        ], capture_output=True, check=True, timeout=90)
+        data = thumbs.read_bytes()
     if not sheet.stdout:
         raise ValueError("no video frames decoded")
+    stride = 96 * 54 * 3
+    extra["motion"] = []
+    if len(data) != stride * len(indices):
+        if args.expect_motion:
+            issues.append("incomplete motion samples")
+        else:
+            extra["warnings"] = ["incomplete motion samples"]
+    else:
+        images = {n: data[i * stride:(i + 1) * stride] for i, n in enumerate(indices)}
+        for start, end, shot in windows:
+            moving = has_visible_motion([images[n] for n in shot])
+            extra["motion"].append({"start": start, "end": end, "samples": len(shot), "moving": moving})
+            if not moving:
+                if args.expect_motion:
+                    issues.append(f"insufficient visible motion in [{start:g}, {end:g}) seconds")
+                else:
+                    extra["warnings"] = ["little visible change across video samples; verify any intentional hold"]
+    png = sheet.stdout
+    if review or count > 5:
+        png = label_contact(png, samples, columns, rows, seconds)
     with args.contact.open("xb") as output:
-        output.write(sheet.stdout)
+        output.write(png)
+    extra["contact_id"] = hashlib.sha256(png).hexdigest()
     return {"codec": stream["codec_name"], "size": size, "fps": rate, "duration": duration, "audio": audio,
             "contact": str(args.contact), "visual_review": "required", "issues": issues, **extra}
 
@@ -459,13 +794,27 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     parser.add_argument("--video", type=Path, help="Check an exported movie alongside the HTML source")
     parser.add_argument("--contact", type=Path, help="Decode a new PNG contact sheet for visual inspection")
+    parser.add_argument("--contact-samples", type=int, metavar="N",
+                        help="Grid of 5-48 evenly spaced frames (default 5), plus event neighbours")
     parser.add_argument("--duration", type=float, help="Expected duration in seconds")
     parser.add_argument("--fps", type=float)
     parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--codec")
     parser.add_argument("--steady-region", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                         help="Check a fixed patch for adjacent-frame mean RGB shifts above 3/255")
-    parser.add_argument("--silent", action="store_true", help="Require no audio stream")
+    parser.add_argument("--expect-motion", type=float, nargs=2, action="append", default=[],
+                        metavar=("START", "END"), help="Require visible change in a shot [start,end) in seconds; repeat per shot")
+    parser.add_argument("--review-at", type=float, action="append", default=[], metavar="SECONDS",
+                        help="Add a frame and its neighbours to the contact sheet; repeat up to 12 times")
+    audio = parser.add_mutually_exclusive_group()
+    audio.add_argument("--silent", action="store_true", help="Require no audio stream")
+    audio.add_argument("--require-audio", action="store_true", help="Require a decodable audio track")
+    parser.add_argument("--reference-mix", type=Path,
+                        help="Compare audio timing with a finished mix. Positive ms = exported audio later. "
+                             "Does not check visual cues.")
+    parser.add_argument("--audio-cue", nargs=2, action="append", default=[], metavar=("SECONDS", "STEM"),
+                        help="Compare a transient on a full-length isolated stem to exported audio and "
+                             "include adjacent frames for visual review. Up to 12 cues and review times.")
     mode.add_argument("--target", help="CSS selector for the moving element")
     mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
     parser.add_argument("--values", nargs="+", type=float, help="Expected non-negative values in DOM order")
@@ -495,8 +844,16 @@ def main() -> int:
         parser.error("choose an unused .png path for --contact")
     if html and bool(args.video) != bool(args.contact):
         parser.error("use --video with --contact when checking both source and movie")
-    if not args.contact and any((args.duration, args.fps, args.size, args.codec, args.silent, args.steady_region)):
+    if args.contact_samples is not None and not 5 <= args.contact_samples <= 48:
+        parser.error("--contact-samples must be between 5 and 48")
+    if not args.contact and any((args.contact_samples, args.duration, args.fps, args.size, args.codec, args.silent,
+                                 args.steady_region, args.expect_motion, args.review_at, args.require_audio,
+                                 args.reference_mix, args.audio_cue)):
         parser.error("movie checks require --contact")
+    if args.reference_mix and args.silent:
+        parser.error("--reference-mix cannot be combined with --silent")
+    if args.audio_cue and args.silent:
+        parser.error("--audio-cue cannot be combined with --silent")
     if (args.sweep and not args.target) or ((args.axis or args.tracks) and not args.bars):
         parser.error("--sweep requires --target. Use --axis and --tracks only with --bars.")
     if args.stage is not None or args.phase:

@@ -422,3 +422,53 @@ async def test_agent_reads_every_fragment_without_suppressing_or_externalizing_i
     assert "".join(llm.parts) == text
     assert all(ledger.source(f"read-{n}") is None for n in range(1, llm.calls))
     assert not (tmp_path / "outputs").exists()
+
+
+async def test_host_plugin_script_usage_page_is_exact_and_optional(tmp_path, monkeypatch):
+    root = tmp_path / "plugins" / "skills"
+    path = root / "example/scripts/create.py"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(root))
+    source = b'"""Plugin usage: create PROJECT\r\nUse --help for options.\r\n"""\r\nprint(42)\r\n'
+    path.write_bytes(source)
+    read = ReadTool(str(tmp_path))
+    summary = await read.execute(str(path))
+    data = summary.raw_output
+    assert summary.success and data["has_more"] and data["next_offset"] == 4
+    assert data["selected_line_count"] == 3 and data["total_lines"] == 4
+    assert data["selected_char_count"] == len(source.split(b"print")[0].replace(b"\r", b""))
+    assert "create PROJECT" in summary.content and "print(42)" not in summary.content
+    assert "offset=4" in summary.content
+    descriptor = data[read_tool.CONTEXT_RESOURCE_RAW_KEY]
+    assert descriptor["end_line"] == 3
+    assert descriptor["content_version"] == hashlib.sha256(source).hexdigest()
+    for options in ({"offset": 4}, {"limit": 4}, {"offset": 1}, {"refresh": True}, {"byte_offset": 0}):
+        result = await read.execute(str(path), **options)
+        assert "print(42)" in result.content and not result.raw_output["has_more"]
+
+
+async def test_script_usage_paging_is_limited_to_opted_in_installed_scripts(tmp_path, monkeypatch):
+    root = tmp_path / "plugins" / "skills"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(root))
+    read = ReadTool(str(tmp_path))
+    header = '"""Plugin usage: tool\n"""\n'
+    for path, prefix in [
+        (tmp_path / "scripts/tool.py", header),
+        (root / "example/scripts/tool.py", header.replace("Plugin usage:", "Usage:")),
+        (root / "example/references/tool.py", header),
+        (root / "example/scripts/tool.md", header),
+        (root / "example/scripts/tool.py", '"""Ordinary documentation.\n"""\n'),
+        (root / "example/scripts/tool.py", '"""Plugin usage: not closed\n'),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(prefix + "print(42)\n")
+        assert "print(42)" in (await read.execute(str(path))).content
+    link = root / "example/scripts/link.py"
+    link.symlink_to(tmp_path / "scripts/tool.py")
+    assert "print(42)" in (await read.execute(str(link))).content
+    monkeypatch.delenv("BOX_AGENT_PLUGIN_SKILLS_DIR")
+    link.unlink()
+    link.write_text(header + "print(42)\n")
+    assert "print(42)" in (await read.execute(str(link))).content

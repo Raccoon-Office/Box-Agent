@@ -67,6 +67,7 @@ def test_trusted_requirement_and_skill_hints_only_expose_allowed_real_tools(tmp_
 @pytest.mark.parametrize(("skill_name", "expected"), [
     ("obsidian", {"obsidian_create_note", "obsidian_update_note", "obsidian_daily_note"}),
     ("hyperframes-video", {"append_file"}),
+    ("hyperframes-video-director", {"append_file"}),
     ("roadmap", set()),
 ])
 def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp_path, skill_name, expected):

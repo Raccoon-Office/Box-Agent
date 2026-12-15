@@ -1,43 +1,78 @@
 ---
 name: hyperframes-video-director
-description: 视频分镜、短片剪辑、动效与成片验收。配合 hyperframes-video 逐镜选材，不使用生视频模型。
+description: 直接制作或剪辑视频、动画和短片，按内容选材，检查实际成片。不使用生视频模型。
 ---
 
-# 通用视频制作
+# 视频制作
 
-本技能随视频插件安装。沿用 `hyperframes-video` 的宿主工具、交付目录和已有网页保真录制规则。脚本和参考资料的路径都从本导演技能目录算起。
+按用户的素材、风格、声音和规格制作。**禁止生视频模型**，包括图生视频、生成式补帧和委托调用。可生成独立静图做背景、纹理或分层素材，不连续生图拼帧。保留原件和必要标识，区分实录与模拟。新任务不查旧工程、会话或外部验收脚本。
 
-单镜头或已有工程的局部修改，直接选能满足要求的方法，使用现有工具检查一次。多镜头、复杂动作和严格对位按需增加检查。用户只要成片时，把中间工程和检查文件放在当前任务的临时目录。交付目录只放约定的文件。
+## 选一条路线
 
-先明确观众看完要知道什么、感到什么或能做什么。用户给定的素材、风格、节奏和规格优先。请求是诊断、建议或局部修改时，保留无关部分。只追问会实质改变结果且无法合理判断的缺口。
+| 内容 | 做法 |
+| --- | --- |
+| 动画、示意、自绘连续动作 | 写 `film/scene.json` 和绘制代码，见下方独立绘制，画面和声音共用一份配置 |
+| 已有原片、录屏、图片，或只需字幕、图表和分层动效 | 先看原件和音轨，写 `film/timeline.json`，见 `references/assembly.md` |
+| **现有网页或 HTML 转视频** | 按 `references/recording.md` 录制原页面，不重做画面 |
+| 用户指定三维，或视角、遮挡和机构运动必须空间建模 | `references/three.md` |
 
-- **禁止生视频模型**，包括图生视频、续写、视频重绘、生成式补帧和委托调用。可以生成独立静图，不用连续生图拼帧。保留必要标识，区分实录、拟景、插画和模拟。
-- 新作使用当前任务目录、用户明确提供的素材、本技能所需的文档工具及宿主运行环境。无需找范例工程、上级目录、历史会话、日志或外部验收脚本。只在用户要求续作时打开指定的旧工程。保留原件。
+拿不准时选前两种，不为增加技法换路线。画幅按观看场景选，未指定通常为 1080p、30 帧。主体和环境要有真实变化，别只做整图推拉或轮播。实录保留操作和结果。
 
-## 先确定这条片子靠什么成立
+用宿主环境，不预查源码、安装依赖或预跑空场景。按 write_file 回执用 append_file 续写长文件，局部用 edit_file。先修原因再重试。
 
-1. **选依据。** 讲事实看证据，讲操作看起点和结果，讲故事看选择与后果，传达情绪看感受如何变化。可混用。实录与旁白先量实际时长。未定画幅时按观看场景选，仍不明确时用 1920×1080、30 帧，竖屏交换宽高。
-2. **排分镜。** 多镜头创作先读 [镜头选择](references/shots.md)。说明各镜要看哪里、发生什么、比上一镜多了什么。先比较作用最接近的镜头，再决定是否值得制作。用 `scripts/produce.py film --plan` 可在准备素材前对照分镜。短修改、单镜头、已有剪辑不必补填表格。
-3. **试最容易失真的部分。** 先按观众实际看到的大小检查关键动作、读数、构图或停顿，连着上下文看。确认重点能看懂、听清，才批量制作。连续动作、快剪和用户反馈像幻灯片时读 [动作与剪辑](references/continuity.md)。有意静止、重复、循环或长镜头按内容保留。
+## 独立绘制
 
-## 逐镜选择做法
+写 `film/scene.json`。动作和音效共用 events 里的同一个时刻。
 
-- 有合适的录像、对白、采访或录屏，优先剪原素材。实操用真实记录或注明截图演示。按需看 [录屏、字幕与声音](references/recording.md)。
-- 混用素材时参考 [素材和动效](references/assets-and-motion.md)。画面缺细节且允许生图，用当前可用的静态生图工具分别制作所需背景、独立主体、前景或材质。先为动作留空间，核对实际素材的姿态、比例、边缘、光向和透视。需要表演或大幅转向时用真实动作、分部件姿态、逐姿绘制或带骨骼的模型。
-- 涉及文字、图表、路径和图层变化，选 [分层动效](references/motion.md)。选用 HyperFrames 时读 [工程与渲染](references/hyperframes-render.md)，用宿主模板、严格渲染和 `scripts/render.py` 联合验收。已有网页先直接录制原页面。需自定义时间变化、物理或光影时用 [逐帧绘制](references/draw.md)。需要自由视角、机械联动、复杂空间或用户指定时选 [三维模块](references/three.md)。画质要求本身不决定制作工具。
-- 同一主体跨镜头出现，先确定造型依据和必须一致的细节，尽量复用素材或部件。透明前景分别放在明、暗和交付背景上看轮廓与漏色。投影按实际接触关系单独处理。
-- **有空间约束时先安排检查。** 需要贴合或沿边界移动时按 [轨迹与接触](references/trajectory.md) 记录实际落点。存在前后遮挡时保留同机位隐藏活动层的短对照片，按 [动态检查](references/motion-check.md) 对比应保持不变的区域。不可拆分的素材逐帧看关键时刻，不虚构对照或坐标。
-- 多个部件需要连在一起时，整体用共同的父级运动，关节用各自的转轴。看最大转角、接触和快速运动前后两侧是否仍衔接。三维场景可用 [watchJoint](references/scene.md) 测实际连接点的间距。
+```json
+{"width":1920,"height":1080,"fps":30,"duration":6,"script":"film.js","images":{},
+ "events":[{"id":"cut","time":2},{"id":"land","time":3.5,"sound":"hit","hz":78,"db":-8}],
+ "audio":[{"file":"media/music.wav","db":-16,"fade":0.5}]}
+```
 
-## 制作、复核与交付
+- 内置音效 sound 可用 bell、tick、hit、sweep、pad，另可设 hz、db、pan、duration。没有 sound 的事件只标记时刻。
+- audio 放现成的音乐、旁白和音效文件，路径相对 film。time 是进入时刻，offset 跳过源文件开头，fade 为首尾淡化秒数。没有就省略。导出时自动混音，不必另写混音脚本。
 
-使用宿主的 Python、FFmpeg、FFprobe 和 Pillow。动态检查需 NumPy，浏览器绘制需 Playwright 和 Chromium。按宿主指引准备依赖，避免全局安装。命令从任务目录执行，替换为技能实际路径。Windows PowerShell 用 `& "$env:BOX_AGENT_PYTHON"`。从本文链接进入所选做法。先用对应文档和命令帮助，遇到具体错误再定位脚本。无需遍历整个技能目录或依赖示例工程。源码和配置用文件工具写入，提交前确认含路径和正文。调用执行工具时分清语言，Python 单元只传 Python 源码，终端命令、代码围栏和 heredoc 结束行留在单元外。
+`film/film.js` 写函数表达式。固定随机种子，相关物体共用坐标、机位和接触边界。按绝对时间完整重画，不依赖前一帧、播放循环或 import/export。
 
-1. 使用本技能混剪或分层合成时，按 [时间线](references/assembly.md) 在 film/timeline.json 写 shots。正式合成前每镜用 file 或 layers，独立音轨区分 music、voice、effect。预留磁盘，使用新输出名。多镜逐帧绘制用一次 `draw.py film --batch scenes/a.json scenes/b.json --out clips`，默认串行。
-   - 动作与声音需要同步时，共用一份事件时间表，区分准备、触发和余响。先留峰值余量再写入音频。抽查成片中实际发生变化的帧与对应分轨起音，结合设计判断有意提前或延后。
-   - **先确认改动生效，再重渲。** 修改与耗时制作分开执行，保留已引用文件。先回读目标配置或代码，试做变化最明显的一小段，在同一时刻对比画面局部或音频。预期有变却无差别，先查实际加载的输入、路径和缓存。只重做受影响片段，更新所有相关引用。
-   - 命令被拒时先看是否执行。整条未执行就从尚未生效的改动恢复。中途出错则确认已完成的步骤。检查每步退出码，长输出先存文件再节选。避免把删除旧稿、调用多个工具和渲染合在一条命令里。失败也可能留下目录，重试用新输出名。
-2. 有 timeline.json 时导出用 `scripts/produce.py film --out film/movie-01`。有运动计划时追加 `--motion motion.json`，有对应轨迹再加 `--tracks tracks.json`，以便重渲时一起复查。由其他工具直接出片时无需另建时间线，可单独运行 verify.py 或 motion_check.py。
-3. 用过 `render.py` 已有导出信息和拼图时，直接看图并补查关键时刻。检查命令自身出错先修参数并复用成片，只有画面、声音或编码需改时才重新渲染。无需另写一套逐帧脚本去重复已通过的检查。
-4. 交付前读 [成片验收](references/finish.md)。先用 overview 总览复核各镜作用与视觉重点，再看切点、动作局部和声音。区分正常播放、逐帧看图、数值检测与未检查项。轨迹检查只覆盖已声明的规则。接触、遮挡等要另看成片局部和相邻帧，不能仅据帧差或坐标判断。发现问题修正后在同一时刻复查。
-5. 交付实际检查的版本。需要更换配乐时附 effects.mp4 和分轨。需要源文件时按 [工程打包](references/package.md) 回读。每份备用时间线用一次 `--timeline`。同名预渲场景用 `--scene-dir scenes` 收集，混剪时用 `sourceScene` 标明自制镜头。逐版在新目录测试承诺的重建、换轨步骤并核对差异。简述制作方法、已验证范围及仍可见的局限。
+```js
+async ({canvas,images,width,height,fps,duration,options,event}) => {
+  const ctx = canvas.getContext("2d"), land = event("land")
+  return (t, frame) => {
+    // t = frame / fps
+  }
+}
+```
+
+从任务目录调用可信脚本，PowerShell 用 `& "$env:BOX_AGENT_PYTHON"`。一次预览 1 至 12 个帧号，从 0 起算，选开头、关键变化前后和结尾。--scene 和预览路径相对工程。
+
+```sh
+"$BOX_AGENT_PYTHON" "scripts/draw.py" film --scene scene.json --frames 0 59 60 96 105 114 179 --out checks/v1
+```
+
+用 inspect_images 看新目录里的 review-01.jpg，需要看清细节时同批加上该帧原图。把能一起判断的问题一起修，只复看受影响的时刻。
+
+- 主体是否真在动？支撑、接触、透视和遮挡是否可信？动作后环境和光影有无变化？
+- 文字、数据、操作与原件是否一致？重点能否看清、读完？
+
+## 导出与交付
+
+一条命令完成绘制、混音、导出和检查。除 --scene 外路径相对运行目录，使用新输出名。
+
+```sh
+"$BOX_AGENT_PYTHON" "scripts/render.py" film --scene scene.json --video final.mp4 --contact review.png
+```
+
+- **看一次实际成片**。issues 为空后，用 inspect_images 看导出拼图，其中已包含各音效时刻及相邻帧，确认声音响起时画面正好发生动作。
+- 没有具体缺陷就交付。不重复探测、抄报告、换参数再查一遍，也不为可选润色重导。
+- 只改声音时加 `--reuse-video 原片.mp4`，另存新片，画面不重画。事件时刻变了要重新绘制。已有完整混音用 `--mix 文件`，要求无声用 `--silent`。
+- 没有试听就说明听感未核实，不把测量说成试听。
+- 交付成片。用户要工程时附源码、素材和重建命令。需要 ZIP 用 `"$BOX_AGENT_PYTHON" "scripts/package.py" film --scene scene.json --out source.zip`，自动收集配置引用的文件，其他见 `references/package.md`。
+
+## 遇到具体问题再查
+
+- 时间线合成与检查 `"$BOX_AGENT_PYTHON" "scripts/produce.py" film --out film/movie-01`。
+- 绘图接口、多镜头和续做见 `references/draw.md`，分层图层见 `references/motion.md`，旁白和字幕见 `references/recording.md`。
+- 导出报错、音画错位、指定检查时刻见 `references/finish.md`。
+- 自建 HTML 合成仅在用户指定时使用，见 `references/hyperframes-render.md`。
+- 同目录下，取材见 assets-and-motion.md，分镜见 shots.md、continuity.md。只有接触、轨迹或遮挡存疑时才看 motion-check.md。

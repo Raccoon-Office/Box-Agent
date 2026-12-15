@@ -52,6 +52,7 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
     "pdf": frozenset({"append_file", "report_execution_result"}),
     "xlsx": frozenset({"query_jsonl", "report_execution_result"}),
     "hyperframes-video": frozenset({"append_file"}),
+    "hyperframes-video-director": frozenset({"append_file"}),
     "obsidian": frozenset({"obsidian_create_note", "obsidian_update_note", "obsidian_daily_note"}),
 }
 

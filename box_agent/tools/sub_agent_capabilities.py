@@ -24,8 +24,9 @@ GENERAL_LOOP_MAX_STEPS = _DEFAULT_SUB_AGENT_LIMITS.general_max_steps
 GENERAL_LOOP_MAX_TOOL_CALLS = _DEFAULT_SUB_AGENT_LIMITS.general_max_tool_calls
 BATCH_FILES_MAX_FILES = 32
 BATCH_FILES_MAX_STEPS = 1
-BATCH_FILE_MAX_CHARS = 64_000
 BATCH_AGGREGATE_MAX_CHARS = 200_000
+# One long file may use the whole allowance; the model's context is checked separately.
+BATCH_FILE_MAX_CHARS = BATCH_AGGREGATE_MAX_CHARS
 
 _BATCH_FILES_ALLOWED_TOOLS = frozenset({"read_file"})
 DEFAULT_SAFE_TOOL_NAMES = frozenset(

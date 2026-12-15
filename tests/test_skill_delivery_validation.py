@@ -258,7 +258,7 @@ subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i',
         png = tmp_path / f"frames-{ok}.png"
         result = invoke(tmp_path, *args, "--video", f"take-{ok}.mp4", "--contact", png,
                         python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=0 if ok else 1)
-        page_info, movie = json.loads(result.splitlines()[-1])
+        page_info, movie = json.loads(result)
         assert bool(page_info["issues"]) is not ok
         if not ok:
             assert "layout.css" in str(page_info["issues"])
@@ -281,6 +281,7 @@ def test_video_plugin_runs_its_own_checker_and_can_recheck_without_rendering(tmp
     runner = tmp_path / "renderer.py"
     runner.write_text("""import subprocess, sys
 assert '--strict' in sys.argv
+print('Rendering project...')
 subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:d=1:r=10',
                 '-c:v', 'mpeg4', sys.argv[sys.argv.index('--output') + 1]], check=True)
 """)
@@ -290,12 +291,12 @@ subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90
     args = [render, ".", "--video", "film.mp4", "--fps", "10", "--duration", "1", "--silent"]
     python = os.environ["BOX_AGENT_TEST_PYTHON"]
     result = invoke(tmp_path, *args, "--contact", "first.png", python=python)
-    assert all(not row["issues"] for row in json.loads(result.splitlines()[-1]))
+    assert all(not row["issues"] for row in json.loads(result))
     assert (tmp_path / "first.png").stat().st_size > 0
     runner.unlink()
     (tmp_path / "index.html").write_text('<img src="missing.jpg">')
     result = invoke(tmp_path, *args, "--check-only", "--contact", "second.png", python=python, rc=1)
-    source, video = json.loads(result.splitlines()[-1])
+    source, video = json.loads(result)
     assert "missing.jpg" in str(source["issues"])
     assert video["size"] == [160, 90] and not video["issues"]
 

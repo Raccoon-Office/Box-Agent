@@ -2,21 +2,23 @@
 
 ## 先选运行环境
 
-小浣熊提供托管的 HyperFrames 时，读取会话里的 `hyperframes-video` 技能，沿用宿主的模板、Node.js、浏览器和 FFmpeg。已有工程仍要核对本轮视觉与素材要求。新建时可以从 `HYPERFRAMES_TEMPLATE_DIR` 复制模板。该变量已经指向模板根目录。
+使用小浣熊托管的 HyperFrames 时，沿用宿主的模板、Node.js、浏览器和 FFmpeg。已有工程仍要核对本轮视觉与素材要求。新建时可以从 `HYPERFRAMES_TEMPLATE_DIR` 复制模板。该变量已经指向模板根目录。
 
-在项目目录内使用宿主包装器。根据当前镜头选帧率和输出路径。
+在项目目录内使用宿主包装器。把 scripts/render.py 换成导演技能下的实际路径。根据当前镜头选帧率和新输出路径。
 
 ```sh
 "$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" inspect .
-"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames.png
+"$BOX_AGENT_PYTHON" scripts/render.py . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames.png --render-log ./render.log
 ```
 
 `--source` 指向交付时要打开的 HTML。若从工程中单独复制了页面，检查副本，并按其实际目录保留样式、字体、图片与脚本。可传入 `--size 宽 高 --duration 秒 --codec 编码`，要求无声时加 `--silent`。插件已在导演目录中配好检查器。仅外部安装需要指定另一份兼容脚本时才传 `--checker`。渲染前将注册表初始化和时间轴赋值分成两句，键名与合成 ID 一致，见下方示例。
 
+托管包装器会报告实际失败。详细渲染输出保存在新建的 .log 文件，报错时先看返回的错误末段，缺信息时查日志。使用独立 CLI 时保留完整输出，手动检查报错。
+
 这条命令已覆盖严格渲染、页面离线加载、视频规格和抽帧。看返回结果和拼图，补看关键时刻即可。若成片未变，只修复了检查环境或移动了交付文件，用新拼图路径直接复验，省去重复渲染。
 
 ```sh
-"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames-rechecked.png --check-only
+"$BOX_AGENT_PYTHON" scripts/render.py . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames-rechecked.png --check-only
 ```
 
 固定机位、确有一块始终不动且光色不变的区域时，加 `--steady-region X Y W H`，使用成片像素。脚本逐帧检查该区域平均 RGB 的相邻变化，超过 3 级时报告峰值帧（从 0 开始）。先查看该帧和前一帧，排除主体经过、转场、光照和压缩噪声。发现非预期闪色时，统一渲染环境，必要时用同一进程导出无损帧后编码，复查相同区域。只有确认开头不稳定才留预卷，编码时去除，确保交付时长和音画同步。没有稳定参照时不要给运动镜头强加固定区域。
@@ -63,16 +65,18 @@
       document.fonts.ready,
       ...Array.from(document.images, image => image.decode())
     ]);
-    window.seekHyperframes = async time => { timeline.pause(time); };
+    window.seekHyperframes = async time => { timeline.pause().totalTime(time, false); };
   </script>
 </body>
 </html>
 ```
 
+自绘画面不能只在 `seekHyperframes` 中绘制。导出器驱动注册时间轴，给时钟补间加同步 `onUpdate`，如 `timeline.to(clock, {t: duration, duration, ease: "none", onUpdate: () => drawFrame(clock.t)}, 0)`。资源就绪时显式画首帧。预览用 `timeline.pause().totalTime(time, false)`，让回调同样生效。对需要逐帧异步等待的画面，用 [独立绘制](draw.md)。交付时按动作区间给 render.py 传 `--expect-motion 起秒 止秒`，按事件传 `--review-at 秒`，有声加 `--require-audio`。混音独立完成时用 `--mix 完整混音.wav`，仅替换音轨再加 `--reuse-video 已有.mp4`，指定新输出。
+
 同一个时间点应始终得到同一帧。使用暂停的时间轴和绝对时序，程序化姿态按时间求值。图片、字体、视频等素材按实际路径载入并等它们就绪。图片在 CSS、SVG 或 Canvas 里引用时也要纳入加载检查。独立图层可以直接放进合成，结构复杂的镜头可以做成子合成再排进根时间轴。音视频片段用 HyperFrames 的开始时间、时长和轨道属性来安排。
 
 ## 看实际导出的画面
 
-从预览挑一个关键风格帧，从草稿挑运动发生前、中、后的三帧。对照需求先看主体、光线和构图，再查时序。出最终片后，重新从最终 MP4 抽帧，核对版式和中文字幕。严格检查、解码和视觉核对都完成后再交付。发现错色、素材缺失或画面偏离参考时，改对应的素材和合成后复看。用能回答问题的关键帧就够了。
+复杂或高成本镜头可先预览关键时刻。先看正式导出返回的成片拼图，核对主体、光线、构图、版式、中文字幕和动作前后。只补看未覆盖的时刻或细节。发现错色、素材缺失或画面偏离参考时，修正并核对受影响部分。严格检查、解码和视觉核对都完成后再交付。
 
-将可编辑工程解压到新目录，核对入口、引用路径和素材。有条件时用解压后的副本导出。工程里留源码、可分发字体、素材、参数与运行说明。最终视频可在工程 ZIP 之外单独交付。
+可编辑工程保留源码、可分发字体、素材和运行说明。交付 ZIP 时解压到新目录核对入口和引用，承诺重建时从副本导出验证。

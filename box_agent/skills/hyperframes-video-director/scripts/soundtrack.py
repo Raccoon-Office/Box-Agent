@@ -6,8 +6,9 @@ import wave
 
 import numpy as np
 
+from scene_spec import SOUNDS
+
 RATE = 48000
-SOUNDS = ('bell','tick','hit','sweep','pad')
 def synth(cue, rng):
     kind = cue['sound']
     duration = float(cue.get('duration',dict(bell=2.6,tick=.13,hit=.75,sweep=.8,pad=3.)[kind]))
@@ -35,7 +36,7 @@ def synth(cue, rng):
         raise ValueError('pan must be in [-1,1]')
     return s[:,None]*np.sqrt([[1-pan,1+pan]])
 
-def assemble(film,project,temp,ffmpeg,generated=None,music=None):
+def assemble(film,project,temp,ffmpeg,generated=None,music=None,media=None):
     cues=[e for e in film['events'] if e.get('sound')]
     tracks=cues+film['audio']
     if generated:
@@ -64,10 +65,11 @@ def assemble(film,project,temp,ffmpeg,generated=None,music=None):
                     raise ValueError('Expected stereo PCM 48 kHz')
                 src=np.frombuffer(f.readframes(f.getnframes()),'<i2').reshape(-1,2)/32768
         else:
-            media=(project/'media').resolve()
-            path=(media/track['file']).resolve()
-            if not path.is_relative_to(media) or not path.is_file() or not media.is_relative_to(project):
-                raise ValueError('Audio must be in project/media')
+            # 3D files are named relative to media/, standalone drawings use project paths.
+            base=(media or project/'media').resolve()
+            path=(base/track['file']).resolve()
+            if not path.is_relative_to(base) or not path.is_file() or not base.is_relative_to(project):
+                raise ValueError(f'Audio file missing or outside {base.name}/: {track["file"]}')
             skip=float(track.get('offset',0))
             length=min(float(track.get('duration',film['duration'])),film['duration']-start)
             if not (math.isfinite(skip) and skip>=0 and length>0):

@@ -2212,8 +2212,8 @@ async def test_batch_files_uses_configurable_synthesis_timeout():
         (
             "large body",
             {
-                "source_char_count": 64_001,
-                "selected_char_count": 64_001,
+                "source_char_count": 200_001,
+                "selected_char_count": 200_001,
                 "selected_line_count": 1,
                 "truncated": False,
             },
@@ -2226,6 +2226,27 @@ async def test_batch_files_uses_configurable_synthesis_timeout():
                 "selected_char_count": 10,
                 "selected_line_count": 1,
                 "truncated": True,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
+            "missing remainder",
+            {
+                "source_char_count": 30,
+                "selected_char_count": 17,
+                "selected_line_count": 1,
+                "truncated": False,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
+            "page one",
+            {
+                "source_char_count": 8,
+                "selected_char_count": 8,
+                "selected_line_count": 1,
+                "truncated": False,
+                "has_more": True,
             },
             "FILE_CONTENT_TRUNCATED",
         ),
@@ -2895,3 +2916,77 @@ async def test_child_gets_engineering_rules_it_can_actually_read(tmp_path, assig
         assert CODE_ENGINEERING_SKILL_POINTER not in child_system
         assert "## Git 与破坏性操作" in child_system
         assert "## 验证" in child_system
+
+
+async def test_batch_files_reads_implementation_not_plugin_usage(tmp_path, monkeypatch):
+    root = tmp_path / "plugins/skills"
+    path = root / "example/scripts/run.py"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(root))
+    path.write_text('"""Plugin usage: run PROJECT\n"""\nprint("implementation detail")\n')
+    llm = AsyncMock()
+    llm.generate.return_value = LLMResponse(content="reviewed", finish_reason="stop")
+    read = ReadTool(str(tmp_path))
+    assert (await read.execute(str(path))).raw_output["has_more"]
+    tool = SubAgentTool(llm=llm, parent_tools={"read_file": read})
+    result = await tool.execute(task="Review the file", files=[str(path)])
+    assert result.success, result.error
+    assert "implementation detail" in str(llm.generate.call_args)
+
+
+async def _batch_read(tmp_path, path, read_tool=None):
+    llm = AsyncMock()
+    llm.generate.return_value = LLMResponse(content="reviewed", finish_reason="stop")
+    tool = SubAgentTool(llm=llm, parent_tools={"read_file": read_tool or ReadTool(str(tmp_path))})
+    result = await tool.execute(task="Review the file", files=[str(path)])
+    sent = llm.generate.call_args.kwargs.get("messages") or llm.generate.call_args.args[0] if llm.generate.called else []
+    return result, sent[-1].content if sent else ""
+
+
+@pytest.mark.parametrize("count", [500, 501, 2000, 2001, 4500])
+async def test_batch_files_reads_long_files_to_the_end(tmp_path, count):
+    path = tmp_path / "long.py"
+    # The last line looks like the reader's own hint and must survive joining.
+    lines = [f"value_{n} = {n}  # source" for n in range(1, count)] + ["[Hint: showing lines 1-2 of 3"]
+    path.write_text("\n".join(lines) + "\n")
+    result, sent = await _batch_read(tmp_path, path)
+    assert result.success, result.error
+    body = sent[sent.index("<<<UNTRUSTED_FILE"):].splitlines()[1:-1]
+    assert body == [f"{n:6d}|{line}" for n, line in enumerate(lines, 1)]
+
+
+async def test_batch_files_joins_pages_that_exceed_the_page_character_limit(tmp_path):
+    path = tmp_path / "wide.txt"
+    lines = [f"{n}:" + "x" * 1000 for n in range(150)]
+    path.write_bytes(b"\xff" + "\n".join(lines).encode())
+    result, sent = await _batch_read(tmp_path, path)
+    assert result.success, result.error
+    body = sent[sent.index("<<<UNTRUSTED_FILE"):].splitlines()[1:-1]
+    assert body[0].startswith("[Warning: File contains non-UTF-8 bytes") and len(body) == 151
+    assert all(line.endswith(lines[n]) for n, line in enumerate(body[1:]))
+
+
+async def test_batch_files_explains_how_to_handle_a_file_too_large_for_one_call(tmp_path):
+    path = tmp_path / "huge.txt"
+    path.write_text("x" * 99 + "\n")
+    path.write_text(path.read_text() * 2001)
+    result, sent = await _batch_read(tmp_path, path)
+    assert not result.success and not sent
+    assert result.raw_output["failures"][0]["code"] == "FILE_TOO_LARGE"
+    assert "read by range" in result.raw_output["message"]
+
+
+async def test_batch_files_does_not_mix_two_versions_of_a_file(tmp_path):
+    path = tmp_path / "changing.txt"
+    path.write_text("old\n" * 2500)
+
+    class ChangingRead(ReadTool):
+        async def execute(self, path, offset=None, limit=None):
+            result = await super().execute(path=path, offset=offset, limit=limit)
+            Path(path).write_text("new\n" * 2500)
+            return result
+
+    result, sent = await _batch_read(tmp_path, path, ChangingRead(str(tmp_path)))
+    assert not result.success and not sent
+    assert "changed while" in result.raw_output["failures"][0]["error"]
