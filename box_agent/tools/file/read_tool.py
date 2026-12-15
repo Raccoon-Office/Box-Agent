@@ -22,6 +22,7 @@ from ..file_tools import _binary_file_error, _decode_text, _encoding_parameter, 
 from ..safety import validate_path_in_workspace
 
 if TYPE_CHECKING:
+    from ..attachment_versions import AttachmentVersions
     from ..permissions import PermissionEngine
 
 
@@ -464,7 +465,7 @@ class ReadTool(Tool):
             observed: dict[str, tuple[int, int, str]] = {}
             result = await run_session_io(
                 self._read_page, file_path, path, offset, limit, default_page, byte_offset, encoding,
-                versions.selected if versions else set(), observed,
+                versions, observed,
             )
             if result.success and versions:
                 for key, version in observed.items():
@@ -477,10 +478,10 @@ class ReadTool(Tool):
     def _read_page(
         self, file_path: Path, path: str, offset: int, limit: int, default_page: bool,
         byte_offset: int | None, encoding: str,
-        selected: set[str], observed: dict[str, tuple[int, int, str]],
+        versions: AttachmentVersions | None, observed: dict[str, tuple[int, int, str]],
     ) -> ToolResult:
-        key = str(file_path.resolve())
-        track = key in selected
+        key = versions.key(str(file_path.resolve())) if versions else None
+        track = key is not None
         start = offset - 1
         with open(file_path, "rb") as stream:
             if track:
@@ -506,8 +507,7 @@ class ReadTool(Tool):
                     except OSError:
                         return result
                     after = os.fstat(stream.fileno())
-                    if (key in selected
-                            and version[:2] == (identity.st_dev, identity.st_ino)
+                    if (version[:2] == (identity.st_dev, identity.st_ino)
                             and (identity.st_mtime_ns, identity.st_size) == (after.st_mtime_ns, after.st_size)):
                         observed[key] = version
                 return result

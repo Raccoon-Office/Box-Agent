@@ -8,6 +8,55 @@ from box_agent.tools.attachment_versions import AttachmentVersions
 from box_agent.tools.jupyter_tool import _kernel_write_guard_setup_code
 
 
+def test_kernel_only_returns_changes_for_current_grants_and_unchanged_baselines(tmp_path):
+    from box_agent.tools.kernel_attachment_guard import accept_kernel_versions
+
+    paths = [str(tmp_path / name) for name in ("kept", "read", "written", "updated", "revoked")]
+    kept, read, written, updated, revoked = paths
+    versions = AttachmentVersions()
+    versions.replace(paths)
+    before = (1, 2, "a" * 64)
+    latest = (1, 2, "b" * 64)
+    versions.observed.update(dict.fromkeys(paths, before))
+    snapshot = versions.snapshot()
+    versions.observed[updated] = latest
+    versions.replace(paths[:-1])
+    accept_kernel_versions(versions, snapshot, {
+        read: list(latest), written: None, updated: None, revoked: list(latest),
+    })
+    assert versions.observed == {kept: before, read: latest, updated: latest}
+
+
+def test_kernel_matches_case_alias_for_conflicts_reads_and_writer_cleanup(tmp_path):
+    from box_agent.tools.jupyter_tool import _KERNEL_WRITE_GUARD_DISABLE_CODE
+
+    original = tmp_path / "Report.txt"
+    alias = tmp_path / "report.txt"
+    original.write_text("before")
+    if not alias.exists() or not alias.samefile(original):
+        pytest.skip("requires a case-insensitive volume")
+    versions = AttachmentVersions()
+    versions.replace([str(original)])
+    versions.observe(original)
+    original.write_text("external")
+    code = _kernel_write_guard_setup_code(tmp_path, attachment_versions=versions) + f'''
+import pathlib
+p = pathlib.Path({str(alias)!r})
+try:
+    p.write_text('stale')
+except PermissionError as error:
+    assert 'ATTACHMENT_EXTERNAL_CHANGED' in str(error)
+else:
+    raise AssertionError('changed original was overwritten')
+assert p.read_text() == 'external'
+handle = p.open('w')
+handle.write('saved')
+''' + _KERNEL_WRITE_GUARD_DISABLE_CODE + '\nassert handle.closed'
+    result = subprocess.run([sys.executable, '-c', code], text=True, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert original.read_text() == 'saved'
+
+
 @pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='requires dir_fd support')
 @pytest.mark.parametrize('flags', ['os.O_TRUNC', 'os.O_WRONLY | os.O_TRUNC'])
 def test_directory_relative_truncate_preserves_changed_original(tmp_path, flags):
@@ -212,7 +261,7 @@ def test_kernel_writer_cleanup_failure_preserves_output_and_invalidates_version(
     class Session:
         workspace = tmp_path
         sandbox_env = SimpleNamespace(runtime_env={})
-        def execute(self, code, timeout):
+        def execute(self, code, timeout, *, attachment_updates=None):
             calls.append(code)
             if code == 'user code':
                 return ('completed output', ['completed.png'], None)

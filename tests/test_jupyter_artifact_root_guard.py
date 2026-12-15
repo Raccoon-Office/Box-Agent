@@ -101,6 +101,55 @@ async def test_execute_code_blocks_parent_writes_and_allows_cwd_writes(
 
 
 @pytest.mark.asyncio
+async def test_large_attachment_history_survives_unrelated_cells_and_bulk_reads(tmp_path, monkeypatch):
+    from box_agent.tools.attachment_versions import AttachmentVersions
+    from box_agent.tools.file_tools import WriteTool
+
+    async def skip_packages(self, _on_progress=None):
+        pass
+
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", skip_packages)
+    workspace = tmp_path / "session"
+    workspace.mkdir()
+    files = [workspace / f"项目销售报告-审核完成版-{i:03d}.txt" for i in range(400)]
+    for path in files:
+        path.write_text("before")
+    versions = AttachmentVersions()
+    versions.replace([str(path) for path in files])
+    for path in files:
+        versions.observe(path)
+    baseline = versions.observed.copy()
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace), runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    writer = WriteTool(workspace_dir=str(workspace))
+    tool._attachment_versions = writer._attachment_versions = versions
+
+    async def run(code):
+        result = await tool.execute(code=code, session_id="large-history")
+        assert result.success, result.error
+
+    try:
+        files[0].write_text("external")
+        await run("print(2 + 2)")
+        assert versions.observed == baseline
+        assert "ATTACHMENT_EXTERNAL_CHANGED" in versions.check_write(files[0])
+        await run(f"from pathlib import Path\np = Path({str(files[0])!r})\nprint(p.read_text())")
+        assert (await writer.execute(path=str(files[0]), content="after reread")).success
+        # Even when the changes alone exceed the 32 KiB stdout preview, all
+        # confirmed reads reach the next cell without spilling internal data.
+        versions.observed.clear()
+        await run("for item in p.parent.glob('*.txt'):\n    item.read_text()")
+        assert len(versions.observed) == len(files)
+        await run("p.write_text('saved')")
+        assert str(files[0]) not in versions.observed
+        assert len(versions.observed) == len(files) - 1
+        assert not list((workspace / ".box-agent" / "tool-results").glob("stdout-*.txt"))
+    finally:
+        await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
 async def test_original_file_conflict_and_exact_file_scope(tmp_path, monkeypatch):
     from box_agent.tools.attachment_versions import AttachmentVersions
 
@@ -151,11 +200,16 @@ async def test_original_file_conflict_and_exact_file_scope(tmp_path, monkeypatch
         assert not denied.success
         assert "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE" in denied.error
         assert sibling.read_text() == "keep"
-        versions.replace([])
+        versions.replace([str(sibling)])
         revoked = await run("p.write_text('revoked')")
         assert not revoked.success
         assert "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE" in revoked.error
         assert original.read_text() == "updated"
+        assert (await run(f"q = Path({str(sibling)!r}); q.write_text(q.read_text() + '!')")).success
+        versions.replace([])
+        removed = await run("q.write_text('revoked')")
+        assert not removed.success and "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE" in removed.error
+        assert sibling.read_text() == "keep!"
     finally:
         await JupyterSandboxTool.shutdown_all()
 

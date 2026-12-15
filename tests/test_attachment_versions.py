@@ -26,6 +26,98 @@ def original(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("change", ["edit", "move", "revoke"])
+async def test_abandoning_a_conflicted_draft_allows_another_delivery(original, change, resume):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
+
+    target, grants, _, options = original
+    assert (await ReadTool(**options).execute(str(target))).success
+    writer = WriteTool(**options)
+    context = CompletionContext((), lambda: False, resume_scope=[])
+    checks = await CompletionChecks.create({writer.name: writer}, context)
+
+    async def write(**args):
+        return await writer.invoke(args, context=ToolInvocationContext(completion_gate=checks.gates[writer.name]))
+
+    assert (await write(path=str(target), content="draft", chunk_index=0, final=False)).success
+    draft = writer._pending[target].temporary
+    if resume:
+        checks.suspend()
+        writer.cleanup_pending_writes()
+        checks = await CompletionChecks.create({writer.name: writer}, context)
+    actual = target
+    if change == "move":
+        actual = target.rename(target.with_suffix(".moved"))
+    elif change == "edit":
+        target.write_text("user edit")
+    else:
+        grants.replace_attachment_files([])
+    refused = await write(path=str(target), content="last", chunk_index=1)
+    assert not refused.success
+    assert (await checks.check())[0].code == "WRITE_FILE_UNCOMMITTED"
+    cancelled = await write(path=str(target), content="", cancel=True)
+    assert cancelled.success and cancelled.permission_request is None
+    assert not draft.exists()
+    assert (await write(path="other.txt", content="independent")).success
+    assert await checks.check() == []
+    assert actual.read_text() == ("user edit" if change == "edit" else "before")
+    assert target.exists() == (change != "move")
+    checks.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_access", [False, True])
+@pytest.mark.parametrize("tool", [WriteTool, AppendTool, EditTool, StagedFileWriteTool, BashTool])
+async def test_case_alias_cannot_overwrite_a_changed_original(original, full_access, tool):
+    _, grants, _, options = original
+    workspace = Path(options["workspace_dir"])
+    path = workspace / "SalesReport.txt"
+    alias = workspace / "salesreport.txt"
+    path.write_text("before")
+    if not alias.exists() or not alias.samefile(path):
+        pytest.skip("requires a case-insensitive volume")
+    if tool is BashTool and os.name == "nt":
+        pytest.skip("POSIX shell integration")
+    grants.replace_attachment_files([str(path)])
+    config = dict(workspace_dir=str(workspace), allow_full_access=True) if full_access else options
+    reader, writer = ReadTool(**config), tool(**config)
+    reader._attachment_versions = writer._attachment_versions = grants.attachment_versions
+    assert (await reader.execute(str(path))).success
+    path.write_text("external")
+    if tool is BashTool:
+        result = await writer.execute(command=f"printf stale > {alias.name}")
+    elif tool is StagedFileWriteTool:
+        result = await writer.execute(action="begin", path=str(alias))
+    elif tool is EditTool:
+        result = await writer.execute(path=str(alias), old_str="external", new_str="stale")
+    else:
+        result = await writer.execute(path=str(alias), content="stale")
+    assert not result.success and "ATTACHMENT_EXTERNAL_CHANGED" in result.error
+    assert path.read_text() == "external"
+    assert (await reader.execute(str(alias))).success
+    assert grants.attachment_versions.check_write(path) is None
+    if tool is WriteTool:
+        assert (await writer.execute(path=str(alias), content="fresh")).success
+        assert grants.attachment_versions.check_write(path) is None
+        assert path.read_text() == "fresh"
+
+
+def test_similar_spelling_alone_never_selects_a_different_file(original):
+    target, grants, _, _ = original
+    other = target.with_name("ORIGINAL.TXT")
+    if other.exists():
+        pytest.skip("requires a case-sensitive volume")
+    other.write_text("before")
+    grants.attachment_versions.observe(target)
+    other.write_text("other")
+    assert grants.attachment_versions.check_write(other) is None
+    assert not grants.has_attachment_file_grant(other)
+    assert grants.attachment_versions.check_write(target) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX shell integration')
 @pytest.mark.parametrize('full_access', [False, True])
 @pytest.mark.parametrize('command', [

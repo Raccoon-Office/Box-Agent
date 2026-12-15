@@ -1351,8 +1351,8 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         try:
             target = self._target(path)
             state = self._pending.get(target)
-            if error := await asyncio.to_thread(self._permission_error, target):
-                return self._active_result(state, error) if state is not None else error
+            # Cancelling only discards our own draft or restored checkpoint.
+            # A conflict or revoked grant must not prevent abandoning the write.
             if cancel:
                 if content != "":
                     err = ToolResult(
@@ -1403,6 +1403,8 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     content=f"Cancelled uncommitted write_file transaction for {target}.",
                     raw_output=raw_output,
                 )
+            if error := await asyncio.to_thread(self._permission_error, target):
+                return self._active_result(state, error) if state is not None else error
             if chunk_index is None:
                 if state is not None and state.conflicted_chunks:
                     return self._conflict_result(state)

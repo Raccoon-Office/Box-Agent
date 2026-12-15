@@ -26,6 +26,9 @@ from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
 from .base import Tool, ToolResult, current_tool_run_control
+from .kernel_attachment_guard import (
+    ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
+)
 from .output_capture import CapturedOutput, OutputCapture, bound_output_text
 from .permissions import FILESYSTEM_READ, PermissionEngine
 from .python_environment import probe_python
@@ -205,7 +208,9 @@ async def _start_sandbox_kernel(
         raise RuntimeError(f"Sandbox kernel startup failed: {exc}") from exc
 
 
-def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, command_guard="", attachment_versions=None) -> str:
+def _kernel_write_guard_setup_code(
+    workspace: Path, reference_policy=None, command_guard="", attachment_versions=None, *, reuse_selection=False,
+) -> str:
     """Build kernel code that confines user writes to artifact/internal roots."""
     roots = (
         workspace.resolve(),
@@ -215,8 +220,7 @@ def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, comma
     )
     encoded_roots = json.dumps([str(root) for root in roots])
     protected, allowed_deletions = reference_policy or ([], [])
-    from .kernel_attachment_guard import kernel_attachment_setup
-    attachment_setup = kernel_attachment_setup(attachment_versions)
+    attachment_setup = kernel_attachment_setup(attachment_versions, reuse_selection=reuse_selection)
     return f"""
 import os as _box_guard_os
 import sys as _box_guard_sys
@@ -250,7 +254,7 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
         if not isinstance(raw_path, str):
             return True
         resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(raw_path))
-        if resolved in getattr(_box_guard_sys, "_box_attachment_versions", {{}}):
+        if resolved in _box_guard_sys._box_attachment_selected:
             return True
         for root in getattr(_box_guard_sys, "_box_agent_write_roots", ()):
             try:
@@ -362,23 +366,37 @@ def _execute_with_kernel_write_guard(
 ) -> tuple[str, list[str], Optional[str]]:
     guard_disabled = False
     try:
-        setup = _kernel_write_guard_setup_code(session.workspace, reference_policy, attachment_versions=attachment_versions)
+        snapshot = attachment_versions.snapshot() if attachment_versions else None
+        selected = snapshot.selected if snapshot else None
+        # Grant replacement publishes a new set. Reuse the index in this
+        # kernel only after a successful setup with the very same selection.
+        reuse = bool(selected) and getattr(session, "_attachment_selection", None) is selected
+        session._attachment_selection = None
+        setup = _kernel_write_guard_setup_code(
+            session.workspace, reference_policy, attachment_versions=snapshot, reuse_selection=reuse,
+        )
         if scratch_dir is not None and scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
             # A cleanup handoff can retire the directory inherited at kernel startup.
             setup += f"\n_box_guard_os.environ[{SKILL_SCRATCH_ENV!r}] = {scratch_dir!r}\n"
         setup_result = session.execute(setup, timeout=min(timeout, 10))
         if setup_result[2] is not None:
             return setup_result
-        snapshot = {key: attachment_versions.observed.get(key) for key in attachment_versions.selected} if attachment_versions else {}
+        session._attachment_selection = selected
         result = session.execute(code, timeout)
-        if attachment_versions and snapshot:
-            from .kernel_attachment_guard import KERNEL_ATTACHMENT_STATE, accept_kernel_versions
+        if selected:
+            updates = {}
             if result[2] == KERNEL_EXEC_TIMEOUT:
                 state = ("", [], result[2])
             else:
-                state = session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE + KERNEL_ATTACHMENT_STATE, timeout=5)
+                state = session.execute(
+                    _KERNEL_WRITE_GUARD_DISABLE_CODE + KERNEL_ATTACHMENT_STATE,
+                    timeout=5, attachment_updates=updates,
+                )
                 guard_disabled = True
-            accept_kernel_versions(attachment_versions, snapshot, state)
+            if state[2]:
+                # A busy or failed kernel cannot confirm which writers closed.
+                updates = dict.fromkeys(snapshot.observed)
+            accept_kernel_versions(attachment_versions, snapshot, updates)
             if state[2] and result[2] != KERNEL_EXEC_TIMEOUT:
                 result = (result[0], result[1], '\n'.join(filter(None, (result[2], state[2]))))
         return result
@@ -1346,7 +1364,9 @@ except ImportError:
         except Exception:
             return False
 
-    def execute(self, code: str, timeout: int = 60) -> tuple[str, list[str], Optional[str]]:
+    def execute(
+        self, code: str, timeout: int = 60, *, attachment_updates: dict | None = None,
+    ) -> tuple[str, list[str], Optional[str]]:
         """Execute code and return (stdout, images, error)."""
         if self._kc is None:
             return "", [], "Kernel not initialized"
@@ -1407,6 +1427,8 @@ except ImportError:
 
                     elif msg_type in ("display_data", "execute_result"):
                         data = content.get("data", {})
+                        if attachment_updates is not None and isinstance(data.get(ATTACHMENT_UPDATES_MIME), dict):
+                            attachment_updates.update(data[ATTACHMENT_UPDATES_MIME])
                         if "image/png" in data:
                             images.append("[PNG Image]")
 

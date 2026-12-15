@@ -1863,9 +1863,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             attachment_write_paths = []
             versions = (getattr(self._perm, 'attachment_versions', None) if self._perm
                         else getattr(self, '_attachment_versions', None))
-            # replace() publishes a new set. Keep the reference for O(1) operand
-            # lookup without enumerating the session's other attachments.
-            selected = versions.selected if versions else frozenset()
+            # Look up only this command's operands, including case aliases.
+            selected = versions if versions and versions.selected else frozenset()
             if self._perm:
                 from .permissions import (
                     FILESYSTEM_READ,
@@ -1930,7 +1929,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     )
                     # Unknown commands are potential writers, not proven readers.
                     # This only tightens selected-file access; it grants no directory capability.
-                    is_original = bool(selected) and self._perm.is_attachment_file(Path(p))
+                    is_original = bool(selected) and await asyncio.to_thread(self._perm.is_attachment_file, Path(p))
                     if is_original and cap != FILESYSTEM_WRITE and await asyncio.to_thread(
                         attachment_command_may_write, command, p, self.workspace_dir, environment=permission_env,
                     ):
@@ -2005,8 +2004,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 )
                 absolute = extract_absolute_paths(checked_command, environment=permission_env)
                 for target_name in dict.fromkeys([*absolute, *relative]):
-                    target = Path(target_name).resolve()
-                    if str(target) not in selected:
+                    target = await asyncio.to_thread(Path(target_name).resolve)
+                    if await asyncio.to_thread(versions.key, str(target)) is None:
                         continue
                     writing = (relative.get(target_name)
                                or _path_requires_write_permission(checked_command, target_name)

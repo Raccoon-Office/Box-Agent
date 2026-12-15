@@ -28,7 +28,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Mapping, Set
+from collections.abc import Container, Mapping
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -409,7 +409,7 @@ class PermissionEngine:
         )
 
     def is_attachment_file(self, target: Path) -> bool:
-        return bool(self._grant_store and str(target.resolve()) in self._grant_store.attachment_versions.selected)
+        return bool(self._grant_store and str(target.resolve()) in self._grant_store.attachment_versions)
 
     @property
     def attachment_versions(self) -> AttachmentVersions | None:
@@ -424,12 +424,7 @@ class PermissionEngine:
 
     def record_attachment_write(self, target: Path, digest: str | None = None) -> None:
         if self._grant_store:
-            versions = self._grant_store.attachment_versions
-            target = target.resolve()
-            # Scripts have no trusted output digest: a subsequent write must read again.
-            versions.observed.pop(str(target), None)
-            if digest:
-                versions.accept_written(target, digest)
+            self._grant_store.attachment_versions.record_write(target.resolve(), digest)
 
     # ── filesystem ──
 
@@ -1092,7 +1087,7 @@ def attachment_command_may_write(
     return False
 
 
-def _workspace_script_writes(invocation, executable, cwd: Path, workspace: Path, selected: Set[str]):
+def _workspace_script_writes(invocation, executable, cwd: Path, workspace: Path, selected: Container[str]):
     """Inspect one explicitly invoked local script, never its imports or child scripts."""
     program = Path(executable).name.lower().removesuffix(".exe")
     if program in {"sh", "bash", "zsh", "dash", "node", "perl"} or re.fullmatch(r"python[0-9.]*", program):
@@ -1154,7 +1149,7 @@ def extract_relative_shell_paths(
     workspace_dir: str | Path | None,
     *,
     environment: Mapping[str, str] | None = None,
-    attachment_files: Set[str] = frozenset(),
+    attachment_files: Container[str] = frozenset(),
 ) -> dict[str, bool]:
     """Resolve relative operands and record shell path read/write roles.
 

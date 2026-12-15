@@ -1,11 +1,24 @@
 """Original-file version checks used by the existing isolated Python write guard."""
 from __future__ import annotations
 
-import json
-
 _KERNEL_ATTACHMENT_HELPERS = r'''
 import hashlib as _box_attachment_hashlib
 import stat as _box_attachment_stat
+import unicodedata as _box_attachment_unicode
+
+def _box_attachment_key(path):
+    # Mirror AttachmentVersions.key in the isolated interpreter. This lookup
+    # is only for version tracking, never for granting access to a path.
+    if path in _box_guard_sys._box_attachment_selected:
+        return path
+    spelling = _box_attachment_unicode.normalize('NFD', path).casefold()
+    for candidate in _box_guard_sys._box_attachment_spellings.get(spelling, ()):
+        try:
+            if _box_guard_os.path.samestat(_box_guard_os.lstat(path), _box_guard_os.lstat(candidate)):
+                return candidate
+        except (OSError, ValueError):
+            continue
+    return None
 
 def _box_attachment_version(path):
     info = _box_guard_os.lstat(path)
@@ -42,13 +55,14 @@ def _box_attachment_has_writer(path):
     return False
 
 def _box_attachment_check_write(path):
-    if not getattr(_box_guard_sys, '_box_attachment_versions', None):
+    if not _box_guard_sys._box_attachment_selected:
         return
     if not isinstance(path, (str, bytes, _box_guard_os.PathLike)):
         return
     resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(_box_guard_os.fsdecode(path)))
     versions = _box_guard_sys._box_attachment_versions
-    if resolved not in versions:
+    resolved = _box_attachment_key(resolved)
+    if resolved is None:
         return
     if resolved in getattr(_box_guard_sys, '_box_attachment_failed_paths', ()):
         raise PermissionError('ATTACHMENT_HANDLE_CLEANUP_FAILED: Preserve the original; a previous writer could not be finalized. Use another output path or a fresh kernel.')
@@ -61,12 +75,12 @@ def _box_attachment_check_write(path):
         current = _box_attachment_version(resolved)
     except OSError:
         raise PermissionError('ATTACHMENT_EXTERNAL_CHANGED: Original file is missing or unreadable. Preserve it and re-select it before saving.')
-    baseline = versions[resolved]
+    baseline = versions.get(resolved)
     if baseline is None:
         raise PermissionError('ATTACHMENT_READ_REQUIRED: Read the original file before writing. Do not request directory access.')
     if tuple(baseline) != current:
         raise PermissionError('ATTACHMENT_EXTERNAL_CHANGED: Original changed after reading. Preserve it, inform the user, and read the latest version before editing again.')
-    _box_guard_sys._box_attachment_written.add(resolved)
+    _box_guard_sys._box_attachment_updates[resolved] = None
 
 # An audit open event precedes even a failed open. Observe only a completed
 # read, and never promote buffered bytes from an older handle to a new version.
@@ -112,12 +126,12 @@ class _BoxAttachmentReader:
             return result
         self._stamp = None  # At most one digest per handle, including line iteration.
         versions = _box_guard_sys._box_attachment_versions
-        if self._path in versions and not _box_attachment_has_writer(self._path):
+        if self._path in _box_guard_sys._box_attachment_selected and not _box_attachment_has_writer(self._path):
             try:
                 version = _box_attachment_version(self._path)
                 if stamp[:2] == version[:2] and stamp == _box_attachment_stamp(self._stream):
                     versions[self._path] = version
-                    _box_guard_sys._box_attachment_written.discard(self._path)
+                    _box_guard_sys._box_attachment_updates[self._path] = version
             except (OSError, ValueError):
                 pass
         return result
@@ -132,12 +146,12 @@ def _box_attachment_scoped_open(_impl, /, *args, **kwargs):
         scope.remaining = previous
 
 def _box_attachment_require_tracked_open(path):
-    if not getattr(_box_guard_sys, '_box_attachment_versions', None):
+    if not _box_guard_sys._box_attachment_selected:
         return
     if not isinstance(path, (str, bytes, _box_guard_os.PathLike)):
         return
     resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(_box_guard_os.fsdecode(path)))
-    if resolved in getattr(_box_guard_sys, '_box_attachment_versions', {}):
+    if _box_attachment_key(resolved) is not None:
         scope = _box_guard_sys._box_attachment_open_scope
         if not getattr(scope, 'remaining', 0):
             raise PermissionError('ATTACHMENT_HANDLE_UNTRACKED: Open originals with open, io.open, Path.open or os.open, and finish writing in the same execute_code call.')
@@ -163,8 +177,8 @@ def _box_attachment_os_open(path, flags, *args, **kwargs):
     fd = _box_attachment_scoped_open(_box_guard_sys._box_attachment_original_os_open, path, flags, *args, **kwargs)
     # A reused descriptor is a new resource, not the previously tracked file.
     _box_guard_sys._box_attachment_write_fds.pop(fd, None)
-    if (flags & (_box_guard_os.O_WRONLY | _box_guard_os.O_RDWR)
-            and resolved in _box_guard_sys._box_attachment_versions):
+    resolved = _box_attachment_key(resolved)
+    if flags & (_box_guard_os.O_WRONLY | _box_guard_os.O_RDWR) and resolved is not None:
         info = _box_guard_os.fstat(fd)
         _box_guard_sys._box_attachment_write_fds[fd] = (resolved, info.st_dev, info.st_ino)
     return fd
@@ -191,7 +205,7 @@ def _box_attachment_os_dup2(fd, fd2, *args, **kwargs):
 
 def _box_attachment_finalize_writers():
     """Finish buffered writes before returning control between cells."""
-    if not getattr(_box_guard_sys, '_box_attachment_versions', None):
+    if not _box_guard_sys._box_attachment_selected:
         return
     errors = []
     streams = _box_guard_sys._box_attachment_write_streams
@@ -280,7 +294,8 @@ def _box_attachment_wrap_open(owner, name):
             path = _box_guard_os.path.realpath(_box_guard_os.path.abspath(_box_guard_os.fsdecode(file)))
         else:
             return stream
-        if path not in _box_guard_sys._box_attachment_versions:
+        path = _box_attachment_key(path)
+        if path is None:
             return stream
         if not previous and not any(c in mode for c in 'wax+'):
             return _BoxAttachmentReader(stream, path)
@@ -331,33 +346,41 @@ _box_attachment_restore_openers()
 '''
 
 
-def kernel_attachment_setup(versions):
-    snapshot = {key: versions.observed.get(key) for key in versions.selected} if versions else {}
-    return (_KERNEL_ATTACHMENT_HELPERS
-            + f'\n_box_guard_sys._box_attachment_versions = {snapshot!r}\n'
-            + '_box_guard_sys._box_attachment_written = set()\n'
-            + ('_box_attachment_track_handles()\n' if snapshot else ''))
+def kernel_attachment_setup(versions, *, reuse_selection=False):
+    selected = versions.selected if versions else set()
+    observed = versions.observed if versions else {}
+    setup = _KERNEL_ATTACHMENT_HELPERS
+    if not reuse_selection:
+        # Index names only when this kernel receives a different grant set.
+        setup += f'\n_box_guard_sys._box_attachment_selected = {selected!r}\n'
+        setup += '''
+_box_guard_sys._box_attachment_spellings = {}
+for _box_path in _box_guard_sys._box_attachment_selected:
+    _box_spelling = _box_attachment_unicode.normalize('NFD', _box_path).casefold()
+    _box_guard_sys._box_attachment_spellings.setdefault(_box_spelling, []).append(_box_path)
+'''
+    setup += f'\n_box_guard_sys._box_attachment_versions = {observed!r}\n'
+    setup += '_box_guard_sys._box_attachment_updates = {}\n'
+    if selected:
+        setup += '_box_attachment_track_handles()\n'
+    return setup
 
 
-KERNEL_ATTACHMENT_STATE = """
-import json as _box_attachment_json
-print(_box_attachment_json.dumps({
-    path: None if path in _box_guard_sys._box_attachment_written else version
-    for path, version in _box_guard_sys._box_attachment_versions.items()
-}))
+# Keep internal state separate from user stdout and its bounded preview.
+ATTACHMENT_UPDATES_MIME = "application/vnd.box-agent.attachment-updates+json"
+KERNEL_ATTACHMENT_STATE = f"""
+from IPython.display import display as _box_attachment_display
+_box_attachment_display({{{ATTACHMENT_UPDATES_MIME!r}: _box_guard_sys._box_attachment_updates}}, raw=True)
 """
 
 
-def accept_kernel_versions(versions, snapshot, result):
+def accept_kernel_versions(versions, snapshot, updates):
     """Do not resurrect a revoked file or replace another concurrent observation."""
-    try:
-        data = json.loads(result[0]) if result[2] is None else {}
-    except (ValueError, TypeError):
-        data = {}
-    for path in snapshot:
-        if path not in versions.selected or versions.observed.get(path) != snapshot[path]:
+    for path, value in updates.items():
+        if path not in snapshot.selected:
             continue
-        value = data.get(path)
+        if path not in versions.selected or versions.observed.get(path) != snapshot.observed.get(path):
+            continue
         versions.observed.pop(path, None)
         if (isinstance(value, list) and len(value) == 3 and all(isinstance(v, int) for v in value[:2])
                 and isinstance(value[2], str) and len(value[2]) == 64):

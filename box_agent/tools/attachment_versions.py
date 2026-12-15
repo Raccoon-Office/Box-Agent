@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import unicodedata
+from copy import copy
 from pathlib import Path
 
 
@@ -36,23 +38,58 @@ def file_version(path: Path) -> tuple[int, int, str]:
 class AttachmentVersions:
     def __init__(self):
         self.selected: set[str] = set()
+        self._by_spelling: dict[str, list[str]] = {}
         self.observed: dict[str, tuple[int, int, str]] = {}
 
     def replace(self, paths):
-        self.selected = set(paths)
+        selected = set(paths)
+        if selected == self.selected:
+            return
+        index: dict[str, list[str]] = {}
+        for path in selected:
+            index.setdefault(unicodedata.normalize("NFD", path).casefold(), []).append(path)
+        self.selected = selected
+        self._by_spelling = index
         self.observed = {p: v for p, v in self.observed.items() if p in self.selected}
 
+    def key(self, path: str) -> str | None:
+        """Match only existing aliases of a selected file. Never expand a grant."""
+        if path in self.selected:
+            return path
+        # realpath can preserve the caller's casing on macOS. Folding alone
+        # would conflate different files on case-sensitive volumes.
+        for candidate in self._by_spelling.get(unicodedata.normalize("NFD", path).casefold(), ()):
+            try:
+                if os.path.samestat(os.lstat(path), os.lstat(candidate)):
+                    return candidate
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def __contains__(self, path: str) -> bool:
+        return self.key(path) is not None
+
+    def snapshot(self) -> AttachmentVersions:
+        """Selection and spelling index are replaced together, observations change in place."""
+        snapshot = copy(self)
+        snapshot.observed = self.observed.copy()
+        return snapshot
+
     def observe(self, target: Path):
-        key = str(target)
-        if key in self.selected:
+        key = self.key(str(target))
+        if key is not None:
             try:
                 self.observed[key] = file_version(target)
             except OSError:
                 self.observed.pop(key, None)
 
-    def accept_written(self, target: Path, digest: str):
-        key = str(target)
-        if key in self.selected:
+    def record_write(self, target: Path, digest: str | None = None) -> None:
+        key = self.key(str(target))
+        if key is None:
+            return
+        # A script has no trusted digest. Require a new read after it writes.
+        self.observed.pop(key, None)
+        if digest:
             try:
                 version = file_version(target)
                 if version[2] == digest:
@@ -61,8 +98,8 @@ class AttachmentVersions:
                 pass
 
     def check_write(self, target: Path) -> str | None:
-        key = str(target)
-        if key not in self.selected:
+        key = self.key(str(target))
+        if key is None:
             return None
         try:
             current = file_version(target)
@@ -90,10 +127,7 @@ def guard_unrestricted_tool(tool, target: Path, *, write: bool) -> str | None:
 def record_unrestricted_write(tool, target: Path, digest: str | None = None):
     versions = getattr(tool, '_attachment_versions', None)
     if versions is not None and getattr(tool, '_perm', None) is None:
-        target = target.resolve()
-        versions.observed.pop(str(target), None)
-        if digest:
-            versions.accept_written(target, digest)
+        versions.record_write(target.resolve(), digest)
 
 
 def attachment_baseline(tool, target: Path):
@@ -101,7 +135,11 @@ def attachment_baseline(tool, target: Path):
     if versions is None:
         store = getattr(getattr(tool, '_perm', None), '_grant_store', None)
         versions = getattr(store, 'attachment_versions', None)
-    return versions.observed.get(str(target.resolve())) if versions else None
+    if versions is not None:
+        key = versions.key(str(target.resolve()))
+        if key is not None:
+            return versions.observed.get(key)
+    return None
 
 
 def check_pinned_version(target: Path, baseline) -> str | None:
