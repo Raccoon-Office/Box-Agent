@@ -161,6 +161,64 @@ async def test_original_file_conflict_and_exact_file_scope(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_only_content_reads_refresh_the_original_for_other_tools(tmp_path, monkeypatch):
+    from box_agent.tools.file.read_tool import ReadTool
+    from box_agent.tools.file_tools import WriteTool
+    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
+
+    async def skip_packages(self, _on_progress=None):
+        return None
+
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", skip_packages)
+    workspace = tmp_path / "session"
+    workspace.mkdir()
+    original = tmp_path / "original.txt"
+    original.write_text("before")
+    grants = GrantStore()
+    grants.replace_attachment_files([str(original)])
+    policy = CapabilityPolicy(filesystem_scope="session_workspace", session_workspace_root=str(workspace))
+    options = dict(workspace_dir=str(workspace), allow_full_access=False,
+                   permission_engine=PermissionEngine(policy, workspace, grant_store=grants))
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace), runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    tool._attachment_versions = grants.attachment_versions
+    writer = WriteTool(**options)
+
+    async def run(code):
+        result = await tool.execute(code=code, session_id="original-reads")
+        assert result.success, result.error
+
+    try:
+        await run(f"from pathlib import Path\nimport io\np = Path({str(original)!r})\np.open().close()")
+        blind = await writer.execute(path=str(original), content="blind")
+        assert not blind.success and "ATTACHMENT_READ_REQUIRED" in blind.error
+        assert (await ReadTool(**options).execute(str(original))).success
+        await run("held = p.open(); first = held.read(1)")
+        original.write_text("external")
+        for code in (
+            "held.read(); held.close()",
+            "open(p).close()",
+            "with io.open(p, 'rb') as f: f.read(0)",
+            "with p.open() as f: f.seek(100); f.read()",
+            "try: open(p, encoding='not-a-codec')\nexcept LookupError: pass",
+        ):
+            await run(code)
+            stale = await writer.execute(path=str(original), content="stale")
+            assert not stale.success and "ATTACHMENT_EXTERNAL_CHANGED" in stale.error, code
+            assert original.read_text() == "external"
+
+        await run("with open(p) as f: assert f.read() == 'external'")
+        saved = await writer.execute(path=str(original), content="updated")
+        assert saved.success, saved.error
+        original.write_text("")
+        await run("assert p.read_text() == ''; p.write_text('after empty read')")
+        assert original.read_text() == "after empty read"
+    finally:
+        await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["docx", "xlsx"])
 async def test_office_original_save_detects_external_changes(tmp_path, monkeypatch, kind):
     from box_agent.tools.attachment_versions import AttachmentVersions

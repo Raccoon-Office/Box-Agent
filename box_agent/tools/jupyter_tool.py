@@ -261,7 +261,7 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
         return False
 
     def _box_agent_require_writable(path, operation="write"):
-        _box_attachment_check(path, True)
+        _box_attachment_check_write(path)
         if not _box_agent_path_is_writable(path):
             raise PermissionError(
                 "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE: writes are limited to "
@@ -313,8 +313,6 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
             )
             if writes:
                 _box_agent_require_writable(args[0])
-            else:
-                _box_attachment_check(args[0], False)
         elif event == "os.mkdir" and args:
             path = _box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1)
             if not _box_agent_path_is_writable(path):
@@ -348,6 +346,7 @@ _box_guard_sys._box_agent_chat_delete = {allowed_deletions!r}
 _KERNEL_WRITE_GUARD_DISABLE_CODE = """
 import sys as _box_guard_sys
 _box_guard_sys._box_agent_write_guard_enabled = False
+_box_attachment_restore_openers()
 """
 
 

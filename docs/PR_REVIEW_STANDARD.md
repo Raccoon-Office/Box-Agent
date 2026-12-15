@@ -172,6 +172,12 @@ Every finding includes the smallest useful location, trigger, impact, evidence,
 and repair direction. Style preference, unsupported speculation, naming without
 behavior impact, and risks excluded by existing proof are not blocking findings.
 
+For original attachments, use the [write-back contract](ACP_PROTOCOL_CATALOG_MAIN_CN.md#原件写回的版本检查)
+to distinguish accepted concurrency limits from regressions. If a finding only
+reproduces a listed limit, record the overwrite conditions and impact as residual
+risk. Apply the severity table to authorization violations, marking unread
+versions as read, or loss of conflict checks on supported write paths.
+
 ## 8. Review output
 
 ```markdown
