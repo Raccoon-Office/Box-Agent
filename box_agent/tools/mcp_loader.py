@@ -2502,6 +2502,16 @@ class MCPServerConnection:
         transports and earlier hosts retain the writable system temp default.
         """
         definition = self.standard_definition
+        if definition and definition.standard_cloud is not None:
+            from .standard_plugin_cloud import cloud_stdio
+
+            spec = await self.exit_stack.enter_async_context(cloud_stdio(definition))
+            # Copying from the user volume may span a withdrawal or a change of owner.
+            current = await asyncio.to_thread(_source_snapshot, _mcp_sources)
+            if (current.servers.get(self.name) != definition or _mcp_server_definitions.get(self.name) is not definition
+                    or self._close_requested.is_set()):
+                raise ValueError("Cloud plugin activation changed before launch")
+            return await self.exit_stack.enter_async_context(stdio_client(StdioServerParameters(**spec)))
         if definition and definition.owner == "standard-plugin" and "cwd" in definition.config:
             cwd = await asyncio.to_thread(projected_stdio_cwd, definition)
         else:
@@ -2999,7 +3009,7 @@ async def close_browser_session(session_key: str) -> bool:
 def get_mcp_status() -> list[dict]:
     browser = get_browser_isolation_status()
     statuses = []
-    packages = {c.name: d.standard_package for c in _mcp_connections
+    packages = {c.name: d for c in _mcp_connections
                 if (d := getattr(c, "standard_definition", None)) is not None
                 and d.standard_package is not None and c.session is not None
                 and not c._close_requested.is_set() and c._app_epoch is _mcp_connection_epochs.get(c.name)}
@@ -3021,7 +3031,11 @@ def get_mcp_status() -> list[dict]:
         # Preserve historical rows for existing clients, but distinguish a completed
         # revocation from a disabled definition which still owns the server name.
         if s.state == "connected" and s.name in packages:
-            entry["standardPackage"] = bounded_json(packages[s.name])
+            definition = packages[s.name]
+            entry["standardPackage"] = bounded_json(definition.standard_package)
+            if (definition.standard_cloud is not None and definition.owner == s.owner == "user"
+                    and definition.source_path == s.source_path and _mcp_server_definitions.get(s.name) is definition):
+                entry["standardCloud"] = dict(definition.standard_cloud)
         if s.state == "disabled" and s.name not in _mcp_server_definitions:
             entry["definitionRemoved"] = True
         if s.name == PLAYWRIGHT_SERVER_NAME and browser is not None:

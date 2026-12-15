@@ -371,7 +371,8 @@ def _manifest(entries: dict[str, Path], reader: _MetadataReader) -> tuple[dict, 
     return manifest, "codex" if codex in entries else "claude"
 
 
-def inspect_standard_plugin(directory: str | Path, *, cloud_activation: str | None = None) -> dict:
+def inspect_standard_plugin(directory: str | Path, *, cloud_activation: str | None = None,
+                            for_cloud_launch: bool = False) -> dict:
     """Return a portable plan; only a verified cloud projection supplies its activation UUID."""
     root = Path(directory)
     reader = _MetadataReader(cloud_activation)
@@ -383,6 +384,9 @@ def inspect_standard_plugin(directory: str | Path, *, cloud_activation: str | No
         manifest, dialect = _manifest(entries, reader)
     except OSError:
         raise ValueError("Cannot read package directory or manifest") from None
+    # A launch cannot discard a requirement as an unknown native preview field.
+    if for_cloud_launch and manifest.get("requiredCapabilities", []) != []:
+        raise ValueError("Unsupported cloud plugin requirements")
     warnings = component_warnings(manifest, set(entries), dialect)
     if dialect == "native":
         manifest = native_manifest(manifest, warnings)

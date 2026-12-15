@@ -1675,6 +1675,7 @@ class BoxACPAgent:
                 if not state.utility_session
             ),
         )
+        self._mcp_cloud_probe: tuple[dict[str, str], asyncio.Task] | None = None
         self._mcp_task = mcp_task  # background MCP discovery; awaited on first prompt
         self._mcp_loaded = mcp_task is None  # True once the live catalog is ready
         # Guards against re-scheduling the deferred finalize task on subsequent
@@ -6252,6 +6253,20 @@ class BoxACPAgent:
                 get_mcp_status,
                 is_mcp_loading,
             )
+            from box_agent.tools.standard_plugin_cloud import cloud_capabilities
+
+            paths = get_mcp_config_paths()
+            cloud = None
+            if "user" in paths and "system" in paths:
+                # A timed-out filesystem call still owns its worker. Share it, never cache a grant.
+                if self._mcp_cloud_probe is None or self._mcp_cloud_probe[1].done():
+                    self._mcp_cloud_probe = paths, asyncio.create_task(asyncio.to_thread(cloud_capabilities, paths))
+                target, probe = self._mcp_cloud_probe
+                if target == paths:
+                    try:
+                        cloud = await asyncio.wait_for(asyncio.shield(probe), timeout=2)
+                    except asyncio.TimeoutError:
+                        pass  # A stalled optional probe must not suppress the registry.
             servers = get_mcp_status()
             loading = is_mcp_loading()
             browser = get_browser_isolation_status()
@@ -6262,6 +6277,8 @@ class BoxACPAgent:
                 "configPath": get_mcp_config_path(),
                 "configPaths": get_mcp_config_paths(),
             }
+            if cloud is not None and paths == response["configPaths"]:
+                response["standardPluginCloud"] = cloud
             if browser is not None:
                 response["browser"] = browser
             return response
