@@ -122,6 +122,7 @@ class DefaultContextEngine:
         memory_owner: Any = None,
         input_permission_engine: Any = None,
         input_allow_full_access: bool = False,
+        artifact_notice: str | None = None,
     ) -> None:
         self._system_prompt_projector = system_prompt_projector
         self.image_context = image_context
@@ -134,6 +135,7 @@ class DefaultContextEngine:
         self._memory_owner = memory_owner
         self._input_permission_engine = input_permission_engine
         self._input_allow_full_access = input_allow_full_access
+        self._artifact_notice = artifact_notice
         self._memory_history = None
         self._system_without_memory: Message | None = None
         self._local_memory_refresh = None
@@ -666,6 +668,14 @@ class DefaultContextEngine:
                 on_committed = commit_projection
             if blocked_reason:
                 on_committed = on_response = None
+        # Request-only facts must not change conversation history or displace the user's input.
+        if self._artifact_notice and not blocked_reason:
+            notice = Message(role="user", source="runtime", name="artifact_notice", content=self._artifact_notice)
+            cost = request_input_tokens([notice], {}, llm=self.llm, calibration=self.token_calibration)
+            if total_input_tokens + cost <= token_limit:
+                provider_messages = list(provider_messages)
+                provider_messages.insert(len(provider_messages) - len(request_tail), notice)
+                total_input_tokens += cost
         from .input_context import requires_input_contract
         input_records = [message.input_facts for message in messages
                          if message.input_facts and requires_input_contract(message.input_facts)

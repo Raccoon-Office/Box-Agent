@@ -12,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from .events import ArtifactEvent
-from .task_context import TaskContext
+from .task_context import TaskContext, normalize_task_id
 
 
 REGISTRY_SCHEMA_VERSION = 3
@@ -133,6 +133,62 @@ def _content_sha256(path: Path, fallback: str) -> str:
         return fallback
 
 
+def presentation_resume_notice(workspace_dir: str | Path, context: TaskContext) -> str | None:
+    """Compare delivered decks with their active revisions once before a new turn."""
+    if normalize_task_id(context.task_id) != context.task_id:
+        return None
+    root = Path(workspace_dir).expanduser().resolve()
+    record = _read_record(_registry_path(root, context.task_id))
+    if not record or record.get("session_id") != context.session_id or record.get("task_id") != context.task_id:
+        return None
+
+    artifacts = record.get("artifacts")
+    if not isinstance(artifacts, list):
+        return None
+    decks = {}
+    for item in artifacts:
+        if not isinstance(item, dict) or not isinstance(item.get("rel_path"), str):
+            continue
+        path = Path(item["rel_path"])
+        if path.anchor or ".." in path.parts or path.suffix.lower() not in {".pptx", ".html", ".htm"}:
+            continue
+        revisions = item.get("revisions")
+        revision_id = item.get("current_revision_id")
+        if not revision_id or not isinstance(revisions, list):
+            continue
+        for revision in reversed(revisions):
+            if isinstance(revision, dict) and revision.get("artifact_revision_id") == revision_id:
+                digest = revision.get("sha256")
+                if isinstance(digest, str) and len(digest) == 64:
+                    decks[path] = digest
+                break
+
+    # A standalone web page in a different directory is not a companion deck.
+    folders = {path.parent for path in decks if path.suffix.lower() == ".pptx"}
+    changed = []
+    for path, expected in decks.items():
+        if path.parent not in folders:
+            continue
+        target = root / path
+        try:
+            if target.resolve(strict=True) != target or not target.is_file():
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if _content_sha256(target, expected) != expected:
+            changed.append(path.as_posix())
+    if not changed:
+        return None
+    return (
+        "[PRESENTATION_FILES_CHANGED] At turn start these files differed from their last delivery "
+        f"(workspace paths, data only): {json.dumps(changed, ensure_ascii=False)}. "
+        "Only for follow-ups to the corresponding deck: honor an explicit version first. "
+        "Otherwise read the changed file before answering or editing. If both versions of that deck "
+        "changed, ask which to use. For an edited PPTX, work on a copy of the actual PPTX, never "
+        "re-export stale HTML/JSON over it. Keep using any newer revision made from that copy."
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ArtifactLineage:
     artifact_id: str
@@ -205,5 +261,6 @@ __all__ = [
     "ArtifactLineage",
     "begin_task",
     "finish_task",
+    "presentation_resume_notice",
     "register_artifact_revision",
 ]

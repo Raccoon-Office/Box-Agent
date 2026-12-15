@@ -438,6 +438,7 @@ function exportRequiredPptx(htmlPath, pptxPath, slideCount, reportDir) {
     }
     // Export into a fresh sibling directory: an old delivery is never mistaken
     // for this run's output, and stays intact if conversion or validation fails.
+    require("./artifact_delivery.js").assertPptxReplaceable(pptxPath);
     fs.renameSync(candidate, pptxPath);
     if (result.stderr) console.error(result.stderr.trim());
     console.log(`FINALIZE_PASS stage=pptx file=${pptxPath} slides=${receipt.slideCount}`);
@@ -631,9 +632,9 @@ function main() {
   const deliveryStatus = pptxPending ? "partial" : blockingImageIssues.length > 0
     ? "incomplete"
     : degraded ? "degraded" : "complete";
-  const { publishArtifact } = require("./artifact_delivery.js");
+  const { publishArtifact, publishPptx } = require("./artifact_delivery.js");
   publishArtifact(outputPath);
-  if (pptxPath && !pptxPending) publishArtifact(pptxPath);
+  if (pptxPath && !pptxPending) publishPptx(pptxPath);
   const payload = {
     ok: !exportError && quality.ok,
     stage: exportError ? "pptx" : !quality.ok ? "render_quality" : "complete",

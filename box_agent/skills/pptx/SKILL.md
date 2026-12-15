@@ -107,6 +107,11 @@ metadata:
 
 用户明确要求 HTML 文件（包括同时需要 HTML 和 PPTX）时，交给原网页入口。静态网页用 `static_html` / `standard`，交付审阅通过的整册 `present.html`，同时要求 PPTX 时运行对应导出。静态网页沿用 Standard 的 `deck.py review-prep`，检查最终全册像素；已有相同版本验收时不重复准备，并给出真实 HTML 链接。可播放的动态网页用 `dynamic_html` / `dazzle`，交付 `deck.html`。要求在 PowerPoint 内播放原生动画时，先澄清可接受的播放格式。
 
+续聊先核对本轮明确指定的文件和版本，再看 `PRESENTATION_FILES_CHANGED` 中与该演示稿有关的改动。
+只改了 PPTX 时，先读取实际保存的 PPTX，基于副本继续，交接时带上路径。只改了 HTML 时沿用已保存的网页。
+两份都改过且用户未指定时，先问以哪份为准。已有基于手改稿交付的新版时，后续沿用新版。
+这些规则优先于复用旧工程的默认流程。若需要切换已选制作模式，仍遵循模式确认规则。
+
 继续已确认的设计任务时，复用 `task_pack.json` 的绝对 `deck_dir` 和已有输出。`xml_pptx` 继续 DSL 流程，`static_html` / `dynamic_html` 继续原网页流程。已有大纲、附件和用户确认随原任务传递。`sn-deep-research` 是可选外部 Skill，先确认可用再使用。
 
 内部后端按名称加载，只执行选中的一条链路。后端禁用、缺失或失败时说明实际阻碍，保留

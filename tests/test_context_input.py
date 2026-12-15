@@ -67,6 +67,15 @@ def test_context_uses_the_exact_prepared_tool_snapshot_without_filtering(runtime
     assert [message.model_dump() for message in messages] == before
 
 
+def test_artifact_notice_never_displaces_user_input():
+    engine = DefaultContextEngine(artifact_notice="edited file " * 2000)
+    engine.configure_run()
+    messages = [Message(role="system", content="BASE"), Message(role="user", content="continue")]
+    request = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=512)
+    assert not request.blocked_reason
+    assert request.messages == messages
+
+
 def test_compaction_retains_the_latest_runtime_date():
     engine = DefaultContextEngine()
     system = Message(role="system", content="Use the latest runtime `<current_date>`.")

@@ -128,6 +128,7 @@ class AgentRunOptions:
     # Non-task turns leave capability gates and pending checkpoints untouched.
     completion_checks_enabled: bool = True
     user_stop_requested: Callable[[], bool] | None = None
+    artifact_notice: str | None = None
 
 
 @dataclass
@@ -1509,6 +1510,7 @@ class Agent:
             skill_engine=self.skill_runtime,
             context_engine=DefaultContextEngine(system_prompt_projector=self._project_system_prompt,
                                                 image_context=self.image_context,
+                                                artifact_notice=effective_options.artifact_notice,
                                                 llm=effective_options.llm,
                                                 thinking_enabled=self.thinking_enabled,
                                                 initial_context_transition=transition,

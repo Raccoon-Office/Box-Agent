@@ -226,6 +226,7 @@ from box_agent.task_registry import (
     ArtifactLineage,
     begin_task,
     finish_task,
+    presentation_resume_notice,
     register_artifact_revision,
 )
 from box_agent.tools.skill_preload import resolve_explicit_skill_invocation
@@ -4281,6 +4282,13 @@ class BoxACPAgent:
             task_id=task_id,
             turn_id=turn_id,
         )
+        artifact_notice = None
+        try:
+            artifact_notice = await asyncio.to_thread(
+                presentation_resume_notice, state.agent.workspace_dir, task_context,
+            )
+        except Exception as exc:
+            log.warn("task_registry/resume_notice_failed", task_id=task_id, error=str(exc))
         try:
             begin_task(
                 state.agent.workspace_dir,
@@ -4658,6 +4666,7 @@ class BoxACPAgent:
                     session_id,
                     message_display=message_display,
                     task_context=task_context,
+                    artifact_notice=artifact_notice,
                     turn_id=turn_id,
                     billing_session_id=billing_session_id,
                     force_plan_start=force_plan_start,
@@ -6050,6 +6059,7 @@ class BoxACPAgent:
         session_id: str,
         *,
         task_context: TaskContext | None = None,
+        artifact_notice: str | None = None,
         turn_id: str = "",
         billing_session_id: str = "",
         force_plan_start: bool = False,
@@ -6579,6 +6589,7 @@ class BoxACPAgent:
                 fingerprint,
             ),
             current_turn_text=plan_start_text,
+            artifact_notice=artifact_notice,
             completion_checks_enabled=completion_checks_enabled,
         )
         if max_tool_calls is not None:

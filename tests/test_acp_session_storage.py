@@ -105,6 +105,48 @@ async def test_another_session_can_finish_while_a_checkpoint_is_on_disk(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_resumed_presentation_edits_reach_model_without_changing_history(tmp_path, monkeypatch):
+    from box_agent.artifacts import make_artifact
+    from box_agent.task_context import TaskContext
+    from box_agent.task_registry import register_artifact_revision
+
+    workspace = tmp_path / "profile" / "workspace"
+    workspace.mkdir(parents=True)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(workspace.parent))
+    host = adapter(workspace, CaptureLLM())
+    try:
+        session = await host.new_session(str(workspace), session_id="deck")
+        await host.prompt(**acp_params(request(session, "生成汇报", "first")))
+        for name in ("index.html", "report.pptx"):
+            file = workspace / name
+            file.write_text("100")
+            register_artifact_revision(
+                workspace, TaskContext("deck", "deck", "first"), make_artifact("tool", file, workspace),
+            )
+    finally:
+        await host.aclose()
+
+    pptx = workspace / "report.pptx"
+    pptx.write_text("120")
+    model = CaptureLLM()
+    restored = adapter(workspace, model)
+    try:
+        await restored.resume_session(str(workspace), session.sessionId)
+        for turn, text in (("second", "加一页总结"), ("third", "再补充备注")):
+            await restored.prompt(**acp_params(request(session, text, turn)))
+            notices = [m for m in model.requests[-1] if m.name == "artifact_notice"]
+            assert len(notices) == 1 and "report.pptx" in notices[0].content
+            assert notices[0].source == "runtime"
+        agent = restored._sessions[session.sessionId].agent
+        assert not any(m.name == "artifact_notice" for m in agent.messages)
+        pptx.write_text("100")
+        await restored.prompt(**acp_params(request(session, "继续", "fourth")))
+        assert not any(m.name == "artifact_notice" for m in model.requests[-1])
+    finally:
+        await restored.aclose()
+
+
+@pytest.mark.asyncio
 async def test_recovered_id_created_by_older_agent_resumes_from_legacy_directory(tmp_path, monkeypatch):
     import box_agent.acp as acp
 
