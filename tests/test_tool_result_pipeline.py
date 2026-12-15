@@ -268,8 +268,8 @@ def test_publication_metadata_remains_available_to_private_fingerprint_scans(tmp
     target = tmp_path / "working.png"
     data = b"intermediate image"
     target.write_bytes(data)
-    marker = metadata_path(target)
-    write_metadata(target, {"type": "intermediate_asset"})
+    marker = metadata_path(target, workspace=tmp_path)
+    write_metadata(target, {"type": "intermediate_asset"}, workspace=tmp_path)
     scope = tmp_path / ".artifact-delivery.json"
     scope.write_text('{"schema_version":1,"default":"intermediate"}', encoding="utf-8")
     assert artifact_results._snapshot_workspace(str(tmp_path)) == {target}
