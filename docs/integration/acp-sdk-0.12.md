@@ -227,6 +227,33 @@ Windows 上，如果 ACP 的 stdin 不是控制台（即由宿主通过管道托
 即使新请求撤回时服务尚不存在，也要阻止旧启用迟到。过期变更按 `busy` 返回，不影响其他名称。
 直接 `_mcp/reconnect`、`_mcp/disconnect` 遇到 `busy` 时不向会话发布失败或断开通知。
 
+### 云端标准插件 v1
+
+本机投影不变。云端复用用户资源同步和 `_mcp/status`，不增加客户端可调用的配置写接口。目标必须已配置持久用户目录和资源同步，`configPaths.user` 必须是该目标的 `config/user-mcp.json`。运行时可返回：
+
+```json
+{"standardPluginCloud":{"version":1,"data":true,"packagedCommand":true}}
+```
+
+`data` 表示可在 Agent HOME 下为该安装提供独立数据目录，`packagedCommand` 表示另外支持启动包内程序。它们不保证包内程序的架构、解释器或第三方依赖可用。安装和启用需要新路径能力的包时，宿主须核对当前目标，不得将本机检查、旧连接或未知版本当作支持。提交前再次核对。旧式解释器加独立 ROOT 参数可保持原投影。不要把能力查询或文件导入成功当作已启用。
+
+对需要 DATA、包内命令、工作目录或嵌入式路径绑定的包，宿主只在获得云端授权后将所有选定服务写成以下定义（占位符须替换；`command` 固定为不可执行的 `/dev/null`，不得在此写入真正命令）：
+
+```json
+{
+  "type": "stdio",
+  "command": "/dev/null",
+  "x-raccoon-standard-plugin": "raccoon-plugin-<activation>",
+  "x-raccoon-standard-package": {"id":"demo","version":"1.0.0","slots":[]},
+  "x-raccoon-standard-cloud": {"version":1,"installationId":"<installationId>","digest":"<digest>"}
+}
+```
+
+- `installationId` 和 `activation` 是宿主生成的小写 UUIDv4。前者随安装保留，后者在每次启用时更新。身份、目标、包和安装记录不能串用；停用不删除 DATA。
+- `digest` 是上传后**所有常规文件**的摘要，包含写入 `SKILL.md` 的激活标记。按相对 POSIX 路径的 UTF-8 字节排序，逐文件拼接 `UTF8(路径) + NUL + ASCII(文件 SHA-256 小写十六进制) + LF`，再取 SHA-256 小写十六进制，不带前缀。空目录不参与，不能依赖其被传输。清单派生版本不是这项完整性检查的替代品。
+- Agent 仅从该用户的实际投影读取定义，核验包和服务，按包声明绑定 `PLUGIN_ROOT`、`PLUGIN_DATA`；只在私有副本赋予声明程序执行权限，不修改上传文件。摘要依赖现有受授权的配置发布通道，不是代码签名，也不把同一系统账号下的第三方进程变成安全沙箱。
+- 实际连接后，`servers[]` 同时返回 `standardPackage` 和 `standardCloud: {version: 1, installationId, activation, digest}`。这里 `activation` 不带目录前缀。宿主须匹配当前来源、服务、回执和实际技能；仅同名或仍连接的上一代服务不能确认启用。云端在启动或下一轮资源同步后才可能生效，状态读取不触发同步。撤回使用原回执并核验实际下线，无需重新授权或恢复新能力。
+
 ## 可复现检查
 
 在 Box-Agent checkout 中：
@@ -245,6 +272,8 @@ BOX_AGENT_ACP_HOST_LIVE=0 uv run --no-sync pytest tests/ -q --tb=short -n 4 --di
 
 ```sh
 BOX_AGENT_SOURCE_ROOT=/absolute/path/to/Box-Agent pnpm exec vitest run --config vitest.runtime.config.ts tests/unit/agent/boxAgentManager.spec.ts tests/unit/agent/boxAgentSdk.spec.ts
+# Linux：模拟文件存储和 Gateway 同步；真实 ACP、MCP、重启与篡改对照，非目标云环境验收。
+BOX_AGENT_SOURCE_ROOT=/absolute/path/to/Box-Agent pnpm exec vitest run --config vitest.runtime.config.ts tests/unit/client/standardPluginPaired.spec.ts -t 'keeps cloud DATA'
 pnpm desktop:typecheck:runtime
 ```
 
