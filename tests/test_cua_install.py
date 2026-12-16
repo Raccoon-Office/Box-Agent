@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import zipfile
 
@@ -81,6 +82,42 @@ def test_driver_version_must_match_pin(monkeypatch, version, accepted):
     else:
         with pytest.raises(ValueError, match='0.38.0'):
             installer.verify(Path('/fixture/cua-driver'))
+
+
+@pytest.mark.parametrize("machine,other", [("arm64", "x86_64"), ("x86_64", "arm64")])
+@pytest.mark.parametrize("result", ["accepted", "recovered", "other policy", "offline", "still rejected"])
+def test_macos_universal_notarization(monkeypatch, machine, other, result):
+    monkeypatch.setattr(installer.sys, "platform", "darwin")
+    monkeypatch.setattr(installer.platform, "machine", lambda: machine)
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        assert kwargs["check"] and kwargs["timeout"] > 0
+        if args[0] == "/usr/sbin/spctl" and result != "accepted":
+            assert "-vv" in args
+            if "--ignore-cache" not in args or result == "still rejected":
+                source = b"explicit deny" if result == "other policy" else b"Unnotarized Developer ID"
+                raise subprocess.CalledProcessError(3, args, stderr=b"rejected\nsource=" + source + b"\n")
+        if "--check-notarization" in args and result == "offline":
+            raise subprocess.TimeoutExpired(args, 20)
+        return subprocess.CompletedProcess(args, 0, stdout="cua-driver 0.38.0")
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    driver = Path("/fixture/CuaDriver.app/Contents/MacOS/cua-driver")
+    if result in {"accepted", "recovered"}:
+        installer.verify(driver)
+    else:
+        with pytest.raises(subprocess.SubprocessError):
+            installer.verify(driver)
+    checks = [args for args in calls if "--check-notarization" in args]
+    assert len(checks) == (0 if result in {"accepted", "other policy"} else 1)
+    if checks:
+        assert checks[0][checks[0].index("--arch") + 1] == other
+        assert "-R=notarized" in checks[0]
+    assert sum(args[0] == "/usr/sbin/spctl" for args in calls) == (
+        2 if result in {"recovered", "still rejected"} else 1
+    )
 
 
 def test_cli_discovers_desktop_published_resource(isolated_root, monkeypatch):

@@ -125,9 +125,21 @@ def verify(driver: Path) -> None:
     if not re.search(rf"(?<![\w.]){re.escape(VERSION)}(?![\w.])", output):
         raise ValueError(f"CUA driver must be version {VERSION}")
     if sys.platform == "darwin":
-        bundle = driver.parents[2]
-        for args in (["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)], ["/usr/sbin/spctl", "--assess", "--type", "execute", str(bundle)]):
-            subprocess.run(args, check=True, capture_output=True, timeout=20)
+        bundle = str(driver.parents[2])
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", bundle],
+                       check=True, capture_output=True, timeout=20)
+        assess = ["/usr/sbin/spctl", "--assess", "--type", "execute", "-vv"]
+        try:
+            subprocess.run([*assess, bundle], check=True, capture_output=True, timeout=20)
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 3 or b"source=Unnotarized Developer ID" not in (error.stderr or b"").splitlines():
+                raise
+            # Gatekeeper can fetch only the native ticket but assess both slices of a universal app.
+            other_arch = "x86_64" if platform.machine().lower() in {"arm64", "aarch64"} else "arm64"
+            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--arch", other_arch,
+                            "--check-notarization", "-R=notarized", bundle],
+                           check=True, capture_output=True, timeout=20)
+            subprocess.run([*assess, "--ignore-cache", bundle], check=True, capture_output=True, timeout=20)
 
 
 def supports_pinned_release() -> bool:
