@@ -618,6 +618,46 @@ def test_kernel_allows_edits_and_appends_to_referenced_files(tmp_path, code, exp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("full_access,approve", [(False, True), (False, False), (True, None)])
+async def test_cleanup_of_linked_page_and_image_without_naming_paths(tmp_path, posix_shell, system_trash, full_access, approve):
+    folder = tmp_path / "test-page"
+    folder.mkdir()
+    page = folder / "index.html"
+    image = folder / "illustration.png"
+    page.write_text('<img src="illustration.png">')
+    image.write_bytes(b"png")
+    command = 'rm -- "test-page/index.html" "test-page/illustration.png" && rmdir -- "test-page"'
+    requests = []
+
+    class Approver:
+        async def negotiate(self, request):
+            assert page.is_file() and image.is_file()
+            requests.append((request["requested_scope"], request["command"]))
+            return approve
+
+    events = [event async for event in run_agent_loop(
+        llm=_Commands([command]),
+        tools={"bash": BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=full_access)},
+        messages=[
+            Message(role="assistant", content=f"[网页]({page.as_uri()})"),
+            Message(role="user", content="把刚才生成的所有文件和文件夹都删了。如果删除失败，告诉我工具返回的原始报错。"),
+        ],
+        workspace_dir=str(tmp_path), permission_negotiator=Approver(), max_steps=3,
+    )]
+    assert requests == ([] if full_access else [("dangerous_command", command)])
+    result, = [event for event in events if isinstance(event, ToolCallResult)]
+    if approve is False:
+        assert not result.success and "CHAT_REFERENCE_DELETE_DENIED" in result.error
+        assert page.is_file() and image.is_file()
+        assert not system_trash
+    else:
+        assert result.success, result.error
+        assert not folder.exists()
+        assert [item.name for item in system_trash] == ["index.html", "illustration.png", "test-page"]
+        assert system_trash[1].read_bytes() == b"png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_access,approve", [(False, True), (False, False), (True, None)])
 async def test_cleanup_of_linked_probe_directory_uses_regular_permissions_and_continues(
     tmp_path, full_access, approve,
 ):

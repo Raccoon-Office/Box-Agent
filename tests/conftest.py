@@ -36,6 +36,22 @@ def _isolated_user_state(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def system_trash(tmp_path_factory, monkeypatch):
+    """Keep ordinary deletion tests out of the user's real recycle bin."""
+    moved = []
+
+    def recycle(value):
+        source = Path(value)
+        assert source.resolve().is_relative_to(tmp_path_factory.getbasetemp().resolve())
+        target = tmp_path_factory.mktemp("recycled") / source.name
+        source.rename(target)
+        moved.append(target)
+
+    monkeypatch.setattr("send2trash.send2trash", recycle)
+    return moved
+
+
+@pytest.fixture(autouse=True)
 def _disable_session_trace_unless_test_enables_it(monkeypatch):
     """Keep ordinary tests from writing durable diagnostics into the real home."""
 

@@ -41,6 +41,7 @@ from .pptx_safety import (
 from .runtime import bundled_win_bash, managed_python_shell_command
 from .shell_inspection import inspect_shell_command
 from .owned_file_cleanup import OwnedFileCleanup
+from .recycle import recycle_one, recycle_plan
 from .skill_scratch import (
     SKILL_SCRATCH_ENV,
     SessionSkillScratch,
@@ -1719,6 +1720,15 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             lifetime=lifetime, temporary_files=temporary_files,
         )
 
+    async def _record_successful_writes(self, reservations: dict, attachment_write_paths: list[Path]) -> None:
+        self.owned_file_cleanup.finish(reservations)
+        from .attachment_versions import record_unrestricted_write
+        for target in attachment_write_paths:
+            await asyncio.to_thread(record_unrestricted_write, self, target)
+        if self._perm:
+            for target in attachment_write_paths:
+                await asyncio.to_thread(self._perm.record_attachment_write, target)
+
     async def _execute_command(
         self,
         command: str,
@@ -2124,6 +2134,35 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     success=False, error=error, stdout="", stderr=error, exit_code=-1,
                 )
 
+            # Keep automatic scratch cleanup and arbitrary scripts on their
+            # existing paths. Only replace an entire authorized foreground call.
+            removals = recycle_plan(command) if danger_reason and not run_in_background else []
+            if removals:
+                workspace = Path(self.workspace_dir or ".").absolute()
+                deadline = time.monotonic() + timeout
+                moved = 0
+                for item in removals:
+                    try:
+                        if tool_cancellation_requested():
+                            raise RuntimeError("Command cancelled")
+                        moved += await asyncio.wait_for(
+                            asyncio.to_thread(recycle_one, item, workspace),
+                            timeout=deadline - time.monotonic(),
+                        )
+                    except Exception as exc:
+                        reason = str(exc) or type(exc).__name__
+                        if isinstance(exc, asyncio.TimeoutError):
+                            reason = "Timed out. The operation may still complete. Do not repeat it"
+                        error = (
+                            f"RECYCLE_FAILED: {item.name}: {reason}. Already recycled: {moved}. "
+                            "Check the affected path before retrying. Do not fall back to permanent deletion."
+                        )
+                        return BashOutputResult(success=False, error=error, stdout="", stderr=error, exit_code=1)
+                await self._record_successful_writes(reservations, attachment_write_paths)
+                return BashOutputResult(
+                    success=True, stdout=f"Moved {moved} item(s) to the system trash.", stderr="", exit_code=0,
+                )
+
             if run_in_background:
                 # Background execution: Create isolated process
                 bash_id = str(uuid.uuid4())[:8]
@@ -2252,13 +2291,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     if outcome:
                         raw_output = {**(raw_output or {}), "command_outcome": outcome}
                     if is_success:
-                        self.owned_file_cleanup.finish(reservations)
-                        from .attachment_versions import record_unrestricted_write
-                        for target in attachment_write_paths:
-                            await asyncio.to_thread(record_unrestricted_write, self, target)
-                        if self._perm:
-                            for target in attachment_write_paths:
-                                await asyncio.to_thread(self._perm.record_attachment_write, target)
+                        await self._record_successful_writes(reservations, attachment_write_paths)
                     error_msg = None
                     if not is_success:
                         error_msg = f"Command failed with exit code {process.returncode}"
