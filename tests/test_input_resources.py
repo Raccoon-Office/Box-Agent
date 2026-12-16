@@ -133,14 +133,14 @@ async def test_external_original_reaches_model_only_in_authorized_session(tmp_pa
             cwd=str(workspace), field_meta={"session_id": "external-denied", "permission_mode": "default"},
         )))
         with pytest.raises(ValueError, match="permission_denied"):
-            await host.prompt(session_id=denied.session_id, prompt=[link(source)], turn_id="retry")
+            await host.prompt(session_id=denied.session_id, prompt=[link(source)], turnId="retry")
         assert not llm.requests
-        await host.prompt(session_id=allowed.session_id, prompt=[link(source)], turn_id="accepted")
+        await host.prompt(session_id=allowed.session_id, prompt=[link(source)], turnId="accepted")
         assert str(source) in str(llm.requests[-1])
         assert source.read_text() == "source content"
         assert not (workspace / source.name).exists()
         await host.prompt(session_id=denied.session_id,
-                          prompt=[{"type": "text", "text": "still usable"}], turn_id="retry")
+                          prompt=[{"type": "text", "text": "still usable"}], turnId="retry")
         assert "still usable" in str(llm.requests[-1])
     finally:
         await host.aclose()
@@ -320,8 +320,8 @@ async def test_changed_original_reaches_model_and_next_turn(tmp_path, phase, mon
         with monkeypatch.context() as patch:
             patch.setattr(state.agent, "aadd_user_message", change_during_admission)
             await host.prompt(sid, [{"type": "text", "text": "read file"}, link(source)],
-                              turn_id="first", attachment_file_grants=[str(source)])
-        await host.prompt(sid, [{"type": "text", "text": "continue"}], turn_id="second")
+                              turnId="first", attachment_file_grants=[str(source)])
+        await host.prompt(sid, [{"type": "text", "text": "continue"}], turnId="second")
         assert len(llm.requests) == 2
         assert "INPUT_RESOURCE_VERSION_CHANGED" in str([m.content for m in llm.requests[0]])
         assert "INPUT_RESOURCE_VERSION_CHANGED" not in str([m.content for m in llm.requests[1]])

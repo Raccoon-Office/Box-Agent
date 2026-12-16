@@ -568,7 +568,7 @@ async def test_original_and_order_survive_restart_while_model_gets_projection(tm
     await replay.load_session(str(tmp_path), response.session_id)
     assert [item.model_dump() for item in updates] == first
     assert len(llm.requests) == calls
-    await replay.prompt(response.session_id, [{"type": "text", "text": "請用英文回答"}], ui_language="ja")
+    await replay.prompt(response.session_id, [{"type": "text", "text": "請用英文回答"}], uiLanguage="ja")
     assert len(llm.requests) == calls + 1
     old, current = [m for m in llm.requests[-1] if m.input_facts]
     assert old.content[0]["text"].startswith(f"[Host UI language: {display}.")

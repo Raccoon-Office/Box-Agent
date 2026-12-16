@@ -2303,7 +2303,7 @@ async def test_input_policy_uses_optional_traditional_chinese_reply(tmp_path, po
         for language, reply in [
             ("zh-TW", expected), ("zh", "中文回复"), ("en", "Local reply"), ("ja", "日本語の回答"),
         ]:
-            await host.prompt(session.session_id, [text_block("blocked phrase")], ui_language=language)
+            await host.prompt(session.session_id, [text_block("blocked phrase")], uiLanguage=language)
             state = host._sessions[session.session_id]
             assert state.agent.session_log.replay().messages[-1].content == reply
         assert llm.calls == 0
