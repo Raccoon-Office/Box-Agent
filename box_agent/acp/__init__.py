@@ -6266,11 +6266,13 @@ class BoxACPAgent:
             version = params.get("standardPluginLifecycle")
             if (type(version) is int and version == 1 and standard_plugins_enabled()
                     and "user" in paths and "system" in paths):
-                from box_agent.tools.standard_plugin_cloud import cloud_capabilities
+                from box_agent.tools.standard_plugin_cloud import bounded_cloud_capabilities
 
                 # A timed-out filesystem call still owns its worker. Share it, never cache a grant.
                 if self._mcp_cloud_probe is None or self._mcp_cloud_probe[1].done():
-                    self._mcp_cloud_probe = paths, asyncio.create_task(asyncio.to_thread(cloud_capabilities, paths))
+                    self._mcp_cloud_probe = paths, asyncio.create_task(
+                        asyncio.to_thread(bounded_cloud_capabilities, paths)
+                    )
                 target, probe = self._mcp_cloud_probe
                 if target == paths:
                     try:

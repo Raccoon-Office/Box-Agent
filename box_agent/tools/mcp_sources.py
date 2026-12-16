@@ -74,6 +74,7 @@ class ResolvedMcpSources:
 
 
 plugin_mcp_io = PluginFileReader(limit=4, timeout=1.0)
+_legacy_cloud_io = PluginFileReader(limit=2, timeout=0.5)
 
 
 def configured_mcp_sources(
@@ -280,18 +281,27 @@ def _projected_package(source: McpConfigSource, name: str, config: dict, value: 
         home = Path(os.environ.get("BOX_AGENT_HOME", ""))
         if (not home.is_absolute() or source.path != home / "config/user-mcp.json"
                 or os.environ.get("BOX_AGENT_USER_MCP_CONFIG_PATH") != str(source.path)
-                or os.environ.get("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH") != str(home / "config/mcp.json")
-                or source.path.resolve(strict=True) != source.path):
+                or os.environ.get("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH") != str(home / "config/mcp.json")):
             return None
         root = home / "skills/cloud" / activation
-        if root.resolve(strict=True) != root:
-            return None
         plans = cloud_plans.setdefault(root, {})
 
         def inspect(cloud_activation: str | None = None) -> dict:
+            def read_plan() -> dict:
+                try:
+                    if source.path.resolve(strict=True) != source.path or root.resolve(strict=True) != root:
+                        return {}
+                    return inspect_standard_plugin(root, cloud_activation=cloud_activation)
+                except (ValueError, OSError, RuntimeError):
+                    return {}  # Invalid presentation metadata does not disable a valid transport.
+
             if cloud_activation not in plans:
-                plans[cloud_activation] = {}  # Do not repeatedly scan an invalid activation.
-                plans[cloud_activation] = inspect_standard_plugin(root, cloud_activation=cloud_activation)
+                # Only the caller can publish the result. A timeout is not a
+                # new unlabelled binding, even for siblings of the same package.
+                plans[cloud_activation] = None
+                plans[cloud_activation] = _legacy_cloud_io.read(read_plan)
+            if plans[cloud_activation] is None:
+                raise OSError("standard-plugin: cloud inspection unavailable")
             return plans[cloud_activation]
 
         plan = inspect()
@@ -315,7 +325,7 @@ def _projected_package(source: McpConfigSource, name: str, config: dict, value: 
             expected["env"] = {key: bind(arg) for key, arg in declared["env"].items()}
         if expected == {key: val for key, val in config.items() if key != _ACTIVATION_KEY}:
             return package
-    except (ValueError, OSError, RuntimeError):
+    except (ValueError, RuntimeError):
         pass  # A malformed optional label must not hide another server.
     return None
 
@@ -474,7 +484,12 @@ def resolve_mcp_sources(
             if plugins_enabled and cloud is None and metadata is not None and (source.owner == "standard-plugin" or (
                     source.owner == "user" and source.owner not in (source_server_overrides or {})
                     and name.casefold() not in protected_names)):
-                package = _projected_package(source, name, config, metadata, cloud_plans)
+                try:
+                    package = _projected_package(source, name, config, metadata, cloud_plans)
+                except OSError:
+                    invalid_cloud_projections.add(name)
+                    conflicts.append("standard-plugin: cloud inspection unavailable")
+                    continue
             config_id, connector_id, connector_name = _server_identity(source, name, config)
             credential_ref = config.get("credentialRef")
             if credential_ref is not None and source.owner != "connector":

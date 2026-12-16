@@ -177,6 +177,28 @@ def test_unavailable_cloud_paths_do_not_become_user_servers(tmp_path, monkeypatc
         assert not result.invalid_cloud_projections
 
 
+async def test_cloud_inspection_timeout_preserves_the_live_card_binding(tmp_path, monkeypatch, stdio):
+    from box_agent.tools import mcp_sources
+
+    primary, _, package = publish_card(tmp_path / "profile", "cloud", monkeypatch)
+    try:
+        tools = await mcp_loader.load_mcp_tools_async(str(primary))
+        assert tools and mcp_loader.get_mcp_status()[0]["standardPackage"] == package
+
+        def unavailable(operation):
+            raise OSError("standard-plugin: filesystem timeout")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_sources._legacy_cloud_io, "read", unavailable)
+            assert not (await mcp_loader.reconcile_mcp_sources("user"))["success"]
+            assert mcp_loader.get_mcp_tools_for_server("standard-view") == tools
+            assert mcp_loader.get_mcp_status()[0]["standardPackage"] == package
+        assert (await mcp_loader.reconcile_mcp_sources("user"))["success"]
+        assert mcp_loader.get_mcp_tools_for_server("standard-view") == tools
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
+
+
 @pytest.fixture(params=["local", "cloud", "ordinary", "other-tool", "composer-only"])
 async def loaded_card(request, tmp_path, monkeypatch, stdio):
     target = request.param

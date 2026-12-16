@@ -452,3 +452,69 @@ FixtureLLM.generate_stream = select
         assert states == {"weather": "connected", "peer": "deferred"}
     finally:
         await probe.stop()
+
+
+@pytest.mark.parametrize("blocked", ["status", "legacy"])
+async def test_stalled_cloud_storage_leaves_ordinary_mcp_chat_and_exit_live(profile, monkeypatch, blocked):
+    primary, projected = profile
+    home = primary.parent
+    plugins.write_servers(primary, {"ordinary": plugins.SERVER})
+    plugins.write_servers(projected, {})
+    user = home / "user-mcp.json"
+    activation = "raccoon-plugin-3d7c01eb-499e-43ad-ac11-6a66a4370d6d"
+    (home / "skills/cloud" / activation).mkdir(parents=True)
+    plugins.write_servers(user, {"legacy": {
+        "command": "python", "x-raccoon-standard-plugin": activation,
+        "x-raccoon-standard-package": {"id": "pkg", "version": "1", "slots": []},
+    }} if blocked == "legacy" else {})
+    setup = f"""
+import os, threading
+from pathlib import Path
+from box_agent.plugins import standard_package
+from box_agent.tools import standard_plugin_cloud
+home = Path(os.environ["BOX_AGENT_HOME"])
+system = home / "config/mcp.json"
+system.write_bytes((home / "mcp.json").read_bytes())
+(home / "user-mcp.json").rename(home / "config/user-mcp.json")
+os.environ["BOX_AGENT_MCP_CONFIG_PATH"] = os.environ["BOX_AGENT_SYSTEM_MCP_CONFIG_PATH"] = str(system)
+os.environ["BOX_AGENT_USER_MCP_CONFIG_PATH"] = str(home / "config/user-mcp.json")
+def stall(*args, **kwargs):
+    with (home / "entered").open("a") as stream:
+        stream.write("probe\\n")
+    threading.Event().wait(20)
+    raise OSError("slow plugin storage")
+if {blocked!r} == "status":
+    standard_plugin_cloud.cloud_capabilities = stall
+else:
+    standard_package.inspect_standard_plugin = stall
+"""
+    probe = await start_with_real_discovery(profile, monkeypatch, setup)
+    try:
+        await probe.initialize()
+        first = await probe.session_new(cwd=str(home))
+
+        async def ordinary_ready():
+            while True:
+                status = await probe.ext_request("mcp/status")
+                if any(s["name"] == "ordinary" and s["state"] == "connected" for s in status["servers"]):
+                    return status
+                await asyncio.sleep(0.02)
+
+        if blocked == "legacy":
+            await asyncio.wait_for(wait_for_file(home / "entered", probe), 4)
+        status = await asyncio.wait_for(ordinary_ready(), 4)
+        if blocked == "status":
+            for _ in range(2):
+                reply = await probe.ext_request("mcp/status", {"standardPluginLifecycle": 1})
+                assert "standardPluginCloud" not in reply
+        else:
+            assert not any(s["name"] == "legacy" for s in status["servers"])
+        assert (home / "entered").read_text().splitlines() == ["probe"]
+        peer = await probe.session_new(cwd=str(home))
+        assert first != peer
+        reply = await asyncio.wait_for(probe.session_prompt(peer, "fixture:normal"), 4)
+        assert reply["stopReason"] == "end_turn" and reply["_meta"]["ok"]
+        probe._proc.stdin.close()
+        assert await asyncio.wait_for(probe._proc.wait(), 4) == 0, probe.stderr_text
+    finally:
+        await asyncio.wait_for(probe.stop(), 8)

@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 from box_agent.plugins.standard_package import inspect_standard_plugin, needs_cloud_version_retry
 
+from .standard_plugin_projection import PluginFileReader
+
 if TYPE_CHECKING:
     from .mcp_sources import ResolvedMcpServer
 
@@ -81,6 +83,17 @@ def _can_execute(path: Path) -> bool:
         return False
     path.chmod(0o700)
     return stat.S_IMODE(path.stat().st_mode) == 0o700 and os.access(path, os.X_OK)
+
+
+_probe_io = PluginFileReader(limit=1, timeout=2.0)
+
+
+def bounded_cloud_capabilities(paths: dict[str, str]) -> dict | None:
+    """Keep a wedged volume out of the executor joined during ACP shutdown."""
+    try:
+        return _probe_io.read(lambda: cloud_capabilities(paths))
+    except OSError:
+        return None
 
 
 def cloud_capabilities(paths: dict[str, str]) -> dict | None:
