@@ -34,7 +34,7 @@ from ..artifact_publication import (
     retain_chat_file, retained_chat_file_in,
     retained_chat_files_in, is_publication_metadata,
 )
-from ..session_log import SessionLogDurabilityError, run_session_write
+from ..session_log import SessionLogDurabilityError, run_session_io, run_session_write
 from .base import ToolResult
 from .shell_inspection import inspect_shell_command
 from .skill_scratch import SKILL_SCRATCH_DIR_NAME, protect_scratch_reference, release_scratch_reference
@@ -961,6 +961,13 @@ class ChatReferences:
                 await asyncio.shield(task)
                 raise
 
+    async def adeleted(self, paths: frozenset[Path]) -> None:
+        async with self._check_lock:
+            if self.log is None:
+                await run_session_io(self.deleted, paths)
+            else:
+                await run_session_write(self.log, self.deleted, paths)
+
     def deleted(self, paths: frozenset[Path]) -> None:
         gone = set()
         for path in paths:
@@ -1002,6 +1009,17 @@ def bind_chat_references(guard: ChatReferences | None, allowed: frozenset[Path] 
 def has_referenced_deletions() -> bool:
     current = _CURRENT.get()
     return bool(current and current[1])
+
+
+async def release_background_deletions() -> None:
+    # The monitor task inherits the launching invocation's bound references.
+    current = _CURRENT.get()
+    if current and current[1]:
+        guard, paths = current
+        try:
+            await guard.adeleted(paths)
+        except (OSError, ValueError, RuntimeError) as exc:
+            _log.warning("Could not update chat references after background execution: %s", exc)
 
 
 def current_chat_policy() -> tuple[list[str], list[str]]:

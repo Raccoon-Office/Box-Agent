@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
-from ...session_log import SessionLogDurabilityError, run_session_io, run_session_write
+from ...session_log import SessionLogDurabilityError, run_session_io
 from ..base import (
     EventEmittingTool, Tool, ToolInvocationContext, ToolResult,
     current_tool_cancel_checker, tool_cancellation_requested,
@@ -150,14 +150,12 @@ async def invoke_tool_once(
     if guard is not None and referenced_deletions:
         if result.permission_request:
             result._referenced_deletions = referenced_deletions
-        elif not result._invocation_rejected:
+        elif not result._invocation_rejected and not getattr(result, "bash_id", None):
+            # Background Bash releases references in its monitor after process exit.
             # The command may have partially succeeded. Never replay it or
             # replace its outcome with a failure of the derived reference cache.
             try:
-                if guard.log is None:
-                    await run_session_io(guard.deleted, referenced_deletions)
-                else:
-                    await run_session_write(guard.log, guard.deleted, referenced_deletions)
+                await guard.adeleted(referenced_deletions)
             except (OSError, ValueError, RuntimeError) as exc:
                 _log.warning("Could not update chat references after tool execution: %s", exc)
                 notice = "Chat reference cleanup was incomplete. Keep the tool result and do not repeat the command."

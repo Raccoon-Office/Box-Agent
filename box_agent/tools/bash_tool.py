@@ -29,7 +29,7 @@ from pydantic import Field, model_validator
 from .permissions import local_permission_request
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
-from .chat_references import bash_chat_mutation_error, has_referenced_deletions
+from .chat_references import bash_chat_mutation_error, has_referenced_deletions, release_background_deletions
 from .base import Tool, ToolResult, current_tool_run_control, tool_cancellation_requested
 from .process_cleanup import await_cleanup, start_cleanup
 from .bash_windows_job import create_owned_windows_subprocess
@@ -895,6 +895,7 @@ class BackgroundShellManager:
                         shell.append_output(chunk)
                 shell.finish_output()
                 returncode = await process.wait()
+                await release_background_deletions()
                 shell.update_status(is_alive=False, exit_code=returncode)
                 if job := getattr(process, "_box_agent_windows_job", None):
                     if not job.active_processes():
@@ -1703,6 +1704,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         lifetime: str = BASH_LIFETIME_TURN,
         temporary_files: list[str] | None = None,
     ) -> ToolResult:
+        # Take one-shot consent before any preflight await or early return.
+        # A filesystem retry receives it again only from this permission chain.
+        approvals, self._approved_safety_commands = self._approved_safety_commands, set()
         # Scratch is optional for a shell command: an access error is logged
         # and the command still runs. A path rejected by a safety check (or
         # not yet validated) is never handed to the command.
@@ -1715,13 +1719,15 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     raw_output={"code": exc.code},
                 )
         return await self._execute_command(
-            command, timeout=timeout, run_in_background=run_in_background,
+            command, approvals=approvals, timeout=timeout, run_in_background=run_in_background,
             lifetime=lifetime, temporary_files=temporary_files,
         )
 
     async def _execute_command(
         self,
         command: str,
+        *,
+        approvals: set[str],
         timeout: int | None = None,
         run_in_background: bool = False,
         lifetime: str = BASH_LIFETIME_TURN,
@@ -1739,9 +1745,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             BashExecutionResult with command output and status
         """
 
-        # Take one-shot consent before any preflight await or early return.
-        # A filesystem retry receives it again only from this permission chain.
-        approvals, self._approved_safety_commands = self._approved_safety_commands, set()
         reservations = {}
         try:
             if temporary_files and (run_in_background or len(temporary_files) > 64):

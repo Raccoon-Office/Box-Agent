@@ -1,11 +1,14 @@
 """Chat retention, normal deletion approvals, and session recreation."""
 
+import asyncio
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 import zipfile
 import textwrap
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -15,13 +18,15 @@ from box_agent.events import DoneEvent, StopReason, ToolCallResult
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.base import ToolInvocationContext, ToolResult
-from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.bash_tool import BackgroundShellManager, BashTool
 from box_agent.tools.chat_references import ChatReferences, bind_chat_references
 from box_agent.tools.engine.execution import invoke_tool_once
 from box_agent.tools.file_change_receipts import persist_file_change
 from box_agent.tools.file_tools import AppendTool, EditTool, WriteTool
 from box_agent.tools.jupyter_tool import _kernel_write_guard_setup_code
+from box_agent.tools.permissions import scoped_device_approval_turn
 from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+from box_agent.tools.skill_scratch import SessionSkillScratch, SkillScratchUnavailable
 from box_agent.tools.staged_file_write_tool import StagedFileWriteTool
 
 
@@ -545,6 +550,57 @@ async def test_regular_approval_releases_references_for_actual_deletions(tmp_pat
     assert not path.exists()
     assert not metadata_path(path).exists()
     assert path not in guard.paths
+
+
+@pytest.mark.asyncio
+async def test_scratch_failure_consumes_one_shot_deletion_approval(tmp_path, monkeypatch):
+    path, guard = referenced(tmp_path)
+    tool = BashTool(workspace_dir=str(tmp_path), skill_scratch_dir=SessionSkillScratch(tmp_path))
+    spawn = AsyncMock(side_effect=AssertionError("unapproved command"))
+    monkeypatch.setattr(tool, "_create_subprocess", spawn)
+    ctx = ToolInvocationContext(chat_references=guard)
+    args = {"command": "rm report.pdf"}
+    with scoped_device_approval_turn("first"):
+        first = await invoke_tool_once(tool, args, ctx)
+        assert first.permission_request["requested_scope"] == "dangerous_command"
+        with monkeypatch.context() as patch:
+            patch.setattr("box_agent.tools.bash_tool.try_prepare_scratch",
+                          AsyncMock(side_effect=SkillScratchUnavailable(tmp_path, "timeout")))
+            failed = await invoke_tool_once(tool, args, ctx, approved_permission_request=first.permission_request)
+        assert "SKILL_SCRATCH_UNAVAILABLE" in failed.error
+    with scoped_device_approval_turn("next"):
+        retry = await invoke_tool_once(tool, args, ctx)
+    spawn.assert_not_awaited()
+    assert retry.permission_request["requested_scope"] == "dangerous_command"
+    assert path.exists() and path in guard.paths
+
+
+@pytest.mark.asyncio
+async def test_background_deletion_releases_only_missing_files_on_exit(tmp_path, monkeypatch):
+    path, guard = referenced(tmp_path)
+    kept = tmp_path / "kept.pdf"
+    kept.write_text("keep")
+    guard.retain(kept)
+    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
+    exit_code = asyncio.get_running_loop().create_future()
+    process = SimpleNamespace(stdout=None, returncode=None, wait=lambda: exit_code)
+    monkeypatch.setattr(tool, "_create_subprocess", AsyncMock(return_value=process))
+    result = await invoke_tool_once(
+        tool, {"command": "rm report.pdf kept.pdf", "run_in_background": True},
+        ToolInvocationContext(chat_references=guard),
+    )
+    assert result.success, result.error
+    try:
+        assert {path, kept} <= guard.paths
+        path.unlink()
+        process.returncode = 1  # Partial deletion still releases the missing file.
+        exit_code.set_result(process.returncode)
+        await asyncio.wait_for(BackgroundShellManager._monitor_tasks[result.bash_id], 5)
+        assert path not in guard.paths and kept in guard.paths
+        path.write_text("new file")
+        assert guard.check("bash", {"command": "mv report.pdf moved.pdf"}) == (None, frozenset())
+    finally:
+        BackgroundShellManager._remove(result.bash_id)
 
 
 @pytest.mark.parametrize("change", ["content", "command", "request"])
