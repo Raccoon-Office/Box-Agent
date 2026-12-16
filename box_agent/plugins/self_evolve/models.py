@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, TypedDict
 
 EXTRACTOR_VERSION = "tool-error-window-v3"
-PROMPT_VERSION = "self-evolve-tool-errors-v4"
+PROMPT_VERSION = "self-evolve-tool-errors-v5"
 VIEW_VERSION = "tool-error-window-evidence-v2"
 
 
