@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
-from ...session_log import SessionLogDurabilityError, run_session_write
+from ...session_log import SessionLogDurabilityError, run_session_io, run_session_write
 from ..base import (
     EventEmittingTool, Tool, ToolInvocationContext, ToolResult,
     current_tool_cancel_checker, tool_cancellation_requested,
@@ -91,7 +91,7 @@ async def invoke_tool_once(
         context.budget_charge.release_unexecuted()
         return result
     guard = context.chat_references
-    allowed_deletions = frozenset()
+    referenced_deletions = frozenset()
     if guard is not None:
         try:
             issues = validate_tool_arguments(tool.parameters, arguments)
@@ -99,7 +99,7 @@ async def invoke_tool_once(
             return tool._invalid_schema_result()
         if issues:
             return tool._invalid_arguments_result(issues)
-        denied, allowed_deletions = await guard.acheck(tool.name, arguments, approved_permission_request)
+        denied, referenced_deletions = await guard.acheck(tool.name, arguments, approved_permission_request)
         if denied is not None:
             if approval_turn_id() and denied.permission_request:
                 denied.permission_request = _BoundPermission(denied.permission_request, tool, arguments)
@@ -139,7 +139,7 @@ async def invoke_tool_once(
     except BaseException:
         context.budget_charge.release_unexecuted()
         raise
-    with bind_chat_references(guard, allowed_deletions), capture_permission_requests() as issued:
+    with bind_chat_references(guard, referenced_deletions), capture_permission_requests() as issued:
         if isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False):
             result = await tool.invoke(arguments, context=context)
         else:
@@ -147,8 +147,24 @@ async def invoke_tool_once(
     if issued is not None and result.permission_request:
         result.permission_request = (_BoundPermission(result.permission_request, tool, arguments)
                                      if result.permission_request in issued else None)
-    if guard is not None and allowed_deletions:
-        await run_session_write(getattr(guard, "log", None), guard.deleted, allowed_deletions)
+    if guard is not None and referenced_deletions:
+        if result.permission_request:
+            result._referenced_deletions = referenced_deletions
+        elif not result._invocation_rejected:
+            # The command may have partially succeeded. Never replay it or
+            # replace its outcome with a failure of the derived reference cache.
+            try:
+                if guard.log is None:
+                    await run_session_io(guard.deleted, referenced_deletions)
+                else:
+                    await run_session_write(guard.log, guard.deleted, referenced_deletions)
+            except (OSError, ValueError, RuntimeError) as exc:
+                _log.warning("Could not update chat references after tool execution: %s", exc)
+                notice = "Chat reference cleanup was incomplete. Keep the tool result and do not repeat the command."
+                if result.success:
+                    result.content = f"{result.content}\n{notice}"
+                else:
+                    result.error = f"{result.error or result.content}\n{notice}"
     if result.permission_request or result._invocation_rejected:
         context.budget_charge.release_unexecuted()
     return result
@@ -350,7 +366,12 @@ async def stream_tool_permission_chain(
             break
 
         if not granted:
-            if permission_request.get("scope") == "filesystem" and permission_request.get("path"):
+            if result._referenced_deletions or permission_request.get("chat_reference_delete"):
+                result = result.model_copy(update={"error": (
+                    "CHAT_REFERENCE_DELETE_DENIED: Permission was declined. No part of this command ran. "
+                    "Do not retry these paths with other commands or tools. Continue with independent work."
+                )})
+            elif permission_request.get("scope") == "filesystem" and permission_request.get("path"):
                 result = result.model_copy(update={"error": (
                     f"{result.error or 'Access denied'} Access was not granted for this prompt. "
                     "Do not retry this path with another tool or copy the file. "

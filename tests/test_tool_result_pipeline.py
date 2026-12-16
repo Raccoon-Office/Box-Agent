@@ -118,7 +118,7 @@ async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path):
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
     messages = []
     counts = {}
-    for index, command in enumerate(["rm keep.txt", "rm other.txt"]):
+    for index, command in enumerate(["mv keep.txt old.txt", "mv other.txt old.txt"]):
         arguments = {"command": command}
         result = await invoke_tool_once(
             tool, arguments, ToolInvocationContext(chat_references=references),

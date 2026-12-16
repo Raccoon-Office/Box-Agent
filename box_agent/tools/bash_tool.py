@@ -29,7 +29,7 @@ from pydantic import Field, model_validator
 from .permissions import local_permission_request
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
-from .chat_references import bash_chat_mutation_error
+from .chat_references import bash_chat_mutation_error, has_referenced_deletions
 from .base import Tool, ToolResult, current_tool_run_control, tool_cancellation_requested
 from .process_cleanup import await_cleanup, start_cleanup
 from .bash_windows_job import create_owned_windows_subprocess
@@ -518,6 +518,11 @@ def _detect_obsidian_cli_violation(command: str) -> str | None:
 
 def _safety_approval_key(command: str, risk: str) -> str:
     return f"{_DANGEROUS_COMMAND_SCOPE}\0{risk}\0{command}"
+
+
+def _backup_rm_targets(command: str, workspace_dir: str | None) -> None:
+    for target in extract_rm_targets(command, workspace_dir):
+        backup_file(target)
 
 
 def _dangerous_command_permission_request(command: str, risk: str) -> dict[str, Any]:
@@ -1637,7 +1642,7 @@ Host platform: macOS. System strings does not support GNU encoding options: -e, 
         if powershell:
             return description
         return description + """
-Put disposable scripts under "$BOX_AGENT_SCRATCH_DIR"; leave its cleanup to the session. Elsewhere declare temporary_files before creation and remove only unchanged, unpublished files by exact path. Preserve chat-linked files, dependencies and retained QA outputs; respect CHAT_REFERENCE_PROTECTED.
+Put disposable scripts under "$BOX_AGENT_SCRATCH_DIR"; leave its cleanup to the session. Elsewhere declare temporary_files before creation and remove only unchanged, unpublished files by exact path. Keep deliverables and their dependencies. Clean up your disposable test files through normal permissions.
 Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."""
 
     @property
@@ -1886,7 +1891,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 ),
                 environment=command_env,
             )
-            if danger_reason:
+            # A visible preview is no longer eligible for silent temporary
+            # cleanup. Use the same one-shot prompt even for script deletions.
+            referenced_delete = has_referenced_deletions()
+            if referenced_delete:
+                danger_reason = danger_reason or "deletes chat-referenced files"
+            elif danger_reason:
                 if self._skill_scratch_dir is None:
                     scratch_root = (command_env or {}).get(SKILL_SCRATCH_ENV)
                 else:
@@ -1896,7 +1906,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     danger_reason = None
             owned_cleanup_targets = (
                 self.owned_file_cleanup.targets(command)
-                if danger_reason == "rm: removes files/directories" else []
+                if not referenced_delete and danger_reason == "rm: removes files/directories" else []
             )
             if owned_cleanup_targets:
                 danger_reason = None
@@ -2112,9 +2122,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 # Backups also belong after scope authorization; probing or
                 # copying an out-of-scope target before filesystem approval
                 # would cross the very boundary being enforced.
-                if "rm" in command or "rmdir" in command:
-                    for target in extract_rm_targets(command, self.workspace_dir):
-                        backup_file(target)
+                if "rm" in command:
+                    await asyncio.to_thread(_backup_rm_targets, command, self.workspace_dir)
 
             # Validate timeout against the configured foreground bounds.
             if timeout is None or timeout < 1:

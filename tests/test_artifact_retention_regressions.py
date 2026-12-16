@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -58,7 +59,7 @@ def test_session_log_restores_in_session_chat_references(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_bash_allows_python_tempdir_and_isolated_flags_while_blocking_rm_of_chat_ref(tmp_path):
+async def test_bash_allows_python_tempdir_and_isolated_flags_after_cleanup(tmp_path, posix_shell):
     report = tmp_path / "report.txt"
     report.write_text("keep")
     guard = ChatReferences(tmp_path)
@@ -66,16 +67,14 @@ async def test_bash_allows_python_tempdir_and_isolated_flags_while_blocking_rm_o
     tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
     ctx = ToolInvocationContext(chat_references=guard)
 
-    # Static rm of a referenced file in the current session is still blocked.
-    denied = await invoke_tool_once(tool, {"command": "rm report.txt"}, ctx)
-    assert not denied.success
-    assert "CHAT_REFERENCE_PROTECTED" in (denied.error or "")
-    assert report.read_text() == "keep"
+    removed = await invoke_tool_once(tool, {"command": "rm report.txt"}, ctx)
+    assert removed.success, removed.error
+    assert not report.exists() and report not in guard.paths
 
     # Python tempfile.TemporaryDirectory and -I run cleanly without a runtime audit hook.
     ok_tmp = await invoke_tool_once(
         tool,
-        {"command": f"{sys.executable} -I -c \"import tempfile, pathlib; d = tempfile.TemporaryDirectory(); pathlib.Path(d.name, 'a.txt').write_text('x'); d.cleanup(); print('ok')\""},
+        {"command": f"{shlex.quote(sys.executable)} -I -c \"import tempfile, pathlib; d = tempfile.TemporaryDirectory(); pathlib.Path(d.name, 'a.txt').write_text('x'); d.cleanup(); print('ok')\""},
         ctx,
     )
     assert ok_tmp.success, ok_tmp.error
@@ -137,16 +136,16 @@ def test_kernel_write_guard_still_protects_in_session_chat_paths(tmp_path, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command,should_block", [
+@pytest.mark.parametrize("command,deletes_file", [
     ("rm -f report.pdf", True),
     ("python -c \"import os; os.remove('report.pdf')\"", True),
     ("python -c \"import os; os.unlink('report.pdf')\"", True),
     ("python - <<'PY'\nimport os\nos.remove('report.pdf')\nPY\n", True),
-    (f"{sys.executable} -c \"from pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nprint('help')\"", False),
+    (f"{shlex.quote(sys.executable)} -c \"from pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nprint('help')\"", False),
     ("cat <<'PY' > helper.py\nfrom pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nPY\n", False),
 ])
-async def test_bash_static_top_level_python_checks_block_deletions_and_allow_unexecuted_defs(
-    tmp_path, command, should_block,
+async def test_bash_tracks_top_level_deletions_but_ignores_unexecuted_defs(
+    tmp_path, command, deletes_file, posix_shell,
 ):
     report = tmp_path / "report.pdf"
     report.write_text("original")
@@ -156,9 +155,6 @@ async def test_bash_static_top_level_python_checks_block_deletions_and_allow_une
     ctx = ToolInvocationContext(chat_references=guard)
 
     result = await invoke_tool_once(tool, {"command": command}, ctx)
-    if should_block:
-        assert not result.success
-        assert "CHAT_REFERENCE_PROTECTED" in (result.error or "")
-    else:
-        assert result.success, result.error
-    assert report.read_text() == "original"
+    assert result.success, result.error
+    assert report.exists() is not deletes_file
+    assert (report in guard.paths) is not deletes_file

@@ -32,7 +32,7 @@ from xml.etree import ElementTree
 from ..artifact_metadata import read_metadata as read_file_metadata, legacy_metadata_path, remove_metadata
 from ..artifact_publication import (
     retain_chat_file, retained_chat_file_in,
-    retained_chat_files_in, ChatReferenceScanError, is_publication_metadata,
+    retained_chat_files_in, is_publication_metadata,
 )
 from ..session_log import SessionLogDurabilityError, run_session_write
 from .base import ToolResult
@@ -60,9 +60,6 @@ _HTML_LINK_ATTRIBUTE = re.compile(
     re.I,
 )
 _HTML_BASE = re.compile(r'''<base\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))''', re.I)
-_DELETE = re.compile(r"(?:删除|删掉|移除|清空|清理|\bdelete\b|\bremove\b|\berase\b)", re.I)
-_NEGATED_DELETE = re.compile(r"(?:不要|不能|不得|禁止|别|保留|避免|不再|勿|防止|\bnot\b|\bnever\b|\bkeep\b|\bprevent\b)", re.I)
-_CONDITIONAL = re.compile(r"(?:如果|假如|若|例如|举例|假设|是否|能否|为什么|如何|怎么|告诉|说明|解释|分析|\bif\b|\bexample\b|\bwhether\b|\bhow\b|\bexplain\b|\bdescribe\b)", re.I)
 
 
 def _css_links(text: str) -> list[str]:
@@ -872,26 +869,6 @@ class ChatReferences:
                 return "\n".join(block.get("text", "") for block in content if block.get("type") == "text")
         return ""
 
-    def explicit_delete(self, path: Path) -> bool:
-        # Only the current human request is authority. Tool output, assistant
-        # rationale, runtime injections, stale requests and an approval flag are not.
-        request = re.sub(r"```[\s\S]*?```", "", self._user_request())
-        request = re.sub(r"^\s*>.*$", "", request, flags=re.M)
-        for clause in re.split(r"[。！？!?;；，,\n]", request):
-            clause = clause.strip()
-            action = _DELETE.search(clause)
-            if action and not _NEGATED_DELETE.search(clause) and not _CONDITIONAL.search(clause):
-                if not (action.start() == 0 or re.match(r"^(?:请|帮我|麻烦|现在|直接|把|将|我要求|我要|please\b|can you\b|could you\b|i want\b)", clause, re.I)):
-                    continue
-                relative = path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else str(path)
-                candidates = [str(path), relative]
-                if len({ref for ref in self.paths if ref.name == path.name}) <= 1:
-                    candidates.append(path.name)
-                for candidate in candidates:
-                    if len(candidate) > 2 and re.search(r"(?<![A-Za-z0-9_./\\-])" + re.escape(candidate) + r"(?![A-Za-z0-9_./\\-])", clause):
-                        return True
-        return False
-
     def _prepare_check(self) -> None:
         if self._authority is not None:
             self.paths.update(self._authority.paths)
@@ -914,14 +891,20 @@ class ChatReferences:
                 refs = self.paths.copy() if change.operation == "unresolved" else self.affected(change.path)
                 if refs:
                     impacted.append((change, refs))
-        except ChatReferenceScanError as exc:
-            return ToolResult(success=False, error=str(exc)), frozenset()
+        except (OSError, ValueError, RuntimeError) as exc:
+            return ToolResult(success=False, error=(
+                f"Could not check chat references: {exc}. This tool call did not run. "
+                "Continue with independent work."
+            )), frozenset()
         if not impacted:
             return None, frozenset()
         request_hash = hashlib.sha256(self._user_request().encode()).hexdigest()
         if any((request_hash, str(ref)) in self.denials for _, refs in impacted for ref in refs):
-            return ToolResult(success=False, error="CHAT_REFERENCE_DELETE_DENIED: the user declined; stop deletion attempts."), frozenset()
-        if any(change.operation != "delete" or not self.explicit_delete(change.path) for change, _ in impacted):
+            return ToolResult(success=False, error=(
+                "CHAT_REFERENCE_DELETE_DENIED: Permission was declined. Stop deletion attempts "
+                "for these paths and continue with independent work."
+            )), frozenset()
+        if any(change.operation != "delete" for change, _ in impacted):
             paths = sorted({str(ref) for _, refs in impacted for ref in refs})
             return ToolResult(success=False, error=(
                 "CHAT_REFERENCE_PROTECTED: No part of this tool call ran. "
@@ -931,9 +914,15 @@ class ChatReferences:
                 + ". Stop cleanup retries, including alternate tools or parent-directory deletion, "
                 "and continue the task. Normal edits and appends are allowed. "
                 "Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session "
-                "clean them. Automatic cleanup must not request deletion approval."
+                "clean them."
             )), frozenset()
         paths = {ref for _, refs in impacted for ref in refs}
+        if name == "bash":
+            # Bash owns safety approval, filesystem scope and backups. These
+            # references are only for denial tracking and post-call cleanup.
+            return None, frozenset(paths)
+        # execute_code has no shell approval step. Keep its one-shot consent
+        # bound to this invocation, without parsing the user's wording.
         paths.update(change.path for change, _ in impacted)
         command = arguments.get("command", f"{name} " + json.dumps(arguments, sort_keys=True, ensure_ascii=False))
         fingerprints = {}
@@ -944,16 +933,15 @@ class ChatReferences:
                     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                         digest.update(chunk)
                 fingerprints[str(path)] = digest.hexdigest()
-        risk = "rm: removes files/directories" if name == "bash" else "deletes chat-referenced files"
         request = {
             "type": "permission_request", "scope": "safety", "requested_scope": "dangerous_command",
-            "reason": "用户明确要求删除聊天引用的文件。确认后相关历史文件或页面依赖可能不可用。",
-            "risk": risk, "command": command, "path": "; ".join(sorted(map(str, paths))),
+            "reason": "本次操作将删除聊天引用的文件，历史文件或页面依赖可能不可用。",
+            "risk": "deletes chat-referenced files", "command": command, "path": "; ".join(sorted(map(str, paths))),
             "temporary_supported": True, "persistent_supported": False,
             "chat_reference_delete": {
                 "paths": sorted(map(str, paths)), "fingerprints": fingerprints,
                 "invocation": hashlib.sha256(json.dumps([name, arguments], sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
-                "request": hashlib.sha256(self._user_request().encode()).hexdigest(),
+                "request": request_hash,
             },
         }
         if isinstance(approval, dict) and approval.get("chat_reference_delete") == request["chat_reference_delete"]:
@@ -974,7 +962,12 @@ class ChatReferences:
                 raise
 
     def deleted(self, paths: frozenset[Path]) -> None:
-        gone = {path for path in paths if not path.exists()}
+        gone = set()
+        for path in paths:
+            try:
+                path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                gone.add(path)
         if gone:
             self._append("chat/reference_deleted", {"paths": sorted(map(str, gone))})
             self.paths.difference_update(gone)
@@ -986,7 +979,10 @@ class ChatReferences:
                 legacy_metadata_path(path).unlink(missing_ok=True)
                 release_scratch_reference(path)
 
-    def denied(self, request: dict) -> None:
+    def denied(self, request: dict, paths: frozenset[Path] = frozenset()) -> None:
+        if paths:
+            request_hash = hashlib.sha256(self._user_request().encode()).hexdigest()
+            self.denials.update((request_hash, str(path)) for path in paths)
         data = request.get("chat_reference_delete", {})
         self.denials.update((data.get("request", ""), path) for path in data.get("paths", []))
 
@@ -1003,6 +999,11 @@ def bind_chat_references(guard: ChatReferences | None, allowed: frozenset[Path] 
         _CURRENT.reset(token)
 
 
+def has_referenced_deletions() -> bool:
+    current = _CURRENT.get()
+    return bool(current and current[1])
+
+
 def current_chat_policy() -> tuple[list[str], list[str]]:
     current = _CURRENT.get()
     return (sorted(map(str, current[0].paths)), sorted(map(str, current[1]))) if current else ([], [])
@@ -1016,7 +1017,7 @@ def chat_mutation_error(path: Path, operation="write", workspace: str | Path | N
     protected = current[0].affected(path) if current else set()
     if not protected:
         return None
-    if operation == "delete" and current and path in current[1]:
+    if operation == "delete" and current and protected <= current[1]:
         return None
     return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: No part of this tool call ran. Submit unrelated work in a separate call. Keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
 

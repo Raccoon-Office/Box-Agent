@@ -25,6 +25,22 @@ of every commit.
   ten-minute warning. Update both components together. Rolling either back
   restores its own limits. Source tests do not establish packaged behavior.
 
+## 2026-12-16 — Deleting chat-linked test files
+
+- Recognized deletes no longer require a filename in the user message. Bash
+  uses its ordinary safety prompt and independent filesystem grants. Trusted
+  full access may skip the prompt, including for referenced deliverables.
+  History links can therefore become unavailable. Automatic scratch retention,
+  protected moves and the kernel's one-shot confirmation still apply.
+- A refusal is reported to the Agent and suppresses repeat attempts on the
+  same references for that request. Only paths confirmed gone are released.
+  A cleanup bookkeeping failure does not authorize retrying a write.
+- Existing Session Log events and host permission shapes remain readable.
+  Rebuild the runtime to deploy. Reverting restores the previous checks for
+  future operations and cannot recover files already deleted.
+- See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理)
+  and `tests/test_chat_references.py`.
+
 ## 2026-12-15 — Recoverable write_file chunk conflicts
 
 - A conflicting retry of an accepted, uncommitted chunk fails with

@@ -33,6 +33,7 @@ class ToolResult(BaseModel):
     # Trusted invocation state, never inferred from tool-supplied raw output or
     # serialized into protocol/session-log payloads.
     _invocation_rejected: bool = PrivateAttr(default=False)
+    _referenced_deletions: frozenset[Path] = PrivateAttr(default=frozenset())
     _user_browser_tab: str | None = PrivateAttr(default=None)
     _written_file_sha256: str | None = PrivateAttr(default=None)
     _artifact_evidence_files: tuple[Path, ...] = PrivateAttr(default=())

@@ -506,7 +506,8 @@ class DefaultToolEngine:
                             result, call.policy_decision = record.result, record.policy_decision
                             if self._references is not None and call.policy_decision and call.policy_decision.get("decision") == "denied":
                                 await run_session_write(
-                                    context.session_log, self._references.denied, result.permission_request or {},
+                                    context.session_log, self._references.denied,
+                                    result.permission_request or {}, result._referenced_deletions,
                                 )
                         else:
                             yield self._event(record, control.step)
