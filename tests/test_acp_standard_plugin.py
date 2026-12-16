@@ -125,6 +125,108 @@ async def start_with_real_discovery(profile, monkeypatch, setup="", *, skills=Fa
     return probe
 
 
+async def test_plugin_process_exit_during_call_allows_same_turn_peer_and_recovery(profile):
+    primary, projected = profile
+    root = primary.parent
+    script = root / "crash.py"
+    script.write_text("""
+import json, runpy, sys
+from pathlib import Path
+reply = runpy.run_path(sys.argv[1])["reply"]
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "tools/call":
+        with Path(sys.argv[2]).open("a") as calls:
+            calls.write("called")
+        sys.exit(7)
+    response = reply(request)
+    if response is not None:
+        print(json.dumps(response), flush=True)
+""", encoding="utf-8")
+    calls = root / "calls"
+    plugins.write_servers(projected, {"demo": {
+        "command": sys.executable, "args": [str(script), str(plugins.ECHO), str(calls)],
+    }})
+    tools = await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    invocation = call("mcp__demo__echo", {"text": "once"}, 0)
+    feedback = []
+
+    class Model:
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if not feedback:
+                feedback.extend(m.content for m in messages if m.role == "tool" and m.tool_call_id == invocation.id)
+                if not feedback:
+                    yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[invocation])
+                    return
+            yield StreamEvent(type="text", delta="continued")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    config = Config(
+        llm=LLMConfig(api_key="fixture"),
+        agent=AgentConfig(workspace_dir=str(root), enable_memory=False, tool_interface_version=1, max_steps=4),
+        tools=ToolsConfig(enable_sub_agent=False, mcp=MCPConfig(deferred_loading_enabled=False)),
+    )
+    callbacks = Connection()
+    host = BoxACPAgent(callbacks, config, Model(), tools, "system")
+    try:
+        async with wire(host, callbacks) as client:
+            await client.initialize(protocol_version=PROTOCOL_VERSION)
+            for _ in range(2):
+                session = await client.new_session(str(root))
+                reply = await asyncio.wait_for(
+                    client.prompt(session.session_id, [{"type": "text", "text": "Hello"}]), 6,
+                )
+                assert reply.stop_reason == "end_turn" and reply.field_meta["ok"], reply
+                assert feedback and feedback[0] and feedback[0] != "once"
+            assert calls.read_text() == "called"
+            plugins.write_servers(projected, {"demo": plugins.SERVER})
+            result = await client.ext_method("mcp/reconcile", {"source": "standard-plugin", "serverNames": ["demo"]})
+            assert result["success"], result
+            echo, = mcp_loader.get_mcp_tools_for_server("demo")
+            assert (await echo.execute(text="after recovery")).success
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("leaf", ["mcp.json", "skills"])
+async def test_stuck_plugin_filesystem_allows_handshake_and_peer_prompts(profile, monkeypatch, leaf):
+    primary, projected = profile
+    root = primary.parent
+    (projected.parent / "skills").mkdir()
+    plugins.write_servers(projected, {})
+    setup = f"""
+import os, time
+from pathlib import Path
+target = Path(os.environ['BOX_AGENT_STANDARD_PLUGIN_ROOT']) / {leaf!r}
+import box_agent.tools.skill_loader as loader
+original = Path.lstat if target.name == "mcp.json" else loader.projected_skill_files
+def stall(path, *args, **kwargs):
+    if path == target:
+        Path('entered').touch()
+        deadline = time.monotonic() + 20
+        while not Path('release').exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    return original(path, *args, **kwargs)
+if target.name == "mcp.json":
+    Path.lstat = stall
+else:
+    loader.projected_skill_files = stall
+"""
+    probe = await start_with_real_discovery(profile, monkeypatch, setup, skills=True)
+    try:
+        await asyncio.wait_for(probe.initialize(), 5)
+        await asyncio.wait_for(wait_for_file(root / "entered", probe), 5)
+        for _ in range(2):
+            session = await asyncio.wait_for(probe.session_new(cwd=str(root)), 3)
+            reply = await asyncio.wait_for(probe.session_prompt(session, "fixture:normal"), 4)
+            assert reply["stopReason"] == "end_turn"
+        probe._proc.stdin.close()
+        assert await asyncio.wait_for(probe._proc.wait(), 4) == 0, probe.stderr_text
+    finally:
+        (root / "release").touch()
+        await asyncio.wait_for(probe.stop(), 8)
+
+
 async def test_stalled_skill_probes_leave_peer_and_stdio_shutdown_live(profile, monkeypatch):
     root = profile[0].parent
     setup = """
@@ -253,6 +355,16 @@ async def test_stalled_plugin_handshake_allows_acp_startup_and_first_reply(profi
         server = next(s for s in status["servers"] if s["name"] == "silent")
         assert server["owner"] == "standard-plugin" and server["state"] == "connecting", server
         assert plugin.is_running()
+        # A healthy user server must still be discoverable while the plugin
+        # has not answered initialize. Verify the real cross-source RPC.
+        plugins.write_servers(primary, {"ordinary": plugins.SERVER})
+        result = await asyncio.wait_for(probe.ext_request("mcp/reconcile", {"source": "user"}), 3)
+        assert result["success"], result
+        status = await probe.ext_request("mcp/status")
+        assert any(s["name"] == "ordinary" and s["state"] == "connected" for s in status["servers"])
+        assert plugin.is_running()
+        probe._proc.stdin.close()
+        assert await asyncio.wait_for(probe._proc.wait(), 5) == 0, probe.stderr_text
     finally:
         await asyncio.wait_for(probe.stop(), 8)
         if plugin is not None:

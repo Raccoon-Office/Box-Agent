@@ -36,7 +36,9 @@ import yaml
 
 from box_agent.execution_profile import is_skill_blocked
 from box_agent.user_paths import state_path
-from .standard_plugin_projection import check_projected_skill_file, projected_skill_files, standard_plugins_enabled
+from .standard_plugin_projection import (
+    PluginFileReader, check_projected_skill_file, projected_skill_files, standard_plugins_enabled,
+)
 
 _log = logging.getLogger(__name__)
 SKILL_VALIDATION_TIMEOUT_SECONDS = 1.0
@@ -337,6 +339,7 @@ class SkillValidation:
     references: dict[str, SkillReferenceSnapshot | SkillDependencyError]
     catalog: _SkillCatalog | None
     timed_out: bool = False
+    projection_unavailable: bool = False
 
     def resolve(self, name: str) -> SkillReferenceSnapshot:
         result = self.references.get(name.strip())
@@ -399,6 +402,8 @@ class SkillLoader:
         self._standard_plugin_skills = None
         if standard_plugin_skills is not None and all(s.directory != standard_plugin_skills for s in self._sources):
             self._standard_plugin_skills = standard_plugin_skills
+            # Do not queue another scan behind an unresponsive plugin directory.
+            self._projection_io = PluginFileReader(limit=1, timeout=0.3)
             self._sources.append(_SourceEntry(directory=standard_plugin_skills, source="user"))
         self._skill_settings_path: Optional[Path] = (
             Path(skill_settings_path).expanduser()
@@ -471,7 +476,13 @@ class SkillLoader:
         try:
             projected = self._standard_plugin_skills
             if projected is not None and path.is_relative_to(projected):
-                check_projected_skill_file(projected, path)
+                def read() -> bytes:
+                    check_projected_skill_file(projected, path)
+                    return path.read_bytes()
+
+                if not getattr(self._validation_local, "reading_projection", False):
+                    return self._projection_io.read(read)
+                return read()
             return path.read_bytes()
         finally:
             self._record_time("file_read", started)
@@ -515,6 +526,7 @@ class SkillLoader:
         started = perf_counter()
         stats: dict[str, float] = {}
         self._validation_local.stats = stats
+        self._validation_local.projection_unavailable = False
         try:
             with self.source_transaction():
                 runtime = SkillRuntime(self)
@@ -534,7 +546,9 @@ class SkillLoader:
                     except SkillDependencyError as exc:
                         results[name] = exc
                 self._last_validated = {**self._last_validated, **results}
-                return SkillValidation(results, self._catalog)
+                return SkillValidation(
+                    results, self._catalog, projection_unavailable=self._validation_local.projection_unavailable,
+                )
         finally:
             self._validation_local.stats = None
             _log.info("skill/validation duration_ms=%.3f unique_names=%d timings=%s",
@@ -1094,6 +1108,13 @@ class SkillLoader:
                 else:
                     self._validation_local.parse_errors = previous
 
+    def _load_projection(self, directory: Path) -> tuple[dict[Path, Skill | None], list[tuple[Path, str]]]:
+        # Keep parse errors private to the worker until the whole read succeeds.
+        self._validation_local.reading_projection = True
+        self._validation_local.parse_errors = []
+        skills = {path: self.load_skill(path, source="user") for path in projected_skill_files(directory)}
+        return skills, self.parse_errors
+
     def _discover_skills(self) -> List[Skill]:
         loaded: Dict[str, Skill] = {}
         all_skills: Dict[str, Skill] = {}
@@ -1121,7 +1142,7 @@ class SkillLoader:
             if is_projection:
                 occupied = {name.casefold() for name in (*all_skills, *RESERVED_BUILTIN_SKILL_NAMES)}
                 occupied.update(name.casefold() for source in sources for name in source.unavailable_skills)
-            if not entry.bound_skill_paths and not self._source_exists(entry.directory):
+            if not is_projection and not entry.bound_skill_paths and not self._source_exists(entry.directory):
                 entry.signature = ()
                 entry.last_mtime = 0
                 continue
@@ -1137,7 +1158,23 @@ class SkillLoader:
                 self._load_manifest(entry)
 
             # 已绑定正文消失时仍保留入口，返回损坏诊断，不能静默换成内置版本。
-            skill_files = dict.fromkeys([*self._iter_skill_files(entry), *entry.bound_skill_paths])
+            if is_projection:
+                if not signature:
+                    entry.signature = ()
+                    entry.last_mtime = 0
+                    continue
+                try:
+                    skill_files, errors = self._projection_io.read(
+                        lambda directory=entry.directory: self._load_projection(directory)
+                    )
+                except OSError:
+                    self._validation_local.projection_unavailable = True
+                    entry.signature = ()  # Retry on the next successful scan.
+                    entry.last_mtime = 0
+                    continue
+                self.parse_errors.extend(errors)
+            else:
+                skill_files = dict.fromkeys([*self._iter_skill_files(entry), *entry.bound_skill_paths])
             for skill_file in skill_files:
                 error = None
                 if entry.containment_root is not None:
@@ -1149,6 +1186,8 @@ class SkillLoader:
                     if previous is not None:
                         # 目录名可能不同于 YAML 名称；保留身份，避免误回退到全局同名技能。
                         skill.name = previous.name
+                elif is_projection:
+                    skill = skill_files[skill_file]
                 else:
                     skill = self.load_skill(skill_file, source=entry.source)
                 if skill is None:
@@ -1478,12 +1517,19 @@ class SkillLoader:
         """Return a lightweight signature for files that affect skill loading."""
         started = perf_counter()
         try:
+            if entry.directory == self._standard_plugin_skills:
+                try:
+                    return self._projection_io.read(lambda: self._scan_source_signature(entry))
+                except OSError:
+                    self._validation_local.projection_unavailable = True
+                    return ()
             return self._scan_source_signature(entry)
         finally:
             self._record_time("source_scan", started)
 
     def _scan_source_signature(self, entry: _SourceEntry) -> Tuple[Tuple[str, int, int], ...]:
-        if not entry.bound_skill_paths and not self._source_exists(entry.directory):
+        if (entry.directory != self._standard_plugin_skills and not entry.bound_skill_paths
+                and not self._source_exists(entry.directory)):
             return ()
 
         candidates = [] if entry.directory == self._standard_plugin_skills else [entry.directory / MANIFEST_FILENAME]
@@ -1590,7 +1636,8 @@ class SkillLoader:
         """Share a fresh catalog, never another request's selection or a stale vacancy."""
         validation = await self.avalidate_references((), allow_stale=False)
         catalog = validation.catalog
-        if validation.timed_out or catalog is None:
+        # A scan timeout must not be reported to the installer as a free name.
+        if validation.timed_out or validation.projection_unavailable or catalog is None:
             raise asyncio.TimeoutError
         requested = {name.casefold(): name for name in names}
         reserved = {name.casefold() for name in RESERVED_BUILTIN_SKILL_NAMES}

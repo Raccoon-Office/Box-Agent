@@ -106,6 +106,147 @@ async def test_scoped_withdrawal_ignores_broken_sibling_but_preserves_its_connec
     assert mcp_loader.get_mcp_tools_for_server("echo") == [echo]
 
 
+async def test_slow_projection_does_not_hide_other_sources_or_publish_late(profile, monkeypatch):
+    from box_agent.tools import mcp_sources
+
+    primary, projected = profile
+    write_servers(primary, {"ordinary": SERVER})
+    write_servers(projected, {"echo": SERVER, "broken": None})
+    monkeypatch.setattr(mcp_sources.plugin_mcp_io, "timeout", 0.2)
+    read = Path.read_text
+    release, finished = threading.Event(), threading.Event()
+
+    def slow(path, *args, **kwargs):
+        data = read(path, *args, **kwargs)
+        if path == projected:
+            release.wait(10)
+            finished.set()
+        return data
+
+    monkeypatch.setattr(Path, "read_text", slow)
+    try:
+        await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 4)
+        ordinary, = mcp_loader.get_mcp_tools_for_server("ordinary")
+        assert (await ordinary.execute(text="hello")).success
+        assert not mcp_loader.get_mcp_tools_for_server("echo")
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 2)
+    assert not mcp_loader.get_mcp_tools_for_server("echo")
+    result = await mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({"echo"}))
+    assert result["success"], result
+    echo, = mcp_loader.get_mcp_tools_for_server("echo")
+    assert (await echo.execute(text="recovered")).success
+    release.clear()
+    finished.clear()
+    write_servers(projected, {})
+    try:
+        result = await mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({"echo"}))
+        assert not result["success"] and "unreadable projection" in result["error"]
+        assert (await echo.execute(text="not withdrawn")).success
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 2)
+    assert mcp_loader.get_mcp_tools_for_server("echo") == [echo]
+
+
+async def test_invalid_sibling_does_not_hide_healthy_server_at_startup(profile):
+    primary, projected = profile
+    write_servers(projected, {"broken": None, "echo": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 5)
+    echo, = mcp_loader.get_mcp_tools_for_server("echo")
+    assert (await echo.execute(text="healthy")).success
+
+
+@pytest.mark.parametrize("cold", [True, False])
+async def test_stalled_plugin_does_not_hide_other_mcp_tools(profile, monkeypatch, cold):
+    primary, projected = profile
+    write_servers(primary, {"ordinary": SERVER})
+    entered, release = asyncio.Event(), asyncio.Event()
+    connect = mcp_loader.MCPServerConnection.connect
+
+    async def slow_connect(self):
+        if self.name == "optional":
+            entered.set()
+            await release.wait()
+        return await connect(self)
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", slow_connect)
+    if not cold:
+        await mcp_loader.load_mcp_tools_async(str(primary))
+    write_servers(projected, {"optional": SERVER})
+    loading = asyncio.create_task(
+        mcp_loader.load_mcp_tools_async(str(primary)) if cold else mcp_loader.reconcile_mcp_sources("standard-plugin")
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(mcp_loader.wait_for_mcp_server("ordinary"), 3)
+        assert await mcp_tool_catalog.get_mcp_tool_catalog().wait_until_ready(timeout=0.5)
+        ordinary, = mcp_loader.get_mcp_tools_for_server("ordinary")
+        assert (await ordinary.execute(text="available")).success
+        assert not loading.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(loading, 5)
+    optional, = mcp_loader.get_mcp_tools_for_server("optional")
+    assert (await optional.execute(text="ready")).success
+
+
+async def test_cancelled_plugin_startup_keeps_unfinished_cleanup_owned(profile, monkeypatch):
+    primary, projected = profile
+    write_servers(projected, {"demo": SERVER})
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stalled(self):
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def close(self):
+        await release.wait()
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "_connect_in_owner", stalled)
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "_close_owned_connection", close)
+    try:
+        with monkeypatch.context() as startup:
+            startup.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", 0.03)
+            task = asyncio.create_task(mcp_loader.load_mcp_tools_async(str(primary)))
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+        owner, = mcp_loader._owned_mcp_connections()
+        assert owner.name == "demo" and not owner._connection_task.done()
+        assert not mcp_loader.get_mcp_tools_for_server("demo")
+    finally:
+        release.set()
+    await asyncio.wait_for(mcp_loader.cleanup_mcp_connections(), 2)
+    assert not mcp_loader._owned_mcp_connections()
+
+
+async def test_shutdown_starts_all_plugin_closes_before_waiting_for_a_slow_peer(profile, monkeypatch):
+    primary, projected = profile
+    write_servers(projected, {"first": SERVER, "second": SERVER, "third": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 5)
+    disconnect = mcp_loader.MCPServerConnection.disconnect
+    entered, ready, release = set(), asyncio.Event(), asyncio.Event()
+
+    async def slow_close(self):
+        entered.add(self.name)
+        if len(entered) == 3:
+            ready.set()
+        await release.wait()
+        await disconnect(self)
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "disconnect", slow_close)
+    cleanup = asyncio.create_task(mcp_loader.cleanup_mcp_connections())
+    try:
+        await asyncio.wait_for(ready.wait(), 1)
+    finally:
+        release.set()
+        await asyncio.wait_for(cleanup, 4)
+    assert not mcp_loader._owned_mcp_connections()
+
+
 async def test_bad_projection_does_not_block_startup_or_other_sources(profile):
     primary, projected = profile
     projected.write_text("{", encoding="utf-8")

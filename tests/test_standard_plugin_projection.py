@@ -91,6 +91,73 @@ async def test_only_selected_skills_load_as_lowest_priority_user_methods(profile
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["scan", "body"])
+async def test_stalled_plugin_scan_keeps_ordinary_skills_readable_and_recovers(profile, monkeypatch, stage):
+    import threading
+    from box_agent.tools import skill_loader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    home, root = profile
+    skill(home / "skills", "ordinary")
+    optional = skill(root / "skills", "optional")
+    entered, release = threading.Event(), threading.Event()
+    owner, method = (skill_loader, "projected_skill_files") if stage == "scan" else (Path, "read_bytes")
+    original = getattr(owner, method)
+
+    def stall(path):
+        if path in (root / "skills", optional):
+            entered.set()
+            release.wait(10)
+        return original(path)
+
+    monkeypatch.setattr(owner, method, stall)
+    _, loader, _, task = await initialize_base_tools(config(home), defer_skills=True, output=lambda *_: None)
+    try:
+        await asyncio.wait_for(task, 3)
+        assert entered.is_set() and loader.list_skills() == ["ordinary"]
+        result = await GetSkillTool(loader).execute("ordinary")
+        assert result.success, result
+        with pytest.raises(asyncio.TimeoutError):
+            await loader.standard_plugin_claims(["optional"])
+    finally:
+        release.set()
+    async def restored():
+        while loader.get_skill("optional") is None:
+            await loader.areload()
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(restored(), 3)
+    assert (await GetSkillTool(loader).execute("optional")).success
+
+
+@pytest.mark.asyncio
+async def test_late_plugin_root_can_be_discovered_without_restarting(profile, monkeypatch):
+    from box_agent.tools import mcp_loader, mcp_tool_catalog
+
+    home, root = profile
+    root.rmdir()
+    monkeypatch.setenv("BOX_AGENT_MCP_CONFIG_PATH", str(home / "config/mcp.json"))
+    monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", mcp_tool_catalog.MCPToolCatalog())
+    monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    try:
+        _, loader, mcp, discovery = await initialize_base_tools(
+            config(home, mcp=True), defer_skills=True, output=lambda *_: None,
+        )
+        await asyncio.wait_for(asyncio.gather(mcp, discovery), 5)
+        assert not root.exists()
+        skill(root / "skills", "late")
+        server = Path(__file__).resolve().parents[1] / "examples/standard-plugins/standard-echo/echo_server.py"
+        write_mcp(root / "mcp.json", {"late": {"command": sys.executable, "args": [str(server)]}})
+        await loader.areload()
+        assert loader.get_skill("late") is not None
+        result = await mcp_loader.reconcile_mcp_sources("standard-plugin")
+        assert result["success"], result
+        assert mcp_loader.get_mcp_tools_for_server("late")
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
+
+
+@pytest.mark.asyncio
 async def test_existing_session_receives_selected_plugin_instructions_only_while_active(profile):
     from acp import text_block
     from box_agent.acp import BoxACPAgent

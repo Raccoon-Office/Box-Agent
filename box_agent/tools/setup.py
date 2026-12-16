@@ -84,7 +84,7 @@ from box_agent.tools.skill_scratch import SessionSkillScratch
 from box_agent.tools.mcp_config_tool import McpConfigTool
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_tool import create_skill_tools
-from box_agent.tools.standard_plugin_projection import standard_plugin_resource, standard_plugins_enabled
+from box_agent.tools.standard_plugin_projection import standard_plugin_root_candidate
 from box_agent.tools.sub_agent_tool import SubAgentTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
@@ -429,17 +429,11 @@ async def initialize_base_tools(
     tools.append(McpConfigTool())
     _out(f"{Colors.GREEN}✅ Loaded MCP Config tool (mcp_config){Colors.RESET}")
 
-    projected_skills = None
-    has_projection = False
-    if (standard_plugins_enabled() and os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")
-            and (config.tools.enable_skills or config.tools.enable_mcp)):
-        def projection_paths():
-            return standard_plugin_resource("skills"), standard_plugin_resource("mcp.json") is not None
-
-        try:
-            projected_skills, has_projection = await asyncio.wait_for(asyncio.to_thread(projection_paths), 2.0)
-        except asyncio.TimeoutError:
-            _out(f"{Colors.YELLOW}Standard plugin projection unavailable at startup{Colors.RESET}")
+    # ACP must not stat optional plugin paths before accepting initialize.
+    # Discovery validates the physical root and each resource before reading.
+    projection = standard_plugin_root_candidate()
+    has_projection = projection is not None
+    projected_skills = projection / "skills" if projection else None
 
     # 2. Claude Skills (loaded from package directory)
     if config.tools.enable_skills:

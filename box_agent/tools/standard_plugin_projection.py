@@ -4,15 +4,73 @@ from __future__ import annotations
 import os
 import re
 import stat
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from pathlib import Path
-from typing import Literal
+from time import monotonic
+from typing import Literal, TypeVar
 
 from box_agent.user_paths import PROFILE_ENV, configured_box_agent_home
+
+
+_T = TypeVar("_T")
+
+
+class PluginFileReader:
+    """Run optional file reads off the caller's thread with bounded concurrency.
+
+    A stuck filesystem call can outlive its waiter. Daemon threads do not hold
+    up process exit. Only the caller may publish data, never a late worker.
+    """
+
+    def __init__(self, *, limit: int, timeout: float):
+        self._slots = threading.BoundedSemaphore(limit)
+        self.timeout = timeout
+
+    def read(self, operation: Callable[[], _T], *, wait_for_slot: bool = False) -> _T:
+        deadline = monotonic() + self.timeout
+        if not self._slots.acquire(timeout=self.timeout if wait_for_slot else 0):
+            raise OSError("standard-plugin: filesystem busy")
+        pending: Future[_T] = Future()
+
+        def run() -> None:
+            try:
+                result = operation()
+            except BaseException as error:
+                self._slots.release()
+                pending.set_exception(error)
+            else:
+                self._slots.release()
+                pending.set_result(result)
+
+        try:
+            threading.Thread(target=run, name="standard-plugin-io", daemon=True).start()
+        except RuntimeError as error:
+            self._slots.release()
+            raise OSError("standard-plugin: filesystem unavailable") from error
+        try:
+            return pending.result(timeout=max(0, deadline - monotonic()))
+        except FutureTimeout as error:
+            raise OSError("standard-plugin: filesystem timeout") from error
 
 
 def standard_plugins_enabled() -> bool:
     """Only the process host can opt in, never an ACP request or a package."""
     return os.environ.get("BOX_AGENT_STANDARD_PLUGINS_ENABLED") == "1"
+
+
+def standard_plugin_root_candidate() -> Path | None:
+    """Select a possible location without touching disk. Never use it to authorize a read."""
+    raw = os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")
+    if not raw or not standard_plugins_enabled():
+        return None
+    root = Path(raw)
+    home = Path(os.environ.get(PROFILE_ENV, "").strip())
+    if (not home.is_absolute() or root.parent != home / "standard-plugins"
+            or not re.fullmatch("[0-9a-f]{64}", root.name)):
+        return None
+    return root
 
 
 def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None:
@@ -21,15 +79,11 @@ def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None
     A missing leaf is a supported empty projection. Never create the root, pick
     a principal from disk, or follow a link (including a Windows junction).
     """
-    raw = os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")
-    if not raw or not standard_plugins_enabled():
+    root = standard_plugin_root_candidate()
+    if root is None:
         return None
     try:
-        home = configured_box_agent_home()
-        root = Path(raw)
-        if (home is None or Path(os.environ[PROFILE_ENV].strip()) != home
-                or root.parent != home / "standard-plugins"
-                or not re.fullmatch("[0-9a-f]{64}", root.name)):
+        if root.parent.parent != configured_box_agent_home():
             return None
         for directory in (*reversed(root.parents), root):
             info = directory.lstat()

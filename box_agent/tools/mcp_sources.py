@@ -17,7 +17,7 @@ from .mcp_bootstrap import (
     MANAGED_SEARCH_DEFAULT_KEY,
     is_managed_search_default,
 )
-from .standard_plugin_projection import standard_plugin_resource, standard_plugins_enabled
+from .standard_plugin_projection import PluginFileReader, standard_plugin_resource, standard_plugins_enabled
 
 
 McpOwner = Literal["system", "connector", "user", "standard-plugin"]
@@ -73,7 +73,12 @@ class ResolvedMcpSources:
     invalid_cloud_projections: frozenset[str] = frozenset()
 
 
-def configured_mcp_sources(primary_path: str, *, strict_projection: bool = False) -> tuple[McpConfigSource, ...]:
+plugin_mcp_io = PluginFileReader(limit=4, timeout=1.0)
+
+
+def configured_mcp_sources(
+    primary_path: str, *, strict_projection: bool = False, include_projection: bool = True,
+) -> tuple[McpConfigSource, ...]:
     """Return source paths in protected-owner precedence order.
 
     Standalone Box-Agent keeps its historical single-file behavior. The Officev3
@@ -90,19 +95,29 @@ def configured_mcp_sources(primary_path: str, *, strict_projection: bool = False
     if connector_path:
         sources.append(McpConfigSource("connector", Path(connector_path).expanduser()))
     sources.append(McpConfigSource("user", Path(user_path or primary_path).expanduser()))
-    if not standard_plugins_enabled():
+    if not include_projection or not standard_plugins_enabled():
         return tuple(sources)
-    projected = standard_plugin_resource("mcp.json")
-    if projected is None and strict_projection and (root := os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")):
-        # Discovery suppresses stat failures. A missing leaf already returns its
-        # path; only an absent root can also mean an empty projection here.
-        try:
-            Path(root).lstat()
-        except FileNotFoundError:
-            return tuple(sources)
-        except OSError:
-            pass
-        raise ValueError("standard-plugin: unreadable projection")
+    if not (root := os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")):
+        return tuple(sources)
+
+    def locate() -> Path | None:
+        projected = standard_plugin_resource("mcp.json")
+        if projected is None and strict_projection:
+            # Missing roots are empty. Permission errors and invalid locations
+            # must never be mistaken for explicit withdrawals.
+            try:
+                Path(root).lstat()
+            except FileNotFoundError:
+                return None
+            raise ValueError("standard-plugin: unreadable projection")
+        return projected
+
+    try:
+        projected = plugin_mcp_io.read(locate)
+    except OSError:
+        if strict_projection:
+            raise ValueError("standard-plugin: unreadable projection") from None
+        return tuple(sources)
     if projected is not None and all(s.path.resolve() != projected for s in sources):
         sources.append(McpConfigSource("standard-plugin", projected))
     return tuple(sources)
@@ -146,6 +161,10 @@ def _read_servers(
         if selected is not None and name.casefold() not in selected:
             continue
         if not isinstance(name, str) or not name.strip() or not isinstance(config, dict):
+            if source.owner == "standard-plugin":
+                # Let per-server stdio validation reject just this declaration.
+                servers[name] = {}
+                continue
             raise ValueError(f"Invalid MCP server entry in {source.path}")
         servers[name] = dict(config)
         if (
@@ -354,6 +373,12 @@ def mcp_credential_key(owner: str, reference: str) -> str | tuple[str, str]:
     return (owner, reference) if owner == "user" else reference
 
 
+def _read_projection(source: McpConfigSource, names: frozenset[str] | None) -> dict[str, dict]:
+    if source.path != standard_plugin_resource("mcp.json"):
+        raise ValueError("Projection path is unavailable")
+    return _read_servers(source, projection_names=names)[0]
+
+
 def resolve_mcp_sources(
     sources: tuple[McpConfigSource, ...],
     credential_versions: dict[str | tuple[str, str], int] | None = None,
@@ -381,9 +406,7 @@ def resolve_mcp_sources(
             if not plugins_enabled:
                 continue
             try:
-                if source.path != standard_plugin_resource("mcp.json"):
-                    raise ValueError("Projection path is unavailable")
-                servers, _ = _read_servers(source, projection_names=projection_names)
+                servers = plugin_mcp_io.read(lambda source=source: _read_projection(source, projection_names))
             except (OSError, ValueError, RecursionError):
                 # Discovery can skip this source. A live update must not mistake
                 # a failed read for the empty snapshot returned on FileNotFoundError.

@@ -63,7 +63,9 @@ def is_playwright_unavailable(
     if mcp_config_path is None:
         return True
     try:
-        sources = configured_mcp_sources(str(mcp_config_path))
+        # Playwright is a protected host service. A session hint must never
+        # inspect optional plugin files or wait for plugin package discovery.
+        sources = configured_mcp_sources(str(mcp_config_path), include_projection=False)
         if len(sources) == 1 and sources[0].path == mcp_config_path:
             # Preserve the legacy single-file hint format for standalone users.
             data = json.loads(mcp_config_path.read_text(encoding="utf-8"))
@@ -71,7 +73,7 @@ def is_playwright_unavailable(
                 return True
             servers = data.get("mcpServers") or data.get("servers") or {}
         else:
-            resolved = resolve_mcp_sources(sources)
+            resolved = resolve_mcp_sources(sources, policy_only=True)
             servers = {name: server.config for name, server in resolved.servers.items()}
     except (OSError, ValueError):
         return True
