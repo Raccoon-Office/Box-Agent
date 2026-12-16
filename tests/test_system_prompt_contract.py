@@ -247,6 +247,13 @@ def test_system_prompt_checks_explicit_requirements_before_completion():
     assert "明确标记未完成和证据缺口" in prompt
 
 
+def test_verification_uses_evidence_appropriate_to_the_requested_outcome():
+    workflow = _prompt().split("<workflow>", 1)[1].split("</workflow>", 1)[0]
+    assert "文字和数据优先读回" in workflow and "视觉要求看实际呈现" in workflow
+    assert "同一对象的前后状态和预期结果" in workflow
+    assert "复用已通过的校验或回执" in workflow and "同一产物最多修补 2 轮" in workflow
+
+
 def test_runtime_confirmation_is_explicit_and_not_duplicated_in_image_guidance():
     from types import SimpleNamespace
     from box_agent.tools.setup import build_image_generation_prompt
