@@ -125,6 +125,19 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
     if (!Array.isArray(extra) || extra.some(x=>typeof x!=='string')) throw Error('check(t) must return string[]');
     return {issues:issues.concat(extra),notes};
   }
+  // Scan main-frame state in batches. A custom render() can still change it.
+  window.checkStates = (start,end) => {
+    if(!monitors.length && !joints.length && !api.check) return null;
+    const suspect=[];
+    for(let index=start;index<end;index++) {
+      const t=index/film.fps;
+      api.seek(t,t);
+      camera.updateProjectionMatrix();
+      const {issues}=audit(t);
+      if(issues.length) suspect.push([index,issues]);
+    }
+    return suspect;
+  };
   // Do not expose one camera cut in the previous shot's shutter interval.
   const cuts = [0,...film.cutFrames,film.frames];
   window.capture = (index, samples, encoding) => {

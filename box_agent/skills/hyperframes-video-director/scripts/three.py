@@ -123,7 +123,60 @@ def open_browser(pw,software):
             failures.append(f"{Path(path).name if path else 'managed'} {str(exc).splitlines()[0][:210]}")
     raise RuntimeError('Chromium launch failed. Check the Raccoon Playwright runtime. '+' | '.join(failures))
 
-def shoot(project,film,review,software,record):
+def check_states(page,review,setup):
+    """Isolated dry run. Only stop on issues reproduced by a real capture."""
+    from playwright.sync_api import Error
+    film=review.film
+    checked=0
+    try:
+        while checked<film['frames']:
+            end=min(checked+240,film['frames'])
+            batch=page.evaluate('args=>window.checkStates(...args)',[checked,end])
+            if batch is None:
+                return 0
+            for index,issues in batch:
+                for reason in issues:
+                    review.issue(reason,index)
+            checked=end
+        if not review.issues:
+            return checked
+
+        # Start a clean scene as in preview. Only probe a bounded number of
+        # interval starts. Other frames still get the normal post-draw checks.
+        starts={}
+        for item in review.issues.values():
+            for a,_ in item['spans']:
+                starts.setdefault(a,set()).add(item['reason'])
+        setup()
+        confirmed={}
+        for index in sorted({0,*sorted(starts)[:8]}):
+            frame=page.evaluate('args=>window.capture(...args)',[index,film['samples'],'image/jpeg'])
+            repeated=starts.get(index,set()).intersection(frame['issues'])
+            if repeated:
+                confirmed[index]=repeated
+                (review.out/f'frame-{index:05}.jpg').write_bytes(base64.b64decode(frame['data'],validate=True))
+    except Error as exc:
+        # Custom checks can require state from earlier draws. If seeking fails,
+        # let the full sequential capture decide, including genuine script errors.
+        print(f'Cannot verify in isolation, checking during capture: {exc}',flush=True)
+        return checked
+
+    if confirmed:
+        findings=[]
+        for item in review.issues.values():
+            spans=[s for s in item['spans'] if item['reason'] in confirmed.get(s[0],())]
+            if spans:
+                findings.append(dict(item,spans=spans))
+        report=dict(status='repair',mode='preflight',stateFramesChecked=checked,
+                    fps=film['fps'],sampleFrames=sorted(confirmed),findings=findings)
+        path=review.out/'review.json'
+        path.write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding='utf-8')
+        for item in findings[:10]:
+            print('error',item['reason'],item['spans'][:5])
+        raise SystemExit(f'Preflight failed before encoding. Inspect {path} and frame-*.jpg.')
+    return checked
+
+def shoot(project,film,review,software,record,*,preflight=False):
     from playwright.sync_api import sync_playwright
     from PIL import Image
     problems=[]
@@ -160,13 +213,15 @@ def shoot(project,film,review,software,record):
             page=context.new_page()
             page.on('pageerror',lambda err: problems.append(str(err)))
             page.on('console',log)
-            page.goto(HOST+'/')
             setup="""async ([film,rw,rh,w,h])=>Promise.race([
                 import('/runtime.js').then(m=>m.setup(film,rw,rh,w,h)),
                 new Promise((_,bad)=>setTimeout(()=>bad(Error('Scene creation timed out')),90000))
             ])"""
+            def load_scene():
+                page.goto(HOST+'/')
+                return page.evaluate(setup,[film,rw,rh,w,h])
             try:
-                meta=page.evaluate(setup,[film,rw,rh,w,h])
+                meta=load_scene()
             except Exception:
                 fail_fast(0)
                 raise
@@ -176,6 +231,8 @@ def shoot(project,film,review,software,record):
                         captureFormat='png' if review.preview or film['losslessCapture'] else 'jpeg')
             print(browser_name,'Three.js',meta['revision'],meta['gpu'],film['quality'],f'{rw}x{rh}',flush=True)
             fail_fast(0)
+            if preflight:
+                return check_states(page,review,load_scene)
             indices=sorted(review.selected) if review.preview else range(film['frames'])
             for index in indices:
                 fmt='image/'+meta['captureFormat']
@@ -199,10 +256,12 @@ def shoot(project,film,review,software,record):
             browser.close()
 
 def encode(project,film,review,software,temp,music):
-    from review import verify
+    from review import Review, verify
     from soundtrack import assemble
     ff=tool('ffmpeg')
     probe=tool('ffprobe')
+    # Keep seeks, loaded assets and tentative findings out of the actual capture.
+    checked=shoot(project,film,Review(film,review.out),software,None,preflight=True)
     generated=None
     if film.get('soundtrack')=='race':
         generated=temp/'tracks'
@@ -232,7 +291,7 @@ def encode(project,film,review,software,temp,music):
             enc.stdin.close()
         if enc.wait():
             raise ValueError('FFmpeg could not encode video')
-    meta.update(verify(stage,review,ff,probe,audio is not None),crf=crf)
+    meta.update(verify(stage,review,ff,probe,audio is not None),crf=crf,stateFramesChecked=checked)
     if full_mix:
         combined=temp/'combined.mp4'
         sp.run([ff,'-nostdin','-v','error','-i',str(stage),'-i',str(full_mix),'-map','0:v:0',

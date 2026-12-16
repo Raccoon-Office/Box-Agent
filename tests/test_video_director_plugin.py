@@ -78,7 +78,7 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     assert all(key in body for key in ("--expect-motion", "warnings", "motion", "--allow-still"))
     root = plugin.get_skill(DIRECTOR).skill_path.parent
     for name in ("assembly", "three", "recording", "motion", "finish", "package", "assets-and-motion", "contact",
-                 "hyperframes-render", "slides", "continuity", "blender"):
+                 "hyperframes-render", "slides", "shots", "continuity", "blender"):
         guide = root / f"references/{name}.md"
         assert guide.is_file() and str(guide) in body
     # Read the actual route and template example from the installed plugin.
@@ -89,6 +89,11 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     assert '"slides"' not in body and (root / "assets/slides.js").is_file()
     assert "--python-expr" not in body and "blender_render.py render" not in body
     assert "await continuity(c)" in body and "不可用就跳过" in body
+    assert "谁带动谁" in body and "同一动作前、中、后" in body
+    # The general entry stays independent of the 3D renderer's checks.
+    three = (root / "references/three.md").read_text(encoding="utf-8")
+    assert "watchJoint" in three and "check(t)" in three and "编码前" in three
+    assert "watchJoint" not in body and "stateFramesChecked" not in body
     guide = (root / "references/slides.md").read_text(encoding="utf-8")
     scene = json.loads(guide.split("```json")[1].split("```")[0])
     events = {item["id"] for item in scene["events"]}

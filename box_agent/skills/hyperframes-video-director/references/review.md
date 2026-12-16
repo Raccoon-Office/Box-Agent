@@ -1,6 +1,8 @@
 # 检查与修正
 
-先看 review.json 和全部 review-*.jpg。用帧号除以 fps 定位场景时刻。完整渲染会保留遮挡或越界区间的首尾帧，可查看对应的 frame-*.jpg。漏掉短暂事件时，在 film.json 的 review 补上该时刻及相邻帧。一次修正已确认的关联问题，保留上一版供对比。
+先看 review.json。帧号除以 fps 得到秒数。mode 为 preflight 时尚未编码。findings 列出状态异常区间，sampleFrames 和 frame-*.jpg 标明实绘复现的起点。stateFramesChecked 只统计状态检查。未能独立复现时，仍按正式渲染结果判断。
+
+预览和成片看全部 review-*.jpg。完整渲染还会保留异常区间首尾帧。漏掉短暂事件时，在 film.json 的 review 补上对应时刻及相邻帧。一次修正相关问题，保留上一版供对比。
 
 | 观察 | 优先检查与修复 |
 | --- | --- |
