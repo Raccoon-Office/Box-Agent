@@ -164,7 +164,17 @@ def test_unavailable_cloud_paths_do_not_become_user_servers(tmp_path, monkeypatc
     path.write_text(json.dumps(payload))
     result = resolve_mcp_sources(configured_mcp_sources(str(primary)))
     assert set(result.servers) == {"unrelated"}
-    assert result.conflicts == ("standard-plugin: unsupported cloud paths",)
+    assert result.servers["unrelated"].owner == "user"
+    assert result.servers["unrelated"].config == {"command": "python"}
+
+    # Only Linux recognizes the paired cloud layout and tracks rejected declarations
+    # so a live refresh does not mistake them for withdrawals.
+    if sys.platform == "linux":
+        assert result.conflicts == ("standard-plugin: unsupported cloud paths",)
+        assert result.invalid_cloud_projections == {"standard-view"}
+    else:
+        assert result.conflicts == ("standard-plugin: invalid cloud projection",)
+        assert not result.invalid_cloud_projections
 
 
 @pytest.fixture(params=["local", "cloud", "ordinary", "other-tool", "composer-only"])
