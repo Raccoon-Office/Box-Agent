@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from box_agent.plugins.standard_package import inspect_standard_plugin
+from box_agent.plugins.standard_package import inspect_standard_plugin, needs_cloud_version_retry
 
 
 NATIVE = {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "acme.tools"}
@@ -209,6 +209,9 @@ def test_native_diagnostics_are_isolated_redacted_and_read_only(tmp_path: Path) 
     {"command": "${PLUGIN_ROOT}/run"}, {"command": "./../run"}, {"command": "./run/"},
     {"command": "./missing"}, {"command": "/bin/sh"}, {"command": "python -c"},
     {"args": ["${CLAUDE_PLUGIN_ROOT}/run"]}, {"args": ["${PLUGIN_DATA}/../private"]},
+    {"args": ["${PLUGIN_ROOT}/missing"]}, {"args": ["--cfg=${PLUGIN_ROOT}/missing"]},
+    {"env": {"OPTIONS": "cfg=${PLUGIN_ROOT}/missing"}}, {"args": ["--cfg=${PLUGIN_ROOT}/../run"]},
+    {"args": ["--cache=${PLUGIN_DATA}//outside"]}, {"env": {"OPTIONS": "cache=${PLUGIN_DATA}/../run"}},
     {"env": {"plugin_root": "spoof"}}, {"env": {"PLUGIN_DATA": "spoof"}}, {"env": {"X": "$HOME"}},
     {"type": []}, {"args": [None]}, {"env": {"TOKEN": "private"}}, {"args": ["\ud800"]},
 ])
@@ -233,6 +236,19 @@ def test_native_stdio_preserves_runtime_bindings(tmp_path: Path, cwd: str, expec
                   "env": {"PAIR": "root=${PLUGIN_ROOT},data=${PLUGIN_DATA}"}}
     write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"local": definition}})
     assert inspect_standard_plugin(tmp_path)["mcpServers"] == {"local": {**definition, "cwd": expected}}
+
+
+def test_native_embedded_paths_preserve_complete_arguments_and_templates(tmp_path: Path) -> None:
+    write(tmp_path / "plugin.json", NATIVE)
+    write(tmp_path / "config/a b=1.json", "")
+    definition = {**STDIO, "args": [
+        "--cfg=${PLUGIN_ROOT}/config/a b=1.json", "--cache=${PLUGIN_DATA}/new/cache",
+        "--pair=${PLUGIN_ROOT}/config:${PLUGIN_DATA}/cache", "see ${PLUGIN_ROOT}/missing for details",
+    ], "env": {"OPTIONS": "dir=${PLUGIN_ROOT}/config", "PAIR": "${PLUGIN_ROOT}|${PLUGIN_DATA}"}}
+    write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"local": definition}})
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["mcpServers"] == {"local": definition}
+    assert "warnings" not in plan
 
 
 @pytest.mark.parametrize("cwd", [".", "subdir", "/tmp", "./missing", "./plugin.json", "./../outside",
@@ -265,6 +281,21 @@ def test_omitted_version_is_stable_across_install_locations(tmp_path: Path, mani
     assert "warnings" not in plan and plan == inspect_standard_plugin(second)
     write(second / "skills/demo/SKILL.md", "---\nname: demo\ndescription: Updated\n---\nBody\n")
     assert inspect_standard_plugin(second)["version"] != plan["version"]
+
+
+def test_cloud_version_retry_only_for_different_unversioned_identities(tmp_path: Path) -> None:
+    write(tmp_path / "plugin.json", NATIVE)
+    skill(tmp_path)
+    projected = inspect_standard_plugin(tmp_path)["version"]
+    activation = "70000000-0000-4000-8000-000000000001"
+    with (tmp_path / "skills/demo/SKILL.md").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(f"\n<!-- raccoon-standard-plugin:{activation} -->\n")
+    uploaded = inspect_standard_plugin(tmp_path)["version"]
+    assert needs_cloud_version_retry(uploaded, projected)
+    assert inspect_standard_plugin(tmp_path, cloud_activation=activation)["version"] == projected
+    assert not needs_cloud_version_retry(projected, projected)
+    assert not needs_cloud_version_retry("1.0", projected)
+    assert not needs_cloud_version_retry(uploaded, "1.0")
 
 
 def test_unversioned_bare_manifest_is_not_reinterpreted(tmp_path: Path) -> None:
@@ -336,6 +367,30 @@ def test_ignored_legacy_service_never_grants_a_compatibility_pane(tmp_path: Path
     plan = inspect_standard_plugin(tmp_path)
     assert plan["skills"] == [SKILL] and not plan["mcpServers"] and "slots" not in plan
     assert plan["warnings"] == ["UNSUPPORTED_COMPONENTS"]
+
+
+@pytest.mark.parametrize("dialect", ["native", "legacy", "codex", "claude"])
+def test_mcp_server_name_length_limit(tmp_path: Path, dialect: str) -> None:
+    location = {"codex": CODEX, "claude": CLAUDE}.get(dialect, "plugin.json")
+    manifest = NATIVE if dialect == "native" else {"name": "demo", "version": "1"}
+    write(tmp_path / location, manifest)
+    path = tmp_path / ("mcp.json" if dialect == "native" else ".mcp.json")
+    valid = "s" * 128
+    servers = {valid: STDIO}
+    config = {"mcpServers": servers}
+    if dialect == "native":
+        config["$schema"] = MCP
+    write(path, config)
+    assert inspect_standard_plugin(tmp_path)["mcpServers"] == {valid: STDIO}
+    servers[valid + "x"] = STDIO
+    write(path, config)
+    if dialect == "legacy":
+        with pytest.raises(ValueError, match="MCP server name"):
+            inspect_standard_plugin(tmp_path)
+    else:
+        plan = inspect_standard_plugin(tmp_path)
+        assert plan["mcpServers"] == {valid: STDIO}
+        assert plan["warnings"] == ["INVALID_MCP"]
 
 
 def test_legacy_default_still_accepts_mcp_config_and_rejects_ambiguous_maps(tmp_path: Path) -> None:

@@ -109,6 +109,10 @@ def create_web_tools(config_path: str) -> list[Tool]:
     except Exception:
         # The background loader owns configuration diagnostics.
         return []
+    return web_tools_for_servers(definitions)
+
+
+def web_tools_for_servers(definitions: dict[str, mcp_loader.ResolvedMcpServer]) -> list[Tool]:
     return [
         FirstPartyWebTool(name)
         for name, server in _WEB_SERVERS.items()

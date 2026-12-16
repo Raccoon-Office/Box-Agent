@@ -23,6 +23,7 @@ async def profile(tmp_path, monkeypatch):
     root = tmp_path / "standard-plugins" / ("a" * 64)
     root.mkdir(parents=True)
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED", "1")
     monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGIN_ROOT", str(root))
     for owner in ("SYSTEM", "CONNECTOR", "USER"):
         monkeypatch.delenv(f"BOX_AGENT_{owner}_MCP_CONFIG_PATH", raising=False)
@@ -193,6 +194,110 @@ async def test_empty_withdrawal_supersedes_first_enable(profile, monkeypatch, en
     assert not mcp_loader.get_mcp_tools_for_server("echo")
     assert not stale["success"]
     assert stale["superseded" if withdraw == "disconnect" else "busy"]
+
+
+async def test_new_direct_activation_supersedes_an_older_first_enable(profile, monkeypatch):
+    primary, projected = profile
+    write_servers(projected, {})
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    marker = "x-raccoon-standard-plugin"
+    write_servers(projected, {"echo": {**SERVER, marker: "first"}})
+    dispatched, release = pause_first_projection_read(projected, monkeypatch)
+    pending = asyncio.create_task(mcp_loader.reconcile_mcp_sources(
+        "standard-plugin", server_names=frozenset({"echo"}),
+    ))
+    try:
+        await asyncio.wait_for(dispatched.wait(), 2)
+        write_servers(projected, {"echo": {**SERVER, marker: "second"}})
+        current = await asyncio.wait_for(mcp_loader.reconnect_mcp_server("echo"), 3)
+        assert current["success"], current
+        tool, = mcp_loader.get_mcp_tools_for_server("echo")
+    finally:
+        release.set()
+        stale = await asyncio.wait_for(pending, 3)
+    assert not stale["success"] and stale["busy"], stale
+    assert mcp_loader.get_mcp_tools_for_server("echo") == [tool]
+
+
+@pytest.mark.parametrize("scope", ["user", None])
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_withdrawal_fences_an_unpublished_user_reconnect(profile, monkeypatch, scope, cloud):
+    primary, projected = profile
+    write_servers(projected, {})
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    if not cloud:
+        monkeypatch.delenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED")
+    write_servers(primary, {"echo": {
+        **SERVER, "command": Path(sys.executable).name,
+        "x-raccoon-standard-plugin": "raccoon-plugin-af4c4127-a919-451d-8612-200613fe7051",
+    } if cloud else SERVER})
+    dispatched, release = pause_first_projection_read(primary, monkeypatch)
+    pending = asyncio.create_task(mcp_loader.reconnect_mcp_server("echo"))
+    try:
+        await asyncio.wait_for(dispatched.wait(), 2)
+        write_servers(primary, {})
+        result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources(scope), 2)
+        assert result["success"] and not pending.done(), result
+    finally:
+        release.set()
+        stale = await asyncio.wait_for(pending, 3)
+    assert not stale["success"] and stale.get("superseded"), stale
+    assert not mcp_loader.get_mcp_tools_for_server("echo")
+
+
+async def test_disconnect_during_connector_restore_prevents_late_launch(profile, monkeypatch):
+    primary, _ = profile
+    monkeypatch.delenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED")
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    dispatched, release = pause_first_projection_read(primary, monkeypatch)
+    pending = asyncio.create_task(mcp_loader.replace_mcp_source(
+        "connector", {"mcpServers": {"echo": {**SERVER, "_connectorId": "example"}}},
+    ))
+    try:
+        await asyncio.wait_for(dispatched.wait(), 2)
+        assert (await mcp_loader.disconnect_mcp_server("echo"))["success"]
+    finally:
+        release.set()
+        stale = await asyncio.wait_for(pending, 3)
+    assert not stale["success"], stale
+    assert not mcp_loader.get_mcp_tools_for_server("echo")
+
+
+async def test_old_oauth_clear_does_not_retire_cloud_activation(profile):
+    primary, _ = profile
+    target = {"owner": "user", "name": "echo", "config": {"url": "https://example.invalid"}}
+    mcp_loader.set_mcp_runtime_credential("user-mcp:echo", {"X-Test": "old"}, target=target)
+    write_servers(primary, {"echo": {
+        **SERVER, "command": Path(sys.executable).name,
+        "x-raccoon-standard-plugin": "raccoon-plugin-af4c4127-a919-451d-8612-200613fe7051",
+    }})
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    tool, = mcp_loader.get_mcp_tools_for_server("echo")
+    assert mcp_loader.clear_mcp_runtime_credential("user-mcp:echo", target=target) == []
+    assert (await tool.execute(text="still connected")).success
+    # An unrelated credential clear must not rotate the activation on the next sync either.
+    result = await mcp_loader.reconcile_mcp_sources("user")
+    assert result["success"] and not result["results"], result
+    assert mcp_loader.get_mcp_tools_for_server("echo") == [tool]
+
+
+async def test_unrelated_plugin_refresh_preserves_queued_user_reconnects(profile, monkeypatch):
+    primary, projected = profile
+    write_servers(projected, {})
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    write_servers(primary, {"echo": SERVER})
+    dispatched, release = pause_first_projection_read(primary, monkeypatch)
+    first = asyncio.create_task(mcp_loader.reconnect_mcp_server("echo"))
+    try:
+        await asyncio.wait_for(dispatched.wait(), 2)
+        second = asyncio.create_task(mcp_loader.reconnect_mcp_server("echo"))
+        await asyncio.sleep(0)
+        refresh = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources("standard-plugin"), 2)
+        assert refresh["success"] and not first.done() and not second.done()
+    finally:
+        release.set()
+    results = await asyncio.wait_for(asyncio.gather(first, second), 5)
+    assert all(result["success"] for result in results), results
 
 
 async def test_disconnect_during_projected_cwd_check_prevents_stdio_launch(profile, monkeypatch):
@@ -406,21 +511,29 @@ async def test_slow_projection_read_does_not_block_peer_or_revert_a_newer_switch
     assert mcp_loader.get_mcp_tools_for_server("echo") == [replacement]
 
 
-async def test_restore_cannot_skip_a_switch_committed_during_its_read(profile, monkeypatch):
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_restore_cannot_skip_a_switch_committed_during_its_read(profile, monkeypatch, cloud):
     primary, projected = profile
-    write_servers(projected, {"echo": SERVER})
+    definition = SERVER
+    if cloud:
+        projected = primary
+        definition = {**SERVER, "command": Path(sys.executable).name,
+                      "x-raccoon-standard-plugin": "raccoon-plugin-af4c4127-a919-451d-8612-200613fe7051"}
+    write_servers(projected, {"echo": definition})
     await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
     original, = mcp_loader.get_mcp_tools_for_server("echo")
 
     def reconcile():
+        if cloud:
+            return mcp_loader.reconcile_mcp_sources("user")
         return mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({"echo"}))
 
-    write_servers(projected, {"echo": {**SERVER, "env": {"VERSION": "B"}}})
+    write_servers(projected, {"echo": {**definition, "env": {"VERSION": "B"}}})
     read_b, release_b = pause_first_projection_read(projected, monkeypatch)
-    switch = asyncio.create_task(reconcile())
+    switch = asyncio.create_task(mcp_loader.reconnect_mcp_server("echo") if cloud else reconcile())
     try:
         await asyncio.wait_for(read_b.wait(), 2)
-        write_servers(projected, {"echo": SERVER})
+        write_servers(projected, {"echo": definition})
         read_a, release_a = pause_first_projection_read(projected, monkeypatch)
         restore = asyncio.create_task(reconcile())
         try:

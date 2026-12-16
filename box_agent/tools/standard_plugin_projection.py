@@ -10,6 +10,11 @@ from typing import Literal
 from box_agent.user_paths import PROFILE_ENV, configured_box_agent_home
 
 
+def standard_plugins_enabled() -> bool:
+    """Only the process host can opt in, never an ACP request or a package."""
+    return os.environ.get("BOX_AGENT_STANDARD_PLUGINS_ENABLED") == "1"
+
+
 def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None:
     """Return only an explicit physical profile/standard-plugins/<principal> resource.
 
@@ -17,7 +22,7 @@ def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None
     a principal from disk, or follow a link (including a Windows junction).
     """
     raw = os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")
-    if not raw:
+    if not raw or not standard_plugins_enabled():
         return None
     try:
         home = configured_box_agent_home()

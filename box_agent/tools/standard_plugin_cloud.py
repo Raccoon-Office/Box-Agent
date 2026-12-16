@@ -14,7 +14,7 @@ import sys
 import tempfile
 from typing import TYPE_CHECKING
 
-from box_agent.plugins.standard_package import inspect_standard_plugin
+from box_agent.plugins.standard_package import inspect_standard_plugin, needs_cloud_version_retry
 
 if TYPE_CHECKING:
     from .mcp_sources import ResolvedMcpServer
@@ -168,8 +168,7 @@ def _launch_spec(definition: ResolvedMcpServer, root: Path) -> dict:
     source = home / "skills/cloud" / f"raccoon-plugin-{activation}"
     skills = _snapshot(source, root, activation, cloud["digest"])
     plan = inspect_standard_plugin(root, for_cloud=True)
-    if (plan["version"].startswith("unversioned-") and package["version"].startswith("unversioned-")
-            and plan["version"] != package["version"]):
+    if needs_cloud_version_retry(plan["version"], package["version"]):
         plan = inspect_standard_plugin(root, cloud_activation=activation, for_cloud=True)
     server = plan["mcpServers"].get(definition.name)
     if (not server or plan.get("requiredCapabilities")

@@ -26,7 +26,7 @@ from box_agent.tools import mcp_loader
 from box_agent.tools.base import Tool
 from box_agent.tools.completion_checks import CompletionContext, CompletionIssue
 from box_agent.tools.mcp_apps import set_mcp_apps_host_capability
-from box_agent.tools.mcp_sources import ResolvedMcpServer
+from box_agent.tools.mcp_sources import McpConfigSource, ResolvedMcpServer
 from box_agent.tools.skill_tool import GetSkillTool
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mcp_apps_server.py"
@@ -117,6 +117,9 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_
     if standard_definition is not None:
         # Plugin launches check both the registered definition and epoch before opening stdio.
         monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {backend.name: standard_definition})
+        monkeypatch.setattr(mcp_loader, "_mcp_sources", (
+            McpConfigSource(standard_definition.owner, Path(standard_definition.source_path)),
+        ))
         backend._app_epoch = mcp_loader._begin_mcp_connection(backend.name)
     catalog = mcp_loader.get_mcp_tool_catalog()
     catalog.clear()
@@ -642,7 +645,7 @@ async def test_app_reply_checks_its_original_binding_and_preserves_its_receipt(t
 def standard_flights():
     return ResolvedMcpServer(
         name="flight-fixture", config={}, owner="standard-plugin", config_id="standard-plugin:flight-fixture",
-        connector_id=None, connector_name=None, source_path="<fixture>", fingerprint="activation-a",
+        connector_id=None, connector_name=None, source_path="<fixture>", fingerprint="a" * 64,
         standard_package={"id": "travel", "version": "1.1.0", "slots": [
             {"type": "aux_pane", "tool": "list_flights", "title": "Flights"}]},
     )
@@ -659,10 +662,10 @@ async def test_reactivated_standard_card_returns_only_opted_in_read_only_history
         original = await host.ext_method("mcp/apps/snapshot", request(session_id))
         assert original["standardPlugin"] == {
             "id": "travel", "version": "1.1.0", "server": "flight-fixture", "tool": "list_flights"}
-        assert original["auxPane"] is True and "standardBinding" not in original
+        assert original["auxPane"] is True and not {"standardBinding", "standardSource"} & original.keys()
         assert await host.ext_method("mcp/apps/snapshot", params) == original
 
-        backend.standard_definition = replace(standard_flights, fingerprint="activation-b")
+        backend.standard_definition = replace(standard_flights, fingerprint="b" * 64)
         await host.load_session(str(tmp_path), session_id)
         for flag in (False, 1, "true"):
             with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
@@ -693,14 +696,22 @@ async def test_read_only_history_requires_authorized_current_standard_binding(
         host, _, _, backend, session_id, _,
     ):
         params = request(session_id, allowReadOnly=True)
-        replacement = replace(standard_flights, fingerprint="activation-b")
+        replacement = replace(standard_flights, fingerprint="b" * 64)
         for other in (None, {"id": "unrelated"}, {"version": "2.0.0"}):
             backend.standard_definition = None if other is None else replace(
                 replacement, standard_package={**standard_flights.standard_package, **other},
             )
             with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
                 await host.ext_method("mcp/apps/snapshot", params)
+        for invalid in ("!", "b" * 63, "B" * 64, "x" * 64):
+            backend.standard_definition = replace(replacement, fingerprint=invalid)
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
         backend.standard_definition = replacement
+        with monkeypatch.context() as other_source:
+            other_source.setattr(mcp_loader, "_mcp_sources", (McpConfigSource("standard-plugin", Path("other")),))
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
         with pytest.raises(RequestError, match="MCP_APP_INVALID_REQUEST"):
             await host.ext_method("mcp/apps/snapshot", {**params, "connectorContext": {}})
         monkeypatch.setattr(backend, "connector_id", "travel")
@@ -723,7 +734,7 @@ async def test_read_only_history_requires_valid_saved_marker_binding_and_unique_
         host, _, _, backend, session_id, _,
     ):
         params = request(session_id, allowReadOnly=True)
-        backend.standard_definition = replace(standard_flights, fingerprint="activation-b")
+        backend.standard_definition = replace(standard_flights, fingerprint="b" * 64)
         with pytest.raises(RequestError, match="MCP_APP_SESSION_UNAVAILABLE"):
             await host.ext_method("mcp/apps/snapshot", {**params, "sessionId": "missing"})
         with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
@@ -736,6 +747,8 @@ async def test_read_only_history_requires_valid_saved_marker_binding_and_unique_
             {"standardPlugin": {**marker, "version": 1}}, {"standardPlugin": {**marker, "server": "other"}},
             {"standardPlugin": {**marker, "tool": "refresh_flights"}},
             {"standardBinding": None}, {"standardBinding": " "}, {"standardBinding": 1},
+            {"standardBinding": "!"}, {"standardBinding": "c" * 64},
+            {"standardSource": "user"}, {"standardSource": "0" * 64},
         ]:
             log.append(SNAPSHOT_EVENT, {**saved, **invalid}, ignorable=True)
             with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
@@ -1206,6 +1219,7 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
     if projected:
         root = state_dir / 'standard-plugins' / ('a' * 64)
         root.mkdir(parents=True)
+        monkeypatch.setenv('BOX_AGENT_STANDARD_PLUGINS_ENABLED', '1')
         monkeypatch.setenv('BOX_AGENT_STANDARD_PLUGIN_ROOT', str(root))
         definition = {'command': sys.executable, 'args': [str(FIXTURE)],
                       'env': {'MCP_APPS_FIXTURE_LOG': str(state_dir / 'calls.jsonl')},
@@ -1269,7 +1283,8 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
             assert row['standardPackage'] == package
             assert marker['standardPlugin'] == snapshot['standardPlugin'] == {
                 'id': 'travel', 'version': '1.1.0', 'server': 'flight-fixture', 'tool': 'list_flights'}
-            assert 'standardBinding' not in marker and 'standardBinding' not in snapshot
+            for value in (marker, snapshot):
+                assert not {'standardBinding', 'standardSource'} & value.keys()
             # Re-enabling the same package changes only the local activation ID.
             definition['x-raccoon-standard-plugin'] = 'e31f8611-7590-45c6-8dcf-c50b081522a7'
             (root / 'mcp.json').write_text(json.dumps({'mcpServers': {'flight-fixture': definition}}))

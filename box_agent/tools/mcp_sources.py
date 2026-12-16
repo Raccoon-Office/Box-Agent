@@ -17,7 +17,7 @@ from .mcp_bootstrap import (
     MANAGED_SEARCH_DEFAULT_KEY,
     is_managed_search_default,
 )
-from .standard_plugin_projection import standard_plugin_resource
+from .standard_plugin_projection import standard_plugin_resource, standard_plugins_enabled
 
 
 McpOwner = Literal["system", "connector", "user", "standard-plugin"]
@@ -90,6 +90,8 @@ def configured_mcp_sources(primary_path: str, *, strict_projection: bool = False
     if connector_path:
         sources.append(McpConfigSource("connector", Path(connector_path).expanduser()))
     sources.append(McpConfigSource("user", Path(user_path or primary_path).expanduser()))
+    if not standard_plugins_enabled():
+        return tuple(sources)
     projected = standard_plugin_resource("mcp.json")
     if projected is None and strict_projection and (root := os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")):
         # Discovery suppresses stat failures. A missing leaf already returns its
@@ -106,14 +108,29 @@ def configured_mcp_sources(primary_path: str, *, strict_projection: bool = False
     return tuple(sources)
 
 
-def _read_servers(source: McpConfigSource) -> tuple[dict[str, dict], set[str]]:
+def _is_cloud_user_source(source: McpConfigSource, sources: tuple[McpConfigSource, ...]) -> bool:
+    if source.owner != "user":
+        return False
+    system = next((s.path for s in sources if s.owner == "system"), None)
+    if system is None:
+        return False
+    from .standard_plugin_cloud import cloud_layout
+
+    try:
+        cloud_layout(source.path, system)
+    except ValueError:
+        return False
+    return True
+
+
+def _read_servers(source: McpConfigSource, *, cloud_user: bool = False) -> tuple[dict[str, dict], set[str]]:
     try:
         payload = json.loads(source.path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}, set()
     if not isinstance(payload, dict):
         raise ValueError(f"MCP config must be an object: {source.path}")
-    if source.owner == "standard-plugin" and payload and "mcpServers" not in payload:
+    if (source.owner == "standard-plugin" or cloud_user) and payload and "mcpServers" not in payload:
         raise ValueError("Missing standard plugin server map")
     raw_servers = payload.get("mcpServers", {})
     if not isinstance(raw_servers, dict):
@@ -208,7 +225,7 @@ def _unsupported_cloud_paths(config: dict) -> bool:
     # Lab publishes bare interpreter names and fully bound argv/env only. Do not
     # let a rejected package path fall through to the ordinary user MCP launcher.
     command = config.get("command")
-    if "cwd" in config or (isinstance(command, str) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", command)):
+    if "cwd" in config or not isinstance(command, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", command):
         return True
     args, env = config.get("args"), config.get("env")
     return any(isinstance(v, str) and ("${PLUGIN_ROOT}" in v or "${PLUGIN_DATA}" in v)
@@ -219,7 +236,9 @@ def _unsupported_cloud_paths(config: dict) -> bool:
 def _projected_package(source: McpConfigSource, name: str, config: dict, value: object,
                        cloud_plans: dict[Path, dict]) -> dict | None:
     """A package label is presentation metadata, never a new MCP owner or grant."""
-    from box_agent.plugins.standard_package import inspect_standard_plugin, projected_standard_package
+    from box_agent.plugins.standard_package import (
+        inspect_standard_plugin, needs_cloud_version_retry, projected_standard_package,
+    )
 
     if len(name) > 128 or not _valid_projected_stdio(name, config):
         return None
@@ -251,8 +270,7 @@ def _projected_package(source: McpConfigSource, name: str, config: dict, value: 
 
         plan = inspect()
         # Preserve exact matches; only a derived version can change on upload.
-        if (plan.get("version", "").startswith("unversioned-") and package["version"].startswith("unversioned-")
-                and plan["version"] != package["version"]):
+        if needs_cloud_version_retry(plan.get("version", ""), package["version"]):
             plan = inspect(activation.removeprefix("raccoon-plugin-"))
         if any(plan.get(key, [] if key == "slots" else None) != val for key, val in package.items()):
             return None
@@ -334,7 +352,7 @@ def resolve_mcp_sources(
     credential_versions: dict[str | tuple[str, str], int] | None = None,
     reserved_names: set[str] | None = None,
     source_server_overrides: dict[McpOwner, dict[str, dict]] | None = None,
-    *, strict_projection: bool = False,
+    *, strict_projection: bool = False, policy_only: bool = False,
 ) -> ResolvedMcpSources:
     """Resolve sources without allowing lower-trust entries to shadow protected ones."""
 
@@ -345,10 +363,15 @@ def resolve_mcp_sources(
     explicit_disables: set[str] = set()
     invalid_cloud_projections: set[str] = set()
     cloud_plans: dict[Path, dict] = {}
+    # The pre-handshake CUA/web policy read must not inspect plugin packages.
+    plugins_enabled = not policy_only and standard_plugins_enabled()
     protected_names = {n.casefold() for n in (*reserved_names, *_PLUGIN_RESERVED_NAMES)}
     for source in sources:
+        cloud_user = False
         managed_defaults: set[str] = set()
         if source.owner == "standard-plugin":
+            if not plugins_enabled:
+                continue
             try:
                 if source.path != standard_plugin_resource("mcp.json"):
                     raise ValueError("Projection path is unavailable")
@@ -367,29 +390,34 @@ def resolve_mcp_sources(
                 str(source.path),
             )
         else:
-            servers, managed_defaults = _read_servers(source)
+            cloud_user = plugins_enabled and _is_cloud_user_source(source, sources)
+            servers, managed_defaults = _read_servers(source, cloud_user=cloud_user)
         for name, config in servers.items():
+            # A lost marker can leave the inert placeholder or just a package
+            # label. A label alone must not hide a usable ordinary transport.
+            cloud_wire = _CLOUD_KEY in config or (
+                config.get("command") == "/dev/null" and (_ACTIVATION_KEY in config or _PACKAGE_KEY in config)
+            ) or (
+                cloud_user and _PACKAGE_KEY in config and config.get("type", "stdio") == "stdio"
+                and "command" not in config and "url" not in config
+            )
+            if not plugins_enabled and (cloud_wire or (source.owner == "user" and _ACTIVATION_KEY in config)):
+                continue
             metadata = config.pop(_PACKAGE_KEY, None)
             package = cloud = None
-            if _CLOUD_KEY in config:
+            if cloud_wire or (source.owner == "user" and _unsupported_cloud_paths(config)):
                 if source.owner == "standard-plugin" and strict_projection:
                     raise ValueError("standard-plugin: invalid cloud projection")
-                from .standard_plugin_cloud import cloud_layout
-
-                try:
-                    system = next((s.path for s in sources if s.owner == "system"), None)
-                    if (source.owner != "user" or system is None or source.owner in (source_server_overrides or {})
-                            or name.casefold() in protected_names or any(n.casefold() == name.casefold() for n in resolved)):
-                        raise ValueError("Invalid cloud plugin source")
-                    cloud_layout(source.path, system)
-                except ValueError:
+                if (not cloud_user or name.casefold() in protected_names
+                        or any(n.casefold() == name.casefold() for n in resolved)):
                     conflicts.append("standard-plugin: invalid cloud projection")
                     continue
                 try:
                     package, cloud = _cloud_projection(name, config, metadata)
                 except ValueError:
                     invalid_cloud_projections.add(name)
-                    conflicts.append("standard-plugin: invalid cloud projection")
+                    conflicts.append("standard-plugin: invalid cloud projection" if cloud_wire
+                                     else "standard-plugin: unsupported cloud paths")
                     continue
             # Preserve user/system opt-outs even when a protected definition wins the name.
             if source.owner in {"user", "system"} and config.get("disabled") is True:
@@ -404,9 +432,6 @@ def resolve_mcp_sources(
                     conflicts.append(f"standard-plugin:{name} uses a protected server name")
                     continue
                 protected.add(name.casefold())
-            if source.owner == "user" and cloud is None and _unsupported_cloud_paths(config):
-                conflicts.append("standard-plugin: unsupported cloud paths")
-                continue
             if source.owner == "user" and name in reserved_names:
                 conflicts.append(f"user:{name} uses a protected server name")
                 continue
@@ -415,7 +440,7 @@ def resolve_mcp_sources(
                     f"{source.owner}:{name} conflicts with {resolved[name].owner}:{name}"
                 )
                 continue
-            if cloud is None and metadata is not None and (source.owner == "standard-plugin" or (
+            if plugins_enabled and cloud is None and metadata is not None and (source.owner == "standard-plugin" or (
                     source.owner == "user" and source.owner not in (source_server_overrides or {})
                     and name.casefold() not in protected_names)):
                 package = _projected_package(source, name, config, metadata, cloud_plans)
@@ -428,7 +453,9 @@ def resolve_mcp_sources(
                 if isinstance(credential_ref, str)
                 else 0
             )
-            if source.owner == "user":
+            # OAuth targets are URL-only. Clearing an old same-name credential
+            # must not rotate a stdio plugin's binding on the next source sync.
+            if source.owner == "user" and not config.get("command"):
                 credential_version = credential_versions.get(mcp_credential_key("user", f"user-mcp:{name}"), 0)
             resolved[name] = ResolvedMcpServer(
                 name=name,

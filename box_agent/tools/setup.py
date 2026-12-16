@@ -84,12 +84,12 @@ from box_agent.tools.skill_scratch import SessionSkillScratch
 from box_agent.tools.mcp_config_tool import McpConfigTool
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_tool import create_skill_tools
-from box_agent.tools.standard_plugin_projection import standard_plugin_resource
+from box_agent.tools.standard_plugin_projection import standard_plugin_resource, standard_plugins_enabled
 from box_agent.tools.sub_agent_tool import SubAgentTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
 from box_agent.tools.video_tool import ReadVideoTool
-from box_agent.tools.web_tools import create_web_tools
+from box_agent.tools.web_tools import web_tools_for_servers
 
 from box_agent.user_paths import configured_box_agent_home, state_path
 
@@ -429,6 +429,18 @@ async def initialize_base_tools(
     tools.append(McpConfigTool())
     _out(f"{Colors.GREEN}✅ Loaded MCP Config tool (mcp_config){Colors.RESET}")
 
+    projected_skills = None
+    has_projection = False
+    if (standard_plugins_enabled() and os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")
+            and (config.tools.enable_skills or config.tools.enable_mcp)):
+        def projection_paths():
+            return standard_plugin_resource("skills"), standard_plugin_resource("mcp.json") is not None
+
+        try:
+            projected_skills, has_projection = await asyncio.wait_for(asyncio.to_thread(projection_paths), 2.0)
+        except asyncio.TimeoutError:
+            _out(f"{Colors.YELLOW}Standard plugin projection unavailable at startup{Colors.RESET}")
+
     # 2. Claude Skills (loaded from package directory)
     if config.tools.enable_skills:
         _out(f"{Colors.BRIGHT_CYAN}Loading Claude Skills...{Colors.RESET}")
@@ -456,7 +468,6 @@ async def initialize_base_tools(
                 *((directory, "builtin") for directory in bundled_gui_skill_dirs(builtin_dir)),
                 (builtin_dir, "builtin"),
             ]
-            projected_skills = standard_plugin_resource("skills")
             plugin_dir = host_plugin_skills_dir()
             if plugin_dir is not None:
                 # The host owns these methods; a same-name user file cannot make
@@ -517,7 +528,7 @@ async def initialize_base_tools(
     mcp_task: Optional[asyncio.Task] = None
     if config.tools.enable_mcp:
         from box_agent.plugins.cua.ready_tool import create_cua_service, EnsureCuaReadyTool
-        from box_agent.tools.mcp_loader import register_cua_service
+        from box_agent.tools.mcp_loader import load_mcp_startup_policy, register_cua_service
 
         mcp_config = config.tools.mcp
         set_mcp_timeout_config(
@@ -540,7 +551,6 @@ async def initialize_base_tools(
             if configured_mcp.is_absolute()
             else state_path('config/mcp.json')
         )
-        has_projection = standard_plugin_resource("mcp.json") is not None
         if host_mcp_config:
             if configured_box_agent_home() is not None:
                 bootstrap_target = state_path("config/mcp.json", bootstrap_target)
@@ -573,11 +583,12 @@ async def initialize_base_tools(
                 if has_projection or bootstrap.path.exists()
                 else Config.find_config_file(config.tools.mcp_config_path)
             )
-        cua_service = register_cua_service(create_cua_service(config), mcp_config_path)
+        cua_service = register_cua_service(create_cua_service(config))
         tools.append(EnsureCuaReadyTool(cua_service))
         if mcp_config_path:
+            policy = await load_mcp_startup_policy(str(mcp_config_path))
             prepare_mcp_loading()
-            tools.extend(create_web_tools(str(mcp_config_path)))
+            tools.extend(web_tools_for_servers(policy))
             _out(f"{Colors.BRIGHT_CYAN}Loading MCP tools in background (from: {mcp_config_path})...{Colors.RESET}")
             _out(
                 f"{Colors.DIM}  MCP timeouts: connect={mcp_config.connect_timeout}s, "

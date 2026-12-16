@@ -27,6 +27,9 @@ from typing import Any, Literal
 import httpx
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 
+from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
+from box_agent.tools.standard_plugin_projection import standard_plugin_resource, standard_plugins_enabled
+
 
 class _MCPDeadline:
     """Identify a timeout's own cancellation across nested MCP deadlines."""
@@ -105,7 +108,6 @@ from box_agent.auth import (
 from box_agent.client_info import should_attach_client_headers
 from box_agent.config import MCPConfig
 from box_agent.network_tls import async_http_client, windows_trust_enabled
-from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 
 from .base import Tool, ToolInvocationContext, ToolResult
 from .browser_runtime_scope import (
@@ -131,7 +133,6 @@ from .mcp_apps import (
 )
 from .mcp_tool_catalog import get_mcp_tool_catalog
 from .mcp_session import ClientSession, ReplyBodyLost, RequestNotSent, SessionRejected, preserve_tool_outcome_at_deadline
-from .standard_plugin_projection import standard_plugin_resource
 from .mcp_sources import (
     McpConfigSource,
     ResolvedMcpServer,
@@ -1016,12 +1017,18 @@ class MCPTool(Tool):
         self._mcp_server_identity = server_identity
         self.standard_plugin = None
         self.standard_binding = standard_definition.fingerprint if standard_definition else None
+        self._standard_source = None
         self.standard_aux_pane = False
         if (standard_definition and standard_definition.standard_package
                 and STANDARD_TOOL_NAME.fullmatch(self._remote_name)):
             package = standard_definition.standard_package
             self.standard_plugin = {"id": package["id"], "version": package["version"],
                                     "server": server_name, "tool": self._remote_name}
+            if (standard_definition.owner == "standard-plugin" and standard_definition.name == server_name
+                    and standard_definition.standard_cloud is None):
+                self._standard_source = self.standard_app_source(
+                    standard_definition.source_path, standard_definition.fingerprint, self.standard_plugin,
+                )
             self.standard_aux_pane = any(
                 slot["type"] == "aux_pane" and slot["tool"] == self._remote_name for slot in package["slots"]
             )
@@ -1053,6 +1060,12 @@ class MCPTool(Tool):
     def mcp_descriptor(self) -> dict[str, Any]:
         return self._mcp_descriptor
 
+    @staticmethod
+    def standard_app_source(path: str, fingerprint: str, marker: dict[str, str]) -> str:
+        """Bind the saved activation and marker to the local projection without storing its path."""
+        data = json.dumps(["standard-plugin", path, fingerprint, marker], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(data.encode()).hexdigest()
+
     @property
     def standard_app_metadata(self) -> dict[str, Any]:
         """Capture this invocation's hint, never a later activation's preference."""
@@ -1062,6 +1075,8 @@ class MCPTool(Tool):
         if self.standard_plugin is None:
             return fields
         fields["standardPlugin"] = self.standard_plugin
+        if self._standard_source is not None:
+            fields["standardSource"] = self._standard_source
         meta = self.mcp_descriptor.get("_meta")
         ui = meta.get("ui") if isinstance(meta, dict) else None
         if self.standard_aux_pane:
@@ -2891,7 +2906,8 @@ async def disconnect_mcp_server(name: str, *, remove_definition: bool = False) -
         return busy
     # Direct ACP disconnects are withdrawals too, including before the first
     # connection is published. Internal retirement already has an ordered snapshot.
-    _PluginReconcile(frozenset({name})).accept_snapshot()
+    for pending in _plugin_reconciles:
+        pending.disconnected.add(name)
     return await _disconnect_mcp_server(name, remove_definition=remove_definition)
 
 
@@ -3145,7 +3161,7 @@ def set_mcp_runtime_credential(
         if "credentialRef" in config or config.get("command"):
             raise ValueError("User credential binding requires a URL server without credentialRef")
         definition = _mcp_server_definitions.get(name)
-        if definition is not None and definition.owner != "user":
+        if definition is not None and (definition.owner != "user" or definition.binds_standard_apps):
             raise ValueError("User credential binding cannot target a protected server")
         _mcp_credential_targets[normalized_ref] = {
             "owner": "user", "name": name,
@@ -3190,7 +3206,8 @@ def clear_mcp_runtime_credential(credential_ref: str, *, target: dict | None = N
         _mcp_credential_targets.pop(normalized_ref, None)
         # Stale user credentials must not retire a same-name protected connection.
         definition = _mcp_server_definitions.get(target["name"])
-        affected = [target["name"]] if definition is not None and definition.owner == "user" else []
+        affected = ([target["name"]] if definition is not None and definition.owner == "user"
+                    and not definition.binds_standard_apps else [])
     else:
         affected = [
             name for name, definition in _mcp_server_definitions.items()
@@ -3340,28 +3357,61 @@ def register_cua_service(service, config_path=None):
     return service
 
 
+async def load_mcp_startup_policy(config_path: str) -> dict[str, ResolvedMcpServer]:
+    """Read CUA opt-outs and web tool availability once, before MCP discovery."""
+    global _mcp_sources
+    service = _cua_service
+    if service is not None:
+        service.mcp_disabled = True
+
+    def read() -> ResolvedMcpSources:
+        return _source_snapshot(_registered_source_paths(config_path), policy_only=True)
+
+    try:
+        async with _timeout(get_mcp_timeout_config().connect_timeout):
+            resolved = await asyncio.get_running_loop().run_in_executor(_mcp_source_workers, read)
+    except (ValueError, OSError) as exc:
+        _warn(f"Desktop control disabled until MCP configuration can be read: {exc}")
+        return {}
+    if service is not _cua_service:
+        return {}
+    _mcp_sources = resolved.sources
+    return _runtime_servers(resolved)
+
+
 def _resolve_registered_sources(config_path: str) -> dict[str, ResolvedMcpServer]:
     global _mcp_sources
     _mcp_sources = _registered_source_paths(config_path)
     return _read_registered_servers(_mcp_sources)
 
 
-async def _read_live_sources(config_path: str, *, strict_projection: bool = False) -> ResolvedMcpSources:
+async def _read_live_sources(config_path: str, *, strict_projection: bool = False,
+                             target: str | None = None) -> ResolvedMcpSources:
     """Read a complete snapshot off-loop, publishing registry state only on success."""
     global _mcp_sources
     registry = _mcp_server_definitions
-    overrides = _mcp_source_overrides.copy()
 
     def read() -> ResolvedMcpSources:
         sources = _registered_source_paths(config_path, strict_projection=strict_projection)
         return _source_snapshot(sources, strict_projection=strict_projection)
 
-    resolved = await asyncio.get_running_loop().run_in_executor(_mcp_source_workers, read)
-    if (registry is not _mcp_server_definitions or config_path != _mcp_config_path
-            or overrides != _mcp_source_overrides):
-        raise ValueError("MCP sources changed during read; retry")
-    _mcp_sources = resolved.sources
-    return resolved
+    # A parallel connector restore may change owner precedence. Re-read once
+    # against the new overrides, never across a registry replacement or teardown.
+    for _ in range(2):
+        overrides = _mcp_source_overrides.copy()
+        resolved = await asyncio.get_running_loop().run_in_executor(_mcp_source_workers, read)
+        if registry is not _mcp_server_definitions or config_path != _mcp_config_path:
+            break
+        if overrides == _mcp_source_overrides:
+            _mcp_sources = resolved.sources
+            return resolved
+        # A single user reconnect cannot be shadowed by an unrelated connector.
+        # Consume only its row, without publishing stale global source paths.
+        if (target is not None and (selected := resolved.servers.get(target)) is not None
+                and selected.owner == "user" and target not in overrides.get("connector", {})
+                and target not in _mcp_source_overrides.get("connector", {})):
+            return resolved
+    raise ValueError("MCP sources changed during read; retry")
 
 
 def _registered_source_paths(config_path: str, *, strict_projection: bool = False) -> tuple[McpConfigSource, ...]:
@@ -3384,7 +3434,8 @@ def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, 
     return _runtime_servers(_source_snapshot(sources))
 
 
-def _source_snapshot(sources: tuple[McpConfigSource, ...], *, strict_projection: bool = False) -> ResolvedMcpSources:
+def _source_snapshot(sources: tuple[McpConfigSource, ...], *, strict_projection: bool = False,
+                     policy_only: bool = False) -> ResolvedMcpSources:
     raw_reserved_names = os.environ.get("BOX_AGENT_RESERVED_MCP_SERVER_NAMES", "")
     reserved_names: set[str] = set()
     if raw_reserved_names:
@@ -3403,7 +3454,7 @@ def _source_snapshot(sources: tuple[McpConfigSource, ...], *, strict_projection:
         _mcp_runtime_credential_versions.copy(),
         reserved_names,
         _mcp_source_overrides.copy(),
-        strict_projection=strict_projection,
+        strict_projection=strict_projection, policy_only=policy_only,
     )
     # Keep live projection diagnostics on the reader thread, not the registry's event loop.
     for conflict in resolved.conflicts:
@@ -3411,7 +3462,7 @@ def _source_snapshot(sources: tuple[McpConfigSource, ...], *, strict_projection:
     return resolved
 
 
-def _runtime_servers(resolved: ResolvedMcpSources) -> dict[str, ResolvedMcpServer]:
+def _runtime_servers(resolved: ResolvedMcpSources, *, publish_policy: bool = True) -> dict[str, ResolvedMcpServer]:
     servers = dict(resolved.servers)
     if os.environ.get("RACCOON_PRIVATE_DEPLOYMENT") == "true":
         search = servers.get(HOSTED_WEB_SEARCH_SERVER_NAME)
@@ -3430,24 +3481,28 @@ def _runtime_servers(resolved: ResolvedMcpSources) -> dict[str, ResolvedMcpServe
     # Desktop hosts may still publish the retired CUA server on every refresh.
     # The App adapter opens its own Driver connection outside this registry.
     from box_agent.plugins.cua.runtime.connection import is_legacy_cua_mcp
-    _retired_cua_servers.clear()
-    _retired_cua_servers.update(name for name, server in servers.items()
-                                if _determine_connection_type(server.config) == "stdio"
-                                and is_legacy_cua_mcp(server.config))
+    retired = {name for name, server in servers.items()
+               if _determine_connection_type(server.config) == "stdio" and is_legacy_cua_mcp(server.config)}
     if _cua_service is not None:
-        disable_aliases = {"computer-use", _cua_service.name}
-        _cua_service.mcp_disabled = bool(disable_aliases & resolved.explicit_disables) or any(
-            servers[name].config.get("disabled") is True for name in disable_aliases if name in servers
-        )
+        if publish_policy:
+            disable_aliases = {"computer-use", _cua_service.name}
+            _cua_service.mcp_disabled = bool(disable_aliases & resolved.explicit_disables) or any(
+                servers[name].config.get("disabled") is True for name in disable_aliases if name in servers
+            )
         if _cua_service.uses_driver_tools:
             name, config = _cua_service.name, _cua_service.driver_server_config
-            _retired_cua_servers.discard(name)
+            retired.discard(name)
             servers[name] = ResolvedMcpServer(
                 name=name, config=config, owner="system", config_id=name,
                 connector_id=None, connector_name=None, source_path="<runtime:cua>",
                 fingerprint=json.dumps(config, sort_keys=True),
             )
-    for name in get_retired_cua_server_names():
+    if publish_policy:
+        _retired_cua_servers.clear()
+        _retired_cua_servers.update(retired)
+    if _cua_service is not None and not _cua_service.uses_driver_tools:
+        retired.add(_cua_service.name)
+    for name in retired:
         servers.pop(name, None)
     return servers
 
@@ -3755,6 +3810,17 @@ async def reconnect_mcp_server(
     _plugin_reconciles.append(update)
     acquired = False
     try:
+        # The host can restore OAuth immediately after ACP initialization.
+        # Wait for source publication, never for unrelated server handshakes.
+        ready = _mcp_initial_connections_ready
+        if ready is not None and not ready.is_set():
+            if not wait_for_lock:
+                return {"success": False, "skipped": True}
+            try:
+                async with _timeout(max(5.0, get_mcp_timeout_config().connect_timeout)):
+                    await ready.wait()
+            except TimeoutError:
+                return {"success": False, "error": "MCP source discovery is still loading; retry"}
         if wait_for_lock:
             acquired = await lock.acquire()
         else:
@@ -3798,23 +3864,29 @@ async def reconnect_mcp_server(
             if revoked():
                 return {"success": False, "superseded": True}
         previous = _mcp_server_definitions.get(name)
+        # Plain reconnects queue behind each other. A predecessor can rotate
+        # the epoch while reading its config, before this waiter owns the lock.
+        # A withdrawal, plugin activation or session recovery must stay fenced.
+        if (expected_connection is None and retry_if is None and name not in update.disconnected
+                and previous is not None and not previous.binds_standard_apps):
+            observed_epoch = _mcp_connection_epochs.get(name)
         projection = None
         strict = previous is not None and previous.owner == "standard-plugin"
         if _mcp_config_path and (strict or retry_if is None or (previous and previous.standard_cloud)):
             try:
-                snapshot = await _read_live_sources(_mcp_config_path, strict_projection=strict)
+                snapshot = await _read_live_sources(_mcp_config_path, strict_projection=strict, target=name)
                 if name in snapshot.invalid_cloud_projections and (previous is None or previous.owner == "user"):
                     return {"success": False, "error": "standard-plugin: invalid cloud projection"}
-                projection = _runtime_servers(snapshot)
+                projection = _runtime_servers(snapshot, publish_policy=not any(
+                    d and d.binds_standard_apps for d in (previous, snapshot.servers.get(name))
+                ))
             except (OSError, ValueError) as error:
                 return {"success": False, "error": str(error)}
             if (revoked() or _mcp_server_definitions.get(name) is not previous
                     or _mcp_connection_epochs.get(name) is not observed_epoch):
                 return {"success": False, "superseded": True}
             candidate = projection.get(name)
-            if update.is_superseded(name) and (
-                strict or (candidate is not None and candidate.owner == "standard-plugin")
-            ):
+            if update.is_superseded(name, previous, candidate):
                 return {"success": False, "superseded": True, "busy": True,
                         "error": f"MCP server '{name}' changed; retry"}
         if busy := _plugin_busy(name):
@@ -3838,7 +3910,8 @@ async def reconnect_mcp_server(
             definition = definitions.get(name)
             # Transport recovery cannot provide a first activation or transfer
             # ownership to a plugin. Only a fresh reconciliation can do that.
-            if definition is not None and definition.owner == "standard-plugin" and projection is None:
+            if (definition is not None and definition.binds_standard_apps
+                    and (previous is None or previous.fingerprint != definition.fingerprint)):
                 return {"success": False, "superseded": True}
             if busy := _plugin_busy(name):
                 return busy
@@ -3854,7 +3927,10 @@ async def reconnect_mcp_server(
                 # Reading another server's new credential version does not mean
                 # its existing connection has used it. Update this server only.
                 if name in projection:
-                    _mcp_server_definitions[name] = projection[name]
+                    selected = projection[name]
+                    if selected.binds_standard_apps:
+                        update.accept_snapshot(selected.owner)
+                    _mcp_server_definitions[name] = selected
                 else:
                     if name in _mcp_server_definitions or any(c.name == name for c in _owned_mcp_connections()):
                         # 过滤或删除配置后先撤销旧连接/工具，再移除定义，避免先重连时遗留可用工具。
@@ -3965,22 +4041,29 @@ async def _mcp_startup_ready() -> bool:
 @dataclass(eq=False)
 class _PluginReconcile:
     names: frozenset[str] | None
-    superseded: set[str] = field(default_factory=set)
-    superseded_all: bool = False
+    disconnected: set[str] = field(default_factory=set)
+    superseded: set[tuple[str, str | None]] = field(default_factory=set)
 
-    def is_superseded(self, name: str) -> bool:
-        return self.superseded_all or name in self.superseded
+    def is_superseded(self, name: str, *definitions: ResolvedMcpServer | None) -> bool:
+        return name in self.disconnected or any(
+            d is not None and ((d.owner, None) in self.superseded or (d.owner, name) in self.superseded)
+            for d in definitions
+        )
 
-    def accept_snapshot(self) -> None:
-        # An empty projection can withdraw a first enable before a definition
-        # exists. Fence only older requests, and only after a valid read.
+    def accept_snapshot(self, source: str | None) -> None:
+        # Track the scope even for an empty withdrawal: the first activation
+        # may still be reading and have no definition yet. A local plugin
+        # refresh cannot fence user servers; a user withdrawal must do so.
+        owners = (source,) if source is not None else ("standard-plugin", "user")
         for older in _plugin_reconciles:
             if older is self:
                 break
-            if self.names is None:
-                older.superseded_all = True
-            else:
-                older.superseded.update(self.names if older.names is None else self.names & older.names)
+            for owner in owners:
+                if self.names is None:
+                    older.superseded.add((owner, None))
+                else:
+                    older.superseded.update((owner, name) for name in self.names
+                                            if older.names is None or name in older.names)
 
 
 _plugin_reconciles: list[_PluginReconcile] = []
@@ -3989,7 +4072,9 @@ _plugin_reconciles: list[_PluginReconcile] = []
 async def reconcile_mcp_sources(source: str | None = None, *, server_names: frozenset[str] | None = None) -> dict:
     """Apply source-file changes without restarting unrelated MCP servers."""
 
-    update = _PluginReconcile(server_names) if source in (None, "standard-plugin") else None
+    if source == "standard-plugin" and not standard_plugins_enabled():
+        return {"success": False, "error": "Standard plugins are disabled"}
+    update = _PluginReconcile(server_names) if source in (None, "standard-plugin", "user") else None
     if update is not None:
         _plugin_reconciles.append(update)
     try:
@@ -4104,16 +4189,18 @@ async def _reconcile_mcp_sources_locked(
     try:
         strict = source == "standard-plugin" or (source is None and bool(os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")))
         snapshot = await _read_live_sources(_mcp_config_path, strict_projection=strict)
-        current = _runtime_servers(snapshot)
+        current = _runtime_servers(snapshot, publish_policy=source != "standard-plugin")
     except Exception as error:
         return {"success": False, "error": str(error)}
 
     if plugin_update is not None:
-        plugin_update.accept_snapshot()
+        plugin_update.accept_snapshot(source)
         # An earlier first enable may already have published during this read.
         for name, definition in _mcp_server_definitions.items():
-            if definition.owner == "standard-plugin" and not plugin_update.is_superseded(name):
-                previous.setdefault(name, definition)
+            if (name not in previous and definition.owner in {"standard-plugin", "user"}
+                    and not plugin_update.is_superseded(name, definition)):
+                previous[name] = definition
+                epochs[name] = _mcp_connection_epochs.get(name)
 
     def unchanged(live: ResolvedMcpServer | None, after: ResolvedMcpServer) -> bool:
         if live is None or live.fingerprint != after.fingerprint:
@@ -4126,26 +4213,31 @@ async def _reconcile_mcp_sources_locked(
 
     async def apply(name: str, before: ResolvedMcpServer | None, after: ResolvedMcpServer | None) -> dict | None:
         if after is not None and after.owner not in {"standard-plugin", "user"} and not after.config.get("disabled", False):
+            # A direct disconnect can revoke this name during connector discovery,
+            # before the nested reconnect has registered its own epoch guard.
+            if epochs.get(name) is not _mcp_connection_epochs.get(name):
+                return {"name": name, "success": False, "busy": True,
+                        "error": f"MCP server '{name}' changed; retry"}
             result = await reconnect_mcp_server(name)
         else:
             lock = _mcp_reconnect_locks.setdefault(name, asyncio.Lock())
             async with lock:
                 # Check again under the lock: even an already queued apply can be superseded.
-                superseded = plugin_update is not None and plugin_update.is_superseded(name)
                 live = _mcp_server_definitions.get(name)
-                plugin_changed = (superseded or live is not before) and any(
+                superseded = plugin_update is not None and plugin_update.is_superseded(name, before, after, live)
+                plugin_changed = live is not before and any(
                     d and d.owner == "standard-plugin" for d in (before, after, live)
                 )
                 user_changed = any(d and d.owner == "user" for d in (before, after, live)) and (
                     live is not before or epochs.get(name) is not _mcp_connection_epochs.get(name)
                 )
-                if plugin_changed or user_changed:
+                if superseded or plugin_changed or user_changed:
                     return {"name": name, "success": False, "busy": True,
                             "error": f"MCP server '{name}' changed; retry"}
                 if after is None or after.config.get("disabled", False):
                     return await _retire_mcp_server_locked(name, before, after)
                 # A different plugin may have committed while the projection was being read.
-                if after.owner == "standard-plugin" and unchanged(live, after):
+                if after.binds_standard_apps and unchanged(live, after):
                     return None
                 if busy := _plugin_busy(name):
                     return {"name": name, **busy}
@@ -4191,7 +4283,7 @@ async def _reconcile_mcp_sources_locked(
             # outside this update. Its own reconciliation may activate it later.
             operations.append(apply(name, before, None))
             continue
-        if after.owner != "standard-plugin" and not after.config.get("disabled", False) and unchanged(before, after):
+        if not after.binds_standard_apps and not after.config.get("disabled", False) and unchanged(before, after):
             continue
         operations.append(apply(name, before, after))
 
