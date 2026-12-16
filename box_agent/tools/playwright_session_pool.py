@@ -40,6 +40,7 @@ from mcp.shared.exceptions import McpError
 
 from .base import current_tool_run_control
 from .browser_runtime_scope import current_browser_session_key
+from .mcp_session import HttpServerError
 
 if TYPE_CHECKING:
     from ..run_control import RunControl
@@ -184,7 +185,16 @@ async def _run_client(
     exit_stack = AsyncExitStack()
     try:
         async with exit_stack:
-            session = await factory(exit_stack)
+            try:
+                session = await factory(exit_stack)
+            except (TimeoutError, asyncio.TimeoutError):
+                # Notify the caller before SDK teardown can block on DELETE.
+                # The existing close task bounds cleanup by this same runner.
+                if not ready.done():
+                    ready.set_exception(RuntimeError(
+                        "Browser session setup timed out. The browser action was not dispatched."
+                    ))
+                return
             if not ready.done():
                 ready.set_result(session)
             await close_requested.wait()
@@ -277,7 +287,8 @@ class PlaywrightSessionPool:
             if self._closed:
                 raise RuntimeError("PlaywrightSessionPool is closed")
             changed = mode != self._modes.get(key, self._default_mode)
-            needs_page = changed or self._live(key) is None
+            previous = self._live(key)
+            needs_page = changed or previous is None
             reset = False
             if changed:
                 client = self._clients.get(key)
@@ -303,7 +314,8 @@ class PlaywrightSessionPool:
                         raise BrowserSessionExpiredError()
                     self._clients[key].extra["browser_started"] = True
             except BaseException:
-                if self._session_locks.get(key) is owner:
+                # Failed verification must not close a reused client's existing tabs.
+                if self._session_locks.get(key) is owner and self._clients.get(key) is not previous:
                     await self._close_session(key)
                 raise
             return {
@@ -473,6 +485,7 @@ class PlaywrightSessionPool:
                 self._schedule_close(
                     client, reason="initialization-interrupted", control=current_tool_run_control(),
                 )
+                await self._notify_waiters()
             raise
 
     def _schedule_close(
@@ -697,6 +710,11 @@ class PlaywrightSessionPool:
                 # Only a confirmed disconnect warrants dropping the page state.
                 try:
                     await asyncio.wait_for(ping(), timeout=_PROBE_TIMEOUT)
+                except HttpServerError as error:
+                    raise RuntimeError(
+                        f"Browser connection check failed (HTTP {error.status_code}). "
+                        "The browser action was not dispatched."
+                    ) from error
                 except TimeoutError as error:
                     if self._live(key) is client:
                         raise RuntimeError(

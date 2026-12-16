@@ -1821,6 +1821,98 @@ async def test_transport_failure_preserves_interaction_outcome_after_reconnect(t
         assert [entry["name"] for entry in calls(record)].count("refresh_flights") == int(dispatched)
 
 
+@pytest.mark.parametrize("status,at_deadline", [(500, False), (502, False), (503, False), (504, False), (504, True)])
+async def test_http_server_error_only_fails_its_own_request(tmp_path, monkeypatch, status, at_deadline):
+    import httpx
+
+    held, release = asyncio.Event(), asyncio.Event()
+    received = []
+    owner = None
+
+    @asynccontextmanager
+    async def deadline(_delay):
+        nonlocal owner
+        owner = asyncio.current_task()
+        try:
+            yield
+        except asyncio.CancelledError as exc:
+            raise TimeoutError() from exc
+
+    async def peer(req):
+        if req.method != "POST":
+            return httpx.Response(405)
+        msg = json.loads(req.content)
+        if msg["method"] == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "fixture", "version": "1"}}
+        elif msg["method"] == "tools/list":
+            result = {"tools": [{"name": "refresh_flights", "inputSchema": {"type": "object"}}]}
+        elif msg["method"] == "resources/read":
+            return httpx.Response(status, text="private gateway body")
+        elif msg["method"] == "tools/call":
+            value = msg["params"]["arguments"]["previous"]
+            received.append(value)
+            if value == 1:
+                held.set()
+                await release.wait()
+            if value in (2, 3):
+                return httpx.Response(status, text="private gateway body")
+            result = {"content": [{"type": "text", "text": str(value)}]}
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+    def client(**kwargs):
+        async def expire_on_headers(response):
+            if response.is_server_error and owner is not None:
+                asyncio.get_running_loop().call_soon(owner.cancel)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(peer), **kwargs,
+                                 event_hooks={"response": [expire_on_headers]})
+
+    async with environment(tmp_path, monkeypatch) as (host, _, _, _, sid, _):
+        monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+        backend = mcp_loader.MCPServerConnection("flight-fixture", "streamable_http", url="https://fixture.invalid/mcp")
+        assert await backend.connect()
+        monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
+        mcp_loader._replace_server_catalog(backend)
+        session = backend.session
+        tool, = backend.tools
+
+        async def call(value):
+            params = request(sid, interactionId=f"http-{value}", name="refresh_flights", arguments={"previous": value})
+            return await asyncio.wait_for(host.ext_method("mcp/apps/call", params), 3)
+
+        sibling = asyncio.create_task(call(1))
+        try:
+            await asyncio.wait_for(held.wait(), 2)
+            with monkeypatch.context() as patch:
+                if at_deadline:
+                    patch.setattr(mcp_loader, "_timeout", deadline)
+                with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                    await call(2)
+            owner = None
+            assert backend.session is session and not sibling.done()
+            release.set()
+            assert (await sibling)["content"][0]["text"] == "1"
+            # A repeat interaction returns the recorded outcome without another POST.
+            with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                await call(2)
+            failed = await asyncio.wait_for(tool.invoke({"previous": 3}), 2)
+            assert not failed.success and f"HTTP {status}" in failed.error
+            assert "private gateway body" not in failed.error
+            with pytest.raises(RequestError, match="MCP_APP_RESOURCE_UNAVAILABLE") as error:
+                await host.ext_method("mcp/apps/resource", request(sid, uri="ui://flight-fixture/child"))
+            assert error.value.data == {"code": "MCP_APP_RESOURCE_UNAVAILABLE"}
+            assert (await call(4))["content"][0]["text"] == "4"
+            assert backend.session is session and backend.tools == [tool]
+            assert received == [1, 2, 3, 4]
+        finally:
+            release.set()
+            await asyncio.gather(sibling, return_exceptions=True)
+            await backend.disconnect()
+
+
 @pytest.mark.parametrize("content_type,status,loss,peer_delay", [
     ("Application/JSON; charset=utf-8", 200, "read-error", 0), ("text/event-stream; charset=UTF-8", 201, "read-error", 0),
     ("application/json", 201, "truncated-eof", 0), ("text/event-stream", 200, "truncated-eof", 0),

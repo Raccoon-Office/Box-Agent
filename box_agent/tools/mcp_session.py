@@ -26,6 +26,14 @@ class SessionRejected(McpError):
     """The HTTP peer rejected this request's session ID."""
 
 
+class HttpServerError(McpError):
+    """An HTTP 5xx for one RPC, distinct from a server-sent JSON-RPC error."""
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(types.ErrorData(code=-32000, message=f"HTTP {status_code}: MCP request outcome unknown"))
+
+
 class ReplyBodyLost(Exception):
     """This POST lost its reply while other requests on the session can still complete."""
 
@@ -36,8 +44,13 @@ class _PendingRequest:
     request_id: int | str | None = None
     reply: types.JSONRPCResponse | types.JSONRPCError | None = None
     failure: Exception | None = None
-    app_waiter: asyncio.Task | None = None
+    waiter: asyncio.Task | None = None
+    app_tool: bool = False
     http_response: httpx.Response | None = None
+
+    @property
+    def http_server_error(self) -> bool:
+        return self.http_response is not None and self.http_response.is_server_error
 
     @property
     def http_body_ended(self) -> bool:
@@ -128,10 +141,10 @@ class _ReceiveStream(ObjectReceiveStream[Any]):
             except (AttributeError, RuntimeError):
                 return item
             for call in self._pending.values():
-                if (call.reply is None and call.app_waiter is not None
+                if (call.reply is None and call.app_tool and call.waiter is not None
                         and call.http_response is not None and call.http_response.request is source):
                     call.failure = ReplyBodyLost("MCP tool response body interrupted")
-                    call.app_waiter.cancel()
+                    call.waiter.cancel()
                     break
         else:
             message = item.message.root
@@ -151,6 +164,7 @@ class ClientSession(SDKClientSession):
     def __init__(self, read_stream: ObjectReceiveStream[Any], write_stream: ObjectSendStream[Any],
                  *args: Any, on_eof: Callable[[], None] | None = None, **kwargs: Any):
         self._pending_requests: dict[int | str, _PendingRequest] = {}
+        self.http_ready = False
         self._close_signal: asyncio.Future[None] | None = None
         self._requests_closed = False
         self._drained: asyncio.Event | None = None
@@ -174,6 +188,17 @@ class ClientSession(SDKClientSession):
         request.request_id = request_id
         self._pending_requests[request_id] = request
 
+    def fail_http_request(self, request_id: int | str, response: httpx.Response) -> None:
+        # Wake only the SDK waiter. Routing a synthetic response back through the
+        # receive loop can close that loop if the request deadline just expired.
+        call = self._pending_requests.get(request_id)
+        if call is None or call.reply is not None or call.waiter is None:
+            return
+        call.http_response = response
+        error = HttpServerError(response.status_code)
+        call.failure = ReplyBodyLost(str(error)) if call.app_tool else error
+        call.waiter.cancel()
+
     def observe_http_response(self, response: httpx.Response, get_session_id: Callable[[], str | None] | None) -> None:
         if response.request.method != "POST":
             return
@@ -184,7 +209,7 @@ class ClientSession(SDKClientSession):
                 return
         elif (not response.is_success or response.status_code == 202
               or not response.headers.get("content-type", "").lower().startswith(("application/json", "text/event-stream"))
-              or not any(call.app_waiter is not None for call in self._pending_requests.values())):
+              or not any(call.app_tool for call in self._pending_requests.values())):
             return
         try:
             frame = json.loads(response.request.content)
@@ -199,7 +224,7 @@ class ClientSession(SDKClientSession):
             return
         if rejected:
             call.failure = SessionRejected(types.ErrorData(code=32600, message="Session terminated"))
-        elif call.app_waiter is not None:
+        elif call.app_tool:
             call.http_response = response
 
     def _close_requests(self) -> None:
@@ -217,8 +242,8 @@ class ClientSession(SDKClientSession):
         token = _sending.set(call)
         try:
             pending = asyncio.create_task(super().send_request(request, result_type, *args, **kwargs))
-            if deadline is not None:
-                call.app_waiter = pending
+            call.waiter = pending
+            call.app_tool = deadline is not None
         finally:
             _sending.reset(token)
         try:
@@ -228,7 +253,7 @@ class ClientSession(SDKClientSession):
                     and (call.reply is not None or self._requests_closed or call.failure or call.http_body_ended)):
                 deadline.recover = partial(self._recover_tool_result, request.root.params.name, call)
             if (isinstance(request.root, types.CallToolRequest) and call.request_id is not None
-                    and call.reply is None and not self._requests_closed
+                    and call.reply is None and not self._requests_closed and not call.http_server_error
                     and not isinstance(call.failure, (RequestNotSent, SessionRejected))):
                 # Use the actual outgoing ID, including a cancelled handoff. A
                 # recorded reply or refusal leaves no in-flight call to cancel.
@@ -300,6 +325,8 @@ class ClientSession(SDKClientSession):
             try:
                 await asyncio.gather(pending, return_exceptions=True)
             finally:
+                # The SDK task's copied _sending context already points to call.
+                call.waiter = None
                 if call.request_id is not None:
                     self._pending_requests.pop(call.request_id, None)
                 if self._drained is not None and not self._pending_requests:

@@ -69,6 +69,8 @@ async def test_alternate_window_process_preserves_launch_contract_and_cleans_up(
             pass
         async def initialize(self):
             pass
+        async def list_tools(self):
+            pass
         def __init__(self, *args):
             pass
         async def call_tool(self, *args, **kwargs):
@@ -302,6 +304,200 @@ async def test_probe_timeout_reports_no_dispatch_and_keeps_the_same_page():
         del session.send_ping
         async with pool.lease() as reused:
             assert reused is session
+    finally:
+        await pool.close_all(final=True)
+
+
+@pytest.fixture
+async def browser_http_pool(monkeypatch):
+    import httpx
+
+    calls = []
+    failures = set()
+
+    async def peer(request):
+        if request.method != "POST":
+            return httpx.Response(405)
+        msg = json.loads(request.content)
+        method = msg["method"]
+        name = msg["params"]["name"] if method == "tools/call" else method
+        if name == "browser_tabs" and msg["params"]["arguments"]["action"] == "close":
+            name = "browser_tabs/close"
+        calls.append(name)
+        if name in failures:
+            return httpx.Response(503, text="private gateway body")
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "fixture", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": tool, "inputSchema": {"type": "object"}}
+                                for tool in ("browser_tabs", "browser_navigate", "browser_close")]}
+        elif method == "tools/call":
+            result = {"content": [], "isError": msg["params"]["arguments"].get("action") == "close"}
+        elif method == "ping":
+            result = {}
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(peer), **kwargs)
+
+    monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+    conn = MCPServerConnection("playwright", connection_type="stdio_http", command="fixture")
+    conn.server_process = SimpleNamespace(running=True, url="http://fixture.invalid/mcp")
+    pool = conn._build_session_pool()
+    try:
+        yield pool, calls, failures
+    finally:
+        failures.clear()
+        await pool.close_all(final=True)
+
+
+@pytest.mark.parametrize("failure", ["ping", "browser_navigate"])
+async def test_http_5xx_distinguishes_probe_from_dispatched_browser_action(browser_http_pool, failure):
+    pool, calls, failures = browser_http_pool
+    async with pool.lease() as session:
+        pass  # Warm up the session so the next lease probes it.
+    calls.clear()
+    failures.add(failure)
+    tool = _make_tool(pool.lease)
+    result = await tool.execute(url="https://example.test")
+    assert not result.success and "HTTP 503" in result.error
+    assert "private gateway body" not in result.error
+    if failure == "ping":
+        assert calls == ["ping"]
+        assert "not dispatched" in result.error and "outcome unknown" not in result.error
+    else:
+        assert calls == ["ping", "browser_navigate"]
+        assert "outcome unknown" in result.error and "not dispatched" not in result.error
+    failures.clear()
+    assert await pool.resolve() is session
+    assert (await tool.execute(url="https://example.test/next")).success
+    assert calls[-2:] == ["ping", "browser_navigate"]
+
+
+@pytest.mark.parametrize("failure", ["ping", "browser_tabs"])
+async def test_same_browser_mode_check_preserves_existing_tabs_on_failure(browser_http_pool, failure):
+    pool, calls, failures = browser_http_pool
+    async with pool.lease() as session:
+        pass
+    mode = pool.browser_status()["mode"]
+    calls.clear()
+    failures.add(failure)
+    with pytest.raises(Exception, match="HTTP 503"):
+        await pool.set_browser_mode(mode)
+    assert calls == (["ping"] if failure == "ping" else ["ping", "browser_tabs"])
+    failures.clear()
+    assert await pool.resolve() is session
+    assert (await pool.set_browser_mode(mode))["state_reset"] is False
+    assert "browser_tabs/close" not in calls
+
+
+async def test_browser_setup_timeout_releases_capacity_before_cleanup():
+    from tests.test_playwright_session_pool import FakeFactory
+
+    factory = FakeFactory()
+    starting, expire, cleaning, release = (asyncio.Event() for _ in range(4))
+
+    async def first_start(stack):
+        session = await factory(stack)
+        if len(factory.created) == 1:
+            async def slow_delete():
+                cleaning.set()
+                await release.wait()
+
+            stack.push_async_callback(slow_delete)
+            starting.set()
+            await expire.wait()
+            raise TimeoutError()
+        return session
+
+    pool = mcp_loader.PlaywrightSessionPool(first_start, max_clients=1, idle_timeout=0)
+    first = asyncio.create_task(_make_tool(pool.lease, timeout=5).execute(url="https://example.test"))
+    await asyncio.wait_for(starting.wait(), 1)
+    peer = asyncio.create_task(pool.resolve("peer"))
+    try:
+        await asyncio.sleep(0)
+        assert not peer.done()
+        expire.set()
+        await asyncio.wait_for(cleaning.wait(), 1)
+        done, _ = await asyncio.wait({first, peer}, timeout=1)
+        assert first in done and peer in done
+        result = first.result()
+        assert not result.success and "timed out" in result.error and "not dispatched" in result.error
+        assert not factory.created[0].calls
+        assert peer.result() is factory.created[1]
+        release.set()
+        assert await pool.resolve("peer") is peer.result()
+    finally:
+        release.set()
+        await asyncio.gather(first, peer, return_exceptions=True)
+        await pool.close_all(final=True)
+    assert all(session.closed for session in factory.created)
+
+
+async def test_pooled_tool_discovery_fails_before_action_and_leaves_peer_usable(browser_http_pool):
+    pool, calls, failures = browser_http_pool
+    async with pool.lease("peer") as peer:
+        pass
+    calls.clear()
+    failures.add("tools/list")
+    tool = _make_tool(pool.lease)
+    result = await tool.execute(url="https://example.test")
+    assert not result.success
+    assert calls == ["initialize", "notifications/initialized", "tools/list"]
+    assert "HTTP 503" in result.error and "not dispatched" in result.error
+    assert "private gateway body" not in result.error
+    assert pool.active_keys() == ["peer"]
+    assert (await _make_tool(lambda: pool.lease("peer")).execute(url="https://example.test/peer")).success
+    assert await pool.resolve("peer") is peer
+    failures.clear()
+    calls.clear()
+    assert (await tool.execute(url="https://example.test/recovered")).success
+    assert calls == ["initialize", "notifications/initialized", "tools/list", "browser_tabs", "browser_navigate"]
+
+
+async def test_explicit_close_preserves_failed_tab_close_outcome(browser_http_pool):
+    pool, calls, failures = browser_http_pool
+    async with pool.lease() as session:
+        pass
+    calls.clear()
+    failures.add("browser_tabs/close")
+    result = await _make_tool(pool.lease, "browser_close").execute()
+    assert not result.success and "HTTP 503" in result.error and "outcome unknown" in result.error
+    assert "tab close" in result.error and "not dispatched" not in result.error
+    assert "private gateway body" not in result.error
+    assert calls == ["ping", "browser_tabs/close"]
+    assert await pool.resolve() is session
+    assert (await _make_tool(pool.lease).execute(url="https://example.test/next")).success
+    assert calls == ["ping", "browser_tabs/close", "ping", "browser_navigate"]
+
+
+async def test_explicit_tab_close_timeout_does_not_dispatch_browser_close(monkeypatch):
+    from functools import partial
+    from tests.test_playwright_session_pool import FakeFactory
+
+    pool = mcp_loader.PlaywrightSessionPool(FakeFactory(), idle_timeout=0)
+    try:
+        async with pool.lease() as session:
+            pass
+        session.calls.clear()
+        original = session.call_tool
+
+        async def stall_close(name, arguments):
+            result = await original(name, arguments)
+            if name == "browser_tabs" and arguments["action"] == "close":
+                await asyncio.Event().wait()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "call_tool", stall_close)
+            patch.setattr(mcp_loader, "close_all_tabs", partial(mcp_loader.close_all_tabs, timeout=0.05))
+            result = await _make_tool(pool.lease, "browser_close").execute()
+        assert not result.success and "timed out" in result.error and "outcome unknown" in result.error
+        assert session.calls == [("browser_tabs", {"action": "close"})]
+        assert await pool.resolve() is session
     finally:
         await pool.close_all(final=True)
 
