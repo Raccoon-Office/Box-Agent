@@ -1,3 +1,4 @@
+import asyncio
 from copy import deepcopy
 
 import pytest
@@ -23,6 +24,41 @@ class Log:
 target = {"deviceId": "workstation", "sessionId": "child", "turnId": "child-turn"}
 ref = {"deviceId": target["deviceId"], "artifactId": "revision", "name": "report.csv"}
 uri = "file:///sandbox/report.csv"
+
+
+@pytest.mark.asyncio
+async def test_stop_during_pickup_permission_keeps_local_delivery_after_reopen():
+    log = Log()
+    asked = asyncio.Event()
+    calls = []
+
+    async def request(_, params):
+        calls.append(params["operation"])
+        return {"devices": [{"deviceId": target["deviceId"], "online": True,
+                             "authorization": {"execute": False}, "capabilities": ["artifact.upload"]}]}
+
+    async def approve(*args):
+        asked.set()
+        await asyncio.Future()
+
+    def reopen():
+        return DeviceDelegations("parent", request, lambda: "follow-up", log,
+                                 cwd="/mnt/user/workspaces/cloud-reports")
+
+    broker = reopen()
+    broker.save({**target, "operationId": "op", "parentTurnId": "original", "status": "succeeded",
+                 "seq": 2, "result": {"artifactRefs": [ref]}})
+    broker.bind_grant_turn("follow-up", target["deviceId"], approve)
+    task = asyncio.create_task(broker.query("artifact.upload", {
+        "artifactId": ref["artifactId"], "destinationDir": "reports",
+    }))
+    await asyncio.wait_for(asked.wait(), 2)
+    broker.stop("follow-up")
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await broker.aclose()
+    assert calls == ["list"]
+    assert reopen().state_snapshot("op")["deliveryStatus"] == "local"
 
 
 @pytest.mark.asyncio

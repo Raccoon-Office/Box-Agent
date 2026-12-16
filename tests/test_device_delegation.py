@@ -2732,6 +2732,32 @@ async def test_wait_reports_only_observed_states_and_preserves_delivery_errors(h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("granted", [True, False])
+async def test_wait_budget_includes_device_lookup_and_approval(monkeypatch, granted):
+    monkeypatch.setattr("box_agent.device_delegation.RPC_TIMEOUT_SECONDS", 0.2)
+    sent = []
+
+    async def request(_, params):
+        if params["operation"] == "list":
+            await asyncio.sleep(0.02)
+            return {"devices": [{"deviceId": "d", "online": True, "authorization": {"execute": granted},
+                                 "capabilities": ["session.execute"]}]}
+        sent.append(params["args"]["timeoutMs"])
+        await asyncio.Future()
+
+    async def approve(*args):
+        await asyncio.Future()
+
+    broker = DeviceDelegations("p", request, lambda: "parent")
+    broker.bind_grant_turn("parent", "d", approve)
+    expected = (RequestError, "DEVICE_DELIVERY_UNKNOWN") if granted else (ValueError, "DEVICE_GRANT_TIMED_OUT")
+    with pytest.raises(expected[0], match=expected[1]):
+        await asyncio.wait_for(broker.query("session.wait", {"targets": [target()], "timeoutMs": 1}), 1)
+    assert sent == ([0] if granted else [])
+    assert not broker.wait_requests and not broker.pending
+
+
+@pytest.mark.asyncio
 async def test_wait_shares_a_hard_deadline_and_reports_silence_as_unknown(monkeypatch):
     monkeypatch.setattr("box_agent.device_delegation.RPC_TIMEOUT_SECONDS", 0.02)
     observed = {**target("online"), "status": "running", "source": "device", "seq": 1}
@@ -4013,6 +4039,36 @@ async def test_deterministic_delegated_child_requests_input_and_next_local_turn_
         assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "ok"
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_stop_settles_and_reuses_one_durable_cancel_on_recovery(monkeypatch):
+    monkeypatch.setattr("box_agent.device_delegation.CANCEL_RETRY_INITIAL_SECONDS", 0.001)
+    log, calls = Log(), []
+    online = False
+
+    async def request(_, params):
+        if params["operation"] == "session.start":
+            return {**target(), "status": "accepted"}
+        calls.append(params["operationId"])
+        return {"accepted": True} if online else {"error": {"code": "DEVICE_OFFLINE"}}
+
+    broker = DeviceDelegations("parent", request, lambda: "turn", log)
+    result = await broker.start("d", "work")
+    broker.stop("turn")
+    await asyncio.wait_for(asyncio.gather(*broker.pending), 1)
+    assert not broker.has_live_work()
+    assert len(calls) > 1
+    assert sum(event["type"] == "device/state" and event["data"].get("cancelRequested", False)
+               for event in log.events) == 1
+    online = True
+    op = result["operationId"]
+    broker.event({"version": 1, "sessionId": "parent", "event": {
+        **target(), "seq": 1, "status": "running", "operationId": op,
+    }})
+    await asyncio.wait_for(asyncio.gather(*broker.pending), 1)
+    assert broker.operations[op]["stopCancelAcknowledged"]
+    assert len(set(calls)) == 1
 
 
 @pytest.mark.asyncio

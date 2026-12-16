@@ -60,6 +60,7 @@ RPC_TIMEOUT_SECONDS = 10
 CANCEL_RETRY_INITIAL_SECONDS = 0.25
 CANCEL_RETRY_MAX_SECONDS = 8
 CANCEL_RETRY_CONCURRENCY = 4
+STOP_CANCEL_ATTEMPTS = 3
 STATE_UPDATE_TIMEOUT_SECONDS = 5
 STATE_UPDATE_RETRY_INITIAL_SECONDS = 0.25
 STATE_UPDATE_RETRY_MAX_SECONDS = 8
@@ -534,7 +535,7 @@ class DeviceDelegations:
     def has_live_work(self) -> bool:
         """Keep the event receiver available while device work is outstanding."""
         return bool(self.pending) or any(
-            op not in self.discarded_operations
+            self._eligible(record)
             and (record["status"] not in TERMINAL | {"rejected", "unknown_delivery"}
                  or self._wakeable(op, record.get("readySeq", record["seq"])))
             for op, record in self.operations.items()
@@ -1091,7 +1092,8 @@ class DeviceDelegations:
         async def deliver() -> None:
             delay = CANCEL_RETRY_INITIAL_SECONDS
             try:
-                while self._needs_stop_cancel(op):
+                # Late device events and session recovery resume the same durable cancellation.
+                for attempt in range(STOP_CANCEL_ATTEMPTS):
                     async with self.cancel_slots:
                         if not self._needs_stop_cancel(op):
                             return
@@ -1108,7 +1110,7 @@ class DeviceDelegations:
                             async with session_write_lock(self.log):
                                 self.save({**self.operations[op], "stopCancelRejected": True})
                             return
-                    if self._needs_stop_cancel(op):
+                    if attempt + 1 < STOP_CANCEL_ATTEMPTS and self._needs_stop_cancel(op):
                         await asyncio.sleep(delay)
                         delay = min(delay * 2, CANCEL_RETRY_MAX_SECONDS)
             finally:
@@ -1279,8 +1281,8 @@ class DeviceDelegations:
                 return {"status": "pending_start_receipt"}
             cancel_id = record.get("cancelOperationId") or uuid4().hex
             already_requested = record.get("cancelRequested", False)
-            record = {**record, "cancelOperationId": cancel_id, "cancelRequested": True}
-            self.save(record)
+            if not already_requested:
+                self.save({**record, "cancelOperationId": cancel_id, "cancelRequested": True})
         request = {
             "version": 1, "sessionId": self.session_id,
             "deviceId": record["deviceId"], "operation": "session.cancel",
@@ -1372,12 +1374,14 @@ class DeviceDelegations:
             raise ValueError("unknown or ambiguous artifactId in this parent session")
         record, name = matches[0]
         device_id = record["deviceId"]
+        workspace_id = self._upload_workspace_id()
+        await self.check_grant("artifact.upload", device_id)
         op = record["operationId"]
         target = sha256(json.dumps([artifact_id, directory]).encode()).hexdigest()
         request_id = uuid4().hex
         await self._record_pickup(op, target, request_id, "pending")
         try:
-            result = await self._upload_artifact(record, name, artifact_id, directory, request_id)
+            result = await self._upload_artifact(record, name, artifact_id, directory, request_id, workspace_id)
         except Exception as exc:
             problem = _delivery_problem(exc, device_id)
             if not problem or problem["delivery"] != "unknown":
@@ -1390,10 +1394,9 @@ class DeviceDelegations:
 
     async def _upload_artifact(
         self, record: dict[str, Any], name: str, artifact_id: str, directory: str, request_id: str,
+        workspace_id: str,
     ) -> dict[str, Any]:
         device_id = record["deviceId"]
-        workspace_id = self._upload_workspace_id()
-        await self.check_grant("artifact.upload", device_id)
         result = await self._request({
             "version": 1, "sessionId": self.session_id, "deviceId": device_id,
             "operation": "artifact.upload", "operationId": request_id, "workspaceId": workspace_id,
@@ -1529,15 +1532,15 @@ class DeviceDelegations:
         # an early ready result could otherwise hide a later rejection of an unknown target.
         if len(groups) > 1 and not identities <= self._turn_operations.keys():
             raise ValueError("cross-parent device wait cannot span devices")
-        start = clock()
+        business_deadline = clock() + timeout_ms / 1000
+        deadline = business_deadline + RPC_TIMEOUT_SECONDS
 
         async def wait_group(device_id: str, group: list[dict[str, str]]) -> dict[str, Any]:
-            admitted = start
             if self.ask_grant is not None:
-                await self.check_grant("session.wait", device_id)
-                admitted = clock()
-            business_deadline = admitted + timeout_ms / 1000
-            deadline = business_deadline + RPC_TIMEOUT_SECONDS
+                try:
+                    await asyncio.wait_for(self.check_grant("session.wait", device_id), deadline - clock())
+                except asyncio.TimeoutError as exc:
+                    raise ValueError("DEVICE_GRANT_TIMED_OUT") from exc
             remaining_ms = max(0, math.ceil((business_deadline - clock()) * 1000))
             result = await self._request({
                 "version": 1, "sessionId": self.session_id, "operation": "session.wait",
