@@ -91,8 +91,8 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
             original_binding = {**target, "model": llm.model, "contextWindow": 256_000, "maxTokens": 63_999}
             if binding_source == "profile":
                 original_binding["profileRevision"] = "original"
-            created = await adapter.new_session(str(tmp_path), session_id="smaller-model-wire",
-                                                llm_binding=original_binding)
+            created = await adapter.new_session(str(tmp_path),
+                                                llmBinding=original_binding)
             original = adapter._sessions[created.session_id]
             original.agent.add_user_message("Retain the saved decision.")
             old_detail = "old investigation detail. " * 24_000
@@ -107,8 +107,8 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
             log.append_unlogged_messages(original.agent.messages[1:], turn=0, step=None)
             log.flush()
 
-            await adapter.resume_session(str(tmp_path), created.session_id, llm_binding=target,
-                                         execution_profile="deep")
+            await adapter.resume_session(str(tmp_path), created.session_id, llmBinding=target,
+                                         executionProfile="deep")
             assert requests == []  # Restoring a session must not run the model.
             result = await adapter.prompt(created.session_id, [{"type": "text", "text": "Continue."}])
 
@@ -156,7 +156,7 @@ async def test_acp_binding_can_configure_more_output_than_the_window(tmp_path):
     async with wire_llm(context_window=180_000, max_output_tokens=64_000) as (llm, requests):
         adapter = BoxACPAgent(DummyConn(), session_config(tmp_path), llm, [], "system")
         try:
-            created = await adapter.new_session(str(tmp_path), llm_binding={
+            created = await adapter.new_session(str(tmp_path), llmBinding={
                 "source": "builtin", "model": llm.model, "contextWindow": 48_000, "maxTokens": 64_000,
             })
             assert adapter._sessions[created.session_id].agent.token_limit == 22_400

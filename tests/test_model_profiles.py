@@ -1,5 +1,5 @@
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 import json
 import logging
 from pathlib import Path
@@ -458,8 +458,7 @@ async def test_old_acp_conversation_continues_when_model_revision_is_missing(
             "model": "chosen-model", "tags": ["general", "auto"], "abilityLevel": 3,
             "contextWindow": 180000, "maxTokens": 16000,
         }]}
-    session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-        "session_id": "old-chat",
+    session = await resume_created_session(adapter, "acp-v1-b2xkLWNoYXQ", **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
         "llm_binding": binding,
     })))
     state = adapter._sessions[session.sessionId]

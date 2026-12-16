@@ -111,7 +111,7 @@ async def test_acp_scratch_reference_and_concurrent_goal_survive_log_reopen(tmp_
 
     assert preview.read_bytes() == b"preview"
     assert not disposable.exists()
-    with closing(SessionLog.open(default_session_root(), session_id=session_id, cwd=tmp_path)) as reopened:
+    with closing(SessionLog.open(default_session_root(), session_id=session.sessionId, cwd=tmp_path)) as reopened:
         references = list(reopened.events_of_type("chat/reference"))
         goals = list(reopened.events_of_type("goal/change"))
         assert len(references) == len(goals) == 1
@@ -122,7 +122,7 @@ async def test_acp_scratch_reference_and_concurrent_goal_survive_log_reopen(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct_bash", [False, True])
-async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_responsive(tmp_path, monkeypatch, direct_bash):
+async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_responsive(tmp_path, monkeypatch, direct_bash, posix_shell):
     import box_agent.tools.chat_references as references
 
     command_text = "rm -rf cache"
@@ -169,7 +169,7 @@ async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_resp
     )
     try:
         assert await asyncio.to_thread(entered.wait, 1)
-        await asyncio.wait_for(agent._send(session.sessionId, update_agent_message(text_block("still responsive"))), 0.5)
+        await asyncio.wait_for(agent._send(session.sessionId, "test-turn", update_agent_message(text_block("still responsive"))), 0.5)
         response = await asyncio.wait_for(agent.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId, prompt=[{"text": "hello"}],
         ))), 1)
@@ -187,7 +187,7 @@ async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_resp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct_bash", [False, True])
-async def test_cancelled_reference_check_never_executes_pending_cleanup(tmp_path, monkeypatch, direct_bash):
+async def test_cancelled_reference_check_never_executes_pending_cleanup(tmp_path, monkeypatch, direct_bash, posix_shell):
     import box_agent.tools.chat_references as references
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.engine.execution import invoke_tool_once

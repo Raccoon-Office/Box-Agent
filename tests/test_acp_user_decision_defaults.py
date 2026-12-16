@@ -103,7 +103,7 @@ async def test_desktop_hosts_keep_interaction_without_new_flags(tmp_path, platfo
         if location == "session":
             meta["host_client_info"] = info
         else:
-            await host.initialize(protocol_version=1, host_client_info=info)
+            await host.initialize(protocol_version=1, hostClientInfo=info)
             if location == "partial_session":
                 meta["host_client_info"] = {"name": "session-without-platform"}
         session = await new_session(host, meta)
@@ -120,7 +120,7 @@ async def test_desktop_hosts_keep_interaction_without_new_flags(tmp_path, platfo
 async def test_desktop_host_keeps_both_manual_choices_and_continues_after_replies(tmp_path):
     host, conn, model = make_host(tmp_path)
     try:
-        await host.initialize(protocol_version=1, host_client_info=DESKTOP_INFO)
+        await host.initialize(protocol_version=1, hostClientInfo=DESKTOP_INFO)
         session = await new_session(host, {})
         response = await prompt(host, session.sessionId)
         for kind, call_id, selected in [("presentation_mode", "mode-choice", "design"),
@@ -144,7 +144,7 @@ async def test_desktop_host_keeps_both_manual_choices_and_continues_after_replie
 async def test_explicit_session_mode_overrides_desktop_default(tmp_path, mode, expected):
     host, _, _ = make_host(tmp_path)
     try:
-        await host.initialize(protocol_version=1, host_client_info=DESKTOP_INFO)
+        await host.initialize(protocol_version=1, hostClientInfo=DESKTOP_INFO)
         session = await new_session(host, {"user_decision_mode": mode})
         assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == expected
         assert session.field_meta["user_decision_mode"] == mode
@@ -157,7 +157,7 @@ async def test_explicit_session_mode_overrides_desktop_default(tmp_path, mode, e
 async def test_desktop_connection_keeps_interaction_when_restoring_without_metadata(tmp_path, restore_method):
     host, conn, model = make_host(tmp_path)
     try:
-        await host.initialize(protocol_version=1, host_client_info=DESKTOP_INFO)
+        await host.initialize(protocol_version=1, hostClientInfo=DESKTOP_INFO)
         session = await new_session(host, {"session_id": "desktop-restored"})
         assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "waiting_for_user"
         await getattr(host, restore_method)(cwd=str(tmp_path), session_id=session.sessionId)
@@ -262,22 +262,19 @@ async def test_real_stdio_auto_defaults_preserve_manual_waits_and_cancellation()
             initialized = await probe.initialize()
             assert initialized["_meta"]["user_decision_defaults"]["versions"] == [1]
             interactive = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "interactive", "host_client_info": DESKTOP_INFO})
-            automatic = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "automatic"})
+                meta={"hostClientInfo": DESKTOP_INFO})
+            automatic = await probe.session_new(cwd=str(cwd))
             waiting = await probe.session_prompt(interactive, "fixture:decision_defaults")
             assert waiting["_meta"]["runStatus"] == "waiting_for_user"
             completed = await probe.session_prompt(automatic, "fixture:decision_defaults")
             assert completed["_meta"]["runStatus"] == "completed"
-            manual = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "manual"})
+            manual = await probe.session_new(cwd=str(cwd))
             waiting = await probe.session_prompt(manual, "fixture:decision_manual")
             assert waiting["_meta"]["runStatus"] == "waiting_for_user"
             results = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
             assert [result["executions"] for result in results] == [[],
                 [{"tool": "fixture_count", "n": 2}], []]
-            cancellable = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "cancellable"})
+            cancellable = await probe.session_new(cwd=str(cwd))
             running = asyncio.create_task(probe.session_prompt(cancellable, "fixture:decision_cancel"))
 
             async def wait_until_both_defaults_resolved():
@@ -288,8 +285,7 @@ async def test_real_stdio_auto_defaults_preserve_manual_waits_and_cancellation()
             await probe.session_cancel(cancellable)
             cancelled = await running
             assert cancelled["stopReason"] == "cancelled"
-            peer = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "after-cancel"})
+            peer = await probe.session_new(cwd=str(cwd))
             completed = await probe.session_prompt(peer, "fixture:decision_defaults")
             assert completed["_meta"]["runStatus"] == "completed"
             results = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]

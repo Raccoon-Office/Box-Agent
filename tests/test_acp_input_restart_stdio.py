@@ -33,9 +33,9 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
             initialized = await first.initialize()
             assert initialized['agentCapabilities']['loadSession'] is True
             identifier = await first.session_new(cwd=str(cwd))
-            await first.session_prompt(identifier, 'earlier turn', meta={'turn_id': 'earlier-turn'})
+            await first.session_prompt(identifier, 'earlier turn', meta={'turnId': 'earlier-turn'})
             await first.session_prompt(identifier, [{'type': 'text', 'text': 'fixture:file_inputs'},
-                {'type': 'resource_link', 'uri': file.as_uri(), 'name': file.name}], meta={'turn_id': 'original-turn'})
+                {'type': 'resource_link', 'uri': file.as_uri(), 'name': file.name}], meta={'turnId': 'original-turn'})
             lifecycle = [json.loads(line) for line in (root / 'lifecycle.jsonl').read_text().splitlines()]
             result = next(event for event in lifecycle if event['event'] == 'file_read_result')
             assert result['tokens'] == ['SDK-719'] and result['sum'] == 719
@@ -55,9 +55,10 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
                     'sessionId': identifier, 'cwd': str(cwd), 'mcpServers': [], '_meta': replay_meta,
                 })
                 updates = [note['params']['update'] for note in second.drain_notifications()
-                           if note.get('method') == 'session/update']
+                           if note.get('method') == 'session/update'
+                           and note['params']['update'].get('sessionUpdate') != 'session_info_update']
                 if method == 'session/resume' and not replay_meta:
-                    assert result['_meta']['history_revision_id']
+                    assert result['_meta']['historyRevisionId']
                     assert 'replayed' not in result['_meta']
                     assert updates == [] and calls() == before
                     continue
@@ -71,7 +72,7 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
                 assert 'user_message_chunk' in types and 'tool_call' in types and 'tool_call_update' in types
                 assert any(update.get('content', {}).get('uri') == file.as_uri() for update in updates)
                 assert calls() == before
-            await second.session_prompt(identifier, 'fixture:file_inputs continue', meta={'turn_id': 'continued-turn'})
+            await second.session_prompt(identifier, 'fixture:file_inputs continue', meta={'turnId': 'continued-turn'})
             model_input = [event for event in calls() if event['event'] == 'file_model_input'][-1]
             assert any(
                 message['role'] == 'tool' and 'SDK-719' in str(message['content'])

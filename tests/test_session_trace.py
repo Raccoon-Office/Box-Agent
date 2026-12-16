@@ -227,8 +227,10 @@ async def test_acp_continues_with_unsafe_default_trace_directory(tmp_path, monke
     )
     adapter = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
     try:
+        session = await adapter.new_session(str(workspace))
         for text in ("first turn", "second turn"):
-            session = await adapter.new_session(str(workspace), session_id="unsafe-trace-session")
+            if text == "second turn":
+                await adapter.resume_session(str(workspace), session.session_id)
             state = adapter._sessions[session.session_id]
             assert state.trace_writer.enabled is False
             result = await adapter.prompt(session.session_id, [{"type": "text", "text": text}])
@@ -676,7 +678,8 @@ async def test_acp_uses_upstream_session_id_with_stable_acp_identity(
         ))
     )
 
-    assert session.sessionId.startswith("acp-v1-")
+    from uuid import UUID
+    assert UUID(session.sessionId).version == 7
     await agent.prompt(
         **acp_params(SimpleNamespace(
             sessionId=session.sessionId,
@@ -685,9 +688,9 @@ async def test_acp_uses_upstream_session_id_with_stable_acp_identity(
         ))
     )
 
-    trace_path = tmp_path / "traces" / "office-session-current.jsonl"
+    trace_path = tmp_path / "traces" / f"{session.sessionId}.jsonl"
     records = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
-    assert all(record["session_id"] == "office-session-current" for record in records)
+    assert all(record["session_id"] == session.sessionId for record in records)
     assert all(record["acp_session_id"] == session.sessionId for record in records)
     assert {record["event"] for record in records} >= {
         "session.start",

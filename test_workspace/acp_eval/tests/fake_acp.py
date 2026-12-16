@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 
 MODES = {
@@ -122,8 +123,9 @@ def run(mode: str) -> int:
     if mode == "new-session-timeout":
         time.sleep(60)
     params = new_session["params"]
-    upstream_session_id = params["_meta"]["session_id"]
-    acp_session_id = "sess-0-fake"
+    assert "session_id" not in params["_meta"] and "sessionId" not in params["_meta"]
+    acp_session_id = str(uuid4())
+    upstream_session_id = acp_session_id
     workspace = Path(params["cwd"])
     send(
         {

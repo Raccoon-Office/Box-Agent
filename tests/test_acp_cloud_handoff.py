@@ -136,7 +136,7 @@ async def test_handoff_preserves_ordered_attachments_and_projects_instruction(
         {"type": "text", "text": "Keep the existing constraints"},
     ]
     response = await adapter.prompt(
-        session_id=session_id, prompt=blocks, cloudHandoff=True, turn_id="handoff-turn",
+        session_id=session_id, prompt=blocks, cloudHandoff=True, turnId="handoff-turn",
     )
     assert response.field_meta["cloudHandoff"] is True
     state = adapter._sessions[session_id]
@@ -149,7 +149,7 @@ async def test_handoff_preserves_ordered_attachments_and_projects_instruction(
                for message in llm.last_messages)
     # The action is part of the accepted input identity, not only transient metadata.
     with pytest.raises(ValueError, match="TURN_IDEMPOTENCY_CONFLICT"):
-        await adapter.prompt(session_id=session_id, prompt=blocks, turn_id="handoff-turn")
+        await adapter.prompt(session_id=session_id, prompt=blocks, turnId="handoff-turn")
 
 
 @pytest.mark.asyncio
@@ -500,7 +500,8 @@ async def test_handoff_preserves_paused_table_checks_for_local_resume(
             assert response.field_meta["ok"] is False
             assert response.field_meta["errorCode"] == "COMPLETION_GATE_UNSATISFIED"
             assert any(
-                issue["code"] == "TABLE_VALIDATION_MISSING" and str(path) in issue["message"]
+                issue["code"] == "TABLE_VALIDATION_MISSING"
+                and str(path) in json.loads(issue["message"].rsplit("Inputs: ", 1)[-1])
                 for check in resumed_checks for issue in check["issues"]
             )
     finally:
@@ -580,6 +581,20 @@ def test_handoff_accepts_known_absolute_file_with_unicode_and_spaces(tmp_path):
     path = tmp_path / "资料 file.txt"
     path.write_text("input", encoding="utf-8")
     validate_cloud_handoff(json.dumps({"instruction": "Analyze", "dependency_paths": [str(path)]}))
+
+
+def test_handoff_limits_distinct_files_after_resolving_paths(tmp_path):
+    paths = [tmp_path / str(i) for i in range(21)]
+    for path in paths:
+        path.touch()
+
+    def validate(names):
+        validate_cloud_handoff(json.dumps({"instruction": "Analyze", "dependency_paths": names}))
+
+    validate([str(paths[0])] * 21)
+    validate([str(path) for path in paths[:20]] + [str(tmp_path) + "/./0"])
+    with pytest.raises(ValueError, match="at most 20 distinct files"):
+        validate([str(path) for path in paths])
 
 
 @pytest.mark.parametrize("value", [None, [], {}, {"instruction": "", "dependency_paths": []},

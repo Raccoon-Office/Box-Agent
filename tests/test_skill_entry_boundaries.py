@@ -1,6 +1,6 @@
 """Public host regressions for source binding, restoration and paging admission."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 
 from hashlib import sha256
 from types import SimpleNamespace
@@ -138,8 +138,7 @@ async def test_acp_without_loader_continues_without_rewriting_historical_skill_f
     adapter = BoxACPAgent(Conn(), config, provider, [], "BASE", skill_loader=None)
     try:
         for _ in range(2):
-            response = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-                "session_id": "restore-skill", "session_mode": "general"})))
+            response = await resume_created_session(adapter, "acp-v1-cmVzdG9yZS1za2lsbA", cwd=str(tmp_path), sessionMode="general")
             state = adapter._sessions[response.sessionId]
             assert state.agent.skill_runtime.active_names == ()
             await adapter.prompt(**acp_params(SimpleNamespace(
@@ -173,8 +172,7 @@ async def test_acp_restore_borrows_real_tool_loader_when_separate_loader_is_omit
     config = Config(llm=LLMConfig(api_key="offline"), agent=AgentConfig(max_steps=1, workspace_dir=str(tmp_path)),
                     tools=ToolsConfig(enable_todo=False, enable_plan=False, enable_sub_agent=False, enable_mcp=False))
     adapter = BoxACPAgent(Conn(), config, provider, [GetSkillTool(loader)], "BASE", skill_loader=None)
-    session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-        "session_id": "restore-skill", "session_mode": "general"})))
+    session = await resume_created_session(adapter, "acp-v1-cmVzdG9yZS1za2lsbA", cwd=str(tmp_path), sessionMode="general")
     try:
         await adapter.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "continue"}], field_meta={})))
         assert adapter._sessions[session.sessionId].agent.skill_runtime.loader is loader

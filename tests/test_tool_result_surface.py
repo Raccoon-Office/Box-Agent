@@ -133,7 +133,7 @@ async def test_fresh_budget_commits_before_request_and_acp_replays_each_original
     storage = ToolResultStorage(tmp_path, aggregate_budget=9_000)
     queue = asyncio.Queue()
     async with aclosing(adapter(tmp_path, RecordingModel())) as host:
-        session = await host.new_session(str(tmp_path), session_id="reports")
+        session = await host.new_session(str(tmp_path))
         log = host._sessions[session.session_id].agent.session_log
         history = initial_history()
         model = RecordingModel(batch, [report("small", "s", 1)], log=log)

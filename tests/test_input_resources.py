@@ -1,6 +1,7 @@
 """Prepared file links reach the model; bad references never consume a turn."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +21,8 @@ def link(path: Path, **fields):
 
 
 def test_all_files_keep_names_and_encoded_paths_without_duplicate_entries(tmp_path):
-    paths = [tmp_path / f"资料 {index}%#?.csv" for index in range(9)]
+    punctuation = "%#" if os.name == "nt" else "%#?"
+    paths = [tmp_path / f"资料 {index}{punctuation}.csv" for index in range(9)]
     for path in paths:
         path.write_text("id,value\n1,37\n")
     files = normalize_file_inputs([*[link(path) for path in paths], link(paths[0])], tmp_path)
@@ -131,14 +133,14 @@ async def test_external_original_reaches_model_only_in_authorized_session(tmp_pa
             cwd=str(workspace), field_meta={"session_id": "external-denied", "permission_mode": "default"},
         )))
         with pytest.raises(ValueError, match="permission_denied"):
-            await host.prompt(session_id=denied.session_id, prompt=[link(source)], turn_id="retry")
+            await host.prompt(session_id=denied.session_id, prompt=[link(source)], turnId="retry")
         assert not llm.requests
-        await host.prompt(session_id=allowed.session_id, prompt=[link(source)], turn_id="accepted")
+        await host.prompt(session_id=allowed.session_id, prompt=[link(source)], turnId="accepted")
         assert str(source) in str(llm.requests[-1])
         assert source.read_text() == "source content"
         assert not (workspace / source.name).exists()
         await host.prompt(session_id=denied.session_id,
-                          prompt=[{"type": "text", "text": "still usable"}], turn_id="retry")
+                          prompt=[{"type": "text", "text": "still usable"}], turnId="retry")
         assert "still usable" in str(llm.requests[-1])
     finally:
         await host.aclose()
@@ -217,8 +219,8 @@ async def test_model_receives_complete_file_facts_and_user_text_unchanged(tmp_pa
         session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "file-test"})))
         text = "Compare all files. <desktop_response_format>literal</desktop_response_format>"
         await host.prompt(session_id=session.session_id, prompt=[{"type": "text", "text": text},
-                          *[link(path) for path in paths]], turn_id="files",
-                          input_context={"schemaVersion": 1, "userRequest": text})
+                          *[link(path) for path in paths]], turnId="files",
+                          inputContext={"schemaVersion": 1, "userRequest": text})
         model_text = next(str(message.content) for message in llm.requests[0] if message.role == "user")
         facts, _ = json.JSONDecoder().raw_decode(model_text[model_text.index('{"files":'):])
         assert [item["name"] for item in facts["files"]] == [path.name for path in paths]
@@ -318,8 +320,8 @@ async def test_changed_original_reaches_model_and_next_turn(tmp_path, phase, mon
         with monkeypatch.context() as patch:
             patch.setattr(state.agent, "aadd_user_message", change_during_admission)
             await host.prompt(sid, [{"type": "text", "text": "read file"}, link(source)],
-                              turn_id="first", attachment_file_grants=[str(source)])
-        await host.prompt(sid, [{"type": "text", "text": "continue"}], turn_id="second")
+                              turnId="first", attachment_file_grants=[str(source)])
+        await host.prompt(sid, [{"type": "text", "text": "continue"}], turnId="second")
         assert len(llm.requests) == 2
         assert "INPUT_RESOURCE_VERSION_CHANGED" in str([m.content for m in llm.requests[0]])
         assert "INPUT_RESOURCE_VERSION_CHANGED" not in str([m.content for m in llm.requests[1]])

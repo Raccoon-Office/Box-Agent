@@ -813,11 +813,11 @@ async def test_acp_generates_suggestions_in_background_without_blocking_prompt(
     assert suggestion_updates == [
         {
             "type": "follow_up_suggestions",
-            "turn_id": "office-turn-1",
+            "turnId": "office-turn-1",
             "suggestions": ["核对项目当前的 React 版本", "查看 React 19.2 的新增内容"],
         }
     ]
-    assert llm.generate_calls[-1]["session_id"] == "office-session-1"
+    assert llm.generate_calls[-1]["session_id"] == session.sessionId
     assert llm.generate_calls[-1]["turn_id"] == "office-turn-1"
     assert llm.generate_calls[-1]["title"] == "React 版本查询"
 
@@ -880,7 +880,7 @@ async def test_acp_cancels_stale_background_suggestions_when_next_turn_starts(
         and isinstance(getattr(update.update, "rawOutput", None), dict)
         and update.update.rawOutput.get("type") == "follow_up_suggestions"
     ]
-    assert [output["turn_id"] for output in suggestion_outputs] == ["office-turn-2"]
+    assert [output["turnId"] for output in suggestion_outputs] == ["office-turn-2"]
 
 
 @pytest.mark.asyncio

@@ -258,10 +258,10 @@ class BoxEngine:
     async def open(self, workspace: Path, identity: str) -> str:
         workspace.mkdir(parents=True, exist_ok=True)
         result = await self.rpc('session/new', {'cwd': str(workspace), 'mcpServers': [], '_meta': {
-            'session_id': identity, 'permission_mode': 'default',
-            'filesystem_policy': {'session_workspace_root': str(workspace),
-                                  'allowed_directories': [], 'filesystem_scope': 'session_workspace'},
-            'follow_up_suggestions': False}})
+            'permissionMode': 'default',
+            'filesystemPolicy': {'sessionWorkspaceRoot': str(workspace),
+                                  'allowedDirectories': [], 'filesystemScope': 'session_workspace'},
+            'followUpSuggestions': False}})
         return result['sessionId']
 
     async def prompt(self, session: str, scenario: str, **meta) -> dict:

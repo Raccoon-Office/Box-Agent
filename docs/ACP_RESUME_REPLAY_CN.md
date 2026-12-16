@@ -1,9 +1,13 @@
 # 2c-backend 对接：ACP v1 resume 游标回放
 
+设备协作分支的增量约定见[按轮归档与字段命名](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#按轮归档与字段命名)。实时和回放更新统一携带 `params.update._meta.turnId`。
+
 本扩展由 Box-Agent 与调用方约定，不是 ACP v1 的标准回放参数。
 适用于 2c-backend 补齐云端历史；本地客户端仍发送不带游标的 `session/resume`。
 
 实现位置：Box-Agent `feat/acp-resume-replay`，基于 main `4ab76461`。下面描述含本扩展的代码行为；上线前需确认云端运行时已包含该改动。源码与本地协议测试已通过，云端部署及联调待完成。
+
+宿主为损坏的本地会话创建替代会话时，可在 `session/new` 传入 `_meta.recoverSessionStorage: true`。Agent 在独立恢复目录中创建日志并返回新的 UUIDv7。后续用返回的 ID 调用 `session/resume`。
 
 ## 后端要完成的工作
 
@@ -53,7 +57,7 @@ sequenceDiagram
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| sessionId | string | 创建会话时 Box-Agent 返回的 ACP ID，原样保存和传入 |
+| sessionId | string | 创建时返回的 UUIDv7，原样保存和传入；已有会话继续使用原先保存的 `acp-v1-…` 句柄 |
 | cwd | string | 原会话在云沙盒中的工作区路径，不是本地客户端路径；工作区不匹配会失败 |
 | mcpServers | array | 按现有恢复配置传入；未配置时为 `[]` |
 | _meta.replayFromTurnId | string，可省略 | 有效轮次 ID，精确匹配；不要自行加前缀、格式化或改写 |
@@ -74,12 +78,12 @@ sequenceDiagram
 }
 ```
 
-- 不传 `replayFromTurnId`：恢复上下文，不发送历史；不自动继续未完成的模型执行。
+- 不传 `replayFromTurnId`：恢复上下文，不发送历史；同一进程内原任务仍运行时，校验原工作区后复用任务并返回 `runStatus: "running"` 和原 `turnId`，不重跑或修改原任务配置。原任务已停止时不自动继续未完成的模型执行。
 - 传入非空字符串：从该轮用户输入开头回放，包含该轮及其后续有效历史。
 - 显式传 `null`、空白字符串或其他类型：`-32602`，`error.data.code = INVALID_REPLAY_CURSOR`。
 - 游标仅在当前有效、可展示的历史中定位。未知、被历史编辑撤销、被 `surface/reset` 清除，或无法唯一定位的游标返回 `-32602`，`error.data.code = REPLAY_CURSOR_NOT_FOUND`；不会先发送部分历史。旧消息若没有保存输入身份，也不能充当游标。
 - 游标值沿用对应用户消息的 `input_facts.id`，与 load 通知中的 `_meta.turnId` 一致。正常 ACP prompt 将调用方传入的轮次 ID 保存为该输入 ID。不能使用 JSON-RPC 请求 ID、补充输入 ID 或日志行号代替。
-- 会话正在执行任务、编辑历史或回放时，沿用已有忙碌检查；运行中的任务返回 `SESSION_BUSY`，不会被取消或替换。
+- 带游标恢复时，会话正在执行任务、编辑历史或回放仍沿用已有忙碌检查，返回 `SESSION_BUSY`，不会取消或替换原任务。
 - 回放筛选只影响下行历史，不裁剪恢复给模型的上下文。
 
 所有回放通知发送完成后，resume 才返回响应。下例只列出相关 `_meta` 字段，实际响应保留原有恢复元数据：
@@ -120,10 +124,9 @@ sequenceDiagram
 | --- | --- | --- |
 | 游标为空、null 或类型错误 | `-32602` / `INVALID_REPLAY_CURSOR` | 修正请求；不原样重试 |
 | 游标不属于有效可回放历史 | `-32602` / `REPLAY_CURSOR_NOT_FOUND` | 放弃本批，按需改用 load 全量同步 |
-| 同一实例会话正在运行、绑定或回放 | `-32010` / `SESSION_BUSY` | 保留补齐需求，等执行结束或适度退避后重试；不要自动取消任务 |
+| 带游标恢复时，同一实例会话正在运行、绑定或回放 | `-32010` / `SESSION_BUSY` | 保留补齐需求，等执行结束或适度退避后重试；不要自动取消任务 |
 | 日志被其他写入者持有 | `-32012` / `SESSION_BUSY` | 检查会话路由、实例归属和锁占用后重试；不能当损坏日志重建 |
 | sessionId 非法或日志不存在 | `UNKNOWN_SESSION_ID`（可能为 `-32602` 或 `-32012`） | 检查保存的 ID、沙盒及会话归属 |
-| 恢复元数据中的 session_id 与 ACP ID 不符 | `-32602` / message=`SESSION_ID_MISMATCH` | 修正会话映射；通常无需额外传内部 session_id |
 | 工作区不匹配 | `-32012` / `SESSION_WORKSPACE_MISMATCH` | 使用原云端工作区路径 |
 | 日志损坏 | `-32012` / `SESSION_LOG_CORRUPTED` | 保留已有历史并报错，人工排查；不要自动覆盖原日志 |
 | 断线、超时、发送失败、无匹配完成回执 | 可能无完整 JSON-RPC 响应 | 放弃未提交暂存批次，确认连接/前次操作状态后，从原游标重新请求 |

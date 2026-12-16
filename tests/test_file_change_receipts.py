@@ -97,8 +97,11 @@ async def test_bash_can_call_a_nested_sdk_writer(tmp_path, monkeypatch, disjoint
         assert result.success, result.error
         print('nested committed', flush=True)
     ''')
+    script = tmp_path / 'nested writer.py'
+    script.write_text(source, encoding='utf-8')
+    command = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
     result = await asyncio.wait_for(BashTool(workspace_dir=str(tmp_path), allow_full_access=True).invoke({
-        'command': shlex.quote(sys.executable) + ' -c ' + shlex.quote(source), 'timeout': 15,
+        'command': command, 'timeout': 15,
     }), 20)
     assert result.success, result.error
     assert 'nested committed' in result.content
@@ -278,8 +281,13 @@ async def test_publish_rechecks_destination_after_async_sealing(tmp_path, monkey
         result = await original(function, *args, **kwargs)
         if not moved:
             moved = True
-            (workspace / 'output').rename(outside)
-            (workspace / 'output').symlink_to(outside, target_is_directory=True)
+            if os.name == 'nt':
+                # The seal handle prevents moving its directory on Windows.
+                outside.mkdir()
+                (workspace / 'output' / 'report.pdf').symlink_to(outside / 'report.pdf')
+            else:
+                (workspace / 'output').rename(outside)
+                (workspace / 'output').symlink_to(outside, target_is_directory=True)
         return result
     monkeypatch.setattr(asyncio, 'to_thread', interleave)
     result = await tool.invoke({'action': 'commit', 'write_id': begin.raw_output['write_id']})
@@ -320,7 +328,7 @@ async def test_publish_rechecks_permissions_and_scope_after_async_sealing(tmp_pa
 def test_acp_receipts_carry_session_task_and_turn():
     payload = _tool_result_raw_output({'file_changes_version': 2, 'file_changes': []}, '', None,
                                      session_id='session', task_id='task', turn_id='turn')
-    assert payload['session_id'] == 'session' and payload['task_id'] == 'task' and payload['turn_id'] == 'turn'
+    assert payload == {'sessionId': 'session', 'taskId': 'task', 'turnId': 'turn', 'fileChangesVersion': 2, 'fileChanges': []}
 
 
 @pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='POSIX FIFO')
@@ -394,18 +402,18 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
     conn = Connection()
     adapter = BoxACPAgent(conn, config, Model(), [], 'system')
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-        'session_mode': 'code_agent', 'session_id': 'host-session',
+        'session_mode': 'code_agent',
     })))
     response = await adapter.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{'text': 'write'}], field_meta={})))
     assert response.field_meta['ok'] is True
     start = next(u for u in conn.updates if u.sessionUpdate == 'tool_call' and u.toolCallId == 'writer')
     finish = next(u for u in conn.updates if u.sessionUpdate == 'tool_call_update' and
-                  u.toolCallId == 'writer' and isinstance(u.rawOutput, dict) and u.rawOutput.get('file_changes_version') == 2)
-    assert start.model_dump(by_alias=True)['_meta']['tool_name'] == 'write_file'
-    assert finish.rawOutput['task_id'] == start.field_meta['task_id']
-    assert finish.rawOutput['turn_id'] == start.field_meta['turn_id']
-    assert finish.rawOutput['session_id'] == 'host-session'
-    assert finish.rawOutput['file_changes'] == [{'path': 'own.txt', 'before_sha256': None, 'after_sha256': digest(b'own')}]
+                  u.toolCallId == 'writer' and isinstance(u.rawOutput, dict) and u.rawOutput.get('fileChangesVersion') == 2)
+    assert start.model_dump(by_alias=True)['_meta']['toolName'] == 'write_file'
+    assert finish.rawOutput['taskId'] == start.field_meta['taskId']
+    assert finish.rawOutput['turnId'] == start.field_meta['turnId']
+    assert finish.rawOutput['sessionId'] == session.sessionId
+    assert finish.rawOutput['fileChanges'] == [{'path': 'own.txt', 'beforeSha256': None, 'afterSha256': digest(b'own')}]
 
 
 @pytest.mark.asyncio
@@ -472,7 +480,7 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
     conn = Connection()
     adapter = BoxACPAgent(conn, config, Model(), [], 'system')
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-        'session_mode': 'code_agent', 'session_id': 'host-session',
+        'session_mode': 'code_agent',
     })))
     original_agent = adapter._sessions[session.sessionId].agent
     if tool_name == 'append_file':
@@ -493,11 +501,11 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
             and update.toolCallId == f'writer-{revision}'
             and isinstance(update.rawOutput, dict)
         ]
-        receipt = next(raw for raw in writes if raw.get('file_changes_version') == 2)
-        assert receipt['session_id'] == 'host-session'
-        assert receipt['task_id'] == f'task-{revision}'
-        assert receipt['turn_id'] == f'turn-{revision}'
-        assert receipt['file_changes'][0]['after_sha256'] == digest(target.read_bytes())
+        receipt = next(raw for raw in writes if raw.get('fileChangesVersion') == 2)
+        assert receipt['sessionId'] == session.sessionId
+        assert receipt['taskId'] == f'task-{revision}'
+        assert receipt['turnId'] == f'turn-{revision}'
+        assert receipt['fileChanges'][0]['afterSha256'] == digest(target.read_bytes())
         artifacts = [raw for raw in writes if raw.get('type') == 'artifact']
         if placement in {'intermediate', 'scope'}:
             assert receipt['type'] == 'intermediate_asset'
@@ -511,11 +519,11 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
             assert len(published) == 1
             artifact = published[0]
             assert artifact['placement'] == placement
-            assert artifact['rel_path'] == 'report.txt'
-            assert artifact['session_id'] == receipt['session_id']
-            assert artifact['task_id'] == receipt['task_id']
-            assert artifact['turn_id'] == receipt['turn_id']
-            assert artifact['sha256'] == receipt['file_changes'][0]['after_sha256']
+            assert artifact['relPath'] == 'report.txt'
+            assert artifact['sessionId'] == receipt['sessionId']
+            assert artifact['taskId'] == receipt['taskId']
+            assert artifact['turnId'] == receipt['turnId']
+            assert artifact['sha256'] == receipt['fileChanges'][0]['afterSha256']
 
 
 @pytest.mark.asyncio
@@ -832,7 +840,7 @@ async def test_acp_advertises_change_checkpoint_capability_and_scopes_turn_captu
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent', 'session_id': 'cp-session'},
     )))
-    assert session.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert session.field_meta['capabilities']['changeCheckpointVersions'] == [1]
 
     response = await adapter.prompt(**acp_params(SimpleNamespace(
         sessionId=session.sessionId,
@@ -1120,7 +1128,7 @@ async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_inval
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent', 'session_id': 'cap-session'},
     )))
-    assert created.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert created.field_meta['capabilities']['changeCheckpointVersions'] == [1]
 
     # Prompt with overlapping checkpoint_dir should warn with reason code and still succeed.
     prompt_res = await adapter.prompt(**acp_params(SimpleNamespace(
@@ -1141,7 +1149,7 @@ async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_inval
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent'},
     )))
-    assert resumed.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert resumed.field_meta['capabilities']['changeCheckpointVersions'] == [1]
     adapter2._sessions[created.sessionId].agent.session_log.close()
 
     adapter3 = BoxACPAgent(Connection(), config, Model(), [], 'system')
@@ -1150,7 +1158,7 @@ async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_inval
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent'},
     )))
-    assert loaded.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert loaded.field_meta['capabilities']['changeCheckpointVersions'] == [1]
     adapter3._sessions[created.sessionId].agent.session_log.close()
 
 

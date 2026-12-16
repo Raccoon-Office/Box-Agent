@@ -66,11 +66,11 @@ async def wire_session(tmp_path, host, llm=None, tools=(), *, include_memory_too
 
     try:
         initialized = await request("initialize", {"protocolVersion": 1, "_meta": {
-            "host_client_info": {"name": "office-desktop", "version": "1.1.9"}}})
-        assert initialized["result"]["_meta"]["desktop_memory"]["enabled"] is True
+            "hostClientInfo": {"name": "office-desktop", "version": "1.1.9"}}})
+        assert initialized["result"]["_meta"]["desktopMemory"]["enabled"] is True
         assert adapter._client_info.name == "office-desktop"
         opened = await request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
-                                               "_meta": {"session_id": "input-provenance"}})
+                                               "_meta": {}})
         session_id = opened["result"]["sessionId"]
         yield request, adapter._sessions[session_id], session_id
     finally:
@@ -171,14 +171,14 @@ async def test_acp_search_appends_a_tool_result_and_preserves_system_prefix(tmp_
 @pytest.mark.parametrize("kind", ["plain", "reference", "selection", "appshot", "file"])
 async def test_sdk_keeps_complete_original_words_separate_from_model_projection(tmp_path, host, kind):
     user = "以后生成 PPT，请默认使用 16:9。"
-    meta = {"turn_id": "input-turn", "input_context": {"schemaVersion": 1, "userRequest": user}}
+    meta = {"turnId": "input-turn", "inputContext": {"schemaVersion": 1, "userRequest": user}}
     prompt = [{"type": "text", "text": user}]
     if kind == "reference":
-        meta["input_context"]["referencedConversations"] = {"text": "REFERENCE_ONLY_CANARY"}
+        meta["inputContext"]["referencedConversations"] = {"text": "REFERENCE_ONLY_CANARY"}
     elif kind == "selection":
-        meta["selection_context"] = facts()["selection_context"]
+        meta["selectionContext"] = facts()["selection_context"]
     elif kind == "appshot":
-        meta["input_context"]["appshot"] = {"text": "APP_WINDOW_CANARY"}
+        meta["inputContext"]["appshot"] = {"text": "APP_WINDOW_CANARY"}
     elif kind == "file":
         path = tmp_path / "slides.txt"
         path.write_text("FILE_CONTENT_CANARY")
@@ -229,7 +229,7 @@ async def test_sdk_file_only_turn_hands_off_empty_raw_request_only_when_qualifie
             state.agent.set_goal("Synthetic attachment analysis")
         pending = asyncio.create_task(request("session/prompt", {"sessionId": session_id, "prompt": [{
             "type": "resource_link", "uri": path.as_uri(), "name": path.name, "mimeType": "text/csv"}],
-            "_meta": {"turn_id": "file-turn", "input_context": {"schemaVersion": 1, "userRequest": ""}}}))
+            "_meta": {"turnId": "file-turn", "inputContext": {"schemaVersion": 1, "userRequest": ""}}}))
         if mode == "cancelled":
             await asyncio.wait_for(started.wait(), 5)
             request.notify("session/cancel", {"sessionId": session_id})
@@ -337,7 +337,7 @@ async def test_sdk_file_only_tool_success_retains_operation_evidence_without_use
     async with wire_session(tmp_path, host, ReadThenAnswer(), [ReadTool(workspace_dir=tmp_path)]) as (request, state, session_id):
         response = await request("session/prompt", {"sessionId": session_id,
             "prompt": [{"type": "resource_link", "uri": path.as_uri(), "name": path.name}],
-            "_meta": {"turn_id": "file-read", "input_context": {"schemaVersion": 1, "userRequest": ""}}})
+            "_meta": {"turnId": "file-read", "inputContext": {"schemaVersion": 1, "userRequest": ""}}})
         assert response["result"]["_meta"]["completed"] is True
         await asyncio.gather(*tuple(state.memory_runtime.tasks))
         sent = [body for operation, body in host.calls if operation == "qa/evidence"]
@@ -393,7 +393,7 @@ async def test_sensitive_file_metadata_skips_qa_even_with_nonempty_user_text(tmp
         await request("session/prompt", {"sessionId": session_id,
             "prompt": [{"type": "text", "text": "Review this file"},
                        {"type": "resource_link", "uri": path.as_uri(), "name": name}],
-            "_meta": {"turn_id": "sensitive-file"}})
+            "_meta": {"turnId": "sensitive-file"}})
         await asyncio.gather(*tuple(state.memory_runtime.tasks))
         assert not [body for operation, body in host.calls if operation in {"qa", "qa/evidence"}]
 

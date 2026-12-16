@@ -40,7 +40,7 @@ async def read_line(reader: _ACPStdoutReader, timeout: float = 60) -> dict | Non
 
 async def main():
     parser = argparse.ArgumentParser(description="Test ACP streaming")
-    parser.add_argument("--mode", default=None, help="session_mode (e.g. data_analysis)")
+    parser.add_argument("--mode", default=None, help="sessionMode (e.g. data_analysis)")
     parser.add_argument("--prompt", default="你好，简单介绍一下你自己", help="prompt text")
     parser.add_argument("--timeout", type=int, default=120, help="max wait seconds for response")
     args = parser.parse_args()
@@ -74,6 +74,7 @@ async def run_session(args: argparse.Namespace, capture_dir: Path) -> None:
             "params": {
                 "clientInfo": {"name": "test-client", "version": "1.0"},
                 "protocolVersion": 1,
+                "clientCapabilities": {},
             },
         })
         resp = await read_line(reader, timeout=10)
@@ -81,9 +82,9 @@ async def run_session(args: argparse.Namespace, capture_dir: Path) -> None:
 
         # 2. New session
         print(f"[test] Creating session (mode={args.mode})...")
-        session_params = {"cwd": ".", "mcpServers": []}
+        session_params = {"cwd": str(Path.cwd()), "mcpServers": []}
         if args.mode:
-            session_params["_meta"] = {"session_mode": args.mode}
+            session_params["_meta"] = {"sessionMode": args.mode}
 
         await send(proc, {
             "jsonrpc": "2.0",

@@ -8,10 +8,13 @@ from types import SimpleNamespace
 
 from pydantic import BaseModel
 
+from box_agent.acp.wire_fields import _translate
+
 
 def acp_params(params):
     values = params.model_dump() if isinstance(params, BaseModel) else vars(params).copy()
-    meta = values.pop("field_meta", None) or {}
+    meta = dict(values.pop("field_meta", None) or {})
+    meta.pop("session_id", None)
     if "prompt" in values:
         # Old unit fixtures used bare text dictionaries / namespace blocks.
         # Public methods now receive schema-validated ContentBlocks from SDK.
@@ -25,4 +28,12 @@ def acp_params(params):
         "mcpServers": "mcp_servers", "clientCapabilities": "client_capabilities",
         "clientInfo": "client_info",
     }
-    return {names.get(key, key): value for key, value in values.items()} | meta
+    return {names.get(key, key): value for key, value in values.items()} | _translate(meta, "request", encode=True)
+
+
+async def resume_created_session(host, handle, **params):
+    """Resume a saved handle and expose it alongside the returned binding metadata."""
+    from acp.schema import NewSessionResponse
+
+    response = await host.resume_session(session_id=handle, **params)
+    return NewSessionResponse(session_id=handle, **response.model_dump(exclude_none=True))

@@ -50,7 +50,7 @@ class RecordingLLM:
     async def generate_stream(self, *, messages, **kwargs):
         self.requests.append(deepcopy(messages))
         if self.log is not None:
-            durable = self.log.path.read_text()
+            durable = self.log.path.read_text(encoding="utf-8")
             for block in image_blocks(messages):
                 assert block["data"] not in durable
                 assert block["sha256"] in durable

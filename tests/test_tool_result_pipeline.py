@@ -245,7 +245,7 @@ async def test_native_protocol_metadata_stays_internal_on_all_artifact_channels(
         workspace_dir=str(tmp_path), session_id="host", task_id="task", turn_id="turn",
     )
     assert raw["type"] == "intermediate_asset"
-    assert raw["session_id"] == "host"
+    assert raw["sessionId"] == "host"
 
 
 @pytest.mark.parametrize("relative", [".foo", ".notes.md", "data.artifact.json"])
