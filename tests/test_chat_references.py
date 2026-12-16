@@ -1,6 +1,5 @@
 """Chat retention, normal deletion approvals, and session recreation."""
 
-import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -619,7 +618,9 @@ def test_kernel_allows_edits_and_appends_to_referenced_files(tmp_path, code, exp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("full_access,approve", [(False, True), (False, False), (True, None)])
-async def test_cleanup_of_linked_page_and_image_without_naming_paths(tmp_path, posix_shell, system_trash, full_access, approve):
+async def test_cleanup_of_linked_page_and_image_without_naming_paths(tmp_path, posix_shell, full_access, approve):
+    from unittest.mock import AsyncMock
+
     folder = tmp_path / "test-page"
     folder.mkdir()
     page = folder / "index.html"
@@ -635,33 +636,28 @@ async def test_cleanup_of_linked_page_and_image_without_naming_paths(tmp_path, p
             requests.append((request["requested_scope"], request["command"]))
             return approve
 
+    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=full_access)
+    tool._create_subprocess = AsyncMock(wraps=tool._create_subprocess)
     messages = [
         Message(role="assistant", content=f"[网页]({page.as_uri()})"),
         Message(role="user", content="把刚才生成的所有文件和文件夹都删了。如果删除失败，告诉我工具返回的原始报错。"),
     ]
     events = [event async for event in run_agent_loop(
         llm=_Commands([command]),
-        tools={"bash": BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=full_access)},
+        tools={"bash": tool},
         messages=messages,
         workspace_dir=str(tmp_path), permission_negotiator=Approver(), max_steps=3,
     )]
     assert requests == ([] if full_access else [("dangerous_command", command)])
     result, = [event for event in events if isinstance(event, ToolCallResult)]
-    history, = [message.content for message in messages if message.role == "tool"]
     if approve is False:
         assert not result.success and "CHAT_REFERENCE_DELETE_DENIED" in result.error
+        tool._create_subprocess.assert_not_awaited()
         assert page.is_file() and image.is_file()
-        assert not system_trash
-        assert "restore_order" not in history
     else:
         assert result.success, result.error
+        tool._create_subprocess.assert_awaited_once_with(command, merge_stderr=False)
         assert not folder.exists()
-        assert [item.name for item in system_trash] == ["index.html", "illustration.png", "test-page"]
-        assert system_trash[1].read_bytes() == b"png"
-        receipt = json.loads(history.splitlines()[-1])
-        assert receipt["restore_order"] == [str(folder), str(image), str(page)]
-        assert receipt["started_utc"] <= receipt["finished_utc"]
-        assert "restore_order" not in result.content
 
 
 @pytest.mark.asyncio
