@@ -26,18 +26,19 @@ def pick_record(row):
 OBSERVATION_FIELDS = ('memory_type', 'scenario', 'content', 'rationale')
 
 
-def model_view(data: ConsolidationInput) -> tuple[ConsolidationInput, dict[str, dict]]:
+def model_view(data: ConsolidationInput) -> tuple[ConsolidationInput, dict[str, dict], dict[str, dict]]:
     previous = {f'O{i}': row for i, row in enumerate(data['related_observations'], 1)}
+    facts_by_ref = {f'F{i}': fact for i, fact in enumerate(data['new_facts'], 1)}
     payload: ConsolidationInput = {
-        'new_facts': [{'source_qa_id': fact['source_qa_id'], 'content': fact['content'],
+        'new_facts': [{'fact_ref': ref, 'source_qa_id': fact['source_qa_id'], 'content': fact['content'],
                        'entities': fact['entities'], 'evidence_ids': fact_evidence_steps(fact)}
-                      for fact in data['new_facts']],
+                      for ref, fact in facts_by_ref.items()],
         'related_observations': [
             {'observation_id': alias, **{key: row[key] for key in OBSERVATION_FIELDS}}
             for alias, row in previous.items()
         ],
     }
-    return payload, previous
+    return payload, previous, facts_by_ref
 
 
 class ObservationConsolidator:
@@ -45,7 +46,9 @@ class ObservationConsolidator:
         self.records, self.model, self.store = records, model, store
 
     @staticmethod
-    def operations(batch_id, proposal, previous, new_facts):
+    def operations(
+        batch_id: str, proposal: dict, previous: dict[str, dict], facts_by_ref: dict[str, dict],
+    ) -> list[dict]:
         if not isinstance(proposal, dict) or set(proposal) != {'observations', 'reason'}:
             raise EvidenceRejected('invalid_observation_response')
         rows, reason = proposal['observations'], proposal['reason']
@@ -55,13 +58,17 @@ class ObservationConsolidator:
             raise EvidenceRejected('unsafe_observation_content')
 
         operations, retained = [], set()
-        new_ids = [f['fact_id'] for f in new_facts]
         for index, row in enumerate(rows):
-            if not isinstance(row, dict) or set(row) != {'observation_id', *OBSERVATION_FIELDS}:
+            if not isinstance(row, dict) or set(row) != {'observation_id', 'fact_refs', *OBSERVATION_FIELDS}:
                 raise EvidenceRejected('invalid_observation_schema')
             alias = row['observation_id']
             if alias is not None and (not isinstance(alias, str) or alias not in previous or alias in retained):
                 raise EvidenceRejected('invalid_observation_targets')
+            row = row.copy()
+            refs = row.pop('fact_refs')
+            if (not isinstance(refs, list) or (alias is None and not refs)
+                    or any(not isinstance(ref, str) or ref not in facts_by_ref for ref in refs)):
+                raise EvidenceRejected('invalid_observation_fact_refs')
             if row['memory_type'] != 'operation_experience':
                 raise EvidenceRejected('invalid_observation_memory_type')
             for field in ('scenario', 'content', 'rationale'):
@@ -69,13 +76,16 @@ class ObservationConsolidator:
                     raise EvidenceRejected('invalid_observation_' + field)
 
             old = previous.get(alias)
+            old_ids = old['fact_ids'] if old else []
+            referenced_ids = [facts_by_ref[ref]['fact_id'] for ref in refs]
+            sources = list(dict.fromkeys([*old_ids, *referenced_ids]))
             if old is not None:
                 retained.add(alias)
-                if all(row[k] == old[k] for k in OBSERVATION_FIELDS):
+                if sources == old_ids and all(row[k] == old[k] for k in OBSERVATION_FIELDS):
                     continue
-            sources = list(dict.fromkeys([*(old['fact_ids'] if old else []), *new_ids]))
             oid = old['observation_id'] if old else 'O-' + digest(batch_id, index, row)
-            record = {**row, 'observation_id': oid, 'fact_ids': sources, 'entities': new_facts[0]['entities'],
+            entities = old['entities'] if old else facts_by_ref[refs[0]]['entities']
+            record = {**row, 'observation_id': oid, 'fact_ids': sources, 'entities': entities,
                       'status': 'active', 'status_reason': None, 'superseded_by': None}
             operations.append({'operation': 'update' if old else 'create', 'reason': reason,
                                'expected_revision': old['revision'] if old else 0, 'record': record})
@@ -117,7 +127,9 @@ class ObservationConsolidator:
                         if not usable or (owner and not owner.revision):
                             continue
                         related = eligible_observations(doc, owner, barriers)
-                        payload, previous = model_view({"new_facts": usable, "related_observations": related})
+                        payload, previous, facts_by_ref = model_view({
+                            "new_facts": usable, "related_observations": related,
+                        })
                         batch_id = digest(owner, [f["fact_id"] for f in batch])
                         signature = digest(payload, [f["fact_id"] for f in usable],
                                            [(r["observation_id"], r["revision"]) for r in related])
@@ -125,7 +137,7 @@ class ObservationConsolidator:
                         if entry is None or entry["input"] != signature:
                             proposal = await self.model.ask(OPERATION_CONSOLIDATION_PROMPT, payload,
                                                             call_kind="experience_consolidate")
-                            ops = self.operations(batch_id, proposal, previous, usable)
+                            ops = self.operations(batch_id, proposal, previous, facts_by_ref)
                             entry = {"input": signature, "operations": ops}
                             async with checkpoint:
                                 cached[batch_id] = entry

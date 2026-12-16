@@ -41,7 +41,7 @@ class LearningProvider(CapturingProvider):
             self.learning.append(call_kind)
             value = {"observations": [{"observation_id": None, "memory_type": "operation_experience",
                                        "scenario": "选择 Skill 时，", "content": "先核对已安装的名称。",
-                                       "rationale": "read failed"}], "reason": "one failed step"}
+                                       "rationale": "read failed", "fact_refs": ["F1"]}], "reason": "one failed step"}
         else:
             value = {"continue": False}
         return LLMResponse(content=json.dumps(value), finish_reason="stop")

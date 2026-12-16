@@ -3,6 +3,8 @@
 import asyncio
 import json
 
+import pytest
+
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.schema import LLMResponse
 from box_agent.session_context import HostBindings, SessionContext, SessionOptions
@@ -37,8 +39,11 @@ class QueueModel:
         else:
             self.consolidations.append(payload)
             new = payload["new_facts"][0]["content"]
-            rows = [*payload["related_observations"], {"observation_id": None, "scenario": "当出错时，",
-                    "content": new, "memory_type": "operation_experience", "rationale": "fixture"}]
+            rows = [{**row, "fact_refs": []} for row in payload["related_observations"]]
+            rows.append({"observation_id": None, "scenario": "当出错时，", "content": new,
+                         "memory_type": "operation_experience", "rationale": "fixture", "fact_refs": ["F1"]})
+            if new == "invalid-ref":
+                rows[-1]["fact_refs"] = ["F2"]
             result = {"observations": rows, "reason": "closed QA"}
         return LLMResponse(content=json.dumps(result), finish_reason="stop")
 
@@ -99,14 +104,20 @@ async def test_same_user_sessions_are_fifo_and_other_user_can_finish_while_head_
             log.close()
 
 
-async def test_restart_enqueues_missing_closures_skips_remote_history_and_advances_after_three_failures(tmp_path):
+@pytest.mark.parametrize(("failure", "error", "extractions", "consolidations"), [
+    ("invalid", "invalid_model_json", 3, 0),
+    ("invalid-ref", "invalid_observation_fact_refs", 1, 3),
+])
+async def test_restart_enqueues_missing_closures_skips_remote_history_and_advances_after_three_failures(
+    tmp_path, failure, error, extractions, consolidations,
+):
     log = SessionLog.create(tmp_path / "logs", session_id="recover", cwd=tmp_path)
     first = runtime_at(tmp_path)
     await first.start(QueueModel(), log)
     await first.aclose()
     await first.drain()
     # Simulate a process which flushed turn/end but died before cursor advancement.
-    for turn, name, backend in [(1, "historical", "memsense"), (2, "invalid", "local-json"),
+    for turn, name, backend in [(1, "historical", "memsense"), (2, failure, "local-json"),
                                 (3, None, "local-json"), (4, "next", "local-json")]:
         close_qa(log, turn, name, first.scope, backend=backend)
     log.close()
@@ -118,12 +129,13 @@ async def test_restart_enqueues_missing_closures_skips_remote_history_and_advanc
             await rt.drain()
             jobs = rt.store.jobs()
             assert [(j["state"], j["attempts"]) for j in jobs] == [("failed", 3), ("completed", 1), ("completed", 1)]
-            assert jobs[0]["error"] == "invalid_model_json"
+            assert jobs[0]["error"] == error
             assert jobs[1]["progress"]["fact_ids"] == []
             assert len(rt.records.load(None)["facts"]) == 1
         finally:
             await rt.aclose()
-    assert model.extracted == ["invalid", "invalid", "invalid", "next"]
+    assert model.extracted == [failure] * extractions + ["next"]
+    assert [p["new_facts"][0]["content"] for p in model.consolidations] == [failure] * consolidations + ["next"]
 
 
 async def test_prepared_write_resumes_before_next_qa_and_correction_reads_local_facts(tmp_path, monkeypatch):
