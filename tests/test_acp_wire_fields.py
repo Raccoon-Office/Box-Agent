@@ -105,6 +105,32 @@ async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_pe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_restored_device_expert_excludes_team_without_losing_session(tmp_path, reopen):
+    host = adapter(tmp_path, CaptureLLM())
+    host._conn.ext_method = AsyncMock()
+    device = {"version": 1}
+    try:
+        created = await host.new_session(str(tmp_path), [], device=device, deviceExpert={"id": "local"})
+        sid = created.session_id
+        original = host._sessions[sid]
+        if reopen:
+            await host.aclose()
+            host = adapter(tmp_path, CaptureLLM())
+            host._conn.ext_method = AsyncMock()
+        team = {"id": "team", "name": "Team", "leader": {"id": "lead", "name": "Lead"}}
+        with pytest.raises(RequestError, match="INVALID_DEVICE_EXPERT"):
+            await host.resume_session(str(tmp_path), sid, device=device, expertTeam=team)
+        if not reopen:
+            assert host._sessions[sid] is original
+        restored = await host.resume_session(str(tmp_path), sid, device=device,
+                                             deviceExpert={"id": "local"}, expertTeam=None)
+        assert restored.field_meta["deviceExpert"] == {"id": "local"}
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_device_tool_requirements_match_enabled_session_tools(tmp_path):
     host = adapter(tmp_path, CaptureLLM())
     host._conn.ext_method = AsyncMock()

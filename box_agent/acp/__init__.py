@@ -2655,7 +2655,8 @@ class BoxACPAgent:
             if (not isinstance(device_expert, dict) or set(device_expert) != {"id"}
                     or not isinstance(device_expert["id"], str)
                     or not device_expert["id"].strip() or len(device_expert["id"]) > 200
-                    or not device_enabled or "expert" in meta or "expert_team" in meta):
+                    or not device_enabled or meta.get("expert") is not None
+                    or meta.get("expert_team") is not None):
                 raise RequestError(-32602, "INVALID_DEVICE_EXPERT")
         previous = self._sessions.get(session_id)
         llm_binding = (_normalize_llm_binding(meta)
@@ -3142,9 +3143,16 @@ class BoxACPAgent:
         if device_enabled:
             from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
 
-        def preflight_expert_dependencies(session_log: SessionLog | None):
+        def preflight_expert_dependencies(session_log: SessionLog | None) -> str | None:
+            # Check a saved device selection before retiring an existing session.
+            if load_existing and session_log is not None:
+                selections = list(session_log.events_of_type("device/expert-selection"))
+                if selections:
+                    if expert_context is not None:
+                        raise RequestError(-32602, "INVALID_DEVICE_EXPERT")
+                    return selections[-1]["data"].get("id")
             if expert_context is None:
-                return
+                return None
             expert_tools = set(TOOL_NAMES.values()) if device_enabled else set()
             if not utility:
                 expert_tools.update(tool.name for tool in [*self._base_tools, *tools])
@@ -3190,6 +3198,7 @@ class BoxACPAgent:
                 raise RequestError(-32602, "Expert dependencies are not ready", {
                     "code": exc.code, "dependencies": exc.dependencies,
                 }) from None
+            return None
 
         # Existing logs pin connector mode. Preflight before retiring their live
         # session; cold sessions use the real opened log below, including resume.
@@ -3198,7 +3207,7 @@ class BoxACPAgent:
         expert_preflight_complete = expert_context is not None and bound_state is not None
         if expert_preflight_complete:
             connector_discovery = prepare_connector_discovery(bound_state.agent.session_log, new_session=False)
-            await asyncio.to_thread(preflight_expert_dependencies, bound_state.agent.session_log)
+            saved_expert_id = await asyncio.to_thread(preflight_expert_dependencies, bound_state.agent.session_log)
 
         recovery_storage = not load_existing and meta.get("recoverSessionStorage") is True
         recovery_prompt = _RECOVERY_PROMPT if recovery_storage or _RECOVERY_SESSION_ID.fullmatch(upstream_session_id) else None
@@ -3288,7 +3297,7 @@ class BoxACPAgent:
         try:
             if not expert_preflight_complete:
                 connector_discovery = prepare_connector_discovery(session_log, new_session=not resumed)
-                await asyncio.to_thread(preflight_expert_dependencies, session_log)
+                saved_expert_id = await asyncio.to_thread(preflight_expert_dependencies, session_log)
             state = await SessionState.open(
                 config=self._config,
                 runtime=self._plugin_runtime,
@@ -3366,18 +3375,15 @@ class BoxACPAgent:
                     tool_version=state.agent.tool_interface_version,
                 )
             agent = state.agent
-            selections = list(agent.session_log.events_of_type("device/expert-selection")) if agent.session_log else []
-            selected_id = selections[-1]["data"].get("id") if selections else None
             if device_expert is not None:
-                if selected_id is not None and selected_id != device_expert["id"]:
+                if saved_expert_id is not None and saved_expert_id != device_expert["id"]:
                     raise RequestError(-32602, "DEVICE_EXPERT_MISMATCH")
-                selected_id = device_expert["id"]
-                if not selections and agent.session_log is not None:
+                if saved_expert_id is None and agent.session_log is not None:
                     def save_selection():
-                        agent.session_log.append("device/expert-selection", {"id": selected_id}, ignorable=True)
+                        agent.session_log.append("device/expert-selection", {"id": device_expert["id"]}, ignorable=True)
                         agent.session_log.flush()
                     await run_session_write(agent.session_log, save_selection)
-            state.device_expert_id = selected_id
+            state.device_expert_id = device_expert["id"] if device_expert is not None else saved_expert_id
             sessions = list(agent.session_log.events_of_type("device/expert-session")) if agent.session_log else []
             if sessions:
                 state.device_expert_session_id = sessions[-1]["data"].get("sessionId")
