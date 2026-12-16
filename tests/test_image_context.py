@@ -123,6 +123,15 @@ def test_nested_yaml_image_settings_and_defaults(tmp_path):
     assert ImageContextConfig().model_dump() == {"keep_rounds": None, "max_encoded_bytes": None}
 
 
+@pytest.mark.parametrize("llm", [RecordingLLM(), SizedLLM(30_000_000)])
+def test_latest_fifty_images_are_kept_when_adapter_does_not_count_images(llm):
+    pictures = [image_block((index, 0, 0)) for index in range(52)]
+    messages = [Message(role="user", content=pictures)]
+    projection = ImageContext().prepare(messages, llm=llm)
+    assert image_blocks(projection.messages) == pictures[-50:]
+    assert image_blocks(messages) == pictures
+
+
 @pytest.mark.parametrize("kind", ["async_method", "returned_coroutine", "non_mapping"])
 def test_optional_preflight_cannot_put_awaitables_or_mocks_in_session_metadata(kind):
     async def metrics():

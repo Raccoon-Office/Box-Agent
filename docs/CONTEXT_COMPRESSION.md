@@ -66,11 +66,16 @@ the runtime replaces affected messages with their remaining images and an
 omission notice. A smaller summary-model budget can exclude pixels from that
 summary alone. Session traces and provider debug logs redact the raw pixels.
 
-When the provider reports an image count limit before producing output, the
-runtime rebuilds the current request and retries it once, removing the oldest
-images first. Main requests use the observed limit for the rest of the run.
-Summary requests retry using the limit reported by their own provider. Tool
-results, text history and archived images remain available.
+Main and summary requests each send at most 50 images, including uploads,
+historical screenshots and video frames. The runtime omits the oldest images
+first and preserves text, tool results and archived originals. Omissions made
+for a summary do not change conversation history.
+
+If a provider rejects a request before producing output and reports a lower
+limit, the runtime checks the sent image count even when the gateway reports
+only the limit. It retries once with fewer images if the request exceeded
+that limit. Main requests use the lower limit for the rest of the run.
+Summary requests track their provider's limit separately.
 
 Provider usage includes image input. The assistant message retains a numeric
 request-only estimate for usage recorded without a request snapshot. Snapshots
