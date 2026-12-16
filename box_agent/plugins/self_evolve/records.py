@@ -60,16 +60,19 @@ def eligible_observations(document: dict, owner: SkillVersion | None, barriers: 
     return rows
 
 
-def top_observations(document: dict, owner: SkillVersion, barriers: set) -> list[dict]:
-    def fragments(row):
-        steps = set()
+def ranked_observations(document: dict, owner: SkillVersion, barriers: set) -> list[dict]:
+    """Combine support for identical advice without changing the underlying histories."""
+    rows = {}
+    evidence = {}
+    for row in eligible_observations(document, owner, barriers):
+        text = (row["scenario"] + row["content"]).strip()
+        rows.setdefault(text, row)  # Eligible rows are ordered by observation ID.
+        steps = evidence.setdefault(text, set())
         for fid in row["fact_ids"]:
             fact = document["facts"][fid]
             steps.update((fact["source_qa_id"], step) for step in fact_evidence_steps(fact))
-        return len(steps)
-
-    rows = eligible_observations(document, owner, barriers)
-    return sorted(rows, key=lambda row: (-fragments(row), row["observation_id"]))[:20]
+    ranked = sorted(rows, key=lambda text: (-len(evidence[text]), rows[text]["observation_id"]))
+    return [rows[text] for text in ranked]
 
 
 def apply_operations(document: dict, operations: list[dict]) -> bool:

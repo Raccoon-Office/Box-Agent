@@ -214,20 +214,52 @@ async def test_switching_off_does_not_cancel_or_wait_for_queued_learning(tmp_pat
         await app.aclose()
 
 
-async def test_consecutive_learning_turns_wait_until_close_to_publish_again(tmp_path):
+async def test_read_only_session_limits_legacy_experience_without_rewriting_it(tmp_path):
+    loader = loader_at(tmp_path / "skills")
+    app = create_runtime()
+    try:
+        session, runtime = await open_session(app, config_at(tmp_path, learn=False), loader, LearningProvider())
+        path = seed_experience(runtime, loader.get_skill("demo"))
+        legacy = path.read_text().replace("PUBLISHED", "x" * 101 + "".join(
+            f"\n- advice-{i:02d}" for i in range(20)
+        ))
+        path.write_text(legacy)
+        result = await session.agent.tools["get_skill"].execute("demo")
+        assert result.success and "METHOD_BODY" in result.content
+        assert result.content.count("advice-") == 10 and "x" * 101 not in result.content
+        assert "advice-09" in result.content and "advice-10" not in result.content
+        assert path.read_text() == legacy
+    finally:
+        await app.aclose()
+
+
+async def test_learning_publishes_to_open_sessions_across_models_before_close(tmp_path):
     loader = loader_at(tmp_path / "skills")
     llm, app = LearningProvider(), create_runtime()
     try:
         session, runtime = await open_session(app, config_at(tmp_path), loader, llm)
         path = seed_experience(runtime, loader.get_skill("demo"))
+        other_model = LearningProvider()
+        other_model.model = "another-model"
+        reader, other = await open_session(app, config_at(tmp_path, learn=False), loader, other_model)
+        assert other.directory == runtime.directory
+        tool = reader.agent.tools["get_skill"]
+        assert "PUBLISHED" in (await tool.execute("demo")).content
         _ = [e async for e in run_qa(session, "Learn from an error.", use_experience=False)]
-        await runtime.drain()
+        await asyncio.wait_for(runtime.drain(), 3)
+        advice = "先核对已安装的名称。"
+        assert advice in path.read_text() and "PENDING" not in path.read_text()
+        assert advice in (await tool.execute("demo")).content
+        assert not other_model.learning
+        session.agent.skill_runtime.select(["demo"])
         _ = [e async for e in run_qa(session, "Continue learning.", use_experience=True)]
-        assert "PENDING" in path.read_text()
-        assert "PENDING" in session.skill_loader.get_skill("demo").content
+        assert advice in session.skill_loader.get_skill("demo").content
+        assert any(advice in m.content for m in llm.requests[-1] if m.source == "runtime")
+        assert llm.learning == ["experience_extract", "experience_consolidate"]
+        await reader.aclose()
         await session.aclose()
         await asyncio.wait_for(runtime.drain(), 3)
-        assert "先核对已安装的名称。" in path.read_text()
+        assert advice in path.read_text()
     finally:
         await app.aclose()
 

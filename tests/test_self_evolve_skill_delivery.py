@@ -1,6 +1,5 @@
 """Native Skill reads from user documents, publication and lifecycle regressions."""
 
-import asyncio
 from hashlib import sha256
 import json
 
@@ -11,7 +10,7 @@ from box_agent.events import DoneEvent, StopReason
 from box_agent.plugins.self_evolve import create_runtime
 from box_agent.plugins.self_evolve.config import SelfEvolveConfig
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
-from box_agent.plugins.self_evolve.skill_documents import BEGIN, END, body_revision, source_parts
+from box_agent.plugins.self_evolve.skill_documents import BEGIN, END, body_revision, render_document, source_parts
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.session_context import HostBindings, SessionContext, SessionOptions
 from box_agent.session_log import SessionLog
@@ -72,12 +71,13 @@ async def test_closed_qa_publishes_local_document_read_by_native_tool_and_restor
     loader = loader_at(tmp_path / "skills")
     source = loader.get_skill("demo").skill_path
     original = source.read_bytes()
-    config = config_at(tmp_path, skill_sync_interval_seconds=.05)
+    config = config_at(tmp_path)
     llm, app = LearningProvider(), create_runtime()
     log = SessionLog.create(tmp_path / "sessions", session_id="learning", cwd=tmp_path)
     host_tool = GetSkillTool(loader)
+    notifications = []
     host = HostBindings(llm_client=llm, system_prompt="Use the Skill.", skill_loader=loader,
-                        tools=[host_tool], session_log=log)
+                        tools=[host_tool], session_log=log, diagnostics=lambda event, data: notifications.append(event))
     options = SessionOptions(workspace_dir=tmp_path)
     try:
         session = await AgentSession.open(config=config, runtime=app, options=options, host=host)
@@ -97,10 +97,8 @@ async def test_closed_qa_publishes_local_document_read_by_native_tool_and_restor
         assert history[0]["fact_ids"] == [f["fact_id"]]
 
         path = experience.documents.path(loader.get_skill("demo"), version)
-        async def published():
-            while not path.is_file():
-                await asyncio.sleep(.01)
-        await asyncio.wait_for(published(), 3)
+        assert path.is_file()
+        assert notifications.index("self_evolve.skills_updated") < notifications.index("self_evolve.qa_completed")
         assert source.read_bytes() == original
         assert path.read_text().count("先核对已安装的名称。") == 1
         assert host_tool.skill_loader is loader
@@ -123,7 +121,24 @@ async def test_closed_qa_publishes_local_document_read_by_native_tool_and_restor
         log.close()
 
 
-async def test_top20_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp_path):
+def test_published_block_skips_duplicates_and_long_items_without_cutting_instructions():
+    def row(content):
+        return {"scenario": "在读取时，", "content": content}
+
+    full = [row(str(i) + "字" * 94) for i in range(7)]
+    rows = [row("长" * 96), full[0], *full, row("短提示")]
+    original = "---\nname: demo\n---\nMETHOD_BODY"
+    text = render_document("", original, rows).decode()
+    block = text[len(original):]
+    assert 700 < len(block) <= 800
+    assert block.count("在读取时，0") == 1
+    assert "长" not in block and "在读取时，6" not in block
+    assert "短提示" in block and block.endswith(END + "\n")
+    assert all(len(line[2:]) <= 100 for line in block.splitlines() if line.startswith("- "))
+    assert source_parts(text)[1] == "METHOD_BODY"
+
+
+async def test_top10_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp_path):
     loader = loader_at(tmp_path / "skills")
     config = config_at(tmp_path)
     ctx = SessionContext(config, SessionOptions(workspace_dir=tmp_path), HostBindings())
@@ -139,25 +154,30 @@ async def test_top20_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp
         facts = [*same_step, other]
         ops = []
         for i in range(21):
-            sources = facts if i == 20 else same_step if i == 19 else [facts[0]]
-            rec = observation(f"o{i:02d}", sources, f"advice-{i:02d}.")
+            # Two separate records support the same advice across different QAs.
+            sources = [other] if i == 20 else same_step if i == 9 else [facts[0]]
+            advice = 20 if i == 19 else i
+            rec = observation(f"o{i:02d}", sources, f"advice-{advice:02d}.")
             ops.append({"record": rec, "expected_revision": 0, "reason": "seed"})
         async with runtime.store.user_lock():
             runtime.records.commit("demo", facts, ops, runtime.store)
         assert await runtime.sync_skills() == 1
         path = runtime.documents.path(skill, ver)
         text = path.read_text()
-        assert text.count("advice-") == 20
+        assert text.count("advice-") == 10
+        assert text.count("advice-20.") == 1
         assert text.index("advice-20.") < text.index("advice-00.")
-        assert "advice-19." not in text
+        assert "advice-09." not in text
         mtime = path.stat().st_mtime_ns
         doc = runtime.records.load("demo")
-        doc["observations"]["o19"][-1]["content"] += " off-page edit"
+        doc["observations"]["o09"][-1]["content"] += " off-page edit"
         runtime.records.save(doc)
         assert await runtime.sync_skills() == 0 and path.stat().st_mtime_ns == mtime
         await runtime.disable("o00", "withdrawn", identity="disable")
-        assert "advice-19." in path.read_text() and "advice-00." not in path.read_text()
+        assert "advice-09." in path.read_text() and "advice-00." not in path.read_text()
         await runtime.invalidate(["f0"], "incorrect", identity="invalid")
+        assert path.read_text().count("advice-") == 1 and "advice-20." in path.read_text()
+        await runtime.invalidate(["other"], "incorrect", identity="invalid-other")
         assert BEGIN not in path.read_text() and END not in path.read_text()
         assert len(runtime.records.load("demo")["observations"]) == 21
     finally:
@@ -225,16 +245,20 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         selected, = native.materialize_selected_messages([])
         assert selected[1].count("ALICE_ONLY") == 1
         monkeypatch.undo()
+
+        # Check version isolation while the old advice is still active.
+        origin.write_text(source_text + "New method.\n")
+        upgraded = await reader.execute("demo")
+        assert upgraded.raw_output["skill_reference"]["base_revision"] != version and "New method." in upgraded.content
+        assert "ALICE_ONLY" not in upgraded.content
+        origin.write_text(source_text)
+        assert "ALICE_ONLY" in (await reader.execute("demo")).content
+
         await experience.disable("o", "withdrawn", identity="one")
         assert not (await reader.execute("demo", offset=meta["next_offset"], revision=meta["revision"])).success
         fresh = await reader.execute("demo")
         assert "ALICE_ONLY" not in fresh.content and "Author note." in fresh.content
         assert fresh.raw_output["skill_reference"]["base_revision"] == version
-
-        origin.write_text(source_text + "New method.\n")
-        upgraded = await reader.execute("demo")
-        assert upgraded.raw_output["skill_reference"]["base_revision"] != version and "New method." in upgraded.content
-        assert "ALICE_ONLY" not in upgraded.content
     finally:
         await app.aclose()
 

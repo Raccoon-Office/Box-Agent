@@ -157,7 +157,13 @@ async def test_learning_faults_leave_the_foreground_available(tmp_path, monkeypa
         else:
             first, second = runtime.store.jobs()
             assert first["state"] == ("completed" if failure == "sync" else "failed")
-            if failure != "sync":
+            if failure == "sync":
+                assert first["attempts"] == 1
+                assert provider.learning == ["experience_extract", "experience_consolidate"]
+                monkeypatch.undo()
+                assert await runtime.sync_skills() == 1
+                assert "先核对已安装的名称。" in (await session.agent.tools["get_skill"].execute("demo")).content
+            else:
                 assert first["attempts"] == 3
             assert second["state"] == "completed"
     finally:

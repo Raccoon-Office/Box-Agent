@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from copy import copy
 from dataclasses import replace
 from hashlib import sha256
@@ -16,11 +17,16 @@ from box_agent.tools.skill_catalog_tool import ListSkillsTool
 from box_agent.tools.skill_tool import GetSkillTool
 
 from .attribution import SkillVersion
-from .records import atomic_write, file_key, top_observations
+from .records import atomic_write, file_key, ranked_observations
 
 BEGIN = "<!-- box-agent:self-evolve:begin -->"
 END = "<!-- box-agent:self-evolve:end -->"
 NOTICE = "以下经验来自以往操作，请结合当前任务和已有的工具反馈，判断哪些做法可以沿用。"
+BLOCK_HEADER = "\n\n" + BEGIN + "\n## 操作经验\n\n" + NOTICE + "\n\n"
+BLOCK_FOOTER = END + "\n"
+MAX_ITEMS = 10
+MAX_ITEM_CHARS = 100
+MAX_BLOCK_CHARS = 800
 
 
 def markdown_parts(text: str) -> tuple[str, str]:
@@ -44,15 +50,38 @@ def body_revision(body: str) -> str:
     return sha256(body.strip().encode()).hexdigest()
 
 
+def _experience_block(items: Iterable[str]) -> str:
+    remaining = MAX_BLOCK_CHARS - len(BLOCK_HEADER) - len(BLOCK_FOOTER)
+    selected = []
+    for item in items:
+        item = item.strip().replace(BEGIN, "&lt;" + BEGIN[1:]).replace(END, "&lt;" + END[1:])
+        # Never cut a condition, parameter or negation to fit the available space.
+        if not item or len(item) > MAX_ITEM_CHARS or len(item.splitlines()) > 1:
+            continue
+        line = f"- {item}\n"
+        if len(line) > remaining or line in selected:
+            continue
+        selected.append(line)
+        remaining -= len(line)
+        if len(selected) == MAX_ITEMS:
+            break
+    if not selected:
+        return ""
+    return BLOCK_HEADER + "".join(selected) + BLOCK_FOOTER
+
+
 def render_document(head: str, body: str, rows: list[dict]) -> bytes:
-    text = head + body
-    if rows:
-        items = []
-        for row in rows:
-            item = (row["scenario"] + row["content"]).replace(BEGIN, "&lt;" + BEGIN[1:])
-            items.append("- " + item.replace(END, "&lt;" + END[1:]))
-        text += "\n\n" + BEGIN + "\n## 操作经验\n\n" + NOTICE + "\n\n" + "\n".join(items) + "\n" + END + "\n"
-    return text.encode()
+    block = _experience_block(row["scenario"] + row["content"] for row in rows)
+    return (head + body + block).encode()
+
+
+def _bounded_body(body: str) -> str:
+    # Read-only sessions can still encounter copies published with the old limits.
+    original, marker, block = body.rstrip().rpartition(BLOCK_HEADER)
+    if not marker or not block.endswith(END):
+        return body
+    items = block.removesuffix(END).removeprefix("- ").split("\n- ")
+    return original + _experience_block(items)
 
 
 class SkillDocuments:
@@ -63,12 +92,16 @@ class SkillDocuments:
         origin = sha256(str(skill.skill_path.resolve()).encode()).hexdigest()
         return self.root / file_key(skill.name) / origin / version / "SKILL.md"
 
-    def sync(self, loader, records, store) -> int:
-        """Reconcile each Skill separately, including copies from other installations."""
-        copies = {}
-        for path in self.root.glob("*/*/*/SKILL.md"):
-            copies.setdefault(path.parents[2].name, set()).add(path)
-        paths = {p.stem: p for p in records.paths() if p.parent.name == "skills"}
+    def sync(self, loader, records, store, skills: set[str] | None = None) -> int:
+        """Publish changed Skills after a QA, or reconcile all copies on a lifecycle sweep."""
+        if skills is None:
+            paths = {p.stem: p for p in records.paths() if p.parent.name == "skills"}
+            copies = {}
+            for path in self.root.glob("*/*/*/SKILL.md"):
+                copies.setdefault(path.parents[2].name, set()).add(path)
+        else:
+            paths = {file_key(name): records.path(name) for name in skills}
+            copies = {key: set((self.root / key).glob("*/*/SKILL.md")) for key in paths}
         if not paths and not copies:
             return 0
         if loader is not None:
@@ -96,7 +129,7 @@ class SkillDocuments:
 
         def publish(path, head, body, version):
             if version not in versions:
-                versions[version] = top_observations(doc, SkillVersion(name, version), barriers) if doc else []
+                versions[version] = ranked_observations(doc, SkillVersion(name, version), barriers) if doc else []
             rows = versions[version]
             data = render_document(head, body, rows)
             try:
@@ -152,8 +185,8 @@ class UserSkillLoader:
             private_body = body
         # Parse the private Markdown body only. Source metadata and trusted
         # scripts continue to come from the original loader and installation.
-        content = self.source._process_skill_paths(private_body.strip(), skill.skill_path.parent)
-        return replace(skill, content=content), version
+        content = self.source._process_skill_paths(private_body, skill.skill_path.parent)
+        return replace(skill, content=_bounded_body(content).strip()), version
 
     def refresh(self) -> None:
         # Metadata and synchronous selection call get_skill on the event loop.

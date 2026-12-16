@@ -1,4 +1,4 @@
-"""Local, per-user closed-QA learning queue and periodic Skill publication."""
+"""Local, per-user closed-QA learning queue and Skill publication."""
 
 from __future__ import annotations
 
@@ -297,9 +297,16 @@ class LearningQueue:
         _log.warning("self_evolve %s (%s)", stage, code)
         return code
 
-    async def sync_skills(self) -> int:
+    async def publish(self, skills: set[str] | None = None) -> None:
+        # Publication is recoverable from JSON. Never retry completed model work on a write failure.
+        try:
+            await self.sync_skills(skills)
+        except Exception as error:
+            self.diagnose("skill_sync", error)
+
+    async def sync_skills(self, skills: set[str] | None = None) -> int:
         async with self.store.user_lock("publication"):
-            changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store)
+            changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store, skills)
         if changed:
             self.emit("self_evolve.skills_updated", files=changed)
         return changed
@@ -323,10 +330,17 @@ class LearningQueue:
                 job = await run_session_io(self.store.next_job)
                 if job is None:
                     return
-                await self._learn_job(job)
+                summary = await self._learn_job(job)
+            if summary is not None:
+                changed_skills = {entry["skill"] for entry in job["progress"]["commits"]
+                                  if entry["skill"] and entry["operations"]}
+                if changed_skills:
+                    await self.publish(changed_skills)
+                self.emit("self_evolve.qa_completed", qa_id=job["qa_id"], facts=len(summary["fact_ids"]),
+                          observation_operations=summary["observations_saved"])
             await asyncio.sleep(0)
 
-    async def _learn_job(self, job):
+    async def _learn_job(self, job) -> dict | None:
         qa = job["qa_id"]
         if await run_session_io(self.store.blocked, "qa", qa):
             await run_session_io(self.store.checkpoint, qa, state="redacted", snapshot=None, progress={})
@@ -341,8 +355,7 @@ class LearningQueue:
                        "result_refs": results}
             await run_session_io(self.store.checkpoint, qa, state="completed", attempts=job["attempts"] + 1,
                                  progress=summary, snapshot=None, error=None)
-            self.emit("self_evolve.qa_completed", qa_id=qa, facts=len(facts),
-                              observation_operations=len(results))
+            return summary
         except Exception as error:
             if getattr(error, "code", None) == "forget_barrier_pending":
                 await run_session_io(self.store.checkpoint, qa, state="pending", error=error.code)

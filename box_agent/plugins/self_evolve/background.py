@@ -79,17 +79,11 @@ class LearningWorker:
         else:
             await self._idle.wait()
 
-    async def _sync(self) -> None:
-        try:
-            await self.queue.sync_skills()
-        except Exception as error:
-            self.queue.diagnose("skill_sync", error)
-
     async def _periodic_sync(self) -> None:
         while not self._stopping:
             await asyncio.sleep(self.config.skill_sync_interval_seconds)
             if not self._stopping:
-                await self._sync()
+                await self.queue.publish()
                 self.wake()
 
     async def _consume(self) -> None:
@@ -114,7 +108,7 @@ class LearningWorker:
     async def _run(self) -> None:
         client = timer = None
         try:
-            await self._sync()
+            await self.queue.publish()
             client = await run_session_io(self._factory)
             model = client
             if self._binding is not None:
@@ -126,7 +120,7 @@ class LearningWorker:
             self.queue.model = UtilityModel(model, self.config)
             timer = asyncio.create_task(self._periodic_sync(), name="self-evolve-skill-sync")
             await self._consume()
-            await self._sync()
+            await self.queue.publish()
         except Exception as error:
             self.queue.diagnose("worker", error)
         finally:
