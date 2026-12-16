@@ -28,7 +28,8 @@ import httpx
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 
 from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
-from box_agent.tools.standard_plugin_projection import standard_plugin_root_candidate, standard_plugins_enabled
+from box_agent.tools.standard_plugin_discovery import load_hints, save_hints
+from box_agent.tools.standard_plugin_projection import PluginFileReader, standard_plugin_root_candidate, standard_plugins_enabled
 
 
 class _MCPDeadline:
@@ -2809,7 +2810,7 @@ async def _close_obsolete_connection(conn: "MCPServerConnection") -> None:
 @dataclass
 class McpServerStatus:
     name: str
-    state: str  # connecting | connected | failed | disabled
+    state: str  # deferred | connecting | connected | failed | disabled
     owner: str = "user"
     config_id: str = ""
     connector_id: str | None = None
@@ -2823,11 +2824,15 @@ class McpServerStatus:
     description: str = ""
     awaiting_credential: bool = False
     cloud_failure: dict | None = None
+    plugin_hints: list[dict[str, str]] = field(default_factory=list)
 
 
 _mcp_status: dict[str, McpServerStatus] = {}
 _mcp_loading: bool = False
 _mcp_initial_connections: dict[str, asyncio.Task[None]] = {}
+_plugin_starts: dict[str, asyncio.Task] = {}
+# A stuck optional cache must not exhaust the slots used to validate live sources.
+_plugin_cache_io = PluginFileReader(limit=2, timeout=0.5)
 _mcp_initial_connections_ready: asyncio.Event | None = None
 _mcp_config_path: str | None = None
 _mcp_sources: tuple[McpConfigSource, ...] = ()
@@ -2854,6 +2859,89 @@ def prepare_mcp_loading() -> None:
         _mcp_initial_connections_ready = asyncio.Event()
         _mcp_initial_connections.clear()
     get_mcp_tool_catalog().mark_loading()
+
+
+async def _load_plugin_hints(deferred: list[tuple[ResolvedMcpServer, McpServerStatus]]) -> None:
+    # Never delay publication of ordinary MCP tools for the optional search index.
+    try:
+        rows = await asyncio.to_thread(_plugin_cache_io.read, lambda: [load_hints(d) for d, _ in deferred])
+    except OSError:
+        return
+    for (definition, status), hints in zip(deferred, rows):
+        if _mcp_status.get(definition.name) is status:
+            status.plugin_hints = hints
+
+
+async def _save_plugin_hints(definition: ResolvedMcpServer, tools: list) -> None:
+    try:
+        hints = [{"name": tool.name[:128], "description": (tool.mcp_search_description or "")[:160]}
+                 for tool in tools if mcp_tool_allows(tool, "model")]
+        await asyncio.to_thread(_plugin_cache_io.read, partial(save_hints, definition, hints))
+    except (OSError, ValueError, RuntimeError):
+        pass  # A live connection never depends on a writable cache.
+
+
+def deferred_plugin_candidates() -> list[dict]:
+    rows = []
+    for name, status in _mcp_status.items():
+        definition = _mcp_server_definitions.get(name)
+        if status.state != "deferred" or not definition or not definition.binds_standard_apps:
+            continue
+        package = definition.standard_package or {}
+        rows.append({
+            "server_name": name, "package": package.get("id", ""),
+            "titles": [slot["title"] for slot in package.get("slots", [])[:4]],
+            "tools": status.plugin_hints,
+        })
+    return rows
+
+
+def plugin_tool_target(tool_names: list[str]) -> str | None:
+    """Never guess the owner of an ambiguous qualified name."""
+    owners = set()
+    for tool in tool_names:
+        if tool.startswith("mcp:") and "/" in tool:
+            owners.add(tool[4:].split("/", 1)[0])
+        elif tool.startswith("mcp__"):
+            owners.update(name for name in _mcp_server_definitions
+                          if tool.startswith(f"mcp__{name}__") and len(tool) > len(name) + 7)
+    return next(iter(owners)) if len(owners) == 1 else None
+
+
+async def activate_deferred_plugin(name: str) -> bool:
+    """Join one real handshake. Only a still-published activation may open."""
+    ready = _mcp_initial_connections_ready
+    if ready is not None and not ready.is_set() and standard_plugins_enabled():
+        await ready.wait()
+    pending = _plugin_starts.get(name)
+    if pending is None:
+        status = _mcp_status.get(name)
+        definition = _mcp_server_definitions.get(name)
+        if not (status and status.state == "deferred" and definition and definition.binds_standard_apps):
+            return False
+
+        def current(candidate: ResolvedMcpServer | None) -> bool:
+            return (_mcp_status.get(name) is status and candidate is not None
+                    and candidate.fingerprint == definition.fingerprint and candidate.binds_standard_apps)
+
+        pending = _start_mcp_recovery(
+            reconnect_mcp_server(name, retry_if=current), f"mcp-plugin-start:{name}",
+            _mcp_recovery_notification.get(),
+        )
+        _plugin_starts[name] = pending
+
+        def finished(task: asyncio.Task) -> None:
+            if _plugin_starts.get(name) is task:
+                del _plugin_starts[name]
+
+        pending.add_done_callback(finished)
+    try:
+        result = await asyncio.shield(pending)
+    except Exception as exc:
+        raise ValueError("Plugin connection failed") from exc
+    if not result.get("success"):
+        raise ValueError("Plugin unavailable or changed. Refresh plugin status and retry.")
+    return True
 
 
 async def wait_for_mcp_server(name: str) -> None:
@@ -3118,7 +3206,7 @@ def get_user_mcp_runtime_statuses() -> list[dict]:
             "awaiting_credential": s.awaiting_credential,
         }
         for s in _mcp_status.values()
-        if s.owner == "user"
+        if s.owner == "user" and s.state != "deferred"
         and (definition := _mcp_server_definitions.get(s.name)) is not None
         and definition.owner == "user"
     ]
@@ -3574,13 +3662,15 @@ async def load_mcp_tools_async(
     config_path: str = "mcp.json",
     auth_token: str = "",
     auth_file: str = "",
+    *,
+    defer_standard_plugins: bool = False,
 ) -> list[Tool]:
     """
     Load MCP tools from config file.
 
     This function:
     1. Reads the MCP config file (with fallback to mcp-example.json)
-    2. Connects to each server (STDIO or URL-based)
+    2. Connects to each active server (STDIO or URL-based)
     3. Fetches tool definitions
     4. Wraps them as Tool objects
 
@@ -3602,6 +3692,7 @@ async def load_mcp_tools_async(
         auth_token: Optional in-memory product login token.
         auth_file: Optional auth.json path read before connecting URL-based
             MCP servers that do not define their own Authorization.
+        defer_standard_plugins: Publish idle plugin definitions for on-demand discovery.
 
     Returns:
         List of Tool objects representing MCP tools
@@ -3653,6 +3744,10 @@ async def load_mcp_tools_async(
                 if server_config.get("disabled", False):
                     _warn(f"Skipping disabled server: {server_name}")
                     _record_status(server_name, "disabled", definition=definition)
+                    continue
+
+                if defer_standard_plugins and definition.binds_standard_apps:
+                    _record_status(server_name, "deferred", definition=definition)
                     continue
 
                 if _waiting_for_credential(definition):
@@ -3744,6 +3839,10 @@ async def load_mcp_tools_async(
             )
             for conn, epoch in zip(connections, epochs)
         }
+        deferred = [(definition, _mcp_status[name]) for name, definition in discovered.items()
+                    if name in _mcp_status and _mcp_status[name].state == "deferred"]
+        if deferred:
+            _start_mcp_recovery(_load_plugin_hints(deferred), "plugin-search-hints")
         _mcp_initial_connections.update(tasks)
         if connections_ready is not None:
             connections_ready.set()
@@ -4299,8 +4398,17 @@ async def _reconcile_mcp_sources_locked(
                 if after is None or after.config.get("disabled", False):
                     return await _retire_mcp_server_locked(name, before, after)
                 # A different plugin may have committed while the projection was being read.
-                if after.binds_standard_apps and unchanged(live, after):
-                    return None
+                if after.binds_standard_apps:
+                    # Only scoped host verification requires a live handshake for an idle plugin.
+                    status = _mcp_status.get(name)
+                    if status and status.state == "deferred":
+                        if server_names is None:
+                            if not unchanged(live, after):
+                                _mcp_server_definitions[name] = after
+                                _record_status(name, "deferred", definition=after)
+                            return None
+                    elif unchanged(live, after):
+                        return None
                 if busy := _plugin_busy(name):
                     return {"name": name, **busy}
                 # Use the validated projection, not a second, possibly torn read.
@@ -4489,6 +4597,8 @@ async def _reconnect_mcp_server_locked(name: str) -> dict:
                 tool_count=len(conn.tools),
                 tools=[t.name for t in conn.tools],
             )
+            if definition.binds_standard_apps:
+                _start_mcp_recovery(_save_plugin_hints(definition, list(conn.tools)), "save-plugin-search-hints")
             return {"success": True, "toolCount": len(conn.tools), "tools": [t.name for t in conn.tools], "configPath": definition.source_path}
 
         _record_status(
@@ -4568,6 +4678,13 @@ async def prepare_mcp_app_connection(
     observed_epoch = _mcp_connection_epochs.get(server_name)
     async with _timeout(15):
         await wait_for_mcp_server(server_name)
+        try:
+            if await activate_deferred_plugin(server_name):
+                if on_reconnect is not None:
+                    on_reconnect()
+                return False
+        except ValueError as error:
+            raise McpAppError("APP_SERVER_UNAVAILABLE") from error
         if (observed_status is not None and observed_status.state in {"connected", "failed"}
                 and observed_status.auth_status not in {401, 403} and initial_connection is not None
                 and initial_connection in _mcp_connections and initial_connection._interrupted_source is not None

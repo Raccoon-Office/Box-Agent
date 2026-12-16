@@ -331,6 +331,41 @@ async def test_corrupt_plugin_projection_allows_acp_startup_and_first_reply(prof
         await asyncio.wait_for(probe.stop(), 8)
 
 
+async def test_acp_startup_and_chat_leave_installed_plugins_idle(profile, monkeypatch):
+    primary, projected = profile
+    root = primary.parent
+    script = root / "count.py"
+    script.write_text(r"""
+from pathlib import Path
+import runpy, sys
+with Path(sys.argv[2]).open("a") as log:
+    log.write(sys.argv[3] + "\n")
+runpy.run_path(sys.argv[1], run_name="__main__")
+""", encoding="utf-8")
+    marker = root / "started"
+    plugins.write_servers(projected, {
+        name: {"command": sys.executable, "args": [str(script), str(plugins.ECHO), str(marker), name]}
+        for name in ("first", "second")
+    })
+    probe = await start_with_real_discovery(profile, monkeypatch, skills=True)
+    try:
+        await probe.initialize()
+        session = await probe.session_new(cwd=str(root))
+        assert (await probe.session_prompt(session, "fixture:normal"))["stopReason"] == "end_turn"
+        async def ready():
+            while (status := await probe.ext_request("mcp/status"))["loading"]:
+                await asyncio.sleep(0.01)
+            return status
+        status = await asyncio.wait_for(ready(), 5)
+        assert not marker.exists()
+        assert {s["name"]: s["state"] for s in status["servers"]} == {"first": "deferred", "second": "deferred"}
+        result = await probe.ext_request("mcp/reconnect", {"name": "second"})
+        assert result["success"], result
+        assert marker.read_text().splitlines() == ["second"]
+    finally:
+        await probe.stop()
+
+
 async def test_stalled_plugin_handshake_allows_acp_startup_and_first_reply(profile, monkeypatch):
     primary, projected = profile
     root = primary.parent
@@ -344,6 +379,12 @@ async def test_stalled_plugin_handshake_allows_acp_startup_and_first_reply(profi
     plugin = None
     try:
         await probe.initialize()
+        # Startup must not launch even a silent server. Request it explicitly
+        # and keep the handshake pending while exercising the peer session.
+        assert not marker.exists()
+        await _send(probe._proc, probe._protocol, {
+            "jsonrpc": "2.0", "id": 904, "method": "_mcp/reconnect", "params": {"name": "silent"},
+        })
         await asyncio.wait_for(wait_for_file(marker, probe), 5)
         plugin = psutil.Process(int(marker.read_text()))
         session_id = await probe.session_new(cwd=str(root))
@@ -369,3 +410,43 @@ async def test_stalled_plugin_handshake_allows_acp_startup_and_first_reply(profi
         await asyncio.wait_for(probe.stop(), 8)
         if plugin is not None:
             await asyncio.to_thread(plugin.wait, timeout=3)
+
+
+async def test_acp_tool_search_selects_and_calls_only_one_live_plugin(profile, monkeypatch):
+    primary, projected = profile
+    plugins.write_servers(projected, {"weather": plugins.SERVER, "peer": plugins.SERVER})
+    setup = r"""
+import json
+from tests.desktop_runtime_fixture import FixtureLLM, call, StreamEvent
+
+async def select(self, messages, tools=None, **kwargs):
+    results = [m for m in messages if m.role == "tool"]
+    if not results:
+        invocation = call("tool_search", {"query": "weather"}, 0)
+    elif len(results) == 1:
+        candidate = json.loads(results[-1].content)["plugin_candidates"][0]
+        invocation = call("tool_search", {"server_name": candidate["server_name"]}, 1)
+    elif len(results) == 2:
+        live = json.loads(results[-1].content)["activated"][0]
+        invocation = call("call_tool", {"tool_ref": live["tool_ref"],
+                                        "arguments_json": '{"text":"live-echo-verified"}'}, 2)
+    else:
+        yield StreamEvent(type="text", delta=str(results[-1].content))
+        yield StreamEvent(type="finish", finish_reason="stop")
+        return
+    yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[invocation])
+
+FixtureLLM.generate_stream = select
+"""
+    probe = await start_with_real_discovery(profile, monkeypatch, setup)
+    try:
+        await probe.initialize()
+        session = await probe.session_new(cwd=str(primary.parent))
+        reply = await probe.session_prompt(session, "use weather")
+        assert reply["stopReason"] == "end_turn" and reply["_meta"]["ok"], reply
+        updates = collect_session_updates(probe.drain_notifications())
+        assert "live-echo-verified" in message_text_from_updates(updates), updates
+        status = await probe.ext_request("mcp/status")
+        assert {s["name"]: s["state"] for s in status["servers"]} == {"weather": "connected", "peer": "deferred"}
+    finally:
+        await probe.stop()

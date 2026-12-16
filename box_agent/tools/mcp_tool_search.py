@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import secrets
@@ -15,7 +16,7 @@ from ..tool_result_storage import DEFAULT_MAX_RESULT_SIZE_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, build_tool_name_index
 from .local_tool_exposure import v2_capability_hints
 from .mcp_apps import mcp_tool_allows
-from .mcp_tool_catalog import MCPToolCatalog, MCPToolEntry, _normalize
+from .mcp_tool_catalog import MCPToolCatalog, MCPToolEntry, _normalize, get_mcp_tool_catalog
 
 if TYPE_CHECKING:
     from ..schema import Message
@@ -247,6 +248,28 @@ class ToolSearchTool(Tool):
         if self._allowed_connector_ids_provider is None:
             return True
         return entry.connector_id in self._allowed_connector_ids_provider()
+
+    @staticmethod
+    def _plugin_candidates(queries: list[str]) -> list[dict]:
+        from .mcp_loader import deferred_plugin_candidates
+
+        terms = _status_terms(" ".join(queries))
+        candidates = []
+        for row in deferred_plugin_candidates():
+            titles = row["titles"]
+            identity = _status_terms(" ".join([row["server_name"], row["package"], *titles]))
+            tools = [t["name"] for t in row["tools"]
+                     if terms & _status_terms(t["name"] + " " + t["description"])]
+            if not tools and not terms & (identity | {"plugin", "plugins", "插件"}):
+                continue
+            candidates.append({
+                "server_name": row["server_name"][:128],
+                "titles": [title[:80] for title in titles[:2]],
+                "cached_tool_names": tools[:4],
+            })
+            if len(candidates) == 8:
+                break
+        return candidates
 
     def _matching_user_mcp_statuses(
         self,
@@ -580,9 +603,27 @@ class ToolSearchTool(Tool):
             _normalize(name): tool
             for name, tool in build_tool_name_index(local_tools.values()).items()
         }
+        # Fuzzy discovery is read-only. A named service needs a live schema,
+        # but its caller need not wait for unrelated MCP handshakes.
+        discover_plugins = normalized_connector is None and self._catalog is get_mcp_tool_catalog()
+        selected_plugin = False
+        if discover_plugins and (normalized_server_name or normalized_tool_names):
+            from .mcp_loader import activate_deferred_plugin, plugin_tool_target
+
+            target = normalized_server_name or plugin_tool_target(normalized_tool_names)
+            if target:
+                try:
+                    selected_plugin = await asyncio.wait_for(
+                        activate_deferred_plugin(target), self._readiness_timeout,
+                    )
+                except (ValueError, asyncio.TimeoutError):
+                    return ToolResult(success=False, content="", error=(
+                        "Plugin unavailable, changed, or still starting. Check its status and retry tool_search."
+                    ))
+
         # A partial MCP source must never hold up a local query. Legacy MCP-only
         # callers keep the existing readiness wait, including explicit server queries.
-        mcp_ready = (
+        mcp_ready = selected_plugin or (
             not self._catalog.loading
             if (
                 (self._local_tools_provider is not None
@@ -849,7 +890,16 @@ class ToolSearchTool(Tool):
                     f"{payload['notice']} Other MCP servers are still loading; retry "
                     "tool_search after the runtime readiness update if you need other tools."
                 )
-        has_candidates = bool(payload.get("connector_candidates"))
+        if discover_plugins and normalized_queries and not normalized_server_name and not normalized_tool_names:
+            candidates = self._plugin_candidates(normalized_queries)
+            if candidates:
+                payload["plugin_candidates"] = candidates
+                payload["plugin_notice"] = (
+                    "These plugins are idle. Use tool_search with server_name to start one and get live tools."
+                )
+                if not conflicts and not activated_results:
+                    payload["notice"] = payload["plugin_notice"]
+        has_candidates = bool(payload.get("connector_candidates") or payload.get("plugin_candidates"))
         if not mcp_ready and not has_candidates and not has_actionable_user_mcp_statuses:
             payload.update(
                 success=bool(activated_results),

@@ -482,6 +482,9 @@ async def initialize_base_tools(
                 if skill_tools:
                     tools.extend(skill_tools)
 
+                if projected_skills and mcp_start_gate is not None:
+                    skill_loader.defer_plugin_skills(mcp_start_gate)
+
                 async def _discover() -> int:
                     # Offload the sync rglob + YAML parse to a thread so a
                     # slow disk (or a directory with many broken skills)
@@ -596,6 +599,7 @@ async def initialize_base_tools(
                     loaded = await load_mcp_tools_async(
                         str(mcp_config_path),
                         auth_file=config.llm.auth_file,
+                        defer_standard_plugins=mcp_start_gate is not None and mcp_config.deferred_loading_enabled,
                     )
                     if loaded:
                         _out(f"{Colors.GREEN}✅ Loaded {len(loaded)} MCP tools (from: {mcp_config_path}){Colors.RESET}")

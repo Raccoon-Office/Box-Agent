@@ -350,6 +350,14 @@ class SkillValidation:
         return result
 
 
+@dataclass
+class _PluginSkills:
+    signature: tuple[tuple[str, int, int], ...] = ()
+    files: dict[Path, Skill | None] = field(default_factory=dict)
+    errors: list[tuple[Path, str]] = field(default_factory=list)
+    unavailable: bool = False
+
+
 class SkillLoader:
     """Skill loader supporting multiple prioritized sources.
 
@@ -399,6 +407,8 @@ class SkillLoader:
         self._sources = [
             _SourceEntry(directory=Path(d).expanduser(), source=s) for d, s in sources
         ]
+        self._plugin_snapshot: _PluginSkills | None = None
+        self._plugin_refresh: asyncio.Task | None = None
         self._standard_plugin_skills = None
         if standard_plugin_skills is not None and all(s.directory != standard_plugin_skills for s in self._sources):
             self._standard_plugin_skills = standard_plugin_skills
@@ -572,21 +582,63 @@ class SkillLoader:
                 results[name] = exc
         return SkillValidation(results, catalog, timed_out=True)
 
-    async def _refresh_catalog(self) -> SkillValidation:
+    @staticmethod
+    async def _run_catalog_worker(operation: Callable[[], Any]) -> Any:
         # A stuck filesystem probe must not occupy the shared executor or
         # hold up asyncio.run() at shutdown. Only the single flight starts one.
-        pending: Future[SkillValidation] = Future()
+        pending: Future = Future()
 
         def refresh() -> None:
             if not pending.set_running_or_notify_cancel():
                 return
             try:
-                pending.set_result(self.validate_references(()))
+                pending.set_result(operation())
             except BaseException as exc:
                 pending.set_exception(exc)
 
         threading.Thread(target=refresh, name="skill-catalog-refresh", daemon=True).start()
         return await asyncio.wrap_future(pending)
+
+    def defer_plugin_skills(self, ready: asyncio.Event) -> None:
+        """ACP can publish ordinary skills before the host plugin directory responds."""
+        if self._standard_plugin_skills is not None:
+            self._plugin_snapshot = _PluginSkills()
+            self._schedule_plugin_refresh(ready)
+
+    def _schedule_plugin_refresh(self, ready: asyncio.Event | None = None) -> asyncio.Task:
+        if self._plugin_refresh is not None and not self._plugin_refresh.done():
+            return self._plugin_refresh
+
+        async def refresh() -> None:
+            if ready is not None:
+                await ready.wait()
+            await self._run_catalog_worker(self._refresh_plugin_skills)
+
+        self._plugin_refresh = asyncio.create_task(refresh(), name="plugin-skill-discovery")
+        self._plugin_refresh.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        return self._plugin_refresh
+
+    def _refresh_plugin_skills(self) -> None:
+        previous = self._plugin_snapshot
+        entry = self._sources[-1]
+
+        def scan() -> _PluginSkills:
+            signature = self._scan_source_signature(entry)
+            if not signature:
+                return _PluginSkills()
+            if previous and previous.signature == signature and not self._force_reload:
+                return previous
+            return _PluginSkills(signature, *self._load_projection(entry.directory))
+
+        # Never hold the catalog lock while waiting on the optional directory.
+        try:
+            snapshot = self._projection_io.read(scan)
+        except (OSError, ValueError, RuntimeError):
+            snapshot = _PluginSkills(unavailable=True)
+        with self._reload_lock:
+            self._plugin_snapshot = snapshot
+            if snapshot.signature != self._sources[-1].signature:
+                self._maybe_reload()
 
     async def avalidate_references(self, names: tuple[str, ...], *,
                                    timeout: float | None = None,
@@ -594,11 +646,28 @@ class SkillLoader:
         """Share one in-flight worker; a timeout never cancels or unlocks it."""
         timeout = self.validation_timeout_seconds if timeout is None else timeout
         deadline = asyncio.get_running_loop().time() + timeout
+        snapshot = self._plugin_snapshot
+        if snapshot is not None:
+            # Ordinary turns use the latest completed scan. The installer must
+            # never infer a free name from a scan started before its request.
+            previous = self._plugin_refresh
+            refresh = self._schedule_plugin_refresh()
+            if (not names and not allow_stale) or any(
+                (skill := self._catalog.enabled.get(name)) is None or skill.skill_path in snapshot.files
+                for name in names
+            ):
+                try:
+                    await asyncio.wait_for(asyncio.shield(refresh), timeout)
+                    if not allow_stale and refresh is previous:
+                        await asyncio.wait_for(asyncio.shield(self._schedule_plugin_refresh()),
+                                               max(0, deadline - asyncio.get_running_loop().time()))
+                except asyncio.TimeoutError:
+                    return SkillValidation({}, self._catalog, timed_out=True, projection_unavailable=True)
         prior_task = self._validation_task
         while True:
             task = self._validation_task
             if task is None or task.done():
-                worker = (self._refresh_catalog() if not names and not allow_stale
+                worker = (self._run_catalog_worker(lambda: self.validate_references(())) if not names and not allow_stale
                           else asyncio.to_thread(self.validate_references, names))
                 task = asyncio.create_task(worker)
                 self._validation_task = task
@@ -1164,9 +1233,12 @@ class SkillLoader:
                     entry.last_mtime = 0
                     continue
                 try:
-                    skill_files, errors = self._projection_io.read(
-                        lambda directory=entry.directory: self._load_projection(directory)
-                    )
+                    if self._plugin_snapshot is not None:
+                        skill_files, errors = self._plugin_snapshot.files, self._plugin_snapshot.errors
+                    else:
+                        skill_files, errors = self._projection_io.read(
+                            lambda directory=entry.directory: self._load_projection(directory)
+                        )
                 except OSError:
                     self._validation_local.projection_unavailable = True
                     entry.signature = ()  # Retry on the next successful scan.
@@ -1519,6 +1591,9 @@ class SkillLoader:
         try:
             if entry.directory == self._standard_plugin_skills:
                 try:
+                    if self._plugin_snapshot is not None:
+                        self._validation_local.projection_unavailable = self._plugin_snapshot.unavailable
+                        return self._plugin_snapshot.signature
                     return self._projection_io.read(lambda: self._scan_source_signature(entry))
                 except OSError:
                     self._validation_local.projection_unavailable = True

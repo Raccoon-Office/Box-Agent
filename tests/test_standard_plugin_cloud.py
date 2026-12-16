@@ -341,6 +341,18 @@ async def test_invalid_cloud_declaration_is_not_a_withdrawal(cloud, damage):
     assert not Path(first["root"]).exists()
 
 
+async def test_cloud_plugin_stays_idle_until_requested(cloud):
+    _, primary, _ = cloud
+    publish(cloud)
+    await mcp_loader.load_mcp_tools_async(str(primary), defer_standard_plugins=True)
+    assert (await mcp_loader.reconcile_mcp_sources("user"))["success"]
+    row, = mcp_loader.get_mcp_status()
+    assert row["state"] == "deferred"
+    assert not mcp_loader.get_mcp_tools_for_server("echo")
+    assert await mcp_loader.activate_deferred_plugin("echo")
+    assert (await report())["count"] == 1
+
+
 async def test_authorized_snapshot_launch_status_withdrawal_and_reactivation(cloud):
     home, primary, user = cloud
     source, wire = publish(cloud)
