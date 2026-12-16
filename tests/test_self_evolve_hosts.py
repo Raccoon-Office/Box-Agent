@@ -89,7 +89,7 @@ async def test_acp_can_prompt_and_close_during_extraction_then_publish(tmp_path,
     try:
         capability = (await adapter.initialize(1)).field_meta["self_evolve"]
         assert capability["defaults"] == {"learn": True, "use_experience": False}
-        session = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], session_mode="general")
+        session = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], sessionMode="general")
         state = adapter._sessions[session.session_id]
         runtime = state.plugin_session.activation.registry.require(ExperienceRuntime)
         path = seed_experience(runtime, loader.get_skill("demo"))
@@ -97,7 +97,7 @@ async def test_acp_can_prompt_and_close_during_extraction_then_publish(tmp_path,
         await asyncio.wait_for(started.wait(), 3)
         result = await asyncio.wait_for(adapter.prompt(
             session.session_id, [{"type": "text", "text": "Show me the available advice."}],
-            selected_skill_names=["demo"], self_evolve={"learn": keep_learning, "use_experience": True},
+            selectedSkillNames=["demo"], self_evolve={"learn": keep_learning, "use_experience": True},
         ), 2)
         assert result.stop_reason == "end_turn"
         assert any("PENDING" in str(m.content) for m in llm.requests[-1] if m.source == "runtime")
@@ -139,13 +139,13 @@ async def test_acp_switches_apply_before_host_skill_selection_and_to_learning(tm
     llm = CapturingProvider()
     adapter = BoxACPAgent(AsyncMock(), config, llm, [original_tool], "BASE", skill_loader=loader)
     try:
-        response = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], session_mode="general")
+        response = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], sessionMode="general")
         session = adapter._sessions[response.session_id]
         runtime = session.plugin_session.activation.registry.require(ExperienceRuntime)
         seed_experience(runtime, loader.get_skill("demo"))
         result = await adapter.prompt(
             response.session_id, [{"type": "text", "text": "Explain this method."}],
-            selected_skill_names=["demo"],
+            selectedSkillNames=["demo"],
             self_evolve={"learn": learn, "use_experience": use_experience},
         )
         assert result.stop_reason == "end_turn"
@@ -186,18 +186,18 @@ async def test_experience_overrides_are_scoped_to_one_acp_prompt_and_bad_metadat
             assert initialized["_meta"]["self_evolve"] == {
                 "protocol_version": 1, "defaults": {"learn": False, "use_experience": False},
             }
-            identity = {"tenant_id": "team", "user_id": "alice"}
+            identity = {"tenantId": "team", "userId": "alice"}
             first = await probe.session_new(cwd=directory, meta={"memory": identity})
             peer = await probe.session_new(cwd=directory)
             for invalid in (["learn"], {"learn": "false"}, {"use_experience": 1}):
                 with pytest.raises(RpcError) as error:
-                    await probe.session_prompt(first, "bad", meta={"turn_id": "one", "self_evolve": invalid})
+                    await probe.session_prompt(first, "bad", meta={"turnId": "one", "self_evolve": invalid})
                 assert error.value.code == -32602
                 assert error.value.data["code"] == "INVALID_SELF_EVOLVE"
             result = await probe.session_prompt(peer, "peer")
             assert result["stopReason"] == "end_turn"
             result = await probe.session_prompt(first, "learn", meta={
-                "turn_id": "one", "self_evolve": {"learn": True, "use_experience": False, "future": {}},
+                "turnId": "one", "self_evolve": {"learn": True, "use_experience": False, "future": {}},
             })
             assert result["stopReason"] == "end_turn"
             await probe.session_prompt(first, "default")

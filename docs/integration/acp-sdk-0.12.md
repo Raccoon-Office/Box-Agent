@@ -32,17 +32,17 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
 {
   "method": "session/prompt",
   "params": {
-    "sessionId": "acp-v1-ZGVtbw",
+    "sessionId": "019f2038-6240-7f15-8cf9-d8c8bcb872f6",
     "prompt": [{"type": "text", "text": "核对表格"}],
-    "_meta": {"turn_id": "t1", "self_evolve": {"learn": false, "use_experience": true}}
+    "_meta": {"turnId": "t1", "self_evolve": {"learn": false, "use_experience": true}}
   }
 }
 ```
 
 - `learn` 控制本轮结束后是否提取和更新经验。`use_experience` 控制新读取的 Skill 正文。没有匹配的用户副本时使用原文。关闭开关会保留已有数据和会话历史。
 - 每个省略的开关独立继承 `plugins.self_evolve` 下同名字段，再回退到 `enabled`，最终默认关闭。覆盖仅作用于这次请求，在预选 Skill 前生效。下一轮可以直接切换，已有会话和 ACP 进程均可复用。
-- 使用现有会话的 `_meta.memory.tenant_id` 和 `user_id` 隔离经验。宿主在创建或恢复会话时传递身份。开关对象仅接收布尔值，未知字段忽略，不能借此指定存储目录或身份。
-- `self_evolve` 类型错误或已知开关不是 JSON 布尔值时，当前请求返回 `-32602` 和 `data.code = INVALID_SELF_EVOLVE`，可用原 `turn_id` 修正后重试。
+- 使用现有会话的 `_meta.memory.tenantId` 和 `userId` 隔离经验。宿主在创建或恢复会话时传递身份。开关对象仅接收布尔值，未知字段忽略，不能借此指定存储目录或身份。
+- `self_evolve` 类型错误或已知开关不是 JSON 布尔值时，当前请求返回 `-32602` 和 `data.code = INVALID_SELF_EVOLVE`，可用原 `turnId` 修正后重试。
 
 学习与发布的区别、同步周期及四种开关组合见[自进化插件说明](../../box_agent/plugins/self_evolve/README.md)。
 
