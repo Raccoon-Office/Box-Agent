@@ -33,7 +33,7 @@ box-agent --learn --no-use-experience
 box-agent --no-learn --use-experience --task '用户任务' --json
 ```
 
-普通 CLI 在 `--task --json` 摘要的 `self_evolve` 下返回两个开关。ACP 的 `initialize` 返回能力及默认值，`session/prompt` 的 `_meta.self_evolve` 可以逐轮覆盖，详见 [ACP 对接说明](../../../docs/integration/acp-sdk-0.12.md#skill-自进化开关)。
+普通 CLI 在 `--task --json` 摘要的 `self_evolve` 下返回两个开关。ACP 的 `initialize` 返回能力及默认值，`session/prompt` 的 `_meta.selfEvolve` 可用 `learn` 和 `useExperience` 逐轮覆盖，详见 [ACP 对接说明](../../../docs/integration/acp-sdk-0.12.md#skill-自进化开关)。
 
 ### 专用 CLI
 

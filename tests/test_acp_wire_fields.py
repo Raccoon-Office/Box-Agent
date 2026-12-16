@@ -339,6 +339,8 @@ def test_named_fields_do_not_rewrite_user_maps_or_tool_arguments():
 
 @pytest.mark.parametrize("raw", [
     {"turn_id": "obsolete"},
+    {"self_evolve": {"learn": True}},
+    {"selfEvolve": {"use_experience": True}},
     {"turnId": "same", "turn_id": "same"},
     {"historyEdit": {"target_turn_id": "old", "expectedRevisionId": "initial"}},
     {"userDecision": {"decision_kind": "choice"}},
