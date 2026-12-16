@@ -185,8 +185,9 @@ class ExperienceStore:
         return any(not r.get('derived_cleaned') for r in self.forget_intents())
 
     def fact_usable(self, fact: dict) -> bool:
-        return (fact['status'] == 'active' and not any(self.blocked(kind, value) for kind, value in (
-            ('fact', fact['fact_id']), ('evidence', fact['fact_id']), ('qa', fact['source_qa_id']))))
+        return fact['status'] == 'active' and not any(
+            self.blocked(kind, fact['fact_id']) for kind in ('fact', 'evidence')
+        )
 
     @staticmethod
     def observation_barrier(row: dict, blocked) -> str | None:

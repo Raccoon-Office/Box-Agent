@@ -43,12 +43,12 @@ def eligible_observations(document: dict, owner: SkillVersion | None, barriers: 
     """Return active, supported current revisions in the consolidator's stable order."""
     if owner and not owner.revision:
         return []
+    # A QA barrier prevents replaying the raw turn. Stored facts have their own barriers.
     valid = {
         fid for fid, fact in document["facts"].items()
         if fact["status"] == "active" and fact["extractor_version"] == EXTRACTOR_VERSION
         and fact_owner(fact) == owner
         and ("fact", fid) not in barriers and ("evidence", fid) not in barriers
-        and ("qa", fact["source_qa_id"]) not in barriers
     }
     rows = []
     for oid, revisions in sorted(document["observations"].items()):

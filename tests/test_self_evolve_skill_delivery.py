@@ -9,6 +9,7 @@ from box_agent.agent_session import AgentSession
 from box_agent.events import DoneEvent, StopReason
 from box_agent.plugins.self_evolve import create_runtime
 from box_agent.plugins.self_evolve.config import SelfEvolveConfig
+from box_agent.plugins.self_evolve.models import EvidenceRejected
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.plugins.self_evolve.skill_documents import BEGIN, END, body_revision, render_document, source_parts
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
@@ -263,20 +264,24 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         await app.aclose()
 
 
-async def test_forgetting_removes_historical_revisions_and_copies_across_installations(tmp_path):
+@pytest.mark.parametrize("other_qa", ["other QA", "qa"], ids=["different-turn", "same-turn"])
+async def test_forgetting_removes_historical_revisions_and_copies_across_installations(tmp_path, other_qa):
     first, second = (loader_at(tmp_path / n) for n in ("install-a", "install-b"))
     cfg = config_at(tmp_path)
     rt = ExperienceRuntime(SessionContext(cfg, SessionOptions(), HostBindings()))
     rt.source_loader = first
     await rt.start(LearningProvider())
     try:
+        await rt.drain()
         ver = body_revision("METHOD_BODY")
         f = fact("target", "demo", version=ver)
-        keep = fact("other", "demo", version=ver, qa="other QA")
+        keep = fact("other", "demo", version=ver, qa=other_qa, step=2)
         ops = [{"record": observation("withdraw", [f], "EARLIER"), "reason": "first", "expected_revision": 0},
                {"record": observation("withdraw", [f], "LATEST"), "reason": "second", "expected_revision": 1},
                {"record": observation("keep", [keep], "UNRELATED"), "reason": "separate", "expected_revision": 0}]
         rt.records.commit("demo", [f, keep], ops, rt.store)
+        rt.store.enqueue({"qa_id": f["source_qa_id"]})
+        rt.store.checkpoint(f["source_qa_id"], state="completed")
         await rt.sync_skills()
         rt.source_loader = second
         await rt.sync_skills()
@@ -288,6 +293,11 @@ async def test_forgetting_removes_historical_revisions_and_copies_across_install
         assert all("LATEST" not in path.read_text() and "UNRELATED" in path.read_text() for path in paths)
         doc = rt.records.load("demo")
         assert set(doc["facts"]) == {"other"} and set(doc["observations"]) == {"keep"}
+        assert rt.store.fact_usable(doc["facts"]["other"])
         assert rt.store.blocked("qa", f["source_qa_id"])
+        with pytest.raises(EvidenceRejected, match="correction_source_unavailable"):
+            await rt.reextract_facts(f["source_qa_id"], identity="retry")
+        with pytest.raises(EvidenceRejected, match="forgotten_source"):
+            rt.records.commit("demo", [fact("replay", "demo", version=ver, qa=f["source_qa_id"])], [], rt.store)
     finally:
         await rt.aclose()

@@ -110,6 +110,8 @@ SDK 优先使用宿主提供的 Session Log，开启学习且宿主省略日志�
 
 通过 `session.plugin_session.activation.registry.require(ExperienceRuntime)` 获取 `box_agent.plugins.self_evolve.runtime.ExperienceRuntime`。`reextract_facts()` 可以从原始 QA 提取有独立 ID 的替代事实。`correct_fact()` 和 `invalidate()` 将错误 Fact 标为失效并让依赖经验进入 `pending_review`。`disable()` 停用指定 Observation。`forget()` 接受明确的 Fact 或 Observation ID，处理关联的历史修订、断点以及已发布的用户文档。宿主管理的原始日志清理通过 `source_cleanup` 确认，外部副本覆盖通过 `coverage_confirmed` 表达。返回的限制和状态指明剩余范围。
 
+遗忘指定事实后，插件会撤下依赖该事实的经验，并阻止从原始对话轮次重新提取事实。同一轮里与遗忘内容无关的事实和经验仍可使用。
+
 ## 轨迹与迁移
 
 `--record-dir` 保存主、子会话日志、模型 trace、事件、provider 调试与 `cli-summary.json`。`--resume --session-id <ID>` 使用相同记录目录和工作目录续聊。`--auto-select-first` 可在收到结构化选择时自动选择第一项，缺少事实时仍等待用户输入。退出码为 0（正常结束）、2（等待输入或未完成）、1（错误）或 130（中断）。
