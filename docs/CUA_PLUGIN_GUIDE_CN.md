@@ -12,7 +12,7 @@ RACCOON_CUA_DOWNLOAD_BASE_URL=https://cdn.example.com/computer-use/ box-agent in
 box-agent install-cua --archive /path/to/driver.tar.gz --manifest /path/to/driver-release.json
 ```
 
-默认安装器沿用已选发行包的版本、SHA-256、签名和 Gatekeeper 校验，当前默认下载 0.38.0。REPL 不再额外绑定 Driver 的源码提交、版本或后台程序哈希，也不要求提供 `doctor` 或 `health_report` 构建信息；运行时只检查原有的启用状态、连接和系统权限。本地包仍比对收据中的平台、大小和可执行文件哈希。测试用 ad-hoc 包须在本地包命令末尾显式加 `--allow-development-signature`，并通过代码签名校验。
+默认下载 0.38.0，下载时按内置 SHA-256 校验压缩包。安装和复用官方驱动时检查版本，不重复计算可执行文件哈希，也不主动调用 Gatekeeper。macOS 自身的安全策略仍然生效。REPL 不再额外绑定 Driver 的源码提交、版本或后台程序哈希，也不要求提供 `doctor` 或 `health_report` 构建信息；运行时只检查原有的启用状态、连接和系统权限。本地包仍比对收据中的平台、大小和可执行文件哈希。测试用 ad-hoc 包须在本地包命令末尾显式加 `--allow-development-signature`，并通过代码签名校验。
 
 CLI 与 REPL 通过用户资源目录中的 `current-repl.json` 找到安装。默认目录是 `~/.box-agent/resources/cua-driver/`，可用绝对路径 `RACCOON_CUA_RESOURCE_DIR` 覆盖。旧安装若只有 `current.json`，请重新运行安装命令，以便验证归档并建立收据。校验通过后才会原子切换记录。其他平台保留通用 Driver 下载方式。
 

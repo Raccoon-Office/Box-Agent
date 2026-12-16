@@ -266,7 +266,9 @@ def stub_download(archive, monkeypatch):
     from box_agent.tools import cua_install as installer
 
     url = "https://driver.example/release.tar.gz"
-    monkeypatch.setattr(installer, "release", lambda base: (url, release.digest(archive)))
+    expected = release.digest(archive)
+    monkeypatch.setitem(installer.HASHES, "darwin-universal", expected)
+    monkeypatch.setattr(installer, "release", lambda base: (url, expected))
     response = archive.open("rb")
     response.url = url
     download = Mock(return_value=response)
@@ -287,18 +289,18 @@ async def test_cli_download_is_discovered_and_checked_by_repl(package, monkeypat
         old_driver.write_bytes(b"old standalone driver")
         (root / "current.json").write_text(json.dumps({"directory": previous.name}))
     download = stub_download(archive, monkeypatch)
-    signature = Mock()
-    monkeypatch.setattr(installer, "verify", signature)
+    release.subprocess.run.return_value.stdout = "cua-driver 0.38.0"
+    monkeypatch.setattr(release, "digest", Mock(side_effect=AssertionError("unexpected second hash")))
     driver = installer.install_cua()
     active = json.loads((root / "current-repl.json").read_text())
     receipt = json.loads((root / active["directory"] / "driver-release.json").read_text())
-    assert receipt["archive_sha256"] == release.digest(archive)
-    assert receipt["executable_sha256"] == release.digest(driver)
+    assert receipt["archive_sha256"] == installer.HASHES["darwin-universal"]
+    assert "executable_sha256" not in receipt
     assert "source_commit" not in receipt
-    assert signature.call_count == 1
     assert installer.install_cua() == driver
     download.assert_called_once()
-    assert signature.call_count == 2
+    assert release.subprocess.run.call_count == 2
+    assert all(call.args[0][1:] == ["--version"] for call in release.subprocess.run.call_args_list)
     if old_cli_install:
         assert old_driver.read_bytes() == b"old standalone driver"
     service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(enabled=True)))
@@ -311,7 +313,7 @@ async def test_cli_download_is_discovered_and_checked_by_repl(package, monkeypat
         await service.close()
 
 
-def test_download_with_invalid_signature_preserves_active_release(package, monkeypatch, capsys):
+def test_download_with_wrong_version_preserves_rejected_local_release(package, monkeypatch, capsys):
     from box_agent import cli
     from box_agent.tools import cua_install as installer
 
@@ -319,11 +321,14 @@ def test_download_with_invalid_signature_preserves_active_release(package, monke
     driver = release.install_release(archive, manifest, allow_development=True)
     previous = (root / "current-repl.json").read_bytes()
     stub_download(archive, monkeypatch)
-    monkeypatch.setattr(installer, "verify", Mock(side_effect=ValueError("signature invalid")))
+    signature = Mock(side_effect=ValueError("signature invalid"))
+    monkeypatch.setattr(installer, "verify", signature)
+    release.subprocess.run.return_value.stdout = "cua-driver 0.28.2"
     monkeypatch.setattr("sys.argv", ["box-agent", "install-cua"])
     assert cli.main() == 1
     output = capsys.readouterr().out
-    assert "signature invalid" in output
+    signature.assert_called_once_with(driver)
+    assert "must be version 0.38.0" in output
     assert (root / "current-repl.json").read_bytes() == previous
     assert release.installed_pinned_driver() == str(driver)
 

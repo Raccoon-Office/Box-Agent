@@ -47,18 +47,28 @@ def executable(directory: Path) -> Path:
     return directory / ("cua-driver.exe" if sys.platform == "win32" else "cua-driver")
 
 
-def shared_driver() -> Path | None:
+def shared_installation() -> tuple[Path, bool] | None:
     try:
-        directory = json.loads((shared_root() / "current.json").read_text())["directory"]
+        pointer = json.loads((shared_root() / "current.json").read_text())
+        directory = pointer["directory"]
         if not isinstance(directory, str) or not DIRECTORY.fullmatch(directory):
             return None
         arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
         if not directory.startswith(f"{VERSION}-{sys.platform}-{arch}-"):
             return None
         driver = executable(shared_root() / directory)
-        return driver if driver.is_file() else None
+        if not driver.is_file():
+            return None
+        # Older shared pointers do not identify the original macOS archive.
+        official = sys.platform != "darwin" or pointer.get("archiveSha256") == HASHES["darwin-universal"]
+        return driver, official
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def shared_driver() -> Path | None:
+    installed = shared_installation()
+    return installed[0] if installed else None
 
 
 def release(base: str | None = None) -> tuple[str, str]:
@@ -120,10 +130,14 @@ def extract(archive: Path, destination: Path) -> None:
                     raise ValueError("Unsupported CUA archive entry")
 
 
-def verify(driver: Path) -> None:
+def verify_version(driver: Path) -> None:
     output = subprocess.run([str(driver), "--version"], check=True, capture_output=True, text=True, timeout=20).stdout
     if not re.search(rf"(?<![\w.]){re.escape(VERSION)}(?![\w.])", output):
         raise ValueError(f"CUA driver must be version {VERSION}")
+
+
+def verify(driver: Path) -> None:
+    verify_version(driver)
     if sys.platform == "darwin":
         bundle = str(driver.parents[2])
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", bundle],
@@ -160,14 +174,14 @@ def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
     # The macOS ARM64 REPL shares verified installation receipts. Other platforms
     # retain their existing standalone Driver installation contract.
     mac_repl = supports_pinned_release()
-    if mac_repl:
-        installed = pinned_release.installed_pinned_driver()
-        existing = Path(installed) if installed else None
-    else:
-        existing = shared_driver()
-    if existing:
+    installed = pinned_release.installed_release() if mac_repl else shared_installation()
+    if installed:
+        existing, official = installed
         try:
-            verify(existing)
+            if official:
+                verify_version(existing)
+            else:
+                verify(existing)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             pass  # Repair in a new directory; keep the old pointer until verified.
         else:
@@ -204,12 +218,12 @@ def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
         driver = executable(payload)
         if sys.platform != "win32":
             driver.chmod(0o755)
-        verify(driver)
+        verify_version(driver)
         if mac_repl:
             receipt = {
                 "schema_version": 1, "platform": "darwin-arm64", "version": VERSION,
                 "size_bytes": downloaded,
-                "archive_sha256": expected, "executable_sha256": pinned_release.digest(driver),
+                "archive_sha256": expected,
                 "signing": "official",
             }
             return pinned_release.publish_verified_release(payload, receipt, Path(task))
@@ -219,7 +233,7 @@ def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
         payload.rename(destination)
         pointer = root / f".current-{uuid4()}.json"
         try:
-            pointer.write_text(json.dumps({"directory": directory}), encoding="utf-8")
+            pointer.write_text(json.dumps({"directory": directory, "archiveSha256": expected}), encoding="utf-8")
             pointer.replace(root / "current.json")
         finally:
             pointer.unlink(missing_ok=True)

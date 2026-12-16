@@ -57,6 +57,32 @@ def test_archive_paths_cannot_escape(name):
         installer.safe_path(name)
 
 
+@pytest.mark.parametrize("archive", [None, "0" * 64, installer.HASHES["darwin-universal"]])
+def test_intel_mac_only_reuses_official_archive_without_gatekeeper(isolated_root, monkeypatch, archive):
+    monkeypatch.setattr(installer.sys, "platform", "darwin")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+    directory = "0.38.0-darwin-x64-aabb"
+    driver = installer.executable(isolated_root / directory)
+    driver.parent.mkdir(parents=True)
+    driver.touch()
+    pointer = {"directory": directory}
+    if archive:
+        pointer["archiveSha256"] = archive
+    (isolated_root / "current.json").write_text(json.dumps(pointer))
+    commands = []
+
+    def run(cmd, **kwargs):
+        commands.append(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0, "cua-driver 0.38.0")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert installer.install_cua() == driver
+    expected = [str(driver)]
+    if archive != installer.HASHES["darwin-universal"]:
+        expected.extend(["/usr/bin/codesign", "/usr/sbin/spctl"])
+    assert commands == expected
+
+
 def test_shared_pointer_cannot_escape(isolated_root):
     isolated_root.mkdir()
     (isolated_root / "current.json").write_text(json.dumps({"directory": "../outside"}))
@@ -183,7 +209,7 @@ def test_install_publishes_verified_resource_and_second_install_reuses(isolated_
         if driver == previous:
             raise ValueError("CUA driver must be version 0.38.0")
         checks.append(driver)
-    monkeypatch.setattr(installer, "verify", verify)
+    monkeypatch.setattr(installer, "verify_version", verify)
     class Response(io.BytesIO):
         pass
     calls = []
@@ -214,10 +240,10 @@ def test_checksum_failure_does_not_publish_or_fall_back(isolated_root, monkeypat
         old.parent.mkdir()
         old.write_text("broken")
         pointer.write_text('{"directory":"old"}')
-        monkeypatch.setattr(installer, "shared_driver", lambda: old)
+        monkeypatch.setattr(installer, "shared_installation", lambda: (old, False))
         def invalid(driver):
             raise ValueError("Invalid driver")
-        monkeypatch.setattr(installer, "verify", invalid)
+        monkeypatch.setattr(installer, "verify_version", invalid)
     calls = []
     class Response(io.BytesIO):
         pass
