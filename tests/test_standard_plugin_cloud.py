@@ -690,7 +690,8 @@ async def test_real_acp_restart_reuses_data_and_rejected_reconnect_leaves_peer_l
     (home / "config/config.yaml").write_text(yaml.safe_dump(config))
     command = ("from tests.desktop_runtime_fixture import FixtureLLM; import box_agent.acp as acp; "
                "acp.LLMClient = FixtureLLM; from box_agent.acp.server import main; main()")
-    for expected in ("1", "2"):
+    count = home / "standard-plugin-data/cloud-echo" / INSTALL / "count"
+    for previous, expected in ((None, "1"), ("1", "2")):
         probe = AcpHostProbe(command=[sys.executable, "-c", command], cwd=home, timeout_s=15, env={
             "BOX_AGENT_HOME": str(home), "BOX_AGENT_DESKTOP_TEST_ROOT": str(home),
             "BOX_AGENT_STANDARD_PLUGINS_ENABLED": "1",
@@ -704,11 +705,26 @@ async def test_real_acp_restart_reuses_data_and_rejected_reconnect_leaves_peer_l
             await probe.initialize()
             first = await probe.session_new(cwd=str(home))
             assert (await probe.session_prompt(first, "fixture:normal"))["stopReason"] == "end_turn"
+            # Chat must neither launch the cloud process nor issue a live activation receipt.
+            async def registered():
+                while True:
+                    status = await probe.ext_request("mcp/status", PROBE)
+                    for row in status["servers"]:
+                        if row["name"] == "echo":
+                            assert status["standardPluginCloud"]["packagedCommand"]
+                            return row
+                    await asyncio.sleep(0.02)
+
+            row = await asyncio.wait_for(registered(), 5)
+            assert row["state"] == "deferred" and "standardCloud" not in row and "standardPackage" not in row
+            assert (count.read_text() if count.exists() else None) == previous
+            result = await probe.ext_request("mcp/reconnect", {"name": "echo"})
+            assert result["success"], result
             status = await probe.ext_request("mcp/status", PROBE)
-            assert status["standardPluginCloud"]["packagedCommand"]
             row = next(s for s in status["servers"] if s["name"] == "echo")
+            assert row["state"] == "connected" and row["standardPackage"] == wire[PACKAGE], row
             assert row["standardCloud"] == {**wire[CLOUD], "activation": ACTIVE}, row
-            assert (home / "standard-plugin-data/cloud-echo" / INSTALL / "count").read_text() == expected
+            assert count.read_text() == expected
             if expected == "2":
                 (source / "资源").write_bytes(b"changed")
                 failure = await probe.ext_request("mcp/reconnect", {"name": "echo"})

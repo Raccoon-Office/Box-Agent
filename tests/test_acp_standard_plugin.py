@@ -358,7 +358,8 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             return status
         status = await asyncio.wait_for(ready(), 5)
         assert not marker.exists()
-        assert {s["name"]: s["state"] for s in status["servers"]} == {"first": "deferred", "second": "deferred"}
+        states = {s["name"]: s["state"] for s in status["servers"] if s["owner"] == "standard-plugin"}
+        assert states == {"first": "deferred", "second": "deferred"}
         result = await probe.ext_request("mcp/reconnect", {"name": "second"})
         assert result["success"], result
         assert marker.read_text().splitlines() == ["second"]
@@ -447,6 +448,7 @@ FixtureLLM.generate_stream = select
         updates = collect_session_updates(probe.drain_notifications())
         assert "live-echo-verified" in message_text_from_updates(updates), updates
         status = await probe.ext_request("mcp/status")
-        assert {s["name"]: s["state"] for s in status["servers"]} == {"weather": "connected", "peer": "deferred"}
+        states = {s["name"]: s["state"] for s in status["servers"] if s["owner"] == "standard-plugin"}
+        assert states == {"weather": "connected", "peer": "deferred"}
     finally:
         await probe.stop()
