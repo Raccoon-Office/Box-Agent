@@ -384,8 +384,12 @@ async def _create_summary(
                 summary_messages = list(await run_session_write(
                     session_log, summary_projector, summary_messages, summary_llm,
                 ))
-            if max_image_count is not None:
-                summary_messages = limit_projected_image_count(summary_messages, max_image_count)
+            limited = limit_projected_image_count(summary_messages, max_image_count)
+            images_trimmed = limited is not summary_messages
+            if images_trimmed:
+                # The cached prefix cost includes the omitted images.
+                prefix_local_tokens = None
+                summary_messages = limited
         else:
             summary_messages[instruction_index] = instruction
 
@@ -398,7 +402,7 @@ async def _create_summary(
             # A projector may change overlays after each cut and must run again.
             raise _SummaryInputBudgetExceeded(
                 "Summary request exceeds the safe input budget", input_limit,
-                local_tokens if summary_projector is None and max_image_count is None else None,
+                local_tokens if summary_projector is None and not images_trimmed else None,
             )
         if usable_window is None:
             break

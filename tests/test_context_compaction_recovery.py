@@ -1433,6 +1433,24 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
 
 
 @pytest.mark.asyncio
+async def test_summary_sends_only_latest_fifty_images_without_changing_history():
+    from tests.test_image_context import image_block, image_blocks
+
+    provider = _Summary()
+    history = _history(size=12)
+    pictures = [image_block((index, 0, 0)) for index in range(53)]
+    history[1].content = [{"type": "text", "text": "First"}, *pictures[:25]]
+    history[-1].content = [{"type": "text", "text": "Last"}, *pictures[25:]]
+    original = [message.model_dump() for message in history]
+
+    outcome = await context_engine._maybe_summarize(provider, history, 100_000, 0, False, force=True)
+
+    assert outcome.mode == "summary" and outcome.summary_retries == 0
+    assert [image_blocks(request) for request in provider.requests] == [pictures[-50:]]
+    assert [message.model_dump() for message in history] == original
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reject_again", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
 async def test_summary_retries_with_newest_images_without_removing_history(reject_again, wrapped):

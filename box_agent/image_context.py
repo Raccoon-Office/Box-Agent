@@ -28,6 +28,7 @@ from .llm.image_payload import MAX_IMAGE_CONTEXT_BODY_BYTES, request_body_bytes
 from .schema import Message
 
 
+_MAX_REQUEST_IMAGES = 50
 _IMAGE_BLOCK_TYPES = {"input_image", "image", "image_url"}
 _REQUEST_LIMIT_NOTE = "[Media removed: request limit."
 _PROVIDER_IMAGE_COUNT_LIMIT = "provider_image_count_limit"
@@ -187,10 +188,14 @@ def _render_images(
     return result, rendered
 
 
-def limit_projected_image_count(messages: list[Message], limit: int) -> list[Message]:
+def _request_image_limit(reported: int | None) -> int:
+    return _MAX_REQUEST_IMAGES if reported is None else min(reported, _MAX_REQUEST_IMAGES)
+
+
+def limit_projected_image_count(messages: list[Message], limit: int | None) -> list[Message]:
     """Omit the oldest image blocks from an already projected request."""
     oldest, _ = _removal_order([], messages, oldest_first=True)
-    excess = len(oldest) - limit
+    excess = len(oldest) - _request_image_limit(limit)
     if excess <= 0:
         return messages
     removed = {oldest.popleft() for _ in range(excess)}
@@ -541,6 +546,7 @@ class ImageContext:
                 max_image_count: int | None = None) -> ImageProjection:
         from .kernel.context_engine import _fallback_context_estimate, _is_summary_marker
 
+        max_image_count = _request_image_limit(max_image_count)
         request_round = self.model_round + 1
         evicted: list[dict[str, Any]] = []
 
@@ -755,21 +761,24 @@ class ImageContext:
                     if inspect.iscoroutine(metrics):
                         metrics.close()
                     metrics = None
+            # Each remaining occurrence maps to one image for adapters without wire counts.
+            image_count = metrics.get("image_count") if metrics is not None else None
+            if type(image_count) is not int:
+                image_count = len(victims)
+            if image_count > max_image_count:
+                oldest, _ = _removal_order(
+                    [ref for ref, _ in hydrated.values()], messages, oldest_first=True,
+                )
+                to_remove = [key for key in oldest if key not in raw_removed][:image_count - max_image_count]
+                if not to_remove:
+                    blocked = "The complete model request exceeds the provider image count limit."
+                    break
+                removed = set(to_remove)
+                for key in to_remove:
+                    remove_image(key, _PROVIDER_IMAGE_COUNT_LIMIT)
+                victims = deque(key for key in victims if key not in removed)
+                continue
             if metrics is not None:
-                image_count = metrics.get("image_count")
-                if max_image_count is not None and type(image_count) is int and image_count > max_image_count:
-                    oldest, _ = _removal_order(
-                        [ref for ref, _ in hydrated.values()], messages, oldest_first=True,
-                    )
-                    to_remove = [key for key in oldest if key not in raw_removed][:image_count - max_image_count]
-                    if not to_remove:
-                        blocked = "The complete model request exceeds the provider image count limit."
-                        break
-                    removed = set(to_remove)
-                    for key in to_remove:
-                        remove_image(key, _PROVIDER_IMAGE_COUNT_LIMIT)
-                    victims = deque(key for key in victims if key not in removed)
-                    continue
                 body_bytes = metrics.get("required_body_bytes", metrics.get("body_bytes", 0))
                 fits = metrics.get("fits", True) and body_bytes <= MAX_IMAGE_CONTEXT_BODY_BYTES
             elif candidates or raw_images:
@@ -795,10 +804,11 @@ class ImageContext:
         manifest = {"phase": "prepared", "purpose": purpose, "requestRound": request_round,
                     "selected": selected, "encodedBytes": sum(item["base64Bytes"] for item in selected),
                     "evicted": evicted, "excluded": excluded}
-        if metrics is not None:
-            manifest["requestSize"] = metrics
-        if max_image_count is not None:
+        if candidates or raw_images:
             manifest["imageCountLimit"] = max_image_count
+            manifest["requestSize"] = {**(metrics or {}), "image_count": image_count}
+        elif metrics is not None:
+            manifest["requestSize"] = metrics
         if self._notices:
             manifest["notices"] = list(self._notices.values())
             manifest["noticeImageIds"] = list(self._notices)

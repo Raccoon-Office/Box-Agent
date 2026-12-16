@@ -318,8 +318,8 @@ async def test_proxy_rejection_is_actionable_and_remote_413_is_not_retried(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", ["count", "gateway", "at_limit", "smaller_count", "unrelated"])
-async def test_image_count_rejection_retries_current_step_with_recent_images(tmp_path, rejection):
+@pytest.mark.parametrize("rejection", ["none", "count", "gateway", "at_limit", "smaller_count", "unrelated"])
+async def test_image_count_is_capped_before_sending_and_retries_only_for_lower_limits(tmp_path, rejection):
     from contextlib import closing
 
     from box_agent.events import DoneEvent, ErrorEvent, StopReason
@@ -356,7 +356,9 @@ async def test_image_count_rejection_retries_current_step_with_recent_images(tmp
                 "function": {"name": "read_video", "arguments": "{}"},
             }])
         count = len(image_blocks(body))
-        limit = 49 if rejection == "smaller_count" and len(requests) > 5 else 50
+        limit = 50 if rejection == "none" else 49
+        if rejection == "smaller_count" and len(requests) > 5:
+            limit = 48
         if count > limit:
             message = f"image num {count} exceeds limit {limit}"
             if rejection in ("gateway", "at_limit"):
@@ -394,26 +396,26 @@ async def test_image_count_rejection_retries_current_step_with_recent_images(tmp
             assert all((log.path.parent / reference["contentRef"]).is_file() for reference in restored.images)
             reported_limits = [event["data"]["imageContext"] for event in log.events
                                if event["type"] == "request/context"
-                               and event["data"].get("imageContext", {}).get("imageCountLimit") == 50]
+                               and event["data"].get("imageContext", {}).get("imageCountLimit") is not None]
 
     fatal = [event for event in events if isinstance(event, ErrorEvent) and event.is_fatal]
     assert tool_runs == ["read_video"]
     counts = [len(image_blocks(body)) for body in requests]
-    if rejection in ("unrelated", "at_limit"):
-        assert counts == [16, 32, 48, 48, 54]
-        assert len(fatal) == 1
-        return
-
-    assert counts == [16, 32, 48, 48, 54, 50]
-    assert reported_limits and reported_limits[-1]["requestSize"]["image_count"] == 50
+    retry = rejection in ("count", "gateway", "smaller_count")
+    assert counts == [16, 32, 48, 48, 50] + ([49] if retry else [])
+    expected = 49 if retry else 50
+    assert reported_limits[-1]["imageCountLimit"] == expected
+    assert reported_limits[-1]["requestSize"]["image_count"] == expected
     assert [ref["imageId"] for ref in reported_limits[-1]["selected"]] == [
-        ref["imageId"] for ref in restored.images[4:]
+        ref["imageId"] for ref in restored.images[-expected:]
     ]
-    assert image_blocks(requests[-1]) == image_blocks(requests[-2])[4:]
+    assert image_blocks(requests[4])[:44] == image_blocks(requests[3])[4:]
+    if retry:
+        assert image_blocks(requests[5]) == image_blocks(requests[4])[1:]
     assert any("The transcript has timestamps." in str(message["content"])
                for message in requests[-1]["messages"] if message["role"] == "tool")
     done = [event.stop_reason for event in events if isinstance(event, DoneEvent)]
-    if rejection in ("count", "gateway"):
+    if rejection in ("none", "count", "gateway"):
         assert not fatal
         assert done[-1] == StopReason.END_TURN
         assert all(ref["delivered"] for ref in restored.images[-6:])
