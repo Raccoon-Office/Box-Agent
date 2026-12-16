@@ -69,6 +69,11 @@ async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_pe
         with pytest.raises(RequestError, match="Expected ACP field expertTeam") as error:
             await call("session/new", {"cwd": str(tmp_path), "mcpServers": [], "_meta": {"expert_team": team}})
         assert error.value.code == -32602
+        with pytest.raises(RequestError, match="INVALID_DEVICE_EXPERT") as error:
+            await call("session/new", {"cwd": str(tmp_path), "mcpServers": [], "_meta": {
+                "device": {"version": 1}, "deviceExpert": {"id": "local"}, "expertTeam": team,
+            }})
+        assert error.value.code == -32602
         assert host._sessions[peer["sessionId"]] is original
         reply = await call("session/prompt", {
             "sessionId": peer["sessionId"], "prompt": [{"type": "text", "text": "continue"}],
@@ -97,6 +102,24 @@ async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_pe
         client_writer.close()
         agent_writer.close()
         await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
+async def test_device_tool_requirements_match_enabled_session_tools(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    host._conn.ext_method = AsyncMock()
+    names = ["device_list", "session_start"]
+    expert = {"id": "team-helper", "name": "Helper", "requiredSkills": names,
+              "skillBindings": [{"source": "TOOL", "slug": name} for name in names]}
+    try:
+        with pytest.raises(RequestError) as error:
+            await host.new_session(str(tmp_path), [], expert=expert, device=None)
+        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
+        created = await host.new_session(str(tmp_path), [], expert=expert, device={"version": 1})
+        assert set(names) <= host._sessions[created.session_id].agent.tools.keys()
+        host._conn.ext_method.assert_not_called()
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.asyncio

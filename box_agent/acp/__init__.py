@@ -2649,12 +2649,13 @@ class BoxACPAgent:
         self, params: NewSessionRequest, upstream_session_id: str, session_id: str, *, load_existing=False,
     ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
+        device_enabled = _device_enabled(meta)
         device_expert = meta.get("deviceExpert")
         if device_expert is not None:
             if (not isinstance(device_expert, dict) or set(device_expert) != {"id"}
                     or not isinstance(device_expert["id"], str)
                     or not device_expert["id"].strip() or len(device_expert["id"]) > 200
-                    or not _device_enabled(meta) or "expert" in meta or "expertTeam" in meta):
+                    or not device_enabled or "expert" in meta or "expert_team" in meta):
                 raise RequestError(-32602, "INVALID_DEVICE_EXPERT")
         previous = self._sessions.get(session_id)
         llm_binding = (_normalize_llm_binding(meta)
@@ -3138,10 +3139,13 @@ class BoxACPAgent:
 
         process_owner_id = f"acp-runtime-{uuid4().hex}"
 
+        if device_enabled:
+            from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
+
         def preflight_expert_dependencies(session_log: SessionLog | None):
             if expert_context is None:
                 return
-            expert_tools = set()
+            expert_tools = set(TOOL_NAMES.values()) if device_enabled else set()
             if not utility:
                 expert_tools.update(tool.name for tool in [*self._base_tools, *tools])
                 runtime_context = build_skill_runtime_context(
@@ -3384,8 +3388,7 @@ class BoxACPAgent:
                     _restored_user_source_text, session_log, replay.stop if replay is not None else None,
                 ))
             session_skill_loader = state.skill_loader
-            if _device_enabled(meta):
-                from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
+            if device_enabled:
                 state.device_delegations = DeviceDelegations(
                     session_id, self._conn.ext_method,
                     lambda: state.current_turn_id if state.turn_active and not state.cancelled else "",
