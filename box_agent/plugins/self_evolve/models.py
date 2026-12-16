@@ -70,7 +70,7 @@ class Scope:
     user: str
 
     def __post_init__(self) -> None:
-        if any(not isinstance(s, str) or not s.strip() or len(s) > 256 for s in (self.tenant, self.user)):
+        if any(not isinstance(s, str) or not s.strip() for s in (self.tenant, self.user)):
             raise ValueError("invalid trusted memory identity")
 
     @property

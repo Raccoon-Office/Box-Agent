@@ -172,7 +172,8 @@ async def test_acp_switches_apply_before_host_skill_selection_and_to_learning(tm
 
 
 @pytest.mark.asyncio
-async def test_experience_overrides_are_scoped_to_one_acp_prompt_and_bad_metadata_leaves_peer_usable():
+@pytest.mark.parametrize("user_id", ["alice", "a" * 257], ids=["ordinary", "long-user-id"])
+async def test_experience_overrides_are_scoped_to_one_acp_prompt_and_bad_metadata_leaves_peer_usable(user_id):
     repository = Path(__file__).resolve().parents[1]
     workspace = repository / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -186,7 +187,7 @@ async def test_experience_overrides_are_scoped_to_one_acp_prompt_and_bad_metadat
             assert initialized["_meta"]["selfEvolve"] == {
                 "protocolVersion": 1, "defaults": {"learn": False, "useExperience": False},
             }
-            identity = {"tenantId": "team", "userId": "alice"}
+            identity = {"tenantId": "team", "userId": user_id}
             first = await probe.session_new(cwd=directory, meta={"memory": identity})
             peer = await probe.session_new(cwd=directory)
             for invalid in (["learn"], {"learn": "false"}, {"useExperience": 1}):
@@ -207,4 +208,4 @@ async def test_experience_overrides_are_scoped_to_one_acp_prompt_and_bad_metadat
         owners = [record["data"] for path in (root / "profile/sessions").rglob("*.jsonl")
                   for line in path.read_text().splitlines()
                   if (record := json.loads(line)).get("type") == "experience/subjects"]
-        assert [(item["turn"], item["scope"]) for item in owners] == [(1, {"tenant": "team", "user": "alice"})]
+        assert [(item["turn"], item["scope"]) for item in owners] == [(1, {"tenant": "team", "user": user_id})]
