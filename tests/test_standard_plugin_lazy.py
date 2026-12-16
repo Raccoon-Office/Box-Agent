@@ -164,3 +164,93 @@ async def test_saved_card_can_open_idle_plugin_and_cache_failure_is_optional(pro
     await asyncio.gather(*tuple(mcp_loader._mcp_recovery_jobs))
     tool, = mcp_loader.get_mcp_tools_for_server("echo")
     assert (await tool.execute(text="live")).success
+
+
+async def test_cancelled_cloud_copies_cannot_hold_process_exit():
+    import sys
+
+    program = """
+import asyncio, threading
+from box_agent.tools import standard_plugin_cloud as cloud
+
+started = []
+def stall(*args):
+    started.append(True)
+    threading.Event().wait(30)
+    raise AssertionError("test should have exited")
+
+async def open_plugin():
+    async with cloud.cloud_stdio(None, lambda: True):
+        raise AssertionError("cancelled plugin started")
+
+async def main():
+    cloud._prepare = stall
+    tasks = [asyncio.create_task(open_plugin()) for _ in range(12)]
+    while len(started) < 4:
+        await asyncio.sleep(0.01)
+    await asyncio.wait_for(asyncio.to_thread(lambda: None), 1)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(started) == 4
+    try:
+        await asyncio.wait_for(open_plugin(), 3)
+    except OSError as exc:
+        assert "busy" in str(exc)
+    else:
+        raise AssertionError("exhausted pool accepted a new writer")
+    assert len(started) == 4
+
+asyncio.run(main())
+print("cancelled", flush=True)
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", program, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert (await asyncio.wait_for(process.stdout.readline(), 10)).strip() == b"cancelled"
+        assert await asyncio.wait_for(process.wait(), 3) == 0, await process.stderr.read()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+async def test_cancelled_cloud_copy_keeps_its_directory_until_the_writer_stops(tmp_path, monkeypatch):
+    from box_agent.tools import standard_plugin_cloud as cloud
+
+    release, finished = threading.Event(), threading.Event()
+    roots = []
+
+    def hold_copy(definition, root):
+        roots.append(root)
+        assert release.wait(5)
+        (root / "last-write").touch()
+        finished.set()
+        return {}
+
+    async def open_plugin():
+        async with cloud.cloud_stdio(None, lambda: True):
+            pytest.fail("cancelled plugin started")
+
+    monkeypatch.setattr(cloud.tempfile, "tempdir", str(tmp_path.resolve()))
+    monkeypatch.setattr(cloud, "_launch_spec", hold_copy)
+    task = asyncio.create_task(open_plugin())
+    try:
+        async def started():
+            while not roots:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(started(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert roots[0].is_dir()
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 2)
+    for _ in range(200):
+        if not roots[0].exists():
+            break
+        await asyncio.sleep(0.01)
+    assert not roots[0].exists()

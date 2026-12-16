@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -24,7 +25,8 @@ if TYPE_CHECKING:
 
 # A stalled volume must not consume prompt workers. A running copy retains its
 # worker through the source recheck even if the caller has already timed out.
-_launch_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cloud-launch")
+_launch_workers = PluginFileReader(limit=4, timeout=1.0)
+# Only local temporary copies reach this executor, never the cloud volume.
 _cleanup_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-cleanup")
 
 
@@ -255,11 +257,11 @@ def _prepare(definition: ResolvedMcpServer, still_published: Callable[[], bool])
 @asynccontextmanager
 async def cloud_stdio(definition: ResolvedMcpServer, still_published: Callable[[], bool]) -> AsyncIterator[dict]:
     """Own the copy until stdio closes, including cancellation during an off-loop copy."""
-    pending = _launch_workers.submit(_prepare, definition, still_published)
+    pending = await _launch_workers.submit(partial(_prepare, definition, still_published))
     try:
         directory, spec = await asyncio.wrap_future(pending)
     except asyncio.CancelledError:
-        # Drop queued copies. A running writer owns cleanup until it finishes,
+        # Cancel unstarted copies. A running writer owns cleanup until it finishes,
         # even if the caller's event loop has already closed.
         def discard(done: Future) -> None:
             if not done.cancelled() and done.exception() is None:

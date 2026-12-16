@@ -1,6 +1,7 @@
 """Read-only locations published by the native host for its current principal."""
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import stat
@@ -18,7 +19,7 @@ _T = TypeVar("_T")
 
 
 class PluginFileReader:
-    """Run optional file reads off the caller's thread with bounded concurrency.
+    """Run optional file operations off the caller's thread with bounded concurrency.
 
     A stuck filesystem call can outlive its waiter. Daemon threads do not hold
     up process exit. Only the caller may publish data, never a late worker.
@@ -32,9 +33,28 @@ class PluginFileReader:
         deadline = monotonic() + self.timeout
         if not self._slots.acquire(timeout=self.timeout if wait_for_slot else 0):
             raise OSError("standard-plugin: filesystem busy")
+        pending = self._start(operation)
+        try:
+            return pending.result(timeout=max(0, deadline - monotonic()))
+        except FutureTimeout as error:
+            raise OSError("standard-plugin: filesystem timeout") from error
+
+    async def submit(self, operation: Callable[[], _T]) -> Future[_T]:
+        """Bound admission without queuing abandoned writes in a shared executor."""
+        deadline = monotonic() + self.timeout
+        while not self._slots.acquire(blocking=False):
+            if monotonic() >= deadline:
+                raise OSError("standard-plugin: filesystem busy")
+            await asyncio.sleep(0.02)
+        return self._start(operation)
+
+    def _start(self, operation: Callable[[], _T]) -> Future[_T]:
         pending: Future[_T] = Future()
 
         def run() -> None:
+            if not pending.set_running_or_notify_cancel():
+                self._slots.release()
+                return
             try:
                 result = operation()
             except BaseException as error:
@@ -49,10 +69,7 @@ class PluginFileReader:
         except RuntimeError as error:
             self._slots.release()
             raise OSError("standard-plugin: filesystem unavailable") from error
-        try:
-            return pending.result(timeout=max(0, deadline - monotonic()))
-        except FutureTimeout as error:
-            raise OSError("standard-plugin: filesystem timeout") from error
+        return pending
 
 
 def standard_plugins_enabled() -> bool:
