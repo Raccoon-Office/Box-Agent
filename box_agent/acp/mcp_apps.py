@@ -6,6 +6,7 @@ against the current connection; no persistent connection handle is required.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -13,8 +14,9 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import logging
+import re
 from traceback import walk_tb
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from acp import RequestError
 import httpx
@@ -23,11 +25,15 @@ from pydantic import ValidationError
 
 from box_agent.composition import standalone_tool_hooks
 from box_agent.kernel.hook_types import copy_data
+from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 from box_agent.session_log import run_session_write
 from box_agent.tools.base import ToolInvocationContext
 from box_agent.tools.chat_references import ChatReferences
 from box_agent.tools.model_tool_context import set_model_tool_context, reset_model_tool_context
 from box_agent.tools.mcp_app_followup import McpAppFollowupTool, McpAppObservations, model_observation
+
+if TYPE_CHECKING:
+    from box_agent.tools.mcp_loader import McpAppBinding
 
 log = logging.getLogger(__name__)
 VERSION = 1
@@ -100,22 +106,61 @@ def _bounded_copy(value: Any, limit: int) -> Any:
     return json.loads(encoded)
 
 
-def _active_events(state: Any) -> list[dict[str, Any]]:
-    events = state.agent.session_log._active_events()
-    reset = max((i for i, item in enumerate(events) if item["type"] == "surface/reset"), default=-1)
-    return events[reset + 1:]
+def _snapshot_events(state: Any, call_id: str | None = None) -> list[dict[str, Any]]:
+    """Only one call may own an ID, even when a legacy log has several snapshots."""
+    calls: Counter[str] = Counter()
+    snapshots = []
+    for event in reversed(state.agent.session_log._active_events()):
+        if event["type"] == "surface/reset":
+            break
+        if event["type"] == "tool/call":
+            owner = event["data"].get("callId")
+            if isinstance(owner, str) and (call_id is None or owner == call_id):
+                calls[owner] += 1
+        elif event["type"] == SNAPSHOT_EVENT:
+            owner = event["data"].get("toolCallId")
+            if isinstance(owner, str) and (call_id is None or owner == call_id):
+                snapshots.append(event)
+    return [event for event in reversed(snapshots) if calls[event["data"]["toolCallId"]] == 1]
 
 
 def _saved_snapshot(state: Any, call_id: str) -> dict[str, Any] | None:
-    events = _active_events(state)
-    # A host cannot manufacture a snapshot that was never attached to a real call.
-    if not any(item["type"] == "tool/call" and item["data"].get("callId") == call_id for item in events):
-        return None
-    for item in reversed(events):
-        if item["type"] == SNAPSHOT_EVENT and item["data"].get("toolCallId") == call_id:
-            return deepcopy(item["data"])
-    return None
+    snapshots = _snapshot_events(state, call_id)
+    return deepcopy(snapshots[-1]["data"]) if snapshots else None
 
+
+def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Public fields shared by live updates, replay and snapshot reads; never expose the binding."""
+    if "standardPlugin" not in snapshot:
+        return {}
+    fields = {"standardPlugin": snapshot["standardPlugin"]}
+    if snapshot.get("auxPane") is True:
+        fields["auxPane"] = True
+    if snapshot.get("preferredDisplayMode") == "panel":
+        fields["preferredDisplayMode"] = "panel"
+    return fields
+
+
+def _valid_standard_history(snapshot: dict[str, Any], binding: McpAppBinding) -> bool:
+    from box_agent.tools.mcp_loader import MCPTool, get_mcp_config_paths
+
+    marker = snapshot.get("standardPlugin")
+    tool = snapshot.get("tool")
+    saved = snapshot.get("standardBinding")
+    source = get_mcp_config_paths().get("standard-plugin")
+    return (
+        isinstance(marker, dict) and marker.keys() == {"id", "version", "server", "tool"}
+        and all(isinstance(marker[key], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", marker[key])
+                for key in ("id", "version", "server"))
+        and binding.local_standard_plugin == (marker["id"], marker["version"])
+        and marker["server"] == snapshot["serverName"]
+        and isinstance(marker["tool"], str) and STANDARD_TOOL_NAME.fullmatch(marker["tool"]) is not None
+        and isinstance(tool, dict) and marker["tool"] == tool.get("name")
+        and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                for value in (saved, binding.standard_binding))
+        # Legacy snapshots lack provenance: keep exact binding reuse, never infer a local grant.
+        and bool(source) and snapshot.get("standardSource") == MCPTool.standard_app_source(source, saved, marker)
+    )
 
 
 @dataclass
@@ -164,12 +209,9 @@ class McpAppsACP:
                     or getattr(state, "_closed", False) or getattr(state, "_mcp_apps_closing", False)):
                 return []
             def created():
-                events = _active_events(state)
-                calls = {event["data"].get("callId") for event in events if event["type"] == "tool/call"}
                 return list(dict.fromkeys(
-                    event["data"]["toolCallId"] for event in events
-                    if event["type"] == SNAPSHOT_EVENT and event["seq"] >= start_sequence
-                    and event["data"].get("toolCallId") in calls
+                    event["data"]["toolCallId"] for event in _snapshot_events(state)
+                    if event["seq"] >= start_sequence
                 ))
             cards = await run_session_write(state.agent.session_log, created)
             handled = self.observations.handled_cards(session_id)
@@ -183,13 +225,9 @@ class McpAppsACP:
         if action == "list":
             def cards():
                 values = []
-                for event in reversed(_active_events(state)):
-                    if event["type"] != SNAPSHOT_EVENT:
-                        continue
+                for event in reversed(_snapshot_events(state)):
                     saved = event["data"]
                     if any(item["tool_call_id"] == saved["toolCallId"] for item in values):
-                        continue
-                    if _saved_snapshot(state, saved["toolCallId"]) is None:
                         continue
                     values.append({"tool_call_id": saved["toolCallId"], "server_name": saved["serverName"],
                                    "tool_name": saved["tool"]["name"],
@@ -249,13 +287,24 @@ class McpAppsACP:
                 return self.observations.receipt(watch)
             return result
         if action == "query":
-            from box_agent.tools.mcp_loader import current_mcp_app_binding
-            binding = current_mcp_app_binding(saved["serverName"], lambda: self._allowed_connectors(state, {}))
-            return await self._followup_query(session_id, state, saved, binding, watch, params, context)
+            return await self._followup_query(session_id, state, saved, watch, params, context)
         raise ValueError("MCP_APP_INVALID_FOLLOWUP_ACTION")
 
-    async def _followup_query(self, session_id, state, saved, binding, watch, params, context):
+    async def _followup_query(self, session_id, state, saved, watch, params, context):
         from box_agent.tools.mcp_loader import call_mcp_app_tool, resolve_mcp_app_tool
+
+        def allowed_connectors():
+            return self._allowed_connectors(state, {})
+
+        binding = self._snapshot_binding(saved, allowed_connectors)
+
+        def query_access():
+            # The loader repeats this grant check at admission and immediately before dispatch.
+            selected = allowed_connectors()
+            if binding.standard_binding is not None:
+                self._snapshot_binding(saved, lambda: selected)
+            return selected
+
         if watch.status != "active":
             return self.observations.receipt(watch)
         if not self.observations.card_closed(watch):
@@ -271,7 +320,7 @@ class McpAppsACP:
             raise ValueError("MCP_APP_INVALID_QUERY")
         target = resolve_mcp_app_tool(saved["serverName"], name, server_identity=binding.server_identity,
                                       generation=binding.generation, actor="model",
-                                      allowed_connector_ids=lambda: self._allowed_connectors(state, {}))
+                                      allowed_connector_ids=query_access)
         annotations = target.mcp_descriptor.get("annotations")
         if not isinstance(annotations, dict) or annotations.get("readOnlyHint") is not True:
             raise ValueError("MCP_APP_QUERY_NOT_READ_ONLY")
@@ -317,10 +366,13 @@ class McpAppsACP:
                     result = await call_mcp_app_tool(
                         saved["serverName"], name, arguments, server_identity=binding.server_identity,
                         generation=binding.generation, actor="model",
-                        allowed_connector_ids=lambda: self._allowed_connectors(state, {}), invocation_context=context,
+                        allowed_connector_ids=query_access, invocation_context=context,
                         is_cancelled=lambda: revoked() or not authorized(),
                     )
                 self._assert_current(session_id, state)
+                if (binding.standard_binding is not None
+                        and self._snapshot_binding(saved, allowed_connectors, completed_call=True) != binding):
+                    raise _error("APP_BINDING_EXPIRED")
                 if watch.status != "active":
                     return self.observations.receipt(watch)
                 self.observations.observe(session_id, watch.tool_call_id, name, arguments, result,
@@ -361,7 +413,7 @@ class McpAppsACP:
         snapshot = _saved_snapshot(state, call_id)
         if snapshot is None:
             return None
-        marker = {"version": VERSION, "resourceUri": snapshot["resourceUri"]}
+        marker = {"version": VERSION, "resourceUri": snapshot["resourceUri"], **_standard_app_fields(snapshot)}
         title = snapshot.get("tool", {}).get("title")
         if isinstance(title, str) and title.strip():
             marker["title"] = title[:256]
@@ -410,13 +462,27 @@ class McpAppsACP:
             raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
         return session_id, state, snapshot
 
+    @staticmethod
+    def _snapshot_binding(snapshot, allowed_connectors, *, completed_call=False, allow_read_only=False):
+        from box_agent.tools.mcp_loader import current_mcp_app_binding
+        binding = current_mcp_app_binding(snapshot["serverName"], allowed_connectors, completed_call=completed_call)
+        # Enforce both directions: an old unlabelled snapshot cannot attach to a
+        # new plugin, nor may a regular server inherit a plugin's saved call.
+        protected = ("standardPlugin" in snapshot or "standardBinding" in snapshot or "standardSource" in snapshot
+                     or binding.standard_binding is not None)
+        if protected and (not binding.standard_binding or snapshot.get("standardBinding") != binding.standard_binding):
+            if allow_read_only and _valid_standard_history(snapshot, binding):
+                return None  # Saved data only; never give the caller a replacement binding.
+            raise _error("APP_SERVER_CHANGED")
+        return binding
+
     def _resolve(self, params: dict[str, Any], *, opening: bool = False, completed_call: bool = False):
         from box_agent.tools.mcp_apps import McpAppError
-        from box_agent.tools.mcp_loader import current_mcp_app_binding
         session_id, state, snapshot = self._history(params)
         try:
-            binding = current_mcp_app_binding(
-                snapshot["serverName"], lambda: self._allowed_connectors(state, params), completed_call=completed_call,
+            binding = self._snapshot_binding(
+                snapshot, lambda: self._allowed_connectors(state, params), completed_call=completed_call,
+                allow_read_only=opening and params.get("allowReadOnly") is True,
             )
         except McpAppError as exc:
             # A credential update may revoke the old epoch just before its
@@ -424,8 +490,6 @@ class McpAppsACP:
             if opening and exc.code == "APP_SERVER_CHANGED":
                 raise _error("APP_SERVER_UNAVAILABLE") from exc
             raise
-        # Capture the current connection for this request only. An open App
-        # continues on the replacement connection after a reconnect.
         return session_id, state, snapshot, binding
 
     def _assert_current(self, session_id: str, state: Any) -> None:
@@ -471,8 +535,11 @@ class McpAppsACP:
             session_id, state, snapshot, binding = self._resolve(params, opening=method == "mcp/apps/snapshot")
             if method == "mcp/apps/snapshot":
                 result = {"version": VERSION, "resourceUri": snapshot["resourceUri"], "serverName": snapshot["serverName"], "tool": snapshot["tool"],
-                          "arguments": snapshot["arguments"], "result": snapshot["result"]}
-                if params.get("retryConnection") is True and used_connection_retry:
+                          "arguments": snapshot["arguments"], "result": snapshot["result"],
+                          **_standard_app_fields(snapshot)}
+                if binding is None:
+                    result["readOnly"] = True
+                elif params.get("retryConnection") is True and used_connection_retry:
                     result["retryConnectionUsed"] = True
                 return result
             if method == "mcp/apps/resource":

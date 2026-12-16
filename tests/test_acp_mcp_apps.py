@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 import json
 from pathlib import Path
 import socket
@@ -23,9 +24,9 @@ from box_agent.plugins.hooks import HookProviderPort, HookSpec
 from box_agent.schema import StreamEvent, ToolCall, FunctionCall
 from box_agent.tools import mcp_loader
 from box_agent.tools.base import Tool
-from box_agent.tools.completion_checks import CompletionIssue
+from box_agent.tools.completion_checks import CompletionContext, CompletionIssue
 from box_agent.tools.mcp_apps import set_mcp_apps_host_capability
-from box_agent.tools.mcp_sources import ResolvedMcpServer
+from box_agent.tools.mcp_sources import McpConfigSource, ResolvedMcpServer
 from box_agent.tools.skill_tool import GetSkillTool
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mcp_apps_server.py"
@@ -96,7 +97,7 @@ class StableFlightsLLM(FlightsLLM):
 
 
 @asynccontextmanager
-async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_tool=None):
+async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_tool=None, standard_definition=None):
     conn, llm = Connection(), (StableFlightsLLM() if interface_version == 2 else FlightsLLM())
     config = Config(llm=LLMConfig(api_key="test"),
         agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=4, tool_interface_version=interface_version),
@@ -110,8 +111,16 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_
         env["MCP_APPS_FIXTURE_EXIT_AFTER_TOOL"] = exit_after_tool
     backend = mcp_loader.MCPServerConnection("flight-fixture", command=sys.executable,
         args=[str(FIXTURE)], env=env, connect_timeout=10)
+    backend.standard_definition = standard_definition
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
     monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
+    if standard_definition is not None:
+        # Plugin launches check both the registered definition and epoch before opening stdio.
+        monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {backend.name: standard_definition})
+        monkeypatch.setattr(mcp_loader, "_mcp_sources", (
+            McpConfigSource(standard_definition.owner, Path(standard_definition.source_path)),
+        ))
+        backend._app_epoch = mcp_loader._begin_mcp_connection(backend.name)
     catalog = mcp_loader.get_mcp_tool_catalog()
     catalog.clear()
     try:
@@ -632,6 +641,124 @@ async def test_app_reply_checks_its_original_binding_and_preserves_its_receipt(t
                 await replacement.disconnect()
 
 
+@pytest.fixture
+def standard_flights():
+    return ResolvedMcpServer(
+        name="flight-fixture", config={}, owner="standard-plugin", config_id="standard-plugin:flight-fixture",
+        connector_id=None, connector_name=None, source_path="<fixture>", fingerprint="a" * 64,
+        standard_package={"id": "travel", "version": "1.1.0", "slots": [
+            {"type": "aux_pane", "tool": "list_flights", "title": "Flights"}]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_reactivated_standard_card_returns_only_opted_in_read_only_history(
+    tmp_path, monkeypatch, standard_flights,
+):
+    async with environment(tmp_path, monkeypatch, standard_definition=standard_flights) as (
+        host, _, _, backend, session_id, record,
+    ):
+        params = request(session_id, allowReadOnly=True)
+        original = await host.ext_method("mcp/apps/snapshot", request(session_id))
+        assert original["standardPlugin"] == {
+            "id": "travel", "version": "1.1.0", "server": "flight-fixture", "tool": "list_flights"}
+        assert original["auxPane"] is True and not {"standardBinding", "standardSource"} & original.keys()
+        assert await host.ext_method("mcp/apps/snapshot", params) == original
+
+        backend.standard_definition = replace(standard_flights, fingerprint="b" * 64)
+        await host.load_session(str(tmp_path), session_id)
+        for flag in (False, 1, "true"):
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", request(session_id, allowReadOnly=flag))
+
+        def unexpected_reconnect(*args, **kwargs):
+            pytest.fail("reading saved results must not reconnect to the replacement")
+
+        monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", unexpected_reconnect)
+        for extra in ({}, {"retryConnection": True}):
+            restored = await host.ext_method("mcp/apps/snapshot", {**params, **extra})
+            assert restored == {**original, "readOnly": True}
+        for method, denied in [
+            ("snapshot", request(session_id)),
+            ("resource", {**params, "uri": original["resourceUri"]}),
+            ("call", {**params, "interactionId": "retry", "name": "refresh_flights", "arguments": {"previous": 1}}),
+        ]:
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/" + method, denied)
+        assert [entry["name"] for entry in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
+async def test_read_only_history_requires_authorized_current_standard_binding(
+    tmp_path, monkeypatch, standard_flights,
+):
+    async with environment(tmp_path, monkeypatch, standard_definition=standard_flights) as (
+        host, _, _, backend, session_id, _,
+    ):
+        params = request(session_id, allowReadOnly=True)
+        replacement = replace(standard_flights, fingerprint="b" * 64)
+        for other in (None, {"id": "unrelated"}, {"version": "2.0.0"}):
+            backend.standard_definition = None if other is None else replace(
+                replacement, standard_package={**standard_flights.standard_package, **other},
+            )
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
+        for invalid in ("!", "b" * 63, "B" * 64, "x" * 64):
+            backend.standard_definition = replace(replacement, fingerprint=invalid)
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
+        backend.standard_definition = replacement
+        with monkeypatch.context() as other_source:
+            other_source.setattr(mcp_loader, "_mcp_sources", (McpConfigSource("standard-plugin", Path("other")),))
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
+        with pytest.raises(RequestError, match="MCP_APP_INVALID_REQUEST"):
+            await host.ext_method("mcp/apps/snapshot", {**params, "connectorContext": {}})
+        monkeypatch.setattr(backend, "connector_id", "travel")
+        with pytest.raises(RequestError, match="APP_CONNECTOR_DISABLED"):
+            await host.ext_method("mcp/apps/snapshot", params)
+        monkeypatch.setattr(backend, "connector_id", None)
+        mcp_loader._begin_mcp_connection(backend.name)
+        with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", params)
+        await backend.disconnect()
+        with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", params)
+
+
+@pytest.mark.asyncio
+async def test_read_only_history_requires_valid_saved_marker_binding_and_unique_call(
+    tmp_path, monkeypatch, standard_flights,
+):
+    async with environment(tmp_path, monkeypatch, standard_definition=standard_flights) as (
+        host, _, _, backend, session_id, _,
+    ):
+        params = request(session_id, allowReadOnly=True)
+        backend.standard_definition = replace(standard_flights, fingerprint="b" * 64)
+        with pytest.raises(RequestError, match="MCP_APP_SESSION_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", {**params, "sessionId": "missing"})
+        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", {**params, "toolCallId": "missing"})
+        log = host._sessions[session_id].agent.session_log
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"]
+        marker = saved["standardPlugin"]
+        for invalid in [
+            {"standardPlugin": None}, {"standardPlugin": {}}, {"standardPlugin": {**marker, "id": " "}},
+            {"standardPlugin": {**marker, "version": 1}}, {"standardPlugin": {**marker, "server": "other"}},
+            {"standardPlugin": {**marker, "tool": "refresh_flights"}},
+            {"standardBinding": None}, {"standardBinding": " "}, {"standardBinding": 1},
+            {"standardBinding": "!"}, {"standardBinding": "c" * 64},
+            {"standardSource": "user"}, {"standardSource": "0" * 64},
+        ]:
+            log.append(SNAPSHOT_EVENT, {**saved, **invalid}, ignorable=True)
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        log.append("tool/call", {"callId": saved["toolCallId"]})
+        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", params)
+
+
 @pytest.mark.asyncio
 async def test_history_recovers_snapshot_and_resources_without_running_tools(tmp_path, monkeypatch):
     async with environment(tmp_path, monkeypatch) as (host, conn, llm, backend, session_id, record):
@@ -1083,11 +1210,25 @@ async def test_default_v2_call_tool_captures_original_call_id_and_full_input(tmp
 
 
 @pytest.mark.asyncio
-async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_path):
+@pytest.mark.parametrize('projected', [False, True])
+async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_path, monkeypatch, projected):
     state_dir = tmp_path / 'wire-state'
+    package = {'id': 'travel', 'version': '1.1.0', 'slots': [
+        {'type': 'composer_toggle', 'skill': 'flight-search', 'title': 'Find flights'},
+        {'type': 'aux_pane', 'tool': 'list_flights', 'title': 'Flights'}]}
+    if projected:
+        root = state_dir / 'standard-plugins' / ('a' * 64)
+        root.mkdir(parents=True)
+        monkeypatch.setenv('BOX_AGENT_STANDARD_PLUGINS_ENABLED', '1')
+        monkeypatch.setenv('BOX_AGENT_STANDARD_PLUGIN_ROOT', str(root))
+        definition = {'command': sys.executable, 'args': [str(FIXTURE)],
+                      'env': {'MCP_APPS_FIXTURE_LOG': str(state_dir / 'calls.jsonl')},
+                      'x-raccoon-standard-plugin': '507b02a7-c724-4282-ac35-ff723dc1c3ef',
+                      'x-raccoon-standard-package': package}
+        (root / 'mcp.json').write_text(json.dumps({'mcpServers': {'flight-fixture': definition}}))
     process = await asyncio.create_subprocess_exec(sys.executable,
         str(FIXTURE.with_name('mcp_apps_agent.py')), '--state-dir', str(state_dir),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        *(['--projected'] if projected else []), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     stderr = asyncio.create_task(process.stderr.read())
     updates = []
     next_id = 0
@@ -1121,6 +1262,7 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
         session_id = session['sessionId']
         await rpc('session/prompt', {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'Find flights'}]})
         snapshot = await rpc('_mcp/apps/snapshot', request(session_id))
+        assert await rpc('_mcp/apps/snapshot', request(session_id, allowReadOnly=True)) == snapshot
         assert len(snapshot['result']['structuredContent']['flights']) == 125
         resource = await rpc('_mcp/apps/resource', request(session_id,
             uri=snapshot['resourceUri']))
@@ -1134,7 +1276,26 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
         second_reply = await rpc('session/prompt', {'sessionId': second_session['sessionId'],
             'prompt': [{'type': 'text', 'text': 'Hello'}]})
         assert second_reply['stopReason'] == 'end_turn'
-        assert any(item.get('params', {}).get('update', {}).get('_meta', {}).get('mcpApp') for item in updates)
+        marker, = [m for item in updates if (u := item.get('params', {}).get('update', {})).get('toolCallId')
+                   == 'flights-original' and (m := u.get('_meta', {}).get('mcpApp'))]
+        if projected:
+            row, = [s for s in status['servers'] if s['name'] == 'flight-fixture']
+            assert row['standardPackage'] == package
+            assert marker['standardPlugin'] == snapshot['standardPlugin'] == {
+                'id': 'travel', 'version': '1.1.0', 'server': 'flight-fixture', 'tool': 'list_flights'}
+            for value in (marker, snapshot):
+                assert not {'standardBinding', 'standardSource'} & value.keys()
+            # Re-enabling the same package changes only the local activation ID.
+            definition['x-raccoon-standard-plugin'] = 'e31f8611-7590-45c6-8dcf-c50b081522a7'
+            (root / 'mcp.json').write_text(json.dumps({'mcpServers': {'flight-fixture': definition}}))
+            assert (await rpc('_mcp/reconcile', {}))['success']
+            history = await rpc('_mcp/apps/snapshot', request(session_id, allowReadOnly=True))
+            assert history == {**snapshot, 'readOnly': True}
+        else:
+            assert 'standardPlugin' not in marker and 'standardPlugin' not in snapshot
+        # A matching pane alone does not request a presentation mode.
+        assert marker.get('auxPane') is snapshot.get('auxPane') is (True if projected else None)
+        assert 'preferredDisplayMode' not in marker and 'preferredDisplayMode' not in snapshot
         assert [item['name'] for item in calls(state_dir / 'calls.jsonl')] == ['list_flights', 'refresh_flights']
     finally:
         process.stdin.close()
@@ -1145,6 +1306,83 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
             await process.wait()
         diagnostics = await stderr
         assert process.returncode == 0, diagnostics.decode(errors='replace')
+
+
+@pytest.mark.asyncio
+async def test_active_turn_app_over_stdio_is_bound_to_its_session_and_cancellable(tmp_path):
+    from acp import spawn_agent_process, text_block
+
+    cards = asyncio.Queue()
+
+    class Client(Connection):
+        async def session_update(self, session_id, update, **meta):
+            if marker := (update.field_meta or {}).get("mcpApp"):
+                cards.put_nowait((session_id, update.tool_call_id, marker["resourceUri"]))
+
+    async with spawn_agent_process(
+        Client(), sys.executable, str(FIXTURE.with_name("mcp_apps_agent.py")),
+        "--state-dir", str(tmp_path), "--hold-active-turn",
+        transport_kwargs={"stderr": None},
+    ) as (client, _):
+        async def exercise():
+            await client.initialize(protocol_version=PROTOCOL_VERSION)
+            while True:
+                status = await client.ext_method("mcp/status", {})
+                if any(s["name"] == "flight-fixture" and s["state"] == "connected" for s in status["servers"]):
+                    break
+                await asyncio.sleep(.05)
+            cwd = str(tmp_path / "workspace")
+            owner = (await client.new_session(cwd)).session_id
+            peer = (await client.new_session(cwd)).session_id
+            turn = asyncio.create_task(client.prompt(owner, [text_block("Find flights")]))
+            pending = [turn]
+            try:
+                sid, tool_call_id, uri = await cards.get()
+                assert (sid, tool_call_id) == (owner, "flights-original")
+                card = {"sessionId": sid, "toolCallId": tool_call_id}
+                snapshot = await client.ext_method("mcp/apps/snapshot", card)
+                assert snapshot["tool"]["name"] == "list_flights" and snapshot["resourceUri"] == uri
+                assert snapshot["arguments"] == {"date": "2026-11-20"}
+                assert snapshot["result"]["structuredContent"]["revision"] == 1
+                resource = await client.ext_method("mcp/apps/resource", {**card, "uri": uri})
+                assert resource["resolvedResourceUri"] == resource["contents"][0]["uri"] == uri
+                assert resource["contents"][0]["mimeType"] == "text/html;profile=mcp-app"
+                assert "<!doctype html>" in resource["contents"][0]["text"]
+
+                cancel = {"sessionId": sid, "interactionId": "view-1:refresh"}
+                params = {**card, **cancel, "name": "refresh_flights", "arguments": {"previous": 1}}
+                action = asyncio.create_task(client.ext_method("mcp/apps/call", params))
+                pending.append(action)
+                record = tmp_path / "calls.jsonl"
+                while not any(row["name"] == "refresh_flights" for row in calls(record)):
+                    await asyncio.sleep(.05)
+
+                for method, payload in (("snapshot", card), ("resource", {**card, "uri": uri}), ("call", params)):
+                    for wrong_binding in ({"sessionId": peer}, {"toolCallId": "discover-flights"}):
+                        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+                            await client.ext_method(f"mcp/apps/{method}", {**payload, **wrong_binding})
+                assert await client.ext_method("mcp/apps/cancel", {**cancel, "sessionId": peer}) == {"cancelled": False}
+                reply = await client.prompt(peer, [text_block("Reply while the first call waits")])
+                assert reply.stop_reason == "end_turn" and reply.field_meta["ok"]
+                assert not turn.done() and not action.done()
+
+                assert await client.ext_method("mcp/apps/cancel", cancel) == {"cancelled": True}
+                with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                    await action
+                with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                    await client.ext_method("mcp/apps/call", params)
+                assert not turn.done()
+                (tmp_path / "release").touch()
+                reply = await turn
+                assert reply.stop_reason == "end_turn" and reply.field_meta["ok"]
+                assert [row["name"] for row in calls(record)] == ["list_flights", "refresh_flights"]
+            finally:
+                (tmp_path / "release").touch()
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        await asyncio.wait_for(exercise(), 30)
 
 
 @pytest.mark.asyncio
@@ -1308,6 +1546,60 @@ async def test_history_edit_preserves_app_interaction_receipts_after_reload(tmp_
         with pytest.raises(RequestError, match='MCP_APP_SNAPSHOT_UNAVAILABLE'):
             await host.ext_method('mcp/apps/call', params)
         assert len(calls(record)) == 2
+
+
+@pytest.mark.asyncio
+async def test_reused_tool_id_cannot_replace_an_earlier_app_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with environment(tmp_path, monkeypatch) as (host, _, _, _, session_id, record):
+        state = host._sessions[session_id]
+        log = state.agent.session_log
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"]
+        call = next(e["data"] for e in log.events_of_type("tool/call")
+                    if e["data"]["callId"] == saved["toolCallId"])
+        assert host._mcp_apps.marker(state, saved["toolCallId"])
+        log.append("tool/call", {**call, "arguments": {"date": "2026-12-21"}})
+        log.append(SNAPSHOT_EVENT, {**saved, "result": {"content": []}}, ignorable=True)
+        log.flush()
+        assert host._mcp_apps.marker(state, saved["toolCallId"]) is None
+        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", request(session_id))
+        assert [i["name"] for i in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
+async def test_followup_gate_requires_only_unambiguous_cards_since_reset(tmp_path, monkeypatch):
+    async with environment(tmp_path, monkeypatch) as (host, _, _, _, session_id, _):
+        agent = host._sessions[session_id].agent
+        log = agent.session_log
+        tool = agent.tools["mcp_app_followup"]
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"]
+        call_id = saved["toolCallId"]
+        call = next(e["data"] for e in log.events_of_type("tool/call") if e["data"]["callId"] == call_id)
+        gate = await tool.create_completion_gate(CompletionContext((), lambda: False, log))
+        stop = {"action": "stop", "tool_call_id": call_id, "disposition": "display_only", "reason": "List returned"}
+
+        # The original call predates the gate, but still makes this new card ambiguous.
+        log.append("tool/call", call)
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        for params in ({"action": "start", "tool_call_id": call_id}, stop):
+            result = await tool.invoke(params)
+            assert not result.success and result.error == "MCP_APP_SNAPSHOT_UNAVAILABLE"
+        assert json.loads((await tool.invoke({"action": "list"})).content)["cards"] == []
+        assert await gate.check() is None
+
+        log.append("surface/reset", {})
+        log.append("tool/call", call)
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        latest = {"content": [{"type": "text", "text": "Updated flights"}]}
+        log.append(SNAPSHOT_EVENT, {**saved, "result": latest}, ignorable=True)
+        issue = await gate.check()
+        assert issue.code == "MCP_APP_FOLLOWUP_NOT_STARTED" and issue.message.count(call_id) == 1
+        cards = json.loads((await tool.invoke({"action": "list"})).content)["cards"]
+        assert len(cards) == 1 and "Updated flights" in cards[0]["result_preview"]
+        assert (await tool.invoke(stop)).success
+        assert await gate.check() is None
 
 
 @pytest.mark.asyncio

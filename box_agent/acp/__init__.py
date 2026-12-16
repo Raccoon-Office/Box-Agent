@@ -141,6 +141,7 @@ from box_agent.tools.bash_tool import (
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
+from box_agent.tools.standard_plugin_projection import standard_plugins_enabled
 from box_agent.tools.skillhub_search_tool import (
     HARD_CAPABILITY_GAP_PROMPT,
     SKILLHUB_SEARCH_CAPABILITY_VERSION,
@@ -1675,6 +1676,7 @@ class BoxACPAgent:
                 if not state.utility_session
             ),
         )
+        self._mcp_cloud_probe: tuple[dict[str, str], asyncio.Task] | None = None
         self._mcp_task = mcp_task  # background MCP discovery; awaited on first prompt
         self._mcp_loaded = mcp_task is None  # True once the live catalog is ready
         # Guards against re-scheduling the deferred finalize task on subsequent
@@ -1970,7 +1972,7 @@ class BoxACPAgent:
             return
         mcp_tools = await await_mcp_tools(self._mcp_task)
         if not self._config.tools.mcp.deferred_loading_enabled:
-            self._sync_mcp_registries(mcp_tools)
+            mcp_tools = self._sync_current_mcp_registries()
         self._mcp_loaded = True
         log.info("mcp/ready", count=len(mcp_tools))
 
@@ -1984,13 +1986,17 @@ class BoxACPAgent:
         self._mcp_controller.session_sync = sync_mcp_tools
         self._mcp_controller.reconcile(mcp_tools)
 
-    def _sync_current_mcp_registries(self) -> None:
-        if not self._config.tools.mcp.deferred_loading_enabled:
-            from box_agent.tools.mcp_loader import get_all_mcp_tools
-            self._sync_mcp_registries(get_all_mcp_tools())
+    def _sync_current_mcp_registries(self) -> list[Any]:
+        # Hot reconciliation can supersede the startup task's cached result.
+        from box_agent.tools.mcp_loader import get_all_mcp_tools
+
+        mcp_tools = get_all_mcp_tools()
+        self._sync_mcp_registries(mcp_tools)
+        return mcp_tools
 
     def _notify_mcp_status_changed(self) -> None:
-        self._sync_current_mcp_registries()
+        if not self._config.tools.mcp.deferred_loading_enabled:
+            self._sync_current_mcp_registries()
         notify = getattr(self._conn, "ext_notification", None)
         if notify is None or self._closing:
             return
@@ -2023,7 +2029,7 @@ class BoxACPAgent:
         if self._mcp_loaded:
             return
         if not self._config.tools.mcp.deferred_loading_enabled:
-            self._sync_mcp_registries(mcp_tools)
+            mcp_tools = self._sync_current_mcp_registries()
         self._mcp_loaded = True
         log.info("mcp/ready", count=len(mcp_tools), source="deferred")
         injected = self._inject_mcp_runtime_update(
@@ -2050,12 +2056,12 @@ class BoxACPAgent:
         """
         if self._skills_loaded:
             return
-        try:
-            await await_skill_discovery(self._skill_task)
-        finally:
-            # Flip regardless of outcome — discovery failures are logged
-            # inside the task; retrying on every turn would just repeat them.
-            self._skills_loaded = True
+        # wait() detaches a cancelled waiter without cancelling server-owned
+        # discovery or leaving a per-request wrapper task behind.
+        if self._skill_task is not None and not self._skill_task.done():
+            await asyncio.wait((self._skill_task,))
+        await await_skill_discovery(self._skill_task)
+        self._skills_loaded = True
 
     def _skills_meta(self) -> list[dict] | None:
         """Return current skills metadata for ACP _meta payload, reloading if changed.
@@ -6158,6 +6164,23 @@ class BoxACPAgent:
             )
             return {"ok": removed}
         if method == "list_skills":
+            if "standardPluginLifecycle" in params:
+                version = params["standardPluginLifecycle"]
+                names = params.get("names")
+                if (type(version) is not int or version != 1 or not isinstance(names, list) or len(names) > 256
+                        or not all(isinstance(n, str) and 0 < len(n) <= 256 for n in names)):
+                    raise RequestError(-32602, "Invalid standard plugin catalog query")
+                if not standard_plugins_enabled() or self._skill_loader is None or not self._config.tools.enable_mcp:
+                    return {"skills": []}  # No lifecycle capability on this target.
+                try:
+                    if not self._skills_loaded:
+                        await asyncio.wait_for(self._ensure_skills_loaded(), self._skill_loader.validation_timeout_seconds)
+                    claims = await self._skill_loader.standard_plugin_claims(names)
+                except asyncio.TimeoutError as exc:
+                    raise RequestError(-32000, "Skill catalog refresh timed out", {
+                        "code": "SKILL_VALIDATION_TIMEOUT",
+                    }) from exc
+                return {"standardPluginLifecycle": 1, "skills": claims}
             skills = self._skills_meta()
             if skills is None:
                 return {"skills": []}
@@ -6237,6 +6260,25 @@ class BoxACPAgent:
                 get_mcp_status,
                 is_mcp_loading,
             )
+
+            paths = get_mcp_config_paths()
+            cloud = None
+            version = params.get("standardPluginLifecycle")
+            if (type(version) is int and version == 1 and standard_plugins_enabled()
+                    and "user" in paths and "system" in paths):
+                from box_agent.tools.standard_plugin_cloud import bounded_cloud_capabilities
+
+                # A timed-out filesystem call still owns its worker. Share it, never cache a grant.
+                if self._mcp_cloud_probe is None or self._mcp_cloud_probe[1].done():
+                    self._mcp_cloud_probe = paths, asyncio.create_task(
+                        asyncio.to_thread(bounded_cloud_capabilities, paths)
+                    )
+                target, probe = self._mcp_cloud_probe
+                if target == paths:
+                    try:
+                        cloud = await asyncio.wait_for(asyncio.shield(probe), timeout=2)
+                    except asyncio.TimeoutError:
+                        pass  # A stalled optional probe must not suppress the registry.
             servers = get_mcp_status()
             loading = is_mcp_loading()
             browser = get_browser_isolation_status()
@@ -6247,6 +6289,8 @@ class BoxACPAgent:
                 "configPath": get_mcp_config_path(),
                 "configPaths": get_mcp_config_paths(),
             }
+            if cloud is not None and paths == response["configPaths"]:
+                response["standardPluginCloud"] = cloud
             if browser is not None:
                 response["browser"] = browser
             return response
@@ -6301,6 +6345,12 @@ class BoxACPAgent:
                     result = await replace_mcp_source(source, config, connector_ids)
                 else:
                     result = await replace_mcp_source(source, config)
+            elif source == "standard-plugin" and "serverNames" in params:
+                names = params["serverNames"]
+                if (not isinstance(names, list) or not 1 <= len(names) <= 64
+                        or not all(isinstance(name, str) and name.strip() and len(name) <= 128 for name in names)):
+                    return {"success": False, "error": "Invalid standard plugin serverNames"}
+                result = await reconcile_mcp_sources(source, server_names=frozenset(names))
             else:
                 result = await reconcile_mcp_sources(source)
             if not self._config.tools.mcp.deferred_loading_enabled:
@@ -6344,6 +6394,8 @@ class BoxACPAgent:
                 reconnect_mcp_server,
             )
             result = await reconnect_mcp_server(name)
+            if result.get("busy"):
+                return result
             if not self._config.tools.mcp.deferred_loading_enabled:
                 all_mcp_tools = get_all_mcp_tools()
                 self._sync_mcp_registries(all_mcp_tools)
@@ -6380,6 +6432,8 @@ class BoxACPAgent:
                 get_all_mcp_tools,
             )
             result = await disconnect_mcp_server(name)
+            if result.get("busy"):
+                return result
             removed = set(result.get("removedTools", []))
             if not self._config.tools.mcp.deferred_loading_enabled:
                 all_mcp_tools = get_all_mcp_tools()

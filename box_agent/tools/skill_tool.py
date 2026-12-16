@@ -204,6 +204,8 @@ def create_skill_tools(
     skills_dir: Optional[str] = None,
     sources: Optional[List[Tuple[str | Path, SkillSource]]] = None,
     defer_discovery: bool = False,
+    *,
+    standard_plugin_skills: Path | None = None,
 ) -> tuple[List[Tool], Optional[SkillLoader]]:
     """Create skill tool for Progressive Disclosure.
 
@@ -221,10 +223,7 @@ def create_skill_tools(
     Returns:
         Tuple of (list of tools, skill loader).
     """
-    if sources is not None:
-        loader = SkillLoader(sources=sources)
-    else:
-        loader = SkillLoader(skills_dir=skills_dir or "./skills")
+    loader = SkillLoader(sources=sources, skills_dir=skills_dir, standard_plugin_skills=standard_plugin_skills)
 
     if not defer_discovery:
         skills = loader.discover_skills()

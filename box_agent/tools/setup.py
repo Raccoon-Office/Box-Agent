@@ -84,11 +84,12 @@ from box_agent.tools.skill_scratch import SessionSkillScratch
 from box_agent.tools.mcp_config_tool import McpConfigTool
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_tool import create_skill_tools
+from box_agent.tools.standard_plugin_projection import standard_plugin_root_candidate
 from box_agent.tools.sub_agent_tool import SubAgentTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
 from box_agent.tools.video_tool import ReadVideoTool
-from box_agent.tools.web_tools import create_web_tools
+from box_agent.tools.web_tools import web_tools_for_servers
 
 from box_agent.user_paths import configured_box_agent_home, state_path
 
@@ -428,6 +429,12 @@ async def initialize_base_tools(
     tools.append(McpConfigTool())
     _out(f"{Colors.GREEN}✅ Loaded MCP Config tool (mcp_config){Colors.RESET}")
 
+    # ACP must not stat optional plugin paths before accepting initialize.
+    # Discovery validates the physical root and each resource before reading.
+    projection = standard_plugin_root_candidate()
+    has_projection = projection is not None
+    projected_skills = projection / "skills" if projection else None
+
     # 2. Claude Skills (loaded from package directory)
     if config.tools.enable_skills:
         _out(f"{Colors.BRIGHT_CYAN}Loading Claude Skills...{Colors.RESET}")
@@ -470,10 +477,13 @@ async def initialize_base_tools(
             # skill catalog.
             if defer_skills:
                 skill_tools, skill_loader = create_skill_tools(
-                    sources=sources, defer_discovery=True
+                    sources=sources, defer_discovery=True, standard_plugin_skills=projected_skills,
                 )
                 if skill_tools:
                     tools.extend(skill_tools)
+
+                if projected_skills and mcp_start_gate is not None:
+                    skill_loader.defer_plugin_skills(mcp_start_gate)
 
                 async def _discover() -> int:
                     # Offload the sync rglob + YAML parse to a thread so a
@@ -496,7 +506,9 @@ async def initialize_base_tools(
 
                 skill_task = asyncio.create_task(_discover(), name="skills-background-load")
             else:
-                skill_tools, skill_loader = create_skill_tools(sources=sources)
+                skill_tools, skill_loader = create_skill_tools(
+                    sources=sources, standard_plugin_skills=projected_skills,
+                )
                 if skill_tools:
                     tools.extend(skill_tools)
                     _out(
@@ -513,7 +525,7 @@ async def initialize_base_tools(
     mcp_task: Optional[asyncio.Task] = None
     if config.tools.enable_mcp:
         from box_agent.plugins.cua.ready_tool import create_cua_service, EnsureCuaReadyTool
-        from box_agent.tools.mcp_loader import register_cua_service
+        from box_agent.tools.mcp_loader import load_mcp_startup_policy, register_cua_service
 
         mcp_config = config.tools.mcp
         set_mcp_timeout_config(
@@ -554,7 +566,7 @@ async def initialize_base_tools(
             ]
             mcp_config_path = (
                 bootstrap_target
-                if bootstrap_target.exists() or any(path.exists() for path in isolated_source_paths)
+                if has_projection or bootstrap_target.exists() or any(path.exists() for path in isolated_source_paths)
                 else None
             )
         else:
@@ -565,14 +577,15 @@ async def initialize_base_tools(
                 _out(f"{Colors.YELLOW}⚠️  {bootstrap.warning}{Colors.RESET}")
             mcp_config_path = (
                 bootstrap.path
-                if bootstrap.path.exists()
+                if has_projection or bootstrap.path.exists()
                 else Config.find_config_file(config.tools.mcp_config_path)
             )
-        cua_service = register_cua_service(create_cua_service(config), mcp_config_path)
+        cua_service = register_cua_service(create_cua_service(config))
         tools.append(EnsureCuaReadyTool(cua_service))
         if mcp_config_path:
+            policy = await load_mcp_startup_policy(str(mcp_config_path))
             prepare_mcp_loading()
-            tools.extend(create_web_tools(str(mcp_config_path)))
+            tools.extend(web_tools_for_servers(policy))
             _out(f"{Colors.BRIGHT_CYAN}Loading MCP tools in background (from: {mcp_config_path})...{Colors.RESET}")
             _out(
                 f"{Colors.DIM}  MCP timeouts: connect={mcp_config.connect_timeout}s, "
@@ -586,6 +599,7 @@ async def initialize_base_tools(
                     loaded = await load_mcp_tools_async(
                         str(mcp_config_path),
                         auth_file=config.llm.auth_file,
+                        defer_standard_plugins=mcp_start_gate is not None and mcp_config.deferred_loading_enabled,
                     )
                     if loaded:
                         _out(f"{Colors.GREEN}✅ Loaded {len(loaded)} MCP tools (from: {mcp_config_path}){Colors.RESET}")

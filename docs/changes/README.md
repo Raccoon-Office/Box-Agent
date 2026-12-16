@@ -27,6 +27,48 @@ of every commit.
   `active` with the retained index. Only a successful `committed` result
   confirms the target was written. Avoid sharing file bodies or raw traces.
 
+## Standard plugin import and live updates
+
+- PR #475: [one-shot inspection](../../examples/standard-plugins/standard-echo/README.md)
+  selects one format and reports skipped components only to a diagnostics-aware host.
+  A plan is not permission to run tools. Keep persisted grants separate from warnings;
+  never silently add a server that was excluded during installation.
+- Pair the inspector, ACP runtime and desktop. New local projections bind `cwd`,
+  `PLUGIN_ROOT` and `PLUGIN_DATA`; previous projections retain their original launch
+  behavior. Withdraw new activations before downgrading. Cloud upload markers are
+  excluded from derived versions only for the corresponding verified activation.
+- Ticket 20 A10 extends the cloud path only. [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1)
+  uses the existing user resource channel, an inert command on the wire, a verified
+  package snapshot and installation-scoped data. Cloud inspection requires the paired
+  `--with-diagnostics --for-cloud` flags so native requirements reach admission checks.
+  Capability discovery does not grant execution. Deploy the Agent before enabling
+  this path in the desktop host. Before
+  rolling either side back, withdraw these activations with the matching host and
+  confirm runtime removal; keep their data. See `tests/test_standard_plugin_cloud.py`
+  for launch and reconnect checks. The paired Linux test simulates file publication,
+  not a deployed mount, resource refresh or production permissions.
+- [Live updates](../integration/acp-sdk-0.12.md#标准插件运行时更新) protect admitted
+  calls and reject stale writes. `busy` can accompany partial success; observe the
+  actual resources before retrying. A failed read is not an empty source.
+- See `tests/test_standard_plugin_import.py`, `tests/test_standard_plugin_projection.py`,
+  `tests/test_standard_plugin_mcp_reconcile.py` and `tests/test_acp_standard_plugin.py`.
+  Source tests do not establish packaged Windows or cloud deployment compatibility.
+
+## Standard plugin App panels
+
+- `b116b90d` extends the composer-only projection (`f73b0306`) with ordered
+  `aux_pane` declarations. The invocation's `auxPane` flag and optional
+  [panel hint](../integration/mcp-apps.md#消息标识与完整快照) are independent and
+  belong to the original snapshot, not the most recent tool result. `0d791e54`
+  rejects ambiguous call IDs within a session.
+- Use a matching Box runtime and desktop before enabling mixed packages. Old
+  records need no rewrite; consumers without the hint use ordinary App display.
+  Disable mixed packages before downgrading: composer-only validators cannot
+  inspect the new declarations.
+- `tests/test_standard_view_fixture.py` covers local and cloud projections,
+  stdio replay, A/B/A selection and peer-session denial. It does not prove
+  packaged desktop behavior or a deployed cloud environment.
+
 ## 2026-11-30 — JSONL tool schema compatibility
 
 - Remove the prefix-only `^/` pattern from `query_jsonl.fields` in the model-facing
@@ -456,6 +498,8 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
+| Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
 | Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |
 | Product directory access | `PermissionEngine`, `shell_inspection.py`, `BOX_AGENT_CLIENT_ROOT`, `BOX_AGENT_CLIENT_DATA_ROOT`, restricted ACP | Actual product roots default to read/write; Bash product symlink traversal is accepted while canonical file checks and recognized builtin Skill write guards remain. | Supersedes physical containment for Bash product access; paired desktop path propagation and runtime rollout remain separate. | [PR #264](#product-directory-defaults-and-bash-traversal-pr-264) |

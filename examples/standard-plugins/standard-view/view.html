@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Standard view</title>
+<style>
+  body { color-scheme: light dark; font: 1rem system-ui, sans-serif; margin: 1rem; }
+  pre, output { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>Standard view</h1>
+<p>Invocation: <strong id="count">—</strong></p>
+<pre id="text"></pre>
+<button id="wait" disabled>Wait 5 seconds</button>
+<button id="cancel" disabled>Cancel wait</button>
+<p><output id="status" role="status">Waiting for the saved result…</output></p>
+<script>
+  const element = id => document.getElementById(id);
+  const wait = element('wait'), cancel = element('cancel'), status = element('status');
+  let initialized = false, pending = null, nextId = 1;
+
+  function post(fields) {
+    // A sandboxed embedding may have an opaque origin. Address its parent only.
+    parent.postMessage({ jsonrpc: '2.0', ...fields }, '*');
+  }
+
+  wait.onclick = () => {
+    if (wait.disabled) return;
+    pending = ++nextId;
+    wait.disabled = true;
+    cancel.disabled = false;
+    status.textContent = 'Wait in progress…';
+    post({ id: pending, method: 'tools/call', params: {
+      name: 'wait_for_text', arguments: { text: element('text').textContent, seconds: 5 }
+    } });
+  };
+  cancel.onclick = () => {
+    if (pending === null) return;
+    post({ method: 'notifications/cancelled', params: { requestId: pending, reason: 'Cancel wait button' } });
+    // A cancelled request need not receive a reply. Never label this a server receipt.
+    pending = null;
+    cancel.disabled = true;
+    wait.disabled = false;
+    status.textContent = 'Cancellation requested.';
+  };
+
+  addEventListener('message', event => {
+    if (event.source !== parent || parent === window) return;
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== '2.0') return;
+    if (msg.method === 'ui/resource-teardown') {
+      if (pending !== null) cancel.onclick();
+      initialized = false;
+      wait.disabled = true;
+      post({ id: msg.id, result: {} });
+    } else if (!msg.method && msg.id === 1 && !initialized) {
+      if (!msg.result) { status.textContent = 'Host initialization failed.'; return; }
+      initialized = true;
+      post({ method: 'ui/notifications/initialized', params: {} });
+    } else if (initialized && msg.method === 'ui/notifications/tool-result') {
+      const data = msg.params?.structuredContent;
+      if (typeof data?.text !== 'string' || !Number.isInteger(data.invocationCount)) return;
+      element('text').textContent = data.text;
+      element('count').textContent = String(data.invocationCount);
+      wait.disabled = pending !== null;
+      status.textContent = 'Saved result.';
+    } else if (!msg.method && pending !== null && msg.id === pending) {
+      pending = null;
+      cancel.disabled = true;
+      wait.disabled = false;
+      const text = msg.result?.content?.[0]?.text;
+      status.textContent = msg.error?.message ?? (msg.result?.isError ? `Error: ${text}` : `Wait returned: ${text}`);
+    }
+  });
+
+  if (parent !== window) post({ id: 1, method: 'ui/initialize', params: {
+    protocolVersion: '2026-01-26', appInfo: { name: 'standard-view', version: '1.2.0' },
+    appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] }
+  } });
+</script>
+</html>

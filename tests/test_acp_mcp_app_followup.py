@@ -1,6 +1,7 @@
 """Follow-up uses real ACP dispatch and the existing model tool loop."""
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 import json
 import socket
 
@@ -14,6 +15,7 @@ from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from box_agent.tools import mcp_loader
 from box_agent.tools.base import ToolInvocationContext
 from box_agent.tools.completion_checks import CompletionIssue
+from box_agent.tools.mcp_sources import ResolvedMcpServer
 from tests.test_acp_mcp_apps import environment, request, calls, FIXTURE
 from tests.test_mcp_app_followup import batch_paths, large_batch_result
 
@@ -277,6 +279,36 @@ async def test_takeover_rechecks_visibility_read_only_task_and_existing_gates(tm
         else:
             assert not value.success
         assert len(calls(record)) == 1
+
+
+@pytest.mark.asyncio
+async def test_saved_card_query_does_not_reach_reactivated_standard_server(tmp_path, monkeypatch):
+    definition = ResolvedMcpServer(
+        name="flight-fixture", config={}, owner="standard-plugin", config_id="standard-plugin:flight-fixture",
+        connector_id=None, connector_name=None, source_path="<fixture>", fingerprint="activation-a",
+        standard_package={"id": "travel", "version": "1.1.0", "slots": [
+            {"type": "composer_toggle", "skill": "flight-search", "title": "Find flights"}]},
+    )
+    async with environment(tmp_path, monkeypatch, standard_definition=definition) as (
+        host, _, _, backend, session_id, record,
+    ):
+        tool = host._sessions[session_id].agent.tools["mcp_app_followup"]
+        watch = await invoke(tool, "start", tool_call_id="flights-original", query_name="model_only")
+        for opened in (True, False):
+            await host.ext_method("mcp/apps/view", request(session_id, viewId="view", open=opened))
+
+        await backend.disconnect()
+        backend.standard_definition = replace(definition, fingerprint="activation-b")
+        mcp_loader._mcp_server_definitions[backend.name] = backend.standard_definition
+        backend._app_epoch = mcp_loader._begin_mcp_connection(backend.name)
+        assert await backend.connect(), backend.last_error
+        mcp_loader._replace_server_catalog(backend)
+        target = next(t for t in backend.tools if t.remote_name == "model_only")
+        target._mcp_descriptor["annotations"] = {"readOnlyHint": True}
+        result = await tool.invoke({"action": "query", "watch_id": watch["watch_id"],
+                                    "arguments": {}, "poll_interval_seconds": 1})
+        assert not result.success and result.error == "APP_SERVER_CHANGED"
+        assert [entry["name"] for entry in calls(record)] == ["list_flights"]
 
 
 @pytest.mark.asyncio
