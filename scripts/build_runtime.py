@@ -79,17 +79,6 @@ _RUNTIME_CONFIG_FILES = frozenset({
 _RUNTIME_ASSET_FILES = (
     "project_fonts.py",
     "project_fonts.cjs",
-    "fonts/catalog.json",
-    "fonts/NotoSansSC.ttf",
-    "fonts/NotoSerifSC.ttf",
-    "fonts/OFL-1.1.txt",
-    "fonts/cjk/NotoSansCJKsc-Regular.otf",
-    "fonts/cjk/NotoSansCJKsc-Bold.otf",
-    "fonts/cjk/LICENSE",
-    "fonts/cjk/SOURCE.json",
-    "fonts/canvas/ArsenalSC-Regular.ttf",
-    "watermark/NotoSansSC-Regular.otf",
-    "watermark/NotoSansSC-OFL.txt",
 )
 _RUNTIME_RESOURCE_JUNK = frozenset({
     "node_modules", "__pycache__", ".git", ".venv", "venv", ".pytest_cache",

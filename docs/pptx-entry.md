@@ -100,18 +100,22 @@ license_acknowledged、字体来源和角色配置。
 
 ### Runtime 字体和按需下载
 
-标准 PPT 的 36 个离线字体文件在 `box_agent/assets/fonts/`，PPT DSL 的两个 Noto Sans CJK SC
-字重在 `cjk/`，Canvas 的 54 个字体文件在 `canvas/`。打包后目录为 Runtime 下的
-`assets/fonts/`，可离线使用。Skill 独立更新时，通过 `BOX_AGENT_PROJECT_FONTS` 找到
+标准 PPT、PPT DSL 和 Canvas 的共享字体统一放在 `box_agent/assets/fonts/`，随包字体在
+Runtime 的 `assets/fonts/` 下可离线使用。构建时复制目录里已有的资源。
+Skill 独立更新时，通过 `BOX_AGENT_PROJECT_FONTS` 找到
 宿主提供的解析脚本。项目指定的字体优先。DSL 中显式写入的 `fontFamily` 保持原名，
 未指定字体的正文和标题采用项目角色配置，默认使用 Noto Sans CJK SC。
 
-小赖字体、Noto Sans SC 和 Noto Serif SC 随包提供。霞鹜文楷、龙藏体、志莽行书、得意黑、
-站酷庆科黄油体、站酷小薇体、马善政、流江毛笔草体和站酷快乐体首次使用时从 CDN 下载。
+Noto Sans SC、Noto Serif SC 以及 Canvas 和 PPT DSL 的离线字体随包提供。普通 ToC 安装包会
+排除 `catalog.json` 里用 `bundledFile` 标记的字体文件，包括小赖字体和 Barlow Condensed，
+并在首次使用对应字体时下载。ToB、企业版和显式离线包保留这些本地文件。霞鹜文楷、龙藏体
+等原先仅在 CDN 上提供的字体继续按需下载。
 
 按字体族名查找时先查本地文件，缺少时才读同目录的 `catalog.json`。现有字体无需登记。
 新字体可用真实的 HTTPS 字体文件地址替换下面的示例。多个字重按样式和字重就近选择，
 每个条目可附加 `sha256` 校验下载内容。
+将原来随包的字体改为 ToC 按需下载时，在同一个条目中写入准确的 `bundledFile` 文件名、
+可下载的 HTTPS 地址、文件 SHA-256 和 `OFL-1.1` 许可证。源文件仍放在统一字体目录。
 
 ```json
 {

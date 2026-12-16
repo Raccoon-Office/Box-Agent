@@ -157,7 +157,7 @@ def _embedded_styles(root, family, styles):
 
 def test_pptx_keeps_upright_and_italic_outlines_in_either_manifest_order(font_module, tmp_path):
     uploads = [
-        {**_upload(tmp_path, f"canvas/CrimsonPro-{style}.ttf", style), "subfamily": style}
+        {**_upload(tmp_path, f"CrimsonPro-{style}.ttf", style), "subfamily": style}
         for style in ("Italic", "Regular")
     ]
     _config(tmp_path, uploads, {"title": {"kind": "custom", "font_id": "Italic"},

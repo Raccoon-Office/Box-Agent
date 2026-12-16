@@ -25,8 +25,8 @@ def test_renderer_finds_bundled_fonts_from_an_empty_workdir(tmp_path):
         result = subprocess.run(["fc-list", "--format", "%{file}\n"], env=env, cwd=tmp_path,
                                 check=True, capture_output=True, text=True)
     fonts = ROOT.parents[3] / "assets" / "fonts"
-    assert {str(fonts / name) for name in ("cjk/NotoSansCJKsc-Regular.otf", "cjk/NotoSansCJKsc-Bold.otf",
-                                           "NotoSansSC.ttf", "canvas/ArsenalSC-Regular.ttf")} <= set(result.stdout.splitlines())
+    assert {str(fonts / name) for name in ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Bold.otf",
+                                           "NotoSansSC.ttf", "ArsenalSC-Regular.ttf")} <= set(result.stdout.splitlines())
     assert not Path(env["FONTCONFIG_FILE"]).exists()
 
 
