@@ -614,6 +614,20 @@ def test_context_error_reports_actual_input_and_window_without_counting_requeste
     assert other not in details
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_image_limit_without_actual_count_reports_only_the_provider_limit(wrapped):
+    message = "Exceeded maximum number of images (12) allowed in the request."
+    if wrapped:
+        message = json.dumps({"error": {"message": message}})
+    error = _FakeAPIError("bad request", status_code=400, body={"message": message})
+    details = structured_llm_error(RetryExhaustedError(error, attempts=1))
+    assert details["category"] == "image_count_limit"
+    assert details["imageCountLimit"] == 12
+    assert "actualImageCount" not in details
+    assert details["retryable"] is False
+    assert "图片张数" in details["message"]
+
+
 @pytest.mark.parametrize(("message", "status", "expected"), [
     ("image num 54 exceeds limit 50", 400, (54, 50)),
     ("image num 1 exceeds limit 0", 400, (1, 0)),
@@ -621,6 +635,10 @@ def test_context_error_reports_actual_input_and_window_without_counting_requeste
     ("image num 54 exceeds limit -1", 400, None),
     ("image num 54 exceeds limit 50", 500, None),
     ("Invalid field: image num 54 exceeds limit 50", 400, None),
+    ("Exceeded maximum number of images (50) allowed in the request.", 500, None),
+    ("Invalid field: Exceeded maximum number of images (50) allowed in the request.", 400, None),
+    ('{"error":{"message":"Exceeded maximum number of images (50) allowed in the request."', 400, None),
+    ('{"error":{"details":"Exceeded maximum number of images (50) allowed in the request."}}', 400, None),
 ])
 def test_image_count_recovery_requires_an_explicit_http_400_limit(message, status, expected):
     error = _FakeAPIError("request failed", status_code=status, body={"error": {"message": message}})

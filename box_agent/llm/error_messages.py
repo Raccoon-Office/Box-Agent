@@ -51,6 +51,9 @@ _REQUEST_BODY_LIMIT_TOKENS = (
     "payload too large", "request entity too large",
 )
 _IMAGE_COUNT_LIMIT_PATTERN = re.compile(r"image num ([0-9]{1,9}) exceeds limit ([0-9]{1,9})", re.IGNORECASE)
+_IMAGE_LIMIT_ONLY_PATTERN = re.compile(
+    r"Exceeded maximum number of images \(([0-9]{1,9})\) allowed in the request\.", re.IGNORECASE,
+)
 _IMAGE_COUNT_LIMIT_MESSAGE = "本次请求的图片张数超过模型上限。请减少图片后重试。"
 _REQUEST_BODY_LIMIT_MESSAGE = "本次请求超过接口大小限制。请减少每次查看的图片，或缩小单张图片的查看范围。"
 _RATE_LIMIT_MESSAGE = "请求过于频繁，已触发服务限流（429）。请稍候片刻再重试。"
@@ -215,16 +218,31 @@ def _context_length_counts(haystack: str) -> tuple[int | None, int, str] | None:
     return None
 
 
-def _image_count_rejection(exc: BaseException) -> tuple[int, int] | None:
+def _image_count_rejection(exc: BaseException) -> tuple[int | None, int] | None:
     if _safe_http_status_code(exc) != 400:
         return None
     body = _safe_attr(exc, "body")
     error = body.get("error", body) if isinstance(body, dict) else None
     message = error.get("message") if isinstance(error, dict) else _safe_attr(exc, "message")
-    if isinstance(message, str) and (match := _IMAGE_COUNT_LIMIT_PATTERN.fullmatch(message.strip())):
+    if not isinstance(message, str):
+        return None
+    message = message.strip()
+    # The gateway may serialize the provider's error envelope into error.message.
+    if message.startswith("{"):
+        try:
+            envelope = json.loads(message)
+        except (ValueError, RecursionError):
+            return None
+        nested = envelope.get("error")
+        if not isinstance(nested, dict) or not isinstance(nested.get("message"), str):
+            return None
+        message = nested["message"].strip()
+    if match := _IMAGE_COUNT_LIMIT_PATTERN.fullmatch(message):
         count, limit = map(int, match.groups())
         if count > limit:
             return count, limit
+    if match := _IMAGE_LIMIT_ONLY_PATTERN.fullmatch(message):
+        return None, int(match[1])
     return None
 
 
@@ -450,7 +468,10 @@ def structured_llm_error(
 
         details.update(connection_error_details(exc))
     if friendly.category == "image_count_limit" and (rejection := _image_count_rejection(root)) is not None:
-        details["actualImageCount"], details["imageCountLimit"] = rejection
+        actual, limit = rejection
+        if actual is not None:
+            details["actualImageCount"] = actual
+        details["imageCountLimit"] = limit
     if friendly.category == "context_length":
         counts = _context_length_counts(_build_haystack(root))
         if counts is not None:

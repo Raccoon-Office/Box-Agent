@@ -66,9 +66,11 @@ the runtime replaces affected messages with their remaining images and an
 omission notice. A smaller summary-model budget can exclude pixels from that
 summary alone. Session traces and provider debug logs redact the raw pixels.
 
-When the provider reports an image count limit before producing output, the
-runtime rebuilds the current request and retries it once, removing the oldest
-images first. Main requests use the observed limit for the rest of the run.
+If the provider rejects a request before producing output and reports an image
+count limit, the runtime checks the number of images it sent. This also works
+when the gateway reports only the limit. If the count exceeds the limit, the
+runtime omits the oldest images first and retries once. Main requests use the
+observed limit for the rest of the run.
 Summary requests retry using the limit reported by their own provider. Tool
 results, text history and archived images remain available.
 

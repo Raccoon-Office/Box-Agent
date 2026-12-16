@@ -1434,7 +1434,8 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reject_again", [False, True])
-async def test_summary_retries_with_newest_images_without_removing_history(reject_again):
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_summary_retries_with_newest_images_without_removing_history(reject_again, wrapped):
     from tests.test_image_context import image_block, image_blocks
 
     class ImageLimitError(Exception):
@@ -1442,7 +1443,12 @@ async def test_summary_retries_with_newest_images_without_removing_history(rejec
 
         def __init__(self, count, limit):
             super().__init__("Image count exceeded")
-            self.body = {"message": f"image num {count} exceeds limit {limit}"}
+            message = f"image num {count} exceeds limit {limit}"
+            if wrapped:
+                message = json.dumps({"error": {
+                    "message": f"Exceeded maximum number of images ({limit}) allowed in the request.",
+                }})
+            self.body = {"message": message}
 
     errors = [ImageLimitError(4, 3)]
     if reject_again:

@@ -318,7 +318,7 @@ async def test_proxy_rejection_is_actionable_and_remote_413_is_not_retried(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", ["count", "smaller_count", "unrelated"])
+@pytest.mark.parametrize("rejection", ["count", "gateway", "at_limit", "smaller_count", "unrelated"])
 async def test_image_count_rejection_retries_current_step_with_recent_images(tmp_path, rejection):
     from contextlib import closing
 
@@ -358,8 +358,16 @@ async def test_image_count_rejection_retries_current_step_with_recent_images(tmp
         count = len(image_blocks(body))
         limit = 49 if rejection == "smaller_count" and len(requests) > 5 else 50
         if count > limit:
-            message = ("Invalid request field." if rejection == "unrelated"
-                       else f"image num {count} exceeds limit {limit}")
+            message = f"image num {count} exceeds limit {limit}"
+            if rejection in ("gateway", "at_limit"):
+                if rejection == "at_limit":
+                    limit = count
+                message = json.dumps({"error": {
+                    "message": f"Exceeded maximum number of images ({limit}) allowed in the request.",
+                    "type": "invalid_request_error", "param": "input", "code": None,
+                }})
+            elif rejection == "unrelated":
+                message = "Invalid request field."
             return httpx.Response(400, json={"error": {
                 "code": "400", "message": message, "type": "invalid_request_error",
             }})
@@ -391,7 +399,7 @@ async def test_image_count_rejection_retries_current_step_with_recent_images(tmp
     fatal = [event for event in events if isinstance(event, ErrorEvent) and event.is_fatal]
     assert tool_runs == ["read_video"]
     counts = [len(image_blocks(body)) for body in requests]
-    if rejection == "unrelated":
+    if rejection in ("unrelated", "at_limit"):
         assert counts == [16, 32, 48, 48, 54]
         assert len(fatal) == 1
         return
@@ -405,7 +413,7 @@ async def test_image_count_rejection_retries_current_step_with_recent_images(tmp
     assert any("The transcript has timestamps." in str(message["content"])
                for message in requests[-1]["messages"] if message["role"] == "tool")
     done = [event.stop_reason for event in events if isinstance(event, DoneEvent)]
-    if rejection == "count":
+    if rejection in ("count", "gateway"):
         assert not fatal
         assert done[-1] == StopReason.END_TURN
         assert all(ref["delivered"] for ref in restored.images[-6:])
