@@ -25,7 +25,8 @@ def source_fixture(root):
     config.mkdir()
     for name in build_runtime._RUNTIME_CONFIG_FILES:
         (config / name).write_text('bundled config')
-    for name in build_runtime._RUNTIME_ASSET_FILES:
+    # Shared fonts are optional in a desktop build but part of the image contract.
+    for name in (*build_runtime._RUNTIME_ASSET_FILES, 'fonts/catalog.json', 'fonts/NotoSansSC.ttf'):
         path = root / 'box_agent/assets' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'fixture-asset')
