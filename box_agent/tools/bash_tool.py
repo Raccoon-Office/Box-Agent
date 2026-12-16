@@ -1250,16 +1250,6 @@ class BashTool(Tool):
         if isinstance(command, str) and isinstance(risk, str):
             self._approved_safety_commands.add(_safety_approval_key(command, risk))
 
-    def _consume_safety_approval(self, command: str, risk: str) -> bool:
-        key = _safety_approval_key(command, risk)
-        if key not in self._approved_safety_commands:
-            return False
-        self._approved_safety_commands.remove(key)
-        return True
-
-    def _has_safety_approval(self, command: str, risk: str) -> bool:
-        return _safety_approval_key(command, risk) in self._approved_safety_commands
-
     def _command_environment(self) -> dict[str, str] | None:
         """Use the same session scratch path for preflight and process creation."""
         if self._skill_scratch_dir is None:
@@ -1749,6 +1739,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             BashExecutionResult with command output and status
         """
 
+        # Take one-shot consent before any preflight await or early return.
+        # A filesystem retry receives it again only from this permission chain.
+        approvals, self._approved_safety_commands = self._approved_safety_commands, set()
         reservations = {}
         try:
             if temporary_files and (run_in_background or len(temporary_files) > 64):
@@ -1913,7 +1906,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             if danger_reason:
                 if (
                     not self.bypass_dangerous_command_approval
-                    and not self._has_safety_approval(command, danger_reason)
+                    and _safety_approval_key(command, danger_reason) not in approvals
                 ):
                     return BashOutputResult(
                         success=False,
@@ -2112,13 +2105,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             if temporary_files:
                 reservations = self.owned_file_cleanup.reserve(temporary_files)
 
-            # Consume the one-shot approval only after every other permission
-            # gate has passed. Otherwise a filesystem denial between approval
-            # and execution would discard the user's decision and prompt for
-            # the same dangerous command again on the next retry.
             if danger_reason:
-                if not self.bypass_dangerous_command_approval:
-                    self._consume_safety_approval(command, danger_reason)
                 # Backups also belong after scope authorization; probing or
                 # copying an out-of-scope target before filesystem approval
                 # would cross the very boundary being enforced.

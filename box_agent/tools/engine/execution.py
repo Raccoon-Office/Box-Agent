@@ -15,7 +15,7 @@ from ..base import (
     EventEmittingTool, Tool, ToolInvocationContext, ToolResult,
     current_tool_cancel_checker, tool_cancellation_requested,
 )
-from ..permissions import approval_turn_id, capture_permission_requests
+from ..permissions import GrantStore, approval_turn_id, capture_permission_requests
 from ..delegated_budget import current_budgets
 from ..schema_validation import validate_tool_arguments, ToolSchemaValidationError
 from ..chat_references import bind_chat_references
@@ -289,8 +289,10 @@ async def stream_tool_permission_chain(
     Repeated identical requests are stopped rather than prompting forever when
     a tool or negotiator failed to apply an approved grant.
     """
+    from ..bash_tool import BashTool
     from .scheduler import ToolEngineActivity, ToolEngineProgress, ToolInvocationCompleted
 
+    bash_approval = None
     policy_decision: dict[str, Any] | None = None
     retry_count = 0
     seen_requests: set[str] = set()
@@ -366,6 +368,13 @@ async def stream_tool_permission_chain(
             break
 
         if not granted:
+            if result._referenced_deletions and permission_request.get("scope") == "filesystem":
+                # A compound command may also read an unrelated external file.
+                target = await run_session_io(GrantStore.filesystem_target, permission_request)
+                result._referenced_deletions = frozenset(
+                    ref for ref in result._referenced_deletions
+                    if target is not None and (ref.is_relative_to(target) or target.is_relative_to(ref))
+                )
             if result._referenced_deletions or permission_request.get("chat_reference_delete"):
                 result = result.model_copy(update={"error": (
                     "CHAT_REFERENCE_DELETE_DENIED: Permission was declined. No part of this command ran. "
@@ -402,11 +411,18 @@ async def stream_tool_permission_chain(
                 error=f"Unknown tool: {tool_name}",
             )
         else:
+            # The negotiator applies filesystem grants to the grant store.
+            # Keep Bash consent local to retries of this invocation.
+            approval = permission_request
+            if isinstance(tool, BashTool) and permission_request.get("scope") == "safety":
+                bash_approval = permission_request
+            elif bash_approval is not None and permission_request.get("scope") == "filesystem":
+                approval = bash_approval
             records = (
-                retry_records(permission_request)
+                retry_records(approval)
                 if retry_records is not None
                 else stream_tool_invocation(
-                    tool, arguments, approved_permission_request=permission_request,
+                    tool, arguments, approved_permission_request=approval,
                 )
             )
             async with aclosing(records):

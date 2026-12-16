@@ -714,7 +714,8 @@ async def test_referenced_folder_outside_workspace_still_needs_filesystem_grant(
     folder.mkdir()
     file = folder / "probe.txt"
     file.write_text("probe")
-    engine = PermissionEngine(CapabilityPolicy(), work, grant_store=GrantStore())
+    grants = GrantStore()
+    engine = PermissionEngine(CapabilityPolicy(), work, grant_store=grants)
     engine._home_dir = tmp_path.resolve()
     requests = []
 
@@ -736,6 +737,65 @@ async def test_referenced_folder_outside_workspace_still_needs_filesystem_grant(
     first, following = [e for e in events if isinstance(e, ToolCallResult)]
     assert not first.success and "CHAT_REFERENCE_DELETE_DENIED" in first.error
     assert following.success and (work / "next.txt").read_text() == "next"
+
+    # A later prompt can grant the directory without approving deletion.
+    grants.clear_prompt_grants()
+    grants.add_filesystem_dir_grant(folder, "prompt")
+    requests.clear()
+
+    class Decline:
+        async def negotiate(self, request):
+            requests.append(request["scope"])
+            return False
+
+    events = [event async for event in run_agent_loop(
+        llm=_Commands([f'rm -r "{folder}"']),
+        tools={"bash": tool}, permission_negotiator=Decline(),
+        messages=[Message(role="user", content=f"Check again [probe]({file.as_uri()})")],
+        workspace_dir=str(work), max_steps=3,
+    )]
+    assert requests == ["safety"]
+    assert file.read_text() == "probe"
+    assert any(isinstance(e, DoneEvent) and e.stop_reason == StopReason.END_TURN for e in events)
+
+
+@pytest.mark.asyncio
+async def test_refusing_external_read_does_not_refuse_independent_cleanup(tmp_path):
+    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
+
+    work = tmp_path / "project"
+    work.mkdir()
+    external = tmp_path / "outside.txt"
+    external.write_text("private")
+    local = work / "probe.txt"
+    local.write_text("probe")
+    grants = GrantStore()
+    engine = PermissionEngine(CapabilityPolicy(), work, grant_store=grants)
+    engine._home_dir = tmp_path.resolve()
+    requests = []
+
+    class Approver:
+        async def negotiate(self, request):
+            requests.append(request["scope"])
+            if request["scope"] == "filesystem":
+                grants.deny_prompt_path(external.resolve())
+                return False
+            return True
+
+    events = [event async for event in run_agent_loop(
+        llm=_Commands([f'cat "{external}" && rm probe.txt', "rm probe.txt"]),
+        tools={"bash": BashTool(workspace_dir=str(work), allow_full_access=False, permission_engine=engine)},
+        permission_negotiator=Approver(),
+        messages=[Message(role="user", content=f"Check [probe]({local.as_uri()})")],
+        workspace_dir=str(work), max_steps=4,
+    )]
+    first, cleanup = [e for e in events if isinstance(e, ToolCallResult)]
+    assert requests == ["safety", "filesystem", "safety"]
+    assert not first.success and "CHAT_REFERENCE_DELETE_DENIED" not in first.error
+    assert str(external) in first.error
+    assert cleanup.success and not local.exists()
+    assert grants.prompt_path_denied(external.resolve())
+    assert any(isinstance(e, DoneEvent) and e.stop_reason == StopReason.END_TURN for e in events)
 
 
 class _Commands:
