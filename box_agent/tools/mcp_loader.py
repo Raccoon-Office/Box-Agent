@@ -133,7 +133,9 @@ from .mcp_apps import (
     tool_visibility, ui_resource_uri,
 )
 from .mcp_tool_catalog import get_mcp_tool_catalog
-from .mcp_session import ClientSession, ReplyBodyLost, RequestNotSent, SessionRejected, preserve_tool_outcome_at_deadline
+from .mcp_session import (
+    ClientSession, HttpServerError, ReplyBodyLost, RequestNotSent, SessionRejected, preserve_tool_outcome_at_deadline,
+)
 from .mcp_sources import (
     McpConfigSource,
     ResolvedMcpServer,
@@ -1334,6 +1336,7 @@ class MCPTool(Tool):
         waiting_for_concurrency_slot = self._concurrency_limiter is not None
         waiting_for_session_recovery = False
         awaiting_session_reply = None
+        leased_session = None
 
         try:
             # Legacy shared-browser mode only: one Playwright stdio session for
@@ -1433,6 +1436,13 @@ class MCPTool(Tool):
                                 await close_all_tabs(
                                     leased_session, metadata=call_arguments.get("_meta")
                                 )
+                            except (HttpServerError, TimeoutError, asyncio.TimeoutError) as error:
+                                # A later browser_close cannot confirm whether the tab closed.
+                                detail = f"HTTP {error.status_code}" if isinstance(error, HttpServerError) else "timed out"
+                                raise RuntimeError(
+                                    f"Browser tab close outcome unknown ({detail}). "
+                                    "Check the open tabs before retrying."
+                                ) from error
                             except Exception as tab_error:  # noqa: BLE001
                                 _warn(f"[browser] tab cleanup before close skipped: {tab_error}")
                         check_mcp_app_dispatch()
@@ -1648,6 +1658,15 @@ class MCPTool(Tool):
                 code = "APP_SERVER_UNAVAILABLE" if refused else "MCP_APP_OUTCOME_UNKNOWN"
                 raise McpAppError(code) from e
             error = public_browser_tool_text(self._server_name, str(e))
+            if self.supports_isolated_browser_context and leased_session is None:
+                # SDK startup failures can be wrapped in the transport's task group.
+                for cause in _walk_exception_tree(e):
+                    if isinstance(cause, httpx.HTTPStatusError) and cause.response.is_server_error:
+                        error = (
+                            f"Browser session setup failed (HTTP {cause.response.status_code}). "
+                            "The browser action was not dispatched."
+                        )
+                        break
             return ToolResult(
                 success=False,
                 content="",
@@ -1864,6 +1883,37 @@ def _mcp_http_client_options(url: str | None) -> dict:
     return {}
 
 
+class _McpV1HttpClient:
+    """Keep a single RPC's HTTP 5xx out of the v1 SDK's shared task group."""
+
+    def __init__(self, client: httpx.AsyncClient, get_session: Callable[[], ClientSession | None]):
+        self._client = client
+        self._get_session = get_session
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    @asynccontextmanager
+    async def stream(self, method: str, url: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+        async with self._client.stream(method, url, **kwargs) as response:
+            try:
+                yield response
+            except httpx.HTTPStatusError as exc:
+                # SDK v1 calls raise_for_status() inside this context. Only an
+                # outgoing request has a waiter; peer replies can reuse its ID.
+                frame = kwargs.get("json")
+                if (exc.response is not response or method != "POST" or not response.is_server_error
+                        or not isinstance(frame, dict) or not isinstance(frame.get("method"), str)
+                        or type(frame.get("id")) not in (int, str)):
+                    raise
+                # During startup the SDK must cancel the transport on failure.
+                # Otherwise session DELETE can outlive the discovery timeout.
+                session = self._get_session()
+                if session is None or not session.http_ready:
+                    raise
+                session.fail_http_request(frame["id"], response)
+
+
 async def _open_streamable_http(
     exit_stack: AsyncExitStack,
     *,
@@ -1873,6 +1923,7 @@ async def _open_streamable_http(
     connect_timeout: float,
     sse_read_timeout: float,
     on_response: Callable | None = None,
+    get_session: Callable[[], ClientSession | None] | None = None,
 ):
     """Open the SDK streams on ``exit_stack``, retaining the optional session-ID accessor.
 
@@ -1925,13 +1976,15 @@ async def _open_streamable_http(
         # MCP 1.x accepts transport configuration directly and returns
         # (read, write, get_session_id).
         options = _mcp_http_client_options(url)
-        if on_response is not None and "httpx_client_factory" in parameters:
+        if "httpx_client_factory" in parameters:
             factory = options.get("httpx_client_factory", create_mcp_http_client)
 
-            def observed_client(**kwargs):
-                client = factory(**kwargs)
-                client.event_hooks.setdefault("response", []).append(on_response)
-                return client
+            @asynccontextmanager
+            async def observed_client(**kwargs):
+                async with factory(**kwargs) as client:
+                    if on_response is not None:
+                        client.event_hooks.setdefault("response", []).append(on_response)
+                    yield _McpV1HttpClient(client, get_session) if get_session else client
 
             options = {**options, "httpx_client_factory": observed_client}
         streams = await exit_stack.enter_async_context(
@@ -2303,6 +2356,8 @@ class MCPServerConnection:
                 # List available tools
                 stage = "list-tools"
                 tools_list = await session.list_tools()
+                if self.connection_type in ("http", "streamable_http"):
+                    session.http_ready = True
                 _warn(
                     f"[mcp] connect:tools-listed server={self.name!r} "
                     f"elapsed_ms={elapsed_ms()} tool_count={len(tools_list.tools)}"
@@ -2602,6 +2657,7 @@ class MCPServerConnection:
             connect_timeout=self._get_connect_timeout(),
             sse_read_timeout=self._get_sse_read_timeout(),
             on_response=observe_response,
+            get_session=lambda: transport_session,
         )
         get_session_id = streams[2] if len(streams) > 2 and callable(streams[2]) else None
         return streams[:2]
@@ -2648,12 +2704,18 @@ class MCPServerConnection:
         owners: dict[ClientSession, ManagedHttpServerProcess] = {}
 
         async def _open_client(stack: AsyncExitStack, process: ManagedHttpServerProcess) -> ClientSession:
+            session = None
             read, write, *_ = await _open_streamable_http(
                 stack, url=process.url, headers=self.headers, auth=self.auth,
                 connect_timeout=connect_timeout, sse_read_timeout=self._get_sse_read_timeout(),
+                get_session=lambda: session,
             )
             session = await stack.enter_async_context(ClientSession(read, write))
             await session.initialize()
+            # Each pooled client has its own SDK schema cache. Populate it before
+            # any browser action so a late tools/list cannot mask a successful reply.
+            await session.list_tools()
+            session.http_ready = True
             owners[session] = process
             stack.callback(owners.pop, session)
             return session
@@ -4847,6 +4909,8 @@ async def read_mcp_app_resource(
     async with request, _timeout(connection._get_execute_timeout()):
         try:
             response = await session.read_resource(resource_uri)
+        except HttpServerError as exc:
+            raise McpAppError("MCP_APP_RESOURCE_UNAVAILABLE") from exc
         except Exception as exc:
             if _mcp_auth_status(exc) is not None:
                 raise McpAppError("APP_AUTH_REQUIRED") from exc

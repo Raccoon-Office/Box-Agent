@@ -92,6 +92,64 @@ def sdk_connection(monkeypatch, request):
     return conn, state
 
 
+async def test_completed_mcp_request_releases_its_sdk_task(sdk_connection):
+    conn, state = sdk_connection
+    calls = []
+
+    @state.server.call_tool()
+    async def handle(name, arguments):
+        calls.extend(conn.session._pending_requests.values())
+        return [types.TextContent(type="text", text="ok")]
+
+    assert await conn.connect()
+    try:
+        assert (await conn.tools[0].execute()).success
+        call, = calls
+        assert call.waiter is None
+        assert not conn.session._pending_requests
+    finally:
+        await conn.disconnect()
+
+
+async def test_initial_tools_list_5xx_does_not_wait_for_session_delete(monkeypatch):
+    release = asyncio.Event()
+    methods = []
+
+    async def peer(req):
+        if req.method == "DELETE":
+            await release.wait()
+            return httpx.Response(204)
+        if req.method != "POST":
+            return httpx.Response(405)
+        msg = json.loads(req.content)
+        methods.append(msg["method"])
+        if msg["method"] == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "fixture", "version": "1"}}
+            return httpx.Response(200, headers={"Mcp-Session-Id": "fixture"},
+                                  json={"jsonrpc": "2.0", "id": msg["id"], "result": result})
+        if msg["method"] == "tools/list":
+            return httpx.Response(503)
+        return httpx.Response(202)
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(peer), **kwargs)
+
+    monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+    conn = mcp_loader.MCPServerConnection("fixture", "streamable_http", url="https://fixture.invalid/mcp",
+                                          connect_timeout=0.5)
+    opening = asyncio.create_task(conn.connect())
+    try:
+        done, _ = await asyncio.wait({opening}, timeout=2)
+        assert opening in done, "startup failure waited for a stalled DELETE"
+        assert not opening.result() and "tools/list" in methods
+        assert conn.session is None and not conn.tools
+    finally:
+        release.set()
+        await asyncio.wait_for(opening, 2)
+        await conn.disconnect()
+
+
 async def test_stop_cancels_only_the_running_mcp_call_on_the_shared_connection(sdk_connection):
     conn, state = sdk_connection
     cancel = asyncio.Event()
