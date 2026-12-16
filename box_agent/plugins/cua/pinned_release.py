@@ -1,7 +1,7 @@
 """Verified local release installation for the imported REPL.
 
 The release manifest is a user-supplied local build receipt, not a signature or
-download trust root. Official install-cua verification remains unchanged.
+download trust root. Official downloads use the archive hash pinned in the CLI.
 """
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ import subprocess
 import tempfile
 from uuid import uuid4
 
-from box_agent.tools.cua_install import executable, extract, shared_root, supports_pinned_release, verify
+from box_agent.tools.cua_install import (
+    HASHES, VERSION, executable, extract, shared_root, supports_pinned_release, verify,
+)
+
 
 def digest(path: Path) -> str:
     result = hashlib.sha256()
@@ -24,17 +27,19 @@ def digest(path: Path) -> str:
     return result.hexdigest()
 
 
-def validate_receipt(receipt: dict) -> None:
+def validate_receipt(receipt: dict, *, official: bool = False) -> None:
     if not isinstance(receipt, dict) or receipt.get("schema_version") != 1:
         raise ValueError("Unsupported Driver release manifest")
     if not supports_pinned_release() or receipt.get("platform") != "darwin-arm64":
         raise ValueError("This Driver release requires macOS ARM64")
+    if official:
+        return
     for key in ("archive_sha256", "executable_sha256"):
         if not isinstance(receipt.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", receipt[key]):
             raise ValueError(f"Invalid {key}")
 
 
-def installed_pinned_driver() -> str | None:
+def installed_release() -> tuple[Path, bool] | None:
     try:
         root = shared_root()
         directory = json.loads((root / "current-repl.json").read_text())["directory"]
@@ -42,13 +47,24 @@ def installed_pinned_driver() -> str | None:
             return None
         payload = root / directory
         receipt = json.loads((payload / "driver-release.json").read_text())
-        validate_receipt(receipt)
+        official = (
+            isinstance(receipt, dict)
+            and receipt.get("signing") == "official"
+            and receipt.get("version") == VERSION
+            and receipt.get("archive_sha256") == HASHES["darwin-universal"]
+        )
+        validate_receipt(receipt, official=official)
         driver = executable(payload)
-        if digest(driver) != receipt["executable_sha256"]:
+        if not driver.is_file() or (not official and digest(driver) != receipt["executable_sha256"]):
             return None
-        return str(driver)
+        return driver, official
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def installed_pinned_driver() -> str | None:
+    installed = installed_release()
+    return str(installed[0]) if installed else None
 
 
 def publish_verified_release(payload: Path, receipt: dict, staging: Path) -> Path:

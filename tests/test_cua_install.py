@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import zipfile
 
@@ -56,6 +57,32 @@ def test_archive_paths_cannot_escape(name):
         installer.safe_path(name)
 
 
+@pytest.mark.parametrize("archive", [None, "0" * 64, installer.HASHES["darwin-universal"]])
+def test_intel_mac_only_reuses_official_archive_without_gatekeeper(isolated_root, monkeypatch, archive):
+    monkeypatch.setattr(installer.sys, "platform", "darwin")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+    directory = "0.38.0-darwin-x64-aabb"
+    driver = installer.executable(isolated_root / directory)
+    driver.parent.mkdir(parents=True)
+    driver.touch()
+    pointer = {"directory": directory}
+    if archive:
+        pointer["archiveSha256"] = archive
+    (isolated_root / "current.json").write_text(json.dumps(pointer))
+    commands = []
+
+    def run(cmd, **kwargs):
+        commands.append(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0, "cua-driver 0.38.0")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert installer.install_cua() == driver
+    expected = [str(driver)]
+    if archive != installer.HASHES["darwin-universal"]:
+        expected.extend(["/usr/bin/codesign", "/usr/sbin/spctl"])
+    assert commands == expected
+
+
 def test_shared_pointer_cannot_escape(isolated_root):
     isolated_root.mkdir()
     (isolated_root / "current.json").write_text(json.dumps({"directory": "../outside"}))
@@ -81,6 +108,42 @@ def test_driver_version_must_match_pin(monkeypatch, version, accepted):
     else:
         with pytest.raises(ValueError, match='0.38.0'):
             installer.verify(Path('/fixture/cua-driver'))
+
+
+@pytest.mark.parametrize("machine,other", [("arm64", "x86_64"), ("x86_64", "arm64")])
+@pytest.mark.parametrize("result", ["accepted", "recovered", "other policy", "offline", "still rejected"])
+def test_macos_universal_notarization(monkeypatch, machine, other, result):
+    monkeypatch.setattr(installer.sys, "platform", "darwin")
+    monkeypatch.setattr(installer.platform, "machine", lambda: machine)
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        assert kwargs["check"] and kwargs["timeout"] > 0
+        if args[0] == "/usr/sbin/spctl" and result != "accepted":
+            assert "-vv" in args
+            if "--ignore-cache" not in args or result == "still rejected":
+                source = b"explicit deny" if result == "other policy" else b"Unnotarized Developer ID"
+                raise subprocess.CalledProcessError(3, args, stderr=b"rejected\nsource=" + source + b"\n")
+        if "--check-notarization" in args and result == "offline":
+            raise subprocess.TimeoutExpired(args, 20)
+        return subprocess.CompletedProcess(args, 0, stdout="cua-driver 0.38.0")
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    driver = Path("/fixture/CuaDriver.app/Contents/MacOS/cua-driver")
+    if result in {"accepted", "recovered"}:
+        installer.verify(driver)
+    else:
+        with pytest.raises(subprocess.SubprocessError):
+            installer.verify(driver)
+    checks = [args for args in calls if "--check-notarization" in args]
+    assert len(checks) == (0 if result in {"accepted", "other policy"} else 1)
+    if checks:
+        assert checks[0][checks[0].index("--arch") + 1] == other
+        assert "-R=notarized" in checks[0]
+    assert sum(args[0] == "/usr/sbin/spctl" for args in calls) == (
+        2 if result in {"recovered", "still rejected"} else 1
+    )
 
 
 def test_cli_discovers_desktop_published_resource(isolated_root, monkeypatch):
@@ -146,7 +209,7 @@ def test_install_publishes_verified_resource_and_second_install_reuses(isolated_
         if driver == previous:
             raise ValueError("CUA driver must be version 0.38.0")
         checks.append(driver)
-    monkeypatch.setattr(installer, "verify", verify)
+    monkeypatch.setattr(installer, "verify_version", verify)
     class Response(io.BytesIO):
         pass
     calls = []
@@ -177,10 +240,10 @@ def test_checksum_failure_does_not_publish_or_fall_back(isolated_root, monkeypat
         old.parent.mkdir()
         old.write_text("broken")
         pointer.write_text('{"directory":"old"}')
-        monkeypatch.setattr(installer, "shared_driver", lambda: old)
+        monkeypatch.setattr(installer, "shared_installation", lambda: (old, False))
         def invalid(driver):
             raise ValueError("Invalid driver")
-        monkeypatch.setattr(installer, "verify", invalid)
+        monkeypatch.setattr(installer, "verify_version", invalid)
     calls = []
     class Response(io.BytesIO):
         pass
