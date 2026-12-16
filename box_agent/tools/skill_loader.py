@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Collection, Mapping
+from concurrent.futures import Future
 from hashlib import sha256
 import os
 import re
@@ -31,14 +32,14 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 from ..skill_dependencies import SkillDependencyError, resolve_required_skills
 from ..skill_state import SkillReferenceSnapshot
 
-_log = logging.getLogger(__name__)
-SKILL_VALIDATION_TIMEOUT_SECONDS = 1.0
-
 import yaml
 
 from box_agent.execution_profile import is_skill_blocked
 from box_agent.user_paths import state_path
-from .standard_plugin_projection import check_projected_skill_file, projected_skill_files
+from .standard_plugin_projection import check_projected_skill_file, projected_skill_files, standard_plugins_enabled
+
+_log = logging.getLogger(__name__)
+SKILL_VALIDATION_TIMEOUT_SECONDS = 1.0
 
 SkillSource = Literal["builtin", "connector", "plugin", "user", "expert"]
 
@@ -557,6 +558,22 @@ class SkillLoader:
                 results[name] = exc
         return SkillValidation(results, catalog, timed_out=True)
 
+    async def _refresh_catalog(self) -> SkillValidation:
+        # A stuck filesystem probe must not occupy the shared executor or
+        # hold up asyncio.run() at shutdown. Only the single flight starts one.
+        pending: Future[SkillValidation] = Future()
+
+        def refresh() -> None:
+            if not pending.set_running_or_notify_cancel():
+                return
+            try:
+                pending.set_result(self.validate_references(()))
+            except BaseException as exc:
+                pending.set_exception(exc)
+
+        threading.Thread(target=refresh, name="skill-catalog-refresh", daemon=True).start()
+        return await asyncio.wrap_future(pending)
+
     async def avalidate_references(self, names: tuple[str, ...], *,
                                    timeout: float | None = None,
                                    allow_stale: bool = True) -> SkillValidation:
@@ -567,7 +584,9 @@ class SkillLoader:
         while True:
             task = self._validation_task
             if task is None or task.done():
-                task = asyncio.create_task(asyncio.to_thread(self.validate_references, names))
+                worker = (self._refresh_catalog() if not names and not allow_stale
+                          else asyncio.to_thread(self.validate_references, names))
+                task = asyncio.create_task(worker)
                 self._validation_task = task
                 task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
             try:
@@ -839,7 +858,7 @@ class SkillLoader:
             broken_reason=reason,
         )
 
-    def _in_cloud_plugin_activation(self, path: Path) -> bool:
+    def _cloud_plugin_activation(self, path: Path) -> str | None:
         for entry in self._sources:
             if entry.source == "user" and path.is_relative_to(entry.directory):
                 parts = path.relative_to(entry.directory).parts
@@ -847,8 +866,8 @@ class SkillLoader:
                     r"raccoon-plugin-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
                     parts[1],
                 ):
-                    return True
-        return False
+                    return parts[1].removeprefix("raccoon-plugin-")
+        return None
 
     def load_skill(self, skill_path: Path, source: SkillSource = "builtin") -> Optional[Skill]:
         """Load a single skill from a SKILL.md file.
@@ -858,23 +877,32 @@ class SkillLoader:
         and ``broken=True`` set. Callers can filter with ``skill.broken``
         when they want to hide malformed entries. The parse reason is also
         recorded in ``self.parse_errors`` so ``discover_skills`` can emit
-        one aggregate summary line. Returns ``None`` only when we can't
-        even determine a placeholder name (e.g. path outside a directory).
+        one aggregate summary line. Unpublished or invalid cloud plugin
+        entries must not claim a name, even through a placeholder.
         """
+        activation = self._cloud_plugin_activation(skill_path) if source == "user" else None
+        if activation and not standard_plugins_enabled():
+            return None
+
+        def broken(reason: str) -> Skill | None:
+            return None if activation else self._broken_placeholder(skill_path, source, reason)
+
         try:
             raw_content = self.read_skill_bytes(skill_path)
+            # Lab appends this exact suffix only to declared entries, including legacy
+            # packages with custom skill roots. Check before normalizing newlines.
+            if activation and not raw_content.endswith(f"\n<!-- raccoon-standard-plugin:{activation} -->\n".encode()):
+                return None
             content = raw_content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except OSError as e:
-            return self._broken_placeholder(skill_path, source, f"unreadable file: {e}")
+            return broken(f"unreadable file: {e}")
         except Exception as e:  # pragma: no cover — defensive
-            return self._broken_placeholder(skill_path, source, f"unexpected read error: {e}")
+            return broken(f"unexpected read error: {e}")
 
         try:
             frontmatter_match = re.match(r"^---\n(.*?)\n---\n(.*)$", content, re.DOTALL)
             if not frontmatter_match:
-                return self._broken_placeholder(
-                    skill_path, source, "missing YAML frontmatter"
-                )
+                return broken("missing YAML frontmatter")
 
             frontmatter_text = frontmatter_match.group(1)
             skill_content = frontmatter_match.group(2).strip()
@@ -882,33 +910,22 @@ class SkillLoader:
             try:
                 frontmatter = yaml.safe_load(frontmatter_text)
             except yaml.YAMLError as e:
-                return self._broken_placeholder(
-                    skill_path, source, f"YAML parse error: {e}"
-                )
+                return broken(f"YAML parse error: {e}")
 
             if not isinstance(frontmatter, dict):
-                return self._broken_placeholder(
-                    skill_path, source, "frontmatter is not a YAML mapping"
-                )
+                return broken("frontmatter is not a YAML mapping")
 
             if "name" not in frontmatter or "description" not in frontmatter:
-                return self._broken_placeholder(
-                    skill_path,
-                    source,
-                    "missing required fields (name or description)",
-                )
+                return broken("missing required fields (name or description)")
 
             for field in ("name", "description"):
                 value = frontmatter[field]
                 if not isinstance(value, str) or not value.strip():
-                    return self._broken_placeholder(
-                        skill_path, source, f"{field} must be a non-empty string"
-                    )
+                    return broken(f"{field} must be a non-empty string")
 
             # The host can conditionally replace an owned entry without deleting its
             # directory or user data. A withdrawn entry must not claim a fallback's name.
-            if (source == "user" and frontmatter.get("x-raccoon-standard-plugin-inactive") is True
-                    and self._in_cloud_plugin_activation(skill_path)):
+            if activation and frontmatter.get("x-raccoon-standard-plugin-inactive") is True:
                 return None
 
             skill_dir = skill_path.parent
@@ -977,7 +994,7 @@ class SkillLoader:
             )
 
         except Exception as e:
-            return self._broken_placeholder(skill_path, source, f"unexpected error: {e}")
+            return broken(f"unexpected error: {e}")
 
     def _process_skill_paths(self, content: str, skill_dir: Path) -> str:
         """Replace relative paths in skill content with absolute paths."""
@@ -1569,29 +1586,28 @@ class SkillLoader:
         """List all loaded skill names."""
         return list(self._skill_pool(include_disabled=include_disabled).keys())
 
-    def standard_plugin_claims(self, names: list[str]) -> list[dict]:
-        """Read the effective catalog for a host's proposed names, not the protected inventory."""
-        # Called in a worker, never synchronously on the ACP loop. Read one complete
-        # discovery generation so a concurrent refresh cannot yield a false vacancy.
-        with self._reload_lock:
-            self._maybe_reload()
-            catalog = self._catalog
-            requested = {name.casefold(): name for name in names}
-            reserved = {name.casefold() for name in RESERVED_BUILTIN_SKILL_NAMES}
-            reserved.update(name.casefold() for entry in catalog.sources for name in entry.unavailable_skills)
-            claims = {}
-            for name, skill in (catalog.all_skills or catalog.enabled).items():
-                key = name.casefold()
-                if key not in requested:
-                    continue
-                if (key in claims or key in reserved or skill.source not in {"builtin", "user"}
-                        or skill.broken or not skill.user_visible or name not in catalog.enabled):
-                    reserved.add(key)
-                    continue
-                claims[key] = {"name": name, "source": skill.source,
-                               **({"path": str(skill.skill_path)} if skill.source == "user" and skill.skill_path else {})}
-            return [({"name": name, "source": "reserved", "disabled": True} if key in reserved else claims[key])
-                    for key, name in requested.items() if key in reserved or key in claims]
+    async def standard_plugin_claims(self, names: list[str]) -> list[dict]:
+        """Share a fresh catalog, never another request's selection or a stale vacancy."""
+        validation = await self.avalidate_references((), allow_stale=False)
+        catalog = validation.catalog
+        if validation.timed_out or catalog is None:
+            raise asyncio.TimeoutError
+        requested = {name.casefold(): name for name in names}
+        reserved = {name.casefold() for name in RESERVED_BUILTIN_SKILL_NAMES}
+        reserved.update(name.casefold() for entry in catalog.sources for name in entry.unavailable_skills)
+        claims = {}
+        for name, skill in (catalog.all_skills or catalog.enabled).items():
+            key = name.casefold()
+            if key not in requested:
+                continue
+            if (key in claims or key in reserved or skill.source not in {"builtin", "user"}
+                    or skill.broken or not skill.user_visible or name not in catalog.enabled):
+                reserved.add(key)
+                continue
+            claims[key] = {"name": name, "source": skill.source,
+                           **({"path": str(skill.skill_path)} if skill.source == "user" and skill.skill_path else {})}
+        return [({"name": name, "source": "reserved", "disabled": True} if key in reserved else claims[key])
+                for key, name in requested.items() if key in reserved or key in claims]
 
     def list_skills_metadata(
         self,

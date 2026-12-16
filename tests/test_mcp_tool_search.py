@@ -1507,23 +1507,25 @@ async def test_same_server_reconnects_remain_serialized_with_queued_waiters(
     second = asyncio.create_task(mcp_loader.reconnect_mcp_server("crm"))
     third: asyncio.Task | None = None
     try:
-        await first_started.wait()
+        await asyncio.wait_for(first_started.wait(), 3)
         release_first.set()
-        await first
-        await second_started.wait()
+        assert (await asyncio.wait_for(first, 3))["success"]
+        # A rejected waiter never calls connect. Fail here, not at the CI job deadline.
+        await asyncio.wait_for(second_started.wait(), 3)
         third = asyncio.create_task(mcp_loader.reconnect_mcp_server("crm"))
         await asyncio.sleep(0)
         assert third_started.is_set() is False
 
         release_second.set()
-        await asyncio.gather(second, third)
+        results = await asyncio.wait_for(asyncio.gather(second, third), 3)
+        assert all(result["success"] for result in results), results
         assert third_started.is_set() is True
     finally:
         release_first.set()
         release_second.set()
         for task in (first, second, third):
             if task is not None and not task.done():
-                await task
+                await asyncio.wait_for(task, 3)
         await mcp_loader.cleanup_mcp_connections()
 
 

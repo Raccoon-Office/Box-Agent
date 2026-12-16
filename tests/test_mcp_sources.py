@@ -670,20 +670,38 @@ async def test_unchanged_source_retries_failed_servers_without_restarting_health
 async def test_late_credential_is_not_acknowledged_by_another_server_reconnect(
     monkeypatch, isolated_connector_runtime,
 ):
+    import asyncio
+
     attempts = []
+    credential_arrived = asyncio.Event()
+    reconnect = mcp_loader.reconnect_mcp_server
+    headers = {"Authorization": "Bearer test"}
+
+    async def reconnect_after_credential(name):
+        if name == "oauth":
+            # Its config read must see the new version, not just its connect call.
+            await asyncio.wait_for(credential_arrived.wait(), 3)
+        return await reconnect(name)
 
     async def connect(name):
         attempts.append(name)
-        if name == "law" and attempts.count("law") == 1:
-            # Credential arrives while the original connection is failing.
-            mcp_loader.set_mcp_runtime_credential("law-token", {"Authorization": "Bearer test"})
+        definition = mcp_loader._mcp_server_definitions[name]
+        if name == "law" and not credential_arrived.is_set():
+            assert "headers" not in mcp_loader._materialize_server_config(definition)
+            mcp_loader.set_mcp_runtime_credential("law-token", headers)
+            credential_arrived.set()
             return {"success": False}
+        if name == "law":
+            assert mcp_loader._materialize_server_config(definition)["headers"] == headers
         return {"success": True}
 
+    monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect_after_credential)
     monkeypatch.setattr(mcp_loader, "_reconnect_mcp_server_locked", connect)
-    await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime)
-    await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime)
-    assert attempts == ["law", "oauth", "law"]
+    first = await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime)
+    assert not first["success"] and sorted(attempts) == ["law", "oauth"]
+    attempts.clear()
+    second = await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime)
+    assert second["success"] and attempts == ["law"]
 
 
 @pytest.mark.asyncio
@@ -773,6 +791,75 @@ async def test_cold_load_waits_for_required_credentials_before_creating_transpor
     assert await mcp_loader.load_mcp_tools_async(mcp_loader._mcp_config_path) == []
     assert not build.called
     assert mcp_loader.get_mcp_status()[0]["error"] == "Waiting for host credential"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["path", "discovery", "rotation"])
+async def test_user_credential_restore_survives_concurrent_source_reads(
+    monkeypatch, isolated_connector_runtime, stage,
+):
+    import asyncio
+    import threading
+
+    config = {"url": "https://remote.test/mcp"}
+    path = Path(mcp_loader._mcp_config_path)
+    _write(path, {"remote": config})
+    monkeypatch.setenv("BOX_AGENT_USER_MCP_CREDENTIAL_TARGETS", json.dumps({"remote": config}))
+    target = {"owner": "user", "name": "remote", "config": config}
+    attempts = []
+
+    async def connect(connection):
+        attempts.append(connection.headers.get("X-Test"))
+        return True
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+    if stage == "rotation":
+        await mcp_loader.load_mcp_tools_async(str(path))
+        mcp_loader.set_mcp_runtime_credential("user-mcp:remote", {"X-Test": "first"}, target=target)
+        assert (await mcp_loader.reconnect_mcp_server("remote"))["success"]
+    else:
+        monkeypatch.setattr(mcp_loader, "_mcp_config_path", None)
+
+    # Pause just the first filesystem read; other ACP requests can still run.
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    reader = "_resolve_mcp_config_path" if stage == "path" else "_source_snapshot"
+    read = getattr(mcp_loader, reader)
+    reads = []
+
+    def delayed(*args, **kwargs):
+        reads.append(stage)
+        snapshot = read(*args, **kwargs)
+        if not entered.is_set():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        return snapshot
+
+    monkeypatch.setattr(mcp_loader, reader, delayed)
+    cold = None
+    try:
+        if stage != "rotation":
+            cold = asyncio.create_task(mcp_loader.load_mcp_tools_async(str(path)))
+            await asyncio.wait_for(entered.wait(), 2)
+        mcp_loader.set_mcp_runtime_credential("user-mcp:remote", {"X-Test": "latest"}, target=target)
+        restore = asyncio.create_task(mcp_loader.reconnect_mcp_server("remote"))
+        if stage == "rotation":
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await asyncio.wait_for(mcp_loader.replace_mcp_source("connector", {"mcpServers": {}}), 2)
+            assert result["success"]
+        else:
+            await asyncio.sleep(0)  # Start the reconnect before discovery can publish.
+    finally:
+        release.set()
+        if cold is not None:
+            await asyncio.wait_for(cold, 2)
+    result = await asyncio.wait_for(restore, 2)
+    assert result["success"], result
+    assert attempts == (["first", "latest"] if stage == "rotation" else ["latest"])
+    if stage == "rotation":
+        # Continual changes to unrelated connectors cannot exhaust a retry budget.
+        assert len(reads) == 2  # one user reconnect and one connector restore
+    assert [(s["name"], s["state"]) for s in mcp_loader.get_mcp_status()] == [("remote", "connected")]
 
 
 @pytest.mark.asyncio

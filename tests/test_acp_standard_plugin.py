@@ -95,12 +95,13 @@ for line in sys.stdin:
 """
 
 
-async def start_with_real_discovery(profile, monkeypatch, setup=""):
+async def start_with_real_discovery(profile, monkeypatch, setup="", *, skills=False):
     primary, projected = profile
     root = primary.parent
     example = Config.get_package_dir() / "config/isolated-profile-example.yaml"
     config = yaml.safe_load(example.read_text(encoding="utf-8"))
     config["tools"]["enable_mcp"] = True
+    config["tools"]["enable_skills"] = skills
     (root / "config").mkdir()
     (root / "config/config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
@@ -114,6 +115,7 @@ async def start_with_real_discovery(profile, monkeypatch, setup=""):
         "BOX_AGENT_HOME": str(root),
         "BOX_AGENT_DESKTOP_TEST_ROOT": str(root),
         "BOX_AGENT_MCP_CONFIG_PATH": str(primary),
+        "BOX_AGENT_STANDARD_PLUGINS_ENABLED": "1",
         "BOX_AGENT_STANDARD_PLUGIN_ROOT": str(projected.parent),
     })
     keep = {"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR", "LANG"}
@@ -121,6 +123,50 @@ async def start_with_real_discovery(profile, monkeypatch, setup=""):
         clean.setattr(os, "environ", {k: v for k, v in os.environ.items() if k in keep})
         await probe.start()
     return probe
+
+
+async def test_stalled_skill_probes_leave_peer_and_stdio_shutdown_live(profile, monkeypatch):
+    root = profile[0].parent
+    setup = """
+import threading
+from pathlib import Path
+from box_agent.tools.skill_loader import SkillLoader
+reload_skills = SkillLoader._maybe_reload
+def slow_reload(self):
+    if Path('stall').exists():
+        Path('entered').touch()
+        threading.Event().wait(15)
+    return reload_skills(self)
+SkillLoader._maybe_reload = slow_reload
+"""
+    probe = await start_with_real_discovery(profile, monkeypatch, setup, skills=True)
+    try:
+        await probe.initialize()
+        peer = await probe.session_new(cwd=str(root))
+        (root / 'stall').touch()
+        for request_id in (900, 901):
+            await _send(probe._proc, probe._protocol, {
+                'jsonrpc': '2.0', 'id': request_id, 'method': '_list_skills',
+                'params': {'standardPluginLifecycle': 1, 'names': ['echo']},
+            })
+        await asyncio.wait_for(wait_for_file(root / 'entered', probe), 3)
+        await _send(probe._proc, probe._protocol, {
+            'jsonrpc': '2.0', 'id': 902, 'method': 'session/prompt',
+            'params': {'sessionId': peer, 'prompt': [{'type': 'text', 'text': 'fixture:normal'}]},
+        })
+        replies = {}
+        while len(replies) < 3:
+            eof, frame = await asyncio.wait_for(probe._reader.read_frame(deadline=None), 4)
+            assert not eof, probe.stderr_text
+            if frame and frame.get('id') in (900, 901, 902):
+                replies[frame['id']] = frame
+        assert replies[902]['result']['stopReason'] == 'end_turn', replies
+        for request_id in (900, 901):
+            assert replies[request_id]['error']['data']['code'] == 'SKILL_VALIDATION_TIMEOUT', replies
+        probe._proc.stdin.close()
+        assert await asyncio.wait_for(probe._proc.wait(), 4) == 0, probe.stderr_text
+    finally:
+        await asyncio.wait_for(probe.stop(), 8)
 
 
 async def test_slow_plugin_conflict_diagnostic_leaves_peer_session_live(profile, monkeypatch):

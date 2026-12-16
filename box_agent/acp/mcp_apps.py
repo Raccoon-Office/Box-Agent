@@ -142,8 +142,12 @@ def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 
 def _valid_standard_history(snapshot: dict[str, Any], binding: McpAppBinding) -> bool:
+    from box_agent.tools.mcp_loader import MCPTool, get_mcp_config_paths
+
     marker = snapshot.get("standardPlugin")
     tool = snapshot.get("tool")
+    saved = snapshot.get("standardBinding")
+    source = get_mcp_config_paths().get("standard-plugin")
     return (
         isinstance(marker, dict) and marker.keys() == {"id", "version", "server", "tool"}
         and all(isinstance(marker[key], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", marker[key])
@@ -152,8 +156,10 @@ def _valid_standard_history(snapshot: dict[str, Any], binding: McpAppBinding) ->
         and marker["server"] == snapshot["serverName"]
         and isinstance(marker["tool"], str) and STANDARD_TOOL_NAME.fullmatch(marker["tool"]) is not None
         and isinstance(tool, dict) and marker["tool"] == tool.get("name")
-        and all(isinstance(value, str) and value.strip()
-                for value in (snapshot.get("standardBinding"), binding.standard_binding))
+        and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                for value in (saved, binding.standard_binding))
+        # Legacy snapshots lack provenance: keep exact binding reuse, never infer a local grant.
+        and bool(source) and snapshot.get("standardSource") == MCPTool.standard_app_source(source, saved, marker)
     )
 
 
@@ -462,7 +468,8 @@ class McpAppsACP:
         binding = current_mcp_app_binding(snapshot["serverName"], allowed_connectors, completed_call=completed_call)
         # Enforce both directions: an old unlabelled snapshot cannot attach to a
         # new plugin, nor may a regular server inherit a plugin's saved call.
-        protected = "standardPlugin" in snapshot or "standardBinding" in snapshot or binding.standard_binding is not None
+        protected = ("standardPlugin" in snapshot or "standardBinding" in snapshot or "standardSource" in snapshot
+                     or binding.standard_binding is not None)
         if protected and (not binding.standard_binding or snapshot.get("standardBinding") != binding.standard_binding):
             if allow_read_only and _valid_standard_history(snapshot, binding):
                 return None  # Saved data only; never give the caller a replacement binding.

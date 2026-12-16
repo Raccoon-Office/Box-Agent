@@ -21,6 +21,7 @@ def profile(tmp_path, monkeypatch):
     root.mkdir(parents=True)
     monkeypatch.setenv("BOX_AGENT_HOME", str(home))
     monkeypatch.setenv(ROOT_ENV, str(root))
+    monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED", "1")
     monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(home / "builtin"))
     monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(home / "plugins/skills"))
     monkeypatch.setattr("box_agent.tools.skill_loader.SKILL_SETTINGS_PATH", home / "config/settings.json")
@@ -39,6 +40,23 @@ def skill(directory: Path, name: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"---\nname: {name}\ndescription: Test method\n---\nBody of {name}\n", encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize("setting", [None, "0", "invalid"])
+async def test_root_alone_does_not_enable_standard_plugins(profile, monkeypatch, setting):
+    home, root = profile
+    if setting is None:
+        monkeypatch.delenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED")
+    else:
+        monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED", setting)
+    skill(home / "skills", "ordinary")
+    skill(home / "skills/cloud/raccoon-plugin-0a53b4b0-0275-41d0-801d-30a04128068f", "cloud-echo")
+    skill(root / "skills/activation", "echo")
+    write_mcp(root / "mcp.json", {"echo": {"command": "unused"}})
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    assert set(loader.list_skills()) == {"ordinary"}
+    sources = configured_mcp_sources(str(home / "mcp.json"), strict_projection=True)
+    assert [s.owner for s in sources] == ["user"]
 
 
 @pytest.mark.asyncio
@@ -323,6 +341,60 @@ async def test_eager_mcp_startup_preserves_reconciled_tools(profile, monkeypatch
         assert agent._base_tools == [active]
     finally:
         await agent.aclose()
+
+
+async def test_startup_policy_defers_plugin_inspection_and_scoped_refresh_preserves_cua(profile, monkeypatch):
+    import threading
+    from box_agent.tools import mcp_loader, mcp_tool_catalog
+
+    home, root = profile
+    primary = home / "config/mcp.json"
+    monkeypatch.setenv("BOX_AGENT_MCP_CONFIG_PATH", str(primary))
+    monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", mcp_tool_catalog.MCPToolCatalog())
+    monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    cfg = config(home, skills=False, mcp=True)
+    cfg.plugins["cua"] = {"tool_interface": "app"}
+    write_mcp(primary, {"computer-use": {"disabled": True}})
+    projected = root / "mcp.json"
+    write_mcp(projected, {})
+    read = Path.read_text
+    reads = []
+    stat = Path.lstat
+
+    def record_stat(path, *args, **kwargs):
+        if path == root:
+            reads.append((path, threading.get_ident()))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", record_stat)
+
+    def record(path, *args, **kwargs):
+        if path in (primary, projected):
+            reads.append((path, threading.get_ident()))
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", record)
+    gate = asyncio.Event()
+    _, _, task, _ = await initialize_base_tools(cfg, output=lambda *_: None, mcp_start_gate=gate)
+    try:
+        assert task is not None and mcp_loader.get_cua_service() is None
+        assert reads and all(tid != threading.get_ident() for _, tid in reads)
+        assert projected not in [path for path, _ in reads]
+        gate.set()
+        await asyncio.wait_for(task, 5)
+        write_mcp(primary, {})
+        result = await mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({"demo"}))
+        assert result["success"] and mcp_loader.get_cua_service() is None
+        assert (await mcp_loader.reconcile_mcp_sources("user"))["success"]
+        assert mcp_loader.get_cua_service() is not None
+        write_mcp(primary, {"computer-use": {"disabled": True}})
+        await mcp_loader.reconnect_mcp_server("computer-use")
+        assert mcp_loader.get_cua_service() is None
+    finally:
+        gate.set()
+        if task is not None:
+            await asyncio.wait_for(task, 5)
+        await mcp_loader.cleanup_mcp_connections()
 
 
 @pytest.mark.asyncio

@@ -43,6 +43,7 @@ def test_standard_view_package_owns_one_skill_and_one_portable_server(tmp_path):
 def stdio(monkeypatch, tmp_path):
     definition = inspect_standard_plugin(PACKAGE)["mcpServers"]["standard-view"]
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "profile"))
+    monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED", "1")
     for key in ("STANDARD_PLUGIN_ROOT", "SYSTEM_MCP_CONFIG_PATH", "USER_MCP_CONFIG_PATH", "CONNECTOR_MCP_CONFIG_PATH"):
         monkeypatch.delenv(f"BOX_AGENT_{key}", raising=False)
     monkeypatch.setenv("PATH", os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"])
@@ -254,7 +255,15 @@ async def test_no_slot_app_cannot_reuse_another_activation(tmp_path, monkeypatch
         result = await show.invoke({"text": "A"}, context=ToolInvocationContext(parent_tool_call_id="first"))
         assert result.success
         original = await apps.dispatch("mcp/apps/snapshot", params)
-        assert "standardBinding" not in original and "auxPane" not in original
+        assert not {"standardBinding", "standardSource", "auxPane"} & original.keys()
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"]
+        legacy = saved.copy()
+        legacy.pop("standardSource", None)
+        if labelled:
+            # Older logs prove an exact binding, not the source of a previous activation.
+            log.append(SNAPSHOT_EVENT, legacy, ignorable=True)
+            assert await apps.dispatch("mcp/apps/snapshot", params) == original
+            log.append(SNAPSHOT_EVENT, saved, ignorable=True)
         definition["x-raccoon-standard-plugin"] = str(uuid4())
         path.write_text(json.dumps(config))
         assert (await mcp_loader.reconcile_mcp_sources("standard-plugin"))["success"]
@@ -264,14 +273,14 @@ async def test_no_slot_app_cannot_reuse_another_activation(tmp_path, monkeypatch
         if labelled:
             assert original["standardPlugin"]["id"] == package["id"]
             assert await apps.dispatch("mcp/apps/snapshot", params) == {**original, "readOnly": True}
-        else:
-            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
-                await apps.dispatch("mcp/apps/snapshot", params)
+            log.append(SNAPSHOT_EVENT, legacy, ignorable=True)
+        with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+            await apps.dispatch("mcp/apps/snapshot", params)
         # A pre-binding history entry cannot be upgraded to this activation by name alone.
-        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"].copy()
-        saved.pop("standardBinding", None)
-        saved.pop("standardPlugin", None)
-        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        unbound = legacy.copy()
+        unbound.pop("standardBinding", None)
+        unbound.pop("standardPlugin", None)
+        log.append(SNAPSHOT_EVENT, unbound, ignorable=True)
         with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
             await apps.dispatch("mcp/apps/snapshot", params)
     finally:
@@ -289,7 +298,7 @@ async def test_panel_reopens_the_selected_call_only_in_its_original_session_over
     from acp.schema import ToolCallProgress, ToolCallStart
 
     home = tmp_path / "profile"
-    publish_card(home, target, monkeypatch)
+    _, path, _ = publish_card(home, target, monkeypatch)
     markers: dict[tuple[str, str], dict[str, Any]] = {}
 
     class Client:
@@ -299,8 +308,11 @@ async def test_panel_reopens_the_selected_call_only_in_its_original_session_over
                 markers[session_id, update.tool_call_id] = marker
 
     agent = Path(__file__).parent / "fixtures/mcp_apps_agent.py"
-    keys = ("PATH", "SYSTEMROOT", "HOME", "USERPROFILE", "BOX_AGENT_HOME", "BOX_AGENT_STANDARD_PLUGIN_ROOT")
+    keys = ("PATH", "SYSTEMROOT", "HOME", "USERPROFILE", "BOX_AGENT_HOME", "BOX_AGENT_STANDARD_PLUGIN_ROOT",
+            "BOX_AGENT_STANDARD_PLUGINS_ENABLED")
     env = {key: os.environ[key] for key in keys if key in os.environ}
+    if target == "cloud":
+        env["BOX_AGENT_STANDARD_PLUGIN_ROOT"] = str(home / "standard-plugins" / ("a" * 64))
     async with spawn_agent_process(
         Client(), sys.executable, str(agent), "--state-dir", str(home), "--standard-view",
         env=env, transport_kwargs={"stderr": None},
@@ -335,6 +347,8 @@ async def test_panel_reopens_the_selected_call_only_in_its_original_session_over
                 assert marker["standardPlugin"] == snapshot["standardPlugin"] == {
                     "id": "standard-view", "version": "1.2.0", "server": "standard-view", "tool": "show_text",
                 }
+                for value in (marker, snapshot):
+                    assert not {"standardBinding", "standardSource"} & value.keys()
                 assert marker["preferredDisplayMode"] == snapshot["preferredDisplayMode"] == "panel"
                 assert marker["resourceUri"] == snapshot["resourceUri"] == URI
                 assert snapshot["arguments"] == {"text": text}
@@ -369,6 +383,17 @@ async def test_panel_reopens_the_selected_call_only_in_its_original_session_over
                     "sessionId": peer, "toolCallId": "show-A", "allowReadOnly": True,
                 })
                 assert "readOnly" not in current and current["standardPlugin"] == live[owner, "show-A"]["standardPlugin"]
+
+                # A local projection with identical public metadata cannot inherit a cloud call.
+                path.write_text(json.dumps({"mcpServers": {}}))
+                publish_card(home, "local", monkeypatch)
+                assert (await client.ext_method("mcp/reconcile", {}))["success"]
+                row, = (await client.ext_method("mcp/status", {}))["servers"]
+                assert row["owner"] == "standard-plugin" and row["standardPackage"] == PACKAGE_INFO
+                with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                    await client.ext_method("mcp/apps/snapshot", {
+                        "sessionId": owner, "toolCallId": "show-A", "allowReadOnly": True,
+                    })
 
         await asyncio.wait_for(exercise(), 30)
 

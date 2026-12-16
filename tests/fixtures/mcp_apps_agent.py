@@ -28,7 +28,6 @@ from box_agent.acp.request_state import release_received_frames
 from box_agent.acp.stdio_compat import StdioTransport, stdio_streams_largebuf
 from box_agent.config import Config, AgentConfig, LLMConfig, ToolsConfig, MCPConfig
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
-from box_agent.tools.base import Tool
 from box_agent.tools.mcp_loader import load_mcp_tools_async, cleanup_mcp_connections
 
 
@@ -102,6 +101,8 @@ class StandardViewModel:
 async def run(
     state_dir: Path, *, hold_active_turn: bool = False, projected: bool = False, standard_view: bool = False,
 ) -> None:
+    from box_agent.tools.base import Tool
+
     state_dir.mkdir(parents=True, exist_ok=True)
     workspace = state_dir / "workspace"
     workspace.mkdir(exist_ok=True)

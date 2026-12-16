@@ -299,6 +299,8 @@ async def test_saved_card_query_does_not_reach_reactivated_standard_server(tmp_p
 
         await backend.disconnect()
         backend.standard_definition = replace(definition, fingerprint="activation-b")
+        mcp_loader._mcp_server_definitions[backend.name] = backend.standard_definition
+        backend._app_epoch = mcp_loader._begin_mcp_connection(backend.name)
         assert await backend.connect(), backend.last_error
         mcp_loader._replace_server_catalog(backend)
         target = next(t for t in backend.tools if t.remote_name == "model_only")

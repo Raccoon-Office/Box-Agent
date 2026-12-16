@@ -238,6 +238,12 @@ def projected_standard_package(value: object) -> dict:
     return {"id": name, "version": version, "slots": slots}
 
 
+def needs_cloud_version_retry(inspected_version: str, projected_version: str) -> bool:
+    """Retry inspection without upload markers only for mismatched unversioned identities."""
+    return (inspected_version != projected_version and inspected_version.startswith("unversioned-")
+            and projected_version.startswith("unversioned-"))
+
+
 def _mcp_value(entries: dict[str, Path], value: object) -> None:
     """Validate literals and relocatable paths; do not consult the process environment."""
     if not isinstance(value, str) or re.search(r"[\x00-\x1f\ud800-\udfff]|%[^%]+%", value):
@@ -284,9 +290,14 @@ def _validate_server(entries: dict[str, Path], name: str, definition: object, *,
             raise ValueError("MCP working directory is not a directory")
     for value in (*args, *env.values()):
         if native and isinstance(value, str):
-            # Native arguments may embed multiple tokens, e.g. --cache=${PLUGIN_DATA}/cache.
-            # Keep the stricter, existence-checked rule for a standalone package path.
             literal, count = re.subn(r"\$\{PLUGIN_(?:ROOT|DATA)\}", "", value)
+            # Apply the portable path contract to a whole option value only.
+            # Other templates are opaque; never split or rewrite the actual argv/env.
+            if count == 1:
+                key, _, operand = value.partition("=")
+                if (operand.startswith(("${PLUGIN_ROOT}/", "${PLUGIN_DATA}/"))
+                        and re.fullmatch(r"-{0,2}\w[\w.+-]*", key)):
+                    value = operand
             if count and (count > 1 or not value.startswith("${PLUGIN_")):
                 if (re.search(r"[$\\\x00-\x1f\ud800-\udfff]|%[^%]+%", literal)
                         or ".." in literal.split("/") or value.startswith(("/", "~")) or PureWindowsPath(value).drive):
@@ -315,6 +326,8 @@ def _servers(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
     for name, definition in servers.items():
         try:
             _identifier(name, "MCP server name")
+            if len(name) > 128:
+                raise ValueError("Invalid MCP server name")
             if counts[name.casefold()] > 1:
                 raise ValueError("Duplicate MCP server")
             definition = dialect.adapt_server(definition, warnings)

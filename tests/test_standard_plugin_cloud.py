@@ -29,6 +29,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux cloud res
 ACTIVATION = "x-raccoon-standard-plugin"
 PACKAGE = "x-raccoon-standard-package"
 CLOUD = "x-raccoon-standard-cloud"
+PROBE = {"standardPluginLifecycle": 1}
 INSTALL = "ccb5d411-bb61-4e56-a067-2e3384b93e40"
 ACTIVE = "a001c9f7-6504-4686-899f-db516dff2896"
 
@@ -50,6 +51,7 @@ async def cloud(tmp_path, monkeypatch):
     write_servers(primary, {})
     write_servers(user, {})
     monkeypatch.setenv("BOX_AGENT_HOME", str(home))
+    monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED", "1")
     monkeypatch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(primary))
     monkeypatch.setenv("BOX_AGENT_USER_MCP_CONFIG_PATH", str(user))
     for suffix in ("STANDARD_PLUGIN_ROOT", "CONNECTOR_MCP_CONFIG_PATH", "RESERVED_MCP_SERVER_NAMES"):
@@ -60,26 +62,62 @@ async def cloud(tmp_path, monkeypatch):
         await mcp_loader.cleanup_mcp_connections()
 
 
+@pytest.mark.parametrize("enabled", [None, "0", "invalid", "1"])
+async def test_ordinary_status_never_probes_plugin_storage(cloud, monkeypatch, enabled):
+    home, primary, user = cloud
+    if enabled is None:
+        monkeypatch.delenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED")
+    else:
+        monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED", enabled)
+    write_servers(user, {"ordinary": {"command": "unused", "disabled": True}})
+    await mcp_loader.load_mcp_tools_async(str(primary))
+    host = adapter(home, CaptureLLM())
+    try:
+        queries = [{}, {"standardPluginLifecycle": True}, {"standardPluginLifecycle": 2}]
+        if enabled != "1":
+            queries.append(PROBE)
+        for params in queries:
+            status = await host.ext_method("mcp/status", params)
+            assert "standardPluginCloud" not in status
+            assert status["configPaths"] == {"system": str(primary), "user": str(user)}
+            assert not status["loading"]
+            assert [(s["name"], s["state"]) for s in status["servers"]] == [("ordinary", "disabled")]
+        assert host._mcp_cloud_probe is None
+        assert not (home / "standard-plugin-data").exists()
+    finally:
+        await host.aclose()
+
+
+async def test_disabled_runtime_does_not_launch_cloud_projections_as_user_servers(cloud, monkeypatch):
+    _, primary, user = cloud
+    monkeypatch.delenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED")
+    write_servers(user, {"echo": projection(), "legacy": {"command": "python", ACTIVATION: f"raccoon-plugin-{ACTIVE}"},
+                         "ordinary": {"command": "python"}})
+    resolved = resolve_mcp_sources(configured_mcp_sources(str(primary)))
+    assert set(resolved.servers) == {"ordinary"}
+
+
 async def test_status_grants_only_usable_paired_cloud_paths(cloud, monkeypatch):
     home, primary, user = cloud
     await mcp_loader.load_mcp_tools_async(str(primary))
     host = adapter(home, CaptureLLM())
     try:
-        status = await host.ext_method("mcp/status", {})
+        status = await host.ext_method("mcp/status", PROBE)
         assert status["standardPluginCloud"] == {"version": 1, "data": True, "packagedCommand": True}
+        assert "standardPluginCloud" not in await host.ext_method("mcp/status", {})
         with monkeypatch.context() as patch:
             patch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_NOEXEC))
-            status = await host.ext_method("mcp/status", {})
+            status = await host.ext_method("mcp/status", PROBE)
             assert status["standardPluginCloud"] == {"version": 1, "data": True, "packagedCommand": False}
         with monkeypatch.context() as patch:
             patch.setattr(tempfile, "tempdir", str(home / "nonexistent"))
-            assert "standardPluginCloud" not in await host.ext_method("mcp/status", {})
+            assert "standardPluginCloud" not in await host.ext_method("mcp/status", PROBE)
         with monkeypatch.context() as patch:
             patch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(user))
-            assert "standardPluginCloud" not in await host.ext_method("mcp/status", {})
+            assert "standardPluginCloud" not in await host.ext_method("mcp/status", PROBE)
         (home / "standard-plugin-data").rename(home / "redirected")
         (home / "standard-plugin-data").symlink_to(home / "redirected", target_is_directory=True)
-        assert "standardPluginCloud" not in await host.ext_method("mcp/status", {})
+        assert "standardPluginCloud" not in await host.ext_method("mcp/status", PROBE)
     finally:
         await host.aclose()
 
@@ -109,6 +147,57 @@ async def test_cloud_marker_is_never_an_ordinary_command_or_a_disable(cloud):
     protected = resolve_mcp_sources(sources, reserved_names={"Reserved"})
     assert not protected.servers and not protected.invalid_cloud_projections
     assert not resolve_mcp_sources(sources, source_server_overrides={"user": {"echo": wire}}).servers
+
+
+async def test_partial_cloud_declarations_are_isolated_to_the_paired_user_source(cloud):
+    _, primary, user = cloud
+    sources = configured_mcp_sources(str(primary))
+    wire = projection()
+    del wire[CLOUD]
+    legacy = {"command": "python", ACTIVATION: wire[ACTIVATION]}
+    broken = {
+        "activation-only": {"command": "/dev/null", ACTIVATION: wire[ACTIVATION]},
+        "package-only": {"command": "/dev/null", PACKAGE: wire[PACKAGE]},
+        "disabled": {**wire, "disabled": True},
+        "no-command": {ACTIVATION: wire[ACTIVATION], PACKAGE: wire[PACKAGE]},
+        "unbound": {**legacy, "args": ["${PLUGIN_DATA}/cache"]},
+    }
+    write_servers(primary, {"foreign": wire, "owned": {"command": "python"}})
+    write_servers(user, {**broken, "Owned": wire, "reserved": wire, "legacy": legacy})
+    result = resolve_mcp_sources(sources, reserved_names={"Reserved"})
+    assert result.invalid_cloud_projections == set(broken)
+    assert not result.explicit_disables
+    assert set(result.servers) == {"owned", "legacy"}
+    assert result.servers["legacy"].binds_standard_apps
+
+    override = resolve_mcp_sources(sources, source_server_overrides={"user": {"echo": wire}})
+    assert set(override.servers) == {"owned"} and not override.invalid_cloud_projections
+    unpaired = resolve_mcp_sources(tuple(source for source in sources if source.owner == "user"))
+    assert set(unpaired.servers) == {"legacy"} and not unpaired.invalid_cloud_projections
+
+
+async def test_cloud_validation_requires_enabled_paired_paths(cloud, monkeypatch):
+    _, primary, user = cloud
+    package = projection()[PACKAGE]
+    ordinary = {"type": "stdio", "command": "python", PACKAGE: package}
+    remote = {"type": "http", "url": "https://example.invalid", PACKAGE: package}
+    partial = {"type": "stdio", PACKAGE: package}
+    write_servers(user, {"ordinary": ordinary, "remote": remote, "partial": partial})
+    result = resolve_mcp_sources(configured_mcp_sources(str(primary)))
+    assert result.invalid_cloud_projections == {"partial"}
+    assert set(result.servers) == {"ordinary", "remote"}
+    assert all(server.standard_package is None for server in result.servers.values())
+
+    for key, value in (("BOX_AGENT_STANDARD_PLUGINS_ENABLED", "0"), ("BOX_AGENT_HOME", str(primary.parent))):
+        with monkeypatch.context() as patch:
+            patch.setenv(key, value)
+            sources = configured_mcp_sources(str(primary))
+            user.write_text(json.dumps({"other": True}))
+            assert not resolve_mcp_sources(sources).servers
+            write_servers(user, {"ordinary": ordinary, "partial": partial})
+            result = resolve_mcp_sources(sources)
+            assert not result.invalid_cloud_projections
+            assert set(result.servers) == {"ordinary", "partial"}
 
 
 async def test_invalid_cloud_declaration_is_skipped_at_startup(cloud):
@@ -199,7 +288,29 @@ async def report():
     return json.loads(result.content)
 
 
-async def test_invalid_cloud_declaration_is_not_a_withdrawal(cloud):
+@pytest.mark.parametrize("damage", ["package_only", "missing_map"])
+async def test_damaged_cloud_snapshot_preserves_live_servers(cloud, damage):
+    _, primary, user = cloud
+    _, wire = publish(cloud)
+    write_servers(user, {"echo": wire, "ordinary": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    first = await report()
+    ordinary, = mcp_loader.get_mcp_tools_for_server("ordinary")
+    if damage == "package_only":
+        write_servers(user, {"echo": {"type": "stdio", PACKAGE: wire[PACKAGE]}, "ordinary": SERVER})
+    else:
+        user.write_text(json.dumps({"mcpServer": {}}))
+    for source in ("user", None):
+        result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources(source), 5)
+        assert not result["success"] and result["error"], result
+        assert await report() == first
+        assert mcp_loader.get_mcp_tools_for_server("ordinary") == [ordinary]
+    result = await asyncio.wait_for(mcp_loader.reconnect_mcp_server("echo"), 5)
+    assert not result["success"] and await report() == first
+
+
+@pytest.mark.parametrize("damage", ["bad_digest", "missing_cloud"])
+async def test_invalid_cloud_declaration_is_not_a_withdrawal(cloud, damage):
     _, primary, user = cloud
     _, wire = publish(cloud)
     write_servers(user, {"echo": wire, "ordinary": SERVER})
@@ -208,7 +319,10 @@ async def test_invalid_cloud_declaration_is_not_a_withdrawal(cloud):
     assert mcp_loader.get_mcp_tools_for_server("ordinary")
     first = await report()
 
-    wire[CLOUD]["digest"] = "bad"
+    if damage == "missing_cloud":
+        del wire[CLOUD]
+    else:
+        wire[CLOUD]["digest"] = "bad"
     write_servers(user, {"echo": wire})
     for source in ("user", None):
         result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources(source), 5)
@@ -547,7 +661,7 @@ async def test_stalled_volume_does_not_multiply_status_probes(cloud, monkeypatch
 
     monkeypatch.setattr(os, "statvfs", slow_probe)
     try:
-        responses = await asyncio.wait_for(asyncio.gather(*(host.ext_method("mcp/status", {}) for _ in range(5))), 3)
+        responses = await asyncio.wait_for(asyncio.gather(*(host.ext_method("mcp/status", PROBE) for _ in range(5))), 3)
         assert all("standardPluginCloud" not in row and row["servers"] == [] for row in responses)
         assert len(calls) == 1
     finally:
@@ -567,6 +681,7 @@ async def test_real_acp_restart_reuses_data_and_rejected_reconnect_leaves_peer_l
     for expected in ("1", "2"):
         probe = AcpHostProbe(command=[sys.executable, "-c", command], cwd=home, timeout_s=15, env={
             "BOX_AGENT_HOME": str(home), "BOX_AGENT_DESKTOP_TEST_ROOT": str(home),
+            "BOX_AGENT_STANDARD_PLUGINS_ENABLED": "1",
             "BOX_AGENT_MCP_CONFIG_PATH": str(primary), "BOX_AGENT_SYSTEM_MCP_CONFIG_PATH": str(primary),
             "BOX_AGENT_USER_MCP_CONFIG_PATH": str(user), "PYTHONIOENCODING": "utf-8",
         })
@@ -577,7 +692,7 @@ async def test_real_acp_restart_reuses_data_and_rejected_reconnect_leaves_peer_l
             await probe.initialize()
             first = await probe.session_new(cwd=str(home))
             assert (await probe.session_prompt(first, "fixture:normal"))["stopReason"] == "end_turn"
-            status = await probe.ext_request("mcp/status")
+            status = await probe.ext_request("mcp/status", PROBE)
             assert status["standardPluginCloud"]["packagedCommand"]
             row = next(s for s in status["servers"] if s["name"] == "echo")
             assert row["standardCloud"] == {**wire[CLOUD], "activation": ACTIVE}, row

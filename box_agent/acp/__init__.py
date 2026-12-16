@@ -141,6 +141,7 @@ from box_agent.tools.bash_tool import (
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
+from box_agent.tools.standard_plugin_projection import standard_plugins_enabled
 from box_agent.tools.skillhub_search_tool import (
     HARD_CAPABILITY_GAP_PROMPT,
     SKILLHUB_SEARCH_CAPABILITY_VERSION,
@@ -2055,12 +2056,12 @@ class BoxACPAgent:
         """
         if self._skills_loaded:
             return
-        try:
-            await await_skill_discovery(self._skill_task)
-        finally:
-            # Flip regardless of outcome — discovery failures are logged
-            # inside the task; retrying on every turn would just repeat them.
-            self._skills_loaded = True
+        # wait() detaches a cancelled waiter without cancelling server-owned
+        # discovery or leaving a per-request wrapper task behind.
+        if self._skill_task is not None and not self._skill_task.done():
+            await asyncio.wait((self._skill_task,))
+        await await_skill_discovery(self._skill_task)
+        self._skills_loaded = True
 
     def _skills_meta(self) -> list[dict] | None:
         """Return current skills metadata for ACP _meta payload, reloading if changed.
@@ -6169,10 +6170,16 @@ class BoxACPAgent:
                 if (type(version) is not int or version != 1 or not isinstance(names, list) or len(names) > 256
                         or not all(isinstance(n, str) and 0 < len(n) <= 256 for n in names)):
                     raise RequestError(-32602, "Invalid standard plugin catalog query")
-                if self._skill_loader is None or not self._config.tools.enable_mcp:
+                if not standard_plugins_enabled() or self._skill_loader is None or not self._config.tools.enable_mcp:
                     return {"skills": []}  # No lifecycle capability on this target.
-                await self._ensure_skills_loaded()
-                claims = await asyncio.to_thread(self._skill_loader.standard_plugin_claims, names)
+                try:
+                    if not self._skills_loaded:
+                        await asyncio.wait_for(self._ensure_skills_loaded(), self._skill_loader.validation_timeout_seconds)
+                    claims = await self._skill_loader.standard_plugin_claims(names)
+                except asyncio.TimeoutError as exc:
+                    raise RequestError(-32000, "Skill catalog refresh timed out", {
+                        "code": "SKILL_VALIDATION_TIMEOUT",
+                    }) from exc
                 return {"standardPluginLifecycle": 1, "skills": claims}
             skills = self._skills_meta()
             if skills is None:
@@ -6253,11 +6260,14 @@ class BoxACPAgent:
                 get_mcp_status,
                 is_mcp_loading,
             )
-            from box_agent.tools.standard_plugin_cloud import cloud_capabilities
 
             paths = get_mcp_config_paths()
             cloud = None
-            if "user" in paths and "system" in paths:
+            version = params.get("standardPluginLifecycle")
+            if (type(version) is int and version == 1 and standard_plugins_enabled()
+                    and "user" in paths and "system" in paths):
+                from box_agent.tools.standard_plugin_cloud import cloud_capabilities
+
                 # A timed-out filesystem call still owns its worker. Share it, never cache a grant.
                 if self._mcp_cloud_probe is None or self._mcp_cloud_probe[1].done():
                     self._mcp_cloud_probe = paths, asyncio.create_task(asyncio.to_thread(cloud_capabilities, paths))
