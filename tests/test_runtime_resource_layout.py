@@ -45,6 +45,7 @@ def source_tree(root: Path) -> Path:
 def payload(root: Path, version: str) -> Path:
     for relative in (
         "bin/box-agent-acp.exe", "skills/_manifest.json", "config/config-example.yaml",
+        "assets/fonts/NotoSansSC.ttf",
         *(f"assets/{name}" for name in build_runtime._RUNTIME_ASSET_FILES),
     ):
         file = root / relative
@@ -58,12 +59,12 @@ def files(root: Path) -> dict[str, bytes]:
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-def test_ppt_and_canvas_ship_offline_fonts_only_in_runtime_assets():
+def test_ppt_and_canvas_share_a_flat_runtime_font_directory():
     package = Path(__file__).resolve().parents[1] / "box_agent"
     fonts = package / "assets/fonts"
-    assert len(list((fonts / "canvas").glob("*.ttf"))) == 54
-    assert len(list((fonts / "cjk").glob("*.otf"))) == 2
-    assert (fonts / "canvas/IBMPlexMono-Regular.ttf").read_bytes() != (fonts / "IBMPlexMono-Regular.ttf").read_bytes()
+    font_files = [p for p in fonts.rglob("*") if p.suffix.lower() in {".otf", ".ttf"}]
+    assert font_files and all(p.parent == fonts for p in font_files)
+    assert (fonts / "canvas-IBMPlexMono-Regular.ttf").read_bytes() != (fonts / "IBMPlexMono-Regular.ttf").read_bytes()
     for skill in ("presentation-suite", "presentation-design", "canvas-design"):
         copies = [p for p in (package / "skills" / skill).rglob("*")
                   if p.suffix.lower() in {".otf", ".ttf"} and "node_modules" not in p.parts]
@@ -72,6 +73,10 @@ def test_ppt_and_canvas_ship_offline_fonts_only_in_runtime_assets():
 
 def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_credentials(tmp_path):
     project = source_tree(tmp_path / "source")
+    fonts = project / "box_agent/assets/fonts"
+    fonts.mkdir()
+    for name in ("catalog.json", "NotoSansSC.ttf", "NotoSansCJKsc-Bold.otf"):
+        (fonts / name).write_text("fixture " + name)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
 
@@ -94,9 +99,20 @@ def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_cred
         assert copied[f"assets/{name}"] == (project / "box_agent/assets" / name).read_bytes()
     assert "assets/fonts/catalog.json" in copied
     assert "assets/fonts/NotoSansSC.ttf" in copied
-    assert "assets/fonts/cjk/NotoSansCJKsc-Bold.otf" in copied
+    assert copied["assets/fonts/NotoSansCJKsc-Bold.otf"] == b"fixture NotoSansCJKsc-Bold.otf"
     assert not any(path.startswith("skills/") and path.endswith((".otf", ".ttf")) for path in copied)
     assert (project / "box_agent/skills/example/node_modules/dependency/private.txt").is_file()
+
+
+def test_resource_copy_succeeds_without_bundled_fonts(tmp_path):
+    project = source_tree(tmp_path / "source")
+    runtime = tmp_path / "runtime"
+
+    build_runtime.copy_runtime_resources(project, runtime)
+
+    assert (runtime / "assets/project_fonts.py").is_file()
+    assert (runtime / "skills/_manifest.json").is_file()
+    assert not (runtime / "assets/fonts").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="source links require developer-mode privileges")
@@ -120,6 +136,10 @@ def test_windows_packaging_rejects_npm_success_without_the_native_renderer(tmp_p
 @pytest.mark.parametrize("target", ["linux-x64", "darwin-arm64"])
 def test_runtime_assembly_keeps_config_and_skills_beside_bin(tmp_path, monkeypatch, target):
     project = source_tree(tmp_path / "source")
+    watermark = project / "box_agent/assets/watermark"
+    watermark.mkdir()
+    (watermark / "NotoSansSC-Regular.otf").write_bytes(b"watermark font")
+    (watermark / "NotoSansSC-OFL.txt").write_text("watermark font notice")
     captured = []
     renderer_installs = []
 
@@ -219,6 +239,7 @@ def test_windows_exe_only_replaces_bin_and_resources_together_and_keeps_stable_t
     assert (target / "bin/box-agent-acp.exe").read_text() == "new"
     for name in build_runtime._RUNTIME_ASSET_FILES:
         assert (target / "assets" / name).read_text() == "new"
+    assert (target / "assets/fonts/NotoSansSC.ttf").read_text() == "new"
     assert (target / "skills/_manifest.json").read_text() == "new"
     assert (target / "config/config-example.yaml").read_text() == "new"
     assert not (target / "skills/stale.md").exists()

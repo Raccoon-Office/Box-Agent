@@ -378,12 +378,15 @@ def web_css(path: Path, *, role: str = "body", text: str | None = None) -> str:
     stack.append("serif" if role == "serif" else "sans-serif")
     variable = "--font-serif" if role == "serif" else "--font-title" if role == "title" else "--font-sans"
     licenses = set()
-    if path.parent == bundled / "canvas":
-        notice = path.with_name(path.stem.split("-")[0] + "-OFL.txt")
-        licenses.add(notice if notice.is_file() else bundled / "OFL-1.1.txt")
-    elif path.parent == bundled / "cjk":
-        licenses.add(path.parent / "LICENSE")
-    if path.parent == bundled or path.is_relative_to(_cache_root()) or len(faces) > 1:
+    if path.is_relative_to(bundled):
+        stem = path.stem.removeprefix("canvas-").split("-", 1)[0]
+        notices = (
+            path.with_name(f"{stem}-OFL.txt"),
+            path.with_name(f"{stem}-LICENSE.txt"),
+            path.parent / "LICENSE",
+        )
+        licenses.add(next((notice for notice in notices if notice.is_file()), bundled / "OFL-1.1.txt"))
+    if path.is_relative_to(_cache_root()) or len(faces) > 1:
         licenses.add(bundled / "OFL-1.1.txt")
     for license_path in sorted(licenses):
         if not license_path.is_file():

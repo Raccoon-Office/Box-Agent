@@ -23,11 +23,15 @@ def update(version: str) -> None:
         raise ValueError("The upstream release manifest hash does not match its provenance")
     release = json.loads(data)
     # The runtime owns the unmodified upstream faces and their notices.
-    shared = ROOT / "box_agent/assets/fonts/cjk"
+    shared = ROOT / "box_agent/assets/fonts"
+    shared_names = {
+        "LICENSE": "NotoSansCJKsc-LICENSE.txt",
+        "SOURCE.json": "NotoSansCJKsc-SOURCE.json",
+    }
     omitted = set(source["omitted_upstream_files"])
     for name in ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Bold.otf", "LICENSE", "SOURCE.json"):
         original = f"modules/ppt068-dsl/assets/fonts/{name}"
-        data = (shared / name).read_bytes()
+        data = (shared / shared_names.get(name, name)).read_bytes()
         if b"\0" not in data:
             data = data.replace(b"\r\n", b"\n")
         if sha256(data).hexdigest() != release["files"][original]:

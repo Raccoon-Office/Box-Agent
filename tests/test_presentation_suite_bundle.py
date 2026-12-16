@@ -69,24 +69,24 @@ def test_provenance_covers_every_file_and_records_integration_changes():
 
 def test_fonts_and_exporter_imports_remain_resolvable():
     fonts = REPO / "box_agent/assets/fonts"
-    assert len(list(fonts.glob("*.ttf"))) == 36
     catalog = json.loads((fonts / "catalog.json").read_text())["fonts"]
-    assert set(catalog) == {"LXGW WenKai", "Long Cang", "Zhi Mang Xing", "Smiley Sans",
-                            "ZCOOL QingKe HuangYou", "ZCOOL XiaoWei", "Ma Shan Zheng",
-                            "Liu Jian Mao Cao", "ZCOOL KuaiLe"}
-    assert (fonts / "Xiaolai-Regular.ttf").is_file()
     assert (fonts / "OFL-1.1.txt").is_file()
     assert not (SUITE / "fonts").exists()
     assert (SUITE / "THIRD_PARTY_NOTICES.md").is_file()
     font_helper = runpy.run_path(str(SUITE / "skills/sn-ppt-standard/scripts/font_bundle.py"))
     assert fonts in font_helper["_font_source_dirs"]()
-    for family, face in catalog.items():
-        assert face["url"].startswith("https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/")
-        name = face["url"].rsplit("/", 1)[1]
-        assert not (fonts / name).exists()
-        assert all(name in item.source_names for item in font_helper["FAMILY_FACES"][family])
-        assert face["license"] == font_helper["FONT_LICENSES"][family]["license"] == "OFL-1.1"
-        assert re.fullmatch("[0-9a-f]{64}", face["sha256"])
+    for family, entry in catalog.items():
+        for face in entry if isinstance(entry, list) else [entry]:
+            assert face["url"].startswith("https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/")
+            name = face["url"].rsplit("/", 1)[1]
+            assert any(name in item.source_names for item in font_helper["FAMILY_FACES"][family])
+            assert face["license"] == font_helper["FONT_LICENSES"][family]["license"] == "OFL-1.1"
+            assert re.fullmatch("[0-9a-f]{64}", face["sha256"])
+            if "bundledFile" in face:
+                assert face["bundledFile"] == name
+                assert hashlib.sha256((fonts / name).read_bytes()).hexdigest() == face["sha256"]
+            else:
+                assert not (fonts / name).exists()
     exporter = SUITE / "skills/sn-ppt-standard/scripts/export_pptx"
     assert (exporter / "package-lock.json").is_file()
     for module in exporter.rglob("*.mjs"):

@@ -56,8 +56,9 @@ def test_runtime_faces_are_found_without_reading_the_catalog(tmp_path, monkeypat
     monkeypatch.setattr(project_fonts, "_catalog_face", unexpected)
     fonts = project_fonts.bundled_font_dir()
     for family, weight, path in (
-        ("Noto Sans CJK SC", 700, "cjk/NotoSansCJKsc-Bold.otf"),
-        ("Arsenal SC", 400, "canvas/ArsenalSC-Regular.ttf"),
+        ("Noto Sans CJK SC", 700, "NotoSansCJKsc-Bold.otf"),
+        ("Arsenal SC", 400, "ArsenalSC-Regular.ttf"),
+        ("IBM Plex Mono", 400, "IBMPlexMono-Regular.ttf"),
         ("Noto Serif SC", 400, "NotoSerifSC.ttf"),
     ):
         assert project_fonts.font_path(tmp_path, family=family, weight=weight, exact=True) == fonts / path
@@ -71,7 +72,7 @@ def catalog(tmp_path, monkeypatch):
     runtime.mkdir()
     fonts = project_fonts.bundled_font_dir()
     shutil.copy(fonts / "NotoSansSC.ttf", runtime)
-    data = (fonts / "canvas/ArsenalSC-Regular.ttf").read_bytes()
+    data = (fonts / "ArsenalSC-Regular.ttf").read_bytes()
     url = "https://cdn.example.org/fonts/ArsenalSC.ttf"
     catalog = {"fonts": {"Arsenal SC": [
         {"weight": 700, "url": "https://cdn.example.org/bold.ttf"},
@@ -109,6 +110,29 @@ def test_catalog_downloads_only_requested_face_and_reuses_cache(tmp_path, catalo
     assert calls == [url]
     assert sorted(p.name for p in runtime.iterdir()) == ["NotoSansSC.ttf", "catalog.json"]
     assert not (tmp_path / "fonts").exists()
+
+
+def test_toc_catalog_downloads_the_requested_weight_without_a_bundled_copy(tmp_path, monkeypatch):
+    fonts = project_fonts.bundled_font_dir()
+    data = (fonts / "BarlowCondensed-SemiBold.ttf").read_bytes()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    shutil.copyfile(fonts / "catalog.json", runtime / "catalog.json")
+    monkeypatch.setattr(project_fonts, "bundled_font_dir", lambda: runtime)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "home"))
+    calls = []
+
+    def fetch(address, *, timeout):
+        calls.append(address)
+        return _response(data)
+
+    monkeypatch.setattr(project_fonts, "urlopen", fetch)
+    path = project_fonts.font_path(tmp_path, family="Barlow Condensed", weight=600, portable=True, exact=True)
+    assert path and path.is_relative_to(tmp_path / "home/cache/fonts")
+    assert path.read_bytes() == data
+    assert project_fonts.font_path(tmp_path, family="Barlow Condensed", weight=600, exact=True) == path
+    assert len(calls) == 1
+    assert calls[0].endswith("/BarlowCondensed-SemiBold.ttf")
 
 
 def test_catalog_alias_tries_project_and_runtime_before_downloading(tmp_path, catalog, monkeypatch):
@@ -166,9 +190,10 @@ def test_skill_can_distinguish_a_catalog_miss_from_an_unavailable_face(tmp_path)
 
 
 @pytest.mark.parametrize("relative,notice", [
-    ("canvas/ArsenalSC-Regular.ttf", "canvas/ArsenalSC-OFL.txt"),
-    ("canvas/InstrumentSerif-Regular.ttf", "OFL-1.1.txt"),
-    ("cjk/NotoSansCJKsc-Regular.otf", "cjk/LICENSE"),
+    ("ArsenalSC-Regular.ttf", "ArsenalSC-OFL.txt"),
+    ("canvas-IBMPlexMono-Regular.ttf", "IBMPlexMono-OFL.txt"),
+    ("InstrumentSerif-Regular.ttf", "OFL-1.1.txt"),
+    ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-LICENSE.txt"),
 ])
 def test_portable_css_retains_the_runtime_font_notice(relative, notice):
     pytest.importorskip("fontTools")
