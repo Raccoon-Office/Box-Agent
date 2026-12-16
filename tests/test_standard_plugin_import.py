@@ -67,6 +67,7 @@ def test_bad_root_manifest_never_falls_back(tmp_path: Path, patch: dict) -> None
 
 @pytest.mark.parametrize("config", [
     "not JSON", [], {"mcpServers": {"demo": STDIO}}, {"$schema": MCP, "mcpServers": []},
+    {"demo": STDIO}, {"$schema": MCP, "demo": STDIO},
     {"$schema": MCP, "mcpServers": {}, "extra": 1}, {"$schema": MCP.replace("1.0", "2.0"), "mcpServers": {}},
     '{"$schema":"' + MCP + '","mcpServers":{},"mcpServers":{}}',
 ])
@@ -209,6 +210,10 @@ def test_native_diagnostics_are_isolated_redacted_and_read_only(tmp_path: Path) 
     {"command": "${PLUGIN_ROOT}/run"}, {"command": "./../run"}, {"command": "./run/"},
     {"command": "./missing"}, {"command": "/bin/sh"}, {"command": "python -c"},
     {"args": ["${CLAUDE_PLUGIN_ROOT}/run"]}, {"args": ["${PLUGIN_DATA}/../private"]},
+    {"args": ["/outside"]}, {"args": ["./run"]}, {"args": ["--cfg=../outside"]},
+    {"args": ["file:///outside"]}, {"args": ["--cfg=~/private"]}, {"args": ["..\\outside"]},
+    {"args": ["--cfg=C:/outside"]}, {"args": ["@scope/../outside"]}, {"args": ["--cfg=/outside"]},
+    {"args": ["$HOME/server"]}, {"args": ["%HOME%/server"]}, {"env": {"DIR": "relative/path"}},
     {"args": ["${PLUGIN_ROOT}/missing"]}, {"args": ["--cfg=${PLUGIN_ROOT}/missing"]},
     {"env": {"OPTIONS": "cfg=${PLUGIN_ROOT}/missing"}}, {"args": ["--cfg=${PLUGIN_ROOT}/../run"]},
     {"args": ["--cache=${PLUGIN_DATA}//outside"]}, {"env": {"OPTIONS": "cache=${PLUGIN_DATA}/../run"}},
@@ -236,6 +241,15 @@ def test_native_stdio_preserves_runtime_bindings(tmp_path: Path, cwd: str, expec
                   "env": {"PAIR": "root=${PLUGIN_ROOT},data=${PLUGIN_DATA}"}}
     write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"local": definition}})
     assert inspect_standard_plugin(tmp_path)["mcpServers"] == {"local": {**definition, "cwd": expected}}
+
+
+def test_native_preserves_slash_literals_in_argv(tmp_path: Path) -> None:
+    write(tmp_path / "plugin.json", NATIVE)
+    server = {"type": "stdio", "command": "npx", "args": ["-y", "@scope/server", "--format=text/plain"]}
+    write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"local": server}})
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["mcpServers"] == {"local": server}
+    assert "warnings" not in plan
 
 
 def test_native_embedded_paths_preserve_complete_arguments_and_templates(tmp_path: Path) -> None:
@@ -452,6 +466,41 @@ def test_compatibility_file_never_reinterprets_a_versioned_native_mcp_document(
     write(tmp_path / ".mcp.json", {"$schema": schema, "mcpServers": {"implicit": {"command": "python"}}})
     plan = inspect_standard_plugin(tmp_path)
     assert plan["skills"] == [SKILL] and plan["mcpServers"] == {}
+    assert plan["warnings"] == ["INVALID_MCP"]
+
+
+@pytest.mark.parametrize(("wrapped", "argument"), [
+    (False, "simple-package"), (True, "@playwright/mcp@latest"), (False, "@playwright/mcp@latest"),
+])
+def test_claude_preserves_playwright_server_and_argv(tmp_path: Path, wrapped: bool, argument: str) -> None:
+    write(tmp_path / CLAUDE, {"name": "playwright"})
+    servers = {"playwright": {"command": "npx", "args": [argument]}}
+    write(tmp_path / ".mcp.json", {"mcpServers": servers} if wrapped else servers)
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["mcpServers"] == servers
+    assert "warnings" not in plan
+
+
+def test_claude_selected_direct_map_still_validates_each_server(tmp_path: Path) -> None:
+    write(tmp_path / CLAUDE, {"name": "demo", "mcpServers": "./servers.json"})
+    write(tmp_path / ".mcp.json", {"ignored": STDIO})
+    write(tmp_path / "servers.json", {
+        "keep": {"command": "python", "args": ["${CLAUDE_PLUGIN_DATA}/store"]},
+        "escape": {"command": "python", "args": ["${CLAUDE_PLUGIN_ROOT}/../run"]},
+    })
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["mcpServers"] == {"keep": {"command": "python", "args": ["${PLUGIN_DATA}/store"]}}
+    assert plan["warnings"] == ["INVALID_MCP"]
+
+
+@pytest.mark.parametrize(("manifest", "extra"), [
+    (CODEX, {}), (CLAUDE, {"mcpServers": None}), (CLAUDE, {"$schema": MCP}), (CLAUDE, {"$schema": None}),
+])
+def test_direct_server_map_never_reinterprets_another_format(tmp_path: Path, manifest: str, extra: dict) -> None:
+    write(tmp_path / manifest, {"name": "demo"})
+    write(tmp_path / ".mcp.json", {**extra, "shadow": STDIO})
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["mcpServers"] == {}
     assert plan["warnings"] == ["INVALID_MCP"]
 
 
