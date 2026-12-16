@@ -123,7 +123,9 @@ def _is_cloud_user_source(source: McpConfigSource, sources: tuple[McpConfigSourc
     return True
 
 
-def _read_servers(source: McpConfigSource, *, cloud_user: bool = False) -> tuple[dict[str, dict], set[str]]:
+def _read_servers(
+    source: McpConfigSource, *, cloud_user: bool = False, projection_names: frozenset[str] | None = None,
+) -> tuple[dict[str, dict], set[str]]:
     try:
         payload = json.loads(source.path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -137,7 +139,12 @@ def _read_servers(source: McpConfigSource, *, cloud_user: bool = False) -> tuple
         raise ValueError(f"mcpServers must be an object: {source.path}")
     servers: dict[str, dict] = {}
     managed_defaults: set[str] = set()
+    # Always validate the envelope. Within a local projection, keep case variants
+    # together so a scoped refresh cannot bypass the normal name collision check.
+    selected = None if projection_names is None else {name.casefold() for name in projection_names}
     for name, config in raw_servers.items():
+        if selected is not None and name.casefold() not in selected:
+            continue
         if not isinstance(name, str) or not name.strip() or not isinstance(config, dict):
             raise ValueError(f"Invalid MCP server entry in {source.path}")
         servers[name] = dict(config)
@@ -353,6 +360,7 @@ def resolve_mcp_sources(
     reserved_names: set[str] | None = None,
     source_server_overrides: dict[McpOwner, dict[str, dict]] | None = None,
     *, strict_projection: bool = False, policy_only: bool = False,
+    projection_names: frozenset[str] | None = None,
 ) -> ResolvedMcpSources:
     """Resolve sources without allowing lower-trust entries to shadow protected ones."""
 
@@ -375,7 +383,7 @@ def resolve_mcp_sources(
             try:
                 if source.path != standard_plugin_resource("mcp.json"):
                     raise ValueError("Projection path is unavailable")
-                servers, _ = _read_servers(source)
+                servers, _ = _read_servers(source, projection_names=projection_names)
             except (OSError, ValueError, RecursionError):
                 # Discovery can skip this source. A live update must not mistake
                 # a failed read for the empty snapshot returned on FileNotFoundError.

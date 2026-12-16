@@ -78,6 +78,34 @@ async def test_unreadable_projection_is_not_a_withdrawal(profile, monkeypatch, f
         assert mcp_loader.get_mcp_tools_for_server("echo") == [tool]
 
 
+@pytest.mark.parametrize("bad", [{"command": []}, None, {"x-raccoon-standard-cloud": None}])
+async def test_scoped_withdrawal_ignores_broken_sibling_but_preserves_its_connection(profile, bad):
+    primary, projected = profile
+    write_servers(projected, {"echo": SERVER, "peer": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    peer, = mcp_loader.get_mcp_tools_for_server("peer")
+    assert mcp_loader.get_mcp_tools_for_server("echo")
+    write_servers(projected, {"peer": bad})
+
+    async def reconcile(name):
+        return await mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({name}))
+
+    assert (await reconcile("echo"))["success"]
+    assert not mcp_loader.get_mcp_tools_for_server("echo")
+    assert not (await reconcile("peer"))["success"]
+    assert not (await mcp_loader.reconcile_mcp_sources("standard-plugin"))["success"]
+    assert mcp_loader.get_mcp_tools_for_server("peer") == [peer]
+    assert (await peer.execute(text="still live")).success
+
+    write_servers(projected, {"echo": SERVER, "peer": bad})
+    assert (await reconcile("echo"))["success"]
+    echo, = mcp_loader.get_mcp_tools_for_server("echo")
+    assert (await echo.execute(text="restored")).success
+    projected.write_text("{", encoding="utf-8")
+    assert not (await reconcile("echo"))["success"]
+    assert mcp_loader.get_mcp_tools_for_server("echo") == [echo]
+
+
 async def test_bad_projection_does_not_block_startup_or_other_sources(profile):
     primary, projected = profile
     projected.write_text("{", encoding="utf-8")

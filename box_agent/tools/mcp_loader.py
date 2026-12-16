@@ -3386,14 +3386,15 @@ def _resolve_registered_sources(config_path: str) -> dict[str, ResolvedMcpServer
 
 
 async def _read_live_sources(config_path: str, *, strict_projection: bool = False,
-                             target: str | None = None) -> ResolvedMcpSources:
+                             target: str | None = None,
+                             projection_names: frozenset[str] | None = None) -> ResolvedMcpSources:
     """Read a complete snapshot off-loop, publishing registry state only on success."""
     global _mcp_sources
     registry = _mcp_server_definitions
 
     def read() -> ResolvedMcpSources:
         sources = _registered_source_paths(config_path, strict_projection=strict_projection)
-        return _source_snapshot(sources, strict_projection=strict_projection)
+        return _source_snapshot(sources, strict_projection=strict_projection, projection_names=projection_names)
 
     # A parallel connector restore may change owner precedence. Re-read once
     # against the new overrides, never across a registry replacement or teardown.
@@ -3435,7 +3436,7 @@ def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, 
 
 
 def _source_snapshot(sources: tuple[McpConfigSource, ...], *, strict_projection: bool = False,
-                     policy_only: bool = False) -> ResolvedMcpSources:
+                     policy_only: bool = False, projection_names: frozenset[str] | None = None) -> ResolvedMcpSources:
     raw_reserved_names = os.environ.get("BOX_AGENT_RESERVED_MCP_SERVER_NAMES", "")
     reserved_names: set[str] = set()
     if raw_reserved_names:
@@ -3454,7 +3455,7 @@ def _source_snapshot(sources: tuple[McpConfigSource, ...], *, strict_projection:
         _mcp_runtime_credential_versions.copy(),
         reserved_names,
         _mcp_source_overrides.copy(),
-        strict_projection=strict_projection, policy_only=policy_only,
+        strict_projection=strict_projection, policy_only=policy_only, projection_names=projection_names,
     )
     # Keep live projection diagnostics on the reader thread, not the registry's event loop.
     for conflict in resolved.conflicts:
@@ -3874,7 +3875,9 @@ async def reconnect_mcp_server(
         strict = previous is not None and previous.owner == "standard-plugin"
         if _mcp_config_path and (strict or retry_if is None or (previous and previous.standard_cloud)):
             try:
-                snapshot = await _read_live_sources(_mcp_config_path, strict_projection=strict, target=name)
+                snapshot = await _read_live_sources(
+                    _mcp_config_path, strict_projection=strict, target=name, projection_names=frozenset({name}),
+                )
                 if name in snapshot.invalid_cloud_projections and (previous is None or previous.owner == "user"):
                     return {"success": False, "error": "standard-plugin: invalid cloud projection"}
                 projection = _runtime_servers(snapshot, publish_policy=not any(
@@ -4188,7 +4191,10 @@ async def _reconcile_mcp_sources_locked(
     epochs = _mcp_connection_epochs.copy()
     try:
         strict = source == "standard-plugin" or (source is None and bool(os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")))
-        snapshot = await _read_live_sources(_mcp_config_path, strict_projection=strict)
+        snapshot = await _read_live_sources(
+            _mcp_config_path, strict_projection=strict,
+            projection_names=server_names if source == "standard-plugin" else None,
+        )
         current = _runtime_servers(snapshot, publish_policy=source != "standard-plugin")
     except Exception as error:
         return {"success": False, "error": str(error)}
