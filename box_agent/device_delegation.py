@@ -326,6 +326,7 @@ def _delivery_problem(error: Any, device_id: str) -> dict[str, str] | None:
     if (not isinstance(data, dict) or data.get("deviceId") != device_id
             or (reason, data.get("delivery")) not in (
                 ("DEVICE_OFFLINE", "not_sent"), ("DEVICE_DELIVERY_UNKNOWN", "unknown"),
+                ("DEVICE_GRANT_TIMED_OUT", "not_sent"),
             )):
         return None
     return {"deviceId": device_id, "reason": reason, "delivery": data["delivery"]}
@@ -1539,8 +1540,13 @@ class DeviceDelegations:
             if self.ask_grant is not None:
                 try:
                     await asyncio.wait_for(self.check_grant("session.wait", device_id), deadline - clock())
-                except asyncio.TimeoutError as exc:
-                    raise ValueError("DEVICE_GRANT_TIMED_OUT") from exc
+                except (asyncio.TimeoutError, RequestError) as exc:
+                    if isinstance(exc, RequestError) and exc.code != -32008:
+                        raise
+                    # A directory or approval timeout occurs before this group's wait was sent.
+                    raise RequestError(-32008, "DEVICE_GRANT_TIMED_OUT", {
+                        "deviceId": device_id, "delivery": "not_sent",
+                    }) from exc
             remaining_ms = max(0, math.ceil((business_deadline - clock()) * 1000))
             result = await self._request({
                 "version": 1, "sessionId": self.session_id, "operation": "session.wait",

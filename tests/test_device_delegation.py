@@ -2750,11 +2750,38 @@ async def test_wait_budget_includes_device_lookup_and_approval(monkeypatch, gran
 
     broker = DeviceDelegations("p", request, lambda: "parent")
     broker.bind_grant_turn("parent", "d", approve)
-    expected = (RequestError, "DEVICE_DELIVERY_UNKNOWN") if granted else (ValueError, "DEVICE_GRANT_TIMED_OUT")
-    with pytest.raises(expected[0], match=expected[1]):
+    expected = "DEVICE_DELIVERY_UNKNOWN" if granted else "DEVICE_GRANT_TIMED_OUT"
+    with pytest.raises(RequestError, match=expected):
         await asyncio.wait_for(broker.query("session.wait", {"targets": [target()], "timeoutMs": 1}), 1)
     assert sent == ([0] if granted else [])
     assert not broker.wait_requests and not broker.pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_ms", [0, 500])
+async def test_wait_preserves_peer_state_when_another_device_lookup_stalls(monkeypatch, timeout_ms):
+    monkeypatch.setattr("box_agent.device_delegation.RPC_TIMEOUT_SECONDS", 0.1)
+    observed = {**target("online"), "status": "running", "source": "device", "seq": 1}
+
+    async def request(_, params):
+        if params["operation"] == "list":
+            await asyncio.Future()
+        assert params["deviceId"] == "online"
+        return {"timedOut": True, "results": [], "states": [observed]}
+
+    async def approve(*args):
+        pytest.fail("no permission card was requested")
+
+    broker = DeviceDelegations("p", request, lambda: "parent")
+    broker.bind_grant_turn("parent", "online", approve)
+    broker._listed_grants["online"] = {"online": True, "capabilities": ["session.execute"],
+                                       "authorization": {"execute": True}}
+    targets = [target("online"), target("silent")]
+    bind_wait_targets(broker, *targets)
+    result = await broker.query("session.wait", {"targets": targets, "timeoutMs": timeout_ms})
+    assert result["states"] == [observed]
+    assert result["unavailable"] == [{"deviceId": "silent", "reason": "DEVICE_GRANT_TIMED_OUT",
+                                      "delivery": "not_sent"}]
 
 
 @pytest.mark.asyncio
