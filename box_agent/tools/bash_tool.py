@@ -41,7 +41,7 @@ from .pptx_safety import (
 from .runtime import bundled_win_bash, managed_python_shell_command
 from .shell_inspection import inspect_shell_command
 from .owned_file_cleanup import OwnedFileCleanup
-from .recycle import recycle_one, recycle_plan
+from .recycle import recycle_one, recycle_plan, restore_hint
 from .skill_scratch import (
     SKILL_SCRATCH_ENV,
     SessionSkillScratch,
@@ -2140,27 +2140,33 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             if removals:
                 workspace = Path(self.workspace_dir or ".").absolute()
                 deadline = time.monotonic() + timeout
-                moved = 0
+                started = time.time()
+                moved = []
                 for item in removals:
                     try:
                         if tool_cancellation_requested():
                             raise RuntimeError("Command cancelled")
-                        moved += await asyncio.wait_for(
+                        recycled = await asyncio.wait_for(
                             asyncio.to_thread(recycle_one, item, workspace),
                             timeout=deadline - time.monotonic(),
                         )
+                        if recycled:
+                            moved.append(str(workspace / item.name))
                     except Exception as exc:
                         reason = str(exc) or type(exc).__name__
                         if isinstance(exc, asyncio.TimeoutError):
                             reason = "Timed out. The operation may still complete. Do not repeat it"
                         error = (
-                            f"RECYCLE_FAILED: {item.name}: {reason}. Already recycled: {moved}. "
+                            f"RECYCLE_FAILED: {item.name}: {reason}. Already recycled: {len(moved)}. "
                             "Check the affected path before retrying. Do not fall back to permanent deletion."
+                            + restore_hint(moved, started)
                         )
                         return BashOutputResult(success=False, error=error, stdout="", stderr=error, exit_code=1)
                 await self._record_successful_writes(reservations, attachment_write_paths)
+                summary = f"Moved {len(moved)} item(s) to the system trash."
                 return BashOutputResult(
-                    success=True, stdout=f"Moved {moved} item(s) to the system trash.", stderr="", exit_code=0,
+                    success=True, stdout=summary, stderr="", exit_code=0,
+                    model_context=summary + restore_hint(moved, started),
                 )
 
             if run_in_background:

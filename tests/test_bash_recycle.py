@@ -1,5 +1,7 @@
 """Only ordinary, authorized deletions go to the system trash."""
 
+import json
+
 import pytest
 
 from box_agent.tools.bash_tool import BashTool
@@ -88,3 +90,4 @@ async def test_partial_cleanup_preserves_unlisted_files(tool, tmp_path, system_t
     assert not result.success and "output" in result.error
     assert [item.name for item in system_trash] == ["page"]
     assert (folder / "other").read_text() == "keep"
+    assert json.loads(result.error.splitlines()[-1])["restore_order"] == [str(folder / "page")]
