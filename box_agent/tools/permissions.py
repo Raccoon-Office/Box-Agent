@@ -285,6 +285,8 @@ class PermissionEngine:
         self._policy = policy
         self._workspace_dir = workspace_dir.resolve()
         self._session_scratch: Path | None = None
+        self._sessions_dir: Path | None = None
+        self._session_results: Path | None = None
         self._scratch_roots: tuple[Path, ...] = ()
         self._grant_store = grant_store
         if policy.session_workspace_root:
@@ -316,7 +318,8 @@ class PermissionEngine:
         try:
             profile = state_path("", home_dir=self._home_dir).resolve()
             product_roots.append(profile)
-            self._scratch_roots = (profile / "sessions", profile / "recovered-sessions", profile / "scratch")
+            self._sessions_dir = profile / "sessions"
+            self._scratch_roots = (self._sessions_dir, profile / "recovered-sessions", profile / "scratch")
         except (OSError, RuntimeError):
             pass
         if getattr(sys, "frozen", False):
@@ -460,7 +463,7 @@ class PermissionEngine:
     def attachment_versions(self) -> AttachmentVersions | None:
         return self._grant_store.attachment_versions if self._grant_store else None
 
-    def with_session_scratch(self, path: Path) -> PermissionEngine:
+    def with_session_scratch(self, path: Path, *, session_id: str | None = None) -> PermissionEngine:
         """Scope the profile's scratch exception to this tool set, sharing its regular grants."""
         engine = copy(self)
         # Resolve storage aliases (e.g. /var or an 8.3 name), never a symlink
@@ -472,6 +475,12 @@ class PermissionEngine:
             log.warning("permission/scratch_root_unresolved path=%s", storage, exc_info=True)
             canonical = storage
         engine._session_scratch = canonical / path.parent.name / path.name
+        # ToolResultStorage uses the logical ID, not SessionLog's hashed directory.
+        engine._session_results = None
+        if session_id and self._sessions_dir is not None:
+            from ..tool_result_storage import _safe_path_segment
+
+            engine._session_results = self._sessions_dir / _safe_path_segment(session_id, "local") / "tool-results"
         for base in (storage, canonical):
             root = base if path.name == "scratch" else base / path.parent.name
             if root not in engine._scratch_roots:
@@ -534,6 +543,8 @@ class PermissionEngine:
         scratch = self._session_scratch
         if scratch is not None:
             if resolved.is_relative_to(scratch):
+                return PermissionDecision(allowed=True)
+            if operation == "read" and resolved.parent == self._session_results:
                 return PermissionDecision(allowed=True)
             if any(candidate.is_relative_to(root) for candidate in (resolved, path.absolute())
                    for root in self._scratch_roots):

@@ -323,6 +323,8 @@ async def prepare_tools(resources: SessionResources) -> None:
         ]
     workspace_tools_factory = host.workspace_tools_factory or add_workspace_tools
     log_path = getattr(host.session_log, "path", None)
+    log_header = getattr(host.session_log, "header", None)
+    log_id = log_header.get("id") if isinstance(log_header, dict) else None
     scratch = workspace_tools_factory(
         resources.tools, config, context.workspace,
         sandbox_mode=options.sandbox_mode,
@@ -334,6 +336,8 @@ async def prepare_tools(resources: SessionResources) -> None:
         env_context=resources.state.get("env_context"),
         **(dict(session_dir=log_path.parent)
            if isinstance(log_path, Path) and _accepts_keyword(workspace_tools_factory, "session_dir") else {}),
+        **(dict(session_id=log_id)
+           if isinstance(log_id, str) and _accepts_keyword(workspace_tools_factory, "session_id") else {}),
         **(dict(session_mode=options.session_mode)
            if _accepts_keyword(workspace_tools_factory, "session_mode") else {}),
         **(dict(auto_resolve_decisions=True)

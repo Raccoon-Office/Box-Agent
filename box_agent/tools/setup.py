@@ -1039,7 +1039,8 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                         bypass_dangerous_command_approval: bool = False,
                         session_mode: str | None = None,
                         auto_resolve_decisions: bool = False,
-                        skill_entry: str | None = None, session_dir: Path | None = None):
+                        skill_entry: str | None = None, session_dir: Path | None = None,
+                        session_id: str | None = None):
     """Add workspace-dependent tools
 
     These tools need to know the workspace directory.
@@ -1060,6 +1061,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         capability_state_provider: Read-only callable returning MCP loading/ready state
         skill_access_filter: Conversation-specific gate for child Skill selection
         session_dir: Directory owned by the open SessionLog, if the session is resumable.
+        session_id: Logical ID used by the session's persisted tool output.
         process_owner_id: Optional ACP session identifier used to scope and
             reclaim background shell processes.
         bypass_dangerous_command_approval: Skip dangerous-command approval for
@@ -1088,7 +1090,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     runtime_env["BOX_AGENT_WORKSPACE_DIR"] = str(workspace_dir.resolve())
     skill_scratch_dir = SessionSkillScratch(workspace_dir, session_dir=session_dir)
     if permission_engine is not None:
-        permission_engine = permission_engine.with_session_scratch(skill_scratch_dir.path)
+        permission_engine = permission_engine.with_session_scratch(skill_scratch_dir.path, session_id=session_id)
     for _, create in _workspace_tool_registrations(
         config, sandbox_mode=sandbox_mode, session_mode=session_mode, llm=llm,
         runtime_env=runtime_env, process_owner_id=process_owner_id,

@@ -114,6 +114,9 @@ class DefaultToolEngine:
         )
 
     async def aconfigure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
+        # A pause requested before startup must take effect before dispatching file work.
+        if context.run_control is not None and context.run_control.state == "pausing":
+            await context.run_control.checkpoint()
         await run_session_io(self.configure_run, context, options)
 
     def configure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
