@@ -72,6 +72,8 @@ log = logging.getLogger(__name__)
 MAX_BASH_OUTPUT_CHARS = 50_000
 _BACKGROUND_READ_CHUNK_BYTES = 64 * 1024
 _BACKGROUND_MEMORY_BYTES = 256 * 1024
+_MAX_BACKGROUND_WAIT_SECONDS = 300
+_BACKGROUND_EXIT_CHECK_SECONDS = 0.05
 _MAX_RETAINED_COMPLETED_SHELLS = 128
 _DEFAULT_TOOLS_CONFIG = ToolsConfig()
 BASH_LIFETIME_TURN = "turn"
@@ -137,7 +139,8 @@ def _format_bash_result_content(
     *,
     bash_id: str | None = None,
     lifetime: str | None = None,
-    exit_code: int = 0,
+    status: str | None = None,
+    exit_code: int | None = 0,
 ) -> str:
     """Format Bash streams once for host display or shared persistence."""
 
@@ -152,7 +155,9 @@ def _format_bash_result_content(
             "\n[will_survive_turn_end]:\n"
             f"{'true' if lifetime == BASH_LIFETIME_RUNTIME else 'false'}"
         )
-    if exit_code:
+    if status:
+        output += f"\n[status]:\n{status}"
+    if exit_code is not None and (status or exit_code):
         output += f"\n[exit_code]:\n{exit_code}"
     return output or "(no output)"
 
@@ -541,7 +546,8 @@ class BashOutputResult(ToolResult):
 
     stdout: str = Field(description="The command's standard output")
     stderr: str = Field(description="The command's standard error output")
-    exit_code: int = Field(description="The command's exit code")
+    exit_code: int | None = Field(description="The command's exit code, if known")
+    status: str | None = Field(default=None, description="Background shell status")
     bash_id: str | None = Field(default=None, description="Shell process ID (only when run_in_background=True)")
     lifetime: str | None = Field(
         default=None,
@@ -556,6 +562,7 @@ class BashOutputResult(ToolResult):
             self.stderr,
             bash_id=self.bash_id,
             lifetime=self.lifetime,
+            status=self.status,
             exit_code=self.exit_code,
         )
         outcome = (self.raw_output or {}).get("command_outcome")
@@ -643,6 +650,9 @@ class BackgroundShell:
         self.owner_id = owner_id
         self.lifetime = lifetime
         self._output = _BackgroundOutputBuffer()
+        self._output_ready = asyncio.Event()
+        self._finished = asyncio.Event()
+        self._termination_task: asyncio.Task | None = None
         self.output_error: str | None = None
         self.completed_at: float | None = None
         self.status = "running"
@@ -650,11 +660,50 @@ class BackgroundShell:
 
     def add_output(self, line: str):
         """Add new output line."""
-        self._output.append((line + "\n").encode("utf-8"))
+        self.append_output((line + "\n").encode("utf-8"))
+
+    def append_output(self, data: bytes) -> None:
+        self._output.append(data)
+        if b"\n" in data:
+            self._output_ready.set()
+
+    def finish_output(self) -> None:
+        self._output.finish()
+        self._output_ready.set()
+
+    async def read_output(self, filter_pattern: str | None, wait_seconds: float, wait_for: str) -> list[str]:
+        """Wait for output or shell exit without cancelling the independent pipe reader."""
+        deadline = time.monotonic() + wait_seconds
+        while self.status == "running":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # A child can inherit stdout and keep both read() and an earlier
+            # process.wait() pending after the shell has exited. Check asyncio's
+            # cached returncode only during a query. The monitor still owns EOF.
+            exited = self.process.returncode is not None
+            event = self._finished
+            if wait_for == "output" and not exited:
+                lines = self.get_new_output(filter_pattern)
+                if lines:
+                    return lines
+                event = self._output_ready
+            try:
+                await asyncio.wait_for(event.wait(), min(remaining, _BACKGROUND_EXIT_CHECK_SECONDS))
+            except asyncio.TimeoutError:
+                # Give buffered final bytes one interval to drain on fast exit.
+                # A descendant holding the pipe must not delay us past that.
+                if exited:
+                    break
+        if self.exit_code is None and self.process.returncode is not None:
+            self.update_status(False, self.process.returncode)
+        return self.get_new_output(filter_pattern)
 
     def get_new_output(self, filter_pattern: str | None = None) -> list[str]:
         """Get new output since last check, optionally filtered by regex."""
         new_lines = self._output.take_lines()
+        if self.status == "running":
+            self._output_ready.clear()
 
         if filter_pattern:
             try:
@@ -669,10 +718,17 @@ class BackgroundShell:
     def update_status(self, is_alive: bool, exit_code: int | None = None):
         """Update process status."""
         if not is_alive:
-            if self.status != "terminated":
-                self.status = "error" if self.output_error else "completed" if exit_code == 0 else "failed"
+            # The reader can reap a killed child before process-tree cleanup returns.
+            if self.output_error:
+                self.status = "error"
+            elif self._termination_task is not None and not self._termination_task.done():
+                self.status = "terminated"
+            elif self.status != "terminated":
+                self.status = "completed" if exit_code == 0 else "failed"
             self.exit_code = exit_code
             self.completed_at = time.monotonic()
+            self._finished.set()
+            self._output_ready.set()
         else:
             self.status = "running"
 
@@ -691,15 +747,14 @@ class BackgroundShell:
         # stdout pipe; checking only ``returncode`` would miss that orphan.
         await BashTool._kill_process_tree(self.process)
         self.status = "terminated"
-        self.exit_code = self.process.returncode
+        self.update_status(False, self.process.returncode)
 
 
 def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutputResult:
     """Bound the display while keeping the complete consumed batch for persistence."""
-    exit_code = shell.exit_code if shell.exit_code is not None else 0
     original_chars = len(stdout)
     complete_content = _format_bash_result_content(
-        stdout, "", bash_id=shell.bash_id, lifetime=shell.lifetime, exit_code=exit_code,
+        stdout, "", bash_id=shell.bash_id, lifetime=shell.lifetime, status=shell.status, exit_code=shell.exit_code,
     )
     stdout, _stderr, dropped = _truncate_bash_streams(stdout, "")
     raw_output = None
@@ -715,16 +770,24 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
             "bash/background_output_truncated bash_id=%s stdout_dropped=%d",
             shell.bash_id, dropped,
         )
+    error = shell.output_error
+    diagnostic_dropped = 0
+    if error:
+        # Failed tool messages use error alone in model history. Preserve
+        # consumed output and known exit status within the foreground budget.
+        diagnostic, diagnostic_dropped = _truncate_bash_output(complete_content, "error context", limit=8_000)
+        error = f"{error}\n{diagnostic}"
     return BashOutputResult(
         success=shell.output_error is None,
-        error=shell.output_error,
+        error=error,
         stdout=stdout,
         stderr="",  # Background shells combine stdout/stderr.
-        exit_code=exit_code,
+        exit_code=shell.exit_code,
+        status=shell.status,
         bash_id=shell.bash_id,
         lifetime=shell.lifetime,
         raw_output=raw_output,
-        persistence_content=complete_content if dropped else None,
+        persistence_content=complete_content if dropped or diagnostic_dropped else None,
     )
 
 
@@ -824,19 +887,19 @@ class BackgroundShellManager:
                 # bytes even if the process exited before this task ran.
                 if process.stdout:
                     while chunk := await process.stdout.read(_BACKGROUND_READ_CHUNK_BYTES):
-                        shell._output.append(chunk)
-                shell._output.finish()
+                        shell.append_output(chunk)
+                shell.finish_output()
                 returncode = await process.wait()
                 shell.update_status(is_alive=False, exit_code=returncode)
                 if job := getattr(process, "_box_agent_windows_job", None):
                     if not job.active_processes():
                         job.close()
             except Exception as e:
-                shell.status = "error"
                 shell.output_error = f"Failed to read background output: {e}"
+                shell.update_status(False, shell.process.returncode)
                 log.warning("bash/background_read_failed bash_id=%s error=%s", bash_id, e)
             finally:
-                shell._output.finish()
+                shell.finish_output()
                 cls._monitor_tasks.pop(bash_id, None)
                 cls._prune_completed()
 
@@ -878,7 +941,7 @@ class BackgroundShellManager:
         if not shell:
             raise ValueError(f"Shell not found: {bash_id}")
 
-        task = getattr(shell, "_termination_task", None)
+        task = shell._termination_task
         if not hasattr(shell, "_cleanup_control"):
             shell._cleanup_control = current_tool_run_control()
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
@@ -2087,15 +2150,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 self._started_background_shell = True
 
                 # Return immediately with bash_id
-                message = f"Command started in background. Use bash_output to monitor (bash_id='{bash_id}')."
-                formatted_content = f"{message}\n\nCommand: {command}\nBash ID: {bash_id}"
-
                 return BashOutputResult(
                     success=True,
-                    content=formatted_content,
                     stdout=f"Background command started with ID: {bash_id}",
                     stderr="",
-                    exit_code=0,
+                    status=bg_shell.status,
+                    exit_code=bg_shell.exit_code,
                     bash_id=bash_id,
                     lifetime=lifetime,
                 )
@@ -2259,26 +2319,9 @@ class BashOutputTool(Tool):
 
     @property
     def description(self) -> str:
-        return """Retrieves output from a running or completed background bash shell.
-
-        - Takes a bash_id parameter identifying the shell
-        - Always returns only new output since the last check
-        - Returns stdout and stderr output along with shell status
-        - Supports optional regex filtering to show only lines matching a pattern
-        - Use this tool when you need to monitor or check the output of a long-running shell
-        - Shell IDs can be found using the bash tool with run_in_background=true
-        - A `turn` shell is reclaimed when its turn ends; active or unread `runtime` shells remain available until bash_kill or Box-Agent exit
-        - Already read output is released; unread output remains available, spilling to a temporary file when large
-        - Fully consumed, completed shell history is limited to 128 records per runtime; expired IDs return Shell not found
-
-        Process status values:
-          - "running": Still executing
-          - "completed": Finished successfully
-          - "failed": Finished with error
-          - "terminated": Was terminated
-          - "error": Error occurred
-
-        Example: bash_output(bash_id="abc12345")"""
+        return """Read new combined stdout/stderr and status from background bash. Status is running, completed (exit 0), failed (nonzero exit), terminated, or error (read failure). Check status even when the read succeeded.
+Finish independent work first. If still waiting, call bash_output alone with wait_seconds=60 instead of sleep or polling. Both modes return on shell exit. Children may write more later.
+Reads consume output. Unread lines are retained. Turn shells expire at turn end. Active or unread runtime shells survive until bash_kill or runtime exit. Only 128 drained, completed records are kept per runtime."""
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -2287,11 +2330,22 @@ class BashOutputTool(Tool):
             "properties": {
                 "bash_id": {
                     "type": "string",
-                    "description": "The ID of the background shell to retrieve output from. Shell IDs are returned when starting a command with run_in_background=true.",
+                    "description": "ID from bash(run_in_background=true).",
                 },
                 "filter_str": {
                     "type": "string",
-                    "description": "Optional regular expression to filter the output lines. Only lines matching this regex will be included in the result. Any lines that do not match will no longer be available to read.",
+                    "description": "Optional regex. Nonmatching lines are consumed and discarded.",
+                },
+                "wait_seconds": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": _MAX_BACKGROUND_WAIT_SECONDS,
+                    "description": "Maximum wait in seconds (default 0). Timeout reads current status and output without stopping the process.",
+                },
+                "wait_for": {
+                    "type": "string",
+                    "enum": ["output", "completion"],
+                    "description": "With wait_seconds, wait for new matching lines (output, default) or exit only (completion).",
                 },
             },
             "required": ["bash_id"],
@@ -2301,12 +2355,16 @@ class BashOutputTool(Tool):
         self,
         bash_id: str,
         filter_str: str | None = None,
+        wait_seconds: float = 0,
+        wait_for: str = "output",
     ) -> BashOutputResult:
         """Retrieve output from background shell.
 
         Args:
             bash_id: The unique identifier of the background shell
             filter_str: Optional regex pattern to filter output lines
+            wait_seconds: Maximum wait, zero for a non-blocking read
+            wait_for: Return on matching output or only on completion
 
         Returns:
             BashOutputResult with shell output including stdout, stderr, status, and success flag
@@ -2327,7 +2385,17 @@ class BashOutputTool(Tool):
                     exit_code=-1,
                 )
 
-            new_lines = bg_shell.get_new_output(filter_pattern=filter_str)
+            if (
+                type(wait_seconds) not in (float, int)
+                or not 0 <= wait_seconds <= _MAX_BACKGROUND_WAIT_SECONDS
+                or wait_for not in ("output", "completion")
+            ):
+                return BashOutputResult(
+                    success=False, stdout="", stderr="", exit_code=-1,
+                    error=f"Use wait_seconds between 0 and {_MAX_BACKGROUND_WAIT_SECONDS} "
+                          "and wait_for 'output' or 'completion'.",
+                )
+            new_lines = await bg_shell.read_output(filter_str, wait_seconds, wait_for)
             result = _background_output_result(bg_shell, "\n".join(new_lines))
             BackgroundShellManager._prune_completed()
             return result

@@ -31,7 +31,6 @@ retry:
 #   timeout: 600.0
 
 # Agent execution limits.
-max_steps: 300
 max_parallel_tools: 8
 parallel_tool_timeout_seconds: 900
 provider_stale_seconds: 300
@@ -39,7 +38,6 @@ sub_agent_token_limit: 50000
 sub_agent_batch_synthesis_timeout_seconds: 600
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
-goal_autopilot_max_seconds: 14400
 goal_autopilot_no_progress_turns: 2
 workspace_dir: "./workspace"
 system_prompt_path: "system_prompt.md"
@@ -75,9 +73,7 @@ memory_promotion_cooldown_days: 14
 
 tool_limits:
   general:
-    max_tool_calls: 160
     max_delegated_tool_calls: 512
-    final_summary_after_calls: 200
     wrapup_remaining_steps: 10
   web_search:
     batch_size: 8

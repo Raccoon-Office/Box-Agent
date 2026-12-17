@@ -36,6 +36,8 @@ class ToolResult(BaseModel):
     _user_browser_tab: str | None = PrivateAttr(default=None)
     _written_file_sha256: str | None = PrivateAttr(default=None)
     _artifact_evidence_files: tuple[Path, ...] = PrivateAttr(default=())
+    # Tool-owned fingerprints of the inspected inputs AND check scope. Never a pass verdict.
+    _inspection_keys: tuple[bytes, ...] = PrivateAttr(default=())
 
     success: bool
     content: str = ""

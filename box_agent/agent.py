@@ -519,7 +519,7 @@ class Agent:
         llm_client: LLMClient,
         system_prompt: str,
         tools: list[Tool],
-        max_steps: int = _DEFAULT_AGENT_CONFIG.max_steps,
+        max_steps: int | None = _DEFAULT_AGENT_CONFIG.max_steps,
         workspace_dir: str = "./workspace",
         token_limit: int = 113400,
         hooks: list | None = None,

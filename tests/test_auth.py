@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -759,7 +760,21 @@ async def test_anthropic_client_uses_configured_api_key_without_auth_json(tmp_pa
     assert captured == [{"x-client-name": "raccoon", "x-client-platform": "unknown"}] * 2
 
 
+@pytest.fixture
+async def isolated_mcp_loader(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    # Connection cleanup leaves the last config and auth inputs available for reconnects.
+    monkeypatch.setattr(mcp_loader, "_mcp_config_path", None)
+    monkeypatch.setattr(mcp_loader, "_mcp_auth_file", "")
+    monkeypatch.setattr(mcp_loader, "_mcp_auth_token", "")
+    try:
+        yield
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
+        assert mcp_loader.get_mcp_status() == []
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_mcp_loader")
 async def test_mcp_loader_adds_dynamic_auth_for_hosted_url_servers(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -811,6 +826,7 @@ def test_dynamic_mcp_auth_reads_auth_json_for_each_request(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_mcp_loader")
 async def test_mcp_loader_skips_auth_header_for_non_xiaohuanxiong_servers(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -845,6 +861,7 @@ async def test_mcp_loader_skips_auth_header_for_non_xiaohuanxiong_servers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_mcp_loader")
 async def test_mcp_loader_does_not_override_configured_auth_header(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

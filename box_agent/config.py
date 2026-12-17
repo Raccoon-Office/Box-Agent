@@ -163,9 +163,9 @@ class ToolLimitsModel(BaseModel):
 class GeneralToolLimitsConfig(ToolLimitsModel):
     """Limits shared by ordinary top-level agent turns."""
 
-    max_tool_calls: int = Field(default=300, ge=1, le=512)
+    # Only explicitly bounded SDK runs supply a direct tool budget.
+    max_tool_calls: int | None = Field(default=None, ge=1, le=512)
     max_delegated_tool_calls: int = Field(default=512, ge=1, le=4096)
-    final_summary_after_calls: int = Field(default=300, ge=1, le=512)
     wrapup_remaining_steps: int = Field(default=10, ge=0, le=50)
 
 
@@ -265,7 +265,7 @@ class DesktopMemoryConfig(BaseModel):
 class AgentConfig(BaseModel):
     """Agent configuration"""
 
-    max_steps: int = 300
+    max_steps: int | None = None
     # New host sessions pin this protocol in Session Log. Existing sessions
     # retain their recorded version; unmarked historical logs use v1.
     tool_interface_version: Literal[1, 2] = 2
@@ -301,7 +301,6 @@ class AgentConfig(BaseModel):
     # third-party outage or bad plan cannot loop forever.
     goal_autopilot_enabled: bool = True
     goal_autopilot_max_turns: int = 3
-    goal_autopilot_max_seconds: float = 14400.0
     goal_autopilot_no_progress_turns: int = 2
     # Suspected-truncation continuation: some upstream models / relay gateways
     # stop a streamed text turn mid-sentence yet report a normal finish_reason
@@ -663,6 +662,12 @@ class Config(BaseModel):
         tool_limits_data = data.get("tool_limits", {})
         if not isinstance(tool_limits_data, dict):
             raise ValueError("tool_limits must be a mapping")
+        # Old installations can still pin main-turn limits in YAML. Keep
+        # explicit SDK budgets separate from the unbounded CLI/desktop policy.
+        general = tool_limits_data.get("general")
+        if isinstance(general, dict):
+            general.pop("max_tool_calls", None)
+            general.pop("final_summary_after_calls", None)
         tool_limits_config = ToolLimitsConfig(**tool_limits_data)
 
         # Parse top-level AgentConfig keys without duplicating their defaults.
@@ -678,6 +683,7 @@ class Config(BaseModel):
             raise ValueError("agent must be a mapping")
         agent_data.update({key: value for key, value in nested_agent.items()
                            if key in AgentConfig.model_fields})
+        agent_data.pop("max_steps", None)
         # Preserve the historical behavior where an explicit YAML null for the
         # parallel timeout means "use the runtime default".
         if agent_data.get("parallel_tool_timeout_seconds") is None:

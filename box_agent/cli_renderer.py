@@ -141,7 +141,8 @@ class CliRenderer:
             case StepStart(step=s, max_steps=mx):
                 self._step_content_rendered = False
                 box_width = 58
-                step_text = f"{Colors.BOLD}{Colors.BRIGHT_CYAN}💭 Step {s}/{mx}{Colors.RESET}"
+                progress = str(s) if mx is None else f"{s}/{mx}"
+                step_text = f"{Colors.BOLD}{Colors.BRIGHT_CYAN}💭 Step {progress}{Colors.RESET}"
                 step_display_width = calculate_display_width(step_text)
                 padding = max(0, box_width - 1 - step_display_width)
                 print(f"\n{Colors.DIM}╭{'─' * box_width}╮{Colors.RESET}")
@@ -223,7 +224,8 @@ class CliRenderer:
                 prefix = f"{Colors.DIM}  ┊ [{label}]{Colors.RESET}"
                 match inner:
                     case StepStart(step=s, max_steps=mx):
-                        print(f"{prefix}{Colors.DIM} Step {s}/{mx}{Colors.RESET}")
+                        progress = str(s) if mx is None else f"{s}/{mx}"
+                        print(f"{prefix}{Colors.DIM} Step {progress}{Colors.RESET}")
                     case ToolCallStart(tool_name=name, user_visible=True):
                         print(f"{prefix}{Colors.DIM} 🔧 {name}{Colors.RESET}")
                     case ToolCallResult(tool_name=name, success=ok, user_visible=True):

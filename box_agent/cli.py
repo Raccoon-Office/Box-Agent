@@ -26,7 +26,6 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
@@ -415,7 +414,6 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             ),
             "goal_autopilot_enabled": config.agent.goal_autopilot_enabled,
             "goal_autopilot_max_turns": config.agent.goal_autopilot_max_turns,
-            "goal_autopilot_max_seconds": config.agent.goal_autopilot_max_seconds,
             "goal_autopilot_no_progress_turns": config.agent.goal_autopilot_no_progress_turns,
             "context_resource_dedup_enabled": (
                 config.agent.context_resource_dedup_enabled
@@ -473,12 +471,12 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     agent = summary["agent"]
     print(f"\n{Colors.BOLD}Agent{Colors.RESET}")
     print(f"  workspace_dir     : {agent['workspace_dir']}")
-    print(f"  max_steps         : {agent['max_steps']}")
+    print(f"  max_steps         : {agent['max_steps'] if agent['max_steps'] is not None else 'unlimited'}")
     print(f"  max_parallel_tools: {agent['max_parallel_tools']}")
     print(f"  parallel_timeout  : {agent['parallel_tool_timeout_seconds']}s")
     print(f"  provider_stale    : {agent['provider_stale_seconds']}s")
     print(f"  batch_synth_timeout: {agent['sub_agent_batch_synthesis_timeout_seconds']}s")
-    print(f"  goal_autopilot    : {agent['goal_autopilot_enabled']} ({agent['goal_autopilot_max_turns']} turns, {agent['goal_autopilot_max_seconds']}s, no-progress {agent['goal_autopilot_no_progress_turns']})")
+    print(f"  goal_autopilot    : {agent['goal_autopilot_enabled']} ({agent['goal_autopilot_max_turns']} turns, no-progress {agent['goal_autopilot_no_progress_turns']})")
     print(f"  context_resources : {agent['context_resource_dedup_enabled']}")
     print(f"  enable_memory     : {agent['enable_memory']}")
 
@@ -486,9 +484,8 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     print(f"\n{Colors.BOLD}Tool limits{Colors.RESET}")
     print(
         "  general/search    : "
-        f"tools {tool_limits['general']['max_tool_calls']}+"
+        "tools unlimited, "
         f"{tool_limits['general']['max_delegated_tool_calls']} delegated, "
-        f"summary>{tool_limits['general']['final_summary_after_calls']}, "
         f"web {tool_limits['web_search']['total_calls']}/"
         f"{tool_limits['web_search']['deep_research_total_calls']} "
         f"(batch {tool_limits['web_search']['batch_size']}, "
@@ -1162,7 +1159,7 @@ Examples:
   box-agent setup                        # Run first-time setup wizard
   box-agent config                       # Show current configuration
   box-agent config --get model           # Print one config value
-  box-agent config --set max_steps 300   # Update one config value
+  box-agent config --set max_parallel_tools 8   # Update one config value
   box-agent config --edit                # Open config file in editor
   box-agent doctor                       # Check environment and connectivity
   box-agent doctor --json                # Machine-readable health check
@@ -1421,6 +1418,11 @@ def cmd_config(
         try:
             data = _load_config_yaml(config_path)
             yaml_parts = _normalize_config_path(key)
+            if ".".join(yaml_parts) in {
+                "max_steps", "goal_autopilot_max_seconds", "agent.goal_autopilot_max_seconds",
+                "tool_limits.general.max_tool_calls", "tool_limits.general.final_summary_after_calls",
+            }:
+                raise ValueError(f"{key} is retired. Main turns have no step, tool count or time limit.")
             value = _parse_config_value(raw_value)
             old_text = config_path.read_text(encoding="utf-8")
             _set_nested(data, yaml_parts, value)
@@ -2482,11 +2484,8 @@ async def run_agent(
                     and agent_session.config.agent.goal_autopilot_enabled
                     and agent_session.config.agent.goal_autopilot_max_turns > 0
                 )
-                auto_started = perf_counter()
                 autopilot = GoalAutopilotController(
-                    started_at=auto_started,
                     max_turns=agent_session.config.agent.goal_autopilot_max_turns,
-                    max_seconds=agent_session.config.agent.goal_autopilot_max_seconds,
                     no_progress_limit=agent_session.config.agent.goal_autopilot_no_progress_turns,
                 )
                 try:
@@ -2508,7 +2507,7 @@ async def run_agent(
                                 on_result=_keep_execution_result,
                             )
                             while auto_enabled and should_continue_goal_autopilot(agent, agent.last_stop_reason):
-                                if autopilot.budget_exhausted_at(perf_counter()):
+                                if autopilot.check_turn_limit():
                                     break
                                 if agent.goal is None:
                                     break

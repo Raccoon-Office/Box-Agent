@@ -22,7 +22,6 @@ from box_agent.core import (
     text_is_short_non_task_reply,
     text_requests_plan_start,
 )
-from box_agent.core import FINAL_SUMMARY_TOOL_CALL_THRESHOLD as _FS_THRESHOLD
 from box_agent.injections import InjectionManager
 from box_agent.loop_guards import repeated_stream_pattern
 from box_agent.runtime import run_agent_loop
@@ -3537,45 +3536,122 @@ async def test_empty_step_summary_is_not_saved_and_closes_its_step(content, thin
 
 
 @pytest.mark.asyncio
-async def test_tool_heavy_turn_injects_hidden_final_summary_guidance():
-    """After many visible tools, the runtime nudges the model to end with a conclusion."""
-    llm = MockLLM(
-        [
-            LLMResponse(
-                content="",
-                tool_calls=_echo_tool_calls(_FS_THRESHOLD + 1),
-                finish_reason="tool",
-            ),
-            LLMResponse(content="结论：已完成。", finish_reason="stop"),
-        ]
-    )
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_repeated_failure_only_skips_the_unchanged_operation(tmp_path, parallel):
+    class CountingRead(ReadTool):
+        def __init__(self):
+            super().__init__(workspace_dir=str(tmp_path))
+            self.reads = []
 
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=_msgs(),
-            tools={"echo": EchoTool()},
-            max_steps=5,
-        )
-    )
+        async def execute(self, path, **kwargs):
+            self.reads.append(path)
+            return await super().execute(path=path, **kwargs)
 
-    injected = [e for e in events if isinstance(e, InjectedMessageEvent)]
-    assert any(
-        not e.user_visible
-        and "many visible tool calls" in e.content
-        and "final user-visible response must be a concise conclusion" in e.content
-        for e in injected
-    )
+    def read(index, path="missing.txt"):
+        args = {"offset": 1, "path": path} if index % 2 else {"path": path, "offset": 1}
+        return ToolCall(id=f"r{index}", type="function", function=FunctionCall(
+            name="read" if index == 2 else "read_file", arguments=args,
+        ))
+
+    (tmp_path / "found.txt").write_text("found")
+    tool = CountingRead()
+    tool.parallel_safe = parallel
+    llm = CapturingStreamLLM([
+        *(LLMResponse(content="", tool_calls=[read(i)], finish_reason="tool") for i in range(4)),
+        LLMResponse(content="", tool_calls=[read(4), read(5, "found.txt")], finish_reason="tool"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={tool.name: tool}, workspace_dir=str(tmp_path),
+        max_tool_calls=4,
+    ))
+    assert tool.reads == ["missing.txt"] * 3 + ["found.txt"]
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [e.tool_call_id for e in results] == [f"r{i}" for i in range(6)]
+    assert all("File not found" in e.error for e in results[:3])
+    assert all(not e.success and e.raw_output["code"] == "REPEATED_TOOL_FAILURE" for e in results[3:5])
+    assert results[5].success
+    replies = {m.tool_call_id: m.content for m in llm.message_calls[-1] if m.role == "tool"}
+    assert "REPEATED_TOOL_FAILURE" in replies["r3"] and "REPEATED_TOOL_FAILURE" in replies["r4"]
+    assert "found" in replies["r5"]
+    assert events[-1].stop_reason == StopReason.END_TURN
+
+
+@pytest.mark.asyncio
+async def test_user_update_reopens_failed_operation_but_runtime_notice_does_not(tmp_path):
+    queue = asyncio.Queue()
+    llm = MockLLM([
+        *(LLMResponse(content="", finish_reason="tool", tool_calls=[
+            ToolCall(id=f"r{i}", type="function",
+                     function=FunctionCall(name="read_file", arguments={"path": "input.txt"}))
+        ]) for i in range(5)),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    results = []
+    async for event in run_agent_loop(
+        llm=llm, messages=_msgs(), tools={"read_file": ReadTool(workspace_dir=str(tmp_path))},
+        workspace_dir=str(tmp_path), inject_queue=queue,
+    ):
+        if isinstance(event, ToolCallResult):
+            results.append(event)
+            if event.tool_call_id == "r2":
+                queue.put_nowait({"content": "runtime notice", "source": "runtime", "user_visible": False})
+            elif event.tool_call_id == "r3":
+                (tmp_path / "input.txt").write_text("new input")
+                queue.put_nowait("I uploaded input.txt. Try again.")
+    assert len(results) == 5
+    assert "REPEATED_TOOL_FAILURE" in results[3].error
+    assert results[4].success and "new input" in results[4].content
+
+
+@pytest.mark.asyncio
+async def test_repeated_empty_argument_failure_allows_recovery_and_new_attempt():
+    class Probe(EchoTool):
+        calls = 0
+
+        async def execute(self, text=""):
+            self.calls += 1
+            if self.calls < 5:
+                return ToolResult(success=False, error="starting" if self.calls == 1 else "offline")
+            return ToolResult(success=True, content="ready")
+
+    tool = Probe()
+    other = NamedTool("repair")
+    steps = ["echo"] * 5 + ["repair", "echo", "echo"]
+    llm = MockLLM([
+        *(LLMResponse(content="", finish_reason="tool", tool_calls=[
+            ToolCall(id=f"t{i}", type="function", function=FunctionCall(name=name, arguments={}))
+        ]) for i, name in enumerate(steps)),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(llm=llm, messages=_msgs(), tools={"echo": tool, "repair": other}))
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [e.success for e in results] == [False] * 5 + [True] * 3
+    assert [e.error for e in results[:4]] == ["starting", "offline", "offline", "offline"]
+    assert "REPEATED_TOOL_FAILURE" in results[4].error
+    assert tool.calls == 6
+    assert events[-1].stop_reason == StopReason.END_TURN
+
+
+@pytest.mark.asyncio
+async def test_unbounded_turn_executes_tools_past_300_steps_without_wrapup():
+    tool = CountingEchoTool()
+    llm = MockLLM([
+        *(LLMResponse(content="", tool_calls=[call], finish_reason="tool")
+          for call in _echo_tool_calls(301)),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+
+    events = await collect(run_agent_loop(llm=llm, messages=_msgs(), tools={"echo": tool}))
+
+    assert tool.calls == 301
+    starts = [e for e in events if isinstance(e, StepStart)]
+    assert [e.step for e in starts] == list(range(1, 303))
+    assert all(e.max_steps is None for e in starts)
+    assert not any(isinstance(e, InjectedMessageEvent) for e in events)
     done = [e for e in events if isinstance(e, DoneEvent)]
-    assert done[-1].final_content == "结论：已完成。"
-
-
-
-
-
-
-
-
+    assert [e.stop_reason for e in done] == [StopReason.END_TURN]
+    assert done[0].final_content == "done"
 
 
 @pytest.mark.asyncio
@@ -3585,7 +3661,7 @@ async def test_at_threshold_does_not_inject_final_summary_guidance():
         [
             LLMResponse(
                 content="",
-                tool_calls=_echo_tool_calls(_FS_THRESHOLD),
+                tool_calls=_echo_tool_calls(300),
                 finish_reason="tool",
             ),
             LLMResponse(content="done", finish_reason="stop"),
@@ -3614,7 +3690,7 @@ async def test_tool_heavy_empty_final_answer_retries_for_conclusion():
         [
             LLMResponse(
                 content="",
-                tool_calls=_echo_tool_calls(_FS_THRESHOLD + 1),
+                tool_calls=_echo_tool_calls(301),
                 finish_reason="tool",
             ),
             LLMResponse(content="", finish_reason="stop"),
@@ -3632,7 +3708,7 @@ async def test_tool_heavy_empty_final_answer_retries_for_conclusion():
     )
 
     injected = [e for e in events if isinstance(e, InjectedMessageEvent)]
-    assert any("many visible tool calls" in e.content for e in injected)
+    assert not any("many visible tool calls" in e.content for e in injected)
     assert any("produced no visible final answer" in e.content for e in injected)
     done = [e for e in events if isinstance(e, DoneEvent)]
     assert done[-1].final_content == "最终结论：文件已处理。"
@@ -3866,10 +3942,8 @@ async def test_empty_final_answer_on_last_step_returns_error():
 
 
 @pytest.mark.asyncio
-async def test_setup_tools_do_not_count_toward_final_summary_threshold():
-    """Setup/bookkeeping tools (skills, plan, todos, memory) must not trip the
-    wrap-up nudge — even far beyond the threshold they are not 'process log' work."""
-    n = _FS_THRESHOLD + 10
+async def test_setup_tools_do_not_trigger_wrapup():
+    n = 310
     llm = MockLLM(
         [
             LLMResponse(
@@ -3897,11 +3971,9 @@ async def test_setup_tools_do_not_count_toward_final_summary_threshold():
 
 
 @pytest.mark.asyncio
-async def test_substantive_calls_still_count_when_mixed_with_setup_tools():
-    """Excluded setup tools don't count, but substantive tools beyond the
-    threshold still trigger the wrap-up nudge."""
+async def test_mixed_tool_calls_do_not_trigger_wrapup():
     setup = _named_tool_calls("get_skill", 8)
-    substantive = _echo_tool_calls(_FS_THRESHOLD + 1)
+    substantive = _echo_tool_calls(301)
     # Re-id substantive calls to avoid collisions with any other ids.
     mixed = setup + substantive
     llm = MockLLM(
@@ -3921,7 +3993,7 @@ async def test_substantive_calls_still_count_when_mixed_with_setup_tools():
     )
 
     injected = [e for e in events if isinstance(e, InjectedMessageEvent)]
-    assert any("many visible tool calls" in e.content for e in injected)
+    assert not any("many visible tool calls" in e.content for e in injected)
     done = [e for e in events if isinstance(e, DoneEvent)]
     assert done[-1].final_content == "结论：完成。"
 

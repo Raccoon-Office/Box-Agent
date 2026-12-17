@@ -1,6 +1,5 @@
 """Native background controls at the OpenAI SDK request boundary."""
 
-import asyncio
 import json
 import re
 
@@ -12,7 +11,7 @@ from box_agent.agent import Agent
 from box_agent.events import DoneEvent, StopReason, ToolCallResult
 from box_agent.llm.openai_client import OpenAIClient
 from box_agent.retry import RetryConfig
-from box_agent.tools.bash_tool import BackgroundShellManager, BashKillTool, BashOutputTool, BashTool
+from box_agent.tools.bash_tool import BashKillTool, BashOutputTool, BashTool
 
 
 @pytest.mark.asyncio
@@ -41,18 +40,19 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
         elif step == 2:
             result = next(message for message in body["messages"] if message["role"] == "tool")
             shell_id = re.search(r"Background command started with ID: (\S+)", result["content"])[1]
-            shell = BackgroundShellManager.get(shell_id, owner)
-
-            async def wait_for_output():
-                while shell.status == "running":
-                    await asyncio.sleep(0.01)
-
-            await asyncio.wait_for(wait_for_output(), timeout=5)
-            name, arguments = "bash_output", {"bash_id": shell_id}
+            assert "[status]:\nrunning" in result["content"]
+            assert "[exit_code]" not in result["content"]
+            schema = next(t["function"] for t in body["tools"] if t["function"]["name"] == "bash_output")
+            assert {"wait_seconds", "wait_for"} <= schema["parameters"]["properties"].keys()
+            assert "Finish independent work first" in schema["description"]
+            assert "call bash_output alone" in schema["description"]
+            name, arguments = "bash_output", {"bash_id": shell_id, "wait_seconds": 5, "wait_for": "completion"}
         elif step == 3:
             result = next(message for message in body["messages"]
                           if message.get("tool_call_id") == "native-2")
             assert "native-background" in result["content"]
+            assert "[status]:\ncompleted" in result["content"]
+            assert "[exit_code]:\n0" in result["content"]
             name, arguments = "bash_kill", {"bash_id": shell_id}
         else:
             assert step == 4

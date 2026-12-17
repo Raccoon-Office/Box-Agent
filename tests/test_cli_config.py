@@ -79,13 +79,13 @@ def test_cmd_config_set_updates_nested_tool_limit(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(cli.Config, "find_config_file", lambda _name: config_path)
 
     exit_code = cli.cmd_config(
-        set_pair=("tool_limits.general.max_tool_calls", "96")
+        set_pair=("tool_limits.general.max_delegated_tool_calls", "96")
     )
 
     assert exit_code == 0
     data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    assert data["tool_limits"]["general"]["max_tool_calls"] == 96
-    assert cli.Config.from_yaml(config_path).tool_limits.general.max_tool_calls == 96
+    assert data["tool_limits"]["general"]["max_delegated_tool_calls"] == 96
+    assert cli.Config.from_yaml(config_path).tool_limits.general.max_delegated_tool_calls == 96
 
 
 @pytest.mark.parametrize("prefix", ["agent.image_context", "image_context"])
@@ -173,8 +173,9 @@ def test_cmd_config_human_summary_uses_generic_tool_limits(
 
     assert cli.cmd_config() == 0
     output = capsys.readouterr().out
-    assert "tools 300+512 delegated" in output
-    assert "summary>300" in output
+    assert "tools unlimited, 512 delegated" in output
+    assert "max_steps         : unlimited" in output
+    assert "summary>" not in output
     assert "completion gate" not in output
     assert "presentation" not in output
 
@@ -282,7 +283,7 @@ def test_config_parses_goal_autopilot_settings(tmp_path: Path) -> None:
 
     assert config.agent.goal_autopilot_enabled is False
     assert config.agent.goal_autopilot_max_turns == 5
-    assert config.agent.goal_autopilot_max_seconds == 120
+    assert "goal_autopilot_max_seconds" not in config.agent.model_dump()
     assert config.agent.goal_autopilot_no_progress_turns == 4
 
 
@@ -292,7 +293,7 @@ def test_config_sub_agent_token_limit_defaults_and_overrides(tmp_path: Path, ove
     default_path = tmp_path / "default.yaml"
     _write_config(default_path)
     defaults = cli.Config.from_yaml(default_path).agent
-    assert defaults.max_steps == 300
+    assert defaults.max_steps is None
     assert defaults.provider_stale_seconds == 300.0
     assert defaults.sub_agent_token_limit is None
 
@@ -328,8 +329,8 @@ def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> Non
     default_path = tmp_path / "default.yaml"
     _write_config(default_path)
     defaults = cli.Config.from_yaml(default_path).tool_limits
-    assert defaults.general.max_tool_calls == 300
-    assert defaults.general.final_summary_after_calls == 300
+    assert defaults.general.max_tool_calls is None
+    assert "final_summary_after_calls" not in defaults.general.model_dump()
     assert defaults.general.max_delegated_tool_calls == 512
     assert defaults.web_search.concurrency == 2
     assert defaults.web_search.total_calls == 80
@@ -344,6 +345,7 @@ def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> Non
             "tool_limits:\n"
             "  general:\n"
             "    max_tool_calls: 96\n"
+            "    final_summary_after_calls: 50\n"
             "    max_delegated_tool_calls: 333\n"
             "  web_search:\n"
             "    batch_size: 4\n"
@@ -359,7 +361,7 @@ def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> Non
     assert limits.web_search.concurrency == 3
     assert limits.web_search.total_calls == 40
     assert limits.web_search.deep_research_total_calls == 150
-    assert limits.general.max_tool_calls == 96
+    assert limits.general.max_tool_calls is None
     assert limits.general.max_delegated_tool_calls == 333
     assert limits.sub_agent.general_max_steps == 20
     assert limits.sub_agent.legacy_max_steps == 60
@@ -385,6 +387,28 @@ def test_config_example_does_not_pin_tool_limit_defaults(
     assert "max_steps" not in generated
     assert "sub_agent_token_limit" not in generated
     assert "sub_agent_batch_synthesis_timeout_seconds" not in generated
+
+
+@pytest.mark.parametrize("key", [
+    "max_steps", "agent.max_steps", "goal_autopilot_max_seconds", "agent.goal_autopilot_max_seconds",
+    "tool_limits.general.max_tool_calls", "tool_limits.general.final_summary_after_calls",
+])
+def test_legacy_main_limits_are_ignored_and_cannot_be_set(tmp_path: Path, monkeypatch, key) -> None:
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cli._set_nested(data, key.split("."), 1)
+    original = yaml.safe_dump(data)
+    path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(cli.Config, "find_config_file", lambda _name: path)
+
+    config = cli.Config.from_yaml(path)
+    assert config.agent.max_steps is None
+    assert config.tool_limits.general.max_tool_calls is None
+    assert "goal_autopilot_max_seconds" not in config.agent.model_dump()
+    assert "final_summary_after_calls" not in config.tool_limits.general.model_dump()
+    assert cli.cmd_config(set_pair=(key, "2")) == 1
+    assert path.read_text(encoding="utf-8") == original
 
 
 def test_config_rejects_invalid_tool_limits(tmp_path: Path) -> None:
@@ -419,7 +443,6 @@ def test_config_rejects_web_search_concurrency_above_batch_size() -> None:
 @pytest.mark.parametrize(
     ("path", "maximum"),
     [
-        (("general", "final_summary_after_calls"), 512),
         (("general", "wrapup_remaining_steps"), 50),
         (("general", "max_tool_calls"), 512),
         (("general", "max_delegated_tool_calls"), 4096),
@@ -457,7 +480,7 @@ def test_cmd_config_set_rolls_back_tool_limit_above_maximum(
     monkeypatch.setattr(cli.Config, "find_config_file", lambda _name: config_path)
 
     exit_code = cli.cmd_config(
-        set_pair=("tool_limits.general.max_tool_calls", "513")
+        set_pair=("tool_limits.general.max_delegated_tool_calls", "4097")
     )
 
     assert exit_code == 1

@@ -109,7 +109,7 @@ retry:
 # ===== Agent Configuration =====
 # Runtime defaults live in AgentConfig; uncomment only deliberate overrides so
 # packaged runtime updates can revise defaults without rewriting user config.
-# max_steps: 300 # Maximum execution steps
+# Main turns have no total step or tool-call limit. Goal has no time limit.
 max_parallel_tools: 8 # Hard cap on concurrent parallel_safe tool calls (sub_agent, generate_image) per step
 # parallel_tool_timeout_seconds: 1800 # Per-step wall-clock cap for one parallel_safe tool batch
 # provider_stale_seconds: 300 # Seconds without a new provider chunk before a stream is treated as stale.
@@ -134,10 +134,8 @@ max_truncation_continuations: 1 # Max continuations per turn (loop guard)
 # specific values that should remain user-controlled across upgrades.
 # tool_limits:
 #   general:
-#     max_tool_calls: 300 # 1..512; total top-level tool-call budget
 #     max_delegated_tool_calls: 512 # 1..4096; aggregate child-tool budget
-#     final_summary_after_calls: 300 # 1..512; request a final summary after this many visible tool calls
-#     wrapup_remaining_steps: 10 # 0..50; start wrapping up this many steps before max_steps
+#     wrapup_remaining_steps: 10 # 0..50, only for explicitly step-limited runs
 #   web_search:
 #     batch_size: 8 # 1..32; web searches allowed in one agent step
 #     concurrency: 2 # 1..batch_size; parallel searches in a search-only agent step

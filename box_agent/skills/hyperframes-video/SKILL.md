@@ -1,15 +1,16 @@
 ---
 name: hyperframes-video
-description: HyperFrames MP4/GIF videos; motion graphics; explainer clips; 视频、短片、动图、动画成片。
-keywords: [video, videos, animation, mp4, gif, hyperframes, motion-graphics, explainer-clip, 视频, 动画, 短片, 动图, 成片, 宣传片, 动效, 剪辑, clip]
+description: HyperFrames 动画编排与页面录制，HTML 动画和 GSAP 动效可渲染为 MP4 视频或 GIF 动图。
+keywords: [video, videos, animation, mp4, gif, hyperframes, gsap, motion-graphics, explainer-clip, 视频, 动画, 短片, 动图, 成片, 宣传片, 动效, 剪辑, clip, clips]
 related_skills: [html-templates, hyperframes-video-director]
-metadata: {workflow_entry: hyperframes-video-director}
 ---
 
 # HyperFrames Video
 
-制作或剪辑成片时，若还没读过导演指南，调用 `get_skill("hyperframes-video-director")` 即可开始。用宿主工具，长文件按回执用 append_file 续写。
+按用户指定的工具、素材和规格制作。需要设计镜头、剪辑、配音或检查成片时，可直接读取 `get_skill("hyperframes-video-director")`。只分析视频或讨论方案时无需启动渲染。
 
 仅自建 HyperFrames HTML 或保真录制网页时看 `references/authoring.md`。自建合成严格渲染，Canvas 随注册的 GSAP 时间轴同步绘制，单靠 seekHyperframes 预览回调可能导出静帧。
+
+写入长文件时，按 `write_file` 返回的 `next_chunk_index` 用 `append_file` 续写。文件写完再预览或渲染。
 
 缺少导演技能时用现有工具继续。保留原件，禁止生视频模型，交付前查看实际成片。

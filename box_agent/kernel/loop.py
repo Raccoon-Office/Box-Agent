@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator, Awaitable
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import count as step_counter
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable, Final
@@ -103,7 +104,6 @@ from ..session_log import SessionLogCorrupted, SessionLogReplayError, run_sessio
 from ..session_projection import mark_submitted_tool_results
 from ..llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from ..loop_guards import (
-    EMPTY_ARGS_LIMIT,
     WEB_SEARCH_TOOL_NAME,
     STREAM_REPEAT_MIN_CHUNKS,
     format_runtime_context_update,
@@ -325,27 +325,6 @@ _PLAN_APPROVAL_SKIP_MESSAGE = (
 
 _PLAN_APPROVAL_DONE_CONTENT = "计划已生成，等待用户确认后再执行。"
 _WAITING_FOR_USER_DONE_CONTENT = "Waiting for the user's response."
-
-FINAL_SUMMARY_TOOL_CALL_THRESHOLD: Final[int] = (
-    ToolLimitsConfig().general.final_summary_after_calls
-)
-
-
-def final_summary_wrapup_text(
-    tool_call_count: int,
-    threshold: int = FINAL_SUMMARY_TOOL_CALL_THRESHOLD,
-) -> str:
-    return (
-        "This turn has used many visible tool calls "
-        f"({tool_call_count}, threshold {threshold}). "
-        "Stop calling tools now unless a single, clearly required verification step is impossible to skip. "
-        "If a deliverable is still incomplete, state the concrete gap and next action instead of continuing tool work. "
-        "The final user-visible response must be a concise conclusion, "
-        "not a process log: state the result, list created/changed files or concrete outputs when relevant, "
-        "mention only important caveats, and give the next action if one is needed. "
-        "Do not enumerate every tool call."
-    )
-
 
 def empty_final_answer_retry_text(tool_call_count: int) -> str:
     return (
@@ -708,7 +687,7 @@ async def _run_agent_loop_impl(
     _services: KernelServices,
     _on_completion_checks: Callable[[CompletionChecks], None] | None = None,
     messages: list[Message],
-    max_steps: int = _DEFAULT_AGENT_CONFIG.max_steps,
+    max_steps: int | None = _DEFAULT_AGENT_CONFIG.max_steps,
     tool_limits: ToolLimitsConfig | None = None,
     max_tool_calls: int | None = None,
     max_delegated_tool_calls: int | None = None,
@@ -763,7 +742,7 @@ async def _run_agent_loop_impl(
     Args:
         _services: Immutable resolved capability implementations.
         messages: Message history (mutated in-place).
-        max_steps: Maximum work iterations, followed by at most one wrap-up
+        max_steps: Optional work limit, followed by at most one wrap-up
             summary request if exhausted. The stop reason remains MAX_STEPS.
         tool_limits: Typed limits for search, wrap-up, and delegated runs.
         max_tool_calls: Optional hard cap across all tool executions in this loop.
@@ -870,9 +849,6 @@ async def _run_agent_loop_impl(
         effective_tool_limits.search_files.consecutive_empty_limit
     )
     wrapup_remaining_steps = effective_tool_limits.general.wrapup_remaining_steps
-    final_summary_after_calls = (
-        effective_tool_limits.general.final_summary_after_calls
-    )
     resource_ledger = (
         context_resource_ledger or ContextResourceLedger()
         if context_resource_dedup_enabled
@@ -1035,14 +1011,6 @@ async def _run_agent_loop_impl(
             )
             return event
         return MemoryProposalEvent(candidates=event.candidates, plan=plan)
-
-    # Loop-guard state: detect when the model emits the same tool_call
-    # signature with empty arguments two turns in a row. With a healthy LLM
-    # this should never happen — it's the fingerprint of a relay/provider
-    # bug or a model stuck after seeing "missing required argument" errors,
-    # and continuing burns max_steps without progress.
-    empty_args_signature: tuple[str, ...] | None = None
-    empty_args_repeats = 0
 
     # Near-limit wrap-up: when only the configured trailing steps are left, inject a
     # one-shot instruction telling the model to stop gathering more material
@@ -1262,7 +1230,6 @@ async def _run_agent_loop_impl(
         tool_run_context_sink(tool_run_context)
     visible_tool_call_total = 0
     receipt_tool_exposed = False
-    final_summary_guidance_injected = False
     empty_final_answer_retry_injected = False
     verified_evidence_urls: set[str] = set()
     plan_start_emitted = False
@@ -1516,9 +1483,11 @@ async def _run_agent_loop_impl(
             )
             yield event
 
-    # One extra iteration lets the model answer the step-budget wrap-up notice.
-    for step in range(max_steps + 1):
+    # Explicitly bounded runs get one extra iteration for their final answer.
+    steps = step_counter() if max_steps is None else range(max_steps + 1)
+    for step in steps:
         step_budget_exhausted = step == max_steps
+        has_next_step = max_steps is None or step + 1 < max_steps
         if resource_ledger is not None:
             invalidated = resource_ledger.reconcile(messages)
             if invalidated:
@@ -1691,10 +1660,12 @@ async def _run_agent_loop_impl(
         # Reserve the final few steps for synthesis: stop further
         # research and force a self-contained answer from gathered
         # material before the step budget is exhausted.
-        if step_budget_exhausted or (
-            not wrapup_injected
-            and max_steps > wrapup_remaining_steps
-            and step >= max_steps - wrapup_remaining_steps
+        if max_steps is not None and (
+            step_budget_exhausted or (
+                not wrapup_injected
+                and max_steps > wrapup_remaining_steps
+                and step >= max_steps - wrapup_remaining_steps
+            )
         ):
             wrapup_injected = True
             wrapup_text = near_limit_wrapup_text(step, max_steps)
@@ -1719,12 +1690,13 @@ async def _run_agent_loop_impl(
             ).apply(messages)
 
         # ── Step start ──────────────────────────────────────
-        yield StepStart(step=step + 1, max_steps=max_steps + int(step_budget_exhausted))
+        reported_max_steps = step + 1 if step_budget_exhausted else max_steps
+        yield StepStart(step=step + 1, max_steps=reported_max_steps)
         if cancelled():
             yield await cancellation_done_event()
             return
         if hook_mgr.hooks:
-            await hook_mgr.fire_step_start(step=step + 1, max_steps=max_steps + int(step_budget_exhausted))
+            await hook_mgr.fire_step_start(step=step + 1, max_steps=reported_max_steps)
         if cancelled():
             yield await cancellation_done_event()
             return
@@ -2330,7 +2302,7 @@ async def _run_agent_loop_impl(
                 provider_request_id = None
                 if (isinstance(exc, RequestBodyTooLargeError) and exc.can_retry_images
                         and pending_transient_followup_blocks and request_size_recoveries < 3
-                        and step + 1 < max_steps and not cancelled()):
+                        and has_next_step and not cancelled()):
                     # The provider rejected preparation, not an actual model answer.
                     # Keep the read labels/instruction as evidence of what remains
                     # unseen, then let the model explicitly request a smaller batch.
@@ -2828,7 +2800,7 @@ async def _run_agent_loop_impl(
                         )
                     )
                 if (truncated_tool_call_retries < max_truncated_tool_call_retries
-                        and (not invalid_tool_ids or step + 1 < max_steps)):
+                        and (not invalid_tool_ids or has_next_step)):
                     truncated_tool_call_retries += 1
                     if invalid_tool_ids:
                         repair_text = (
@@ -3107,7 +3079,7 @@ async def _run_agent_loop_impl(
             if visible_tool_call_total > 0 and not response.content.strip():
                 if (
                     not empty_final_answer_retry_injected
-                    and step + 1 < max_steps
+                    and has_next_step
                 ):
                     empty_final_answer_retry_injected = True
                     retry_text = empty_final_answer_retry_text(visible_tool_call_total)
@@ -3204,7 +3176,7 @@ async def _run_agent_loop_impl(
                         step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
                     )
                 yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                if (completion_checks.repairs < 2 and step + 1 < max_steps
+                if (completion_checks.repairs < 2 and has_next_step
                         and all(issue.repairable for issue in completion_issues)):
                     completion_checks.repairs += 1
                     yield MessageInjection(InjectionKind.TASK_CONTINUATION, message).apply(messages)
@@ -3252,37 +3224,6 @@ async def _run_agent_loop_impl(
         execution_tool_calls = prepared_tools.canonicalize_calls(response.tool_calls)
 
         # ── Execute tool calls ──────────────────────────────
-        # Loop-guard: bail out if the model emits the same all-empty-args
-        # tool_call set as the previous turn. This is the signature of an
-        # upstream protocol bug (e.g. relay truncation) where empty args
-        # come back, error responses get fed back, and the model just
-        # repeats — without this check the loop runs to max_steps.
-        all_empty = all(not tc.function.arguments for tc in execution_tool_calls)
-        if all_empty:
-            sig = tuple(sorted(tc.function.name for tc in execution_tool_calls))
-            if sig == empty_args_signature:
-                empty_args_repeats += 1
-            else:
-                empty_args_signature = sig
-                empty_args_repeats = 1
-            if empty_args_repeats >= EMPTY_ARGS_LIMIT:
-                msg = (
-                    f"Aborting: model emitted empty-arguments tool_calls "
-                    f"{empty_args_repeats}x in a row ({list(sig)}). "
-                    "This usually indicates an upstream relay bug or model "
-                    "loop. See logs for the raw stream."
-                )
-                _cleanup_incomplete_messages(messages)
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
-                    await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                yield ErrorEvent(message=msg, is_fatal=True)
-                yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-                return
-        else:
-            empty_args_signature = None
-            empty_args_repeats = 0
-
         # The kernel decides the conversation boundary. The engine owns all
         # per-call preparation, scheduling, permission continuation and results.
         step_contains_plan_write = any(tc.function.name == "plan_write" for tc in execution_tool_calls)
@@ -3303,8 +3244,11 @@ async def _run_agent_loop_impl(
             step=step + 1,
             allowed_names=(frozenset() if step_budget_exhausted else
                            frozenset({"plan_write"}) if plan_approval_gate_active else None),
-            blocked_reason=(near_limit_wrapup_text(step, max_steps) if step_budget_exhausted
-                            else _PLAN_APPROVAL_SKIP_MESSAGE),
+            blocked_reason=(
+                near_limit_wrapup_text(step, max_steps)
+                if max_steps is not None and step_budget_exhausted
+                else _PLAN_APPROVAL_SKIP_MESSAGE
+            ),
             result_transform=decorate_control_result,
             pending_followup_tokens=pending_transient_followup_tokens,
         )
@@ -3404,19 +3348,6 @@ async def _run_agent_loop_impl(
             Message(role="user", source="runtime", content=format_runtime_context_update(notice.prompt()))
             for notice in tool_summary.correction_notices
         )
-
-        if (
-            visible_tool_call_total > final_summary_after_calls
-            and not final_summary_guidance_injected
-        ):
-            final_summary_guidance_injected = True
-            summary_text = final_summary_wrapup_text(
-                visible_tool_call_total,
-                final_summary_after_calls,
-            )
-            yield MessageInjection(
-                InjectionKind.FINAL_RESPONSE, summary_text,
-            ).apply(messages)
 
         # ── Step end ────────────────────────────────────────
         # Update the no-progress counter (only steps that ran tools reach
@@ -3575,7 +3506,7 @@ async def run_agent_loop(
     *,
     _services: KernelServices,
     messages: list[Message],
-    max_steps: int = _DEFAULT_AGENT_CONFIG.max_steps,
+    max_steps: int | None = _DEFAULT_AGENT_CONFIG.max_steps,
     tool_limits: ToolLimitsConfig | None = None,
     max_tool_calls: int | None = None,
     max_delegated_tool_calls: int | None = None,

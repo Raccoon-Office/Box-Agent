@@ -524,6 +524,7 @@ def video_catalog(monkeypatch):
     "橙色网球落到蓝色球场上弹起两次，反弹越来越低，投影跟着球走。"
     "只用本地程序动画，不联网找素材，不用生视频模型。只交付一个可播放的 MP4。",
     "制作一条3秒的MP4",
+    "做一段 3D 动画，导出 MP4",
     "做一条产品短片",
     "把这份PPT转成视频",
     "根据脚本制作短片",
@@ -533,7 +534,7 @@ def video_catalog(monkeypatch):
     "Convert this PPT to an MP4",
     "Write the script, then render the MP4",
 ])
-def test_video_catalog_prioritizes_ready_workflow_without_delivering_bodies(video_catalog, query):
+def test_video_requests_keep_generic_ranking_and_only_deliver_metadata(video_catalog, query):
     from box_agent.agent import Agent
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -542,19 +543,17 @@ def test_video_catalog_prioritizes_ready_workflow_without_delivering_bodies(vide
                   system_prompt="BASE", tool_interface_version=2)
     agent.update_skill_catalog(selector, query)
     catalog = agent._pending_skill_catalog
-    assert selector.matched_skill_names == (
-        "hyperframes-video", "hyperframes-video-director", "custom-movie",
-    )
+    assert selector.matched_skill_names == tuple(s.name for s in video_catalog.filter_by_query(query))
+    assert selector.matched_skill_names[0] == "custom-movie"
     rows = TestBoundedMetadataProjection.rows(catalog.content)
     assert [r["name"] for r in rows] == list(selector.matched_skill_names)
-    assert rows[0]["workflow_role"] == "entry"
-    assert all("workflow_role" not in r for r in rows[1:])
+    assert all("workflow_role" not in r for r in rows)
     assert "_BODY" not in catalog.content
     assert not agent.skill_runtime.turn_deliveries
-    # Cumulative matches can remain visible, but the next turn is not a video request.
     agent.messages.append(catalog)
     agent.update_skill_catalog(selector, "请解释 MP4 格式")
-    assert "workflow_role" not in agent._pending_skill_catalog.content
+    # Reordering an unchanged catalog no longer adds a new snapshot.
+    assert agent._pending_skill_catalog is None
 
 
 @pytest.mark.parametrize("query", [
@@ -566,21 +565,33 @@ def test_video_catalog_prioritizes_ready_workflow_without_delivering_bodies(vide
     "How do I render an MP4?",
     "Make a video script",
     "Do not render the MP4",
+    "我不需要视频",
+    "我不需要 3D 动画",
+    "我不想要三维动画",
+    "帮我做一个 PPT 介绍 3D 动画的历史",
+    "帮我做一个介绍 3D 动画的 PPT",
+    "Create a storyboard for a 3D animation",
+    "I don't need a 3D animation",
 ])
 def test_video_catalog_respects_named_skills_and_non_video_outputs(video_catalog, query):
-    catalog = SkillSelector(video_catalog).render_catalog(query, refresh=False)
+    selector = SkillSelector(video_catalog)
+    catalog = selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == tuple(s.name for s in video_catalog.filter_by_query(query))
     assert "workflow_role" not in catalog
 
 
-def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_catalog, monkeypatch):
-    query = "帮我制作一条 MP4 视频"
-    for options in ({"explicitly_allowed_skill_names": {"custom-movie"}},
+@pytest.mark.parametrize("query", ["帮我制作一条 MP4 视频", "帮我做一段 3D 动画"])
+def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_catalog, monkeypatch, query):
+    for options in ({"skill_filter": lambda skill: skill.name != "hyperframes-video"},
                     {"blocked_skill_names": {"hyperframes-video"}}):
-        catalog = SkillSelector(video_catalog, **options).render_catalog(query, refresh=False)
-        assert "workflow_role" not in catalog
-    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "0")
-    assert "workflow_role" not in SkillSelector(video_catalog).render_catalog(query, refresh=False)
-    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+        selector = SkillSelector(video_catalog, **options)
+        selector.render_catalog(query, refresh=False)
+        assert selector.matched_skill_names == ("custom-movie",)
+    for ready in ("0", "1"):
+        monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", ready)
+        selector = SkillSelector(video_catalog, explicitly_allowed_skill_names={"custom-movie"})
+        selector.render_catalog(query, refresh=False)
+        assert selector.matched_skill_names == tuple(s.name for s in video_catalog.filter_by_query(query))
     video_catalog._all_skills = dict(video_catalog.loaded_skills)
     del video_catalog.loaded_skills["hyperframes-video"]
     for disabled in (True, False):
@@ -588,3 +599,120 @@ def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_cat
         catalog = selector.render_catalog(query, refresh=False)
         assert "workflow_role" not in catalog
         assert "custom-movie" in selector.matched_skill_names
+
+
+@pytest.mark.parametrize("query", [
+    "做一段 3D 动画",
+    "把这份 PPT 转成 3D 动画",
+    "根据脚本制作三维动画",
+])
+def test_animation_does_not_insert_an_unmatched_video_plugin(video_catalog, query):
+    # Only the user Skill in this catalog lists animation as a keyword.
+    selector = SkillSelector(video_catalog)
+    assert "workflow_role" not in selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == ("custom-movie",)
+
+
+def test_animation_keeps_the_more_relevant_user_skill_first(video_catalog):
+    plugin = video_catalog.loaded_skills["hyperframes-video"]
+    plugin.keywords = ["动画"]
+    video_catalog.loaded_skills["custom-movie"].keywords = ["3D", "动画"]
+    query = "做一段 3D 动画"
+    selector = SkillSelector(video_catalog)
+    assert "workflow_role" not in selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == ("custom-movie", "hyperframes-video", "hyperframes-video-director")
+
+    plugin.metadata = {"user_visible": False}
+    selector = SkillSelector(video_catalog)
+    selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == ("custom-movie",)
+
+
+@pytest.mark.parametrize("query", ["做一段 3D 动画", "做一段 3D 动画，导出 MP4"])
+def test_video_plugin_does_not_displace_stronger_matches_in_a_full_catalog(video_catalog, query):
+    video_catalog.loaded_skills["hyperframes-video"].keywords = ["动画"]
+    for i in range(16):
+        name = f"animation-{i:02d}"
+        video_catalog.loaded_skills[name] = Skill(
+            name=name, description="动画", keywords=["3D", "动画", "MP4"], content="", source="user",
+        )
+    selector = SkillSelector(video_catalog)
+    selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == tuple(f"animation-{i:02d}" for i in range(16))
+
+
+@pytest.fixture
+def package_catalog(tmp_path):
+    root = tmp_path / "plugins" / "reports"
+    (root / "guide").mkdir(parents=True)
+    (root / "SKILL.md").write_text(
+        "---\nname: reports\ndescription: quarterly invoices\nrelated_skills: [ledger]\n"
+        "metadata: {workflow_entry: ledger}\n---\nREAD_PARENT_BODY\n"
+    )
+    (root / "guide" / "SKILL.md").write_text(
+        "---\nname: ledger\ndescription: reconciliation\n---\nLEDGER_BODY\n"
+    )
+    loader = SkillLoader(sources=[(root.parent, "plugin")], skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    return loader
+
+
+@pytest.mark.asyncio
+async def test_plugin_catalog_exposes_a_single_direct_read_without_selecting_or_loading(package_catalog):
+    from box_agent.skill_runtime import SkillRuntime
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = package_catalog
+    selector = SkillSelector(loader)
+    runtime = SkillRuntime(loader)
+    catalog = runtime.catalog_message(selector, [], "quarterly invoices", refresh=False)
+    rows = [row for row in TestBoundedMetadataProjection.rows(catalog.content) if "name" in row]
+    assert [r["name"] for r in rows] == ["reports", "ledger"]
+    assert rows[0]["workflow_entry"] == "ledger"
+    assert all("workflow_role" not in row for row in rows)
+    assert not runtime.turn_deliveries and "_BODY" not in catalog.content
+    assert runtime.catalog_message(selector, [catalog], "quarterly invoices", refresh=False) is None
+    guide = await GetSkillTool(loader).execute(rows[0]["workflow_entry"])
+    assert guide.success and "LEDGER_BODY" in guide.content and "READ_PARENT_BODY" not in guide.content
+
+
+def test_plugin_entry_hint_respects_explicit_choices_and_package_boundaries(package_catalog):
+    loader = package_catalog
+
+    def catalog(query="quarterly invoices", **options):
+        return SkillSelector(loader, **options).render_catalog(query, refresh=False)
+
+    assert "workflow_entry" not in catalog("/reports quarterly invoices")
+    assert "workflow_entry" not in catalog(explicitly_allowed_skill_names={"reports"})
+    assert "workflow_entry" not in catalog(blocked_skill_names={"ledger"})
+    assert "workflow_entry" not in catalog(skill_filter=lambda skill: skill.name != "ledger")
+    assert "workflow_entry" not in catalog("reconciliation quarterly")
+    child = loader.get_skill("ledger")
+    parent = loader.get_skill("reports")
+    for obj, key, value in (
+        (parent, "required_skills", ["audit"]),
+        (parent, "source", "user"),
+        (child, "source", "user"),
+        (child, "broken", True),
+        (child, "metadata", {"user_visible": False}),
+        (child, "skill_path", child.skill_path.parents[2] / "unrelated" / "SKILL.md"),
+    ):
+        original = getattr(obj, key)
+        setattr(obj, key, value)
+        assert "workflow_entry" not in catalog()
+        setattr(obj, key, original)
+    loader._all_skills = dict(loader.loaded_skills)
+    del loader.loaded_skills["ledger"]
+    assert "workflow_entry" not in catalog(include_disabled=True)
+
+
+def test_plugin_entry_hint_does_not_follow_an_external_skill_link(package_catalog, tmp_path):
+    path = package_catalog.get_skill("ledger").skill_path
+    elsewhere = tmp_path / "outside.md"
+    path.rename(elsewhere)
+    try:
+        path.symlink_to(elsewhere)
+    except OSError:
+        pytest.skip("File symlinks unavailable")
+    package_catalog.discover_skills()
+    assert "workflow_entry" not in SkillSelector(package_catalog).render_catalog("quarterly invoices")

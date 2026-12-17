@@ -95,8 +95,9 @@ class ToolCallRecord:
     server_name: str | None = None
     allowed: bool = False
     user_visible: bool = False
-    rejection: str | None = None
+    rejection: str | ToolResult | None = None
     started_at: float = 0.0
+    requested_filename: str | None = None
     snapshot_target: Path | None = None
     screenshot_target: Path | None = None
     before_files: dict[Path, tuple[int, int]] | None = None

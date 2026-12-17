@@ -9,11 +9,8 @@ import sys
 
 import pytest
 
+from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.skill_preload import (
-    build_auto_loaded_skills_prompt,
-    turn_preload_skill_names,
-)
 
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
@@ -42,13 +39,11 @@ def test_dynamic_skills_are_available_only_after_market_install(name, query):
     assert not skill.broken
     assert name in {item.name for item in loader.filter_by_query(query)}
 
-    names = turn_preload_skill_names(
-        (), None, query, selected_skill_names=(name,)
-    )
-    loaded = build_auto_loaded_skills_prompt(loader, "base system", names)
-    assert name in loaded.loaded_names
-    assert skill.content
-    assert skill.content in loaded.system_prompt
+    runtime = SkillRuntime(loader)
+    runtime.select((name,))
+    ((selected, body),) = runtime.materialize_selected_messages([])
+    assert selected == name
+    assert skill.content and skill.content in body
 
 
 def _initialize(output: Path, title: str = "Test story", *, force: bool = False) -> None:

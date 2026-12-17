@@ -6147,7 +6147,7 @@ async def test_acp_goal_write_tool_completes_goal_and_emits_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_goal_autopilot_continues_active_goal_until_complete(tmp_path):
+async def test_acp_goal_autopilot_continues_active_goal_until_complete(tmp_path, monkeypatch):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(
@@ -6160,6 +6160,8 @@ async def test_acp_goal_autopilot_continues_active_goal_until_complete(tmp_path)
     )
     conn = DummyConn()
     llm = GoalAutopilotCompleteLLM()
+    # The first turn can take longer than four hours before Goal continuation.
+    monkeypatch.setattr("box_agent.acp.perf_counter", lambda: 5 * 3600.0 if llm.calls else 0.0)
     agent = BoxACPAgent(conn, config, llm, [], "system")
 
     session = await agent.new_session(
@@ -8096,8 +8098,10 @@ async def test_acp_get_skill_delivers_real_tool_body_without_preload_owner(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_acp_available_hyperframes_does_not_trigger_automatic_fulltext(tmp_path):
+async def test_acp_available_hyperframes_only_supplies_status_and_catalog_metadata(tmp_path, monkeypatch):
     skills_dir = tmp_path / "skills"
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(skills_dir))
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
     hyperframes_dir = skills_dir / "hyperframes-video"
     hyperframes_dir.mkdir(parents=True)
     (hyperframes_dir / "SKILL.md").write_text(
@@ -8110,7 +8114,7 @@ async def test_acp_available_hyperframes_does_not_trigger_automatic_fulltext(tmp
         "Use the bundled HyperFrames runtime and render with strict validation.\n",
         encoding="utf-8",
     )
-    skill_loader = SkillLoader(skills_dir)
+    skill_loader = SkillLoader(sources=[(skills_dir, "plugin")])
     skill_loader.discover_skills()
 
     config = Config(
@@ -8157,9 +8161,14 @@ async def test_acp_available_hyperframes_does_not_trigger_automatic_fulltext(tmp
     state = agent._sessions[session.sessionId]
     first_system_prompt = llm.calls[0][0][1]
     assert "hyperframes-video" in state.skill_selector.matched_skill_names
-    assert "## Auto-Loaded Skill Instructions" not in first_system_prompt
-    assert "# Skill: hyperframes-video" not in first_system_prompt
-    assert "# HYPERFRAMES VIDEO FULL RULES" not in first_system_prompt
+    first_request = "\n".join(str(content) for _, content in llm.calls[0])
+    assert "available=true" in first_system_prompt
+    assert '"name": "hyperframes-video"' in first_request
+    assert "workflow_role" not in first_request
+    assert "HYPERFRAMES_RUNNER_PATH" not in first_request
+    assert "## Auto-Loaded Skill Instructions" not in first_request
+    assert "# Skill: hyperframes-video" not in first_request
+    assert "# HYPERFRAMES VIDEO FULL RULES" not in first_request
     assert prompt_capture.parent_system_prompt == first_system_prompt
     assert state.preloaded_skill_names == []
     turn_usage_outputs = [
