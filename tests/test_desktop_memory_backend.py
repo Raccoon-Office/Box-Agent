@@ -849,6 +849,106 @@ async def test_cloud_memory_reaches_first_request_and_reauthorized_turn_without_
         log.close()
 
 
+@pytest.mark.parametrize("prior_attempt", [False, True], ids=["new-log", "existing-log"])
+async def test_cloud_first_request_waits_for_attempt_scan_after_checkpoint(tmp_path, host, monkeypatch, prior_attempt):
+    from box_agent.agent_service import AgentService
+    from box_agent.api import RunRequest
+    from box_agent.desktop_memory.runtime import DesktopMemoryRuntime
+
+    host.sections["automatic"]["content"] = "<mem>项目代号是 PINE-38</mem>"
+    config = session_config(tmp_path)
+    config.agent.memory_backend_type = "desktop"
+    manager, model = backend(host), RecordingLLM()
+    log = SessionLog.create(tmp_path / "logs", session_id="s", cwd=tmp_path)
+    if prior_attempt:
+        log.append("memory/desktop-attempt", {"turn_key": "a" * 64, "timestamp": 1}, ignorable=True)
+        log.flush()
+        log.close()
+        log = SessionLog.open(tmp_path / "logs", session_id="s", cwd=tmp_path)
+    session = await AgentSession.open(config=config, host=HostBindings(
+        llm_client=model, memory_manager=manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=log,
+    ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+    loop = asyncio.get_running_loop()
+    scanning, release_scan = asyncio.Event(), threading.Event()
+    original_scan = DesktopMemoryRuntime._attempt_events
+    original_wait = session.memory_manager.wait_for_prompt_memory
+
+    def delayed_scan(session_log):
+        loop.call_soon_threadsafe(scanning.set)
+        if not release_scan.wait(5):
+            raise TimeoutError("attempt scan was not released")
+        yield from original_scan(session_log)
+
+    async def release_after_checkpoint():
+        release_scan.set()
+        await original_wait()
+
+    monkeypatch.setattr(DesktopMemoryRuntime, "_attempt_events", staticmethod(delayed_scan))
+    monkeypatch.setattr(session.memory_manager, "wait_for_prompt_memory", release_after_checkpoint)
+    try:
+        question = "项目代号是什么？"
+        async with memory_user_turn(session, user_text=question, session_id="s", turn_id="first"):
+            await asyncio.wait_for(scanning.wait(), 3)
+            handle = await AgentService().start(RunRequest("first", "s", question), session=session)
+            assert (await asyncio.wait_for(handle.result(), 3)).status.value == "completed"
+        assert "PINE-38" in model.requests[0]["messages"][0].content
+        snapshot, = log.events_of_type("memory/session-preload")
+        assert "PINE-38" in snapshot["data"]["block"]
+        async with memory_user_turn(session, user_text=question, session_id="s", turn_id="first"):
+            retry = await AgentService().start(RunRequest("retry", "s", question), session=session)
+            assert (await asyncio.wait_for(retry.result(), 3)).status.value == "completed"
+        assert "PINE-38" in model.requests[1]["messages"][0].content
+        assert len(list(log.events_of_type("memory/desktop-attempt"))) == 1 + int(prior_attempt)
+        contexts = [payload for operation, payload in host.calls if operation == "context"]
+        assert [payload["require_existing"] for payload in contexts] == [False, True]
+    finally:
+        release_scan.set()
+        await session.aclose()
+        await manager.aclose()
+        log.close()
+
+
+@pytest.mark.parametrize("scan_outcome", ["error", "blocked"])
+async def test_cloud_unavailable_attempt_scan_keeps_conversation_without_host_context(
+        tmp_path, host, monkeypatch, scan_outcome):
+    from box_agent.agent_service import AgentService
+    from box_agent.api import RunRequest
+    from box_agent.desktop_memory.runtime import DesktopMemoryRuntime
+
+    loop = asyncio.get_running_loop()
+    scanning, release_scan = asyncio.Event(), threading.Event()
+    original_scan = DesktopMemoryRuntime._attempt_events
+
+    def unavailable_scan(session_log):
+        loop.call_soon_threadsafe(scanning.set)
+        if scan_outcome == "error":
+            raise OSError("attempt scan unavailable")
+        if not release_scan.wait(5):
+            raise TimeoutError("attempt scan was not released")
+        yield from original_scan(session_log)
+
+    monkeypatch.setattr(DesktopMemoryRuntime, "_attempt_events", staticmethod(unavailable_scan))
+    config = session_config(tmp_path)
+    config.agent.memory_backend_type = "desktop"
+    manager, model = backend(host), RecordingLLM()
+    log = SessionLog.create(tmp_path / "logs", session_id="s", cwd=tmp_path)
+    session = await AgentSession.open(config=config, host=HostBindings(
+        llm_client=model, memory_manager=manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=log,
+    ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+    try:
+        async with memory_user_turn(session, user_text="hello", session_id="s", turn_id="first"):
+            await asyncio.wait_for(scanning.wait(), 3)
+            handle = await AgentService().start(RunRequest("first", "s", "hello"), session=session)
+            assert (await asyncio.wait_for(handle.result(), 3)).status.value == "completed"
+        assert model.requests and "automatic-unique-data" not in model.requests[0]["messages"][0].content
+        assert not any(operation == "context" for operation, _ in host.calls)
+    finally:
+        release_scan.set()
+        await session.aclose()
+        await manager.aclose()
+        log.close()
+
+
 @pytest.mark.parametrize("cold", [False, True])
 async def test_first_snapshot_survives_updates_reopen_and_midnight(tmp_path, host, monkeypatch, cold):
     from box_agent.agent_service import AgentService
