@@ -1804,7 +1804,6 @@ class SkillLoader:
         query: Optional[str],
         *,
         always_on: frozenset[str] = frozenset(),
-        preferred_skill: str | None = None,
         max_skills: int = 16,
         include_disabled: bool = False,
         skill_filter: Callable[[Skill], bool] | None = None,
@@ -1820,9 +1819,7 @@ class SkillLoader:
         dependencies remain resolvable and readable by name without generic
         recommendation.
 
-        An explicit workflow preference reserves one primary slot even when
-        the plugin lacks matching keywords. It still passes visibility filters.
-        Without that preference a no-overlap query returns only always_on skills.
+        Empty / whitespace-only / no-overlap query → only always_on skills.
         This is intentional: greetings like "hi" / "你好" should NOT trigger
         the full skill catalog injection.
         """
@@ -1843,11 +1840,8 @@ class SkillLoader:
 
         primary_matches = [
             skill for skill in self.search_skills(query, include_disabled=include_disabled)
-            if skill.name in skill_pool and skill.name not in always_on and skill.name != preferred_skill
-        ]
-        if preferred_skill and preferred_skill in skill_pool and preferred_skill not in always_on:
-            primary_matches.insert(0, skill_pool[preferred_skill])
-        primary_matches = primary_matches[:max_skills]
+            if skill.name in skill_pool and skill.name not in always_on
+        ][:max_skills]
         matched: List[Skill] = []
         seen: Set[str] = set()
 
@@ -2070,12 +2064,12 @@ class SkillSelector:
         rows.sort(key=lambda row: row["name"])
         return sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
-    def _video_workflow_candidate(self, user_input: str) -> Skill | None:
-        """Nominate an enabled desktop plugin before keyword ranking and filtering."""
+    def _video_workflow_entry(self, user_input: str, skills: List[Skill]) -> Skill | None:
+        """Prioritize only an enabled, visible desktop plugin on this turn."""
         if self._explicitly_allowed_skill_names or os.environ.get("BOX_AGENT_VIDEO_RUNTIME_READY") != "1":
             return None
         entry = self._loader.get_skill("hyperframes-video")
-        if not entry or entry.source != "plugin" or entry.broken:
+        if not entry or entry.source != "plugin" or entry.broken or entry not in skills:
             return None
         from .skill_preload import has_explicit_video_deliverable_intent, resolve_explicit_skill_invocation
 
@@ -2083,9 +2077,6 @@ class SkillSelector:
             return None
         if resolve_explicit_skill_invocation(self._loader, user_input):
             return None
-        return entry
-
-    def _video_workflow_entry(self, entry: Skill, skills: List[Skill]) -> Skill:
         # Newer plugins can make their nested production guide self-contained.
         # Routing only changes the recommendation, never loads or grants a Skill.
         target = (entry.metadata or {}).get("workflow_entry")
@@ -2116,14 +2107,12 @@ class SkillSelector:
                     self._skill_filter is None or self._skill_filter(skill)
                 )
 
-            candidate = self._video_workflow_candidate(user_input)
             skills = self._loader.filter_by_query(
                 query,
                 include_disabled=self._include_disabled,
                 skill_filter=visible,
-                preferred_skill=candidate.name if candidate else None,
             )
-            entry = self._video_workflow_entry(candidate, skills) if candidate and candidate in skills else None
+            entry = self._video_workflow_entry(user_input, skills)
             if entry:
                 # Keep the entry beside its plugin companions. Other methods
                 # stay discoverable and the full search order is unchanged.

@@ -524,9 +524,7 @@ def video_catalog(monkeypatch):
     "橙色网球落到蓝色球场上弹起两次，反弹越来越低，投影跟着球走。"
     "只用本地程序动画，不联网找素材，不用生视频模型。只交付一个可播放的 MP4。",
     "制作一条3秒的MP4",
-    "做一段 3D 动画",
-    "把这份 PPT 转成 3D 动画",
-    "根据脚本制作三维动画",
+    "做一段 3D 动画，导出 MP4",
     "做一条产品短片",
     "把这份PPT转成视频",
     "根据脚本制作短片",
@@ -600,11 +598,40 @@ def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_cat
         assert "custom-movie" in selector.matched_skill_names
 
 
-def test_animation_preference_preserves_public_visibility_and_primary_limit(video_catalog):
-    query = "帮我做一段三维动画"
-    matched = video_catalog.filter_by_query(query, max_skills=1, preferred_skill="hyperframes-video")
-    assert [skill.name for skill in matched] == ["hyperframes-video", "hyperframes-video-director"]
-    video_catalog.loaded_skills["hyperframes-video"].metadata = {"user_visible": False}
+@pytest.mark.parametrize("query", [
+    "做一段 3D 动画",
+    "把这份 PPT 转成 3D 动画",
+    "根据脚本制作三维动画",
+])
+def test_animation_does_not_insert_an_unmatched_video_plugin(video_catalog, query):
+    # Only the user Skill in this catalog lists animation as a keyword.
     selector = SkillSelector(video_catalog)
     assert "workflow_role" not in selector.render_catalog(query, refresh=False)
     assert selector.matched_skill_names == ("custom-movie",)
+
+
+def test_animation_keeps_the_more_relevant_user_skill_first(video_catalog):
+    plugin = video_catalog.loaded_skills["hyperframes-video"]
+    plugin.keywords = ["动画"]
+    video_catalog.loaded_skills["custom-movie"].keywords = ["3D", "动画"]
+    query = "做一段 3D 动画"
+    selector = SkillSelector(video_catalog)
+    assert "workflow_role" not in selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == ("custom-movie", "hyperframes-video", "hyperframes-video-director")
+
+    plugin.metadata = {"user_visible": False}
+    selector = SkillSelector(video_catalog)
+    selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == ("custom-movie",)
+
+
+def test_animation_does_not_displace_stronger_matches_in_a_full_catalog(video_catalog):
+    video_catalog.loaded_skills["hyperframes-video"].keywords = ["动画"]
+    for i in range(16):
+        name = f"animation-{i:02d}"
+        video_catalog.loaded_skills[name] = Skill(
+            name=name, description="动画", keywords=["3D", "动画"], content="", source="user",
+        )
+    selector = SkillSelector(video_catalog)
+    selector.render_catalog("做一段 3D 动画", refresh=False)
+    assert selector.matched_skill_names == tuple(f"animation-{i:02d}" for i in range(16))
