@@ -11,19 +11,6 @@ from dataclasses import dataclass
 from typing import Any
 
 
-def goal_autopilot_budget_exhausted(
-    *,
-    continuations: int,
-    started_at: float,
-    now: float,
-    max_turns: int,
-    max_seconds: float,
-) -> bool:
-    """Return whether the continuation count or elapsed-time budget is spent."""
-
-    return continuations >= max_turns or now - started_at >= max_seconds
-
-
 def record_goal_autopilot_progress(
     *,
     before_signature: Any,
@@ -54,26 +41,16 @@ class GoalAutopilotController:
     generic stop conditions in one place, avoiding drift in their loops.
     """
 
-    started_at: float
     max_turns: int
-    max_seconds: float
     no_progress_limit: int
     continuations: int = 0
     budget_exhausted: bool = False
     no_progress_turns: int = 0
     no_progress_exhausted: bool = False
 
-    def budget_exhausted_at(self, now: float) -> bool:
-        exhausted = goal_autopilot_budget_exhausted(
-            continuations=self.continuations,
-            started_at=self.started_at,
-            now=now,
-            max_turns=self.max_turns,
-            max_seconds=self.max_seconds,
-        )
-        if exhausted:
-            self.budget_exhausted = True
-        return exhausted
+    def check_turn_limit(self) -> bool:
+        self.budget_exhausted = self.continuations >= self.max_turns
+        return self.budget_exhausted
 
     def begin_continuation(self) -> int:
         """Advance the continuation count after the budget gate succeeds."""
@@ -95,6 +72,5 @@ class GoalAutopilotController:
 
 __all__ = [
     "GoalAutopilotController",
-    "goal_autopilot_budget_exhausted",
     "record_goal_autopilot_progress",
 ]

@@ -15,6 +15,14 @@ from box_agent.events import (
 )
 
 
+def test_unbounded_step_has_no_total(capsys) -> None:
+    renderer = CliRenderer()
+    renderer.render(StepStart(step=301, max_steps=None))
+    output = capsys.readouterr().out
+    assert "Step 301" in output
+    assert "Step 301/" not in output
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_step_limit_does_not_repeat_rendered_summary(capsys, streaming) -> None:
     renderer = CliRenderer()

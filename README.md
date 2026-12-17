@@ -305,7 +305,6 @@ api_key: "your-api-key"
 api_base: "https://api.anthropic.com"
 model: "claude-sonnet-4-20250514"
 provider: "anthropic" # "anthropic" or "openai"
-max_steps: 300
 max_parallel_tools: 8
 # parallel_tool_timeout_seconds: 1800 # Override the per-step parallel tool batch timeout
 provider_stale_seconds: 300
@@ -313,9 +312,11 @@ sub_agent_token_limit: 50000
 sub_agent_batch_synthesis_timeout_seconds: 600 # 0 disables the extra batch synthesis cap
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
-goal_autopilot_max_seconds: 14400
 goal_autopilot_no_progress_turns: 2
 ```
+
+Main turns have no total step or tool-call limit. Per-tool limits, individual
+request timeouts and sub-agent budgets still apply.
 
 Tool limits are omitted by default so runtime upgrades can supply updated
 defaults from `box_agent/config.py`. Add only deliberate overrides under
@@ -325,11 +326,9 @@ defaults from `box_agent/config.py`. Add only deliberate overrides under
 ```bash
 box-agent config                    # show current config summary
 box-agent config --get model        # print one config value
-box-agent config --set max_steps 300
+box-agent config --set max_parallel_tools 8
 box-agent config --set goal_autopilot_max_turns 5
-box-agent config --set tool_limits.external_skill.max_tool_calls 160
-box-agent config --set tool_limits.external_skill.max_delegated_tool_calls 512
-box-agent config --set tool_limits.completion.deadline_seconds 1800
+box-agent config --set tool_limits.general.max_delegated_tool_calls 512
 box-agent config --set tools.bash_default_timeout_seconds 300
 box-agent config --json             # machine-readable config summary
 box-agent config --edit             # open in editor
@@ -489,7 +488,7 @@ Operators can override the defaults with `BOX_AGENT_SESSION_TRACE_RETENTION_DAYS
 
 Use `/goal <objective>` or `--goal "<objective>"` to keep a durable workspace objective attached to later turns. The CLI persists it under `~/.box-agent/goals/`; later turns include that goal until you run `/goal pause`, `/goal resume`, `/goal block <reason>`, `/goal complete <evidence>`, or `/goal clear`. Scripted runs can manage it with `box-agent goal ...`.
 
-In non-interactive `--task` mode and ACP sessions, active goals also use bounded autopilot: when a turn ends naturally but the goal is still `active`, Box-Agent automatically continues in the same session until the model marks the goal `complete`, marks it `blocked`, the user cancels, `goal_autopilot_max_turns` / `goal_autopilot_max_seconds` is reached, or `goal_autopilot_no_progress_turns` consecutive automatic continuations make no recorded goal progress. Use `--no-goal-autopilot` for one CLI run, or set `goal_autopilot_enabled: false` in config.
+In non-interactive `--task` mode and ACP sessions, active goals also use autopilot without a time limit. When a turn ends naturally but the goal is still `active`, Box-Agent automatically continues in the same session until the model marks the goal `complete`, marks it `blocked`, the user cancels, `goal_autopilot_max_turns` is reached, or `goal_autopilot_no_progress_turns` consecutive automatic continuations make no recorded goal progress. Use `--no-goal-autopilot` for one CLI run, or set `goal_autopilot_enabled: false` in config.
 
 ## ACP & Editor Integration
 

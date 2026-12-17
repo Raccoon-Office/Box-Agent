@@ -22,7 +22,6 @@ from box_agent.core import (
     text_is_short_non_task_reply,
     text_requests_plan_start,
 )
-from box_agent.core import FINAL_SUMMARY_TOOL_CALL_THRESHOLD as _FS_THRESHOLD
 from box_agent.injections import InjectionManager
 from box_agent.loop_guards import repeated_stream_pattern
 from box_agent.runtime import run_agent_loop
@@ -3537,45 +3536,24 @@ async def test_empty_step_summary_is_not_saved_and_closes_its_step(content, thin
 
 
 @pytest.mark.asyncio
-async def test_tool_heavy_turn_injects_hidden_final_summary_guidance():
-    """After many visible tools, the runtime nudges the model to end with a conclusion."""
-    llm = MockLLM(
-        [
-            LLMResponse(
-                content="",
-                tool_calls=_echo_tool_calls(_FS_THRESHOLD + 1),
-                finish_reason="tool",
-            ),
-            LLMResponse(content="结论：已完成。", finish_reason="stop"),
-        ]
-    )
+async def test_unbounded_turn_executes_tools_past_300_steps_without_wrapup():
+    tool = CountingEchoTool()
+    llm = MockLLM([
+        *(LLMResponse(content="", tool_calls=[call], finish_reason="tool")
+          for call in _echo_tool_calls(301)),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
 
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=_msgs(),
-            tools={"echo": EchoTool()},
-            max_steps=5,
-        )
-    )
+    events = await collect(run_agent_loop(llm=llm, messages=_msgs(), tools={"echo": tool}))
 
-    injected = [e for e in events if isinstance(e, InjectedMessageEvent)]
-    assert any(
-        not e.user_visible
-        and "many visible tool calls" in e.content
-        and "final user-visible response must be a concise conclusion" in e.content
-        for e in injected
-    )
+    assert tool.calls == 301
+    starts = [e for e in events if isinstance(e, StepStart)]
+    assert [e.step for e in starts] == list(range(1, 303))
+    assert all(e.max_steps is None for e in starts)
+    assert not any(isinstance(e, InjectedMessageEvent) for e in events)
     done = [e for e in events if isinstance(e, DoneEvent)]
-    assert done[-1].final_content == "结论：已完成。"
-
-
-
-
-
-
-
-
+    assert [e.stop_reason for e in done] == [StopReason.END_TURN]
+    assert done[0].final_content == "done"
 
 
 @pytest.mark.asyncio
@@ -3585,7 +3563,7 @@ async def test_at_threshold_does_not_inject_final_summary_guidance():
         [
             LLMResponse(
                 content="",
-                tool_calls=_echo_tool_calls(_FS_THRESHOLD),
+                tool_calls=_echo_tool_calls(300),
                 finish_reason="tool",
             ),
             LLMResponse(content="done", finish_reason="stop"),
@@ -3614,7 +3592,7 @@ async def test_tool_heavy_empty_final_answer_retries_for_conclusion():
         [
             LLMResponse(
                 content="",
-                tool_calls=_echo_tool_calls(_FS_THRESHOLD + 1),
+                tool_calls=_echo_tool_calls(301),
                 finish_reason="tool",
             ),
             LLMResponse(content="", finish_reason="stop"),
@@ -3632,7 +3610,7 @@ async def test_tool_heavy_empty_final_answer_retries_for_conclusion():
     )
 
     injected = [e for e in events if isinstance(e, InjectedMessageEvent)]
-    assert any("many visible tool calls" in e.content for e in injected)
+    assert not any("many visible tool calls" in e.content for e in injected)
     assert any("produced no visible final answer" in e.content for e in injected)
     done = [e for e in events if isinstance(e, DoneEvent)]
     assert done[-1].final_content == "最终结论：文件已处理。"
@@ -3866,10 +3844,8 @@ async def test_empty_final_answer_on_last_step_returns_error():
 
 
 @pytest.mark.asyncio
-async def test_setup_tools_do_not_count_toward_final_summary_threshold():
-    """Setup/bookkeeping tools (skills, plan, todos, memory) must not trip the
-    wrap-up nudge — even far beyond the threshold they are not 'process log' work."""
-    n = _FS_THRESHOLD + 10
+async def test_setup_tools_do_not_trigger_wrapup():
+    n = 310
     llm = MockLLM(
         [
             LLMResponse(
@@ -3897,11 +3873,9 @@ async def test_setup_tools_do_not_count_toward_final_summary_threshold():
 
 
 @pytest.mark.asyncio
-async def test_substantive_calls_still_count_when_mixed_with_setup_tools():
-    """Excluded setup tools don't count, but substantive tools beyond the
-    threshold still trigger the wrap-up nudge."""
+async def test_mixed_tool_calls_do_not_trigger_wrapup():
     setup = _named_tool_calls("get_skill", 8)
-    substantive = _echo_tool_calls(_FS_THRESHOLD + 1)
+    substantive = _echo_tool_calls(301)
     # Re-id substantive calls to avoid collisions with any other ids.
     mixed = setup + substantive
     llm = MockLLM(
@@ -3921,7 +3895,7 @@ async def test_substantive_calls_still_count_when_mixed_with_setup_tools():
     )
 
     injected = [e for e in events if isinstance(e, InjectedMessageEvent)]
-    assert any("many visible tool calls" in e.content for e in injected)
+    assert not any("many visible tool calls" in e.content for e in injected)
     done = [e for e in events if isinstance(e, DoneEvent)]
     assert done[-1].final_content == "结论：完成。"
 

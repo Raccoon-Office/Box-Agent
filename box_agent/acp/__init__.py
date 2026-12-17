@@ -5431,9 +5431,7 @@ class BoxACPAgent:
         )
         message_display = MessageDisplay()
         autopilot = GoalAutopilotController(
-            started_at=prompt_start,
             max_turns=state.config.agent.goal_autopilot_max_turns,
-            max_seconds=state.config.agent.goal_autopilot_max_seconds,
             no_progress_limit=state.config.agent.goal_autopilot_no_progress_turns,
         )
         try:
@@ -5480,7 +5478,7 @@ class BoxACPAgent:
                         and state.pending_plan_approval is None
                         and should_continue_goal_autopilot(state.agent, stop_reason)
                     ):
-                        if autopilot.budget_exhausted_at(perf_counter()):
+                        if autopilot.check_turn_limit():
                             break
                         if state.cancelled or state.agent.goal is None:
                             break

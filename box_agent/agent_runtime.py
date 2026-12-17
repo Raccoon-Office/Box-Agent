@@ -85,7 +85,7 @@ def build_agent(
     llm_client: Any,
     system_prompt: str,
     tools: list[Any],
-    max_steps: int,
+    max_steps: int | None,
     tool_limits: Any | None,
     workspace_dir: str,
     token_limit: int,

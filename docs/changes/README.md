@@ -6,6 +6,20 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-17 — Main turn limits
+
+- CLI and desktop main turns no longer wrap up or stop at 300 steps or
+  300 direct calls. Goal continuation retains its count and progress checks
+  without the four-hour cutoff. Child budgets and operation timeouts remain.
+- Existing YAML keys `max_steps`, `goal_autopilot_max_seconds`,
+  `tool_limits.general.max_tool_calls` and `tool_limits.general.final_summary_after_calls`
+  are ignored. No file rewrite is required. SDK consumers of `StepStart` and
+  hooks must allow `max_steps=None`. Explicit SDK limits still work.
+- Verify with `tests/test_core.py`, `tests/test_cli_config.py` and the ACP Goal
+  tests. The desktop host separately owns the three-hour cancellation and
+  ten-minute warning. Update both components together. Rolling either back
+  restores its own limits. Source tests do not establish packaged behavior.
+
 ## 2026-12-15 — Recoverable write_file chunk conflicts
 
 - A conflicting retry of an accepted, uncommitted chunk fails with
@@ -528,6 +542,7 @@ decision, read those entries together.
 | Native CLI session traces | `box_agent/cli.py`, `box_agent/session_trace.py`, `SessionTraceWriter`, `BOX_AGENT_SESSION_TRACE_ENABLED` | CLI creates best-effort v1 traces by default, with one file per invocation and one scope per user turn; Session Log remains the only durable recovery source. Existing opt-out, redaction and retention apply. | Adds native CLI production of traces; read together with the existing viewer and Session Log contracts, not as a replacement for them. | [2026-09-08 native CLI tracing](#2026-09-08--native-cli-session-tracing) |
 | Agent Trace diagnostics | `box_agent/trace_viewer/`, `box-agent trace-viewer`, `box-agent-session-trace/v1` | The packaged viewer is a read-only v1 trace consumer; static access stays browser-local and the optional directory service is loopback-only, authority-validated, explicit-path, and size-bounded. Flat ledgers stay top-level; comparison roots add exactly one `source / trace` level with input-first, filename-assisted grouping. | The 2026-09-04 comparison extension preserves the original writer, Core, provider, ACP, and flat-ledger contracts. | [2026-09-04 multi-source comparison](#2026-09-04--input-matched-multi-source-agent-trace-comparison), [2026-08-20 trace viewer](#2026-08-20--local-agent-trace-diagnostics) |
 | Model routing and controlled presentations | `box_agent/llm/model_routing.py`, PPTX Skill, Session Log, controlled PPTX | Automatic child-model routing keeps its host allowlist. Presentation progress, validation, and recovery instructions belong to the Skill instead of an internal runtime state machine. | PR #100 supersedes the presentation-lifecycle portion of PR #30; model-routing constraints remain in force. | [PR #100](#2026-09-02--session-log-only-recovery-pr-100), [PR #30](#2026-08-14--runtime-routing-and-presentation-reliability-pr-30) |
+| Main turns and Goal | `kernel/loop.py`, `goal_runtime.py`, `config.py` | Remove aggregate main limits and timed Goal stops. Keep explicit SDK and child budgets. | Supersedes the former main-turn defaults. | [Main turn limits](#2026-12-17--main-turn-limits) |
 | Configurable operational limits | `box_agent/config.py`, `box_agent/core.py` (`provider_stale_seconds`), `image_generation_tool.py` (`max_dimension`), `setup.py` (`generate_image` gating), `openai_client.py` (SenseNova prefixes) | Hardcoded stale/image/thinking limits become config/env with unchanged defaults; generic image endpoints clamp oversized sizes and unconfigured `generate_image` is not registered. | Pending; defaults unchanged except the generic image clamp and `generate_image` gating. | [2026-08-21 configurable limits](#2026-08-21--configurable-runtime-operational-limits) |
 
 For research execution, Todo/progress behavior, browser routing, or contributor

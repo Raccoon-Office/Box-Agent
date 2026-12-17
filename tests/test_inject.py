@@ -175,9 +175,7 @@ async def test_budget_feedback_reaches_model_as_runtime_at_existing_threshold(
     msgs = _msgs()
     events = await collect(run_agent_loop(
         llm=CapturingLLM(), messages=msgs, tools={"echo": EchoTool()}, max_steps=max_steps,
-        tool_limits=ToolLimitsConfig(general={
-            "wrapup_remaining_steps": reserve, "final_summary_after_calls": 512,
-        }),
+        tool_limits=ToolLimitsConfig(general={"wrapup_remaining_steps": reserve}),
     ))
     nudges = [event for event in events if isinstance(event, InjectedMessageEvent)
               and "步数预算即将用尽" in event.content]

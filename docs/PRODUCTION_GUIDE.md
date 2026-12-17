@@ -294,7 +294,6 @@ Set runtime-level limits in `~/.box-agent/config/config.yaml` as well as
 container limits:
 
 ```yaml
-max_steps: 300
 max_parallel_tools: 8
 parallel_tool_timeout_seconds: 1800
 provider_stale_seconds: 300
@@ -302,8 +301,14 @@ sub_agent_token_limit: null
 sub_agent_batch_synthesis_timeout_seconds: 600
 ```
 
-These limits control different operations: `max_steps` bounds top-level model
-iterations, `max_parallel_tools` caps `parallel_safe` calls in one step,
+CLI and desktop main turns have no total step or direct tool-call limit.
+Goal continuation checks its turn count and recorded progress without a time limit.
+Old YAML values for `max_steps`, `goal_autopilot_max_seconds`,
+`tool_limits.general.max_tool_calls` and `tool_limits.general.final_summary_after_calls`
+are ignored. You can remove these keys. Deploy the updated desktop host with
+the runtime to remove the host's independent prompt deadline.
+
+`max_parallel_tools` caps `parallel_safe` calls in one step,
 `parallel_tool_timeout_seconds` caps one such parallel batch,
 `provider_stale_seconds` bounds how long a provider stream may remain silent,
 `sub_agent_token_limit` defaults to `null`, deriving each child's safe input
@@ -312,17 +317,12 @@ The batch synthesis setting caps only the tool-free request inferred from `files
 Setting the last value to `0` disables that extra cap, not the provider timeout.
 The inferred batch path also enforces file/count/content limits; see
 [Sub-agent Delegation](SUB_AGENT_DELEGATION.md).
-When the shared loop exhausts `max_steps`, it makes at most one additional
-request with a wrap-up instruction to summarize existing results and remaining gaps.
-The tool list is preserved; further tool calls receive budget errors through the
-existing execution gate, without running the tools. For example,
-`max_steps: 1` allows one work iteration followed by one summary request if needed.
-The summary is streamed and saved, but the stop reason remains `max_steps`
-(`max_turn_requests` in ACP); this does not certify task completion. This also
-applies to children using the general loop. Cancellation and provider failures
-retain their existing handling. An empty summary falls back to the original step-limit
-notice with `max_steps`, without more requests. The CLI prints a short limit notice
-after an already displayed summary instead of repeating its content.
+
+Sub-agents and SDK runs with an explicit step limit can make one final summary
+request after exhausting their steps. Additional tool calls receive budget
+errors. The summary is streamed and saved. An empty summary falls back to the
+step-limit notice. In either case, the stop reason remains `max_steps`
+(`max_turn_requests` in ACP).
 
 Like Claude Code / Codex, a reply without tool calls ends the turn; no extra model
 request asks whether the answer stopped early. The former completion check

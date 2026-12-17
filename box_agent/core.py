@@ -92,7 +92,6 @@ from .kernel.loop import (
     _signed_web_image_url_map,
     ActiveSkillActivator,
     CancelChecker,
-    FINAL_SUMMARY_TOOL_CALL_THRESHOLD,
     LLM_ACTIVITY_INTERVAL_SECONDS,
     LLM_PROVIDER_STALE_SECONDS,
     MAX_PROVIDER_STALE_RECOVERIES,
@@ -124,7 +123,6 @@ from .kernel.loop import (
     _plan_start_payload,
     _should_emit_plan_start,
     empty_final_answer_retry_text,
-    final_summary_wrapup_text,
 )
 from .kernel.permission_gateway import (
     MAX_TOOL_PERMISSION_RETRIES,
@@ -294,7 +292,7 @@ async def run_agent_loop(
     summary_llm: Any | None = None,
     messages: list[Message],
     tools: dict[str, Tool],
-    max_steps: int = _DEFAULT_AGENT_CONFIG.max_steps,
+    max_steps: int | None = _DEFAULT_AGENT_CONFIG.max_steps,
     tool_limits: ToolLimitsConfig | None = None,
     max_tool_calls: int | None = None,
     max_delegated_tool_calls: int | None = None,

@@ -256,20 +256,20 @@ api_key: "your-api-key"
 api_base: "https://api.anthropic.com"
 model: "claude-sonnet-4-20250514"
 provider: "anthropic" # "anthropic" 或 "openai"
-max_steps: 200
 max_parallel_tools: 8
 # parallel_tool_timeout_seconds: 1800 # 单步并行工具批次超时，单位为秒
 sub_agent_batch_synthesis_timeout_seconds: 300 # 设为 0 可关闭额外综合超时
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
-goal_autopilot_max_seconds: 14400
 goal_autopilot_no_progress_turns: 2
 ```
+
+主 Agent 不限制每轮的总步数和工具调用总数。单个工具的使用限制、单次请求超时和子 Agent 的执行限制仍然有效。
 
 ```bash
 box-agent config                    # 查看当前配置摘要
 box-agent config --get model        # 打印单个配置值
-box-agent config --set max_steps 300
+box-agent config --set max_parallel_tools 8
 box-agent config --set goal_autopilot_max_turns 5
 box-agent config --json             # 机器可读配置摘要
 box-agent config --edit             # 用编辑器打开配置
@@ -335,7 +335,7 @@ uv run python -m box_agent.trace_viewer.server --port 8766
 
 使用 `/goal <目标>` 或 `--goal "<目标>"` 可以给当前工作区设置持久目标。CLI 会把目标保存到 `~/.box-agent/goals/`，后续 turn 会自动带上；可用 `/goal pause`、`/goal resume`、`/goal block <原因>`、`/goal complete <证据>`、`/goal clear` 管理，也可以用 `box-agent goal ...` 做脚本化管理。
 
-在非交互 `--task` 模式和 ACP 会话里，active goal 会启用有边界的自动续跑：如果一轮自然结束但 goal 仍是 `active`，Box-Agent 会在同一个 session 内自动继续，直到模型把 goal 标记为 `complete`、标记为 `blocked`、用户取消，达到 `goal_autopilot_max_turns` / `goal_autopilot_max_seconds`，或连续 `goal_autopilot_no_progress_turns` 个自动续跑轮次没有记录到 goal 进展。单次 CLI 运行可用 `--no-goal-autopilot` 关闭，也可以在配置中设置 `goal_autopilot_enabled: false`。
+在命令行 `--task` 模式和 ACP 会话中，如果一轮自然结束时 Goal 仍处于 `active` 状态，Box-Agent 会在同一会话中自动继续。续跑不受累计时长限制。Goal 完成、受阻、用户取消、达到续跑次数上限（`goal_autopilot_max_turns`）或连续多轮未记录到进展（`goal_autopilot_no_progress_turns`）时，自动续跑停止。单次运行可用 `--no-goal-autopilot` 关闭续跑，也可以在配置中设置 `goal_autopilot_enabled: false`。
 
 ## ACP 与编辑器集成
 
