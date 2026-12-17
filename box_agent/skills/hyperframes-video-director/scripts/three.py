@@ -170,7 +170,8 @@ def check_states(page,review,setup):
         report=dict(status='repair',mode='preflight',stateFramesChecked=checked,
                     fps=film['fps'],sampleFrames=sorted(confirmed),findings=findings)
         path=review.out/'review.json'
-        path.write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding='utf-8')
+        from verify import write_review
+        write_review(path,report,{'scene_preflight':False})
         for item in findings[:10]:
             print('error',item['reason'],item['spans'][:5])
         raise SystemExit(f'Preflight failed before encoding. Inspect {path} and frame-*.jpg.')

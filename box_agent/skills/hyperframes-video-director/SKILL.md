@@ -10,7 +10,7 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 
 ## 按镜头选方法
 
-每镜先定焦点和要看清的细节，再选拍法。过程或交互是重点时，让观众看清谁带动谁、怎样变化、留下什么结果。取材时保留能独立动作的部件。运镜、字幕和粒子不能代替主体动作。短提示也按此制作，按需读资料。
+先按需求做最关键的一镜，仅读所选方法的资料。每镜先定焦点和要看清的细节。让观众看清谁带动谁、怎样变化、留下什么结果。保留能独立动作的部件。运镜、字幕和粒子不能代替主体动作。短提示也按此制作。
 
 | 需求 | 制作与导出 |
 | --- | --- |
@@ -23,7 +23,7 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 | 网页、实操演示 | 录制原页面和操作，保留原动画，见 `references/recording.md`。 |
 | 明确要求相册、幻灯片或逐页图文 | 见 `references/slides.md`。动效用 `assets/slides.js`，静图按时切换。 |
 
-3D 动画先做低成本预览。选最关键的动作，Three.js 用 preview 抽帧，Blender 先试一小段。用 inspect_images 对照动作前、中、后，确认主体动作、镜头、遮挡和光照，修好问题再按交付规格正式渲染。长渲染优先放后台，按进度推进其他独立工作。
+先做低成本预览。二维抽关键帧，剪辑看切点两侧，3D 用 Three.js preview 或 Blender 小样。确认主体动作、镜头、遮挡和光照再正式渲染。长渲染放后台，先做其他独立工作。
 
 生图计费由宿主确认。不可用时说明并选现有素材或绘制。通常 1080p、30 帧，画幅和时长按平台与内容定。
 
@@ -70,8 +70,8 @@ async ({canvas,images,event,contact}) => {
 
 ## 看图与交付
 
-渲染后用 inspect_images 看成片抽帧或拼图，同看全景和 DETAIL 局部。按播放尺寸看焦点，对齐同一动作前、中、后的主体和参照物，检查接触点、遮挡和切点衔接。整图推拉和装饰动效不能代替主体动作。缺局部用 --focus 和 --from-preview 复用原帧。read_video 也会抽帧，只在有未覆盖的片段或语音任务时补用。
+预览和成片都用 inspect_images 同看全景与 DETAIL 局部。按播放尺寸对齐同一动作前、中、后的主体和参照物，检查部件连接、接触点、遮挡和切点衔接。整图推拉和装饰动效不能代替主体动作。缺局部用 --focus 和 --from-preview 复用原帧。read_video 只在抽帧未覆盖所需片段或有语音任务时补用。
 
-- 首次导出按连续动作加 `--expect-motion 起秒 止秒`，避开切点和停顿。整片静止可用 `--allow-still`。查退出状态、issues、warnings 和成片拼图。motion 只测帧差，另核对切点衔接、文字和读数与画面是否一致。
-- 试听关键动作的声音，未试听要说明。只补查疑点和缺项，见 `references/finish.md`。只换声音用 `--reuse-video 原片.mp4`，动作时刻改变需重绘。
+- 首次导出按连续动作加 `--expect-motion 起秒 止秒`，避开切点和停顿。整片静止可用 `--allow-still`。查退出状态、issues、warnings。按 verification 修复 failed，复用通过项，补查 needs_review 和缺项。motion 只测帧差。
+- 看成片拼图，核对切点、文字、读数。试听关键动作，未听要说明。只换声音用 `--reuse-video 原片.mp4`，动作时刻改变需重绘。见 `references/finish.md`。
 - 交付工程附源码、素材和重建命令。独立绘制用 `"$BOX_AGENT_PYTHON" "scripts/package.py" film --scene scene.json --out source.zip`，时间线省去 --scene。其他素材见 `references/package.md`。

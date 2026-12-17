@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import asdict
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -551,11 +552,15 @@ class ValidateTableTool(ReadTool):
                         gate.original_receipts.setdefault(source, receipt)
                     gate.sources[source] = receipt.source_sha256
             summary = json.dumps(payload, ensure_ascii=False)
-            return ToolResult(
+            result = ToolResult(
                 success=receipt.complete, content=summary, raw_output=payload,
                 # Failed tool history uses error rather than content. Keep the
                 # bounded diagnostics visible there as well as in host payloads.
                 error=None if receipt.complete else "TABLE_VALIDATION_INCOMPLETE: " + summary,
             )
+            if receipt.valid and not dry_run:
+                # Includes the actual source and schema digests, purpose and file role.
+                result._inspection_keys = (sha256(summary.encode("utf-8", "surrogatepass")).digest(),)
+            return result
         except (OSError, ValueError, LookupError) as exc:
             return ToolResult(success=False, error=f"TABLE_VALIDATION_FAILED: {exc}")

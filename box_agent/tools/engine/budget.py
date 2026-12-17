@@ -114,8 +114,9 @@ class ToolBudgetState:
     deliverable_repair_rounds: dict[str, int] = field(default_factory=dict)
     deliverable_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
     script_revisions: dict[str, int] = field(default_factory=dict)
-    last_previews: frozenset[str] = frozenset()
+    last_previews: frozenset[str | bytes] = frozenset()
     preview_rounds: int = 0
+    _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
     publication_drafts: PublicationDrafts = field(default_factory=PublicationDrafts)
@@ -265,11 +266,14 @@ class ToolBudgetState:
                 unseen.append(msg)
         if not unseen:
             return
-        if self._failed_operations and any(
+        if any(
             getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
             for msg in unseen
         ):
             self._failed_operations.clear()
+            self._inspections.clear()
+            self.last_previews = frozenset()
+            self.preview_rounds = 0
         for norm_path in extract_user_referenced_image_paths(
             unseen, workspace_dir=workspace_dir
         ):
@@ -460,6 +464,23 @@ class ToolBudgetState:
                     )
                 )
 
+    def _observe_inspection(self, tool: str, keys: tuple[bytes, ...]) -> None:
+        """One reminder per identical observation, even across intervening work.
+
+        Never cache a tool response, skip an invocation or satisfy a required check.
+        """
+        identity = (tool, keys)
+        if identity not in self._inspections:
+            if len(self._inspections) >= 32:
+                self._inspections.pop(next(iter(self._inspections)))
+            self._inspections[identity] = False
+        elif not self._inspections[identity]:
+            self._inspections[identity] = True
+            self.pending_deliverable_guidance.append(
+                "本轮已用相同内容做过同一项检查。可复用已确认的结论，优先核对改动、疑点和缺项。"
+                "读到材料不代表验收通过。"
+            )
+
     def observe_completed_call(
         self,
         tool_name: str,
@@ -473,6 +494,9 @@ class ToolBudgetState:
         self._ensure_workspace_baseline(workspace_dir)
         self.publication_drafts.observe(tool_name, arguments, result)
         self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
+        keys = getattr(result, "_inspection_keys", ())
+        if keys and result.success:
+            self._observe_inspection(tool_name, keys)
         domain, outcome = extract_blocked_external_domain(
             tool_name, arguments, result
         )
@@ -554,8 +578,12 @@ class ToolBudgetState:
             if non_input_paths:
                 # A renderer may create a new export on every pass, reusing only
                 # the previews. Their repetition is not proof of a verified file.
-                if self.preview_rounds <= DELIVERABLE_REPAIR_ROUND_LIMIT:
-                    previews = frozenset(non_input_paths)
+                # Fixed reference images must not count toward a majority of repeated outputs.
+                # For a mixed set we can still recognize an exact repeat of the whole request.
+                if self.preview_rounds <= DELIVERABLE_REPAIR_ROUND_LIMIT and (
+                    not keys or len(keys) == len(non_input_paths)
+                ):
+                    previews = frozenset(keys or non_input_paths)
                     # Require the same core set across rounds. One shared reference
                     # or a rolling sequence of different scenes is not a repeat.
                     shared = previews & self.last_previews
@@ -564,7 +592,9 @@ class ToolBudgetState:
                     )
                     self.preview_rounds = self.preview_rounds + 1 if repeated else 1
                     self.last_previews = shared if repeated else previews
-                    if self.preview_rounds > DELIVERABLE_REPAIR_ROUND_LIMIT:
+                    if self.preview_rounds > DELIVERABLE_REPAIR_ROUND_LIMIT and not (
+                        keys and self._inspections.get((tool_name, keys))
+                    ):
                         self.pending_deliverable_guidance.append(
                             "已反复查看同一组预览。请对比实际变化，避免重复执行相同检查。"
                             "修正已确认的问题后，针对指定位置的最终文件复验。"
