@@ -167,7 +167,7 @@ class ObservationConsolidator:
                 if isinstance(outcome, BaseException):
                     raise outcome
             # Freeze all decisions before publishing any Skill, including when the
-            # same Skill has several body versions in this QA.
+            # same Skill has several versions in this QA.
             commits = {}
             for result in outcomes:
                 entry = commits.setdefault(result["skill"], {"skill": result["skill"], "fact_ids": [], "operations": []})

@@ -16,7 +16,7 @@ from box_agent.plugins.self_evolve import SelfEvolveConfig, create_runtime, run_
 from box_agent.plugins.self_evolve import __main__ as cli
 from box_agent.plugins.self_evolve.records import LocalRecords
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
-from box_agent.plugins.self_evolve.skill_documents import BEGIN, body_revision, render_document, source_parts
+from box_agent.plugins.self_evolve.skill_documents import BEGIN, render_document, skill_version, source_parts
 from tests.self_evolve_test_support import fact, observation
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from box_agent.session_context import HostBindings, SessionOptions
@@ -50,7 +50,7 @@ async def open_session(app, config, loader, llm, log=None):
 
 def seed_experience(runtime, skill):
     head, body = source_parts(skill.skill_path.read_text())
-    version = body_revision(body)
+    version = skill_version(skill)
     row = {**fact("seed", "demo", version=version), "status": "active"}
     published = observation("o", [row], "PUBLISHED")
     path = runtime.documents.path(skill, version)
@@ -84,7 +84,7 @@ async def test_qa_reads_the_selected_document_and_only_learns_when_requested(tmp
         if use_experience:
             assert "PUBLISHED" in read.content or (learn and "PENDING" in read.content)
         if learn:
-            assert read.raw_output["skill_reference"]["base_revision"] == body_revision("METHOD_BODY")
+            assert read.raw_output["skill_reference"]["base_revision"] == "_unversioned"
         await session.aclose()
         assert skill.skill_path.read_bytes() == original
         assert len(list(log.events_of_type("experience/subjects"))) == int(learn)

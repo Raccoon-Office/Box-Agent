@@ -12,7 +12,6 @@ from box_agent.events import DoneEvent, StopReason
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.plugins.self_evolve import create_runtime, run_qa
 from box_agent.plugins.self_evolve.extractor import learning_route
-from box_agent.plugins.self_evolve.skill_documents import body_revision
 from box_agent.schema import LLMProvider
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
@@ -27,6 +26,9 @@ async def chat(session, **settings):
 @pytest.mark.parametrize("pause", ["experience_extract", "experience_consolidate"])
 async def test_old_learning_cannot_repopulate_a_rolled_back_skill(tmp_path, monkeypatch, pause):
     loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    source = loader.get_skill("demo").skill_path
+    source.write_text(source.read_text().replace("name: demo", "name: demo\nversion: 1.0.0"))
+    loader.discover_skills()
     provider = LearningProvider()
     started, release = asyncio.Event(), asyncio.Event()
     generate = provider.generate
@@ -45,10 +47,10 @@ async def test_old_learning_cannot_repopulate_a_rolled_back_skill(tmp_path, monk
         skill = loader.get_skill("demo")
         original = skill.skill_path.read_text()
         tool = session.agent.tools["get_skill"]
-        skill.skill_path.write_text(original.replace("METHOD_BODY", "UPDATED_BODY"))
-        assert "UPDATED_BODY" in (await tool.execute("demo")).content
+        skill.skill_path.write_text(original.replace("1.0.0", "2.0.0"))
+        assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "2.0.0"
         skill.skill_path.write_text(original)
-        assert "METHOD_BODY" in (await tool.execute("demo")).content
+        assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "1.0.0"
         release.set()
         await asyncio.wait_for(rt.drain(), 3)
         doc = rt.records.load("demo")
@@ -106,7 +108,7 @@ async def test_standalone_sdk_releases_session_and_uses_a_separate_transport(tmp
     monkeypatch.setattr(LLMClient, "generate", generate)
     monkeypatch.setattr(LLMClient, "aclose", closed)
     session, runtime = await open_session(None, config_at(tmp_path), loader, SessionBoundLLM(llm))
-    path = runtime.documents.path(loader.get_skill("demo"), body_revision("METHOD_BODY"))
+    path = runtime.documents.path(loader.get_skill("demo"), "_unversioned")
     owner = weakref.ref(runtime)
     try:
         token = prompt.set("foreground")

@@ -14,12 +14,13 @@ from box_agent.plugins.self_evolve import create_runtime
 from box_agent.plugins.self_evolve.config import SelfEvolveConfig
 from box_agent.plugins.self_evolve.models import EvidenceRejected
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
-from box_agent.plugins.self_evolve.skill_documents import BEGIN, END, body_revision, render_document, source_parts
+from box_agent.plugins.self_evolve.skill_documents import BEGIN, END, render_document, source_parts
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.session_context import HostBindings, SessionContext, SessionOptions
 from box_agent.session_log import SessionLog
 from box_agent.skill_context import SkillReferenceContext, read_reference
 from box_agent.skill_runtime import SkillRuntime
+from box_agent.tools.skill_loader import SkillLoader
 from box_agent.tools.skill_tool import GetSkillTool
 from tests.test_agent_session import session_config
 from tests.test_compaction_resource_retention import read
@@ -99,7 +100,7 @@ async def test_closed_qa_publishes_local_document_read_by_native_tool_and_restor
         assert llm.learning == ["experience_extract", "experience_consolidate"]
         doc = json.loads(experience.records.path("demo").read_bytes())
         f, = doc["facts"].values()
-        version = body_revision(source_parts(source.read_text())[1])
+        version = "_unversioned"
         assert f["entities"] == ["demo", "revision:" + version]
         history, = doc["observations"].values()
         assert history[0]["fact_ids"] == [f["fact_id"]]
@@ -156,7 +157,7 @@ async def test_top10_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp
     await runtime.drain()
     try:
         skill = loader.get_skill("demo")
-        ver = body_revision("METHOD_BODY")
+        ver = "_unversioned"
         same_step = [fact(f"f{i}", "demo", qa="qa-a", step=2, version=ver) for i in range(3)]
         other = fact("other", "demo", qa="qa-b", step=2, version=ver)
         facts = [*same_step, other]
@@ -198,10 +199,11 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
     asset = origin.parent / "references" / "guide.md"
     asset.parent.mkdir()
     asset.write_text("GUIDE")
-    origin.write_text(origin.read_text() + "\n[guide](references/guide.md)\n\n## 操作经验\n\nAuthor note.\n")
+    origin.write_text(origin.read_text().replace("name: demo", "name: demo\nversion: 1.0.0")
+                      + "\n[guide](references/guide.md)\n\n## 操作经验\n\nAuthor note.\n")
     loader.maybe_reload()
     source_text = origin.read_text()
-    version = body_revision(source_parts(source_text)[1])
+    version = "1.0.0"
     config = config_at(tmp_path)
     host = HostBindings(llm_client=LearningProvider(), tools=[GetSkillTool(loader)],
                         skill_loader=loader, system_prompt="Read the skill.")
@@ -254,10 +256,15 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         assert selected[1].count("ALICE_ONLY") == 1
         monkeypatch.undo()
 
-        # A new method retires the previous Skill's records even after rollback.
+        # Only a declared version change retires the previous Skill's records.
         origin.write_text(source_text + "New method.\n")
+        edited = await reader.execute("demo")
+        assert "New method." in edited.content and "ALICE_ONLY" in edited.content
+        assert edited.raw_output["skill_reference"]["base_revision"] == version
+        origin.write_text(source_text.replace("1.0.0", "2.0.0") + "New method.\n")
         upgraded = await reader.execute("demo")
-        assert upgraded.raw_output["skill_reference"]["base_revision"] != version and "New method." in upgraded.content
+        assert upgraded.raw_output["skill_reference"]["base_revision"] == "2.0.0"
+        assert "New method." in upgraded.content
         assert "ALICE_ONLY" not in upgraded.content
         assert not experience.records.load("demo")["facts"]
         assert not experience.records.load("demo")["observations"]
@@ -272,12 +279,65 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         await app.aclose()
 
 
+async def test_unversioned_skill_keeps_experience_across_body_edits(tmp_path):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    app, loader = create_runtime(), loader_at(tmp_path / "skills")
+    try:
+        session, rt = await open_session(app, config_at(tmp_path, learn=False), loader, LearningProvider())
+        skill = loader.get_skill("demo")
+        copy = seed_experience(rt, skill)
+        skill.skill_path.write_text(skill.skill_path.read_text().replace("METHOD_BODY", "REVISED_BODY"))
+        result = await session.agent.tools["get_skill"].execute("demo")
+        assert "REVISED_BODY" in result.content and "PUBLISHED" in result.content
+        assert copy.exists()
+    finally:
+        await app.aclose()
+
+
+async def test_desktop_version_of_the_owning_package_controls_nested_skill(tmp_path):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    root = tmp_path / "skills"
+    source = root / "snapshot/office/child/SKILL.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("---\nname: demo\ndescription: example\nmetadata:\n  version: 1.0.0\n---\nBODY")
+    manifest = root / "_manifest.json"
+
+    def publish(version, other):
+        manifest.write_text(json.dumps({
+            "desktopManaged": True, "skills": [{"name": "demo", "path": "snapshot/office/child/SKILL.md"}],
+            "packages": [{"directory": "snapshot/other", "install": {"versionId": other}},
+                         {"directory": "snapshot/office", "install": {"versionId": version}}],
+        }))
+
+    publish("v1", "other")
+    loader, app = SkillLoader(sources=[(root, "builtin")]), create_runtime()
+    loader.discover_skills()
+    try:
+        session, rt = await open_session(app, config_at(tmp_path, learn=False), loader, LearningProvider())
+        copy = seed_experience(rt, loader.get_skill("demo"))
+        tool = session.agent.tools["get_skill"]
+        publish("v1", "other-v2")
+        same = await tool.execute("demo")
+        assert "PUBLISHED" in same.content and same.raw_output["skill_reference"]["base_revision"] == "v1"
+        publish("v2", "other-v2")
+        changed = await tool.execute("demo")
+        assert "PUBLISHED" not in changed.content and changed.raw_output["skill_reference"]["base_revision"] == "v2"
+        assert not copy.exists()
+    finally:
+        await app.aclose()
+
+
 @pytest.mark.parametrize("learn,use", [(True, False), (False, True), (True, True)])
 async def test_version_change_clears_only_that_skill_even_after_rollback(tmp_path, learn, use):
     from tests.test_self_evolve_qa_switches import open_session, seed_experience
     from box_agent.plugins.self_evolve.records import LocalRecords
 
     app, loader = create_runtime(), loader_at(tmp_path / "skills")
+    marker = loader.get_skill("demo").skill_path.parent / ".skill-installation.json"
+    marker.write_text(json.dumps({"source": "hub", "schemaVersion": 1, "versionId": "release-a"}))
+    loader.discover_skills()
     original = loader.get_skill("demo")
     source = original.skill_path
     old_text = source.read_text()
@@ -290,15 +350,20 @@ async def test_version_change_clears_only_that_skill_even_after_rollback(tmp_pat
         records.save(other)
         tool = session.agent.tools["get_skill"]
         assert ("PUBLISHED" in (await tool.execute("demo")).content) == use
-        source.write_text(old_text.replace("description: example", "description: updated"))
-        assert ("PUBLISHED" in (await tool.execute("demo")).content) == use
+        source.write_text(old_text.replace("METHOD_BODY", "EDITED").replace("name: demo", "name: demo\nversion: 9"))
+        same = await tool.execute("demo")
+        assert "EDITED" in same.content and ("PUBLISHED" in same.content) == use
+        assert same.raw_output["skill_reference"]["base_revision"] == "release-a"
         assert "seed" in records.load("demo")["facts"]
-        source.write_text(old_text.replace("METHOD_BODY", "VERSION_TWO"))
-        assert "VERSION_TWO" in (await tool.execute("demo")).content
+        marker.write_text(json.dumps({"source": "hub", "schemaVersion": 1, "versionId": "release-b"}))
+        upgraded = await tool.execute("demo")
+        assert upgraded.raw_output["skill_reference"]["base_revision"] == "release-b"
+        assert "EDITED" in upgraded.content and "PUBLISHED" not in upgraded.content
         assert not old_copy.exists()
         assert not records.load("demo")["observations"] and not records.load("demo")["facts"]
         assert records.load("other") == other
         await session.aclose()
+        marker.write_text(json.dumps({"source": "hub", "schemaVersion": 1, "versionId": "release-a"}))
         source.write_text(old_text)
         session, rt = await open_session(app, cfg, loader, LearningProvider())
         result = await session.agent.tools["get_skill"].execute("demo")
@@ -319,7 +384,7 @@ async def test_correction_retains_history_and_shared_evidence_across_installatio
     await rt.start(LearningProvider())
     try:
         await rt.drain()
-        ver = body_revision("METHOD_BODY")
+        ver = "_unversioned"
         f = fact("target", "demo", version=ver)
         keep = fact("other", "demo", version=ver, qa=other_qa, step=2)
         ops = [{"record": observation("withdraw", [f], "EARLIER"), "reason": "first", "expected_revision": 0},
@@ -347,7 +412,7 @@ async def test_correction_retains_history_and_shared_evidence_across_installatio
         assert history[-1]["fact_ids"] == ["target", "other"]
         assert rt.store.job(f["source_qa_id"]) == original_job
         source = second.get_skill("demo").skill_path
-        source.write_text(source.read_text().replace("METHOD_BODY", "NEW_METHOD"))
+        source.write_text(source.read_text().replace("name: demo", "name: demo\nmetadata:\n  version: 2.0.0"))
         second.maybe_reload()
         await rt.sync_skills()
         assert all(not path.exists() for path in paths)
@@ -366,7 +431,7 @@ async def test_read_only_session_manages_experience_without_starting_learning(tm
     await writer.start(LearningProvider())
     await writer.drain()
     try:
-        version = body_revision("METHOD_BODY")
+        version = "_unversioned"
         f = fact("f", "demo", version=version)
         writer.records.commit("demo", [f], [{"record": observation("o", [f], "REMOVE_ME"),
                                             "reason": "prior", "expected_revision": 0}], writer.store)
@@ -435,11 +500,11 @@ async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(t
             if stage == "read":
                 result = task.result()
                 assert result.success and "METHOD_BODY" in result.content and "PUBLISHED" not in result.content
-                assert result.raw_output["skill_reference"]["base_revision"] == body_revision("METHOD_BODY")
+                assert result.raw_output["skill_reference"]["base_revision"] == "_unversioned"
             elif stage == "sync":
                 snapshot = task.result().references["demo"]
                 assert "METHOD_BODY" in snapshot.prompt and "PUBLISHED" not in snapshot.prompt
-                assert json.loads(snapshot.metadata_json)["base_revision"] == body_revision("METHOD_BODY")
+                assert json.loads(snapshot.metadata_json)["base_revision"] == "_unversioned"
             assert "PUBLISHED" not in session.skill_loader.get_skill("demo").content
             again = await asyncio.wait_for(tool.execute("demo"), 0.7)
             assert again.success and "PUBLISHED" not in again.content and len(reads) == 1
@@ -465,7 +530,7 @@ async def test_publication_and_rendering_never_reopen_a_validated_source(tmp_pat
 
     loader = loader_at(tmp_path / "skills")
     original = loader.get_skill("demo")
-    version = body_revision("METHOD_BODY")
+    version = "_unversioned"
     ctx = SessionContext(config_at(tmp_path), SessionOptions(), HostBindings())
     rt = ExperienceRuntime(ctx)
     rt.source_loader = loader

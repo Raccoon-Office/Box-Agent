@@ -13,12 +13,14 @@ from pathlib import Path
 import re
 from threading import BoundedSemaphore, Lock, Thread
 from time import monotonic
+from urllib.parse import quote
 
 from box_agent.skill_state import SkillReferenceSnapshot
 from box_agent.tools.skill_catalog_tool import ListSkillsTool
 from box_agent.tools.skill_tool import GetSkillTool
 
-from .attribution import SkillVersion
+from .attribution import UNVERSIONED, SkillVersion
+from .models import valid_text
 from .records import LocalRecords, atomic_write, file_key, ranked_observations
 
 BEGIN = "<!-- box-agent:self-evolve:begin -->"
@@ -50,8 +52,13 @@ def source_parts(text: str) -> tuple[str, str]:
     return head, body
 
 
-def body_revision(body: str) -> str:
-    return sha256(body.strip().encode()).hexdigest()
+def skill_version(skill) -> str:
+    # Use the installation or author's version, never the Markdown contents.
+    return skill.version if valid_text(skill.version, 120) else UNVERSIONED
+
+
+def version_folder(version: str) -> str:
+    return "v-" + quote(version, safe="")
 
 
 def _experience_block(items: Iterable[str]) -> str:
@@ -95,7 +102,7 @@ class SkillDocuments:
 
     def path(self, skill, version: str) -> Path:
         origin = sha256(str(skill.skill_path.absolute()).encode()).hexdigest()
-        return self.root / file_key(skill.name) / origin / version / "SKILL.md"
+        return self.root / file_key(skill.name) / origin / version_folder(version) / "SKILL.md"
 
     def _copies(self, key: str) -> set[Path]:
         folder = self.root / key
@@ -103,8 +110,9 @@ class SkillDocuments:
             return set()
         # Only the generated origin/version pair belongs to this publisher.
         return {p for p in folder.glob("*/*/SKILL.md")
-                if all(re.fullmatch(r"[0-9a-f]{64}", d.name) and not d.is_symlink()
-                       for d in (p.parent, p.parent.parent))}
+                if re.fullmatch(r"[0-9a-f]{64}", p.parent.parent.name)
+                and re.fullmatch(r"v-[\w.%~-]+|[0-9a-f]{64}", p.parent.name)
+                and not p.parent.is_symlink() and not p.parent.parent.is_symlink()}
 
     def select_version(self, skill, version, *, learn):
         key = file_key(skill.name)
@@ -112,7 +120,7 @@ class SkillDocuments:
         if not learn and not (self.root / key).is_dir() and not path.is_file():
             return
         copies = self._copies(key)
-        if copies and all(p.parent.name == version for p in copies):
+        if copies and all(p.parent.name == version_folder(version) for p in copies):
             return
         with self.records.locked(path):
             self.records.select_version(self.records.load(skill.name), version, self._copies(key))
@@ -143,7 +151,7 @@ class SkillDocuments:
         current = None
         if origin and not origin.broken and origin.skill_path and origin._source_markdown:
             source = source_parts(origin._source_markdown)
-            revision = body_revision(source[1])
+            revision = skill_version(origin)
             if live or not doc.get("base_revision"):
                 self.records.select_version(doc, revision, copies)
             if doc.get("base_revision") == revision:
@@ -155,7 +163,7 @@ class SkillDocuments:
         rows = ranked_observations(doc, SkillVersion(doc["skill"], version), invalidated)
         changed = 0
         for path in copies:
-            if path.parent.name != version:
+            if path.parent.name != version_folder(version):
                 continue
             head, body = source if path == current else source_parts(path.read_text(encoding="utf-8"))
             data = render_document(head, body, rows)
@@ -222,16 +230,11 @@ class UserSkillLoader:
     def _document(self, skill, use_experience, *, validated=False):
         if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None
-        try:
-            _, body = source_parts(skill._source_markdown)
-        except ValueError:
-            return skill, None
-        version = body_revision(body)
+        version = skill_version(skill)
         try:
             if validated:
                 self.documents.select_version(skill, version, learn=self.settings().learn)
             if not use_experience:
-                # Learning from the native body still needs its pre-expansion revision.
                 return skill, version
             text = self.documents.path(skill, version).read_text(encoding="utf-8")
             _, private_body = markdown_parts(text)
@@ -264,7 +267,7 @@ class UserSkillLoader:
         original = self.source.get_skill(name, include_disabled=include_disabled)
         cached = self._views.get(name)
         if (self.settings().use_experience and original and cached and cached[0].skill_path == original.skill_path
-                and cached[0].instruction_digest == original.instruction_digest):
+                and cached[0].version == original.version and cached[0].instruction_digest == original.instruction_digest):
             return replace(original, content=cached[1].content)
         return original
 

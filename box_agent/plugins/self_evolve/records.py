@@ -10,7 +10,7 @@ import re
 from tempfile import NamedTemporaryFile
 from time import time_ns
 
-from .attribution import SkillVersion, fact_owner
+from .attribution import UNVERSIONED, SkillVersion, fact_owner
 from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps
 from .store import lock_file
 
@@ -134,16 +134,17 @@ class LocalRecords:
     def select_version(self, doc: dict, revision: str, copies: set[Path]) -> None:
         """Called under the Skill lock. A change resets the entire method, including rollback."""
         current = doc.get("base_revision")
-        versions = {path.parent.name for path in copies}
+        if current == revision:
+            return
         if not current:  # Older records stored the version only on the facts.
-            versions.update(owner.revision for f in doc["facts"].values() if (owner := fact_owner(f)))
-        if (current and current != revision) or versions - {revision, None}:
+            current = next((owner.revision for f in doc["facts"].values() if (owner := fact_owner(f))), None)
+        if current and current != revision:
+            if revision == UNVERSIONED:  # No version number, no confirmed upgrade.
+                return
             for path in copies:
                 path.unlink(missing_ok=True)
             copies.clear()
             doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000)
-        elif current == revision:
-            return
         doc["base_revision"] = revision
         self._write(doc)
 

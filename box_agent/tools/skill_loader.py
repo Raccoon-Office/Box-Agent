@@ -212,6 +212,7 @@ class Skill:
     content: str
     # Before path expansion, from the same read as instruction_digest.
     _source_markdown: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    version: str | None = field(default=None, kw_only=True)
     source: SkillSource = "builtin"
     owner_id: Optional[str] = None
     disabled: bool = False
@@ -310,6 +311,7 @@ class _SourceEntry:
     # Keep the last valid entries to recheck availability during an I/O fault.
     # None means no valid manifest has been observed. An empty tuple is a valid allowlist.
     manifest_entries: tuple[object, ...] | None = None
+    package_versions: dict[Path, str] = field(default_factory=dict)
     manifest_retry_at: float | None = None
     unavailable_skills: Dict[str, Dict[str, object]] = field(default_factory=dict)
     # 专家技能固定真实根目录，发现和刷新时都不能通过链接读取目录外正文。
@@ -787,6 +789,7 @@ class SkillLoader:
             entry.manifest_names = original.manifest_names
             entry.manifest_paths = original.manifest_paths
             entry.manifest_entries = original.manifest_entries
+            entry.package_versions = original.package_versions
         loader.discover_skills()
         return loader
 
@@ -909,6 +912,7 @@ class SkillLoader:
 
             raw_metadata = frontmatter.get("metadata")
             metadata = raw_metadata if isinstance(raw_metadata, dict) else None
+            version = frontmatter.get("version", (metadata or {}).get("version"))
             capabilities = self._parse_skill_name_list(
                 frontmatter.get(
                     "capabilities",
@@ -937,6 +941,7 @@ class SkillLoader:
                 name=frontmatter["name"],
                 description=frontmatter["description"],
                 _source_markdown=content,
+                version=str(version).strip() if type(version) in (str, int, float) else None,
                 content=processed_content,
                 instruction_digest=self._instruction_digest(raw_content),
                 source=source,
@@ -1086,6 +1091,8 @@ class SkillLoader:
             # in at runtime.
             if entry.source == "builtin":
                 self._load_manifest(entry)
+            elif entry.source == "user":
+                entry.package_versions = self._market_versions(entry.directory, signature)
 
             # 已绑定正文消失时仍保留入口，返回损坏诊断，不能静默换成内置版本。
             skill_files = dict.fromkeys([*self._iter_skill_files(entry), *entry.bound_skill_paths])
@@ -1117,6 +1124,10 @@ class SkillLoader:
 
                 if skill.broken and skill_file in entry.bound_skill_paths:
                     skill.name = entry.bound_skill_paths[skill_file]
+                if entry.package_versions:
+                    # A desktop package can include several nested Skills.
+                    skill.version = next((entry.package_versions[p] for p in skill_file.parents
+                                          if p in entry.package_versions), skill.version)
                 bound_package_skill = (
                     entry.source == "expert"
                     and entry.containment_root is not None
@@ -1287,6 +1298,23 @@ class SkillLoader:
         error = None if resolved.is_relative_to(root) else "Skill file is outside the expert skill directory"
         return str(resolved), error
 
+    @staticmethod
+    def _market_versions(root: Path, signature: tuple) -> dict[Path, str]:
+        versions = {}
+        for name, _, size in signature:
+            if not name.endswith(".skill-installation.json") or size > 64 * 1024:
+                continue
+            marker = root / name
+            try:
+                if not S_ISREG(marker.lstat().st_mode):
+                    continue
+                data = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if isinstance(data, dict) and data.get("source") == "hub" and isinstance(data.get("versionId"), str):
+                versions[marker.parent] = data["versionId"]
+        return versions
+
     def _load_manifest(self, entry: _SourceEntry) -> None:
         """Apply the current manifest or keep the last valid policy on failure."""
         manifest_path = entry.directory / MANIFEST_FILENAME
@@ -1316,6 +1344,13 @@ class SkillLoader:
                 "Using the last valid manifest if available."
             )
         else:
+            packages = data.get("packages")
+            entry.package_versions = {
+                entry.directory / pkg["directory"]: pkg["install"]["versionId"]
+                for pkg in (packages if isinstance(packages, list) else [])
+                if isinstance(pkg, dict) and isinstance(pkg.get("directory"), str)
+                and isinstance(pkg.get("install"), dict) and isinstance(pkg["install"].get("versionId"), str)
+            }
             if data.get("desktopManaged") is True:
                 # Old desktop catalogs may still advertise the retired direct-MCP guide.
                 raw_skills = [item for item in raw_skills
@@ -1442,7 +1477,7 @@ class SkillLoader:
             candidates.extend(self._iter_skill_files(entry))
 
         candidates.extend(entry.bound_skill_paths)
-        if (self._market_skill_bindings or self._dependency_market_skill_bindings) and entry.source == "user":
+        if entry.source == "user":
             candidates.extend(path.parent / ".skill-installation.json"
                               for path in tuple(candidates) if path.name == "SKILL.md")
         signatures = []

@@ -1,9 +1,10 @@
-"""Identify the Skill revision actually read before a failing tool step."""
+"""Identify the Skill version actually read before a failing tool step."""
 
-import re
 from typing import NamedTuple
 
 from .models import valid_text
+
+UNVERSIONED = "_unversioned"
 
 
 class SkillVersion(NamedTuple):
@@ -19,7 +20,7 @@ class SkillVersion(NamedTuple):
         if not valid_text(ref.get('name'), 512):
             return None
         revision = ref.get('base_revision')
-        if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{64}', revision):
+        if not valid_text(revision, 120):
             revision = None
         return cls(ref['name'], revision)
 
@@ -30,7 +31,7 @@ def fact_owner(row: dict) -> SkillVersion | None:
         return None
     if len(entities) == 2:
         for index, value in enumerate(entities):
-            match = re.fullmatch(r'revision:([0-9a-f]{64})', value)
-            if match:
-                return SkillVersion(entities[1 - index], match[1])
+            prefix, _, version = value.partition(':')
+            if prefix == 'revision' and valid_text(version, 120):
+                return SkillVersion(entities[1 - index], version)
     return SkillVersion(entities[0], None)
