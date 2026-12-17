@@ -339,6 +339,7 @@ async def test_desktop_capabilities_are_searchable_without_changing_direct_web_a
     _, manager, search, engine = make()
     queries = {
         "local_environment": ("检查本地环境",),
+        "memory_search": ("长期记忆", "项目代号", "历史约定", "用户偏好"),
         "memory_read": ("日期摘要", "每日摘要", "按日期读取摘要"),
         "memory_managed_read": ("按引用读取记忆",),
         "memory_experience_search": ("检索历史经验",),
@@ -373,20 +374,22 @@ async def test_desktop_capabilities_are_searchable_without_changing_direct_web_a
 
 
 @pytest.mark.parametrize("desktop", [True, False])
-def test_first_turn_date_summary_hint_requires_a_date_capable_reader(tmp_path, desktop):
+def test_first_turn_memory_hints_require_corresponding_desktop_tools(tmp_path, desktop):
     from box_agent.agent import Agent
     from box_agent.desktop_memory.tools import create_desktop_memory_tools
-    from box_agent.tools.memory_tool import MemoryReadTool
+    from box_agent.tools.memory_tool import MemoryReadTool, MemorySearchTool
 
-    tools = create_desktop_memory_tools(None) if desktop else [MemoryReadTool(None)]
+    tools = create_desktop_memory_tools(None) if desktop else [MemoryReadTool(None), MemorySearchTool(None)]
     agent = Agent(llm_client=None, system_prompt="BASE", tools=tools, workspace_dir=str(tmp_path),
                   deferred_mcp_loading_enabled=False, tool_interface_version=2)
     first_prompt = agent.messages[0].content
     if desktop:
+        assert "项目代号" in first_prompt and "→ memory_search" in first_prompt
         assert "日期摘要" in first_prompt
         assert "date-memory/YYYY-MM-DD.md" in first_prompt
         assert "→ memory_read" in first_prompt
     else:
+        assert "→ memory_search" not in first_prompt
         assert "日期摘要" not in first_prompt
         assert "date-memory/" not in first_prompt
 

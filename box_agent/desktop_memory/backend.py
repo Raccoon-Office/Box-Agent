@@ -23,6 +23,7 @@ from .visibility import CoreRead, DesktopInputGuard
 
 
 DATE_READ_PATH_PATTERN = r"(?:memory://)?date-memory/([0-9]{4}-[0-9]{2}-[0-9]{2})\.md"
+_PROMPT_MEMORY_WAIT_SECONDS = 0.2
 
 
 def model_json(value: Any) -> str:
@@ -92,6 +93,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             self._visibility, self._preload, history=self.memory_history,
         )
         self.context_task: asyncio.Task | None = None
+        self._prompt_waited = False
         self.current_scope: TurnScope | None = None
         self._general_search_scope: TurnScope | None = None
         self._sections: dict[str, Any] = {}
@@ -248,6 +250,19 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         except Exception as exc:
             self.log_failure("context", type(exc).__name__)
             return ""
+
+    async def wait_for_prompt_memory(self) -> None:
+        """Allow one bounded wait per turn for preload or pinned-text authorization."""
+        pending = self.context_task
+        if self._prompt_waited or pending is None or pending.done():
+            return
+        history = self.memory_history
+        if self.desktop_config.preload_verify_key or self._native_grant or (
+                history.frozen and not history.has_pinned_content):
+            return
+        self._prompt_waited = True
+        # The same binding can still serve explicit tools and QA after timeout.
+        await asyncio.wait((pending,), timeout=_PROMPT_MEMORY_WAIT_SECONDS)
 
     async def load_turn_context(self, query: str, context: dict[str, Any]) -> tuple[TurnScope, str]:
         session, turn = context.get("session_id"), context.get("turn_id")
@@ -491,6 +506,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         self._receipt = (0, None)
         self._allow_preview = False
         self.context_task = None
+        self._prompt_waited = False
         self.model_input_guard.reset()
         self._records.clear()
         self.current_scope = None

@@ -111,6 +111,19 @@ class DesktopMemoryRuntime(MemoryRuntime):
             self._attempts_complete = False
         self._attempts[key] = timestamp
 
+    def _stage_attempt(self, log, key: str, timestamp: int) -> asyncio.Future:
+        future = log.stage_ignorable("memory/desktop-attempt", {"turn_key": key, "timestamp": timestamp})
+        done = asyncio.wrap_future(future)
+        self._awaiting_checkpoint[key] = (timestamp, done)
+
+        def settled(result):
+            self._awaiting_checkpoint.pop(key, None)
+            if not result.cancelled() and result.exception() is None:
+                self._remember_attempt(key, timestamp, bounded=True)
+
+        done.add_done_callback(settled)
+        return done
+
     def prepare_session(self, log, session_id: str) -> None:
         super().prepare_session(log, session_id)
         self.backend.start_prompt_watch(session_id)
@@ -177,11 +190,20 @@ class DesktopMemoryRuntime(MemoryRuntime):
         # The attempt joins an ordinary checkpoint. Its own IO never owns the
         # session writer while the kernel is preparing the provider request.
         staged = self.active is turn and hasattr(log, "stage_ignorable")
+        pre_staged = None
+        is_new_attempt = getattr(log, "is_new_memory_attempt", None)
+        if (staged and callable(is_new_attempt) and key not in self._awaiting_checkpoint
+                and (log is not self._attempt_log or key not in self._attempts)
+                and is_new_attempt(key)):
+            # A slow history scan can finish after the kernel's checkpoint.
+            # The log index proves this turn is new, so stage it before that
+            # checkpoint while still scanning before any Host request.
+            pre_staged = self._stage_attempt(log, key, turn.timestamp)
 
         async def authorize() -> TurnScope | None:
             try:
                 async with self._attempt_lock:
-                    existing = await self._prepare_attempt(log, key, turn, staged, serial)
+                    existing = await self._prepare_attempt(log, key, turn, staged, serial, pre_staged)
                 scope, content = await self.backend.load_turn_context("", {
                     "session_id": turn.session_id, "turn_id": turn.turn_id,
                     "require_existing": existing, "serial": serial,
@@ -202,8 +224,8 @@ class DesktopMemoryRuntime(MemoryRuntime):
         self.backend.context_task = self._refresh_task = asyncio.create_task(authorize(), name="desktop-memory-context")
         await asyncio.sleep(0)
 
-    async def _prepare_attempt(self, log, key, turn, staged, serial):
-        if key in self._awaiting_checkpoint:
+    async def _prepare_attempt(self, log, key, turn, staged, serial, pre_staged=None):
+        if pre_staged is None and key in self._awaiting_checkpoint:
             timestamp, done = self._awaiting_checkpoint[key]
             await asyncio.shield(done)
             turn.timestamp = timestamp
@@ -223,6 +245,13 @@ class DesktopMemoryRuntime(MemoryRuntime):
 
             self._attempts, self._attempts_complete = await run_session_io(restore)
             self._attempt_log = log
+        if pre_staged is not None:
+            # The scan may already see the record staged by this very turn;
+            # it is still a fresh attempt, not a recovered Host binding.
+            self.backend.permit_fresh_prompt(serial)
+            await asyncio.shield(pre_staged)
+            self._remember_attempt(key, turn.timestamp, bounded=True)
+            return False
         timestamp = self._attempts.get(key)
         if timestamp is None and log is not None and not self._attempts_complete:
             timestamp = await run_session_io(lambda: next((v for k, v in self._attempt_events(log) if k == key), None))
@@ -234,16 +263,7 @@ class DesktopMemoryRuntime(MemoryRuntime):
         if log is not None:
             data = {"turn_key": key, "timestamp": turn.timestamp}
             if staged:
-                future = log.stage_ignorable("memory/desktop-attempt", data)
-                done = asyncio.wrap_future(future)
-                self._awaiting_checkpoint[key] = (turn.timestamp, done)
-
-                def settled(result):
-                    self._awaiting_checkpoint.pop(key, None)
-                    if not result.cancelled() and result.exception() is None:
-                        self._remember_attempt(key, turn.timestamp, bounded=True)
-
-                done.add_done_callback(settled)
+                done = self._stage_attempt(log, key, turn.timestamp)
                 await asyncio.shield(done)
             else:
                 def record_attempt():
