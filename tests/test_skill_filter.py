@@ -639,3 +639,80 @@ def test_video_plugin_does_not_displace_stronger_matches_in_a_full_catalog(video
     selector = SkillSelector(video_catalog)
     selector.render_catalog(query, refresh=False)
     assert selector.matched_skill_names == tuple(f"animation-{i:02d}" for i in range(16))
+
+
+@pytest.fixture
+def package_catalog(tmp_path):
+    root = tmp_path / "plugins" / "reports"
+    (root / "guide").mkdir(parents=True)
+    (root / "SKILL.md").write_text(
+        "---\nname: reports\ndescription: quarterly invoices\nrelated_skills: [ledger]\n"
+        "metadata: {workflow_entry: ledger}\n---\nREAD_PARENT_BODY\n"
+    )
+    (root / "guide" / "SKILL.md").write_text(
+        "---\nname: ledger\ndescription: reconciliation\n---\nLEDGER_BODY\n"
+    )
+    loader = SkillLoader(sources=[(root.parent, "plugin")], skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    return loader
+
+
+@pytest.mark.asyncio
+async def test_plugin_catalog_exposes_a_single_direct_read_without_selecting_or_loading(package_catalog):
+    from box_agent.skill_runtime import SkillRuntime
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = package_catalog
+    selector = SkillSelector(loader)
+    runtime = SkillRuntime(loader)
+    catalog = runtime.catalog_message(selector, [], "quarterly invoices", refresh=False)
+    rows = [row for row in TestBoundedMetadataProjection.rows(catalog.content) if "name" in row]
+    assert [r["name"] for r in rows] == ["reports", "ledger"]
+    assert rows[0]["workflow_entry"] == "ledger"
+    assert all("workflow_role" not in row for row in rows)
+    assert not runtime.turn_deliveries and "_BODY" not in catalog.content
+    assert runtime.catalog_message(selector, [catalog], "quarterly invoices", refresh=False) is None
+    guide = await GetSkillTool(loader).execute(rows[0]["workflow_entry"])
+    assert guide.success and "LEDGER_BODY" in guide.content and "READ_PARENT_BODY" not in guide.content
+
+
+def test_plugin_entry_hint_respects_explicit_choices_and_package_boundaries(package_catalog):
+    loader = package_catalog
+
+    def catalog(query="quarterly invoices", **options):
+        return SkillSelector(loader, **options).render_catalog(query, refresh=False)
+
+    assert "workflow_entry" not in catalog("/reports quarterly invoices")
+    assert "workflow_entry" not in catalog(explicitly_allowed_skill_names={"reports"})
+    assert "workflow_entry" not in catalog(blocked_skill_names={"ledger"})
+    assert "workflow_entry" not in catalog(skill_filter=lambda skill: skill.name != "ledger")
+    assert "workflow_entry" not in catalog("reconciliation quarterly")
+    child = loader.get_skill("ledger")
+    parent = loader.get_skill("reports")
+    for obj, key, value in (
+        (parent, "required_skills", ["audit"]),
+        (parent, "source", "user"),
+        (child, "source", "user"),
+        (child, "broken", True),
+        (child, "metadata", {"user_visible": False}),
+        (child, "skill_path", child.skill_path.parents[2] / "unrelated" / "SKILL.md"),
+    ):
+        original = getattr(obj, key)
+        setattr(obj, key, value)
+        assert "workflow_entry" not in catalog()
+        setattr(obj, key, original)
+    loader._all_skills = dict(loader.loaded_skills)
+    del loader.loaded_skills["ledger"]
+    assert "workflow_entry" not in catalog(include_disabled=True)
+
+
+def test_plugin_entry_hint_does_not_follow_an_external_skill_link(package_catalog, tmp_path):
+    path = package_catalog.get_skill("ledger").skill_path
+    elsewhere = tmp_path / "outside.md"
+    path.rename(elsewhere)
+    try:
+        path.symlink_to(elsewhere)
+    except OSError:
+        pytest.skip("File symlinks unavailable")
+    package_catalog.discover_skills()
+    assert "workflow_entry" not in SkillSelector(package_catalog).render_catalog("quarterly invoices")

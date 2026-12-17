@@ -251,7 +251,7 @@ class ImageInspectionTool(Tool):
                     "For fine text or exact pixels, reread the needed file with overview=false.\n"
                 )
             receipt += "See the next message for the image content."
-            return ToolResult(
+            result = ToolResult(
                 success=True,
                 content=receipt,
                 model_context=receipt,
@@ -265,6 +265,8 @@ class ImageInspectionTool(Tool):
                 image_content=blocks,
                 image_source="image_inspect",
             )
+            result._inspection_keys = self._inspection_keys(images, normalized_instruction, native, overview)
+            return result
 
         response = None
         last_timeout: Exception | None = None
@@ -345,7 +347,7 @@ class ImageInspectionTool(Tool):
             "instruction": normalized_instruction,
             "model_output": content,
         }
-        return ToolResult(
+        result = ToolResult(
             success=True,
             content=content,
             raw_output=raw_output,
@@ -353,6 +355,19 @@ class ImageInspectionTool(Tool):
             image_content=self._content_blocks(candidate_images, instruction=normalized_instruction),
             image_source="image_inspect",
             image_context_eligible=False,
+        )
+        result._inspection_keys = self._inspection_keys(candidate_images, normalized_instruction, native, overview)
+        return result
+
+    @staticmethod
+    def _inspection_keys(
+        images: list[dict[str, Any]], question: str, native: bool, overview: bool | None,
+    ) -> tuple[bytes, ...]:
+        # A different crop/encoding or question can reveal something new about the same source.
+        scope = sha256(json.dumps([question, native, overview]).encode()).digest()
+        return tuple(
+            sha256(scope + (image["raw_sha256"] + image["sha256"]).encode("ascii")).digest()
+            for image in images
         )
 
     def _native_input_supported(self) -> bool:
