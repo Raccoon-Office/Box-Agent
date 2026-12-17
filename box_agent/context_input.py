@@ -413,6 +413,11 @@ class DefaultContextEngine:
 
             manager, self._local_memory_refresh = self._local_memory_refresh, None
             await arefresh_local_memory(manager, self._memory_history, self._session_store)
+        # The turn checkpoint can release a pending Host request. Give it a
+        # chance to authorize the snapshot before selection, outside the writer.
+        wait_for_memory = getattr(self._memory_lookup, "wait_for_prompt_memory", None)
+        if callable(wait_for_memory):
+            await wait_for_memory()
         runtime = self.references.runtime if self.references is not None else None
         validate = getattr(runtime, "avalidate_references", None)
         if not callable(validate):

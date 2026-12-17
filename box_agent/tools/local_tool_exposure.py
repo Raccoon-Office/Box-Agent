@@ -100,6 +100,8 @@ def v2_capability_hints(tools: Mapping[str, Tool]) -> dict[str, str]:
     from ..desktop_memory.tools import DesktopMemoryTool
 
     hints = {name: label for name, label in V2_CAPABILITY_HINTS.items() if name in tools}
+    if isinstance(tools.get("memory_search"), DesktopMemoryTool):
+        hints["memory_search"] = "长期记忆检索（项目代号、历史约定、用户偏好等信息不足时先用 general 模式）"
     # Other backends register the same memory_read name with a different path contract.
     if isinstance(tools.get("memory_read"), DesktopMemoryTool):
         hints["memory_read"] = "日期摘要、每日摘要、按日期读取摘要（先读 date-memory/YYYY-MM-DD.md，UTC）"

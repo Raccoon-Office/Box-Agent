@@ -808,6 +808,47 @@ async def test_first_provider_read_selects_the_snapshot_across_session_writes(tm
         log.close()
 
 
+async def test_cloud_memory_reaches_first_request_and_reauthorized_turn_without_prewarming(tmp_path, host):
+    from box_agent.agent_service import AgentService
+    from box_agent.api import RunRequest
+
+    async def delay(operation, payload):
+        if operation == "context":
+            await asyncio.sleep(0.052)
+
+    host.before = delay
+    host.sections["automatic"]["content"] = "<mem>云杉周报的项目代号是 PINE-38</mem>"
+    config = session_config(tmp_path)
+    config.agent.memory_backend_type = "desktop"
+    manager, model = backend(host), RecordingLLM()
+    log = SessionLog.create(tmp_path / "logs", session_id="s", cwd=tmp_path)
+    session = await AgentSession.open(config=config, host=HostBindings(
+        llm_client=model, memory_manager=manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=log,
+    ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+
+    async def ask(turn):
+        question = "云杉周报的项目代号是什么？"
+        async with memory_user_turn(session, user_text=question, session_id="s", turn_id=turn):
+            handle = await AgentService().start(RunRequest(turn, "s", question), session=session)
+            assert (await asyncio.wait_for(handle.result(), 3)).status.value == "completed"
+        return model.requests[-1]["messages"][0].content
+
+    try:
+        first = await ask("first")
+        assert "PINE-38" in first
+        host.sections["automatic"]["content"] = "<mem>changed</mem>"
+        assert await ask("second") == first
+        host.automatic = False
+        assert "PINE-38" not in await ask("disabled")
+        event, = log.events_of_type("memory/session-preload")
+        assert "PINE-38" in event["data"]["block"]
+        assert [p["include_preload"] for op, p in host.calls if op == "context"] == [True, False, False]
+    finally:
+        await session.aclose()
+        await manager.aclose()
+        log.close()
+
+
 @pytest.mark.parametrize("cold", [False, True])
 async def test_first_snapshot_survives_updates_reopen_and_midnight(tmp_path, host, monkeypatch, cold):
     from box_agent.agent_service import AgentService

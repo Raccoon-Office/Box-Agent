@@ -123,19 +123,27 @@ async def test_acp_finishes_after_reading_core_memory_and_writing_a_todo(tmp_pat
     assert delivery[0][1] != delivery[1][1] == delivery[2][1]
 
 
-@pytest.mark.parametrize("offline", [False, True])
-async def test_acp_search_appends_a_tool_result_and_preserves_system_prefix(tmp_path, host, offline):
-    if offline:
-        async def unavailable(operation, payload):
-            if operation in {"search", "qa/evidence"}:
-                raise OSError("PRIVATE_HOST_FAILURE")
-        host.before = unavailable
+@pytest.mark.parametrize("mode", ["ready", "offline", "late"])
+async def test_acp_search_appends_a_tool_result_and_preserves_system_prefix(tmp_path, host, mode):
+    release = asyncio.Event()
+
+    async def before(operation, payload):
+        if mode == "offline" and operation in {"search", "qa/evidence"}:
+            raise OSError("PRIVATE_HOST_FAILURE")
+        if mode == "late" and operation == "context":
+            await release.wait()
+
+    host.before = before
 
     class SearchModel(DoneLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
             self.calls += 1
             if self.calls == 1:
                 self.prefix = messages[0].content
+                if mode == "late":
+                    assert "automatic-unique-data" not in self.prefix
+                    assert "→ memory_search" in self.prefix
+                    release.set()
                 call = FunctionCall(name="tool_search", arguments={"tool_names": ["memory_search"]})
             elif self.calls == 2:
                 hit, = json.loads(messages[-1].content)["activated"]
@@ -145,7 +153,7 @@ async def test_acp_search_appends_a_tool_result_and_preserves_system_prefix(tmp_
                 assert messages[0].content == self.prefix and "ref-1" not in self.prefix
                 assert messages[-1].role == "tool" and messages[-1].tool_call_id == "step-2"
                 assert any(m.role == "user" and "Find our decision" in str(m.content) for m in messages[:-1])
-                if offline:
+                if mode == "offline":
                     assert messages[-1].content == "[]"
                 else:
                     assert "ref-1" in messages[-1].content
