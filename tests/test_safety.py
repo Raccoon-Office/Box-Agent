@@ -25,6 +25,15 @@ from box_agent.tools.safety import (
 
 
 class TestDetectDangerousCommand:
+    @pytest.mark.parametrize("command", [
+        "Remove-Item -LiteralPath 'deck/report.pptx' -Force",
+        "remove-item deck -Recurse", "del report.txt", "erase report.txt", "unlink report.txt",
+        "ri -LiteralPath report.txt", "RD deck -Recurse",
+    ])
+    def test_direct_deletes_use_ordinary_command_approval(self, command):
+        assert detect_dangerous_command(command)
+        assert not detect_dangerous_command(f'echo "{command}"')
+
     def test_rm_detected(self):
         assert detect_dangerous_command("rm file.txt") is not None
         assert detect_dangerous_command("rm -rf /tmp/test") is not None
@@ -65,6 +74,13 @@ class TestDetectDangerousCommand:
             'rm -rf "$BOX_AGENT_SCRATCH_DIR/preview_shots"', scratch
         )
         assert is_safe_scratch_cleanup(f"rmdir {scratch / 'empty-preview'}", scratch)
+        command = 'Remove-Item -LiteralPath "$env:BOX_AGENT_SCRATCH_DIR/preview" -Recurse -Force'
+        assert is_safe_scratch_cleanup(command, scratch)
+        assert not is_safe_scratch_cleanup(command.replace("/preview", "/../deck"), scratch)
+        assert not is_safe_scratch_cleanup(command + ",report.pptx", scratch)
+        if sys.platform == "win32":
+            assert is_safe_scratch_cleanup(command.replace("/preview", r"\preview"), scratch)
+            assert not is_safe_scratch_cleanup(command.replace("/preview", r"\..\deck"), scratch)
 
     @pytest.mark.parametrize(
         "command",
@@ -906,6 +922,26 @@ class TestBackupFile:
 
 
 class TestExtractRmTargets:
+    @pytest.mark.parametrize(("command", "names"), [
+        ("Remove-Item a.txt, b.txt -Force", ["a.txt", "b.txt"]),
+        ("ri -Path 'one file.txt','two files.txt'", ["one file.txt", "two files.txt"]),
+        ('RD -LiteralPath "QA, final","slide[1].png" -Recurse', ["QA, final", "slide[1].png"]),
+        ("rm 'one,two.txt'", ["one,two.txt"]),
+        ("unlink one,two.txt", ["one,two.txt"]),
+    ])
+    def test_deletion_lists_preserve_quoted_commas(self, tmp_path, command, names):
+        (tmp_path / "slide1.png").touch()
+        assert extract_rm_targets(command, str(tmp_path)) == [tmp_path / name for name in names]
+
+    def test_bash_rm_preserves_unquoted_comma(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("box_agent.tools.runtime.bundled_win_bash", lambda: Path("bash.exe"))
+        assert extract_rm_targets("rm one,two.txt", str(tmp_path)) == [tmp_path / "one,two.txt"]
+
+    def test_literal_powershell_target_does_not_expand_brackets(self, tmp_path):
+        (tmp_path / "slide1.png").touch()
+        targets = extract_rm_targets('Remove-Item -LiteralPath "slide[1].png" -Force', str(tmp_path))
+        assert targets == [tmp_path / "slide[1].png"]
+
     def test_simple_rm(self):
         targets = extract_rm_targets("rm file.txt", "/workspace")
         assert len(targets) == 1

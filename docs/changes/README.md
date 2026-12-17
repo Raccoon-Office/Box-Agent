@@ -25,6 +25,23 @@ of every commit.
   ten-minute warning. Update both components together. Rolling either back
   restores its own limits. Source tests do not establish packaged behavior.
 
+## 2026-12-17 — Cleanup scope and session scratch
+
+- Supersedes the December 16 reference policy. The shared prompt tells the
+  model to keep deliverables and runtime dependencies outside scratch, check
+  cleanup targets, and verify the remaining outputs. Model mistakes can still
+  break links or delete files.
+- Ordinary command and filesystem permissions apply, including confirmation
+  for direct PowerShell deletes outside scratch in non-full-access sessions.
+  Declined targets stay scoped to the current turn. Old reference events are
+  ignored on replay. New sessions no longer write them.
+- Logged sessions keep scratch next to the session log across turns and
+  restarts. A bounded background scan skips active writers and expires scratch
+  after seven idle days. Unlogged sessions use private temporary directories
+  and attempt cleanup on close. Existing workspace directories are left alone.
+  Reverting cannot restore deleted files.
+- See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理).
+
 ## 2026-12-16 — Deleting chat-linked test files
 
 - Cleanup guidance asks the model to keep uncertain files. Tool permissions

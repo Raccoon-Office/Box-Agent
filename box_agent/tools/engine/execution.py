@@ -15,10 +15,10 @@ from ..base import (
     EventEmittingTool, Tool, ToolInvocationContext, ToolResult,
     current_tool_cancel_checker, tool_cancellation_requested,
 )
-from ..permissions import GrantStore, approval_turn_id, capture_permission_requests
+from ..permissions import approval_turn_id, capture_permission_requests
 from ..delegated_budget import current_budgets
 from ..schema_validation import validate_tool_arguments, ToolSchemaValidationError
-from ..chat_references import bind_chat_references
+from ..chat_references import bind_deletion_denials
 
 if TYPE_CHECKING:
     from .scheduler import ToolEngineRecord
@@ -90,22 +90,8 @@ async def invoke_tool_once(
         result._invocation_rejected = True
         context.budget_charge.release_unexecuted()
         return result
-    guard = context.chat_references
-    referenced_deletions = frozenset()
-    if guard is not None:
-        try:
-            issues = validate_tool_arguments(tool.parameters, arguments)
-        except ToolSchemaValidationError:
-            return tool._invalid_schema_result()
-        if issues:
-            return tool._invalid_arguments_result(issues)
-        denied, referenced_deletions = await guard.acheck(tool.name, arguments, approved_permission_request)
-        if denied is not None:
-            if approval_turn_id() and denied.permission_request:
-                denied.permission_request = _BoundPermission(denied.permission_request, tool, arguments)
-            denied._invocation_rejected = True
-            context.budget_charge.release_unexecuted()
-            return denied
+    denials = context.deletion_denials
+    check_denials = denials is not None and bool(denials.paths) and tool.name in {"bash", "execute_code"}
     ledgers = current_budgets()
     if getattr(tool, "name", "") == "sub_agent" and (ledgers or context.child_budgets):
         if not (getattr(tool, "supports_delegated_budget", False) and (
@@ -114,15 +100,23 @@ async def invoke_tool_once(
             return ToolResult(success=False, error="DELEGATED_BUDGET_UNSUPPORTED: sub_agent must honor invocation context budgets")
         if any(ledger.used >= ledger.limit for ledger in context.child_budgets):
             return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: no child execution quota remains")
-    if ledgers:
+    if ledgers or check_denials:
         try:
             issues = validate_tool_arguments(tool.parameters, arguments)
         except ToolSchemaValidationError:
             return tool._invalid_schema_result()
         if issues:
             return tool._invalid_arguments_result(issues)
-        if not context.budget_charge.reserve(ledgers):
-            return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: ancestor execution quota exhausted")
+    if check_denials and await run_session_io(denials.blocks, tool.name, arguments):
+        result = ToolResult(success=False, error=(
+            "Deletion was declined for this prompt. Do not retry these paths with other commands "
+            "or tools. Continue with independent work."
+        ))
+        result._invocation_rejected = True
+        context.budget_charge.release_unexecuted()
+        return result
+    if ledgers and not context.budget_charge.reserve(ledgers):
+        return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: ancestor execution quota exhausted")
     if tool_cancellation_requested():
         context.budget_charge.release_unexecuted()
         return ToolResult(success=False, error="Tool execution cancelled before invocation.")
@@ -139,7 +133,7 @@ async def invoke_tool_once(
     except BaseException:
         context.budget_charge.release_unexecuted()
         raise
-    with bind_chat_references(guard, referenced_deletions), capture_permission_requests() as issued:
+    with bind_deletion_denials(denials), capture_permission_requests() as issued:
         if isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False):
             result = await tool.invoke(arguments, context=context)
         else:
@@ -147,22 +141,6 @@ async def invoke_tool_once(
     if issued is not None and result.permission_request:
         result.permission_request = (_BoundPermission(result.permission_request, tool, arguments)
                                      if result.permission_request in issued else None)
-    if guard is not None and referenced_deletions:
-        if result.permission_request:
-            result._referenced_deletions = referenced_deletions
-        elif not result._invocation_rejected and not getattr(result, "bash_id", None):
-            # Background Bash releases references in its monitor after process exit.
-            # The command may have partially succeeded. Never replay it or
-            # replace its outcome with a failure of the derived reference cache.
-            try:
-                await guard.adeleted(referenced_deletions)
-            except (OSError, ValueError, RuntimeError) as exc:
-                _log.warning("Could not update chat references after tool execution: %s", exc)
-                notice = "Chat reference cleanup was incomplete. Keep the tool result and do not repeat the command."
-                if result.success:
-                    result.content = f"{result.content}\n{notice}"
-                else:
-                    result.error = f"{result.error or result.content}\n{notice}"
     if result.permission_request or result._invocation_rejected:
         context.budget_charge.release_unexecuted()
     return result
@@ -366,16 +344,9 @@ async def stream_tool_permission_chain(
             break
 
         if not granted:
-            if result._referenced_deletions and permission_request.get("scope") == "filesystem":
-                # A compound command may also read an unrelated external file.
-                target = await run_session_io(GrantStore.filesystem_target, permission_request)
-                result._referenced_deletions = frozenset(
-                    ref for ref in result._referenced_deletions
-                    if target is not None and (ref.is_relative_to(target) or target.is_relative_to(ref))
-                )
-            if result._referenced_deletions or permission_request.get("chat_reference_delete"):
+            if tool_name == "bash" and permission_request.get("scope") == "safety":
                 result = result.model_copy(update={"error": (
-                    "CHAT_REFERENCE_DELETE_DENIED: Permission was declined. No part of this command ran. "
+                    f"{result.error or 'Approval required.'} Permission was declined. No part of this command ran. "
                     "Do not retry these paths with other commands or tools. Continue with independent work."
                 )})
             elif permission_request.get("scope") == "filesystem" and permission_request.get("path"):

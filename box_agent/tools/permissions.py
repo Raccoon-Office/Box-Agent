@@ -284,6 +284,8 @@ class PermissionEngine:
     ):
         self._policy = policy
         self._workspace_dir = workspace_dir.resolve()
+        self._session_scratch: Path | None = None
+        self._scratch_roots: tuple[Path, ...] = ()
         self._grant_store = grant_store
         if policy.session_workspace_root:
             self._session_workspace_root = Path(policy.session_workspace_root).expanduser().resolve()
@@ -312,7 +314,9 @@ class PermissionEngine:
         package_root = Path(__file__).resolve().parents[1]
         product_roots = [package_root]
         try:
-            product_roots.append(state_path("", home_dir=self._home_dir).resolve())
+            profile = state_path("", home_dir=self._home_dir).resolve()
+            product_roots.append(profile)
+            self._scratch_roots = (profile / "sessions", profile / "recovered-sessions", profile / "scratch")
         except (OSError, RuntimeError):
             pass
         if getattr(sys, "frozen", False):
@@ -456,6 +460,24 @@ class PermissionEngine:
     def attachment_versions(self) -> AttachmentVersions | None:
         return self._grant_store.attachment_versions if self._grant_store else None
 
+    def with_session_scratch(self, path: Path) -> PermissionEngine:
+        """Scope the profile's scratch exception to this tool set, sharing its regular grants."""
+        engine = copy(self)
+        # Resolve storage aliases (e.g. /var or an 8.3 name), never a symlink
+        # replacing the session directory or scratch itself.
+        storage = path.parent.parent
+        try:
+            canonical = storage.resolve(strict=False)
+        except (OSError, RuntimeError):
+            log.warning("permission/scratch_root_unresolved path=%s", storage, exc_info=True)
+            canonical = storage
+        engine._session_scratch = canonical / path.parent.name / path.name
+        for base in (storage, canonical):
+            root = base if path.name == "scratch" else base / path.parent.name
+            if root not in engine._scratch_roots:
+                engine._scratch_roots += (root,)
+        return engine
+
     def with_attachment_grants(self, grants: GrantStore) -> PermissionEngine:
         """Use candidate grants for input validation without changing live tools."""
 
@@ -506,6 +528,16 @@ class PermissionEngine:
             and self._is_managed_soffice_read(path, resolved)
         ):
             return PermissionDecision(allowed=True)
+
+        # Product grants must not expose a sibling session's temporary files
+        # or follow a link from this session's scratch to an external target.
+        scratch = self._session_scratch
+        if scratch is not None:
+            if resolved.is_relative_to(scratch):
+                return PermissionDecision(allowed=True)
+            if any(candidate.is_relative_to(root) for candidate in (resolved, path.absolute())
+                   for root in self._scratch_roots):
+                return PermissionDecision(allowed=False, reason=f"Access denied outside this session's scratch: {path}")
 
         if tool_name == "bash" and self._is_bash_product_path(path):
             return PermissionDecision(allowed=True)
@@ -968,6 +1000,7 @@ def expand_inline_shell_path_variables(
         scratch_dir = environment.get("BOX_AGENT_SCRATCH_DIR")
         if isinstance(scratch_dir, str) and scratch_dir.strip() and os.path.isabs(scratch_dir):
             path_vars["BOX_AGENT_SCRATCH_DIR"] = scratch_dir
+            path_vars["env:BOX_AGENT_SCRATCH_DIR"] = scratch_dir
     home = _resolve_home_dir(environment)
 
     def substitute_known(value: str) -> str:

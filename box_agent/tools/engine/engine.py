@@ -15,7 +15,7 @@ from typing import Any
 
 from ...events import AgentEvent, ArtifactEvent, LLMActivityEvent, ToolCallResult, ToolCallStart
 from ...artifact_publication import apply_delivery_policy
-from ..chat_references import ChatReferences
+from ..chat_references import DeletionDenials
 from ...kernel.hook_types import HookContext, ResultText, ResultTextResolution, copy_data
 from ...loop_guards import (
     FINAL_SUMMARY_EXCLUDED_TOOLS,
@@ -31,7 +31,7 @@ from .convergence import (
     closeout_tool_reserve_guidance,
 )
 from ...schema import Message, ToolCall
-from ...session_log import SessionLogDurabilityError, run_session_write
+from ...session_log import SessionLogDurabilityError, run_session_io, run_session_write
 from ...session_trace import emit_session_trace
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
 from ..file_change_receipts import persist_file_change
@@ -114,8 +114,7 @@ class DefaultToolEngine:
         )
 
     async def aconfigure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
-        # Rebuilding ChatReferences can persist legacy file references.
-        await run_session_write(context.session_log, self.configure_run, context, options)
+        await run_session_io(self.configure_run, context, options)
 
     def configure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
         """Bind run services once; keep every session-owned object borrowed."""
@@ -124,10 +123,7 @@ class DefaultToolEngine:
                 "artifact_root_dir is deprecated and ignored; artifact discovery uses workspace_dir"
             )
         self._context, self._options = context, options
-        self._references = (
-            ChatReferences(context.workspace_dir, context.messages, context.session_log)
-            if context.workspace_dir else None
-        )
+        self._deletion_denials = DeletionDenials(context.workspace_dir) if context.workspace_dir else None
         self._ancestor_budgets = current_budgets()
         self._delegated_budget = (
             DelegatedBudget(options.max_delegated_tool_calls)
@@ -147,8 +143,6 @@ class DefaultToolEngine:
         self._budget.sync_user_messages(
             context.messages, workspace_dir=context.workspace_dir
         )
-        if self._references is not None:
-            self._budget.record_chat_reference_paths(self._references.paths)
         self._step_blocked_all_tools = False
         self._search = WebSearchPolicy(options.web_search_batch_size, options.tool_call_limits.get("web_search", 0))
         self._recovery: _ModelHistoryPlaceholderRecovery | None = None
@@ -425,7 +419,7 @@ class DefaultToolEngine:
             parent_tool_call_id=call.call_id, skill_reader=self._context.skill_reader,
             batch_token=self._batch_token,
             child_budgets=self._child_budgets, budget_charge=call.budget_charge,
-            chat_references=self._references,
+            deletion_denials=self._deletion_denials,
             completion_gate=self._context.completion_gates.get(call.name),
             execution_review=self._budget.execution_review,
             capability_gates=tuple(self._context.completion_gates.values()),
@@ -442,10 +436,6 @@ class DefaultToolEngine:
                 raw_output=_trace_safe_tool_raw_output(result.raw_output),
                 tool_id=call.tool_id, server_name=call.server_name,
             )
-
-    async def _retain_displayed_file(self, artifact: ArtifactEvent) -> None:
-        if self._references is not None:
-            await run_session_write(self._context.session_log, self._references.retain, Path(artifact.abs_path))
 
     def _observe_script_result(
         self, call: ToolCallRecord, result: ToolResult, paths: set[Path],
@@ -504,10 +494,9 @@ class DefaultToolEngine:
                     async for record in records:
                         if isinstance(record, PermissionChainCompleted):
                             result, call.policy_decision = record.result, record.policy_decision
-                            if self._references is not None and call.policy_decision and call.policy_decision.get("decision") == "denied":
-                                await run_session_write(
-                                    context.session_log, self._references.denied,
-                                    result.permission_request or {}, result._referenced_deletions,
+                            if self._deletion_denials and call.policy_decision and call.policy_decision.get("decision") == "denied":
+                                await run_session_io(
+                                    self._deletion_denials.record, call.name, call.arguments, result.permission_request or {},
                                 )
                         else:
                             yield self._event(record, control.step)
@@ -710,16 +699,6 @@ class DefaultToolEngine:
                 call, result, {Path(artifact.abs_path) for artifact in artifacts},
                 call.before_files, after,
             )
-        # Commit retention before exposing either the structured result or its
-        # artifact events. A consumer may render a file from either channel.
-        if self._references is not None and call.user_visible and result.success and not temporary:
-            def retain_result():
-                self._references.retain_text(outcome.visible_content)
-                self._references.retain_output(result.raw_output)
-
-            await run_session_write(context.session_log, retain_result)
-        for artifact in artifacts:
-            await self._retain_displayed_file(artifact)
         for event in outcome.events:
             yield event
         for artifact in artifacts:
@@ -930,7 +909,6 @@ class DefaultToolEngine:
                     ):
                         emitted.add(artifact.abs_path)
                         call_artifacts.append(artifact)
-                        await self._retain_displayed_file(artifact)
                         yield artifact
                     extra = _detect_file_artifacts(
                         call_id, tool_name, evidence_files,
@@ -940,7 +918,6 @@ class DefaultToolEngine:
                     for artifact in extra:
                         emitted.add(artifact.abs_path)
                         call_artifacts.append(artifact)
-                        await self._retain_displayed_file(artifact)
                         yield artifact
                     if evidence_text:
                         extra = _detect_text_artifacts(
@@ -951,7 +928,6 @@ class DefaultToolEngine:
                         for artifact in extra:
                             emitted.add(artifact.abs_path)
                             call_artifacts.append(artifact)
-                            await self._retain_displayed_file(artifact)
                             yield artifact
                     changed_paths.update(Path(artifact.abs_path) for artifact in call_artifacts)
             for call in parallel:

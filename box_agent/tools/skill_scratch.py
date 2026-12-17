@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from contextvars import copy_context
@@ -18,12 +19,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 from uuid import uuid4
-from weakref import WeakValueDictionary
 
+from ..user_paths import box_agent_home
 
 
 SKILL_SCRATCH_DIR_NAME = ".box-agent-scratch"
 SKILL_SCRATCH_ENV = "BOX_AGENT_SCRATCH_DIR"
+_RETENTION_SECONDS = 7 * 24 * 60 * 60
+_SWEEP_INTERVAL_SECONDS = 3600
+_SWEEP_TIMEOUT_SECONDS = 10.0
+_last_sweep: dict[Path, float] = {}
+_sweep_lock = threading.Lock()
 _PREPARE_TIMEOUT_SECONDS = 5.0
 _CLEANUP_TIMEOUT_SECONDS = 10.0
 _DIAGNOSE_TIMEOUT_SECONDS = 2.0
@@ -72,31 +78,8 @@ class SkillScratchDirectory:
     path: Path
     device: int
     inode: int
-    _protected_references: set[Path] = field(default_factory=set, init=False, repr=False, compare=False)
+    _recovery_dirs: set[Path] = field(default_factory=set, init=False, repr=False, compare=False)
     _cleanup_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
-
-
-_active_scratch_dirs: WeakValueDictionary[Path, SkillScratchDirectory] = WeakValueDictionary()
-
-
-def _scratch_owner(path: Path) -> SkillScratchDirectory | None:
-    for parent in (path, *path.parents):
-        scratch = _active_scratch_dirs.get(parent)
-        if scratch is not None:
-            return scratch
-    return None
-
-
-def protect_scratch_reference(path: Path) -> None:
-    """Preserve a chat path during scratch cleanup."""
-    if (scratch := _scratch_owner(path)) is not None:
-        scratch._protected_references.add(path)
-
-
-def release_scratch_reference(path: Path) -> None:
-    """Release a scratch path after a confirmed chat-reference deletion."""
-    if (scratch := _scratch_owner(path)) is not None:
-        scratch._protected_references.discard(path)
 
 
 class SkillScratchUnavailable(RuntimeError):
@@ -105,7 +88,7 @@ class SkillScratchUnavailable(RuntimeError):
     def __init__(self, path: Path, reason: str, *, path_validated: bool = False):
         super().__init__(f"{self.code}: {path}: {reason}")
         # True only when every existing component was checked to be a real
-        # directory inside the workspace, so a command may still be given it.
+        # directory under the trusted root, so a command may still be given it.
         self.path_validated = path_validated
 
 
@@ -164,7 +147,7 @@ def _diagnose_failure(workspace: Path, planned: Path, error: BaseException) -> d
     }
     try:
         fields["workspace_state"] = _describe_path(workspace)
-        fields["scratch_root_state"] = _describe_path(workspace / SKILL_SCRATCH_DIR_NAME)
+        fields["scratch_root_state"] = _describe_path(planned.parent)
         fields["planned_state"] = _describe_path(planned)
         fields["hints"] = ",".join(_location_hints(workspace)) or "none"
     except Exception:
@@ -179,10 +162,16 @@ def _format_fields(fields: dict[str, object]) -> str:
 class SessionSkillScratch:
     """Prepare one session-owned directory on first use by a tool."""
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, *, session_dir: Path | None = None):
         self._workspace = workspace
-        self._path = workspace / SKILL_SCRATCH_DIR_NAME / uuid4().hex
+        self.session_dir = session_dir
+        if session_dir is not None:
+            # The open SessionLog owns this directory and holds its writer lock.
+            self._path = session_dir / "scratch"
+        else:
+            self._path = box_agent_home() / "scratch" / uuid4().hex
         self.prepared: SkillScratchDirectory | None = None
+        self.can_export = True
         self._preparing: asyncio.Task[SkillScratchDirectory | SkillScratchUnavailable] | None = None
         self._cleanup: asyncio.Future[list[str]] | None = None
         self._retired: list[SkillScratchDirectory] = []
@@ -206,9 +195,9 @@ class SessionSkillScratch:
             self._log_failure(("timeout",), {
                 "error_type": "Timeout", "timeout_seconds": _PREPARE_TIMEOUT_SECONDS,
                 "workspace": str(self._workspace), "planned_path": str(self._path),
-                "hints": ",".join(_location_hints(self._workspace)) or "none",
             })
             # Unknown state: preparation has not validated the path yet.
+            self.can_export = False
             raise SkillScratchUnavailable(self._path, "timed out preparing the directory") from None
         if isinstance(result, SkillScratchUnavailable):
             raise result
@@ -220,13 +209,23 @@ class SessionSkillScratch:
         self._logged_failure = key
         _log.warning("skill_scratch/unavailable %s", _format_fields(fields))
 
+    def _prepare_directory(self) -> SkillScratchDirectory:
+        root = self.session_dir
+        if root is None:
+            root = self._path.parent.parent
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif _is_link_or_reparse_point(root.lstat()):
+            raise RuntimeError(f"Session directory must be a real directory: {root}")
+        directory = prepare_skill_scratch_dir(root, scratch_root_dir=self._path)
+        if self.session_dir is not None:
+            os.utime(directory.path)
+        return directory
+
     async def _prepare(self) -> SkillScratchDirectory | SkillScratchUnavailable:
         # A cancelled or timed-out tool can leave the OS call running. Keep it
         # shared so retries cannot start duplicate preparation while it runs.
         try:
-            directory = await _run_scratch_io(
-                prepare_skill_scratch_dir, self._workspace, scratch_root_dir=self._path,
-            )
+            directory = await _run_scratch_io(self._prepare_directory)
         except Exception as exc:
             try:
                 fields = await asyncio.wait_for(
@@ -238,9 +237,10 @@ class SessionSkillScratch:
                           "workspace": str(self._workspace), "planned_path": str(self._path),
                           "diagnostics": "unavailable"}
             # prepare_skill_scratch_dir raises RuntimeError for its safety checks
-            # (links, reparse points, non-directories, workspace escape). Only a
+            # (links, reparse points, non-directories, root escape). Only a
             # plain OS error leaves the checked components trustworthy.
             path_validated = isinstance(exc, OSError)
+            self.can_export = path_validated
             fields["path_validated"] = path_validated
             self._log_failure(
                 (type(exc).__name__, getattr(exc, "winerror", None), getattr(exc, "errno", None),
@@ -253,6 +253,7 @@ class SessionSkillScratch:
         if self._logged_failure is not None:
             _log.info("skill_scratch/recovered path=%r", str(directory.path))
             self._logged_failure = None
+        self.can_export = True
         self.prepared = directory
         return directory
 
@@ -268,7 +269,7 @@ async def try_prepare_scratch(scratch: SessionSkillScratch) -> bool:
 
     Raises ``SkillScratchUnavailable`` when the path was rejected by a safety
     check or its state is unknown (timeout): handing it to a command could
-    follow a link out of the workspace, so the tool must fail instead.
+    follow an untrusted link. Unrelated commands can still run without it.
     """
     try:
         await scratch.ensure()
@@ -317,7 +318,7 @@ def prepare_skill_scratch_dir(
     *,
     scratch_root_dir: str | Path | None = None,
 ) -> SkillScratchDirectory:
-    """Create a workspace-contained Skill scratch root without accepting links."""
+    """Create scratch below the supplied trusted root without accepting links."""
     workspace_path = _absolute_without_resolving(workspace_dir)
     workspace_root = workspace_path.resolve(strict=True)
     requested_path = (
@@ -331,20 +332,18 @@ def prepare_skill_scratch_dir(
         raise RuntimeError(
             f"Skill scratch root must stay within the workspace: {requested_path}"
         ) from error
-    if not relative_path.parts:
+    if not relative_path.parts or ".." in relative_path.parts:
         raise RuntimeError("Skill scratch root must not be the workspace root")
 
     scratch_dir = workspace_root / relative_path
     stats = _prepare_real_directory_chain(workspace_root, relative_path)
     if os.name != "nt":
         scratch_dir.chmod(0o700)
-    scratch = SkillScratchDirectory(
+    return SkillScratchDirectory(
         path=scratch_dir,
         device=stats.st_dev,
         inode=stats.st_ino,
     )
-    _active_scratch_dirs[scratch_dir] = scratch
-    return scratch
 
 
 def _prepared_scratch(scratch: SkillScratchDirectory | SessionSkillScratch) -> SkillScratchDirectory | None:
@@ -372,7 +371,7 @@ class _CleanupLease:
         finally:
             prepared._cleanup_lock.release()
 
-    def detach(self, entry: Path, isolated: Path) -> bool:
+    def detach(self, entry: Path, isolated: Path, prepared: SkillScratchDirectory) -> bool:
         # Order the handoff against the live rename without holding the lock
         # across the filesystem call. The event loop can always revoke it.
         with self._lock:
@@ -392,7 +391,7 @@ class _CleanupLease:
             except OSError:
                 # Protect the private directory as a unit, including isolated symlinks.
                 recovery_dir = isolated.parent
-                protect_scratch_reference(recovery_dir)
+                prepared._recovery_dirs.add(recovery_dir)
                 _log.warning("skill_scratch/cleanup_restore_failed path=%r isolated=%r",
                              str(entry), str(isolated), exc_info=True)
         return not expired
@@ -448,37 +447,18 @@ def _clean_prepared_scratch(prepared: SkillScratchDirectory, lease: _CleanupLeas
     ):
         raise RuntimeError(f"Skill scratch root must be a real directory: {scratch_dir}")
 
-    references = prepared._protected_references
-    for path in tuple(references):
-        if lease.stopped:
-            return []
-        try:
-            path.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            if not lease.stopped:
-                references.discard(path)
-        except OSError:
-            # An inaccessible preview must stay protected for later cleanups.
-            continue
-    # Other sessions can add references from their session I/O workers.
-    protected = references.copy()
-    if scratch_dir in protected:
-        return []
-    protected_entries = {path.relative_to(scratch_dir).parts[0] for path in protected}
     removed: list[str] = []
     quarantine = None
     try:
         for entry in scratch_dir.iterdir():
             if lease.stopped:
                 break
-            if entry == quarantine or entry.name in protected_entries:
-                continue
-            if lease.stopped:
+            if entry == quarantine or entry in prepared._recovery_dirs:
                 continue
             if quarantine is None:
                 quarantine = Path(tempfile.mkdtemp(prefix=".cleanup-", dir=scratch_dir))
             isolated = quarantine / entry.name
-            if not lease.detach(entry, isolated):
+            if not lease.detach(entry, isolated, prepared):
                 break
             try:
                 entry_mode = isolated.lstat().st_mode
@@ -504,7 +484,9 @@ def _clean_prepared_scratch(prepared: SkillScratchDirectory, lease: _CleanupLeas
     return removed
 
 
-async def acleanup_skill_scratch_dir(scratch: SkillScratchDirectory | SessionSkillScratch) -> list[str]:
+async def acleanup_skill_scratch_dir(
+    scratch: SkillScratchDirectory | SessionSkillScratch, *, remove_empty_root: bool = False,
+) -> list[str]:
     """Clean scratch off the event loop, waiting at most ``_CLEANUP_TIMEOUT_SECONDS``.
 
     A timed-out or cancelled waiter revokes further moves from the live directory.
@@ -528,6 +510,8 @@ async def acleanup_skill_scratch_dir(scratch: SkillScratchDirectory | SessionSki
             if lease.stopped:
                 break
             removed.extend(await _run_scratch_io(lease.clean, directory))
+            if remove_empty_root and not lease.stopped:
+                await _run_scratch_io(directory.path.rmdir)
             if session is not None and directory in session._retired and not lease.stopped:
                 session._retired.remove(directory)
         return removed
@@ -554,8 +538,112 @@ async def acleanup_skill_scratch_dir(scratch: SkillScratchDirectory | SessionSki
             task.add_done_callback(lambda done: done.cancelled() or done.exception())
 
 
-async def close_skill_scratch_dir(scratch: SkillScratchDirectory | SessionSkillScratch) -> None:
+async def close_skill_scratch_dir(scratch: SessionSkillScratch) -> None:
+    """Unlogged sessions have no resumable state. Leave logged sessions intact."""
+    if scratch.session_dir is not None:
+        return
     try:
-        await acleanup_skill_scratch_dir(scratch)
+        await acleanup_skill_scratch_dir(scratch, remove_empty_root=True)
+    except FileNotFoundError:
+        pass
     except Exception:
-        logging.getLogger(__name__).warning("Could not clean session scratch directory", exc_info=True)
+        _log.warning("skill_scratch/close_failed path=%r", str(scratch.path), exc_info=True)
+
+
+def _expire_scratch(root: Path, cutoff: float, deadline: float) -> None:
+    """Detach idle scratch under the existing session lock. Never sweep a workspace."""
+    from ..session_log import SessionLogInUseError, _acquire_writer_lock, _release_writer_lock
+
+    if _is_link_or_reparse_point(root.lstat()):
+        return
+    for session in root.iterdir():
+        if time.monotonic() >= deadline:
+            return
+        if len(session.name) != 64 or any(c not in "0123456789abcdef" for c in session.name):
+            continue
+        path = session / "scratch"
+        expired = session / ".scratch-expired"
+        try:
+            if _is_link_or_reparse_point(session.lstat()):
+                continue
+            # Only process directories owned by a SessionLog. A previous cleanup
+            # may have left a detached tree after a Windows file sharing error.
+            log = session / "session.jsonl"
+            marker = session / ".writer.lock"
+            if _is_link_or_reparse_point(marker.lstat()):
+                continue
+            # A partially removed tree is already detached. Its own mtime and
+            # new activity in the live session must not restart its retention.
+            if expired.exists():
+                detached = expired.lstat()
+                if not stat.S_ISDIR(detached.st_mode) or _is_link_or_reparse_point(detached):
+                    continue
+                if time.monotonic() >= deadline:
+                    return
+                shutil.rmtree(expired)
+
+            stats = path.lstat()
+            if (not stat.S_ISDIR(stats.st_mode) or _is_link_or_reparse_point(stats)
+                    or stats.st_mtime >= cutoff or log.stat().st_mtime >= cutoff):
+                continue
+            if time.monotonic() >= deadline:
+                return
+            lock = _acquire_writer_lock(marker)
+            try:
+                current = path.lstat()
+                if (not os.path.samestat(stats, current) or current.st_mtime >= cutoff
+                        or log.stat().st_mtime >= cutoff or time.monotonic() >= deadline):
+                    continue
+                path.rename(expired)
+            finally:
+                _release_writer_lock(lock)
+            # A slow recursive removal must not hold up a subsequent session open.
+            if time.monotonic() < deadline:
+                shutil.rmtree(expired)
+        except FileNotFoundError:
+            continue
+        except SessionLogInUseError:
+            _log.debug("skill_scratch/active path=%r", str(path))
+        except Exception:
+            _log.warning("skill_scratch/expiry_failed path=%r", str(path), exc_info=True)
+
+
+def schedule_scratch_expiry(root: Path) -> None:
+    """Start bounded, best-effort maintenance without waiting for storage on startup."""
+    now = time.monotonic()
+    if now - _last_sweep.get(root, float("-inf")) < _SWEEP_INTERVAL_SECONDS:
+        return
+    if not _sweep_lock.acquire(blocking=False):
+        return
+
+    def sweep():
+        try:
+            cutoff = time.time() - _RETENTION_SECONDS
+            deadline = now + _SWEEP_TIMEOUT_SECONDS
+            _expire_scratch(root, cutoff, deadline)
+            # Recovery sessions can outlive the desktop entry that opened them.
+            profile = box_agent_home()
+            if time.monotonic() < deadline and root.resolve() == (profile / "sessions").resolve():
+                recovered = profile / "recovered-sessions"
+                if recovered.is_dir():
+                    _expire_scratch(recovered, cutoff, deadline)
+        except Exception:
+            _log.warning("skill_scratch/sweep_failed", exc_info=True)
+        finally:
+            timer.cancel()
+            _sweep_lock.release()
+
+    timer = None
+    try:
+        # A stalled OS call cannot be cancelled. Stop admitting further work at
+        # the deadline and never join its daemon worker on the request path.
+        timer = threading.Timer(_SWEEP_TIMEOUT_SECONDS, _log.warning, args=("skill_scratch/sweep_timeout",))
+        timer.daemon = True
+        timer.start()
+        threading.Thread(target=sweep, name="scratch-expiry", daemon=True).start()
+        _last_sweep[root] = now
+    except Exception:
+        if timer is not None:
+            timer.cancel()
+        _sweep_lock.release()
+        _log.warning("skill_scratch/sweep_unavailable", exc_info=True)

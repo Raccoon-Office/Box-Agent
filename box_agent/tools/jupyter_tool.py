@@ -209,7 +209,7 @@ async def _start_sandbox_kernel(
 
 
 def _kernel_write_guard_setup_code(
-    workspace: Path, reference_policy=None, command_guard="", attachment_versions=None, *, reuse_selection=False,
+    workspace: Path, *, scratch_dir: str | None = None, attachment_versions=None, reuse_selection=False,
 ) -> str:
     """Build kernel code that confines user writes to artifact/internal roots."""
     roots = (
@@ -218,8 +218,9 @@ def _kernel_write_guard_setup_code(
         SANDBOX_BASE_DIR.resolve(),
         RUNTIME_PACKAGES_DIR.resolve(),
     )
+    if scratch_dir is not None:
+        roots += (Path(scratch_dir),)
     encoded_roots = json.dumps([str(root) for root in roots])
-    protected, allowed_deletions = reference_policy or ([], [])
     attachment_setup = kernel_attachment_setup(attachment_versions, reuse_selection=reuse_selection)
     return f"""
 import os as _box_guard_os
@@ -264,7 +265,7 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
                 continue
         return False
 
-    def _box_agent_require_writable(path, operation="write"):
+    def _box_agent_require_writable(path):
         _box_attachment_check_write(path)
         if not _box_agent_path_is_writable(path):
             raise PermissionError(
@@ -272,27 +273,6 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
                 f"{{getattr(_box_guard_sys, '_box_agent_write_roots', ())}}; "
                 f"rejected {{path!r}}"
             )
-        if operation == "write":
-            return
-        if isinstance(path, (str, bytes, _box_guard_os.PathLike)):
-            resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(_box_guard_os.fsdecode(path)))
-            for retained in getattr(_box_guard_sys, "_box_agent_chat_paths", ()):
-                try:
-                    common = _box_guard_os.path.commonpath((retained, resolved))
-                    affected = (
-                        retained == resolved
-                        or common == resolved
-                        or (_box_guard_os.path.isdir(retained) and common == retained)
-                    )
-                except ValueError:
-                    affected = False
-                if affected and not (
-                    operation == "delete"
-                    and resolved in getattr(_box_guard_sys, "_box_agent_chat_delete", ())
-                ):
-                    raise PermissionError(
-                        f"CHAT_REFERENCE_PROTECTED: {{resolved}} is used by chat; preserve it and its dependencies"
-                    )
 
     def _box_agent_write_audit(event, args):
         if not getattr(_box_guard_sys, "_box_agent_write_guard_enabled", False):
@@ -323,14 +303,14 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
                 _box_agent_require_writable(args[0])
             else:
                 path = _box_agent_audit_path(args[0], args[1] if len(args) > 1 else -1)
-                _box_agent_require_writable(path, "delete")
+                _box_agent_require_writable(path)
         elif event in {{"os.rename", "os.replace"}} and len(args) >= 2:
-            _box_agent_require_writable(_box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1), "move")
+            _box_agent_require_writable(_box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1))
             _box_agent_require_writable(_box_agent_audit_path(args[1], args[3] if len(args) > 3 else -1))
         elif event in {{"shutil.copyfile", "shutil.copymode", "shutil.copystat"}} and len(args) >= 2:
             _box_agent_require_writable(args[1])
         elif event == "shutil.rmtree" and args:
-            _box_agent_require_writable(args[0], "delete")
+            _box_agent_require_writable(args[0])
 
     _box_guard_sys.addaudithook(_box_agent_write_audit)
     _box_guard_sys._box_agent_write_guard_installed = True
@@ -339,8 +319,6 @@ _box_guard_sys._box_agent_write_roots = tuple(
     _box_guard_os.path.realpath(root) for root in {encoded_roots}
 )
 _box_guard_sys._box_agent_write_guard_enabled = True
-_box_guard_sys._box_agent_chat_paths = {protected!r}
-_box_guard_sys._box_agent_chat_delete = {allowed_deletions!r}
 """
 
 
@@ -360,7 +338,6 @@ def _execute_with_kernel_write_guard(
     session: "JupyterKernelSession",
     code: str,
     timeout: int,
-    reference_policy=None,
     scratch_dir: str | None = None,
     attachment_versions=None,
 ) -> tuple[str, list[str], Optional[str]]:
@@ -373,9 +350,11 @@ def _execute_with_kernel_write_guard(
         reuse = bool(selected) and getattr(session, "_attachment_selection", None) is selected
         session._attachment_selection = None
         setup = _kernel_write_guard_setup_code(
-            session.workspace, reference_policy, attachment_versions=snapshot, reuse_selection=reuse,
+            session.workspace, scratch_dir=scratch_dir, attachment_versions=snapshot, reuse_selection=reuse,
         )
-        if scratch_dir is not None and scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
+        if scratch_dir is None:
+            setup += f"\n_box_guard_os.environ.pop({SKILL_SCRATCH_ENV!r}, None)\n"
+        elif scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
             # A cleanup handoff can retire the directory inherited at kernel startup.
             setup += f"\n_box_guard_os.environ[{SKILL_SCRATCH_ENV!r}] = {scratch_dir!r}\n"
         setup_result = session.execute(setup, timeout=min(timeout, 10))
@@ -2041,11 +2020,10 @@ class JupyterSandboxTool(Tool):
         session: "JupyterKernelSession | InProcessKernelSession",
         code: str,
         timeout: int,
-        reference_policy=None,
     ) -> tuple[str, list[str], Optional[str]]:
         if isinstance(session, JupyterKernelSession):
             scratch_dir = self.runtime_env.get(SKILL_SCRATCH_ENV) if self._skill_scratch_dir is not None else None
-            return _execute_with_kernel_write_guard(session, code, timeout, reference_policy, scratch_dir, getattr(self, "_attachment_versions", None))
+            return _execute_with_kernel_write_guard(session, code, timeout, scratch_dir, getattr(self, "_attachment_versions", None))
         return session.execute(code, timeout)
 
     @property
@@ -2236,8 +2214,12 @@ If the user forbids installation, do not install packages or trigger environment
             try:
                 await try_prepare_scratch(self._skill_scratch_dir)
             except SkillScratchUnavailable as exc:
-                return ToolResult(success=False, error=str(exc), raw_output={"code": exc.code})
-            self.update_runtime_env({SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path)})
+                if SKILL_SCRATCH_ENV in code.upper() or str(self._skill_scratch_dir.path) in code:
+                    return ToolResult(success=False, error=str(exc), raw_output={"code": exc.code})
+                self.runtime_env.pop(SKILL_SCRATCH_ENV, None)
+                self.update_runtime_env({})
+            else:
+                self.update_runtime_env({SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path)})
         if candidate is not None:
             selected_env = SandboxEnvironment(runtime_env=self.runtime_env, python_path=candidate)
         env = selected_env or self._get_sandbox_env()
@@ -2309,12 +2291,7 @@ If the user forbids installation, do not install packages or trigger environment
         # blocking the event loop (pip installs inside %pip or auto-install can
         # take minutes).  Wrap with an overall timeout as a safety net.
         _EXEC_TIMEOUT = timeout + 15  # write-guard setup (10s) and cleanup (5s)
-        from .chat_references import current_chat_policy
-        reference_policy = current_chat_policy()
         execute_code = self._execute_session_code
-        if reference_policy[0]:
-            from functools import partial
-            execute_code = partial(execute_code, reference_policy=reference_policy)
         try:
             stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
 

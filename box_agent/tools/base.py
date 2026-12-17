@@ -33,7 +33,6 @@ class ToolResult(BaseModel):
     # Trusted invocation state, never inferred from tool-supplied raw output or
     # serialized into protocol/session-log payloads.
     _invocation_rejected: bool = PrivateAttr(default=False)
-    _referenced_deletions: frozenset[Path] = PrivateAttr(default=frozenset())
     _user_browser_tab: str | None = PrivateAttr(default=None)
     _written_file_sha256: str | None = PrivateAttr(default=None)
     _artifact_evidence_files: tuple[Path, ...] = PrivateAttr(default=())
@@ -185,7 +184,7 @@ class ToolInvocationContext:
     skill_reader: Callable[..., ToolResult] | None = None
     child_budgets: tuple[DelegatedBudget, ...] = ()
     budget_charge: BudgetCharge = field(default_factory=BudgetCharge)
-    chat_references: Any = None
+    deletion_denials: Any = None
     completion_gate: Any = None
     # Capability-owned optional check_invocation(name, arguments) callbacks.
     # Kept off the public model schema and evaluated before tool side effects.

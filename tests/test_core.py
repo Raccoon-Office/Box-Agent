@@ -6036,8 +6036,7 @@ def test_snapshot_workspace_excludes_dependencies_caches_and_agent_internals(tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("relink_replacement", [False, True], ids=["old-link", "new-link"])
-async def test_scratch_preview_cleanup_respects_same_turn_deletion(tmp_path, relink_replacement):
-    from box_agent.tools.chat_references import ChatReferences
+async def test_linking_replaced_preview_does_not_exempt_it_from_scratch_cleanup(tmp_path, relink_replacement):
     from box_agent.tools.skill_scratch import (
         SKILL_SCRATCH_DIR_NAME, cleanup_skill_scratch_dir, prepare_skill_scratch_dir,
     )
@@ -6052,10 +6051,7 @@ async def test_scratch_preview_cleanup_respects_same_turn_deletion(tmp_path, rel
 
     class ReplacePreviewTool(EchoTool):
         async def execute(self, **kwargs):
-            references = ChatReferences(tmp_path, session_log=log)
-            assert preview in references.paths
             preview.unlink()
-            references.deleted(frozenset({preview}))
             preview.write_bytes(b"replacement")
             return ToolResult(success=True, content="Replaced the preview")
 
@@ -6075,9 +6071,10 @@ async def test_scratch_preview_cleanup_respects_same_turn_deletion(tmp_path, rel
             workspace_dir=str(tmp_path), session_log=log, max_steps=2,
         ))
         assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.END_TURN for event in events)
-        assert len(list(log.events_of_type("chat/reference_deleted"))) == 1
+        assert not list(log.events_of_type("chat/reference"))
+        assert not list(log.events_of_type("chat/reference_deleted"))
         cleanup_skill_scratch_dir(scratch)
-        assert preview.exists() is relink_replacement
+        assert not preview.exists()
     finally:
         log.close()
 
