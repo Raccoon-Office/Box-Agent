@@ -232,7 +232,6 @@ services:
 除了容器资源限制，还应在 `~/.box-agent/config/config.yaml` 设置运行时限制：
 
 ```yaml
-max_steps: 300
 max_parallel_tools: 8
 parallel_tool_timeout_seconds: 1800
 provider_stale_seconds: 300
@@ -240,20 +239,27 @@ sub_agent_token_limit: null
 sub_agent_batch_synthesis_timeout_seconds: 600
 ```
 
-这些配置分别控制不同操作：`max_steps` 限制顶层模型迭代，`max_parallel_tools`
-限制单步中 `parallel_safe` 调用并发量，`parallel_tool_timeout_seconds` 限制一个
+命令行和桌面端的主 Agent 不限制每轮总步数和直接调用工具的总次数。
+Goal 自动续跑只检查续跑次数和记录到的进展，不限制累计时长。
+旧配置中的 `max_steps`、`goal_autopilot_max_seconds`、
+`tool_limits.general.max_tool_calls` 和 `tool_limits.general.final_summary_after_calls`
+已不再生效，可自行删除。桌面客户端和 Box-Agent 需配套更新，旧客户端仍会按整轮时长停止任务。
+
+同一工具用相同参数连续 3 次返回相同错误后，再次原样调用会收到 `REPEATED_TOOL_FAILURE`。
+只跳过这项操作，Agent 仍可改参数、换工具或向用户询问。其他工具调用成功或用户补充信息后，
+Agent 可以重新尝试原操作。合法的无参数调用可以重复执行。
+
+`max_parallel_tools` 限制单步中 `parallel_safe` 调用并发量，`parallel_tool_timeout_seconds` 限制一个
 并发批次，`provider_stale_seconds` 限制 Provider 流连续无新数据的等待时间，
 `sub_agent_token_limit` 默认 `null`，按实际子模型能力推导安全输入预算；显式正数只作为
 额外上限。最后一项只
 限制传入 `files` 时推导出的无工具综合请求。将最后一项设为 `0` 只会关闭这层额外限制，
 不会关闭 provider timeout。批处理策略还包含文件数量与内容硬限制，详见
 [子 Agent 委派](SUB_AGENT_DELEGATION_CN.md)。
-共享循环耗尽 `max_steps` 后，最多追加一次带收尾指令的模型请求，总结已有结果和剩余缺口。
-工具列表保持不变；模型若继续请求工具，由现有执行器拒绝并返回预算错误，不实际执行。
-例如，`max_steps: 1` 允许一轮工作，必要时再请求一次总结。总结会流式输出并保存，但停止原因
-仍为 `max_steps`（ACP 中为 `max_turn_requests`），不代表任务已完成。使用通用循环的子智能体
-也遵循此规则。取消和模型服务故障保持原有处理；收尾仍为空时，返回原有步数上限提示，
-保留 `max_steps`，不再追加请求。CLI 已输出总结时只补充一行上限提示，不重复打印总结。
+
+子 Agent 和通过 SDK 显式指定步数上限的任务用完步数后，最多再请求一次总结。
+这一阶段的工具调用会收到额度用尽的提示。总结会流式输出并保存，若内容为空则显示步数上限提示。
+停止原因仍为 `max_steps`（ACP 中为 `max_turn_requests`），此时任务可能尚未完成。
 
 与 Claude Code / Codex 一致，模型给出不含工具调用的回复即结束本轮，不再额外请求模型判断"是否提前停下"。
 原先的结束检查（`turn_continuation_judge`）及其 `TURN_COMPLETION_CHECK_TIMEOUT` /

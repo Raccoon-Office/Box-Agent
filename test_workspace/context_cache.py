@@ -275,8 +275,9 @@ def analyze_run(directory: Path) -> dict:
 
 
 def compare_reports(baseline: dict, candidate: dict) -> dict:
+    missing = object()  # A missing limit is unknown, while JSON null explicitly means unlimited.
     mismatches = [key for key in sorted(baseline["conditions"].keys() | candidate["conditions"].keys())
-                  if baseline["conditions"].get(key) != candidate["conditions"].get(key)]
+                  if baseline["conditions"].get(key, missing) != candidate["conditions"].get(key, missing)]
     comparable = not mismatches and baseline.get("version") == candidate.get("version") == VERSION
     def delta(before, after):
         return after - before if comparable and before is not None and after is not None else None

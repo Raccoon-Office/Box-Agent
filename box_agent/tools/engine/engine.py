@@ -256,11 +256,12 @@ class DefaultToolEngine:
 
     def _prepare_paths(self, call: ToolCallRecord) -> str | None:
         context = self._context
-        if "filename" in call.arguments:
-            if call.name == "managed_browser_snapshot":
-                call.snapshot_target = None
-            elif call.name == "managed_browser_take_screenshot":
-                call.screenshot_target = None
+        if "filename" in call.arguments and call.name in {
+            "managed_browser_snapshot", "managed_browser_take_screenshot",
+        }:
+            # The adapter consumes this argument. Generated filenames must not distinguish retries.
+            call.requested_filename = call.arguments["filename"]
+            call.snapshot_target = call.screenshot_target = None
         snapshot, snapshot_error = _prepare_browser_snapshot_output(
             call.name, call.arguments, context.workspace_dir,
         )
@@ -363,6 +364,8 @@ class DefaultToolEngine:
                                or self._argument_error(call, summary) or final_path_error)
                 if final_error:
                     call.allowed, call.rejection = False, final_error
+                elif rejection := self._budget.reject_repeated_failure(call):
+                    call.allowed, call.rejection = False, rejection
         if call.allowed and call.target is not None:
             # Hooks can add interactive capabilities to an otherwise parallel call.
             # Reclassify before dispatch using the final, validated arguments.
@@ -400,9 +403,12 @@ class DefaultToolEngine:
         error = call.rejection if not call.allowed else (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name))
         if call.allowed and call.target is None:
             error = f"Unknown tool: {call.name}"
-        result = ToolResult(
-            success=False, content="", error=error or "", raw_output=call.hook_rejection,
-        ) if not call.allowed or error else None
+        if isinstance(error, ToolResult):
+            result = error
+        else:
+            result = ToolResult(
+                success=False, content="", error=error or "", raw_output=call.hook_rejection,
+            ) if not call.allowed or error else None
         return ToolInvocationRequest(
             call.call_id, call.name, call.arguments, immediate_result=result,
             on_invoke=lambda: setattr(call, "invoked", True),
@@ -518,6 +524,8 @@ class DefaultToolEngine:
             and not result._invocation_rejected
             and (result.raw_output or {}).get("code") not in {"INVALID_TOOL_SCHEMA", "INVALID_TOOL_ARGUMENTS"}
         )
+        if call.executed:
+            self._budget.record_outcome(call, result)
         if control.result_transform is not None:
             result = control.result_transform(call.name, result)
         with bind_tool_cancellation(context.is_cancelled):

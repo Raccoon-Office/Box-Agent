@@ -319,11 +319,10 @@ tools = [
 agent = Agent(
     llm=llm,
     tools=tools,
-    max_steps=100
 )
 ```
 
-CLI `--task` 模式和 ACP 会话会对持久 goal 启用有边界的自动续跑。如果一轮自然结束但 goal 仍是 `active`，Box-Agent 会注入内部 continuation，直到模型调用 `goal_write complete`、调用 `goal_write block`、用户取消，达到 `goal_autopilot_max_turns` / `goal_autopilot_max_seconds` 配置预算，或连续 `goal_autopilot_no_progress_turns` 个自动续跑轮次没有记录到 goal 进展。
+在命令行 `--task` 模式和 ACP 会话中，如果一轮自然结束时 Goal 仍处于 `active` 状态，Box-Agent 会在同一会话中自动继续。续跑不受累计时长限制。Goal 完成、受阻、用户取消、达到续跑次数上限（`goal_autopilot_max_turns`）或连续多轮未记录到进展（`goal_autopilot_no_progress_turns`）时，自动续跑停止。
 
 ### 3.2 添加 MCP 工具
 

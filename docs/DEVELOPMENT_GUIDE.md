@@ -83,7 +83,7 @@ CLI management commands are also scriptable:
 
 ```bash
 box-agent config --get model
-box-agent config --set max_steps 300
+box-agent config --set max_parallel_tools 8
 box-agent config --json
 box-agent doctor --json
 box-agent --task "summarize README.md" --json
@@ -306,11 +306,10 @@ tools = [
 agent = Agent(
     llm=llm,
     tools=tools,
-    max_steps=100
 )
 ```
 
-Durable goals use bounded autopilot in CLI `--task` mode and ACP sessions. If a turn ends while the goal is still `active`, Box-Agent injects an internal continuation until the model calls `goal_write complete`, calls `goal_write block`, the user cancels, the `goal_autopilot_max_turns` / `goal_autopilot_max_seconds` config budget is reached, or `goal_autopilot_no_progress_turns` consecutive automatic continuations make no recorded goal progress.
+Durable goals use autopilot without a time limit in CLI `--task` mode and ACP sessions. If a turn ends while the goal is still `active`, Box-Agent injects an internal continuation until the model calls `goal_write complete`, calls `goal_write block`, the user cancels, the `goal_autopilot_max_turns` config budget is reached, or `goal_autopilot_no_progress_turns` consecutive automatic continuations make no recorded goal progress.
 
 ### 3.2 Adding MCP Tools
 

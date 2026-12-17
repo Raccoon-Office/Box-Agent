@@ -478,10 +478,10 @@ class HookBus:
         context = replace(self.context, event=event, step=self._step)
         await self._observe(context, payload)
 
-    async def fire_agent_start(self, *, messages: list, tools: dict, max_steps: int) -> None:
+    async def fire_agent_start(self, *, messages: list, tools: dict, max_steps: int | None) -> None:
         await self._fire("run.started", messages=messages, tools=tools, max_steps=max_steps)
 
-    async def fire_step_start(self, *, step: int, max_steps: int) -> None:
+    async def fire_step_start(self, *, step: int, max_steps: int | None) -> None:
         await self._fire("step.started", step=step, max_steps=max_steps)
 
     async def fire_llm_response(self, *, response: Any) -> None:

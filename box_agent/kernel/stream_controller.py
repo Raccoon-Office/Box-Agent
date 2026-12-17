@@ -17,8 +17,8 @@ class StreamInterruptionRecovery:
     def __init__(self) -> None:
         self.attempts = 0
 
-    def request(self, *, step: int, max_steps: int) -> str | None:
-        if self.attempts >= 1 or step + 1 >= max_steps:
+    def request(self, *, step: int, max_steps: int | None) -> str | None:
+        if self.attempts >= 1 or (max_steps is not None and step + 1 >= max_steps):
             return None
         self.attempts += 1
         return (
@@ -38,8 +38,8 @@ class RepetitiveStreamRecovery:
     def __init__(self) -> None:
         self.attempts = 0
 
-    def request(self, *, step: int, max_steps: int) -> str | None:
-        if self.attempts >= 1 or step + 1 >= max_steps:
+    def request(self, *, step: int, max_steps: int | None) -> str | None:
+        if self.attempts >= 1 or (max_steps is not None and step + 1 >= max_steps):
             return None
         self.attempts += 1
         return (

@@ -32,7 +32,7 @@ class StepStart:
     """Beginning of an agent step (one LLM call + tool execution cycle)."""
 
     step: int
-    max_steps: int
+    max_steps: int | None
 
 
 @dataclass(frozen=True)

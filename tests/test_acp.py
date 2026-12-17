@@ -6147,7 +6147,7 @@ async def test_acp_goal_write_tool_completes_goal_and_emits_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_goal_autopilot_continues_active_goal_until_complete(tmp_path):
+async def test_acp_goal_autopilot_continues_active_goal_until_complete(tmp_path, monkeypatch):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(
@@ -6160,6 +6160,8 @@ async def test_acp_goal_autopilot_continues_active_goal_until_complete(tmp_path)
     )
     conn = DummyConn()
     llm = GoalAutopilotCompleteLLM()
+    # The first turn can take longer than four hours before Goal continuation.
+    monkeypatch.setattr("box_agent.acp.perf_counter", lambda: 5 * 3600.0 if llm.calls else 0.0)
     agent = BoxACPAgent(conn, config, llm, [], "system")
 
     session = await agent.new_session(

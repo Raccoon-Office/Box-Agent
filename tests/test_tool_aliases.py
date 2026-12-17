@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from box_agent.events import ErrorEvent, ToolCallResult, ToolCallStart
+from box_agent.events import StopReason, ToolCallResult, ToolCallStart
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.tools.bash_tool import BashTool
@@ -298,7 +298,7 @@ async def test_alias_is_canonicalized_before_duplicate_calls_are_removed() -> No
 
 
 @pytest.mark.asyncio
-async def test_alias_is_canonicalized_before_empty_argument_loop_detection() -> None:
+async def test_alias_and_canonical_name_report_missing_arguments_then_allow_repair() -> None:
     tool = RecordingTool()
     llm = SequenceLLM(
         [
@@ -312,6 +312,11 @@ async def test_alias_is_canonicalized_before_empty_argument_loop_detection() -> 
                 tool_calls=[_empty_tool_call("canonical-call", "echo")],
                 finish_reason="tool",
             ),
+            LLMResponse(
+                content="",
+                tool_calls=[_tool_call("repaired-call", "legacy_echo")],
+                finish_reason="tool",
+            ),
             LLMResponse(content="done", finish_reason="stop"),
         ]
     )
@@ -321,13 +326,16 @@ async def test_alias_is_canonicalized_before_empty_argument_loop_detection() -> 
             llm=llm,
             messages=_messages(),
             tools={tool.name: tool},
-            max_steps=3,
+            max_steps=4,
         )
     )
 
-    error = next(event for event in events if isinstance(event, ErrorEvent))
-    assert "2x in a row" in error.message
-    assert "echo" in error.message
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert [result.tool_name for result in results] == ["echo"] * 3
+    assert [result.success for result in results] == [False, False, True]
+    assert all(result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS" for result in results[:2])
+    assert tool.calls == ["hello"]
+    assert events[-1].stop_reason == StopReason.END_TURN
 
 
 @pytest.mark.asyncio

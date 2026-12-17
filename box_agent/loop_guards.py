@@ -82,9 +82,6 @@ WRAPUP_REMAINING: Final[int] = (
     _DEFAULT_TOOL_LIMITS.general.wrapup_remaining_steps
 )
 
-# Abort after this many consecutive all-empty-args tool_call turns.
-EMPTY_ARGS_LIMIT: Final[int] = 2
-
 # Stop a provider stream before a short exact pattern can flood the UI and
 # conversation history. Whitespace is ignored so relays that alternate a tag
 # with blank lines are still caught, while the minimum pattern length and

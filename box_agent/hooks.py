@@ -54,11 +54,11 @@ class BaseHook:
         *,
         messages: list,
         tools: dict[str, Any],
-        max_steps: int,
+        max_steps: int | None,
     ) -> None:
         """Called once before the agent loop begins."""
 
-    async def on_step_start(self, *, step: int, max_steps: int) -> None:
+    async def on_step_start(self, *, step: int, max_steps: int | None) -> None:
         """Called at the beginning of each step (before the LLM call)."""
 
     async def on_llm_response(self, *, response: Any) -> None:
@@ -141,7 +141,7 @@ class HookManager:
     # ── Observational fires ────────────────────────────────
 
     async def fire_agent_start(
-        self, *, messages: list, tools: dict[str, Any], max_steps: int
+        self, *, messages: list, tools: dict[str, Any], max_steps: int | None
     ) -> None:
         for hook in self._hooks:
             method = getattr(hook, "on_agent_start", None)
@@ -152,7 +152,7 @@ class HookManager:
             except Exception as exc:
                 log.warning("Hook %s.on_agent_start failed: %s", type(hook).__name__, exc)
 
-    async def fire_step_start(self, *, step: int, max_steps: int) -> None:
+    async def fire_step_start(self, *, step: int, max_steps: int | None) -> None:
         for hook in self._hooks:
             method = getattr(hook, "on_step_start", None)
             if method is None:
