@@ -1233,7 +1233,7 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
     updates = []
     next_id = 0
 
-    async def rpc(method, params):
+    async def rpc(method, params, *, expected_error=None):
         nonlocal next_id
         next_id += 1
         request_id = next_id
@@ -1244,6 +1244,9 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
             assert line, 'ACP fixture exited before replying'
             message = json.loads(line)
             if message.get('id') == request_id:
+                if expected_error:
+                    assert message['error']['data']['code'] == expected_error
+                    return
                 assert 'error' not in message, message
                 return message['result']
             updates.append(message)
@@ -1272,6 +1275,10 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
         rejected = await rpc('_mcp/apps/call', request(session_id, interactionId='wire-invalid',
             name='refresh_flights', arguments={'previous': 'invalid'}))
         assert rejected['isError']
+        # A header cannot use a saved card as its own grant. This rejection
+        # must leave the same ACP process able to serve the next conversation.
+        await rpc('_mcp/apps/call', request(session_id, header={}, interactionId='mixed',
+                  name='refresh_flights', arguments={}), expected_error='MCP_APP_INVALID_REQUEST')
         second_session = await rpc('session/new', {'cwd': str(state_dir / 'workspace'), 'mcpServers': []})
         second_reply = await rpc('session/prompt', {'sessionId': second_session['sessionId'],
             'prompt': [{'type': 'text', 'text': 'Hello'}]})
@@ -2523,3 +2530,146 @@ async def test_open_app_uses_current_connection_without_reopening_or_reexecuting
         finally:
             if replacement is not None:
                 await replacement.disconnect()
+
+
+def header_fixture(tmp_path, definition):
+    root = tmp_path / "travel" / "root"
+    root.mkdir(parents=True)
+    uri = "ui://flight-fixture/search.html"
+    (root / "plugin.json").write_text(json.dumps({
+        "name": "travel", "version": "1.1.0",
+        "extensions": {"com.raccoon": {"conversationHeader": {
+            "resourceUri": uri, "tool": "refresh_flights", "badgeTool": "list_flights",
+        }}},
+    }))
+    activation = "507b02a7-c724-4282-ac35-ff723dc1c3ef"
+    config = {"x-raccoon-standard-plugin": activation, "env": {"PLUGIN_ROOT": str(root)}}
+    return replace(definition, config=config), {
+        "id": "travel", "version": "1.1.0", "serverName": definition.name,
+        "activation": activation, "resourceUri": uri,
+    }
+
+
+@pytest.mark.asyncio
+async def test_header_reuses_the_active_plugin_without_model_history(tmp_path, monkeypatch, standard_flights):
+    definition, header = header_fixture(tmp_path, standard_flights)
+    async with environment(tmp_path, monkeypatch, standard_definition=definition) as (
+        host, _, llm, backend, original, record,
+    ):
+        session = (await host.new_session(str(tmp_path))).session_id
+        preparations = []
+        prepare = mcp_loader.prepare_mcp_app_connection
+
+        async def track_prepare(*args, **kwargs):
+            preparations.append(kwargs.get("retry_connection", False))
+            return await prepare(*args, **kwargs)
+
+        monkeypatch.setattr(mcp_loader, "prepare_mcp_app_connection", track_prepare)
+        active = backend.session
+        messages = deepcopy(host._sessions[session].agent.messages)
+        base = {"sessionId": session, "header": header}
+        badge = {**base, "interactionId": "badge", "name": "list_flights", "arguments": {}}
+        assert (await host.ext_method("mcp/apps/call", badge))["structuredContent"]["revision"] == 2
+        page = await host.ext_method("mcp/apps/resource", {**base, "uri": header["resourceUri"]})
+        assert "Flights" in page["contents"][0]["text"]
+        bound = {**header, "binding": page["headerBinding"]}
+        refresh = {**base, "header": bound, "interactionId": "refresh",
+                   "name": "refresh_flights", "arguments": {"previous": 2}}
+        result = await host.ext_method("mcp/apps/call", refresh)
+        assert result["structuredContent"]["revision"] == 3
+        assert host._sessions[session].agent.messages == messages
+        assert backend.session is active and len(llm.requests) == llm.initial_request_count
+        assert preparations == [False, True]  # Badge, explicit open. No reconnect on bound calls.
+        assert not any(e["type"].startswith("mcp-app/") for e in
+                       host._sessions[session].agent.session_log._active_events())
+        for index, (change, error) in enumerate([
+            ({"name": "model_only"}, "APP_TOOL_NOT_ALLOWED"),
+            ({"sessionId": original}, "APP_BINDING_EXPIRED"),
+            ({"header": header}, "APP_TOOL_NOT_ALLOWED"),
+            ({"header": {**bound, "version": "2"}}, "APP_SERVER_CHANGED"),
+            ({"header": {**bound, "activation": "retired"}}, "APP_SERVER_CHANGED"),
+            ({"header": {**bound, "id": "other"}}, "APP_SERVER_CHANGED"),
+            ({"toolCallId": "flights-original"}, "MCP_APP_INVALID_REQUEST"),
+        ]):
+            with pytest.raises(RequestError, match=error):
+                await host.ext_method("mcp/apps/call", {**refresh, "interactionId": f"bad-{index}", **change})
+        with pytest.raises(RequestError, match="APP_RESOURCE_NOT_ALLOWED"):
+            await host.ext_method("mcp/apps/resource", {**base, "uri": "flight://details/1"})
+        with pytest.raises(RequestError, match="APP_RESOURCE_NOT_ALLOWED"):
+            await host.ext_method("mcp/apps/resource", {
+                **base, "header": {**header, "resourceUri": "ui://other"}, "uri": "ui://other"})
+        backend.app_generation += 1
+        with pytest.raises(RequestError, match="APP_BINDING_EXPIRED"):
+            await host.ext_method("mcp/apps/call", {**refresh, "interactionId": "expired"})
+        assert [r["name"] for r in calls(record)] == ["list_flights", "list_flights", "refresh_flights"]
+
+
+@pytest.mark.asyncio
+async def test_header_permission_cancel_and_revocation_are_scoped(tmp_path, monkeypatch, standard_flights):
+    definition, header = header_fixture(tmp_path, standard_flights)
+    async with environment(tmp_path, monkeypatch, standard_definition=definition) as (
+        host, _, llm, backend, session, record,
+    ):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def before(context):
+            if context.tool_call_id == "waiting":
+                entered.set()
+                await release.wait()
+            return BeforeToolDecision.deny("Permission denied", "TEST_DENIED")
+
+        class Hooks:
+            def get_hooks(self):
+                return (HookSpec("header-policy", ("tool.before_execution",), "before_tool", before),)
+
+        agent = host._sessions[session].agent
+        agent._plugins = (PluginDescriptor("header.policy", "1.0.0", (HookProviderPort,), Hooks),)
+        params = {"sessionId": session, "header": header, "name": "list_flights", "arguments": {}}
+        with pytest.raises(RequestError, match="MCP_APP_TOOL_DENIED"):
+            await host.ext_method("mcp/apps/call", {**params, "interactionId": "denied"})
+        waiting = {**params, "interactionId": "waiting"}
+        task = asyncio.create_task(host.ext_method("mcp/apps/call", waiting))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            other = (await host.new_session(str(tmp_path))).session_id
+            result = await host.ext_method("mcp/apps/call", {**waiting, "sessionId": other})
+            assert result["structuredContent"]["revision"] == 2
+            assert await host.ext_method("mcp/apps/cancel", {
+                "sessionId": session, "interactionId": "waiting",
+            }) == {"cancelled": True}
+            with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        with pytest.raises(RequestError, match="MCP_APP_INTERACTION_CONFLICT"):
+            await host.ext_method("mcp/apps/call", waiting)
+        monkeypatch.delitem(mcp_loader._mcp_server_definitions, backend.name)
+        with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+            await host.ext_method("mcp/apps/call", {**params, "interactionId": "withdrawn"})
+        assert len(calls(record)) == 2 and len(llm.requests) == llm.initial_request_count
+
+
+@pytest.mark.asyncio
+async def test_header_service_choice_is_explicit_and_limited_to_local_plugins(
+    tmp_path, monkeypatch, standard_flights,
+):
+    definition, header = header_fixture(tmp_path, standard_flights)
+    async with environment(tmp_path, monkeypatch, standard_definition=definition) as (
+        host, _, _, _, session, record,
+    ):
+        params = {"sessionId": session, "header": header, "uri": header["resourceUri"]}
+        definitions = mcp_loader._mcp_server_definitions
+        monkeypatch.setitem(definitions, "peer", replace(definition, name="peer"))
+        with pytest.raises(RequestError, match="APP_RESOURCE_NOT_ALLOWED"):
+            await host.ext_method("mcp/apps/resource", params)
+        path = Path(definition.config["env"]["PLUGIN_ROOT"]) / "plugin.json"
+        manifest = json.loads(path.read_text())
+        manifest["extensions"]["com.raccoon"]["conversationHeader"]["server"] = definition.name
+        path.write_text(json.dumps(manifest))
+        assert (await host.ext_method("mcp/apps/resource", params))["headerBinding"]
+        monkeypatch.setitem(definitions, definition.name, replace(definition, owner="user"))
+        with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+            await host.ext_method("mcp/apps/resource", params)
+        assert len(calls(record)) == 1

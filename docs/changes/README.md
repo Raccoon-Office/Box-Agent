@@ -6,6 +6,15 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-17 — Local standard plugin header Apps
+
+- The [header contract](../integration/mcp-apps.md#本机标准插件的会话标题栏)
+  adds a session-bound alternative to saved-card IDs for local plugins.
+  Only the desktop main process supplies the active installation and holds the
+  resulting binding. Existing cards still require their original snapshots.
+- Pair the Agent runtime and desktop updates. Rolling back the Agent disables
+  interactive headers on the new desktop. No persisted data migration is needed.
+
 ## 2026-12-17 — Main turn limits
 
 - CLI and desktop main turns no longer wrap up or stop at 300 steps or

@@ -110,6 +110,25 @@ def _is_link(info) -> bool:
             or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
+def conversation_header(root: Path, plugin_id: str) -> dict:
+    """Read only the installed native manifest. Optional UI never gates package discovery."""
+    path = root / "plugin.json"
+    if (not root.is_absolute() or root.name != "root" or path.resolve(strict=True) != path
+            or _is_link(path.lstat())):
+        raise ValueError("Invalid plugin manifest")
+    manifest = _MetadataReader(None).read_json(path)
+    # The validated projection owns the version. A native package can omit it
+    # or use a non-portable version that the installer maps to a different ID.
+    if manifest.get("name") != plugin_id:
+        raise ValueError("Plugin identity changed")
+    header = manifest
+    for key in ("extensions", "com.raccoon", "conversationHeader"):
+        header = header.get(key)
+        if not isinstance(header, dict):
+            raise ValueError("Missing conversation header")
+    return header
+
+
 def _package_entries(root: Path) -> dict[str, Path]:
     # Hosts may copy the entire selected package, not just the metadata files.
     # Never follow a link/junction or open a special file (e.g. a named pipe).

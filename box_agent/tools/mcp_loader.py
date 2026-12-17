@@ -4730,6 +4730,48 @@ def current_mcp_app_binding(
                          definition.fingerprint if definition is not None else None, local_plugin)
 
 
+async def prepare_plugin_header(
+    server_name: str, plugin_id: str, version: str, activation: str, resource_uri: str,
+    *, bound: bool, badge_tool: str | None, on_reconnect: Callable[[], None] | None,
+) -> str:
+    """Admit just the published local plugin before joining its lazy connection."""
+    from box_agent.plugins.standard_package import conversation_header
+
+    definition = _mcp_server_definitions.get(server_name)
+    if (not definition or definition.owner != "standard-plugin" or definition.name != server_name
+            or not definition.standard_package or definition.connector_id is not None
+            or definition.standard_package["id"] != plugin_id or definition.standard_package["version"] != version
+            or definition.config.get("x-raccoon-standard-plugin") != activation):
+        raise McpAppError("APP_SERVER_CHANGED")
+    if bound:
+        # Bound requests must match the exact grant issued after a successful UI read.
+        # Never launch a new connection on behalf of a stale panel.
+        return definition.fingerprint
+    root = Path(definition.config.get("env", {}).get("PLUGIN_ROOT", ""))
+    try:
+        header = await asyncio.to_thread(
+            plugin_mcp_io.read, partial(conversation_header, root, plugin_id), wait_for_slot=True,
+        )
+    except (ValueError, OSError) as exc:
+        raise McpAppError("APP_RESOURCE_NOT_ALLOWED") from exc
+    selected = header.get("server")
+    if selected is None:
+        candidates = [d.name for d in _mcp_server_definitions.values()
+                      if d.owner == "standard-plugin" and d.config.get("x-raccoon-standard-plugin") == activation]
+        selected = candidates[0] if len(candidates) == 1 else None
+    if (selected != server_name or header.get("resourceUri") != resource_uri
+            or not resource_uri.startswith("ui://")):
+        raise McpAppError("APP_RESOURCE_NOT_ALLOWED")
+    if badge_tool is not None and badge_tool != header.get("badgeTool"):
+        raise McpAppError("APP_TOOL_NOT_ALLOWED")
+    if _mcp_server_definitions.get(server_name) != definition:
+        raise McpAppError("APP_SERVER_CHANGED")
+    # User-initiated opens can recover a failed transport. Polls can join the
+    # initial handshake, but must not retry a failed connection every interval.
+    await prepare_mcp_app_connection(server_name, frozenset, on_reconnect, retry_connection=badge_tool is None)
+    return definition.fingerprint
+
+
 async def prepare_mcp_app_connection(
     server_name: str, selected_connectors: Callable[[], frozenset[str]], on_reconnect: Callable[[], None] | None,
     *, retry_connection: bool = False,

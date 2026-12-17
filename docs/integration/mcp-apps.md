@@ -18,6 +18,49 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 原 descriptor、参数 schema、UI 元数据、可见性和调用路径保持不变；此规则不增加执行层限制，
 也不修改 Seko 服务端。更新 runtime 并重启后需在新任务中验证真实模型选路效果。
 
+## 本机标准插件的会话标题栏
+
+插件通过根目录 `plugin.json` 声明入口。服务按 MCP Apps 协议在工具的
+`_meta.ui.resourceUri` 中公布同一页面，返回 `text/html;profile=mcp-app`。
+下面以日历插件为例。只有一个 MCP 服务时可省略 `server`，多个服务必须明确选择一个。
+
+```json
+{
+  "name": "calendar",
+  "version": "1.0.0",
+  "extensions": {
+    "com.raccoon": {
+      "conversationHeader": {
+        "title": "日历",
+        "content": "查看当天安排",
+        "server": "calendar-local",
+        "resourceUri": "ui://calendar/panel",
+        "tool": "calendar_refresh",
+        "badgeTool": "calendar_badge"
+      }
+    }
+  }
+}
+```
+
+- `tool` 和 `badgeTool` 可分别省略。两者都需要允许 `app` 调用。
+  初始参数有 `sessionId`，按可用性附带 `liveTurns` 和 `sessionPoints`。
+  徽章另有 `runningCount`，应只读，返回例如
+  `{"structuredContent":{"segments":[{"key":"today","text":"3 项安排"}]},"content":[]}`。
+  其他业务参数的默认值由插件决定。浮窗使用标准的 `tools/call`，只可访问同一服务。
+- 桌面主进程从当前账号的启用记录和已安装声明生成 `header`，包含
+  `id`、`version`、`activation`、`serverName` 和 `resourceUri`。
+  ACP 的 `_mcp/apps/resource` 和 `_mcp/apps/call` 支持在真实 `sessionId` 下
+  传入此对象，和历史卡片的 `toolCallId` 互斥。没有授权绑定时仅允许读取声明的
+  页面和调用声明的徽章工具。Box 核验本机启用记录并按需连接，读取页面成功后
+  返回 `headerBinding`。主进程在本次浮窗请求的 `header.binding` 中带回它，
+  不向页面暴露。切换会话、重新启用插件或替换连接后需要重新打开。
+- 调用复用现有 App 工具可见性、权限协商、执行检查与 `_mcp/apps/cancel`。
+  这条路径不发模型请求，不生成聊天卡片。每次调用使用新的 `interactionId`，
+  结果不明时不得自动重放。徽章拒绝后暂停轮询。普通卡片仍从历史调用恢复。
+- 需配套更新客户端与 Agent。更新前支持静态标题栏的客户端可继续显示文本。
+  不支持此协议时客户端不得直接启动服务。同类新插件只需实现上述声明和服务。
+
 ## 消息标识与完整快照
 
 可信 MCP 工具执行捕获成功后，ACP `tool_call_update._meta.mcpApp` 为：
