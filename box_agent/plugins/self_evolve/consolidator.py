@@ -9,7 +9,7 @@ from box_agent.session_log import run_session_io
 
 from .records import apply_operations, eligible_observations
 from .models import (
-    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, digest,
+    EXTRACTOR_VERSION, PROMPT_VERSION, ConsolidationInput, EvidenceRejected, digest,
     fact_evidence_steps, valid_text,
 )
 from .prompts import OPERATION_CONSOLIDATION_PROMPT
@@ -49,13 +49,26 @@ class ObservationConsolidator:
     def operations(
         batch_id: str, proposal: dict, previous: dict[str, dict], facts_by_ref: dict[str, dict],
     ) -> list[dict]:
-        if not isinstance(proposal, dict) or set(proposal) != {'observations', 'reason'}:
+        if not isinstance(proposal, dict) or proposal.keys() - {'retired'} != {'observations', 'reason'}:
             raise EvidenceRejected('invalid_observation_response')
         rows, reason = proposal['observations'], proposal['reason']
         if not isinstance(rows, list) or not valid_text(reason, None):
             raise EvidenceRejected('invalid_observation_response')
         if classify_forbidden_content(reason) == 'secret':
             raise EvidenceRejected('unsafe_observation_content')
+
+        # An omitted old row could have been dropped or merged. Never infer the
+        # relationship from text or attach its evidence to unrelated survivors.
+        retired = proposal.get('retired', {})
+        if not isinstance(retired, dict) or not retired.keys() <= previous.keys():
+            raise EvidenceRejected('invalid_observation_retirement')
+        inherited = {}
+        for source, target in retired.items():
+            if target is None:
+                continue
+            if not isinstance(target, str) or target not in previous or target in retired:
+                raise EvidenceRejected('invalid_observation_retirement')
+            inherited.setdefault(target, []).extend(previous[source]['fact_ids'])
 
         operations, retained = [], set()
         for index, row in enumerate(rows):
@@ -78,7 +91,7 @@ class ObservationConsolidator:
             old = previous.get(alias)
             old_ids = old['fact_ids'] if old else []
             referenced_ids = [facts_by_ref[ref]['fact_id'] for ref in refs]
-            sources = list(dict.fromkeys([*old_ids, *referenced_ids]))
+            sources = list(dict.fromkeys([*old_ids, *inherited.get(alias, ()), *referenced_ids]))
             if old is not None:
                 retained.add(alias)
                 if sources == old_ids and all(row[k] == old[k] for k in OBSERVATION_FIELDS):
@@ -90,11 +103,14 @@ class ObservationConsolidator:
             operations.append({'operation': 'update' if old else 'create', 'reason': reason,
                                'expected_revision': old['revision'] if old else 0, 'record': record})
 
-        for alias, old in previous.items():
-            if alias not in retained:
-                record = {**pick_record(old), 'status': 'disabled', 'status_reason': reason, 'superseded_by': None}
-                operations.append({'operation': 'update', 'reason': reason,
-                                   'expected_revision': old['revision'], 'record': record})
+        if previous.keys() - retained != retired.keys():
+            raise EvidenceRejected('invalid_observation_retirement')
+        for alias, target in retired.items():
+            old = previous[alias]
+            record = {**pick_record(old), 'status': 'disabled', 'status_reason': reason,
+                      'superseded_by': previous[target]['observation_id'] if target is not None else None}
+            operations.append({'operation': 'update', 'reason': reason,
+                               'expected_revision': old['revision'], 'record': record})
         return operations
 
     async def process(self, job: dict, facts: list[dict]) -> list[dict]:
@@ -131,7 +147,7 @@ class ObservationConsolidator:
                             "new_facts": usable, "related_observations": related,
                         })
                         batch_id = digest(owner, [f["fact_id"] for f in batch])
-                        signature = digest(payload, [f["fact_id"] for f in usable],
+                        signature = digest(PROMPT_VERSION, payload, [f["fact_id"] for f in usable],
                                            [(r["observation_id"], r["revision"]) for r in related])
                         entry = cached.get(batch_id)
                         if entry is None or entry["input"] != signature:

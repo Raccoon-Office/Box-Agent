@@ -104,10 +104,16 @@ class ExperienceStore:
             db.execute("UPDATE sources SET cursor=? WHERE path=?", (canonical(boundary), path))
             return True
 
-    def next_job(self) -> dict | None:
+    def next_job(self, route: str) -> dict | None:
         with self.db() as db:
-            row = db.execute("SELECT qa_id FROM jobs WHERE state NOT IN "
-                             "('completed','redacted','failed') ORDER BY rowid LIMIT 1").fetchone()
+            # Finish prepared disk writes first, even after an endpoint switch.
+            # Unknown or unavailable routes stay queued without blocking others.
+            row = db.execute("""
+                SELECT qa_id FROM jobs WHERE state = 'committing'
+                    OR (state NOT IN ('completed','redacted','failed')
+                        AND json_extract(locator, '$.learning_route') = ?)
+                ORDER BY state = 'committing' DESC, rowid LIMIT 1
+            """, (route,)).fetchone()
         return self.job(row[0]) if row else None
 
     def enqueue(self, locator: dict) -> None:

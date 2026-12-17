@@ -29,7 +29,8 @@ class Provider:
     model = "offline"
     max_output_tokens = 1024
 
-    def __init__(self, respond=None):
+    def __init__(self, respond=None, *, retired=None):
+        self.retired = retired or {}
         self.requests = []
         self.respond = respond
 
@@ -46,7 +47,8 @@ class Provider:
         else:
             rows = [{**row, "fact_refs": []} for row in payload["related_observations"]]
             rows.append(new_row("建议 " + payload["new_facts"][0]["content"], ["F1"]))
-        return LLMResponse(content=json.dumps({"observations": rows, "reason": "evidence"}), finish_reason="stop")
+        response = {"observations": rows, "retired": self.retired, "reason": "evidence"}
+        return LLMResponse(content=json.dumps(response), finish_reason="stop")
 
 
 @pytest.fixture
@@ -156,7 +158,7 @@ async def test_edits_keep_prior_evidence_and_replayed_facts_do_not_create_revisi
         keep, _ = payload["related_observations"]
         return [{**keep, "content": content, "fact_refs": refs}]
 
-    await consolidate(memory, [old, fact("fresh", step=2)], Provider(respond))
+    await consolidate(memory, [old, fact("fresh", step=2)], Provider(respond, retired={"O2": None}))
     histories = memory[0].load("sheets")["observations"]
     assert len(histories["keep"]) == (1 if content == "before" else 2)
     assert histories["keep"][-1]["content"] == content
@@ -247,3 +249,46 @@ async def test_withdrawn_evidence_is_left_out_of_a_retried_batch(memory):
     assert doc["facts"]["old"]["status"] == "active"
     history = doc["observations"][saved["observation_id"]]
     assert history[-1]["fact_ids"] == ["new"]
+
+
+@pytest.mark.parametrize("target", ["fact", "observation"])
+async def test_merge_retains_history_and_forgetting_either_source_removes_the_combined_advice(memory, target):
+    records, store = memory
+    for oid in ("a", "b", "untouched"):
+        prior = fact("source-" + oid, qa="earlier")
+        seed(memory, prior, observation(oid, [prior]))
+
+    async def merge(payload):
+        a, _, other = payload["related_observations"]
+        return [{**a, "content": "combined advice", "fact_refs": ["F1"]}, {**other, "fact_refs": []}]
+
+    await consolidate(memory, [fact("fresh")], Provider(merge, retired={"O2": "O1"}))
+    histories = records.load("sheets")["observations"]
+    assert histories["a"][-1]["fact_ids"] == ["source-a", "source-b", "fresh"]
+    assert histories["b"][-1]["superseded_by"] == "a"
+    assert histories["b"][-1]["status"] == "disabled"
+    lifecycle = MemoryLifecycle(SimpleNamespace(records=records, store=store, sync_skills=AsyncMock()))
+    result = await lifecycle.forget(
+        [{"record_type": target, "record_id": "source-b" if target == "fact" else "b"}],
+        identity="remove", coverage_confirmed=True, source_cleanup=lambda _: {"earlier": True, "qa": True})
+    assert result["status"] == "completed"
+    doc = records.load("sheets")
+    assert set(doc["observations"]) == {"untouched"}
+    assert "combined advice" not in json.dumps(doc)
+    assert [r["content"] for r in ranked_observations(doc, fact_owner(fact("fresh")), store.barriers())] == ["untouched"]
+
+
+@pytest.mark.parametrize("retired", [{}, {"O2": "O2"}, {"O2": "O3"}, {"O3": "O1"},
+                                    {"O1": None, "O2": "O1"}, {"O2": []}])
+async def test_missing_or_ambiguous_merge_sources_leave_published_experience_intact(memory, retired):
+    for oid in ("a", "b"):
+        source = fact(oid)
+        seed(memory, source, observation(oid, [source]))
+    before = memory[0].load("sheets")
+
+    async def merge(payload):
+        return [{**payload["related_observations"][0], "content": "combined", "fact_refs": []}]
+
+    with pytest.raises(EvidenceRejected, match="invalid_observation"):
+        await consolidate(memory, [fact("new")], Provider(merge, retired=retired))
+    assert memory[0].load("sheets") == before

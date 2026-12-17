@@ -116,6 +116,40 @@ async def test_acp_can_prompt_and_close_during_extraction_then_publish(tmp_path,
         await adapter.aclose()
 
 
+@pytest.mark.parametrize("window", [160_000, 64_000])
+async def test_acp_learning_uses_the_selected_endpoint_even_on_a_deferred_switch(tmp_path, monkeypatch, window):
+    config = config_at(tmp_path)
+    config.llm.context_window = 100_000
+    loader = loader_at(tmp_path / "skills")
+    original, selected = LearningProvider(), LearningProvider()
+    original.api_base, selected.api_base = "https://one.invalid/v1", "https://two.invalid/v1"
+    adapter = BoxACPAgent(AsyncMock(), config, original, [GetSkillTool(loader)], "BASE", skill_loader=loader)
+    try:
+        session = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], sessionMode="general")
+        state = adapter._sessions[session.session_id]
+        runtime = state.plugin_session.activation.registry.require(ExperienceRuntime)
+        monkeypatch.setattr(adapter, "_llm_for_binding", lambda binding: selected)
+        reply = await adapter.prompt(session.session_id, [{"type": "text", "text": "Change service."}],
+                                     llmBinding={"source": "builtin", "model": "alternate",
+                                                 "contextWindow": window, "maxTokens": 1024})
+        assert reply.stop_reason == "end_turn" and selected.requests
+        await runtime.drain()
+        assert original.learning == []
+        assert selected.learning == ["experience_extract", "experience_consolidate"]
+        first, = runtime.store.jobs()
+        monkeypatch.setattr(adapter, "_llm_for_binding", lambda binding: original)
+        await adapter.prompt(session.session_id, [{"type": "text", "text": "Switch back."}],
+                             llmBinding={"source": "builtin", "model": "original",
+                                         "contextWindow": 100_000, "maxTokens": 1024})
+        await runtime.drain()
+        assert original.learning == selected.learning == ["experience_extract", "experience_consolidate"]
+        second = runtime.store.jobs()[-1]
+        assert first["locator"]["learning_route"] != second["locator"]["learning_route"]
+        assert ".invalid" not in json.dumps([first["locator"], second["locator"]])
+    finally:
+        await adapter.aclose()
+
+
 async def test_invalid_optional_config_leaves_acp_chat_available_without_advertising_learning(tmp_path):
     config = config_at(tmp_path, learn="invalid")
     adapter = BoxACPAgent(AsyncMock(), config, CapturingProvider(), [], "BASE")

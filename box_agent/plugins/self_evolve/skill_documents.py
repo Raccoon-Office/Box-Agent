@@ -75,13 +75,13 @@ def render_document(head: str, body: str, rows: list[dict]) -> bytes:
     return (head + body + block).encode()
 
 
-def _bounded_body(body: str) -> str:
+def _published_experience(body: str) -> str:
     # Read-only sessions can still encounter copies published with the old limits.
-    original, marker, block = body.rstrip().rpartition(BLOCK_HEADER)
+    _, marker, block = body.rstrip().rpartition(BLOCK_HEADER)
     if not marker or not block.endswith(END):
-        return body
+        return ""
     items = block.removesuffix(END).removeprefix("- ").split("\n- ")
-    return original + _experience_block(items)
+    return _experience_block(items)
 
 
 class SkillDocuments:
@@ -89,7 +89,7 @@ class SkillDocuments:
         self.root = root
 
     def path(self, skill, version: str) -> Path:
-        origin = sha256(str(skill.skill_path.resolve()).encode()).hexdigest()
+        origin = sha256(str(skill.skill_path.absolute()).encode()).hexdigest()
         return self.root / file_key(skill.name) / origin / version / "SKILL.md"
 
     def sync(self, loader, records, store, skills: set[str] | None = None) -> int:
@@ -104,8 +104,8 @@ class SkillDocuments:
             copies = {key: set((self.root / key).glob("*/*/SKILL.md")) for key in paths}
         if not paths and not copies:
             return 0
-        if loader is not None:
-            loader.maybe_reload()
+        # Discovery and validation belong to the native loader. A detached
+        # publication task must never walk or reopen the plugin installation.
         barriers = store.barriers()
         changed = 0
         first_error = None
@@ -142,8 +142,8 @@ class SkillDocuments:
             return 1
 
         changed = 0
-        if origin and not origin.broken and origin.skill_path:
-            head, body = source_parts(origin.skill_path.read_text(encoding="utf-8"))
+        if origin and not origin.broken and origin.skill_path and origin._source_markdown:
+            head, body = source_parts(origin._source_markdown)
             version = body_revision(body)
             path = self.path(origin, version)
             changed += publish(path, head, body, version)
@@ -167,12 +167,12 @@ class UserSkillLoader:
 
     def _document(self, skill):
         settings = self.settings()
-        if skill is None or skill.broken or not skill.skill_path or not (settings.learn or settings.use_experience):
+        if (skill is None or skill.broken or not skill.skill_path or not skill._source_markdown
+                or not (settings.learn or settings.use_experience)):
             return skill, None
         try:
-            _, body = source_parts(skill.skill_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            # The catalog still owns source availability and its native diagnostics.
+            _, body = source_parts(skill._source_markdown)
+        except ValueError:
             return skill, None
         version = body_revision(body)
         if not settings.use_experience:
@@ -182,11 +182,11 @@ class UserSkillLoader:
             text = self.documents.path(skill, version).read_text(encoding="utf-8")
             _, private_body = markdown_parts(text)
         except (OSError, UnicodeError, ValueError):
-            private_body = body
-        # Parse the private Markdown body only. Source metadata and trusted
-        # scripts continue to come from the original loader and installation.
-        content = self.source._process_skill_paths(private_body, skill.skill_path.parent)
-        return replace(skill, content=_bounded_body(content).strip()), version
+            return skill, version
+        # Only append the bounded experience. Keep the exact native body and
+        # paths that passed validation, even if the installation has changed.
+        block = _published_experience(private_body)
+        return replace(skill, content=(skill.content + block).strip()), version
 
     def refresh(self) -> None:
         # Metadata and synchronous selection call get_skill on the event loop.

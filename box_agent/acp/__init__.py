@@ -391,7 +391,7 @@ class _ActionHintNormalizingLLM:
     """Normalize action_hint protocol drift before core/history see content."""
 
     def __init__(self, wrapped: Any):
-        self._wrapped = wrapped
+        self._wrapped = self.__wrapped__ = wrapped
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._wrapped, name)
@@ -434,7 +434,7 @@ class _FollowUpSuggestionsExtractingLLM:
     """Strip model-authored suggestion metadata before core/history see it."""
 
     def __init__(self, wrapped: Any):
-        self._wrapped = wrapped
+        self._wrapped = self.__wrapped__ = wrapped
         self._extractor = FollowUpSuggestionsStreamExtractor()
 
     def __getattr__(self, name: str) -> Any:

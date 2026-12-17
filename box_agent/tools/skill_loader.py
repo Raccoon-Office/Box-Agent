@@ -210,6 +210,8 @@ class Skill:
     name: str
     description: str
     content: str
+    # Before path expansion, from the same read as instruction_digest.
+    _source_markdown: str | None = field(default=None, repr=False, compare=False, kw_only=True)
     source: SkillSource = "builtin"
     owner_id: Optional[str] = None
     disabled: bool = False
@@ -934,6 +936,7 @@ class SkillLoader:
             return Skill(
                 name=frontmatter["name"],
                 description=frontmatter["description"],
+                _source_markdown=content,
                 content=processed_content,
                 instruction_digest=self._instruction_digest(raw_content),
                 source=source,

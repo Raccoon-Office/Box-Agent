@@ -11,6 +11,7 @@ import pytest
 from box_agent.events import DoneEvent, StopReason
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.plugins.self_evolve import create_runtime, run_qa
+from box_agent.plugins.self_evolve.extractor import learning_route
 from box_agent.plugins.self_evolve.skill_documents import body_revision
 from box_agent.schema import LLMProvider
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
@@ -21,6 +22,21 @@ from tests.test_skill_entry_boundaries import loader_at
 async def chat(session, **settings):
     events = [event async for event in run_qa(session, "Read the demo, then try the absent Skill.", **settings)]
     assert [event.stop_reason for event in events if isinstance(event, DoneEvent)] == [StopReason.END_TURN]
+
+
+def test_route_excludes_credentials_and_distinguishes_model_selection():
+    first, second = LearningProvider(), LearningProvider()
+    first.api_base += "/"
+    first.api_key, second.api_key = "fixture-a", "fixture-b"
+    assert learning_route(first) == learning_route(second)
+    second.model = "other"
+    assert learning_route(first) != learning_route(second)
+    second.model = first.model
+    second.auto_model_candidates = [{"model": "extra"}]
+    assert learning_route(first) != learning_route(second)
+    for endpoint in (None, "", "https://user@example.invalid/v1", "https://example.invalid/v1?key=fixture"):
+        second.api_base = endpoint
+        assert learning_route(second) is None
 
 
 async def test_standalone_sdk_releases_session_and_uses_a_separate_transport(tmp_path, monkeypatch):
@@ -102,6 +118,36 @@ async def test_stalled_publication_does_not_delay_skill_use_switch_or_session_cl
         assert "先核对已安装的名称。" in path.read_text()
     finally:
         release.set()
+        await app.aclose()
+
+
+async def test_stalled_log_scan_does_not_hold_the_end_of_the_turn(tmp_path, monkeypatch):
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    session, runtime = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+    started, release = Event(), Event()
+    collect = runtime.reader.collect
+
+    def blocked_scan(*args):
+        started.set()
+        release.wait(5)
+        return collect(*args)
+
+    try:
+        await chat(session)
+        await runtime.drain()
+        monkeypatch.setattr(runtime.reader, "collect", blocked_scan)
+        prompt = asyncio.create_task(chat(session))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            done, _ = await asyncio.wait([prompt], timeout=1)
+            assert prompt in done
+            await asyncio.wait_for(session.aclose(), 1)
+        finally:
+            release.set()
+            await prompt
+        await asyncio.wait_for(runtime.drain(), 3)
+        assert [j["state"] for j in runtime.store.jobs()] == ["completed", "completed"]
+    finally:
         await app.aclose()
 
 

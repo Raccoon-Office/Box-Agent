@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from inspect import unwrap
 from typing import TYPE_CHECKING
 
 from box_agent.events import AgentEvent, DoneEvent
@@ -80,7 +81,7 @@ class ExperienceBindings:
         # Existing SDK callers can also use add_user_message + run_events.
         settings = None
         if self.runtime.submitting_qa or _prepared_run.get() is self.runtime:
-            if not self.runtime.learning:
+            if not self.runtime.qa_settings().learn:
                 return
         else:
             settings = SelfEvolveConfig.for_session(self.runtime.context)
@@ -100,7 +101,16 @@ class ExperienceBindings:
                     services = replace(options.kernel_services, session_store=agent.session_log)
                     kwargs["options"] = replace(options, kernel_services=services)
             log = agent.session_log
-            if not self.runtime.learning or log is None:
+            route = None
+            if self.runtime.qa_settings().learn and log is not None and options is not None:
+                try:
+                    # Use the binding of this run, including a deferred ACP
+                    # context-window switch behind the streaming decorators.
+                    llm = unwrap(options.llm) if self.runtime.context.options.profile == "acp" else options.llm
+                    route = await self.runtime.start(llm, log)
+                except Exception as error:
+                    self.runtime.diagnose("learning_route", error)
+            if route is None:
                 async with aclosing(original(*args, **kwargs)) as events:
                     async for event in events:
                         yield event
@@ -108,7 +118,8 @@ class ExperienceBindings:
 
             def mark_owner():
                 log.append("experience/subjects", {"turn": log.next_turn_number(), "scope": self.runtime.scope.__dict__,
-                           "external_qa": True, "backend": "local-json", "conditions": self.runtime.conditions},
+                           "external_qa": True, "backend": "local-json", "learning_route": route,
+                           "conditions": self.runtime.conditions},
                            ignorable=True)
 
             try:

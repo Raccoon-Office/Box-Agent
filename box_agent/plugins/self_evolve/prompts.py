@@ -33,5 +33,6 @@ OPERATION_CONSOLIDATION_PROMPT = r"""
 - 新增经验至少引用一个 Fact。一条经验可以引用多个 Fact，一个 Fact 也可以支撑多条经验。没有复用价值的 Fact 可以不被引用。
 
 仅返回 JSON 对象，例如 {"observations":[{"observation_id":"O1","memory_type":"operation_experience","scenario":"在读取日期时，","content":"先检查日期格式。","rationale":"格式不匹配导致转换失败。","fact_refs":["F1","F3"]}],"reason":"本批两次日期转换失败印证了已有经验。"}。
-observations 是整理后该组应保留的完整列表，每条都须填写示例中的六个字段。保留或更新的旧条目原样带回编号，每个编号只能出现一次，新增条目填 null。遗漏的旧条目将被停用，仅当整组都应清空时返回空列表。
+observations 是整理后该组应保留的完整列表，每条都须填写示例中的六个字段。保留或更新的旧条目原样带回编号，每个编号只能出现一次，新增条目填 null。
+旧条目没有保留时，必须在返回对象的顶层增加 retired 字段，逐一交代去向。例如 "retired":{"O2":"O1","O3":null} 表示 O2 合并到保留的 O1，O3 单独停用。合并时程序会继承所有来源。仅当确实弃用该条建议且未并入其他条目时才填 null。每个旧编号必须且只能在 observations 或 retired 的键中出现一次。
 """

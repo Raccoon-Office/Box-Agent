@@ -6,11 +6,12 @@ import asyncio
 from contextvars import Context
 from functools import partial
 import logging
+from uuid import uuid4
 
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.session_log import run_session_io
 
-from .extractor import UtilityModel
+from .extractor import UtilityModel, learning_route
 
 _log = logging.getLogger(__name__)
 # A standalone SDK session has no application-owned PluginRuntime. Keep only
@@ -42,6 +43,12 @@ class LearningWorker:
         self.queue = queue
         self.config = config
         self._factory, self._owns_client = _client_factory(llm)
+        self._route = learning_route(llm)
+        # Without a stable endpoint an SDK provider can only consume its own
+        # live submissions. Another instance must not inherit its backlog.
+        client = llm._delegate if isinstance(llm, SessionBoundLLM) else llm
+        self._opaque_client = client if self._route is None else None
+        queue.route = self._route or uuid4().hex
         self._candidates = tuple(dict(row) for row in getattr(llm, "auto_model_candidates", ()) or ())
         self._binding = None
         if isinstance(llm, SessionBoundLLM):
@@ -53,6 +60,7 @@ class LearningWorker:
         self._idle = asyncio.Event()
         self._stopping = False
         self._rescan = True
+        self._pending_paths = set()
         self.wake()
         # Do not inherit prompt cancellation, run bindings or session trace sinks.
         self.task = Context().run(asyncio.create_task, self._run(), name="self-evolve-qa-queue")
@@ -61,8 +69,15 @@ class LearningWorker:
     def active(self) -> bool:
         return not self._stopping and not self.task.done()
 
-    def wake(self, *, rescan: bool = False) -> None:
-        self._rescan |= rescan
+    def matches(self, llm) -> bool:
+        if self._route is not None:
+            return learning_route(llm) == self._route
+        client = llm._delegate if isinstance(llm, SessionBoundLLM) else llm
+        return client is self._opaque_client and learning_route(llm) is None
+
+    def wake(self, *, path=None) -> None:
+        if path is not None:
+            self._pending_paths.add(path)
         self._idle.clear()
         self._wake.set()
 
@@ -92,11 +107,14 @@ class LearningWorker:
             self._wake.clear()
             if self._idle.is_set():  # Detached while waiting for another QA.
                 return
-            if self._rescan:
+            if self._rescan or self._pending_paths:
+                paths = None if self._rescan else self._pending_paths
+                self._pending_paths = set()
                 self._rescan = False
                 try:
-                    await self.queue.collect_registered()
+                    await self.queue.collect_registered(paths)
                 except Exception as error:
+                    self._rescan = True
                     self.queue.diagnose("collect", error)
             try:
                 await self.queue.recover()
@@ -118,6 +136,8 @@ class LearningWorker:
             elif self._owns_client:
                 model.auto_model_candidates = self._candidates
             self.queue.model = UtilityModel(model, self.config)
+            if self.queue.model.route != self._route:
+                raise ValueError("learning route changed while starting worker")
             timer = asyncio.create_task(self._periodic_sync(), name="self-evolve-skill-sync")
             await self._consume()
             await self.queue.publish()

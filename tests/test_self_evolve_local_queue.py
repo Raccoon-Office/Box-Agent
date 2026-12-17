@@ -5,6 +5,8 @@ import json
 
 import pytest
 
+from box_agent.plugins.self_evolve.extractor import learning_route
+from box_agent.plugins.self_evolve.models import EvidenceRejected
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.schema import LLMResponse
 from box_agent.session_context import HostBindings, SessionContext, SessionOptions
@@ -14,6 +16,7 @@ from tests.test_agent_session import session_config
 
 class QueueModel:
     model = "offline"
+    api_base = "https://one.invalid/v1"
     max_output_tokens = 1024
 
     def __init__(self, *, pause=None):
@@ -55,10 +58,11 @@ def runtime_at(root, user="user"):
                                             HostBindings()))
 
 
-def close_qa(log, turn, name, scope, *, backend="local-json"):
+def close_qa(log, turn, name, scope, *, backend="local-json", model=None, legacy=False):
+    route = None if legacy else learning_route(model or QueueModel())
     log.append("user/message", {"message": {"role": "user", "content": name or "greeting"}})
     log.append("experience/subjects", {"scope": scope.__dict__, "turn": turn, "external_qa": True,
-                                      "backend": backend}, ignorable=True)
+                                      "backend": backend, "learning_route": route}, ignorable=True)
     log.append("turn/start", {"turn": turn})
     if name:
         call = f"call-{turn}"
@@ -67,6 +71,39 @@ def close_qa(log, turn, name, scope, *, backend="local-json"):
                                   "message": {"role": "tool", "tool_call_id": call, "content": name}})
     log.append("turn/end", {"turn": turn})
     log.flush()
+
+
+async def test_recovery_and_correction_never_borrow_a_different_endpoint(tmp_path):
+    log = SessionLog.create(tmp_path / "logs", session_id="routes", cwd=tmp_path)
+    first, second = QueueModel(), QueueModel()
+    second.api_base = "https://two.invalid/v1"
+    rt = runtime_at(tmp_path)
+    await rt.start(first, log)
+    await rt.aclose()
+    await rt.drain()
+    close_qa(log, 1, "legacy", rt.scope, legacy=True)
+    close_qa(log, 2, "private-a", rt.scope, model=first)
+    close_qa(log, 3, "private-b", rt.scope, model=second)
+    log.close()
+
+    resumed = runtime_at(tmp_path)
+    try:
+        await resumed.start(second)
+        await resumed.drain()
+        assert second.extracted == ["private-b"]
+        legacy, pending, done = resumed.store.jobs()
+        assert [j["state"] for j in (legacy, pending, done)] == ["pending", "pending", "completed"]
+        for source in (legacy, pending):
+            with pytest.raises(EvidenceRejected, match="learning_route_unavailable"):
+                await resumed.reextract_facts(source["qa_id"], identity="correction")
+        assert second.extracted == ["private-b"]
+        await resumed.start(first)
+        await resumed.drain()
+        assert first.extracted == ["private-a"]
+        assert [j["state"] for j in resumed.store.jobs()] == ["pending", "completed", "completed"]
+    finally:
+        await resumed.aclose()
+        await resumed.drain()
 
 
 async def test_same_user_sessions_are_fifo_and_other_user_can_finish_while_head_is_busy(tmp_path):
@@ -138,7 +175,9 @@ async def test_restart_enqueues_missing_closures_skips_remote_history_and_advanc
     assert [p["new_facts"][0]["content"] for p in model.consolidations] == [failure] * consolidations + ["next"]
 
 
-async def test_prepared_write_resumes_before_next_qa_and_correction_reads_local_facts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("switch_endpoint", [False, True])
+async def test_prepared_write_resumes_before_next_qa_and_correction_reads_local_facts(tmp_path, monkeypatch,
+                                                                                   switch_endpoint):
     model = QueueModel()
     rt = runtime_at(tmp_path)
     log = SessionLog.create(tmp_path / "logs", session_id="partial-write", cwd=tmp_path)
@@ -163,6 +202,13 @@ async def test_prepared_write_resumes_before_next_qa_and_correction_reads_local_
 
     resumed = runtime_at(tmp_path)
     try:
+        if switch_endpoint:
+            other = QueueModel()
+            other.api_base = "https://other.invalid/v1"
+            await resumed.start(other)
+            await resumed.drain()
+            assert not other.extracted and not other.consolidations
+            assert [j["state"] for j in resumed.store.jobs()] == ["completed", "pending"]
         await resumed.start(model)
         await resumed.drain()
         first, second = resumed.store.jobs()

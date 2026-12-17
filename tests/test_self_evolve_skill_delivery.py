@@ -26,6 +26,8 @@ from tests.self_evolve_test_support import fact, observation
 
 
 class LearningProvider(CapturingProvider):
+    api_base = "https://learning.invalid/v1"
+
     def __init__(self):
         super().__init__()
         self.learning = []
@@ -39,9 +41,11 @@ class LearningProvider(CapturingProvider):
             value = {"facts": [{"content": "Selected Skill did not exist."}]}
         elif call_kind == "experience_consolidate":
             self.learning.append(call_kind)
+            prior = json.loads(messages[1].content)["related_observations"]
             value = {"observations": [{"observation_id": None, "memory_type": "operation_experience",
                                        "scenario": "选择 Skill 时，", "content": "先核对已安装的名称。",
-                                       "rationale": "read failed", "fact_refs": ["F1"]}], "reason": "one failed step"}
+                                       "rationale": "read failed", "fact_refs": ["F1"]}],
+                     "retired": {row["observation_id"]: None for row in prior}, "reason": "one failed step"}
         else:
             value = {"continue": False}
         return LLMResponse(content=json.dumps(value), finish_reason="stop")
@@ -301,3 +305,83 @@ async def test_forgetting_removes_historical_revisions_and_copies_across_install
             rt.records.commit("demo", [fact("replay", "demo", version=ver, qa=f["source_qa_id"])], [], rt.store)
     finally:
         await rt.aclose()
+
+
+@pytest.mark.parametrize("action", ["disable", "correct", "forget"])
+async def test_read_only_session_manages_experience_without_starting_learning(tmp_path, action):
+    loader = loader_at(tmp_path / "skills")
+    ctx = SessionContext(config_at(tmp_path), SessionOptions(), HostBindings())
+    writer = ExperienceRuntime(ctx)
+    writer.source_loader = loader
+    await writer.start(LearningProvider())
+    await writer.drain()
+    try:
+        version = body_revision("METHOD_BODY")
+        f = fact("f", "demo", version=version)
+        writer.records.commit("demo", [f], [{"record": observation("o", [f], "REMOVE_ME"),
+                                            "reason": "prior", "expected_revision": 0}], writer.store)
+        await writer.sync_skills()
+        path = writer.documents.path(loader.get_skill("demo"), version)
+        assert "REMOVE_ME" in path.read_text()
+    finally:
+        await writer.aclose()
+        await writer.drain()
+    read = ExperienceRuntime(SessionContext(config_at(tmp_path, learn=False, use_experience=True),
+                                            SessionOptions(), HostBindings()))
+    read.source_loader = loader
+    assert read.store is None
+    with pytest.raises(EvidenceRejected, match="learning_unavailable"):
+        await read.reextract_facts(f["source_qa_id"], identity="review")
+    assert read.store is None
+    if action == "disable":
+        await read.disable("o", "incorrect", identity="review")
+    elif action == "correct":
+        await read.correct_fact("f", reason="withdrawn", identity="review")
+    else:
+        await read.forget([{"record_type": "fact", "record_id": "f"}], identity="review")
+    assert "REMOVE_ME" not in path.read_text()
+    assert not read.learning and not read.store.jobs() and read.model is None
+    await read.aclose()
+
+
+async def test_publication_and_rendering_never_reopen_a_validated_source(tmp_path, monkeypatch):
+    from box_agent.plugins.self_evolve.skill_documents import UserSkillLoader
+
+    loader = loader_at(tmp_path / "skills")
+    original = loader.get_skill("demo")
+    version = body_revision("METHOD_BODY")
+    ctx = SessionContext(config_at(tmp_path), SessionOptions(), HostBindings())
+    rt = ExperienceRuntime(ctx)
+    rt.source_loader = loader
+    await rt.start(LearningProvider())
+    try:
+        await rt.drain()
+        f = fact("f", "demo", version=version)
+        rt.records.commit("demo", [f], [{"record": observation("o", [f], "FROM_HISTORY"),
+                                       "reason": "prior", "expected_revision": 0}], rt.store)
+        native = loader.validate_references(["demo"])
+        view = UserSkillLoader(loader, rt.documents, rt.qa_settings)
+        published = rt.documents.path(original, version)
+        other = tmp_path / "other.md"
+        other.write_text("---\nname: demo\ndescription: other\n---\nOTHER_OWNER")
+        original.skill_path.replace(tmp_path / "source.md")
+        original.skill_path.symlink_to(other)
+        # Simulate a projection swapped after the native catalog has checked it.
+        monkeypatch.setattr(loader, "_process_skill_paths", lambda *_: pytest.fail("second source expansion"))
+        for operation in ("read_text", "read_bytes", "resolve"):
+            method = getattr(type(original.skill_path), operation)
+
+            def guarded(path, *args, _original=method, **kwargs):
+                if path == original.skill_path:
+                    pytest.fail("unbounded source access after validation")
+                return _original(path, *args, **kwargs)
+
+            monkeypatch.setattr(type(original.skill_path), operation, guarded)
+        assert await rt._worker.queue.sync_skills() == 1
+        assert "OTHER_OWNER" not in published.read_text()
+        rendered = view._with_documents(native).references["demo"].prompt
+        assert "METHOD_BODY" in rendered and "FROM_HISTORY" in rendered and "OTHER_OWNER" not in rendered
+    finally:
+        monkeypatch.undo()
+        await rt.aclose()
+        await rt.drain()

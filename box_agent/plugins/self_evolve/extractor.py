@@ -7,9 +7,11 @@ from hashlib import sha256
 import json
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from box_agent.correction import classify_forbidden_content
 from box_agent.kernel.context_engine import request_input_tokens
+from box_agent.llm import SessionBoundLLM
 from box_agent.llm.model_routing import resolve_model_client
 from box_agent.schema import Message
 
@@ -34,9 +36,24 @@ def parse_object(text):
     return value
 
 
+def learning_route(llm) -> str | None:
+    """Identify the service and model selection, never credentials or request headers."""
+    client = llm._delegate if isinstance(llm, SessionBoundLLM) else llm
+    endpoint = getattr(client, "api_base", None)
+    if not isinstance(endpoint, str) or not endpoint:
+        return None
+    url = urlsplit(endpoint)
+    if not url.hostname or url.username is not None or url.query or url.fragment:
+        return None
+    candidates = [row["model"] for row in getattr(llm, "auto_model_candidates", ()) or ()]
+    return digest(type(client).__module__, type(client).__qualname__, getattr(client, "provider", None),
+                  endpoint.rstrip("/"), client.model, candidates)
+
+
 class UtilityModel:
     def __init__(self, llm, config, *, context_window: int | None = None) -> None:
         self.llm, self.config = llm, config
+        self.route = learning_route(llm)
         self.context_window = context_window
         self.calls = self.attempts = 0
         self.elapsed_seconds = 0.0
@@ -55,6 +72,8 @@ class UtilityModel:
         return value if type(value) is int and value > 0 else None
 
     async def ask(self, system: str, payload: dict | Callable[[int], dict], *, call_kind: str) -> dict:
+        if learning_route(self.llm) != self.route:
+            raise EvidenceRejected("learning_route_unavailable")
         budget = max(0, self.config.max_extraction_input_chars - len(system))
         for _ in range(8):
             data = payload(budget) if callable(payload) else payload

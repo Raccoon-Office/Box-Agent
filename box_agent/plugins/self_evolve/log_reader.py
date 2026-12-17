@@ -138,7 +138,7 @@ class LogReader:
                 if public and (owned or self.allow_unowned) and position > threshold:
                     job = {**boundary, "path": str(path), "session_id": header["id"], "turn": active,
                            "start_seq": events[0]["seq"], "end_seq": event["seq"],
-                           "scope": self.scope.__dict__,
+                           "scope": self.scope.__dict__, "learning_route": ownership.get("learning_route"),
                            "job_id": digest(source_id, generation, active, event["seq"]),
                            "qa_id": "QA-" + digest(self.scope.key, header["id"], active),
                            "closed_at": event.get("time", 0),
@@ -154,6 +154,7 @@ class LogReader:
         return self._scan(path, cursor)[0]
 
     def collect(self, path: str, store) -> None:
+        path = str(Path(path).resolve())
         while True:
             cursor = store.sources()[path]
             turns, boundary = self._scan(path, cursor)
@@ -167,7 +168,8 @@ class LogReader:
         turns, _ = self._scan(job["path"], {**job, "scope_key": self.scope.key}, limit=job["position"],
                               attribution=True, collect_after=job["position"] - 1)
         for turn in reversed(turns):
-            if turn.job["job_id"] == job["job_id"] and turn.job["prefix_hash"] == job["prefix_hash"]:
+            if (turn.job["job_id"] == job["job_id"] and turn.job["prefix_hash"] == job["prefix_hash"]
+                    and turn.job.get("learning_route") == job.get("learning_route")):
                 return turn
         raise InvalidSource("queued closed turn unavailable")
 
