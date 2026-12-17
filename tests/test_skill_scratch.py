@@ -1,28 +1,21 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 import os
 import threading
-import zlib
-from contextlib import closing
+import time
 from pathlib import Path
-from zipfile import ZipFile
 
 import pytest
 
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
-from box_agent.artifact_publication import metadata_path, retain_chat_file, write_metadata
-from box_agent.session_log import SessionLog, SessionLogDurabilityError
 from box_agent.tools import skill_scratch
-from box_agent.tools.chat_references import ChatReferences, retain_scratch_chat_references
 from box_agent.tools.setup import add_workspace_tools
 from box_agent.tools.skill_scratch import (
     SKILL_SCRATCH_DIR_NAME,
     SessionSkillScratch,
     SkillScratchUnavailable,
     cleanup_skill_scratch_dir,
-    close_skill_scratch_dir,
     prepare_skill_scratch_dir,
 )
 
@@ -61,6 +54,214 @@ async def test_workspace_tool_cleanup_preserves_other_sessions_scratch(
     assert second_file.read_text(encoding="utf-8") == "keep"
     bash_tool = next(tool for tool in first_tools if tool.name == "bash")
     assert Path(bash_tool.workspace_dir) == tmp_path.resolve()
+
+
+@pytest.mark.asyncio
+async def test_expiry_only_reclaims_idle_session_scratch(tmp_path, monkeypatch):
+    from box_agent.session_log import SessionLog
+
+    root = tmp_path / "custom-session-storage"
+    current = SessionLog.create(root, session_id="active", cwd=tmp_path)
+    idle = SessionLog.create(root, session_id="idle", cwd=tmp_path)
+    recent = SessionLog.create(root, session_id="recent", cwd=tmp_path)
+    idle.close()
+    recent.close()
+    now = time.time()
+    old = now - 8 * 86400
+    cutoff = now - skill_scratch._RETENTION_SECONDS
+    try:
+        active_path = await SessionSkillScratch(tmp_path, session_dir=current.path.parent).ensure()
+        idle_path = await SessionSkillScratch(tmp_path, session_dir=idle.path.parent).ensure()
+        recent_path = await SessionSkillScratch(tmp_path, session_dir=recent.path.parent).ensure()
+        untouched = idle.path.parent / "other"
+        untouched.mkdir()
+        for path in (active_path, idle_path, recent_path, untouched):
+            (path / "chart.png").write_bytes(b"chart")
+        for path in (active_path, idle_path, current.path, recent.path, untouched):
+            os.utime(path, (old, old))
+        assert idle_path == idle.path.parent / "scratch"
+        skill_scratch._expire_scratch(root, cutoff, time.monotonic() + 5)
+        assert idle_path.exists()  # A recent conversation can reuse an older file.
+        os.utime(idle.path, (old, old))
+        skill_scratch._expire_scratch(root, cutoff, time.monotonic() - 1)
+        assert idle_path.exists()  # Expired scan budget.
+        skill_scratch._expire_scratch(root, cutoff, time.monotonic() + 5)
+        assert not idle_path.exists()
+        assert idle.path.exists()
+        for path in (active_path, recent_path, untouched):
+            assert (path / "chart.png").read_bytes() == b"chart"
+    finally:
+        current.close()
+
+
+@pytest.mark.parametrize("recent_log,recent_retry", [(True, False), (False, True), (False, False)])
+def test_expiry_retries_detached_tree_independently(tmp_path, recent_log, recent_retry):
+    from box_agent.session_log import SessionLog
+
+    log = SessionLog.create(tmp_path, session_id="retry", cwd=tmp_path)
+    log.close()
+    current = log.path.parent / "scratch"
+    expired = log.path.parent / ".scratch-expired"
+    current.mkdir()
+    expired.mkdir()
+    (expired / "busy.txt").touch()
+    old = time.time() - 8 * 86400
+    os.utime(current, (old, old))
+    if not recent_retry:
+        os.utime(expired, (old, old))
+    if not recent_log:
+        os.utime(log.path, (old, old))
+    skill_scratch._expire_scratch(tmp_path, time.time() - 7 * 86400, time.monotonic() + 5)
+    assert not expired.exists()
+    assert current.exists() == recent_log
+    assert log.path.exists()
+
+
+def test_expiry_worker_start_failure_cancels_timeout(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    timer = Mock()
+    worker = Mock()
+    worker.start.side_effect = RuntimeError("no thread")
+    monkeypatch.setattr(skill_scratch.threading, "Timer", lambda *a, **kw: timer)
+    monkeypatch.setattr(skill_scratch.threading, "Thread", lambda **kw: worker)
+    skill_scratch.schedule_scratch_expiry(tmp_path)
+    timer.cancel.assert_called_once()
+    assert not skill_scratch._sweep_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_expiry_releases_session_before_slow_or_failed_removal(tmp_path, monkeypatch, caplog):
+    from box_agent.session_log import SessionLog
+
+    root = tmp_path / "sessions"
+    idle = SessionLog.create(root, session_id="idle", cwd=tmp_path)
+    scratch = SessionSkillScratch(tmp_path, session_dir=idle.path.parent)
+    path = await scratch.ensure()
+    idle.close()
+    old = time.time() - 8 * 86400
+    for target in (path, idle.path):
+        os.utime(target, (old, old))
+    entered, release = threading.Event(), threading.Event()
+
+    def stuck(target):
+        entered.set()
+        release.wait(5)
+        raise PermissionError("file in use")
+
+    monkeypatch.setattr(skill_scratch.shutil, "rmtree", stuck)
+    monkeypatch.setattr(skill_scratch, "_SWEEP_TIMEOUT_SECONDS", 0.1)
+    try:
+        skill_scratch.schedule_scratch_expiry(root)
+        assert await asyncio.to_thread(entered.wait, 2)
+        reopened = SessionLog.open(root, session_id="idle", cwd=tmp_path)
+        try:
+            fresh = await asyncio.wait_for(SessionSkillScratch(tmp_path, session_dir=path.parent).ensure(), 2)
+            (fresh / "new.txt").touch()
+            await asyncio.sleep(0.15)
+            assert "skill_scratch/sweep_timeout" in caplog.text
+        finally:
+            reopened.close()
+    finally:
+        release.set()
+        for _ in range(100):
+            if not skill_scratch._sweep_lock.locked():
+                break
+            await asyncio.sleep(0.01)
+    assert "skill_scratch/expiry_failed" in caplog.text
+    assert (path / "new.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_close_only_cleans_anonymous_scratch_and_isolates_failures(tmp_path, monkeypatch, caplog):
+    logged = SessionSkillScratch(tmp_path, session_dir=tmp_path)
+    preview = (await logged.ensure()) / "preview"
+    preview.touch()
+    await skill_scratch.close_skill_scratch_dir(logged)
+    assert preview.exists()
+    anonymous = SessionSkillScratch(tmp_path)
+    path = await anonymous.ensure()
+    (path / "chart").touch()
+    await skill_scratch.close_skill_scratch_dir(anonymous)
+    assert not path.exists()
+    denied = SessionSkillScratch(tmp_path)
+    await denied.ensure()
+
+    def refuse(*args):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(skill_scratch, "_clean_prepared_scratch", refuse)
+    await skill_scratch.close_skill_scratch_dir(denied)
+    assert "skill_scratch/close_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_external_scratch_access_belongs_to_one_session(tmp_path, monkeypatch):
+    from box_agent.tools.permissions import CapabilityPolicy, FILESYSTEM_READ, FILESYSTEM_WRITE, PermissionEngine
+
+    profile = tmp_path / "profile"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    config = Config(llm=LLMConfig(api_key="test-key"), agent=AgentConfig(), tools=ToolsConfig(enable_sub_agent=False))
+    engine = PermissionEngine(CapabilityPolicy(), workspace)
+    tools = []
+    root = profile / "sessions"
+    mine, theirs = root / "mine", root / "theirs"
+    mine.mkdir(parents=True)
+    theirs.mkdir()
+    first = add_workspace_tools(tools, config, workspace, allow_full_access=False,
+                                permission_engine=engine, session_dir=mine)
+    second = SessionSkillScratch(workspace, session_dir=theirs)
+    assert first.path == mine / "scratch"
+    assert not first.path.exists()
+    path = await first.ensure()
+    other = await second.ensure()
+    assert not (workspace / SKILL_SCRATCH_DIR_NAME).exists()
+    for tool in tools:
+        if tool.name not in {"bash", "execute_code", "read_file", "write_file"}:
+            continue
+        for operation in (FILESYSTEM_READ, FILESYSTEM_WRITE):
+            def check(candidate):
+                return tool._perm.check(operation, {"path": str(candidate)}, tool.name)
+            assert check(path / "chart.csv").allowed
+            assert not check(other / "data.csv").allowed
+            assert not check(path / ".." / ".." / theirs.name / "scratch" / "data.csv").allowed
+            assert not check(profile / "recovered-sessions" / "theirs" / "scratch" / "data.csv").allowed
+            assert not check(path.parent).allowed
+            assert not check(tmp_path / "unrelated").allowed
+
+
+def test_scratch_permissions_resolve_storage_alias_but_never_trust_link_targets(tmp_path, monkeypatch):
+    from box_agent.tools.permissions import CapabilityPolicy, FILESYSTEM_READ, FILESYSTEM_WRITE, PermissionEngine
+
+    profile = tmp_path / "profile"
+    mine = profile / "sessions" / "mine"
+    mine.mkdir(parents=True)
+    alias, external = tmp_path / "alias", tmp_path / "outside"
+    external.mkdir()
+    try:
+        alias.symlink_to(profile, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    engine = PermissionEngine(CapabilityPolicy(), tmp_path / "project")
+    planned = alias / "sessions" / "mine" / "scratch"
+    actual = mine / "scratch"
+    bound = engine.with_session_scratch(planned)
+    for op in (FILESYSTEM_READ, FILESYSTEM_WRITE):
+        for directory in (planned, actual):
+            assert bound.check(op, {"path": str(directory / "a")}, "bash").allowed
+    actual.mkdir()
+    (actual / "link").symlink_to(external, target_is_directory=True)
+    assert not bound.check(FILESYSTEM_WRITE, {"path": str(planned / "link" / "b")}, "bash").allowed
+    # A pre-existing scratch link must not make its target a trusted directory.
+    bad = alias / "sessions" / "other" / "scratch"
+    bad.parent.mkdir()
+    bad.symlink_to(external, target_is_directory=True)
+    unsafe = engine.with_session_scratch(bad)
+    for directory in (bad, external):
+        assert not unsafe.check(FILESYSTEM_WRITE, {"path": str(directory / "c")}, "bash").allowed
 
 
 @pytest.mark.asyncio
@@ -105,24 +306,6 @@ async def test_scratch_timeouts_share_one_preparation(tmp_path, monkeypatch):
     assert attempts == [1]
 
 
-@pytest.mark.asyncio
-async def test_scratch_cleanup_error_does_not_fail_session_close(tmp_path, monkeypatch, caplog):
-    scratch = SessionSkillScratch(tmp_path)
-    disposable = (await scratch.ensure()) / "cleanup.txt"
-    disposable.write_text("keep if denied")
-    rename = Path.rename
-
-    def deny_scratch_move(path, target):
-        if path == disposable:
-            raise PermissionError("cleanup refused")
-        return rename(path, target)
-
-    monkeypatch.setattr(Path, "rename", deny_scratch_move)
-    await close_skill_scratch_dir(scratch)
-    assert disposable.exists()
-    assert "cleanup refused" in caplog.text
-
-
 def test_prepare_and_cleanup_skill_scratch_dir(tmp_path: Path) -> None:
     scratch = prepare_skill_scratch_dir(tmp_path)
     scratch_dir = scratch.path
@@ -159,7 +342,6 @@ def test_scratch_retries_failed_deletion_without_nesting_quarantines(tmp_path, m
         monkeypatch.setattr(Path, "unlink", unlink)
         if reuse_path:
             preview.write_text("new preview")
-            ChatReferences(tmp_path).retain_text(f"[Preview]({preview.as_uri()})")
         raise PermissionError("busy")
 
     monkeypatch.setattr(Path, "unlink", refuse_once)
@@ -168,9 +350,9 @@ def test_scratch_retries_failed_deletion_without_nesting_quarantines(tmp_path, m
     if reuse_path:
         isolated, = scratch.path.glob(".cleanup-*/draft.html")
         assert isolated.read_text() == "discard"
-        assert cleanup_skill_scratch_dir(scratch) == [str(isolated.parent)]
-        assert list(scratch.path.iterdir()) == [preview]
         assert preview.read_text() == "new preview"
+        assert set(cleanup_skill_scratch_dir(scratch)) == {str(isolated.parent), str(preview)}
+        assert not list(scratch.path.iterdir())
         return
     assert list(scratch.path.iterdir()) == [preview]
     assert preview.read_text() == "discard"
@@ -228,535 +410,6 @@ def test_prepare_skill_scratch_dir_accepts_session_private_root(tmp_path: Path) 
     assert scratch.path == scratch_root.resolve()
     assert scratch.path.is_dir()
     assert not (workspace / SKILL_SCRATCH_DIR_NAME).exists()
-
-
-def test_scratch_cleanup_preserves_images_already_referenced_by_chat(tmp_path: Path) -> None:
-    scratch = prepare_skill_scratch_dir(tmp_path)
-    folder = scratch.path / "qa"
-    folder.mkdir()
-    image = folder / "shown.png"
-    image.write_bytes(b"shown QA")
-    ChatReferences(tmp_path).retain_text(f"![Preview]({image.as_uri()})")
-    disposable = scratch.path / "unshown.png"
-    disposable.write_bytes(b"temporary QA")
-
-    removed = cleanup_skill_scratch_dir(scratch)
-
-    assert str(disposable) in removed
-    assert not disposable.exists()
-    assert image.read_bytes() == b"shown QA"
-
-
-def test_scratch_cleanup_preserves_nested_preview_symlink_referenced_by_chat(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    target = tmp_path / "rendered.png"
-    target.write_bytes(b"preview")
-    preview = scratch.path / "bundle" / "preview.png"
-    preview.parent.mkdir()
-    try:
-        preview.symlink_to(target)
-    except (NotImplementedError, OSError) as error:
-        pytest.skip(f"symlinks are unavailable in this environment: {error}")
-
-    retain_scratch_chat_references(tmp_path, f"![Preview]({preview.as_uri()})")
-    cleanup_skill_scratch_dir(scratch)
-
-    assert preview.is_symlink()
-    assert preview.read_bytes() == b"preview"
-
-
-def test_scratch_retention_keeps_other_previews_when_archive_decoding_fails(tmp_path, monkeypatch):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    document = scratch.path / "bundle" / "preview.docx"
-    document.parent.mkdir()
-    with ZipFile(document, "w") as archive:
-        archive.writestr("_rels/.rels", "<Relationships/>")
-    image = scratch.path / "preview.png"
-    image.write_bytes(b"preview")
-    disposable = scratch.path / "unshown.txt"
-    disposable.touch()
-
-    def fail_decompression(*args, **kwargs):
-        raise zlib.error("corrupt compressed relationship")
-
-    monkeypatch.setattr(ZipFile, "read", fail_decompression)
-    retain_scratch_chat_references(
-        tmp_path, f"[Document]({document.as_uri()}) [Image]({image.as_uri()})",
-    )
-    cleanup_skill_scratch_dir(scratch)
-
-    assert document.is_file()
-    assert image.read_bytes() == b"preview"
-    assert not disposable.exists()
-
-
-def test_invalid_top_level_preview_retains_its_session_scratch(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.docx"
-    with ZipFile(preview, "w") as archive:
-        archive.writestr("_rels/.rels", "<incomplete")
-    disposable = scratch.path / "disposable.txt"
-    disposable.touch()
-
-    log = SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)
-    try:
-        retain_scratch_chat_references(tmp_path, f"[Preview]({preview.as_uri()})", log)
-        cleanup_skill_scratch_dir(scratch)
-        assert preview.is_file()
-        # Unknown dependencies fail closed: this session's scratch is kept whole.
-        assert disposable.exists()
-        references = ChatReferences(tmp_path, session_log=log)
-        preview.unlink()
-        references.deleted(frozenset({preview, scratch.path}))
-        later = scratch.path / "later.txt"
-        later.touch()
-        cleanup_skill_scratch_dir(scratch)
-        # The directory still exists, so its retention outlives the deleted
-        # preview: later scratch files of this session are kept too.
-        assert later.exists()
-        assert disposable.exists()
-        assert scratch.path in ChatReferences(tmp_path, session_log=log).paths
-    finally:
-        log.close()
-
-
-def test_preview_html_base_does_not_retain_the_session_scratch_root(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.html"
-    preview.write_text('<base href="./"><img src="chart.png">', encoding="utf-8")
-    chart = scratch.path / "chart.png"
-    chart.write_bytes(b"chart")
-    disposable = scratch.path / "disposable.txt"
-    disposable.touch()
-
-    with closing(SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)) as log:
-        retain_scratch_chat_references(tmp_path, f"[Preview]({preview.as_uri()})", log)
-        cleanup_skill_scratch_dir(scratch)
-
-        assert preview.is_file()
-        assert chart.read_bytes() == b"chart"
-        assert not disposable.exists()
-        assert scratch.path not in ChatReferences(tmp_path, session_log=log).paths
-
-
-def test_invalid_top_level_preview_keeps_its_declared_scratch_dependency(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.docx"
-    with ZipFile(preview, "w") as archive:
-        archive.writestr("_rels/.rels", "<incomplete")
-    chart = scratch.path / "chart.png"
-    chart.write_bytes(b"chart")
-    write_metadata(preview, {"dependencies": ["chart.png"]}, tmp_path)
-    disposable = scratch.path / "disposable.txt"
-    disposable.touch()
-
-    retain_scratch_chat_references(tmp_path, f"[Preview]({preview.as_uri()})")
-    cleanup_skill_scratch_dir(scratch)
-
-    assert preview.is_file()
-    assert chart.read_bytes() == b"chart"
-    # The failed scan also keeps undeclared neighbours of this session.
-    assert disposable.exists()
-
-
-@pytest.mark.parametrize("failure", ["scan-limit", "unreadable", "closure-limit"])
-def test_failed_top_level_preview_scan_keeps_its_sibling_dependency(tmp_path, monkeypatch, failure):
-    from box_agent.tools import chat_references
-
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    other = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "other-session",
-    )
-    other_disposable = other.path / "disposable.txt"
-    other_disposable.touch()
-    stylesheet = scratch.path / "styles.css"
-    stylesheet.write_text("body {}", encoding="utf-8")
-    preview = scratch.path / "preview.html"
-    links = '<link rel="stylesheet" href="styles.css">'
-    if failure == "closure-limit":
-        for index in range(2050):
-            (scratch.path / f"asset{index}.png").write_bytes(b"asset")
-        links += "".join(f'<img src="asset{index}.png">' for index in range(2050))
-    preview.write_text(links, encoding="utf-8")
-    if failure == "scan-limit":
-        monkeypatch.setattr(chat_references, "_FULL_PARSE_LIMIT", 0)
-        monkeypatch.setattr(chat_references, "_STREAMED_SCAN_LIMIT", 8)
-    elif failure == "unreadable":
-        scan = chat_references.local_dependencies
-
-        def unreadable(path, root):
-            if path == preview:
-                raise PermissionError(errno.EACCES, "preview cannot be scanned", path)
-            return scan(path, root)
-
-        monkeypatch.setattr(chat_references, "local_dependencies", unreadable)
-
-    retain_scratch_chat_references(tmp_path, f"[Preview]({preview.as_uri()})")
-    cleanup_skill_scratch_dir(scratch)
-    cleanup_skill_scratch_dir(other)
-
-    assert preview.is_file()
-    assert stylesheet.read_text(encoding="utf-8") == "body {}"
-    # Fail-closed retention stays inside this session's scratch directory.
-    assert not other_disposable.exists()
-
-
-def test_large_preview_keeps_entity_encoded_dependencies(tmp_path, monkeypatch):
-    from box_agent.tools import chat_references
-
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    assets = scratch.path / "a&b"
-    assets.mkdir()
-    names = ("x&y.css", "small&1x.png", "large&2x.png", "chart&base.png")
-    for name in names:
-        target = scratch.path / name if name == "x&y.css" else assets / name
-        target.write_bytes(name.encode())
-    preview = scratch.path / "preview.html"
-    preview.write_text(
-        '<base href="a&amp;b/"><link rel="stylesheet" href="../x&amp;y.css">'
-        '<img srcset="small&amp;1x.png 1x, large&#38;2x.png 2x" src="chart&amp;base.png">',
-        encoding="utf-8",
-    )
-    disposable = scratch.path / "disposable.txt"
-    disposable.touch()
-    whole = chat_references.local_dependencies(preview, tmp_path)
-    monkeypatch.setattr(chat_references, "_FULL_PARSE_LIMIT", 0)
-    monkeypatch.setattr(chat_references, "_STREAMED_SCAN_CHUNK", 9)
-    monkeypatch.setattr(chat_references, "_STREAMED_SCAN_OVERLAP", 48)
-    assert chat_references.local_dependencies(preview, tmp_path) == whole
-
-    retain_scratch_chat_references(tmp_path, f"[Preview]({preview.as_uri()})")
-    cleanup_skill_scratch_dir(scratch)
-
-    assert preview.is_file()
-    assert (scratch.path / "x&y.css").read_bytes() == b"x&y.css"
-    for name in names[1:]:
-        assert (assets / name).read_bytes() == name.encode()
-    assert not disposable.exists()
-
-
-def test_scratch_cleanup_preserves_preview_after_temporary_permission_error(tmp_path, monkeypatch):
-    from box_agent import artifact_publication
-
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "bundle" / "preview.png"
-    preview.parent.mkdir()
-    preview.write_bytes(b"preview")
-    disposable = scratch.path / "disposable.txt"
-    disposable.write_text("temporary", encoding="utf-8")
-
-    def fail_cache_write(*args, **kwargs):
-        raise PermissionError("retention cache is read-only")
-
-    monkeypatch.setattr(artifact_publication, "write_metadata", fail_cache_write)
-    retain_scratch_chat_references(tmp_path, f"![Preview]({preview.as_uri()})")
-    stat_path = Path.stat
-    path_exists = Path.exists
-
-    def fail_preview_stat(path, *args, **kwargs):
-        if path == preview:
-            raise PermissionError(errno.EACCES, "preview cannot be inspected", path)
-        return stat_path(path, *args, **kwargs)
-
-    def hide_inaccessible_preview(path, *args, **kwargs):
-        return path != preview and path_exists(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        # Python 3.14's exists() hides the permission error reported by stat().
-        patch.setattr(Path, "stat", fail_preview_stat)
-        patch.setattr(Path, "exists", hide_inaccessible_preview)
-        assert cleanup_skill_scratch_dir(scratch) == [str(disposable)]
-
-    cleanup_skill_scratch_dir(scratch)
-    assert preview.read_bytes() == b"preview"
-
-
-def test_scratch_cleanup_removes_replacement_after_explicit_reference_deletion(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.png"
-    preview.write_bytes(b"preview")
-    references = ChatReferences(tmp_path)
-    references.retain(preview)
-
-    preview.unlink()
-    references.deleted(frozenset({preview}))
-    preview.write_bytes(b"disposable replacement")
-    cleanup_skill_scratch_dir(scratch)
-
-    assert not preview.exists()
-
-
-def test_reload_does_not_retain_replacement_of_deleted_preview_symlink(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    original = tmp_path / "original.png"
-    original.touch()
-    preview = scratch.path / "preview.png"
-    try:
-        preview.symlink_to(original)
-    except (NotImplementedError, OSError) as error:
-        pytest.skip(f"symlinks are unavailable in this environment: {error}")
-    link = f"[Preview]({preview.as_uri()})"
-
-    log = SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)
-    try:
-        log.append("user/message", {"content": link})
-        retain_scratch_chat_references(tmp_path, link, log)
-        references = ChatReferences(tmp_path, session_log=log)
-        preview.unlink()
-        references.deleted(frozenset({preview}))
-        replacement = scratch.path / "replacement.png"
-        replacement.touch()
-        preview.symlink_to(replacement)
-
-        ChatReferences(tmp_path, session_log=log)
-        cleanup_skill_scratch_dir(scratch)
-
-        assert not preview.is_symlink()
-        assert not replacement.exists()
-        assert original.is_file()
-    finally:
-        log.close()
-
-
-def test_scratch_cleanup_preserves_streamed_previews_when_session_log_append_fails(
-    tmp_path, monkeypatch,
-):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.png"
-    preview.write_bytes(b"preview")
-    other = scratch.path / "other.png"
-    other.write_bytes(b"other")
-    disposable = scratch.path / "disposable.png"
-    disposable.write_bytes(b"disposable")
-    log = SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)
-
-    def fail_reference_append(*args, **kwargs):
-        raise SessionLogDurabilityError("could not write reference")
-
-    try:
-        monkeypatch.setattr(log, "append", fail_reference_append)
-        with pytest.raises(SessionLogDurabilityError, match="could not write reference"):
-            retain_scratch_chat_references(
-                tmp_path, f"![Preview]({preview.as_uri()}) ![Other]({other.as_uri()})", log,
-            )
-    finally:
-        log.close()
-    cleanup_skill_scratch_dir(scratch)
-
-    assert preview.read_bytes() == b"preview"
-    assert other.read_bytes() == b"other"
-    assert not disposable.exists()
-
-
-@pytest.mark.parametrize("via_symlink", [False, True], ids=["direct", "symlink"])
-def test_scratch_retention_preserves_a_direct_preview_during_a_transient_stat_failure(
-    tmp_path, monkeypatch, via_symlink,
-):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.png"
-    preview.write_bytes(b"preview")
-    inaccessible = scratch.path / "unavailable.png"
-    inaccessible.write_bytes(b"temporarily unavailable")
-    linked = inaccessible
-    if via_symlink:
-        linked = tmp_path / "preview-link.png"
-        try:
-            linked.symlink_to(inaccessible)
-        except (NotImplementedError, OSError) as error:
-            pytest.skip(f"symlinks are unavailable in this environment: {error}")
-    disposable = scratch.path / "disposable.txt"
-    disposable.touch()
-    stat_path = os.stat
-
-    def fail_stat(path, *args, **kwargs):
-        if path == linked:
-            raise PermissionError("path cannot be inspected")
-        return stat_path(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "stat", fail_stat)
-        retain_scratch_chat_references(
-            tmp_path,
-            f"[Missing]({(scratch.path / 'missing.png').as_uri()}) [Other]({linked.as_uri()}) "
-            f"![Preview]({preview.as_uri()})",
-        )
-    cleanup_skill_scratch_dir(scratch)
-
-    assert preview.read_bytes() == b"preview"
-    assert inaccessible.read_bytes() == b"temporarily unavailable"
-    assert not disposable.exists()
-
-
-def test_workspace_report_keeps_its_scratch_dependency(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    stylesheet = scratch.path / "report.css"
-    stylesheet.write_text("body {}", encoding="utf-8")
-    report = tmp_path / "report.html"
-    report.write_text(f'<link rel="stylesheet" href="{stylesheet.as_uri()}">', encoding="utf-8")
-    unrelated = tmp_path / "unrelated.html"
-    unrelated.write_text("<p>Standalone</p>", encoding="utf-8")
-    disposable = scratch.path / "disposable.txt"
-    disposable.touch()
-
-    log = SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)
-    try:
-        retain_scratch_chat_references(
-            tmp_path, f"[Report]({report.as_uri()}) [Other]({unrelated.as_uri()})", log,
-        )
-        cleanup_skill_scratch_dir(scratch)
-
-        assert stylesheet.read_text(encoding="utf-8") == "body {}"
-        assert not disposable.exists()
-        recorded = list(log.events_of_type("chat/reference"))
-        assert [event["data"]["paths"] for event in recorded] == [sorted(map(str, (report, stylesheet)))]
-    finally:
-        log.close()
-
-
-def test_workspace_report_with_damaged_attachment_does_not_retain_workspace_root(tmp_path):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    stylesheet = scratch.path / "report.css"
-    stylesheet.write_text("body {}", encoding="utf-8")
-    appendix = tmp_path / "appendix.docx"
-    with ZipFile(appendix, "w") as archive:
-        archive.writestr("_rels/.rels", "<incomplete")
-    report = tmp_path / "report.html"
-    report.write_text(
-        f'<link rel="stylesheet" href="{stylesheet.as_uri()}"><a href="appendix.docx">Appendix</a>',
-        encoding="utf-8",
-    )
-    disposable = scratch.path / "disposable.txt"
-    disposable.touch()
-
-    with closing(SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)) as log:
-        retain_scratch_chat_references(tmp_path, f"[Report]({report.as_uri()})", log)
-        cleanup_skill_scratch_dir(scratch)
-
-        assert stylesheet.read_text(encoding="utf-8") == "body {}"
-        assert not disposable.exists()
-        assert tmp_path not in ChatReferences(tmp_path, session_log=log).paths
-
-
-@pytest.mark.parametrize(
-    ("operation", "suppress_error"),
-    [("exists", False), ("resolve", False), ("exists", True)],
-    ids=["exists-error", "resolve-error", "exists-hides-error"],
-)
-def test_scratch_reference_replay_keeps_preview_when_inspection_temporarily_fails(
-    tmp_path, monkeypatch, operation, suppress_error,
-):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.png"
-    preview.write_bytes(b"preview")
-    other = scratch.path / "other.png"
-    other.write_bytes(b"other")
-    inspect = getattr(Path, operation)
-
-    def fail_inspection(path, *args, **kwargs):
-        if path == preview:
-            if suppress_error:
-                return False
-            raise PermissionError("preview cannot be inspected")
-        return inspect(path, *args, **kwargs)
-
-    with closing(SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)) as log:
-        log.append(
-            "chat/reference", {"root": str(preview), "paths": [str(preview), str(other)]},
-            ignorable=True,
-        )
-        with monkeypatch.context() as patch:
-            patch.setattr(Path, operation, fail_inspection)
-            restored = ChatReferences(tmp_path, session_log=log)
-
-        assert {preview, other} <= restored.paths
-        cleanup_skill_scratch_dir(scratch)
-        assert preview.read_bytes() == b"preview"
-        assert other.read_bytes() == b"other"
-
-
-@pytest.mark.parametrize("operation", ["resolve", "stat", "exists"])
-def test_scratch_retention_preserves_preview_with_unstatable_dependency(
-    tmp_path, monkeypatch, operation,
-):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    dependency = scratch.path / "styles.css"
-    dependency.write_text("body {}", encoding="utf-8")
-    disposable = scratch.path / "disposable.txt"
-    disposable.write_text("temporary", encoding="utf-8")
-    preview = scratch.path / "preview.html"
-    html = f'<link rel="stylesheet" href="{dependency.as_uri()}">'
-    preview.write_text(html, encoding="utf-8")
-    inspect_path = getattr(Path, operation)
-
-    def fail_dependency(path, *args, **kwargs):
-        if path == dependency:
-            raise PermissionError("dependency cannot be inspected")
-        return inspect_path(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, operation, fail_dependency)
-        retain_scratch_chat_references(tmp_path, f"[Preview]({preview.as_uri()})")
-    cleanup_skill_scratch_dir(scratch)
-
-    assert preview.read_text(encoding="utf-8") == html
-    assert dependency.read_text(encoding="utf-8") == "body {}"
-    assert not disposable.exists()
-
-
-def test_scratch_retention_reads_reference_facts_without_copying_session_history(
-    tmp_path, monkeypatch,
-):
-    scratch = prepare_skill_scratch_dir(
-        tmp_path, scratch_root_dir=tmp_path / SKILL_SCRATCH_DIR_NAME / "session",
-    )
-    preview = scratch.path / "preview.png"
-    preview.write_bytes(b"preview")
-    log = SessionLog.create(tmp_path / "sessions", session_id="preview", cwd=tmp_path)
-    try:
-        log.append("user/message", {"content": "Show the preview"})
-        link = f"[Preview]({preview.as_uri()})"
-        ChatReferences(tmp_path, session_log=log).retain_text(link)
-
-        def reject_full_history(_log):
-            pytest.fail("Retaining a preview must not copy the complete session history")
-
-        monkeypatch.setattr(SessionLog, "events", property(reject_full_history))
-        retain_scratch_chat_references(tmp_path, link, log)
-        assert len(list(log.events_of_type("chat/reference"))) == 1
-    finally:
-        log.close()
 
 
 def test_prepare_skill_scratch_dir_rejects_root_outside_workspace(
@@ -895,8 +548,9 @@ async def test_scratch_failure_logs_diagnostics_once_and_recovery(tmp_path, monk
         return prepare(*args, **kwargs)
 
     monkeypatch.setattr(skill_scratch, "prepare_skill_scratch_dir", flaky_prepare)
-    (tmp_path / ".box-agent-scratch").write_text("not a directory")
     scratch = SessionSkillScratch(tmp_path)
+    scratch.path.parent.parent.mkdir(parents=True, exist_ok=True)
+    scratch.path.parent.write_text("not a directory")
     caplog.set_level(logging.INFO, logger="box_agent.tools.skill_scratch")
 
     for _ in range(3):
@@ -911,7 +565,7 @@ async def test_scratch_failure_logs_diagnostics_once_and_recovery(tmp_path, monk
     ):
         assert expected in message, (expected, message)
 
-    (tmp_path / ".box-agent-scratch").unlink()
+    scratch.path.parent.unlink()
     denied[0] = False
     assert await skill_scratch.try_prepare_scratch(scratch)
     assert any("skill_scratch/recovered" in r.getMessage() for r in caplog.records)
@@ -932,7 +586,9 @@ def _link_scratch_root_outside(tmp_path: Path) -> tuple[Path, Path]:
     workspace.mkdir()
     outside.mkdir()
     try:
-        (workspace / SKILL_SCRATCH_DIR_NAME).symlink_to(outside, target_is_directory=True)
+        root = SessionSkillScratch(workspace).path.parent
+        root.parent.mkdir(parents=True, exist_ok=True)
+        root.symlink_to(outside, target_is_directory=True)
     except OSError:
         pytest.skip("symlinks are not available")
     return workspace, outside
@@ -961,11 +617,47 @@ async def test_python_sandbox_never_receives_a_scratch_path_rejected_by_safety_c
     scratch = SessionSkillScratch(workspace)
     tool = JupyterSandboxTool(workspace_dir=str(workspace), skill_scratch_dir=scratch)
     monkeypatch.setattr(tool, "_get_sandbox_env", lambda: pytest.fail("kernel initialization was reached"))
-    result = await tool.execute("print('check')")
+    result = await tool.execute("import os; print(os.environ['BOX_AGENT_SCRATCH_DIR'])")
     assert not result.success
     assert result.raw_output["code"] == "SKILL_SCRATCH_UNAVAILABLE"
     assert skill_scratch.SKILL_SCRATCH_ENV not in tool.runtime_env
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_preparation_timeout_does_not_block_unrelated_commands(tmp_path, monkeypatch):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    scratch = SessionSkillScratch(tmp_path)
+    shell = BashTool(workspace_dir=str(tmp_path), non_interactive=True, skill_scratch_dir=scratch)
+    kernel = JupyterSandboxTool(workspace_dir=str(tmp_path), skill_scratch_dir=scratch)
+    release = threading.Event()
+    prepare = skill_scratch.prepare_skill_scratch_dir
+
+    def slow(*args, **kwargs):
+        release.wait(5)
+        return prepare(*args, **kwargs)
+
+    def reached_kernel():
+        assert skill_scratch.SKILL_SCRATCH_ENV not in kernel.runtime_env
+        raise RuntimeError("reached kernel")
+
+    monkeypatch.setattr(kernel, "_get_sandbox_env", reached_kernel)
+    monkeypatch.setattr(skill_scratch, "prepare_skill_scratch_dir", slow)
+    monkeypatch.setattr(skill_scratch, "_PREPARE_TIMEOUT_SECONDS", 0.02)
+    try:
+        result = await asyncio.wait_for(shell.execute(command="echo ready"), 3)
+        assert result.success and "ready" in result.stdout
+        assert skill_scratch.SKILL_SCRATCH_ENV not in shell._command_environment()
+        with pytest.raises(RuntimeError, match="reached kernel"):
+            await kernel.execute("print(1)")
+        result = await shell.execute(command='echo "$BOX_AGENT_SCRATCH_DIR/note.txt"')
+        assert result.raw_output["code"] == "SKILL_SCRATCH_UNAVAILABLE"
+    finally:
+        release.set()
+    await asyncio.wait_for(scratch._preparing, 2)
+    assert shell._command_environment()[skill_scratch.SKILL_SCRATCH_ENV] == str(scratch.path)
 
 
 @pytest.mark.asyncio
@@ -1016,7 +708,6 @@ async def test_late_scratch_deletion_preserves_reused_preview_path(tmp_path, mon
         if is_directory:
             entry.mkdir(exist_ok=True)
         preview.write_text("second turn")
-        ChatReferences(tmp_path).retain_text(f"[Preview]({preview.as_uri()})")
     finally:
         resume.set()
     assert await asyncio.wait_for(scratch._cleanup, 2) == [str(entry)]
@@ -1028,7 +719,7 @@ async def test_late_scratch_deletion_preserves_reused_preview_path(tmp_path, mon
     pytest.param(False, id="file"),
     pytest.param(True, id="directory"),
 ])
-async def test_restore_conflict_keeps_the_published_preview_at_the_logged_path(
+async def test_restore_conflict_preserves_recovery_directory_across_cleanups(
     tmp_path, monkeypatch, caplog, is_directory,
 ):
     scratch = SessionSkillScratch(tmp_path)
@@ -1061,21 +752,17 @@ async def test_restore_conflict_keeps_the_published_preview_at_the_logged_path(
         assert await asyncio.wait_for(cleanup, 2) == []
         assert await scratch.ensure() != root
         preview.write_text("published preview")
-        with closing(SessionLog.create(tmp_path / "sessions", session_id="chat", cwd=tmp_path)) as log:
-            references = ChatReferences(tmp_path, session_log=log)
-            references.retain_text(f"[Preview]({preview.as_uri()})")
-            assert preview in references.paths
     finally:
         resume.set()
     assert await asyncio.wait_for(scratch._cleanup, 2) == []
 
     isolated, = root.glob(f".cleanup-*/{entry.name}")
     recovered = isolated / preview.name if is_directory else isolated
+    assert preview.read_text() == "new occupant"
     disposable = root / "discard.tmp"
     disposable.touch()
     assert str(disposable) in await skill_scratch.acleanup_skill_scratch_dir(scratch)
     assert recovered.read_text() == "published preview"
-    assert preview.read_text() == "new occupant"
     warning = f"skill_scratch/cleanup_restore_failed path={str(entry)!r} isolated={str(isolated)!r}"
     assert warning in caplog.text
 
@@ -1123,23 +810,21 @@ async def test_interrupted_cleanup_releases_scratch_without_losing_new_files(
         assert (next_root == first_root) == (phase == "scan")
         next_preview = next_root / preview.name
         next_preview.write_text("new preview")
-        ChatReferences(tmp_path).retain_text(f"[Preview]({next_preview.as_uri()})")
         leftover = first_root / "leftover.tmp"
         leftover.touch()
         if first_root != next_root:
             # The model may also explicitly edit a path from the old conversation.
             preview.write_text("updated at the original path")
-            ChatReferences(tmp_path).retain_text(f"[Existing]({preview.as_uri()})")
     finally:
         resume.set()
     assert await asyncio.wait_for(scratch._cleanup, 2) == []
     assert next_preview.read_text() == "new preview"
     assert leftover.is_file()
-    assert str(leftover) in await skill_scratch.acleanup_skill_scratch_dir(scratch)
-    assert not leftover.exists()
-    assert next_preview.read_text() == "new preview"
     if first_root != next_root:
         assert preview.read_text() == "updated at the original path"
+    assert str(leftover) in await skill_scratch.acleanup_skill_scratch_dir(scratch)
+    assert not leftover.exists()
+    assert not next_preview.exists()
 
 
 @pytest.mark.asyncio

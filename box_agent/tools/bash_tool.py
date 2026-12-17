@@ -29,7 +29,6 @@ from pydantic import Field, model_validator
 from .permissions import local_permission_request
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
-from .chat_references import bash_chat_mutation_error
 from .base import Tool, ToolResult, current_tool_run_control, tool_cancellation_requested
 from .process_cleanup import await_cleanup, start_cleanup
 from .bash_windows_job import create_owned_windows_subprocess
@@ -45,6 +44,7 @@ from .skill_scratch import (
     SKILL_SCRATCH_ENV,
     SessionSkillScratch,
     SkillScratchUnavailable,
+    _run_scratch_io,
     try_prepare_scratch,
 )
 from .safety import (
@@ -56,6 +56,7 @@ from .safety import (
     extract_rm_targets,
     is_safe_scratch_cleanup,
     trusted_runtime_executable_references,
+    validate_path_in_workspace,
 )
 
 if TYPE_CHECKING:
@@ -518,6 +519,11 @@ def _detect_obsidian_cli_violation(command: str) -> str | None:
 
 def _safety_approval_key(command: str, risk: str) -> str:
     return f"{_DANGEROUS_COMMAND_SCOPE}\0{risk}\0{command}"
+
+
+def _backup_rm_targets(deletion_targets: list[Path]) -> None:
+    for target in deletion_targets:
+        backup_file(target)
 
 
 def _dangerous_command_permission_request(command: str, risk: str) -> dict[str, Any]:
@@ -1245,24 +1251,16 @@ class BashTool(Tool):
         if isinstance(command, str) and isinstance(risk, str):
             self._approved_safety_commands.add(_safety_approval_key(command, risk))
 
-    def _consume_safety_approval(self, command: str, risk: str) -> bool:
-        key = _safety_approval_key(command, risk)
-        if key not in self._approved_safety_commands:
-            return False
-        self._approved_safety_commands.remove(key)
-        return True
-
-    def _has_safety_approval(self, command: str, risk: str) -> bool:
-        return _safety_approval_key(command, risk) in self._approved_safety_commands
-
     def _command_environment(self) -> dict[str, str] | None:
         """Use the same session scratch path for preflight and process creation."""
         if self._skill_scratch_dir is None:
             return self._subprocess_env
-        return {
-            **(os.environ if self._subprocess_env is None else self._subprocess_env),
-            SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
-        }
+        env = (os.environ if self._subprocess_env is None else self._subprocess_env).copy()
+        if self._skill_scratch_dir.can_export:
+            env[SKILL_SCRATCH_ENV] = str(self._skill_scratch_dir.path)
+        else:
+            env.pop(SKILL_SCRATCH_ENV, None)
+        return env
 
     async def _create_subprocess(
         self, command: str, *, merge_stderr: bool = False,
@@ -1637,7 +1635,7 @@ Host platform: macOS. System strings does not support GNU encoding options: -e, 
         if powershell:
             return description
         return description + """
-Put disposable scripts under "$BOX_AGENT_SCRATCH_DIR"; leave its cleanup to the session. Elsewhere declare temporary_files before creation and remove only unchanged, unpublished files by exact path. Preserve chat-linked files, dependencies and retained QA outputs; respect CHAT_REFERENCE_PROTECTED.
+Outside scratch, declare temporary_files before creation. Only unchanged, unpublished files qualify for cleanup by exact path without command confirmation.
 Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."""
 
     @property
@@ -1708,6 +1706,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         lifetime: str = BASH_LIFETIME_TURN,
         temporary_files: list[str] | None = None,
     ) -> ToolResult:
+        # Take one-shot consent before any preflight await or early return.
+        # A filesystem retry receives it again only from this permission chain.
+        approvals, self._approved_safety_commands = self._approved_safety_commands, set()
         # Scratch is optional for a shell command: an access error is logged
         # and the command still runs. A path rejected by a safety check (or
         # not yet validated) is never handed to the command.
@@ -1715,18 +1716,22 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             try:
                 await try_prepare_scratch(self._skill_scratch_dir)
             except SkillScratchUnavailable as exc:
-                return BashOutputResult(
-                    success=False, error=str(exc), stdout="", stderr=str(exc), exit_code=-1,
-                    raw_output={"code": exc.code},
-                )
+                # Never let "$BOX_AGENT_SCRATCH_DIR/file" expand to "/file".
+                if SKILL_SCRATCH_ENV in command.upper() or str(self._skill_scratch_dir.path) in command:
+                    return BashOutputResult(
+                        success=False, error=str(exc), stdout="", stderr=str(exc), exit_code=-1,
+                        raw_output={"code": exc.code},
+                    )
         return await self._execute_command(
-            command, timeout=timeout, run_in_background=run_in_background,
+            command, approvals=approvals, timeout=timeout, run_in_background=run_in_background,
             lifetime=lifetime, temporary_files=temporary_files,
         )
 
     async def _execute_command(
         self,
         command: str,
+        *,
+        approvals: set[str],
         timeout: int | None = None,
         run_in_background: bool = False,
         lifetime: str = BASH_LIFETIME_TURN,
@@ -1870,13 +1875,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     exit_code=1,
                 )
 
-            denied = await asyncio.to_thread(bash_chat_mutation_error, command, Path(self.workspace_dir or "."))
-            if denied is not None:
-                error = denied.error
-                return BashOutputResult(
-                    success=False, error=error, stdout="", stderr=error, exit_code=1,
-                )
-
             # 1. Only an explicitly trusted full-access session may bypass the
             # approval prompt. Hard product blocks above and deletion backups remain.
             danger_reason = detect_dangerous_command(
@@ -1892,8 +1890,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 else:
                     prepared = self._skill_scratch_dir.prepared
                     scratch_root = prepared.path if prepared is not None else None
-                if is_safe_scratch_cleanup(command, scratch_root):
-                    danger_reason = None
+                if scratch_root:
+                    try:
+                        if await asyncio.wait_for(_run_scratch_io(is_safe_scratch_cleanup, command, scratch_root), 2):
+                            danger_reason = None
+                    except Exception:
+                        # Keep normal approval when the scratch exemption cannot be verified.
+                        log.warning("skill_scratch/cleanup_check_failed", exc_info=True)
             owned_cleanup_targets = (
                 self.owned_file_cleanup.targets(command)
                 if danger_reason == "rm: removes files/directories" else []
@@ -1903,7 +1906,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             if danger_reason:
                 if (
                     not self.bypass_dangerous_command_approval
-                    and not self._has_safety_approval(command, danger_reason)
+                    and _safety_approval_key(command, danger_reason) not in approvals
                 ):
                     return BashOutputResult(
                         success=False,
@@ -2082,11 +2085,16 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     if writing:
                         attachment_write_paths.append(target)
 
-            # --- End safety checks ---
-            if temporary_files or owned_cleanup_targets:
+            # The generic shell scan can miss individual PowerShell list operands.
+            # Authorize the entire backup list before copying even its first file.
+            deletion_targets = (
+                await asyncio.to_thread(extract_rm_targets, command, self.workspace_dir)
+                if danger_reason else []
+            )
+            if temporary_files or owned_cleanup_targets or deletion_targets:
                 if self._perm:
                     from .permissions import FILESYSTEM_WRITE
-                    paths = owned_cleanup_targets + [
+                    paths = deletion_targets + owned_cleanup_targets + [
                         self.owned_file_cleanup.path(value) for value in (temporary_files or [])
                     ]
                     for path in paths:
@@ -2099,22 +2107,16 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                                 stdout="", stderr=decision.reason or "Permission denied", exit_code=1,
                                 permission_request=decision.permission_request,
                             )
+                elif not self.allow_full_access:
+                    for target in deletion_targets:
+                        error = await asyncio.to_thread(validate_path_in_workspace, target, boundary)
+                        if error:
+                            return BashOutputResult(success=False, error=error, stdout="", stderr=error, exit_code=1)
             if temporary_files:
                 reservations = self.owned_file_cleanup.reserve(temporary_files)
 
-            # Consume the one-shot approval only after every other permission
-            # gate has passed. Otherwise a filesystem denial between approval
-            # and execution would discard the user's decision and prompt for
-            # the same dangerous command again on the next retry.
-            if danger_reason:
-                if not self.bypass_dangerous_command_approval:
-                    self._consume_safety_approval(command, danger_reason)
-                # Backups also belong after scope authorization; probing or
-                # copying an out-of-scope target before filesystem approval
-                # would cross the very boundary being enforced.
-                if "rm" in command or "rmdir" in command:
-                    for target in extract_rm_targets(command, self.workspace_dir):
-                        backup_file(target)
+            if deletion_targets:
+                await asyncio.to_thread(_backup_rm_targets, deletion_targets)
 
             # Validate timeout against the configured foreground bounds.
             if timeout is None or timeout < 1:

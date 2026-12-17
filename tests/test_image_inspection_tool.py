@@ -357,14 +357,9 @@ async def test_inspect_images_sends_webp_as_png(
 
 
 @pytest.mark.asyncio
-async def test_schema_exposes_overview_and_legacy_arguments_work_under_guard(tmp_path):
+async def test_schema_exposes_overview_and_legacy_arguments_work_through_engine(tmp_path):
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.engine.execution import invoke_tool_once
-
-    class Guard:
-        async def acheck(self, tool_name, arguments, permission):
-            assert arguments == {"image_paths": ["slide.png"], "question": "Describe it.", "strategy": "proxy"}
-            return None, frozenset()
 
     (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
     tool = _tool(tmp_path, native_supported=True)
@@ -373,7 +368,7 @@ async def test_schema_exposes_overview_and_legacy_arguments_work_under_guard(tmp
     assert set(tool.to_openai_schema()["function"]["parameters"]["properties"]) == options
     result = await invoke_tool_once(
         tool, {"image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": "proxy"},
-        ToolInvocationContext(chat_references=Guard()),
+        ToolInvocationContext(),
     )
     assert result.success and not result.image_context_eligible
     assert tool.llm.calls == 1

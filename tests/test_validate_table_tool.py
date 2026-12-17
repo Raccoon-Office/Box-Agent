@@ -609,8 +609,7 @@ async def test_declared_file_deletion_completes_only_when_the_file_is_actually_g
     class Approver:
         async def negotiate(self, request):
             approvals.append(request)
-            if "chat_reference_delete" in request:
-                assert request["chat_reference_delete"]["paths"] == [str(path)]
+            assert "chat_reference_delete" not in request
             return True
     responses = [scripted_call(tool.name, {"path": str(path), "source_mode": "delete_target"}, "prepare")] if declared else []
     if remove:
@@ -625,7 +624,7 @@ async def test_declared_file_deletion_completes_only_when_the_file_is_actually_g
         deletion = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == bash.name)
         assert deletion.success is declared
         if declared:
-            assert any("chat_reference_delete" in request for request in approvals)
+            assert [request["requested_scope"] for request in approvals] == ["dangerous_command"]
         else:
             assert "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION" in deletion.error
             assert not approvals

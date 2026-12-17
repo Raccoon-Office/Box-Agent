@@ -1545,7 +1545,7 @@ def test_legacy_output_env_is_removed_from_bash_subprocesses(monkeypatch, tmp_pa
     assert "BOX_AGENT_OUTPUT_DIR" not in supplied._subprocess_env
 
 
-def test_posix_description_uses_injected_python_and_reserved_scratch_directory(monkeypatch):
+def test_posix_description_uses_injected_python_and_explains_temporary_files(monkeypatch):
     monkeypatch.setattr(bash_tool_module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(bash_tool_module, "_resolve_login_shell", lambda: "/bin/bash")
     description = BashTool(
@@ -1553,7 +1553,7 @@ def test_posix_description_uses_injected_python_and_reserved_scratch_directory(m
     ).description
 
     assert '"$BOX_AGENT_PYTHON" -u -m http.server' in description
-    assert 'under "$BOX_AGENT_SCRATCH_DIR"' in description
+    assert "Outside scratch, declare temporary_files before creation" in description
     assert "Use only application-managed Python, Node and Git" in description
     assert "prepare the managed Python through local_environment" in description
     assert "otherwise check for an available Python executable" not in description
@@ -2508,9 +2508,8 @@ async def test_bash_runs_silently_when_scratch_is_denied(tmp_path, monkeypatch):
     monkeypatch.setattr(skill_scratch, "prepare_skill_scratch_dir", deny)
     scratch = skill_scratch.SessionSkillScratch(tmp_path)
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True, skill_scratch_dir=scratch)
-    command = (
-        f'"{sys.executable}" -c "import os; print(\'scratch=\' + os.environ[\'BOX_AGENT_SCRATCH_DIR\'])"'
-    )
+    command = ('echo "scratch=$env:BOX_AGENT_SCRATCH_DIR"' if tool.shell_name == "PowerShell"
+               else 'echo "scratch=$BOX_AGENT_SCRATCH_DIR"')
     result = await tool.execute(command=command)
     assert result.success, result.error
     # The command ran, and the variable still names the planned session path.

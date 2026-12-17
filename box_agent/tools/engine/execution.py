@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
-from ...session_log import SessionLogDurabilityError, run_session_write
+from ...session_log import SessionLogDurabilityError, run_session_io
 from ..base import (
     EventEmittingTool, Tool, ToolInvocationContext, ToolResult,
     current_tool_cancel_checker, tool_cancellation_requested,
@@ -18,7 +18,7 @@ from ..base import (
 from ..permissions import approval_turn_id, capture_permission_requests
 from ..delegated_budget import current_budgets
 from ..schema_validation import validate_tool_arguments, ToolSchemaValidationError
-from ..chat_references import bind_chat_references
+from ..chat_references import bind_deletion_denials
 
 if TYPE_CHECKING:
     from .scheduler import ToolEngineRecord
@@ -90,22 +90,8 @@ async def invoke_tool_once(
         result._invocation_rejected = True
         context.budget_charge.release_unexecuted()
         return result
-    guard = context.chat_references
-    allowed_deletions = frozenset()
-    if guard is not None:
-        try:
-            issues = validate_tool_arguments(tool.parameters, arguments)
-        except ToolSchemaValidationError:
-            return tool._invalid_schema_result()
-        if issues:
-            return tool._invalid_arguments_result(issues)
-        denied, allowed_deletions = await guard.acheck(tool.name, arguments, approved_permission_request)
-        if denied is not None:
-            if approval_turn_id() and denied.permission_request:
-                denied.permission_request = _BoundPermission(denied.permission_request, tool, arguments)
-            denied._invocation_rejected = True
-            context.budget_charge.release_unexecuted()
-            return denied
+    denials = context.deletion_denials
+    check_denials = denials is not None and bool(denials.paths) and tool.name in {"bash", "execute_code"}
     ledgers = current_budgets()
     if getattr(tool, "name", "") == "sub_agent" and (ledgers or context.child_budgets):
         if not (getattr(tool, "supports_delegated_budget", False) and (
@@ -114,15 +100,23 @@ async def invoke_tool_once(
             return ToolResult(success=False, error="DELEGATED_BUDGET_UNSUPPORTED: sub_agent must honor invocation context budgets")
         if any(ledger.used >= ledger.limit for ledger in context.child_budgets):
             return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: no child execution quota remains")
-    if ledgers:
+    if ledgers or check_denials:
         try:
             issues = validate_tool_arguments(tool.parameters, arguments)
         except ToolSchemaValidationError:
             return tool._invalid_schema_result()
         if issues:
             return tool._invalid_arguments_result(issues)
-        if not context.budget_charge.reserve(ledgers):
-            return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: ancestor execution quota exhausted")
+    if check_denials and await run_session_io(denials.blocks, tool.name, arguments):
+        result = ToolResult(success=False, error=(
+            "Deletion was declined for this prompt. Do not retry these paths with other commands "
+            "or tools. Continue with independent work."
+        ))
+        result._invocation_rejected = True
+        context.budget_charge.release_unexecuted()
+        return result
+    if ledgers and not context.budget_charge.reserve(ledgers):
+        return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: ancestor execution quota exhausted")
     if tool_cancellation_requested():
         context.budget_charge.release_unexecuted()
         return ToolResult(success=False, error="Tool execution cancelled before invocation.")
@@ -139,7 +133,7 @@ async def invoke_tool_once(
     except BaseException:
         context.budget_charge.release_unexecuted()
         raise
-    with bind_chat_references(guard, allowed_deletions), capture_permission_requests() as issued:
+    with bind_deletion_denials(denials), capture_permission_requests() as issued:
         if isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False):
             result = await tool.invoke(arguments, context=context)
         else:
@@ -147,8 +141,6 @@ async def invoke_tool_once(
     if issued is not None and result.permission_request:
         result.permission_request = (_BoundPermission(result.permission_request, tool, arguments)
                                      if result.permission_request in issued else None)
-    if guard is not None and allowed_deletions:
-        await run_session_write(getattr(guard, "log", None), guard.deleted, allowed_deletions)
     if result.permission_request or result._invocation_rejected:
         context.budget_charge.release_unexecuted()
     return result
@@ -273,8 +265,10 @@ async def stream_tool_permission_chain(
     Repeated identical requests are stopped rather than prompting forever when
     a tool or negotiator failed to apply an approved grant.
     """
+    from ..bash_tool import BashTool
     from .scheduler import ToolEngineActivity, ToolEngineProgress, ToolInvocationCompleted
 
+    bash_approval = None
     policy_decision: dict[str, Any] | None = None
     retry_count = 0
     seen_requests: set[str] = set()
@@ -350,7 +344,12 @@ async def stream_tool_permission_chain(
             break
 
         if not granted:
-            if permission_request.get("scope") == "filesystem" and permission_request.get("path"):
+            if tool_name == "bash" and permission_request.get("scope") == "safety":
+                result = result.model_copy(update={"error": (
+                    f"{result.error or 'Approval required.'} Permission was declined. No part of this command ran. "
+                    "Do not retry these paths with other commands or tools. Continue with independent work."
+                )})
+            elif permission_request.get("scope") == "filesystem" and permission_request.get("path"):
                 result = result.model_copy(update={"error": (
                     f"{result.error or 'Access denied'} Access was not granted for this prompt. "
                     "Do not retry this path with another tool or copy the file. "
@@ -381,11 +380,18 @@ async def stream_tool_permission_chain(
                 error=f"Unknown tool: {tool_name}",
             )
         else:
+            # The negotiator applies filesystem grants to the grant store.
+            # Keep Bash consent local to retries of this invocation.
+            approval = permission_request
+            if isinstance(tool, BashTool) and permission_request.get("scope") == "safety":
+                bash_approval = permission_request
+            elif bash_approval is not None and permission_request.get("scope") == "filesystem":
+                approval = bash_approval
             records = (
-                retry_records(permission_request)
+                retry_records(approval)
                 if retry_records is not None
                 else stream_tool_invocation(
-                    tool, arguments, approved_permission_request=permission_request,
+                    tool, arguments, approved_permission_request=approval,
                 )
             )
             async with aclosing(records):

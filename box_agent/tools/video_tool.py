@@ -22,7 +22,7 @@ from .file.read_tool import ReadTool
 from .image_inspection_tool import ImageInspectionTool
 from .process_cleanup import await_cleanup, start_cleanup
 from .runtime_components import runtime_component_required
-from .skill_scratch import SessionSkillScratch, SkillScratchUnavailable
+from .skill_scratch import SessionSkillScratch, SkillScratchUnavailable, _run_scratch_io
 from .video_transcription import TranscriptionError, VolcAsrConfig, transcribe_pcm
 
 
@@ -302,13 +302,11 @@ class ReadVideoTool(EventEmittingTool):
                               image_content=vision.image_content,
                               image_source=vision.image_source,
                               image_context_eligible=vision.image_context_eligible)
-        except SkillScratchUnavailable as exc:
-            return ToolResult(success=False, error=str(exc), raw_output={"code": exc.code})
         except VideoReadError as exc:
             if exc.component_id:
                 return runtime_component_required(exc.component_id, code=exc.code, message=str(exc))
             return ToolResult(success=False, error=f"{exc.code}: {exc}", raw_output={"code": exc.code})
-        except (OSError, ValueError):
+        except (OSError, ValueError, asyncio.TimeoutError):
             return ToolResult(success=False, error="VIDEO_READ_FAILED: Could not read this video",
                               raw_output={"code": "VIDEO_READ_FAILED"})
 
@@ -352,8 +350,15 @@ class ReadVideoTool(EventEmittingTool):
     ) -> _PreparedVideo:
         scratch_dir = self._scratch_dir
         if isinstance(scratch_dir, SessionSkillScratch):
-            scratch_dir = await scratch_dir.ensure()
-        directory = TemporaryDirectory(prefix="read-video-", dir=scratch_dir)
+            try:
+                scratch_dir = await scratch_dir.ensure()
+            except SkillScratchUnavailable:
+                # ensure() logged the failure. Use a private OS temp dir for these frames only.
+                scratch_dir = None
+        directory = await asyncio.wait_for(
+            _run_scratch_io(TemporaryDirectory, prefix="read-video-", dir=scratch_dir),
+            timeout=_PROCESS_CLEANUP_TIMEOUT,
+        )
         prepared = _PreparedVideo(directory, [], None)
         try:
             for i in range(count):

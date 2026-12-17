@@ -25,6 +25,41 @@ of every commit.
   ten-minute warning. Update both components together. Rolling either back
   restores its own limits. Source tests do not establish packaged behavior.
 
+## 2026-12-17 — Cleanup scope and session scratch
+
+- Supersedes the December 16 reference policy. The shared prompt tells the
+  model to keep deliverables and runtime dependencies outside scratch, check
+  cleanup targets, and verify the remaining outputs. Model mistakes can still
+  break links or delete files.
+- Ordinary command and filesystem permissions apply, including confirmation
+  for direct PowerShell deletes outside scratch in non-full-access sessions.
+  Declined targets stay scoped to the current turn. Old reference events are
+  ignored on replay. New sessions no longer write them.
+- Logged sessions keep scratch next to the session log across turns and
+  restarts. A bounded background scan skips active writers and expires scratch
+  after seven idle days. Unlogged sessions use private temporary directories
+  and attempt cleanup on close. Existing workspace directories are left alone.
+  Reverting cannot restore deleted files.
+- See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理).
+
+## 2026-12-16 — Deleting chat-linked test files
+
+- Cleanup guidance asks the model to keep uncertain files. Tool permissions
+  depend on the affected paths, independent of user wording. The standard HTML
+  player retains the slide files listed in its script and their dependencies.
+- Deleting a delivered presentation, HTML page, published artifact or a runtime
+  dependency requires a one-shot confirmation describing the impact, even in
+  full access. Other Bash deletes retain normal safety and filesystem checks.
+  Automatic scratch retention and protected moves still apply.
+- A refusal is reported to the Agent and suppresses repeat attempts on the
+  same references for that request. Only paths confirmed gone are released.
+  A cleanup bookkeeping failure does not authorize retrying a write.
+- Existing Session Log events and host permission shapes remain readable.
+  Rebuild the runtime to deploy. Reverting restores the previous checks for
+  future operations and cannot recover files already deleted.
+- See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理)
+  and `tests/test_chat_references.py`.
+
 ## 2026-12-15 — Recoverable write_file chunk conflicts
 
 - A conflicting retry of an accepted, uncommitted chunk fails with

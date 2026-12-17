@@ -140,7 +140,6 @@ from box_agent.tools.bash_tool import (
 )
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
-from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.tools.standard_plugin_projection import standard_plugins_enabled
 from box_agent.tools.skillhub_search_tool import (
     HARD_CAPABILITY_GAP_PROMPT,
@@ -5569,20 +5568,12 @@ class BoxACPAgent:
                         count=len(values),
                         paths=values,
                     )
-                elif kind == "skill_scratch" and values:
-                    log.info(
-                        "skill_scratch/session_cleanup",
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        count=len(values),
-                    )
 
             def _log_cleanup_error(kind: str, error: Exception) -> None:
                 log.error(
                     {
                         "bash": "bash/session_cleanup_failed",
                         "write_file": "write_file/session_cleanup_failed",
-                        "skill_scratch": "skill_scratch/session_cleanup_failed",
                         "browser": "browser/session_cleanup_failed",
                     }.get(kind, "session_cleanup_failed"),
                     session_id=session_id,
@@ -5594,10 +5585,8 @@ class BoxACPAgent:
                 cleanup_result = await cleanup_turn_resources(
                     bash_tool=bash_tool if isinstance(bash_tool, BashTool) else None,
                     write_tool=write_tool if isinstance(write_tool, WriteTool) else None,
-                    skill_scratch_dir=state.skill_scratch_dir,
                     browser_owner=browser_owner,
                     bash_lifetime=BASH_LIFETIME_TURN,
-                    cleanup_scratch=acleanup_skill_scratch_dir,
                     release_browser=release_browser_runtime,
                     on_success=_log_cleanup_success,
                     on_error=_log_cleanup_error,
