@@ -6,6 +6,18 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-17 — First-send tool budgets and search previews
+
+- [Issue #492](https://github.com/Raccoon-Office/Box-Agent/issues/492) covers
+  `tool_result_budget_exempt` and structured search previews. Protected text
+  counts toward the budget. Appending a raw JSON path preserves rewrite eligibility.
+  [Context compression](../CONTEXT_COMPRESSION.md) describes the model-only preview.
+- Existing session flags remain authoritative. No migration or client protocol
+  change is required. A batch can exceed its budget to preserve protected text
+  or complete source records. Roll back both behaviors together.
+- Storage, pipeline, session replay and ACP tests cover the delivery contract.
+  Real-model quality and cost comparisons remain separate release checks.
+
 ## 2026-12-17 — Local standard plugin header Apps
 
 - The [header contract](../integration/mcp-apps.md#本机标准插件的会话标题栏)

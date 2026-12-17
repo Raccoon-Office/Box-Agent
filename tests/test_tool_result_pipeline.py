@@ -863,8 +863,8 @@ def test_list_shaped_search_excerpt_keeps_notice_and_full_result_file(tmp_path):
     model = json.loads(outcome.tool_message.content)
     long_row, short_row = model["results"]
     assert "chars omitted" in long_row["Content"] and short_row["Content"] == "tiny"
-    # Citation binding leaves top-level lists as they are; the saved file is
-    # the complete list the model was given.
+    # The full file and client result retain the original array shape.
+    assert long_row["reference_tag"] == outcome.events[1].payload["refs"][0]["reference_tag"]
     notice = model["ExcerptNotice"]
     saved = Path(notice.split("is saved at ", 1)[1].split(". Before", 1)[0])
     assert json.loads(saved.read_text(encoding="utf-8")) == json.loads(content)
@@ -1060,3 +1060,277 @@ def test_global_search_replies_remove_seen_rows_without_reintroducing_numeric_ta
         links = {ref["reference_tag"]: ref["url"] for ref in events[0].payload["refs"]}
         assert {row["reference_tag"]: row["Url"] for row in rows} == links
         assert all(tag.startswith("ref_web_") for tag in links)
+
+
+def test_single_oversized_search_keeps_query_evidence_and_client_sources(tmp_path):
+    url = "https://example.org/ops?id=27&signature=xyz"
+    sentence = 'Project Orion recorded 45.6 units on 2026.12.15 at https://example.org/a.b.'
+    data = {"results": [{
+        "Title": "Source", "Url": url, "Snippet": [{"Text": "Background. " * 300}],
+        "Summary": "A" * 5000 + ". " + sentence,
+    }]}
+    text = json.dumps(data)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="one", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="search",
+    ))
+    reply = json.loads(outcome.model_content)
+    ref, = reply["refs"]
+    assert len(outcome.model_content) <= 1_000
+    assert ref["passage"].splitlines()[0] == sentence
+    assert ref["url"] == url and ref["title"] == "Source"
+    assert ref["reference_tag"] == outcome.events[1].payload["refs"][0]["reference_tag"]
+    assert Path(reply["full_result_path"]).read_text() == outcome.events[0].content
+    assert outcome.tool_message.tool_result_budget_exempt
+
+
+def test_parallel_search_matches_queries_by_call_id_and_keeps_whole_sentences(tmp_path):
+    calls = [ToolCall(id=k, type="function", function=FunctionCall(
+        name="web_search", arguments={"Query": k},
+    )) for k in ("零售", "出口")]
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    evidence = {"零售": "零售额为 23.7 亿元。", "出口": "出口额为 17.6 亿元。"}
+    for k in reversed(evidence):
+        content = json.dumps({"results": [{
+            "Url": "https://example.org", "Title": "Source", "reference_tag": "ref_web_a",
+            "Snippet": [{"Text": "背景材料" * 600 + "。"}, {"Text": "".join(evidence.values())}],
+        }]}, ensure_ascii=False)
+        messages.append(Message(role="tool", content=content, name="web_search", tool_call_id=k))
+    messages.append(Message(role="user", content="include both"))
+    storage = ToolResultStorage(tmp_path, aggregate_budget=1_300)
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.remaining_chars == sum(len(m.content) for m in messages[1:3]) <= 1_300
+    for row in messages[1:3]:
+        ref, = json.loads(row.content)["refs"]
+        assert ref["passage"].splitlines()[0] == evidence[row.tool_call_id]
+        assert "背景材料" not in ref["passage"]
+        assert ref["reference_tag"] == "ref_web_a"
+
+
+def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp_path):
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(128_000)
+    counts = (8, 8, 10, 9, 10)
+    calls = [ToolCall(id=f"search-{i}", type="function", function=FunctionCall(
+        name="web_search", arguments={"query": "销量"},
+    )) for i in range(len(counts))]
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    originals = []
+    sources = []
+    for i, count in enumerate(counts):
+        data = {"Result": {"WebResults": [
+            {
+                "Title": f"Report {i}-{j}",
+                "Url": f"https://example.org/{i}/{j}?id={j}&sig=" + "k" * 60,
+                "Snippet": [{"Text": "背景资料" * 450 + "。"}, {"Text": f"第{j}项销量为 23.7 万辆。"}],
+            }
+            for j in range(count)
+        ]}}
+        text = json.dumps(data, ensure_ascii=False)
+        external = i in (0, 2, 3)
+        result = ToolResult(success=True, content=text, raw_output={"body": "x" * (70_000 if external else 100)})
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=calls[i].id, tool_name="web_search", arguments=calls[i].function.arguments,
+            result=result, visible_content=text, visible_error=None, result_storage=storage, session_id="s",
+        ))
+        assert ("_persisted_output" in outcome.events[0].raw_output) == external
+        assert not messages[-1].tool_result_budget_exempt
+        originals.append(messages[-1].content)
+        sources.append(outcome.events[1].payload["refs"])
+
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.original_chars == sum(map(len, originals)) > 64_000
+    assert budget.remaining_chars == sum(len(m.content) for m in messages[1:]) <= 64_000
+    assert sum(map(len, sources)) == 45
+    for i, message in enumerate(messages[1:]):
+        if i + 1 not in budget.edits:
+            assert message.content == originals[i]
+            continue
+        preview = json.loads(message.content)
+        assert Path(preview["full_result_path"]).read_text() == originals[i]
+        if i in (0, 2, 3):
+            assert json.loads(Path(preview["raw_output_path"]).read_text()) == {"body": "x" * 70_000}
+        else:
+            assert "raw_output_path" not in preview
+        for ref, original in zip(preview["refs"], sources[i], strict=True):
+            for key in ("url", "reference_tag", "title"):
+                assert ref[key] == original[key]
+            assert "销量为 23.7 万辆。" in ref["passage"].splitlines()[0]
+    assert not storage.enforce_fresh_budget(messages, tools={}, session_id="s").edits
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single-with-raw-receipt"])
+def test_search_preview_keeps_signed_image_urls_for_stream_repair(tmp_path, immediate):
+    from box_agent.core import _SignedWebImageUrlStreamRewriter, _signed_web_image_url_map
+
+    storage = ToolResultStorage(tmp_path, default_result_limit=6_000 if immediate else 32_000,
+                                aggregate_budget=64_000)
+    messages = []
+    if not immediate:
+        for i, size in enumerate((27_000, 26_000)):
+            snippet = " ".join(f"Train on route {n}." for n in range(1600))[:size]
+            text = json.dumps({"results": [{"Url": f"https://example.org/report/{i}", "Snippet": snippet}]})
+            process_tool_result(ToolResultPipelineInput(
+                messages=messages, tool_call_id=f"report-{i}", tool_name="web_search", arguments={},
+                result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+                result_storage=storage, session_id="s",
+            ))
+
+    images = {
+        f"https://example.org/source/{i}":
+        f"https://p26-volcsearch-sign.byteimg.com/train-{i}.jpg?x-expires=9&x-signature=a%2Fb"
+        for i in range(14)
+    }
+    text = json.dumps({"Result": {"ImageResults": [
+        {"Title": "Train", "Url": source, "Image": {"Url": signed},
+         "Snippet": " ".join(f"Photo from route {n}." for n in range(23))}
+        for source, signed in images.items()
+    ]}})
+    raw = {"body": "x" * 70_000} if immediate else None
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="photos", tool_name="web_search", arguments={"Query": "train"},
+        result=ToolResult(success=True, content=text, raw_output=raw), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if immediate:
+        assert outcome.events[0].raw_output["_persisted_output"]["path"] in messages[-1].content
+    else:
+        budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+        assert budget.original_chars > 64_000 and 2 in budget.edits
+        assert budget.remaining_chars == sum(len(m.content) for m in messages) <= 64_000
+
+    preview, end = json.JSONDecoder().raw_decode(messages[-1].content)
+    assert end <= (6_000 if immediate else 64_000)
+    assert {ref["url"]: ref["images"] for ref in preview["refs"]} == {
+        source: [signed] for source, signed in images.items()
+    }
+    restored = Message.model_validate_json(messages[-1].model_dump_json())
+    unrelated = restored.model_copy(update={"content": restored.content[:end] + "\nUnrelated text"})
+    assert not _signed_web_image_url_map([unrelated])
+    mapping = _signed_web_image_url_map([unrelated, restored])
+    assert mapping == {url.split("?")[0]: url for url in images.values()}
+    repair = _SignedWebImageUrlStreamRewriter(mapping)
+    assert repair.feed(" ".join(mapping)) + repair.flush() == " ".join(mapping.values())
+
+
+def test_search_uses_custom_store_without_extra_query_parameters(tmp_path):
+    class CustomStore(ToolResultStorage):
+        def process_message(self, message, *, tool, session_id="", persistence_content=None,
+                            content_already_processed=False):
+            return message.model_copy(update={"content": "custom projection"})
+
+    result = ToolResult(success=True, content="search")
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="lookup", tool_name="web_search", arguments={"query": "topic"},
+        result=result, visible_content=result.content, visible_error=None, result_storage=CustomStore(tmp_path),
+    ))
+    assert outcome.model_content == "custom projection"
+
+
+def test_array_search_previews_share_url_stable_tags_with_the_client(tmp_path):
+    from box_agent.events import WebSearchEvent
+
+    storage = ToolResultStorage(tmp_path, default_result_limit=1_000)
+    tags = []
+    for i, url in enumerate(("https://example.org/a", "https://example.org/b", "https://example.org/a")):
+        content = json.dumps([{"Url": url, "Title": "Report", "Snippet": "Background. " * 500}])
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=[], tool_call_id=f"search-{i}", tool_name="web_search", arguments={},
+            result=ToolResult(success=True, content=content), visible_content=content,
+            visible_error=None, result_storage=storage, session_id="s",
+        ))
+        model_ref, = json.loads(outcome.model_content)["refs"]
+        event, = [event for event in outcome.events if isinstance(event, WebSearchEvent)]
+        client_ref, = event.payload["refs"]
+        assert model_ref["url"] == client_ref["url"] == url
+        assert model_ref["reference_tag"] == client_ref["reference_tag"]
+        assert model_ref["reference_tag"].startswith("ref_web_")
+        assert isinstance(json.loads(outcome.visible_content), list)
+        tags.append(model_ref["reference_tag"])
+    assert tags[0] == tags[2] != tags[1]
+
+
+@pytest.mark.parametrize("key", ["Content", "content"])
+def test_search_preview_ranks_complete_page_sentences_alongside_snippets(tmp_path, key):
+    content = json.dumps({"results": [{
+        "Title": "Report", "Url": "https://example.org", "Snippet": "Background.",
+        key: "Orion produced 45 units. " + "incomplete " * 1000,
+    }]})
+    result = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="orion", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=content), visible_content=content, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="s",
+    ))
+    ref, = json.loads(result.model_content)["refs"]
+    assert ref["passage"].splitlines() == ["Orion produced 45 units.", "Background."]
+
+
+@pytest.mark.parametrize(("fragment", "continuation", "complete"), [
+    ("Orion produced 45.", "67 units.", False),
+    ("Open the Orion report at https://example.org/report?token=abc", "def&view=full.", False),
+    ("Open the Orion report at https://example.org/report!part", "two.", False),
+    ("Orion produced 45.", " More details.", True),
+    ("Did Orion launch?", " More details.", True),
+    ("Orion launched!", " More details.", True),
+])
+def test_search_preview_distinguishes_sentence_ends_from_cut_values(tmp_path, fragment, continuation, complete):
+    page = "Earlier fact.".ljust(300 - len(fragment)) + fragment + continuation
+    text = json.dumps({"results": [{
+        "Url": "https://example.org", "Snippet": "Background.", "Content": page,
+    }]})
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="orion", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="s",
+    ))
+    preview = json.loads(outcome.model_content)
+    evidence = preview["refs"][0]["passage"].splitlines()
+    assert "Earlier fact." in evidence
+    if complete:
+        assert evidence[0] == fragment
+    else:
+        assert all("Orion" not in sentence for sentence in evidence)
+    assert json.loads(Path(preview["full_result_path"]).read_text())["results"][0]["Content"] == page
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_search_preview_directly_recovers_original_page_tail(tmp_path, immediate):
+    page = "prefix " * 1_000 + "Final fact: 987 units."
+    text = json.dumps({"results": [{
+        "Title": "Report", "Url": "https://example.org", "Snippet": "Background. " * 150,
+        "Content": page,
+    }]})
+    storage = ToolResultStorage(tmp_path, default_result_limit=1_000 if immediate else 20_000,
+                                aggregate_budget=1_000)
+    # A reused call ID must reference this result, even when the default path is occupied.
+    existing = storage.save_full_result("{}", "orion", session_id="s", label="full")
+    assert existing is not None
+    messages = []
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="orion", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text, raw_output={"data": "x" * 70_000}),
+        visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        assert "Final fact" not in messages[0].content
+        messages = [Message.model_validate_json(messages[0].model_dump_json())]
+        budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+        assert budget.remaining_chars == len(messages[0].content) <= 1_000
+        edit = budget.edits[0]
+    preview, _ = json.JSONDecoder().raw_decode(messages[0].content)
+    path = Path(preview["full_result_path"])
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["results"][0]["Content"] == page
+    assert saved == json.JSONDecoder().raw_decode(outcome.visible_content)[0]
+    if not immediate:
+        assert str(path) == edit["persistedPath"]
+    assert path != existing and existing.read_text() == "{}"
+    raw = Path(outcome.events[0].raw_output["_persisted_output"]["path"])
+    if immediate:
+        assert str(raw) in messages[0].content
+    else:
+        assert preview["raw_output_path"] == str(raw)
+        assert json.loads(raw.read_text()) == {"data": "x" * 70_000}
+    assert set(path.parent.iterdir()) == {existing, path, raw}

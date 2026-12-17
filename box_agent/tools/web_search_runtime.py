@@ -12,6 +12,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from ..evidence import normalize_search_url as _normalize_search_url
+from .output_capture import RAW_OUTPUT_NOTICE
 
 _log = logging.getLogger("box_agent.core")
 
@@ -156,7 +157,7 @@ def _search_item_metadata(item: dict[str, Any], key: str) -> Any:
     return None
 
 
-def _normalize_web_search_refs(payload: Any) -> list[dict[str, Any]]:
+def _normalize_web_search_refs(payload: Any, *, for_preview: bool = False) -> list[dict[str, Any]]:
     refs: list[dict[str, Any]] = []
     for index, item in enumerate(_candidate_search_items(payload)):
         image_details = _search_item_image_details(item)
@@ -209,6 +210,17 @@ def _normalize_web_search_refs(payload: Any) -> list[dict[str, Any]]:
             "type": "web",
             "reference_tag": _search_item_reference_tag(item, index),
         }
+        if for_preview:
+            # Rank the retained page text too, even when a snippet took precedence.
+            passages = [ref["passage"]]
+            for key in ("summary", "Summary", "passage", *_WEB_SEARCH_PAGE_BODY_KEYS):
+                if item.get(key):
+                    text = _search_item_snippet({"snippet": item[key]})
+                    if key in _WEB_SEARCH_PAGE_BODY_KEYS and _OMITTED_TAIL.search(text):
+                        # The page excerpt can stop in the middle of a sentence.
+                        text = text[:max((m.start() for m in _SENTENCE_BOUNDARY.finditer(text)), default=0)]
+                    passages.append(text)
+            ref["passage"] = "\n".join(dict.fromkeys(filter(None, passages)))
         # Models may cite the upstream result Id instead of its display SortId.
         source_id = _first_present(item, ("Id", "id", "result_id", "resultId"))
         if isinstance(source_id, str):
@@ -219,10 +231,23 @@ def _normalize_web_search_refs(payload: Any) -> list[dict[str, Any]]:
                     ref["reference_aliases"] = [alias]
         if image_details:
             ref["image_details"] = image_details
+        if for_preview and not _first_present(item, ("reference_tag", "referenceTag")):
+            # A legacy array may never have had client-side citations.
+            ref.pop("reference_tag")
         refs.append(ref)
     return refs
 
 _WEB_SEARCH_COMPACT_MAX_ITEMS = 8
+
+
+def decode_web_search_result(content: str) -> tuple[Any, str | None]:
+    """Decode model-facing JSON with an optional delivery receipt for the raw output."""
+    text = content.lstrip()
+    payload, end = json.JSONDecoder().raw_decode(text)
+    suffix = text[end:].strip()
+    if suffix and not suffix.startswith(RAW_OUTPUT_NOTICE):
+        raise json.JSONDecodeError("Unexpected search result suffix", text, end)
+    return payload, suffix.removeprefix(RAW_OUTPUT_NOTICE).partition("\n")[0] or None
 
 
 def _extract_web_search_payload(tool_name: str, content: str) -> dict[str, Any] | None:
@@ -253,6 +278,8 @@ def _bind_web_search_citations(visible_content: str, model_content: str) -> tupl
         payload = json.loads(visible_content)
     except json.JSONDecodeError:
         return visible_content, model_content
+    if isinstance(payload, list):
+        payload = {"results": payload}
     if not isinstance(payload, dict):
         return visible_content, model_content
     items = []
@@ -308,6 +335,26 @@ _WEB_SEARCH_PASSAGE_KEYS: Final[tuple[str, ...]] = ("Summary", "summary", "Snipp
 _WEB_SEARCH_MODEL_PAGE_BODY_CHARS: Final[int] = 300
 
 
+_OMITTED_TAIL = re.compile(r"…\[\+\d+ chars omitted\]$")
+# Share boundaries with preview ranking. ASCII punctuation can occur inside URLs and numbers.
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？])|(?<=[.!?])\s+|[\r\n]+")
+_EXCERPT_NOTICE = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
+_SAVED_PREFIX = _EXCERPT_NOTICE + "The complete result, with every page body, is saved at "
+_SAVED_SUFFIX = (
+    ". Before relying on a figure, date or quotation that is not visible here, read the "
+    "fields you need from that file (search it or read a bounded range; do not print "
+    "the whole file), or read the result URL with a page-read tool such as web_extract."
+)
+
+
+def _search_excerpt_path(payload: Any) -> Path | None:
+    """Recover the upstream file from the same notice on first send and replay."""
+    notice = payload.get("ExcerptNotice") if isinstance(payload, dict) else None
+    if isinstance(notice, str) and notice.startswith(_SAVED_PREFIX) and notice.endswith(_SAVED_SUFFIX):
+        return Path(notice[len(_SAVED_PREFIX):-len(_SAVED_SUFFIX)])
+    return None
+
+
 def _compact_web_search_model_content(
     model_content: str,
     save_full: Callable[[str], Path | None] | None = None,
@@ -337,7 +384,12 @@ def _compact_web_search_model_content(
         for key in _WEB_SEARCH_PAGE_BODY_KEYS if has_passage else ():
             value = updated.get(key)
             if isinstance(value, str) and len(value) > limit:
-                updated[key] = value[:limit].rstrip() + f"…[+{len(value) - limit} chars omitted]"
+                prefix = value[:limit].rstrip()
+                # Preserve a real separator at the cut without treating the
+                # omission marker itself as a sentence boundary.
+                if prefix.endswith((".", "!", "?")) and value[len(prefix)].isspace():
+                    prefix += " "
+                updated[key] = prefix + f"…[+{len(value) - limit} chars omitted]"
                 trimmed = True
         compacted.append(updated)
     if not trimmed:
@@ -357,16 +409,10 @@ def _compact_web_search_model_content(
             # Without the saved copy the omitted text could be lost to the model
             # when no page-read tool works, so keep the result whole.
             return model_content
-    notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
     if full_path is not None:
-        notice += (
-            f"The complete result, with every page body, is saved at {full_path}. "
-            "Before relying on a figure, date or quotation that is not visible here, read the "
-            "fields you need from that file (search it or read a bounded range; do not print "
-            "the whole file), or read the result URL with a page-read tool such as web_extract."
-        )
+        notice = f"{_SAVED_PREFIX}{full_path}{_SAVED_SUFFIX}"
     else:
-        notice += (
+        notice = _EXCERPT_NOTICE + (
             "Read the result URL with a page-read tool such as web_extract before relying on "
             "a figure, date or quotation that is not visible here."
         )

@@ -30,6 +30,7 @@ from ..cache_fingerprint import build_cache_fingerprint
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
 from ..tools.local_tool_exposure import event_reports_file_change, triggered_local_tools
+from ..tools.web_search_runtime import decode_web_search_result
 from ..config import AgentConfig, OUTPUT_RESERVE_CAP_TOKENS, ToolLimitsConfig
 from ..llm.capabilities import bound_context_token_limit, model_context_window
 from ..context_resources import (
@@ -614,9 +615,10 @@ def _signed_web_image_url_map(messages: list[Message]) -> dict[str, str]:
         if content.startswith("[OK]"):
             content = content[4:].strip()
         try:
-            visit(json.loads(content))
-        except json.JSONDecodeError:
+            payload, _ = decode_web_search_result(content)
+        except (ValueError, RecursionError):
             continue
+        visit(payload)
     return signed_urls
 
 def _restore_signed_web_image_urls(

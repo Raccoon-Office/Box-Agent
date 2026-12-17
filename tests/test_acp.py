@@ -8425,6 +8425,104 @@ async def test_acp_hides_internal_web_search_budget_injection(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_acp_sends_bounded_search_batch_with_recoverable_citations(tmp_path):
+    from acp import PROTOCOL_VERSION
+    from acp.agent.connection import AgentSideConnection
+    from acp.client.connection import ClientSideConnection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    class SearchTool(CountingWebSearchTool):
+        async def execute(self, query=""):
+            data = {"results": [{
+                "Title": query, "Url": f"https://example.com/{query}",
+                "Snippet": "Verified figure: 45 units. " + "x" * 23_000,
+                "Content": "Full search page. " * 4_000,
+            }]}
+            return ToolResult(success=True, content=json.dumps(data), raw_output=data)
+
+    class Model(DoneLLM):
+        search_replies = None
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if any(message.role == "user" and message.content == "Peer session" for message in messages):
+                yield StreamEvent(type="text", delta="Peer completed.")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            replies = [message for message in messages if message.name == "web_search"]
+            if not replies:
+                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                    ToolCall(id=f"search-{i}", type="function", function=FunctionCall(
+                        name="web_search", arguments={"query": f"industry{i}"},
+                    )) for i in range(5)
+                ])
+                return
+            self.search_replies = replies
+            yield StreamEvent(type="text", delta="Research complete.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    model = Model()
+    config = Config(
+        llm=LLMConfig(api_key="test-key", context_window=180_000),
+        agent=AgentConfig(workspace_dir=str(workspace), max_steps=4, tool_interface_version=1,
+                          enable_memory=False, enable_memory_extraction=False),
+        tools=ToolsConfig(enable_sub_agent=False),
+    )
+    host = None
+
+    def bind(connection):
+        nonlocal host
+        host = BoxACPAgent(connection, config, model, [SearchTool()], "system")
+        return host
+
+    local, remote = socket.socketpair()
+    client_reader, client_writer = await asyncio.open_connection(sock=local, limit=_READ_LIMIT)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote, limit=_READ_LIMIT)
+    server = AgentSideConnection(bind, StdioTransport(agent_reader, agent_writer))
+    client = ClientSideConnection(DummyConn(), StdioTransport(client_reader, client_writer))
+    try:
+        await asyncio.wait_for(client.initialize(protocol_version=PROTOCOL_VERSION), 10)
+        session = await asyncio.wait_for(client.new_session(str(workspace)), 10)
+        result = await asyncio.wait_for(client.prompt(session.session_id, [text_block("Gather evidence")]), 15)
+        assert result.stop_reason == "end_turn" and result.field_meta["ok"]
+        assert model.search_replies and len(model.search_replies) == 5
+        assert [row.tool_call_id for row in model.search_replies] == [f"search-{i}" for i in range(5)]
+        assert sum(len(row.content) for row in model.search_replies) <= 64_000
+        saved = 0
+        for index, message in enumerate(model.search_replies):
+            reply, _ = json.JSONDecoder().raw_decode(message.content)
+            if "full_result_path" in reply:
+                ref, = reply["refs"]
+                assert Path(reply["full_result_path"]).is_file()
+                raw = json.loads(Path(reply["raw_output_path"]).read_text(encoding="utf-8"))
+                assert raw["results"][0]["Url"] == ref["url"]
+                assert "Verified figure: 45 units." in ref["passage"]
+                saved += 1
+            else:
+                ref, = reply["results"]
+            assert (ref.get("url") or ref.get("Url")) == f"https://example.com/industry{index}"
+            assert ref["reference_tag"].startswith("ref_web_")
+        assert saved > 0
+        session_log = host._sessions[session.session_id].agent.session_log
+        replay = [row.content for row in session_log.replay().messages if row.name == "web_search"]
+        assert replay == [row.content for row in model.search_replies]
+
+        peer = await asyncio.wait_for(client.new_session(str(workspace)), 10)
+        result = await asyncio.wait_for(client.prompt(peer.session_id, [text_block("Peer session")]), 10)
+        assert result.stop_reason == "end_turn" and result.field_meta["ok"]
+    finally:
+        await client.close()
+        await server.close()
+        if host is not None:
+            await host.aclose()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
 async def test_acp_can_cancel_pending_injected_message(tmp_path):
     config = Config(
         llm=LLMConfig(api_key="test-key"),

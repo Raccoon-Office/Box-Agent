@@ -5,7 +5,7 @@ Box-Agent controls durable context growth at two boundaries:
 1. Tool results are persisted before they can dominate a later model request.
 2. Conversation history is compacted when the next request reaches the effective input limit or the provider rejects its length.
 
-The two mechanisms are deliberately separate. Tool-result storage is lossless at the storage layer: the complete result remains on disk while the model keeps a bounded head-and-tail working preview plus the recovery path. Context summarization is lossy, so it runs later and preserves a bounded working set.
+The two mechanisms are deliberately separate. Tool-result storage is lossless at the storage layer: the complete result remains on disk while the model keeps a preview and the recovery path. Context summarization is lossy, so it runs later and preserves a bounded working set.
 
 Images use a session-owned attachment store and request-only projections.
 Uploads, native image inspection and persisted CUA screenshots share a 30 MB
@@ -231,7 +231,7 @@ When an eligible result exceeds the limit:
 - a string is saved as `.txt`;
 - an array containing only text blocks is serialized as formatted JSON and saved as `.json`;
 - files live in the session's `tool-results/` directory, normally under `~/.box-agent/sessions/<session>/`;
-- a stable `<persisted-output>` head-and-tail preview replaces the model-facing content.
+- ordinary text uses a `<persisted-output>` head-and-tail preview. Recognized structured `web_search` results use the source preview described below.
 
 The original result is preserved when it is below the limit, contains an image or any other non-text block, or cannot be persisted. Empty output is normalized to `(<Tool name> completed with no output)`; for Bash this is `(Bash completed with no output)`.
 
@@ -282,7 +282,11 @@ do not replace the accepted request used by tool authorization or discovery.
 
 The durable `tool_result_budget_exempt` flag preserves selected semantic
 projections, tool-bounded results supplied with a complete payload, and final
-delivery notices. It stays in message metadata and is omitted from provider
+delivery failure notices against another rewrite. Protected text and existing
+receipts still count toward the batch budget. Appending a successful
+`raw_output` file notice preserves the prior exemption state. Citation binding
+preserves an already selected explicit summary. Replay honors existing flags
+without inferring their origin from text or paths. The flag is omitted from provider
 payloads. Existing `<persisted-output>` receipts, including the
 `Error: <persisted-output>` form, are also recognized on restore. Older logs can lack the flag.
 An unmarked semantic result in their unsent tail may receive the same budget
@@ -294,6 +298,33 @@ The store takes the largest eligible text results first, persists their complete
 contents and counts each preview's actual length, including its recovery path.
 It stops when the batch fits or it exhausts the candidates. Multimedia results
 and results whose write fails retain their current content.
+
+When either limit requires shortening an eligible structured `web_search`
+result, storage saves the full text first. The model preview includes
+`full_result_path`, a source count and `refs`. It reserves titles, complete
+URLs and citation tags for every source. When present, `refs[].images` keeps
+the full image URLs, including signatures, separately from the source page.
+These URLs count toward the budget and remain available for signature recovery.
+Searches share the required reduction
+in proportion to the text that can be removed, including path and JSON escaping
+costs in the calculation. Top-level arrays remain arrays in client tool results.
+Source events and model previews share URL-based tags. Previews of older results
+without bound tags omit positional citations.
+
+If the page body was already excerpted, the preview points directly to the full
+file for this session. If that file is unavailable, the existing excerpt stays
+in place. When delivery also exposed a separate raw JSON file to the model,
+the batch preview keeps its `raw_output_path` and counts both paths in the budget.
+
+The call ID connects each result to its query. Complete sentences from retained
+page text, snippets and summaries within a source rank
+by distinct query terms matched. Ties and missing queries retain source order.
+Both excerpting and preview ranking require whitespace after ASCII `.`, `?`
+or `!` to end a sentence. This keeps partial decimals and URLs out of the evidence.
+Sources take turns contributing whole sentences that fit, then dates and domains
+can fill remaining space. No model call is needed. Unrecognized results use the
+ordinary preview. Protected text, required source metadata or failed saves may
+leave the batch above budget. Later conversation summarization is unchanged.
 
 For a logged session, the Session Log is the source of durable model history.
 Each budget rewrite appends one derived `tool/result` before the request.

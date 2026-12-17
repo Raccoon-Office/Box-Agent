@@ -216,3 +216,36 @@ def test_budget_event_records_file_used_by_the_preview(tmp_path):
         assert Path(edit["persistedPath"]).read_text() == original.content
         assert edit["persistedPath"] in messages[1].content
         assert log.history_messages()[1][1] == original
+
+
+def test_reopened_search_batch_counts_protected_json_without_inferring_exemption_reason(tmp_path):
+    from contextlib import closing
+    import json
+
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+
+    calls = [ToolCall(id=key, type="function", function=FunctionCall(
+        name="web_search", arguments={"query": "revenue"},
+    )) for key in ("protected", "ordinary")]
+    content = json.dumps({"results": [{
+        "title": "Source", "url": "https://example.org", "summary": "Revenue increased. " + "x" * 5_000,
+        "reference_tag": "ref_web_test",
+    }]}) + "\n\nStructured output externalized. Full JSON saved to: /tmp/example.json"
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    for call in calls:
+        messages.append(Message(role="tool", tool_call_id=call.id, name="web_search", content=content,
+                                tool_result_budget_exempt=True if call.id == "protected" else None))
+    with closing(SessionLog.create(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        log.append("turn/start", {"turn": 1})
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        restored = log.replay().messages
+        storage = ToolResultStorage(tmp_path, aggregate_budget=6_000)
+        budget = storage.enforce_fresh_budget(restored, tools={}, session_id="search")
+        assert budget.original_chars == len(content) * 2
+        assert budget.remaining_chars <= 6_000
+        assert set(budget.edits) == {2}
+        assert restored[1].content == content
+        assert json.loads(restored[2].content)["refs"][0]["passage"] == "Revenue increased."

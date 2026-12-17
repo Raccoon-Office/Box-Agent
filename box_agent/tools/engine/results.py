@@ -39,6 +39,7 @@ from ..web_search_runtime import (
     _dedupe_web_search_content,
     _extract_web_search_payload,
     _log_web_search_model_results,
+    _normalize_web_search_query,
     _normalize_web_search_refs,
 )
 from .execution import _permission_event_kwargs
@@ -192,6 +193,9 @@ def process_tool_result(
     )
     web_search_payload = None
     if result.success and pipeline_input.tool_name == "web_search":
+        # Citation instructions need an object. Keep the original array for
+        # the public tool result and full-page file, but bind refs for both consumers.
+        array_content = visible_content if visible_content.lstrip().startswith("[") else None
         visible_content, model_content = _bind_web_search_citations(
             visible_content, model_content,
         )
@@ -200,13 +204,15 @@ def process_tool_result(
             model_content = _compact_web_search_model_content(
                 model_content,
                 save_full=lambda text: pipeline_input.result_storage.save_full_result(
-                    text, pipeline_input.tool_call_id,
+                    array_content or text, pipeline_input.tool_call_id,
                     session_id=pipeline_input.session_id, label="full",
                 ),
             )
         # Delivery can replace the JSON or append a file receipt to it.
         if pipeline_input.user_visible:
             web_search_payload = _web_search_payload_for_delivery(visible_content)
+        if array_content is not None:
+            visible_content = array_content
         _log_web_search_model_results(
             pipeline_input.arguments,
             visible_content,
@@ -222,12 +228,21 @@ def process_tool_result(
     )
     original_model_content = model_content
     try:
-        tool_message = pipeline_input.result_storage.process_message(
+        store = pipeline_input.result_storage
+        process_message = store.process_message
+        search_options = {}
+        # Respect custom stores and overrides of the standard storage port.
+        if (pipeline_input.tool_name == "web_search"
+                and getattr(process_message, "__func__", None) is ToolResultStorage.process_message):
+            process_message = store.process_message_with_context
+            search_options["search_query"] = _normalize_web_search_query(pipeline_input.arguments)
+        tool_message = process_message(
             tool_message,
             tool=pipeline_input.tool,
             session_id=pipeline_input.session_id,
             persistence_content=result.persistence_content,
             content_already_processed=is_persisted_output(model_content) or uses_model_context,
+            **search_options,
         )
     except Exception as exc:
         # Only output presentation/storage is best-effort. The durable result
