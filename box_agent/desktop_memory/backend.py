@@ -45,6 +45,7 @@ def _uuid(value: Any) -> bool:
 class TurnScope:
     binding: Mapping[str, Any]
     qa_event_id: str | None
+    original_search_via_mode: bool = False
 
     @property
     def learnable(self) -> bool:
@@ -71,7 +72,7 @@ def _scope(data: dict[str, Any], epoch: str, session: str, turn: str) -> TurnSco
     event = data.get("qa_event_id")
     if event is not None and not _uuid(event):
         raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
-    return TurnScope(MappingProxyType(dict(binding)), event)
+    return TurnScope(MappingProxyType(dict(binding)), event, data.get("original_search_via_mode") is True)
 
 
 class DesktopMemoryBackend(MemsenseMemoryBackend):
@@ -437,9 +438,15 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             raise MemoryProxyError("INVALID_ARGUMENT")
         if mode == "original" and self._general_search_scope is not scope:
             raise MemoryProxyError("GENERAL_SEARCH_REQUIRED")
-        operation = "search/original" if mode == "original" else "search"
+        payload = {"binding": dict(scope.binding), "query": query, "limit": limit}
+        operation = "search"
+        if mode == "original":
+            if scope.original_search_via_mode:
+                payload["mode"] = mode
+            else:
+                operation = "search/original"
         try:
-            data = await self.transport.request(operation, {"binding": dict(scope.binding), "query": query, "limit": limit})
+            data = await self.transport.request(operation, payload)
         except MemoryProxyError:
             # A failed lookup yields no evidence. Cancellation must not unlock fallback.
             if mode == "general" and self.current_scope is scope:
@@ -448,6 +455,8 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         if mode == "general" and self.current_scope is scope:
             self._general_search_scope = scope
         if self.current_scope is not scope or not isinstance(data.get("results"), list):
+            raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
+        if "mode" in payload and data.get("mode") != mode:
             raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
         return data["results"]
 
