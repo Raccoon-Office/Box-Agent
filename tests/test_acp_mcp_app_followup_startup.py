@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 import json
 import socket
+from unittest.mock import Mock
 
 import pytest
 from acp.agent.connection import AgentSideConnection
@@ -188,7 +189,12 @@ async def test_completed_and_display_only_cards_do_not_start_waits(tmp_path, mon
         async def call_tool(*args, **kwargs):
             return public_result("succeeded" if disposition == "final" else "display_only")
         monkeypatch.setattr(backend.session, "call_tool", call_tool)
-        reply = await asyncio.wait_for(host.prompt(session_id, [{"type": "text", "text": "Show this result"}]), 3)
+        # Observe even a short-lived watch. The timeout only bounds the full ACP turn.
+        observations = host._mcp_apps.observations
+        start = Mock(wraps=observations.start)
+        monkeypatch.setattr(observations, "start", start)
+        reply = await asyncio.wait_for(host.prompt(session_id, [{"type": "text", "text": "Show this result"}]), 5)
+        start.assert_not_called()
         assert reply.field_meta["ok"] and model.saw_entry_check
         assert [call["action"] for call in model.actions] == ["stop"]
         assert model.actions[0]["disposition"] == disposition
