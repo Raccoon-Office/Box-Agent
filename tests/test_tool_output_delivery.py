@@ -24,6 +24,7 @@ from box_agent.tool_result_storage import (
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.file.read_tool import ReadTool
 from box_agent.tools.plan_tool import PlanReadTool, PlanStore, PlanWriteTool
+from box_agent.tools.web_search_runtime import _dedupe_web_search_content
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.output_capture import OUTPUT_REPLY_BYTES, OutputCapture
 
@@ -290,6 +291,82 @@ def test_small_status_fields_after_large_containers_are_preserved(tmp_path):
     assert len(json.dumps(projected).encode()) <= MAX_RAW_OUTPUT_BYTES
 
 
+def test_search_batch_with_raw_paths_stays_within_first_send_budget(tmp_path):
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(128_000)
+    messages = []
+    for index in range(5):
+        data = {"results": [{"Url": f"https://example.com/{index}", "Snippet": [{"Text": "x" * 23_000}]}]}
+        result = ToolResult(success=True, content=json.dumps(data), raw_output={"body": "y" * 70_000})
+        outcome = process_tool_result(replace(
+            _pipeline(tmp_path, result), tool_name="web_search", tool_call_id=f"search-{index}",
+            messages=messages, result_storage=storage,
+        ))
+        assert outcome.events[0].raw_output["_persisted_output"]["path"] in messages[-1].content
+        assert not messages[-1].tool_result_budget_exempt
+
+    originals = [message.content for message in messages]
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="session-1")
+
+    assert budget.original_chars == sum(map(len, originals)) > 64_000
+    assert budget.remaining_chars == sum(len(m.content) for m in messages) <= 64_000
+    for index, edit in budget.edits.items():
+        assert Path(edit["persistedPath"]).read_text(encoding="utf-8") == originals[index]
+
+
+def test_search_summary_with_citations_and_raw_path_counts_without_being_rewritten(tmp_path):
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(128_000)
+    messages = []
+    summary = "a" * 9_000 + "key conclusion" + "b" * 9_000
+    for index in range(5):
+        data = {"results": [{"url": f"https://example.com/{index}", "title": "Source"}]}
+        # Supply normalized results so deduplication leaves the tool's summary applicable.
+        content = _dedupe_web_search_content(json.dumps(data), set(), {})[0]
+        result = ToolResult(success=True, content=content, model_context=summary, raw_output={"body": "y" * 70_000})
+        outcome = process_tool_result(replace(
+            _pipeline(tmp_path, result), tool_name="web_search", tool_call_id=f"search-{index}",
+            messages=messages, result_storage=storage,
+        ))
+        assert messages[-1].content.startswith(summary)
+        assert "ref_web_" in messages[-1].content
+        assert outcome.events[0].raw_output["_persisted_output"]["path"] in messages[-1].content
+
+    originals = [message.content for message in messages]
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="session-1")
+
+    assert budget.original_chars == budget.remaining_chars == sum(map(len, originals)) > 64_000
+    assert budget.edits == {}
+    assert [message.content for message in messages] == originals
+
+
+def test_raw_path_does_not_reopen_text_bounded_during_delivery(tmp_path):
+    text = "x" * (MAX_INLINE_OUTPUT_BYTES + 1)
+    result = ToolResult(success=True, content=text, raw_output={"body": "y" * 70_000})
+    storage = ToolResultStorage(tmp_path, default_result_limit=len(text))
+    outcome = process_tool_result(replace(_pipeline(tmp_path, result), result_storage=storage))
+
+    assert len(outcome.model_content) < len(text)
+    assert outcome.events[0].raw_output["_persisted_output"]["path"] in outcome.model_content
+    assert outcome.tool_message.tool_result_budget_exempt
+
+
+def test_raw_path_preserves_explicit_model_context_and_counts_it_on_replay(tmp_path):
+    result = ToolResult(success=True, content="visible", model_context="s" * 4_000, raw_output={"body": "y" * 70_000})
+    outcome = process_tool_result(_pipeline(tmp_path, result))
+    protected = Message.model_validate_json(outcome.tool_message.model_dump_json())
+    assert protected.content.startswith(result.model_context)
+    assert outcome.events[0].raw_output["_persisted_output"]["path"] in protected.content
+    messages = [protected, Message(role="tool", tool_call_id="other", name="bash", content="x" * 3_000)]
+
+    budget = ToolResultStorage(tmp_path, aggregate_budget=5_000).enforce_fresh_budget(messages, tools={})
+
+    assert budget.original_chars == len(protected.content) + 3_000
+    assert budget.remaining_chars == sum(len(m.content) for m in messages) <= 5_000
+    assert messages[0] is protected
+    assert set(budget.edits) == {1}
+
+
 @pytest.mark.parametrize("failure", ["open", "write", "close", "cycle"])
 def test_raw_storage_failures_report_partial_output_without_losing_status(tmp_path, monkeypatch, failure):
     raw = {"status": "done", "data": "x" * 100_000}
@@ -330,6 +407,7 @@ def test_raw_storage_failures_report_partial_output_without_losing_status(tmp_pa
     assert "path" not in projected["_persisted_output"]
     assert "cannot be recovered" in outcome.model_content
     assert "Full JSON saved" not in outcome.model_content
+    assert outcome.tool_message.tool_result_budget_exempt
     json.dumps(EventEnvelope("r", "r:1", 1, outcome.events[0]).to_dict(), allow_nan=False)
 
 

@@ -98,6 +98,7 @@ class ToolResultDelivery:
     error: str | None
     raw_output: dict[str, Any] | None
     model_content: str
+    raw_path_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +203,10 @@ def generate_pinned_preview(
     return prefix + preview, True
 
 
+def _preview_label(limit: int) -> str:
+    return f"Preview (head + tail, up to {_format_size(limit)})"
+
+
 def build_persisted_output(
     result: PersistedToolResult,
     *,
@@ -215,9 +220,7 @@ def build_persisted_output(
         f"Full output saved to: {result.path}\n"
     )
     if result.preview:
-        label = preview_label or (
-            f"Preview (head + tail, up to {_format_size(PREVIEW_SIZE_CHARS)})"
-        )
+        label = preview_label or _preview_label(PREVIEW_SIZE_CHARS)
         message += f"\n{label}:\n{result.preview}"
         message += "\n"
     return message + PERSISTED_OUTPUT_CLOSING_TAG
@@ -282,12 +285,15 @@ def _safe_path_segment(value: str, fallback: str) -> str:
     return safe[:180] or fallback
 
 
-def _save_result_text(path: Path, text: str) -> Path:
+def _save_result_text(
+    path: Path, text: str, *, max_path_chars: int | None = None,
+) -> Path | None:
     """Publish complete files without overwriting a previous use of the call ID."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Keep temporary names independent of caller-supplied IDs so publishing a
-    # valid destination does not require another 33 characters of path budget.
+    # The unique fallback can be shorter than a long caller-supplied ID.
     pending = path.with_name(f".{uuid4().hex}{path.suffix}")
+    if max_path_chars is not None and min(len(str(path)), len(str(pending))) > max_path_chars:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     stream = pending.open("xb")
     keep_pending = False
@@ -299,6 +305,8 @@ def _save_result_text(path: Path, text: str) -> Path:
                 digest.update(chunk)
         alternate = path.with_name(f"{path.stem}-{digest.hexdigest()[:12]}{path.suffix}")
         for candidate in (path, alternate):
+            if max_path_chars is not None and len(str(candidate)) > max_path_chars:
+                break
             try:
                 candidate.hardlink_to(pending)
                 return candidate
@@ -309,6 +317,8 @@ def _save_result_text(path: Path, text: str) -> Path:
                 # Some filesystems have no hard links. The unique, complete
                 # file is already a usable receipt on those volumes.
                 break
+        if max_path_chars is not None and len(str(pending)) > max_path_chars:
+            return None
         keep_pending = True
         return pending
     finally:
@@ -415,6 +425,8 @@ class ToolResultStorage:
             error = content
         elif error is not None:
             error = bound_output_text(error, directory, label + "-error", inline_limit=MAX_INLINE_OUTPUT_BYTES)
+        raw_path_only = False
+        incoming_model_content = model_content
         model_content = (
             content if model_content == original_content else
             bound_output_text(model_content, directory, label + "-model", inline_limit=MAX_INLINE_OUTPUT_BYTES)
@@ -423,6 +435,9 @@ class ToolResultStorage:
             raw_output, notice = self._externalize_raw_output(raw_output, directory, label, raw_output_preview)
             content += "\n\n" + notice
             if raw_output_notice_in_model:
+                raw_path_only = (
+                    model_content == incoming_model_content and raw_output["_persisted_output"]["file_complete"]
+                )
                 model_content += "\n\n" + notice
             if error is not None:
                 error += "\n\n" + notice
@@ -437,7 +452,7 @@ class ToolResultStorage:
                 error = content
             elif error is not None:
                 error = bound_output_text(error, directory, label + "-event-error", inline_limit=OUTPUT_REPLY_BYTES)
-        return ToolResultDelivery(content, error, raw_output, model_content)
+        return ToolResultDelivery(content, error, raw_output, model_content, raw_path_only=raw_path_only)
 
     def _externalize_raw_output(
         self, raw_output: dict[str, Any], directory: Path, label: str,
@@ -569,6 +584,7 @@ class ToolResultStorage:
         """Persist largest fresh results until their aggregate fits the budget."""
 
         candidates: list[tuple[int, int, Message]] = []
+        original_chars = 0
         # User/host injections can follow a tool batch before it is first sent.
         # Only a model response closes that batch; a local reply has not sent it.
         last_assistant = next(
@@ -576,17 +592,14 @@ class ToolResultStorage:
         )
         for index in range(last_assistant + 1, len(messages)):
             message = messages[index]
-            if (message.role != "tool" or not message.tool_call_id
-                    or message.tool_result_budget_exempt or message._tool_result_submitted):
-                continue
-            # Older logs also carry self-describing receipts.
-            if is_persisted_output(message.content):
+            if message.role != "tool" or not message.tool_call_id or message._tool_result_submitted:
                 continue
             size = _content_size(message.content)
-            if size > 0:
+            # Protected text still consumes context even when it cannot be rewritten.
+            original_chars += size
+            if size and not message.tool_result_budget_exempt and not is_persisted_output(message.content):
                 candidates.append((size, index, message))
 
-        original_chars = sum(size for size, _, _ in candidates)
         remaining_chars = original_chars
         edits: dict[int, dict[str, Any]] = {}
         for size, index, message in sorted(candidates, key=lambda item: -item[0]):
@@ -595,12 +608,6 @@ class ToolResultStorage:
             required_reduction = remaining_chars - self.aggregate_budget
             target_replacement_size = max(1, size - required_reduction)
             pinned_field = getattr(tools.get(message.name or ""), "preview_pinned_field", None)
-            persisted = self._persist_content(
-                message.content, message.tool_call_id or "tool-result", session_id=session_id,
-                pinned_field=pinned_field,
-            )
-            if persisted is None:
-                continue
             recovery = ""
             if message.name == "read_file":
                 recovery = (
@@ -614,6 +621,12 @@ class ToolResultStorage:
                     "offset with a smaller limit and expected_sha256 from the matching call/result, "
                     "or read the complete persisted output."
                 )
+            persisted = self._persist_content(
+                message.content, message.tool_call_id or "tool-result", session_id=session_id,
+                pinned_field=pinned_field, max_receipt_chars=size - len(recovery) - 1,
+            )
+            if persisted is None:
+                continue
             replacement = build_persisted_output(persisted) + recovery
             if len(replacement) > target_replacement_size:
                 preview_limit = max(
@@ -627,7 +640,7 @@ class ToolResultStorage:
                 )
                 replacement = build_persisted_output(
                     replace(persisted, preview=preview, has_more=has_more),
-                    preview_label=f"Preview (head + tail, up to {_format_size(preview_limit)})",
+                    preview_label=_preview_label(preview_limit),
                 ) + recovery
             replacement_size = len(replacement)
             if replacement_size >= size:
@@ -655,6 +668,7 @@ class ToolResultStorage:
         session_id: str,
         model_content: str | list[dict[str, Any]] | None = None,
         pinned_field: str | None = None,
+        max_receipt_chars: int | None = None,
     ) -> PersistedToolResult | None:
         serialized = _content_text(content)
         if serialized is None:
@@ -667,9 +681,22 @@ class ToolResultStorage:
             f"{identifier}.json" if is_json else f"{identifier}.txt"
         )
 
+        max_path_chars = None
+        if max_receipt_chars is not None:
+            # Even the smallest budget preview retains one character. Reserve
+            # its framing before publishing any file, including fallback paths.
+            minimum = PersistedToolResult(
+                path=path, original_size=len(content_text), is_json=is_json,
+                preview=content_text[-1:], has_more=True,
+            )
+            receipt = build_persisted_output(minimum, preview_label=_preview_label(1))
+            max_path_chars = max_receipt_chars - (len(receipt) - len(str(path)))
+
         try:
-            path = _save_result_text(path, content_text)
+            saved_path = _save_result_text(path, content_text, max_path_chars=max_path_chars)
         except OSError:
+            return None
+        if saved_path is None:
             return None
         projected = _content_text(model_content) if model_content is not None else None
         if projected is None:
@@ -677,6 +704,6 @@ class ToolResultStorage:
         else:
             preview, has_more = projected[0], False
         return PersistedToolResult(
-            path=path, original_size=len(content_text), is_json=is_json,
+            path=saved_path, original_size=len(content_text), is_json=is_json,
             preview=preview, has_more=has_more,
         )

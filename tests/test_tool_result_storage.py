@@ -8,7 +8,9 @@ from box_agent.schema import Message
 from box_agent.tool_result_storage import (
     DEFAULT_MAX_RESULT_SIZE_CHARS,
     DEFAULT_TOOL_RESULTS_BUDGET_CHARS,
+    PersistedToolResult,
     ToolResultStorage,
+    build_persisted_output,
     generate_preview,
     is_persisted_output,
 )
@@ -165,6 +167,7 @@ def test_processed_model_context_is_not_persisted_or_reprocessed(
 
     assert immediate.content == processed.content
     assert aggregate.fresh_count == 0
+    assert aggregate.original_chars == aggregate.remaining_chars == len(processed.content)
     assert messages[0].content == "compact semantic context"
     assert not (tmp_path / "session-a" / "tool-results").exists()
 
@@ -322,7 +325,82 @@ def test_receipt_from_an_older_log_is_not_persisted_again(tmp_path: Path) -> Non
         reopened, tools={"bash": _Tool()}, session_id="s",
     )
     assert outcome.persisted_count == 0
+    assert outcome.original_chars == outcome.remaining_chars == len(receipt)
     assert reopened[0].content == receipt
+
+
+@pytest.mark.parametrize("name, content", [
+    ("bash", "ok"), ("read_file", "x" * 270), ("read_email", "x" * 270),
+], ids=["bash", "read_file", "read_email"])
+def test_over_budget_protected_result_does_not_cause_useless_writes(
+    tmp_path: Path, monkeypatch, name: str, content: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    root = Path("tool-result-storage-for-read-tests")
+    storage = ToolResultStorage(root, aggregate_budget=50_000)
+    protected = _message("p" * 50_001, "protected")
+    protected.tool_result_budget_exempt = True
+    short = _message(content, "ack", name)
+    messages = [protected, short]
+
+    outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+
+    assert outcome.original_chars == outcome.remaining_chars == 50_001 + len(content)
+    assert outcome.edits == {}
+    assert messages == [protected, short]
+    assert not root.exists()
+
+    messages.append(_message("x" * 4_000, "long", name))
+    outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert set(outcome.edits) == {2}
+    path = Path(outcome.edits[2]["persistedPath"])
+    assert path.read_text() == "x" * 4_000
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("collision", [True, False])
+def test_longer_fallback_path_does_not_leave_an_unreferenced_result(
+    tmp_path: Path, monkeypatch, collision: bool,
+) -> None:
+    storage = ToolResultStorage(tmp_path, aggregate_budget=1)
+    path = tmp_path / "s" / "tool-results" / "ack.txt"
+    # The normal one-character preview fits by one character.
+    minimum = PersistedToolResult(path, 300, False, "y", True)
+    size = len(build_persisted_output(minimum, preview_label="Preview (head + tail, up to 1B)")) + 1
+    if collision:
+        path.parent.mkdir(parents=True)
+        path.write_text("existing result")
+    else:
+        def unavailable(*args):
+            raise OSError("hard links unsupported")
+
+        monkeypatch.setattr(Path, "hardlink_to", unavailable)
+
+    messages = [_message("y" * size, "ack")]
+    outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert outcome.edits == {}
+    assert list(path.parent.iterdir()) == ([path] if collision else [])
+
+
+def test_budget_uses_shorter_fallback_when_call_id_makes_receipt_too_long(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    def unavailable(*args):
+        raise OSError("hard links unsupported")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "hardlink_to", unavailable)
+    storage = ToolResultStorage(Path("results"), aggregate_budget=50_000)
+    messages = [_message("x" * 300, f"{i}-" + "a" * 175) for i in range(170)]
+
+    outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+
+    assert outcome.original_chars == 51_000
+    assert outcome.remaining_chars == sum(len(m.content) for m in messages) <= 50_000
+    for index, edit in outcome.edits.items():
+        path = Path(edit["persistedPath"])
+        assert str(path) in messages[index].content
+        assert path.read_text() == "x" * 300
 
 
 def test_literal_storage_tag_in_raw_output_does_not_exempt_it_from_the_budget(tmp_path):
