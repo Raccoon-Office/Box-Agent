@@ -922,6 +922,10 @@ class TestBackupFile:
 
 
 class TestExtractRmTargets:
+    def test_skip_dynamic_backup_targets(self, tmp_path):
+        command = 'rm known.txt "$target" "$(get_path)"; cd "$dir"; rm relative.txt'
+        assert extract_rm_targets(command, str(tmp_path)) == [tmp_path / "known.txt"]
+
     @pytest.mark.parametrize(("command", "names"), [
         ("Remove-Item a.txt, b.txt -Force", ["a.txt", "b.txt"]),
         ("ri -Path 'one file.txt','two files.txt'", ["one file.txt", "two files.txt"]),

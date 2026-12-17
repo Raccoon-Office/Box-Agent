@@ -1309,7 +1309,7 @@ def backup_file(file_path: Path) -> Path | None:
 
 
 def direct_deletion_targets(
-    invocation: ShellInvocation, directory: Path, *, skip_dynamic: bool = False,
+    invocation: ShellInvocation, directory: Path | None, *, skip_dynamic: bool = False,
 ) -> Iterable[Path]:
     """Use the same argument boundaries and wildcard rules for backups and refusals."""
     args = invocation.arguments
@@ -1348,7 +1348,9 @@ def direct_deletion_targets(
             continue
         if skip_dynamic and any(char in token for char in "$`{}"):
             continue
-        path = directory / token
+        if directory is None and not Path(token).is_absolute():
+            continue
+        path = directory / token if directory is not None else Path(token)
         yield path
         if not literal and glob.has_magic(str(path)):
             yield from map(Path, glob.glob(str(path)))
@@ -1358,15 +1360,25 @@ def extract_rm_targets(command: str, cwd: str | None = None) -> list[Path]:
     """Find direct deletion targets for best-effort backup after approval."""
     targets: list[Path] = []
     seen: set[Path] = set()
-    current_dir = Path(cwd or Path.cwd())
+    current_dir: Path | None = Path(cwd or Path.cwd())
     for invocation in inspect_shell_command(command).invocations:
         if _normalized_executable(invocation.executable) in {"cd", "set-location"} and invocation.arguments:
-            path = Path(invocation.arguments[-1]).expanduser()
-            current_dir = path if path.is_absolute() else current_dir / path
+            index = len(invocation.arguments) - 1
+            try:
+                path = Path(invocation.resolve_argument(index, invocation.arguments[index])).expanduser()
+            except ValueError:
+                current_dir = None
+                continue
+            if path.is_absolute():
+                current_dir = path
+            elif current_dir is not None:
+                current_dir /= path
             continue
         if _normalized_executable(invocation.executable) not in DELETE_COMMAND_REASONS:
             continue
-        for path in direct_deletion_targets(invocation, current_dir):
+        for path in direct_deletion_targets(invocation, current_dir, skip_dynamic=True):
+            if any(marker in str(path) for marker in invocation.unresolved_markers):
+                continue
             resolved = path.resolve()
             if resolved not in seen:
                 seen.add(resolved)
