@@ -98,6 +98,8 @@ SDK 优先使用宿主提供的 Session Log，开启学习且宿主省略日志�
 
 正文版本取 YAML 头之后、路径展开之前的 Markdown，统一换行并按 Skill 解析规则处理首尾空白，排除插件生成的经验区块，再计算 SHA-256。发布和读取都复用原生加载器校验过的正文，用户副本只提供经验区块。经验模块不会再次打开插件安装路径。普通分页与复用回执的 `revision` 仍标识实际展示的完整文本。
 
+读取 Skill 时，原文校验和用户副本读取共用一次超时预算。原文校验成功后，如果副本读取超时或已有读取还没结束，本次返回原文，保留 `base_revision`。后续读取可以重新加载经验。原文校验失败时，仍返回原有错误。
+
 学习和发布都在后台进行。`use_experience=true` 时，新经验发布后，当前会话和其他已打开的会话下次读取该 Skill 时即可使用。学习尚未完成时继续读取已发布的版本。后续对话、切换开关和 ACP 的 `session/close` 都无需等待。
 
 开启学习、后台定期检查（默认每 24 小时，可用 `skill_sync_interval_seconds` 调整）以及停止学习或关闭会话后队列处理完毕时，插件还会核对所有副本，补发之前未能写入的经验。发布失败不会重复调用模型学习。
@@ -116,7 +118,21 @@ SDK 优先使用宿主提供的 Session Log，开启学习且宿主省略日志�
 
 通过 `session.plugin_session.activation.registry.require(ExperienceRuntime)` 获取 `box_agent.plugins.self_evolve.runtime.ExperienceRuntime`。`reextract_facts()` 可以从原始 QA 提取有独立 ID 的替代事实。`correct_fact()` 和 `invalidate()` 将错误 Fact 标为失效并让依赖经验进入 `pending_review`。`disable()` 停用指定 Observation。`forget()` 接受明确的 Fact 或 Observation ID，处理关联的历史修订、断点以及已发布的用户文档。宿主管理的原始日志清理通过 `source_cleanup` 确认，外部副本覆盖通过 `coverage_confirmed` 表达。返回的限制和状态指明剩余范围。
 
-遗忘指定事实后，插件会撤下依赖该事实的经验，并阻止从原始对话轮次重新提取事实。同一轮里与遗忘内容无关的事实和经验仍可使用。
+目前只有 Python SDK 提供遗忘入口。关闭学习或关闭经验读取都会保留已有记录。在该用户已开启至少一个开关的会话里，从经验目录下 `records/skills/<skill>.json` 的 `facts` 或 `observations` 中查找对应的键。没有归属的记录在 `records/unassigned.json` 中。下面的例子假设已选好 `fact_id`，并为本次请求生成了唯一的 `request_id`。
+
+```python
+from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
+
+runtime = session.plugin_session.activation.registry.require(ExperienceRuntime)
+receipt = await runtime.forget(
+    [{"record_type": "fact", "record_id": fact_id}],
+    identity=request_id,
+)
+```
+
+遗忘一条事实会撤下依赖它的经验，并阻止从原始对话轮次重新提取事实。共用的其他证据仍可支持独立经验。要直接遗忘一条经验，使用 `{"record_type": "observation", "record_id": observation_id}`。
+
+重试时沿用原请求编号和目标。返回 `local="derived_cleaned_raw_source_pending"` 表示本地派生记录已清理，原始对话仍需宿主处理。宿主通过 `source_cleanup` 按轮次确认原始日志已清理，并在核实外部副本后传入 `coverage_confirmed=True`。两项未全部确认时，`status` 仍为 `pending`，具体缺项见 `limitations`。
 
 ## 轨迹与迁移
 

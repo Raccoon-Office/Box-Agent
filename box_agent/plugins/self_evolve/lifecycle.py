@@ -98,6 +98,9 @@ class MemoryLifecycle:
             for history in doc["observations"].values():
                 for row in history:
                     self.store.index_observation(row)
+        # A retry may see the expanded deletion list after some files were
+        # already removed. Keep the caller's scope for source cleanup.
+        requested = progress.setdefault("requested", progress["targets"])
         targets = self.store.expand(progress["targets"])
         self.store.add_barriers((t["record_type"], t["record_id"]) for t in targets)
         progress["targets"] = targets
@@ -110,7 +113,9 @@ class MemoryLifecycle:
                     changed = True
             if changed:
                 self.records.save(doc)
-        sources = self.store.scrub(targets)
+        retained = {fid for doc in docs for history in doc["observations"].values()
+                    for fid in history[-1]["fact_ids"]}
+        sources = self.store.scrub(targets, requested=requested, retained=retained)
         progress["sources"] = sorted(set(progress["sources"]).union(sources))
         progress["deleted"] = targets
         progress["anti_relearn"] = "blocked_for_original_sources_and_retained_evidence"

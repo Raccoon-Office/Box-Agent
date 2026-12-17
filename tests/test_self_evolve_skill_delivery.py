@@ -1,7 +1,10 @@
 """Native Skill reads from user documents, publication and lifecycle regressions."""
 
+import asyncio
 from hashlib import sha256
 import json
+from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -307,6 +310,70 @@ async def test_forgetting_removes_historical_revisions_and_copies_across_install
         await rt.aclose()
 
 
+@pytest.mark.parametrize("shared_qa, target", [("qa", "fact"), ("independent", "fact"),
+                                              ("independent", "observation")])
+async def test_forget_keeps_shared_support_and_limits_log_cleanup(tmp_path, shared_qa, target, monkeypatch):
+    loader = loader_at(tmp_path / "skills")
+    config = config_at(tmp_path, learn=False, use_experience=True)
+    rt = ExperienceRuntime(SessionContext(config, SessionOptions(), HostBindings()))
+    rt.source_loader = loader
+    await rt._management()
+    version = body_revision("METHOD_BODY")
+    path = rt.documents.path(loader.get_skill("demo"), version)
+    first = fact("first-id", "demo", version=version)
+    shared = fact("shared-id", "demo", qa=shared_qa, step=2, version=version)
+    for qa in {"qa", shared_qa}:
+        rt.store.enqueue({"qa_id": qa})
+        ids = [row["fact_id"] for row in (first, shared) if row["source_qa_id"] == qa]
+        rt.store.checkpoint(qa, state="completed", progress={"fact_ids": ids})
+    ops = [{"record": observation("combined-id", [first, shared], "COMBINED"),
+            "reason": "combined", "expected_revision": 0},
+           {"record": observation("independent-id", [shared], "INDEPENDENT"),
+            "reason": "separate", "expected_revision": 0}]
+    rt.records.commit("demo", [first, shared], ops, rt.store)
+    await rt.sync_skills()
+    assert "COMBINED" in path.read_text() and "INDEPENDENT" in path.read_text()
+    cleaned = []
+
+    def cleanup(locators):
+        cleaned.extend(item["qa_id"] for item in locators)
+        return dict.fromkeys(cleaned, True)
+
+    targets = [{"record_type": target, "record_id": "first-id" if target == "fact" else "combined-id"}]
+    if target == "fact" and shared_qa != "qa":
+        # Restart after removing records but before processing source logs.
+        def interrupt(*args, **kwargs):
+            raise OSError("interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rt.store, "scrub", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                await rt.forget(targets, identity="withdraw")
+        await rt.aclose()
+        rt = ExperienceRuntime(SessionContext(config, SessionOptions(), HostBindings()))
+        rt.source_loader = loader
+    pending = await rt.forget(targets, identity="withdraw")
+    assert pending["status"] == "pending" and pending["local"] == "derived_cleaned_raw_source_pending"
+    assert "COMBINED" not in path.read_text() and "INDEPENDENT" in path.read_text()
+    receipt = await rt.forget(targets, identity="withdraw", coverage_confirmed=True, source_cleanup=cleanup)
+    assert receipt["status"] == "completed"
+    expected = ["qa"] if target == "fact" else ["independent", "qa"]
+    assert sorted(cleaned) == expected
+    assert rt.store.blocked("qa", "qa")
+    if target == "fact" and shared_qa != "qa":
+        assert not rt.store.blocked("qa", shared_qa)
+        assert rt.store.job(shared_qa)["state"] == "completed"
+    await rt.aclose()
+    reopened = ExperienceRuntime(SessionContext(config, SessionOptions(), HostBindings()))
+    reopened.source_loader = loader
+    await reopened.forget(targets, identity="withdraw", source_cleanup=cleanup)
+    await reopened.sync_skills()
+    assert sorted(cleaned) == expected
+    assert reopened.store.fact_usable(reopened.records.load("demo")["facts"]["shared-id"])
+    assert "INDEPENDENT" in path.read_text()
+    await reopened.aclose()
+
+
 @pytest.mark.parametrize("action", ["disable", "correct", "forget"])
 async def test_read_only_session_manages_experience_without_starting_learning(tmp_path, action):
     loader = loader_at(tmp_path / "skills")
@@ -342,6 +409,70 @@ async def test_read_only_session_manages_experience_without_starting_learning(tm
     assert "REMOVE_ME" not in path.read_text()
     assert not read.learning and not read.store.jobs() and read.model is None
     await read.aclose()
+
+
+@pytest.mark.parametrize("stage", ["read", "refresh", "sync"])
+async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(tmp_path, monkeypatch, stage):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    loader.validation_timeout_seconds = 0.1
+    session, rt = await open_session(app, config_at(tmp_path, learn=False), loader, LearningProvider())
+    path = seed_experience(rt, loader.get_skill("demo"))
+    tool = session.agent.tools["get_skill"]
+    started, release, finished = Event(), Event(), Event()
+    original = Path.read_text
+    reads = []
+
+    def stall(file, *args, **kwargs):
+        data = original(file, *args, **kwargs)
+        if file == path and not release.is_set():
+            reads.append(file)
+            started.set()
+            release.wait(4)
+            finished.set()
+        return data
+
+    try:
+        assert "PUBLISHED" in (await tool.execute("demo")).content
+        monkeypatch.setattr(Path, "read_text", stall)
+        if stage == "read":
+            operation = tool.execute("demo")
+        elif stage == "sync":
+            operation = asyncio.to_thread(session.skill_loader.validate_references, ("demo",))
+        else:
+            operation = rt.begin_qa(session.agent, session.agent.llm, rt.qa_settings())
+        task = asyncio.create_task(operation)
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            done, _ = await asyncio.wait([task], timeout=0.7)
+            assert task in done, "optional experience read blocked the native Skill"
+            if stage == "read":
+                result = task.result()
+                assert result.success and "METHOD_BODY" in result.content and "PUBLISHED" not in result.content
+                assert result.raw_output["skill_reference"]["base_revision"] == body_revision("METHOD_BODY")
+            elif stage == "sync":
+                snapshot = task.result().references["demo"]
+                assert "METHOD_BODY" in snapshot.prompt and "PUBLISHED" not in snapshot.prompt
+                assert json.loads(snapshot.metadata_json)["base_revision"] == body_revision("METHOD_BODY")
+            assert "PUBLISHED" not in session.skill_loader.get_skill("demo").content
+            again = await asyncio.wait_for(tool.execute("demo"), 0.7)
+            assert again.success and "PUBLISHED" not in again.content and len(reads) == 1
+            path.write_text(original(path).replace("PUBLISHED", "CURRENT"))
+        finally:
+            release.set()
+            await task
+        assert await asyncio.to_thread(finished.wait, 1)
+        assert "PUBLISHED" not in session.skill_loader.get_skill("demo").content
+
+        async def refreshed():
+            while "CURRENT" not in (await tool.execute("demo")).content:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(refreshed(), 2)
+    finally:
+        release.set()
+        await app.aclose()
 
 
 async def test_publication_and_rendering_never_reopen_a_validated_source(tmp_path, monkeypatch):

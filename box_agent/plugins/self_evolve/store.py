@@ -258,22 +258,29 @@ class ExperienceStore:
                 break
         return [{'record_type': k, 'record_id': i} for k, i in sorted(pairs)]
 
-    def scrub(self, targets: list[dict]) -> list[str]:
+    def scrub(self, targets: list[dict], *, requested: list[dict], retained: set[str]) -> list[str]:
         """Purge derived bodies; retain unrelated same-QA Facts."""
         pairs = {(t['record_type'], t['record_id']) for t in targets}
-        evidence, qas = set(), set()
+        # Only an explicit observation request follows its lineage back to
+        # source facts. Withdrawing a fact must not follow sibling evidence
+        # of a dependent observation into a different conversation.
+        observations = [t for t in requested if t['record_type'] == 'observation']
+        facts = {identifier for kind, identifier in pairs if kind == 'fact'}
+        evidence, qas = facts.copy(), set()
+        sources = self.expand(observations) if observations else []
         with self.db() as db:
-            for kind, identifier in pairs:
-                if kind == 'observation':
-                    evidence.update(r[0] for r in db.execute(
-                        "SELECT dep_id FROM links WHERE owner_type='observation' AND owner_id=? AND dep_type='fact'", (identifier,)))
-                elif kind == 'fact':
-                    evidence.add(identifier)
+            for source in sources:
+                evidence.update(r[0] for r in db.execute(
+                    "SELECT dep_id FROM links WHERE owner_type='observation' AND owner_id=? AND dep_type='fact'",
+                    (source['record_id'],)))
             for fid in evidence:
                 qas.update(r[0] for r in db.execute(
                     "SELECT dep_id FROM links WHERE owner_type='fact' AND owner_id=? AND dep_type='qa'", (fid,)))
+            # Keep blocking replay of the original QA separately from reuse
+            # of facts that support other, surviving observations.
+            blocked = facts | (evidence - retained)
             db.executemany('INSERT OR IGNORE INTO barriers VALUES (?,?)',
-                           [('evidence', f) for f in evidence] + [('qa', q) for q in qas] + list(pairs))
+                           [('evidence', f) for f in blocked] + [('qa', q) for q in qas] + list(pairs))
             # No second raw transcript is stored here. Snapshots/proposals that
             # mixed an affected source are removed in full; unrelated authoritative
             # Facts remain in their JSON file. Tombstones stop re-extracting this old source.

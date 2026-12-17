@@ -172,7 +172,7 @@ class ExperienceRuntime:
                 )
             elif self.skill_loader is not None and self.qa_settings().use_experience:
                 # Read only already published documents. A concurrent sync may still be running.
-                await run_session_io(self.skill_loader.refresh)
+                await self.skill_loader.refresh()
             if self.qa_settings().learn:
                 log = agent.session_log
                 if log is None:
@@ -208,7 +208,7 @@ class ExperienceRuntime:
             return await LearningQueue(self).sync_skills()
         finally:
             if self.skill_loader is not None:
-                await run_session_io(self.skill_loader.refresh)
+                await self.skill_loader.refresh()
 
     async def enqueue_closed(self, path: str | Path) -> None:
         # The log is registered before the turn starts. Its durable closure

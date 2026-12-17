@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
+from concurrent.futures import Future, TimeoutError as ReadTimeout
 from copy import copy
 from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
-from threading import RLock
+from threading import BoundedSemaphore, Lock, Thread
+from time import monotonic
 
-from box_agent.session_log import run_session_io
 from box_agent.skill_state import SkillReferenceSnapshot
 from box_agent.tools.skill_catalog_tool import ListSkillsTool
 from box_agent.tools.skill_tool import GetSkillTool
@@ -27,6 +29,8 @@ BLOCK_FOOTER = END + "\n"
 MAX_ITEMS = 10
 MAX_ITEM_CHARS = 100
 MAX_BLOCK_CHARS = 800
+# Stuck optional reads must not occupy session-log threads or hold up exit.
+_READ_SLOTS = BoundedSemaphore(4)
 
 
 def markdown_parts(text: str) -> tuple[str, str]:
@@ -160,22 +164,58 @@ class UserSkillLoader:
     def __init__(self, source, documents, settings):
         self.source, self.documents, self.settings = source, documents, settings
         self._views = {}
-        self._lock = RLock()
+        self._reading = Lock()
 
     def __getattr__(self, name):
         return getattr(self.source, name)
 
-    def _document(self, skill):
-        settings = self.settings()
-        if (skill is None or skill.broken or not skill.skill_path or not skill._source_markdown
-                or not (settings.learn or settings.use_experience)):
+    def _start_read(self, operation, timeout):
+        """Allow one read per loader. Only the caller can publish a timely result."""
+        if timeout <= 0 or not self._reading.acquire(blocking=False):
+            return None
+        if not _READ_SLOTS.acquire(blocking=False):
+            self._reading.release()
+            return None
+        result = Future()
+
+        def release(_):
+            _READ_SLOTS.release()
+            self._reading.release()
+
+        result.add_done_callback(release)
+
+        def read():
+            try:
+                if result.set_running_or_notify_cancel():
+                    result.set_result(operation())
+            except BaseException as error:
+                result.set_exception(error)
+
+        try:
+            Thread(target=read, name="self-evolve-read", daemon=True).start()
+        except RuntimeError:
+            result.cancel()
+            return None
+        return result
+
+    async def _read(self, operation, timeout):
+        result = self._start_read(operation, timeout)
+        if result is None:
+            return None
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(result), timeout)
+        except (asyncio.TimeoutError, OSError):
+            return None
+
+    def _document(self, skill, use_experience):
+        if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None
         try:
             _, body = source_parts(skill._source_markdown)
         except ValueError:
             return skill, None
         version = body_revision(body)
-        if not settings.use_experience:
+        if not use_experience:
             # Learning from the native body still needs its pre-expansion revision.
             return skill, version
         try:
@@ -188,22 +228,22 @@ class UserSkillLoader:
         block = _published_experience(private_body)
         return replace(skill, content=(skill.content + block).strip()), version
 
-    def refresh(self) -> None:
-        # Metadata and synchronous selection call get_skill on the event loop.
-        # Publish a complete in-memory view there; native tool validation still
-        # reads the physical Markdown on its I/O worker.
-        with self._lock:
-            if not self.settings().use_experience:
-                self._views = {}
-                return
-            views = {}
-            for name in self.source.list_skills():
-                if (self.documents.root / file_key(name)).is_dir():
-                    original = self.source.get_skill(name)
-                    projected, _ = self._document(original)
-                    if original and projected:
-                        views[name] = (original, projected)
-            self._views = views
+    def _load_views(self):
+        views = {}
+        for name in self.source.list_skills():
+            if (self.documents.root / file_key(name)).is_dir():
+                original = self.source.get_skill(name)
+                projected, _ = self._document(original, True)
+                if original and projected:
+                    views[name] = (original, projected)
+        return views
+
+    async def refresh(self) -> None:
+        # Selection runs synchronously on the event loop. Discard old advice
+        # when a refresh stalls, including after a withdrawal.
+        views = self._views = {}
+        if self.settings().use_experience:
+            views.update(await self._read(self._load_views, self.source.validation_timeout_seconds) or {})
 
     def get_skill(self, name, *, include_disabled=False):
         original = self.source.get_skill(name, include_disabled=include_disabled)
@@ -213,37 +253,65 @@ class UserSkillLoader:
             return replace(original, content=cached[1].content)
         return original
 
-    def _with_documents(self, validation):
-        if validation.catalog is None:
-            return validation
+    def _project(self, validation, use_experience):
+        views = {}
         references = dict(validation.references)
         for name, ref in references.items():
             if not isinstance(ref, SkillReferenceSnapshot):
                 continue
             original = validation.catalog.get_skill(name)
-            with self._lock:
-                skill, version = self._document(original)
-                if version and self.settings().use_experience:
-                    self._views[name] = (original, skill)
+            skill, version = self._document(original, use_experience)
             if version is None:
                 continue
+            views[name] = (original, skill)
             prompt = skill.to_prompt()
             revision = sha256(prompt.encode()).hexdigest()
             metadata = json.loads(ref.metadata_json)
             metadata.update(base_revision=version, revision=revision, total_lines=len(prompt.splitlines()))
             references[name] = replace(ref, prompt=prompt, revision=revision,
                                        metadata_json=json.dumps(metadata, ensure_ascii=False))
-        return replace(validation, references=references)
+        return replace(validation, references=references), views
+
+    def _finish(self, native, views, projected):
+        # A refresh (including withdrawal) supersedes any read in progress.
+        if views is not self._views:
+            projected = None
+        # Even without the optional copy, keep the verified source revision
+        # for learning. Never replace a native error with a cached document.
+        result, updates = projected or self._project(native, False)
+        views.update(updates)
+        return result
+
+    def _with_documents(self, validation):
+        settings = self.settings()
+        if validation.catalog is None or not (settings.learn or settings.use_experience):
+            return validation
+        views, projected = self._views, None
+        if settings.use_experience and not validation.timed_out:
+            timeout = self.source.validation_timeout_seconds
+            job = self._start_read(lambda: self._project(validation, True), timeout)
+            if job is not None:
+                try:
+                    projected = job.result(timeout)
+                except (ReadTimeout, OSError):
+                    pass
+        return self._finish(validation, views, projected)
 
     def validate_references(self, names):
         return self._with_documents(self.source.validate_references(names))
 
     async def avalidate_references(self, names, **kwargs):
+        timeout = kwargs.get("timeout")
+        deadline = monotonic() + (self.source.validation_timeout_seconds if timeout is None else timeout)
         native = await self.source.avalidate_references(names, **kwargs)
         settings = self.settings()
-        if not (settings.learn or settings.use_experience):
+        if (not (settings.learn or settings.use_experience) or native.catalog is None
+                or not any(isinstance(ref, SkillReferenceSnapshot) for ref in native.references.values())):
             return native
-        return await run_session_io(self._with_documents, native)
+        views, projected = self._views, None
+        if settings.use_experience and not native.timed_out:
+            projected = await self._read(lambda: self._project(native, True), deadline - monotonic())
+        return self._finish(native, views, projected)
 
 
 async def bind_documents(resources, documents, settings, *, agent=None) -> UserSkillLoader | None:
@@ -253,7 +321,7 @@ async def bind_documents(resources, documents, settings, *, agent=None) -> UserS
     if source is None:
         return
     loader = UserSkillLoader(source, documents, settings)
-    await run_session_io(loader.refresh)
+    await loader.refresh()
 
     def bind_tool(tool):
         if isinstance(tool, (GetSkillTool, ListSkillsTool)):
