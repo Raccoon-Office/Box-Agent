@@ -49,14 +49,9 @@ def test_video_and_animation_use_the_regular_skill_catalog(plugin, query):
     assert "低成本预览" not in catalog
 
 
-@pytest.mark.parametrize("query", [
-    "明天的会议时间是什么", "现在北京时间几点", "做一个项目时间轴",
-    "做一份产品发布时间轴的 PPT", "Create a project timeline",
-])
-def test_time_and_schedule_queries_do_not_recommend_video(plugin, query):
-    selector = SkillSelector(plugin)
-    selector.render_catalog(query, refresh=False)
-    assert {ENTRY, DIRECTOR}.isdisjoint(selector.matched_skill_names)
+@pytest.mark.parametrize("query", ["clip", "clips"])
+def test_clip_search_finds_both_skills_without_expanding_related_skills(plugin, query):
+    assert {ENTRY, DIRECTOR} <= {skill.name for skill in plugin.search_skills(query)}
 
 
 def test_director_is_discoverable_from_its_own_keywords(plugin):
@@ -137,8 +132,13 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
             assert slide["event"] in events
 
 
-@pytest.mark.parametrize("query", ["导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿"])
-def test_unrelated_deliverables_do_not_recommend_the_video_plugin(plugin, query):
+@pytest.mark.parametrize("query", [
+    "导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿",
+    "明天的会议时间是什么", "现在北京时间几点", "做一个项目时间轴",
+    "做一份产品发布时间轴的 PPT", "Create a project timeline",
+    "列出 Q1 和 Q2 会议时间", "用 PPT 做发布排期", "做一份 Q1 和 Q2 排期 PPT",
+])
+def test_unrelated_queries_do_not_recommend_the_video_plugin(plugin, query):
     assert not plugin.filter_by_query(query)
 
 

@@ -1,6 +1,6 @@
 ---
 name: hyperframes-video
-description: 用 HyperFrames 和 GSAP 编排 HTML 动画，录制页面动效，渲染 MP4 视频或 GIF 动图。
+description: HyperFrames 动画编排与页面录制，HTML 动画和 GSAP 动效可渲染为 MP4 视频或 GIF 动图。
 keywords: [video, videos, animation, mp4, gif, hyperframes, gsap, motion-graphics, explainer-clip, 视频, 动画, 短片, 动图, 成片, 宣传片, 动效, 剪辑, clip, clips]
 related_skills: [html-templates, hyperframes-video-director]
 ---

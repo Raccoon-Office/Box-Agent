@@ -1,7 +1,7 @@
 ---
 name: hyperframes-video-director
 description: 直接制作或剪辑视频、动画、短片和宣传片，设计镜头、配音与字幕，检查 MP4 成片。不使用生视频模型。
-keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation, mp4, gif, clip, motion-graphics, explainer, vlog]
+keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation, mp4, gif, clip, clips, motion-graphics, explainer, vlog]
 ---
 
 # 视频制作
