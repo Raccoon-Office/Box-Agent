@@ -1,12 +1,14 @@
 # 导出后的补查
 
+先看当前输出的 `verification`。只复用 `passed` 覆盖的项目，按原报告定位 `failed`，逐项检查 `needs_review` 和用户要求里未覆盖的内容。预览不代表成片通过。音轨或时间轴改变后要复查同步，拼图相同也一样。没有摘要时直接用已有报告。
+
 ## 连续绘制与 HTML
 
 render.py 的 --contact 只接收新 PNG，预览 JPG 不能直接用。退出状态、报告和拼图一起看。已有的规格和音轨信息直接复用。只有缺失或异常才补查，换新输出路径。
 
 - 自绘默认抽取带 sound 的事件、音频文件的进入时刻及相邻帧。最多 12 处，优先保留 --audio-cue 和标记 `"review":true` 的关键动作，`false` 排除该事件。--review-at 秒数可重复使用，替代自动选点，仍保留均匀抽帧与 --audio-cue。
 - 抽样完全不变时默认报错。确实需要整片静止时用 --allow-still。--expect-motion 起 止 检查连续动作，区间至少两帧，不跨切点或静止段。moving 仅表示采样帧有变化。拼图优先补动作前、中、后缺帧，最多补 12 张。看主体相对参照物的变化，单看淡入也会有帧差。--report 新文件.json 保存同次检查结果。
-- 有 detail_frames 时，拼图底部的 DETAIL 来自成片对应帧，按帧号对照全景检查交界。相同 contact_id 表示采样画面没变，不必再看。无法判断连续性才用 read_video 补看那一段。
+- 有 detail_frames 时，按帧号对照拼图底部 DETAIL 与全景检查交界。相同 contact_id 只表示拼图相同。已有检查未覆盖关键变化时，按时间用 read_video 补看那一段。
 - 只改检查参数，用 --check-only 和已有 --video，换新 --contact。去掉 --mix 和 --reuse-video。有声用 --require-audio，对照混音用 --reference-mix。只换声音用 --reuse-video 原片.mp4，自动采用场景里的新声音，或加 --mix 新混音.wav，另存新片，复用原视频流。
 - 一次可指定 32 个运动区间、12 个关键时刻（含音效）。--contact-samples 设 5 至 48 个均匀采样点，默认 5。超出容量只补缺口。
 - 事件标记只给出预定时刻。看动作前后和结果，核实声音是否落在动作上。外部混音的 audio_alignment 只比较成片与混音，inconclusive 表示测不出。

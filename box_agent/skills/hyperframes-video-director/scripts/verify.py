@@ -13,6 +13,20 @@ import sys
 
 from PIL import Image, ImageChops, ImageDraw, ImageStat
 
+def write_review(path,data,checks,*,warnings=False,mode='w'):
+    # Summarize this run only. Frame changes and matching durations do not prove action or sync.
+    needs=['visual_motion']
+    if data.get('audio'):
+        needs.extend(['listening','audio_sync'])
+    if warnings:
+        needs.append('warnings')
+    data['verification']={'passed':[key for key,ok in checks.items() if ok],
+                          'failed':[key for key,ok in checks.items() if not ok],
+                          'needs_review':needs}
+    with path.open(mode,encoding='utf-8') as report:
+        json.dump(data,report,indent=2,ensure_ascii=False)
+    print('verification',json.dumps(data['verification'],separators=(',',':')),flush=True)
+
 def tool(name):
     path=os.getenv('HYPERFRAMES_'+name.upper()+'_PATH') or shutil.which(name)
     if not path:
@@ -73,7 +87,10 @@ def check(movie,timeline,out):
     a=next((s for s in streams if s['codec_type']=='audio'),None)
     if not v:
         raise ValueError('未找到视频轨道')
-    rate=float(Fraction(v['avg_frame_rate']))
+    try:
+        rate=float(Fraction(v['avg_frame_rate']))
+    except (ValueError,ZeroDivisionError):
+        raise ValueError('视频帧率无效，请检查源文件是否含有可解码的画面') from None
     w,h=v['width'],v['height']
     problems=[]; warnings=[]
     expected=float(v.get('duration',0))
@@ -118,8 +135,10 @@ def check(movie,timeline,out):
     ff=[tool('ffmpeg'),'-nostdin','-v','error','-xerror','-i',str(movie)]
     peak=loudness=true_peak=None
     if a:
-        res=sp.run([ff[0],'-nostdin','-hide_banner','-nostats','-xerror','-i',str(movie),
-                    '-map','0:a:0','-af','volumedetect','-f','null','-'],stderr=sp.PIPE,text=True,check=True)
+        res=sp.run([ff[0],'-nostdin','-hide_banner','-nostats','-xerror','-abort_on','empty_output','-i',str(movie),
+                    '-map','0:a:0','-af','volumedetect','-f','null','-'],stderr=sp.PIPE,text=True)
+        if res.returncode:
+            raise ValueError('音轨为空或解码失败')
         m=re.search(r'max_volume: ([-.0-9]+) dB',res.stderr)
         peak=float(m[1]) if m else None
         if peak is not None and peak<=-80:
@@ -234,7 +253,9 @@ def check(movie,timeline,out):
         write_sheet(f'review-{sheet_count:02d}.jpg',items,cols)
     if strip:
         flush_overview()
-    if count!=n and timeline:
+    if not count:
+        problems.append('未解码出视频帧')
+    elif count!=n and timeline:
         problems.append(f'实际 {count} 帧，时间线预期 {n} 帧')
     edit=pacing(shots,rate,bounds,low,config.get('pace')=='fast')
     edit['lowChangeDetails']=details
@@ -248,8 +269,12 @@ def check(movie,timeline,out):
               edit=edit,integratedLufs=loudness,truePeakDb=true_peak,
               seconds=count/rate,audio=a['codec_name'] if a else None,peakDb=peak,sampleFrames=sorted(indices),
               sheets=sheet_count,errors=problems,warnings=warnings)
-    with (out/'review.json').open('x',encoding='utf-8') as report:
-        json.dump(data,report,indent=2,ensure_ascii=False)
+    checks={'video_decode':count>0}
+    if a:
+        checks['audio_decode']=True
+    if timeline or (count and problems):
+        checks['timeline_specs' if timeline else 'stream_durations']=not problems
+    write_review(out/'review.json',data,checks,warnings=bool(warnings),mode='x')
     print(out/'review.json',data['status'],count,'frames',sheet_count,'sheets',warnings[:5])
     # Small moving subjects are normal. The full measurements stay in review.json.
     still=[d['seconds'] for d in details if d['activePairs']*2<d['pairs']]

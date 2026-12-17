@@ -59,6 +59,11 @@ def test_timing_compares_decoded_aac_to_source_on_the_movie_clock(tmp_path, effe
     row = inspect(movie, "review", "--require-audio", "--reference-mix", mix, rc=int(shifted))
     alignment = row["audio_alignment"]
     assert alignment["status"] == ("shifted" if shifted else "aligned")
+    checks = row["verification"]
+    assert ("mix_alignment" in checks["passed"]) == (not shifted)
+    assert "audio_decode" in checks["passed"]
+    assert {"listening", "audio_sync"} <= set(checks["needs_review"])
+    assert checks["failed"] == row["issues"]
     assert alignment["offset_ms"] == pytest.approx(offset, abs=1)
     assert alignment["correlation"] > .8
     assert alignment["matched_windows"] == alignment["sampled_windows"] == 3
@@ -121,6 +126,8 @@ def test_cue_locates_a_transient_on_the_export_clock_and_adds_visual_neighbours(
     row = inspect(movie, "review", "--audio-cue", "1.25", stem, "--audio-cue", "1.250", stem)
     cue, = row["audio_cues"]
     assert cue["status"] == ("shifted" if offset else "matched")
+    assert "audio_cues[0]" in row["verification"]["needs_review" if offset else "passed"]
+    assert "audio_sync" in row["verification"]["needs_review"]
     assert cue["offset_ms"] == pytest.approx(offset, abs=1)
     assert cue["onset_s"] == pytest.approx(1.25, abs=.01)
     assert cue["export_onset_s"] == pytest.approx(1.25 + offset / 1000, abs=.011)
@@ -142,6 +149,8 @@ def test_unidentifiable_cue_neither_confirms_timing_nor_fails_export(tmp_path, s
     row = inspect(movie, "uncertain", "--audio-cue", "1.25", stem)
     cue, = row["audio_cues"]
     assert not row["issues"] and cue["status"] == "inconclusive"
+    assert "audio_cues[0]" in row["verification"]["needs_review"]
+    assert "audio_cues[0]" not in row["verification"]["passed"]
     assert cue["reason"] and cue["offset_ms"] is None and cue["export_onset_s"] is None
 
 
