@@ -144,6 +144,9 @@ class PackageFormat:
                     raise ValueError("Invalid Agent Plugins MCP config")
             elif _declares_agent_plugins(config):
                 raise ValueError("Agent Plugins MCP config requires a native manifest")
+            elif self is CLAUDE and "mcpServers" not in config and "$schema" not in config:
+                # Claude also ships bare server maps. Never fall back from a malformed wrapper.
+                return config
             source = config.get("mcpServers")
         if not isinstance(source, dict):
             raise ValueError("Expected an mcpServers object")
