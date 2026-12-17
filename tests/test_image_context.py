@@ -37,6 +37,17 @@ def image_blocks(messages):
             for block in message.content if block.get("type") == "input_image"]
 
 
+def request_text(messages):
+    """Read the original text without escaping paths through a container repr."""
+    parts = []
+    for message in messages:
+        if isinstance(message.content, str):
+            parts.append(message.content)
+        else:
+            parts.extend(block["text"] for block in message.content if block.get("type") == "text")
+    return "\n".join(parts)
+
+
 class RecordingLLM:
     model = "test-vision"
     capabilities = {"image_input": True}
@@ -391,8 +402,9 @@ async def test_seen_native_inspection_becomes_a_stable_reference_across_recovery
 
         assert [len(image_blocks(request)) for request in llm.requests] == [1, 2, 2, 2, 1]
         last_ref = next(m for m in llm.requests[-1] if m.name == "inspect_images" and m.role == "user")
-        assert "What color is it?" in str(last_ref.content)
-        assert str(wallpaper) in str(last_ref.content)
+        text = request_text([last_ref])
+        assert "What color is it?" in text
+        assert str(wallpaper) in text
         assert not image_blocks([last_ref])
         ref = next(r for r in log.replay().images if r.get("toolName") == "inspect_images")
         assert ref["delivered"] and not ref["evicted"]
@@ -1009,15 +1021,16 @@ async def test_seen_legacy_tool_image_keeps_budget_notice_after_restart(tmp_path
         snapshot = agent.image_context.store.path_for(ref)
         projection = agent.image_context.prepare(agent.messages, llm=SizedLLM(0))
         assert not image_blocks(projection.messages)
-        assert "already seen this image" in str([message.content for message in projection.messages])
-        assert str(snapshot) in str([message.content for message in projection.messages])
+        text = request_text(projection.messages)
+        assert "already seen this image" in text
+        assert str(snapshot) in text
 
     with closing(SessionLog.open(sessions, session_id="legacy-notice", cwd=tmp_path)) as log:
         llm = RecordingLLM(log=log)
         agent = make_agent(tmp_path, llm, log)
         agent.add_user_message("Continue writing.")
         await run(agent)
-        text = str([message.content for message in llm.requests[0]])
+        text = request_text(llm.requests[0])
         assert text.count("already seen this image") == 1
         assert str(snapshot) in text and "Written findings." in text
         assert not image_blocks(llm.requests[0])
