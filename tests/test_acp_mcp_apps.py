@@ -272,8 +272,8 @@ async def test_app_workflow_guidance_reaches_model_without_changing_card_result(
         assert '5 seconds apart' not in guidance
         assert 'Actually wait between checks using an available tool' not in guidance
         assert 'Do not repeat transient request statuses' in guidance
-        assert 'do not repeat quoted prices, fees, credits, request parameters or prompt details' in guidance
-        assert 'not a verified final result or failure, or an explicit user question' in guidance
+        assert 'quoted prices, fees, credits, request parameters or prompt details during handoff' in guidance
+        assert 'Report verified outcomes and answer explicit user questions' in guidance
         observation = next(m for m in llm.requests[-1] if m.role == 'tool' and m.tool_call_id == 'flights-original')
         assert observation.content == '125 flights available.'
         snapshot = await host.ext_method('mcp/apps/snapshot', request(session_id))
