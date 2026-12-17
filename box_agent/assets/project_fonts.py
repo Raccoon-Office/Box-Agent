@@ -8,13 +8,14 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
 from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.parse import SplitResult, urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
 _DEFAULT_FONTS = {
     "body": ("NotoSansSC.ttf", "NotoSansSC-Regular.otf"),
@@ -23,6 +24,7 @@ _DEFAULT_FONTS = {
 }
 _FONT_SUFFIXES = {".ttf", ".otf"}
 _MAX_DOWNLOAD = 64 * 1024 * 1024
+_PUBLIC_RESOURCE_BASE = "https://sta-volc.xiaohuanxiong.com/office-agent"
 
 
 def _config(root: Path) -> dict:
@@ -146,7 +148,7 @@ def _family_names(face: dict) -> set[str]:
 
 
 def _catalog_face(family: str, weight: int, style: str) -> dict | None:
-    """Only the runtime catalog can supply URLs. Never treat project text as a URL."""
+    """Only the runtime catalog can supply paths or legacy URLs, never project text."""
     try:
         catalog = json.loads((bundled_font_dir() / "catalog.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -188,16 +190,99 @@ def catalog_font_path(
     return _catalog_file(_catalog_face(family, weight, style), portable=portable)
 
 
+def _font_origin(parsed: SplitResult) -> tuple[str, str, int]:
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.port == 0 or parsed.netloc.endswith(":")):
+        raise ValueError("Invalid font resource origin")
+    return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+def _is_public_resource_base(base: str) -> bool:
+    try:
+        root, public = urlsplit(base), urlsplit(_PUBLIC_RESOURCE_BASE)
+        return (
+            _font_origin(root) == _font_origin(public)
+            and root.path.rstrip("/") == public.path
+            and not re.search(r"[?#\\\s]", base)
+        )
+    except ValueError:
+        return False
+
+
+def _resource_settings() -> tuple[str, str]:
+    mode = os.environ.get("RACCOON_RESOURCE_MODE")
+    base = os.environ.get("RACCOON_RESOURCE_BASE_URL")
+    private = os.environ.get("RACCOON_PRIVATE_DEPLOYMENT") == "true"
+    # An inherited default cannot relax a private host's policy. An explicit
+    # empty address still clears the previous deployment on logout.
+    if private and mode == "default":
+        mode = None
+    legacy = mode is None and base is None
+    if legacy:
+        base = os.environ.get("RACCOON_RUNTIME_CDN_BASE_URL")
+    base = (base or "").strip()
+    # Keep the same public cache key across legacy and current hosts.
+    if not private and (legacy or mode == "default") and (not base or _is_public_resource_base(base)):
+        return "default", _PUBLIC_RESOURCE_BASE
+    return (mode if mode is not None else "configured-only", base.rstrip("/"))
+
+
+def _catalog_url(face: dict, *, base: str, restricted: bool) -> str | None:
+    relative = face.get("path")
+    if relative is None:
+        url = face.get("url")
+        if not isinstance(url, str):
+            return None
+        # Older catalogs stored the complete public URL. Keep only its resource path
+        # when the host supplies a different deployment.
+        if not url.startswith(_PUBLIC_RESOURCE_BASE + "/agent-resources/fonts/"):
+            parsed = urlsplit(url)
+            if not restricted and parsed.scheme == "https" and parsed.hostname and parsed.username is None:
+                return url
+            return None
+        relative = url.removeprefix(_PUBLIC_RESOURCE_BASE + "/")
+    if not isinstance(relative, str) or not relative.startswith("agent-resources/fonts/"):
+        return None
+    if any(part in (".", "..") or not re.fullmatch(r"[\w.+@-]+", part, re.ASCII)
+           for part in relative.split("/")):
+        return None
+
+    if not base:
+        if restricted:
+            return None
+        base = _PUBLIC_RESOURCE_BASE
+    root = urlsplit(base)
+    if root.scheme != "https" and not (restricted and root.scheme == "http"):
+        return None
+    if (not root.hostname or root.username is not None or root.port == 0
+            or re.search(r"[?#\\\s]", base)):
+        return None
+    if restricted and root.hostname.rstrip(".") == urlsplit(_PUBLIC_RESOURCE_BASE).hostname:
+        return None
+    if root.path.endswith("/agent-resources"):
+        relative = relative.removeprefix("agent-resources/")
+    return f"{base}/{relative}"
+
+
+class _SameOriginFontRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, url):
+        if _font_origin(urlsplit(request.full_url)) != _font_origin(urlsplit(url)):
+            raise ValueError("Font redirect outside the configured resource origin")
+        return super().redirect_request(request, fp, code, message, headers, url)
+
+
 def _catalog_file(face: dict | None, *, portable: bool) -> Path | None:
     if not face or (portable and (face.get("license") != "OFL-1.1" or not face.get("sha256"))):
         return None
     names = _family_names(face)
-    url = face.get("url")
-    if not isinstance(url, str):
+    mode, base = _resource_settings()
+    if mode not in ("default", "configured-only"):
+        # Offline and unknown policies cannot authorize a network request.
         return None
+    restricted = mode == "configured-only"
     try:
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+        url = _catalog_url(face, base=base, restricted=restricted)
+        if not url:
             return None
         digest = face.get("sha256", "")
         key = hashlib.sha256(f"{url}\0{digest}".encode()).hexdigest()
@@ -206,7 +291,8 @@ def _catalog_file(face: dict | None, *, portable: bool) -> Path | None:
             cached = directory / ("font" + suffix)
             if cached.is_file() and (font_family(cached) or "").casefold() in names:
                 return cached
-        with urlopen(url, timeout=8) as response:
+        fetch = build_opener(_SameOriginFontRedirect()).open if restricted else urlopen
+        with fetch(url, timeout=8) as response:
             data = response.read(_MAX_DOWNLOAD + 1)
             expected = response.headers.get("Content-Length")
             if expected is not None and len(data) != int(expected):

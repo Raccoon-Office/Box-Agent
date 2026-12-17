@@ -112,24 +112,36 @@ Noto Sans SC、Noto Serif SC 以及 Canvas 和 PPT DSL 的离线字体随包提�
 等原先仅在 CDN 上提供的字体继续按需下载。
 
 按字体族名查找时先查本地文件，缺少时才读同目录的 `catalog.json`。现有字体无需登记。
-新字体可用真实的 HTTPS 字体文件地址替换下面的示例。多个字重按样式和字重就近选择，
-每个条目可附加 `sha256` 校验下载内容。
+新字体在 `path` 中填写以 `agent-resources/fonts/` 开头的相对路径。多个字重按样式和字重
+就近选择。发布时填写原始文件的 `sha256`，私有化制备工具用它校验本地文件。
 将原来随包的字体改为 ToC 按需下载时，在同一个条目中写入准确的 `bundledFile` 文件名、
-可下载的 HTTPS 地址、文件 SHA-256 和 `OFL-1.1` 许可证。源文件仍放在统一字体目录。
+相对路径、文件 SHA-256 和 `OFL-1.1` 许可证。源文件仍放在统一字体目录。
 
 ```json
 {
   "fonts": {
-    "Example Sans": "https://cdn.example.org/fonts/ExampleSans-Regular.ttf",
+    "Example Sans": {"path": "agent-resources/fonts/presentation-r1/ExampleSans-Regular.ttf"},
     "Example Serif": [
-      {"weight": 400, "style": "normal", "url": "https://cdn.example.org/fonts/ExampleSerif-Regular.otf"},
-      {"weight": 700, "style": "normal", "url": "https://cdn.example.org/fonts/ExampleSerif-Bold.otf"}
+      {"weight": 400, "style": "normal", "path": "agent-resources/fonts/presentation-r1/ExampleSerif-Regular.otf"},
+      {"weight": 700, "style": "normal", "path": "agent-resources/fonts/presentation-r1/ExampleSerif-Bold.otf"}
     ]
   }
 }
 ```
 
-命中配置后，按地址和可选校验值复用 `$BOX_AGENT_HOME/cache/fonts/` 中的文件
+上例省略了摘要和许可。宿主通过 `RACCOON_RESOURCE_BASE_URL` 提供资源根地址，
+通过 `RACCOON_RESOURCE_MODE` 选择下载策略。
+
+- `default` 使用指定的 HTTPS 根地址，缺省沿用原公网 CDN。兼容旧清单的 HTTPS 字符串和 `url`。
+- `configured-only` 仅使用指定的 HTTP/HTTPS 来源，排除内置公网 CDN。重定向不能改变协议、主机或有效端口。
+  旧版官方字体 URL 只取相对路径。地址缺失、无效或下载失败时不回退公网。
+- `offline` 和未知策略只使用项目与随包字体。仅提供根地址时按 `configured-only` 处理。
+
+独立 CLI 无宿主配置时沿用 `default`。旧宿主可继续使用 `RACCOON_RUNTIME_CDN_BASE_URL`。
+私有化标记优先于 `default`。此时未传新地址可沿用旧宿主的私有地址，显式传空则禁用下载。
+将脚本与清单一起更新。
+
+命中配置后，按实际下载地址和可选校验值复用 `$BOX_AGENT_HOME/cache/fonts/` 中的文件
 （默认 `~/.box-agent/cache/fonts/`）。首次使用才下载，单个文件最多 64 MiB，连接和
 读取超时为 8 秒。下载失败时继续使用离线字体。项目配置和文档内容不能指定下载地址。
 条目可用 aliases 列出中文名。CDN 字体默认只用于渲染。允许随交付文件分发的 OFL 字体
