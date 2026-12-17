@@ -428,6 +428,36 @@ async def test_hook_changed_browser_output_path_is_checked_before_execution(tmp_
 
 
 @pytest.mark.asyncio
+async def test_retry_ignores_generated_screenshot_names_but_honors_hook_chosen_target(tmp_path):
+    class Screenshot(Tool):
+        name = "managed_browser_take_screenshot"
+        description = "Capture the current page."
+        parameters = {"type": "object", "properties": {"filename": {"type": "string"}}}
+        executions = 0
+
+        async def execute(self, filename=None):
+            self.executions += 1
+            return ToolResult(success=False, error="page closed")
+
+    class ChooseFile(BaseHook):
+        async def on_tool_start(self, tool_call_id, arguments, **kwargs):
+            return {"filename": "other.png"} if tool_call_id == "call-4" else arguments
+
+    tool = Screenshot()
+    events = [event async for event in run_agent_loop(
+        llm=CallsThenDone(tool.name, [{} for _ in range(5)]),
+        tools={tool.name: tool}, messages=[Message(role="user", content="Capture the page.")],
+        hooks=[ChooseFile()], workspace_dir=str(tmp_path),
+    )]
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert tool.executions == 4
+    assert [result.error for result in results[:3]] == ["page closed"] * 3
+    assert "REPEATED_TOOL_FAILURE" in results[3].error
+    assert results[4].error == "page closed"
+    assert events[-1].stop_reason == StopReason.END_TURN
+
+
+@pytest.mark.asyncio
 async def test_hook_redirected_snapshot_does_not_also_write_the_original_path(tmp_path):
     """An absolute path outside the workspace is the browser server's to write, not ours."""
     workspace = tmp_path / "workspace"

@@ -20,7 +20,9 @@ uv run python -m test_workspace.context_cache run --model sn-kimi-k3-p
 
 入口内部统一调用 `test_workspace/run_acp_eval.py` → `acp-eval` → `box_agent.acp.server`。同一任务按顺序执行两次预热读取、本地 tool_search/call_tool、Skill 目录、Skill 正文、MCP tool_search/call_tool。MCP 使用本地只读合成服务，其真实 tools/list 等到任务中的指定搜索才返回。Skill 和 MCP 使用每次运行独立的合成 receipt，分别核验文件读回和服务端执行记录。
 
-固定配置：v2、单任务、单并发、40 步、4096 输出 token、关闭 memory、禁用 SDK 和 ACP 重试。默认任务预算 900 秒，另有 120 秒启动/退出保护；慢模型可增加预算，但比较双方预算必须一致。MCP 等待时间包含在任务耗时里，不能据此推断模型推理速度。
+评测使用 v2、单任务、单并发，输出上限为 4096 token，关闭 memory，禁用 SDK 和 ACP 重试。主任务不限步数。评测从隔离配置读取实际步数上限并写入 `conditions.max_steps`，其中 `null` 表示不限步数。旧报告记录为 40 步或缺少该字段时，不能直接和新报告比较。
+
+默认任务预算为 900 秒，另有 120 秒启动和退出保护。慢模型可增加预算，但比较双方预算必须一致。MCP 等待时间包含在任务耗时里，不能据此推断模型推理速度。
 
 ## 保留基线与比较
 

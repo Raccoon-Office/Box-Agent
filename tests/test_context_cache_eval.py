@@ -254,23 +254,50 @@ def test_run_status_requires_semantic_and_raw_evidence_not_just_acp_completed(tm
 
 
 def test_config_comparison_ignores_credentials_and_temporary_profile_only(tmp_path):
-    source = {"api_key": "do-not-archive", "auth_file": "/private/auth.json", "model": "old"}
+    source = {"api_key": "do-not-archive", "auth_file": "/private/auth.json", "model": "old",
+              "max_steps": 12, "agent": {"max_steps": 40}}
     first = driver.isolated_config(source, tmp_path / "a", "model-a")
     second = driver.isolated_config({**source, "api_key": "rotated"}, tmp_path / "b", "model-a")
     assert driver.config_fingerprint(first, tmp_path / "a") == driver.config_fingerprint(second, tmp_path / "b")
     second["context_window"] = 32000
     assert driver.config_fingerprint(first, tmp_path / "a") != driver.config_fingerprint(second, tmp_path / "b")
     assert source["model"] == "old"
-    assert first["agent"]["max_steps"] > 10 + 13  # Leave room for the kernel's wrap-up budget.
+    assert "max_steps" not in first and "max_steps" not in first["agent"]
+    assert source["agent"]["max_steps"] == 40
 
 
+@pytest.mark.parametrize("old_limits", [{"max_steps": 40}, {}])
+def test_unbounded_cache_run_is_not_comparable_with_old_or_unknown_limit(tmp_path, old_limits):
+    baseline = cache.analyze_run(sealed_run(tmp_path / "before"))
+    baseline["conditions"].update(old_limits)
+    candidate = deepcopy(baseline)
+    candidate["conditions"]["max_steps"] = None
+    comparison = cache.compare_reports(baseline, candidate)
+    assert comparison["mismatches"] == ["max_steps"]
+    assert not comparison["comparable"] and not comparison["cache_comparable"]
+    assert comparison["elapsed_seconds_delta"] is None
+
+
+@pytest.fixture
+def validate_isolated_profile(monkeypatch):
+    # Exercise Config.load with the test interpreter, even for a temporary repo layout.
+    run = subprocess.run
+
+    def validate(command, *, cwd, **kwargs):
+        assert command[:2] == [str(cwd / ".venv/bin/python"), "-c"]
+        return run([sys.executable, *command[1:]], cwd=cache.ROOT, **kwargs)
+
+    monkeypatch.setattr(driver.subprocess, "run", validate)
+
+
+@pytest.mark.usefixtures("validate_isolated_profile")
 def test_output_titles_are_literal_and_mismatched_baseline_fails_before_auth(tmp_path, monkeypatch):
     special = tmp_path / "261107-1200-cache-[1]"
     special.mkdir()
     assert driver.output_directories(tmp_path, "cache-[1]") == [special]
     assert driver.output_directories(tmp_path, "cache-*") == []
     config = tmp_path / "source.yaml"
-    config.write_text("provider: openai\n")
+    config.write_text("provider: openai\napi_key: box-agent-auth-json\n")
     monkeypatch.setattr(driver, "source_identity", lambda root: {"commit": "same"})
     from test_workspace import refresh_box_agent_auth
     def unexpected(**kwargs):
@@ -327,14 +354,14 @@ async def test_local_stdio_fixture_delays_catalog_then_executes_real_echo(tmp_pa
     await asyncio.wait_for(exercise(), timeout=15)
 
 
+@pytest.mark.usefixtures("validate_isolated_profile")
 def test_live_driver_uses_standard_acp_entry_and_removes_private_config(tmp_path, monkeypatch):
     config = tmp_path / "source.yaml"
-    config.write_text("api_key: do-not-archive\nprovider: openai\n")
+    config.write_text("api_key: do-not-archive\nprovider: openai\nagent:\n  max_steps: 40\n")
     root = cache.ROOT
     isolated_profiles = []
-    # Keep real command construction; no process or provider is launched in this test.
     monkeypatch.setattr(driver, "source_identity", lambda root: {"commit": "source", "sha256": "same"})
-    monkeypatch.setattr(driver.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+
     def launch(command, env, profile, timeout, repo):
         assert command[1] == str(repo / "test_workspace/run_acp_eval.py")
         assert env["BOX_AGENT_HOME"] == str(profile)
@@ -355,6 +382,7 @@ def test_live_driver_uses_standard_acp_entry_and_removes_private_config(tmp_path
         driver.run_probe(args, root=tmp_path)
     assert len(isolated_profiles) == 1 and not isolated_profiles[0].exists()
     evidence = next((tmp_path / "test_workspace/outputs").iterdir())
+    assert cache.read_json(evidence / "cache-context.json")["conditions"]["max_steps"] is None
     assert {"selection.json", "manifest.json", "summary.json", "cache-context.json", "evidence-index.json"} <= {p.name for p in evidence.iterdir()}
     assert all("do-not-archive" not in p.read_text() for p in evidence.rglob("*") if p.is_file())
     cache.verify_evidence(evidence)

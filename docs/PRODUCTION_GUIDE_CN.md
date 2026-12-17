@@ -245,6 +245,10 @@ Goal 自动续跑只检查续跑次数和记录到的进展，不限制累计时
 `tool_limits.general.max_tool_calls` 和 `tool_limits.general.final_summary_after_calls`
 已不再生效，可自行删除。桌面客户端和 Box-Agent 需配套更新，旧客户端仍会按整轮时长停止任务。
 
+同一工具用相同参数连续 3 次返回相同错误后，再次原样调用会收到 `REPEATED_TOOL_FAILURE`。
+只跳过这项操作，Agent 仍可改参数、换工具或向用户询问。其他工具调用成功或用户补充信息后，
+Agent 可以重新尝试原操作。合法的无参数调用可以重复执行。
+
 `max_parallel_tools` 限制单步中 `parallel_safe` 调用并发量，`parallel_tool_timeout_seconds` 限制一个
 并发批次，`provider_stale_seconds` 限制 Provider 流连续无新数据的等待时间，
 `sub_agent_token_limit` 默认 `null`，按实际子模型能力推导安全输入预算；显式正数只作为

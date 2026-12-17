@@ -308,6 +308,12 @@ Old YAML values for `max_steps`, `goal_autopilot_max_seconds`,
 are ignored. You can remove these keys. Deploy the updated desktop host with
 the runtime to remove the host's independent prompt deadline.
 
+After three identical failures for the same tool and arguments, unchanged
+retries return `REPEATED_TOOL_FAILURE` without running the operation. The
+agent can change arguments, use other tools, or ask the user for information.
+A successful tool call or new user input allows another attempt. Valid
+calls with no arguments can run repeatedly.
+
 `max_parallel_tools` caps `parallel_safe` calls in one step,
 `parallel_tool_timeout_seconds` caps one such parallel batch,
 `provider_stale_seconds` bounds how long a provider stream may remain silent,

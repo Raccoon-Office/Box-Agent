@@ -104,7 +104,6 @@ from ..session_log import SessionLogCorrupted, SessionLogReplayError, run_sessio
 from ..session_projection import mark_submitted_tool_results
 from ..llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from ..loop_guards import (
-    EMPTY_ARGS_LIMIT,
     WEB_SEARCH_TOOL_NAME,
     STREAM_REPEAT_MIN_CHUNKS,
     format_runtime_context_update,
@@ -1012,14 +1011,6 @@ async def _run_agent_loop_impl(
             )
             return event
         return MemoryProposalEvent(candidates=event.candidates, plan=plan)
-
-    # Loop-guard state: detect when the model emits the same tool_call
-    # signature with empty arguments two turns in a row. With a healthy LLM
-    # this should never happen — it's the fingerprint of a relay/provider
-    # bug or a model stuck after seeing "missing required argument" errors,
-    # and continuing burns max_steps without progress.
-    empty_args_signature: tuple[str, ...] | None = None
-    empty_args_repeats = 0
 
     # Near-limit wrap-up: when only the configured trailing steps are left, inject a
     # one-shot instruction telling the model to stop gathering more material
@@ -3233,37 +3224,6 @@ async def _run_agent_loop_impl(
         execution_tool_calls = prepared_tools.canonicalize_calls(response.tool_calls)
 
         # ── Execute tool calls ──────────────────────────────
-        # Loop-guard: bail out if the model emits the same all-empty-args
-        # tool_call set as the previous turn. This is the signature of an
-        # upstream protocol bug (e.g. relay truncation) where empty args
-        # come back, error responses get fed back, and the model just
-        # repeats — without this check the loop runs to max_steps.
-        all_empty = all(not tc.function.arguments for tc in execution_tool_calls)
-        if all_empty:
-            sig = tuple(sorted(tc.function.name for tc in execution_tool_calls))
-            if sig == empty_args_signature:
-                empty_args_repeats += 1
-            else:
-                empty_args_signature = sig
-                empty_args_repeats = 1
-            if empty_args_repeats >= EMPTY_ARGS_LIMIT:
-                msg = (
-                    f"Aborting: model emitted empty-arguments tool_calls "
-                    f"{empty_args_repeats}x in a row ({list(sig)}). "
-                    "This usually indicates an upstream relay bug or model "
-                    "loop. See logs for the raw stream."
-                )
-                _cleanup_incomplete_messages(messages)
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
-                    await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                yield ErrorEvent(message=msg, is_fatal=True)
-                yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-                return
-        else:
-            empty_args_signature = None
-            empty_args_repeats = 0
-
         # The kernel decides the conversation boundary. The engine owns all
         # per-call preparation, scheduling, permission continuation and results.
         step_contains_plan_write = any(tc.function.name == "plan_write" for tc in execution_tool_calls)

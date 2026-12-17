@@ -39,9 +39,11 @@ def isolated_config(data: dict, profile: Path, model: str) -> dict:
     data = deepcopy(data)
     data.update(model=model, max_output_tokens=4096, auth_file=str(profile / "config/auth.json"),
                 retry={"enabled": False, "max_retries": 0})
-    data.setdefault("agent", {}).update(max_steps=40, enable_memory=False, enable_memory_extraction=False,
-                                         tool_interface_version=2, memory_dir=str(profile / "memory"),
-                                         workspace_dir=str(profile / "workspace"))
+    data.pop("max_steps", None)
+    agent = data.setdefault("agent", {})
+    agent.pop("max_steps", None)
+    agent.update(enable_memory=False, enable_memory_extraction=False, tool_interface_version=2,
+                 memory_dir=str(profile / "memory"), workspace_dir=str(profile / "workspace"))
     tools = data.setdefault("tools", {})
     tools.update(enable_skills=True, enable_mcp=True, enable_file_tools=True,
                  skills_dir=str(profile / "skills"), mcp_config_path=str(profile / "config/mcp.json"))
@@ -163,11 +165,21 @@ def run_probe(args, root: Path = ROOT, pack: Path = PACK) -> int:
             "alwaysLoad": False, "connect_timeout": args.timeout_seconds + 30, "execute_timeout": 20,
         }}}
         write_json(profile / "config/mcp.json", mcp)
+        env = os.environ.copy()
+        env.update(BOX_AGENT_HOME=str(profile), BOX_AGENT_MCP_CONFIG_PATH=str(profile / "config/mcp.json"),
+                   BOX_AGENT_EVAL_AUTH_FILE=str(profile / "config/auth.json"), PYTHONUNBUFFERED="1")
+        # Read just the effective limit with the same profile and interpreter as ACP.
+        validation = subprocess.run([str(root / ".venv/bin/python"), "-c",
+                                     "import json; from box_agent.config import Config; "
+                                     "print(json.dumps(Config.load().agent.max_steps))"],
+                                    cwd=root, env=env, capture_output=True, check=False)
+        if validation.returncode:
+            raise ValueError("The isolated profile configuration is invalid; no model request was sent")
         conditions = {"model": args.model, "config_sha256": config_fingerprint(configured, profile),
                       "fixture_sha256": digest({p: sha for p, sha in evidence_hashes(pack).items()
                                                 if p != "README.md" and "__pycache__" not in Path(p).parts}),
                       "timeout_seconds": args.timeout_seconds,
-                      "max_steps": 40, "max_output_tokens": 4096, "tool_interface_version": 2,
+                      "max_steps": json.loads(validation.stdout), "max_output_tokens": 4096, "tool_interface_version": 2,
                       "memory_enabled": False, "parallelism": 1, "rate_limit_retries": 0,
                       "mcp_transport": "stdio", "mcp_gate": "first_explicit_server_search",
                       "runner_sha256": digest({str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -183,15 +195,6 @@ def run_probe(args, root: Path = ROOT, pack: Path = PACK) -> int:
             ensure_fresh_auth(auth_file=auth, refresh_window_seconds=int(args.timeout_seconds + 120))
             shutil.copyfile(auth, profile / "config/auth.json")
             (profile / "config/auth.json").chmod(0o600)
-        env = os.environ.copy()
-        env.update(BOX_AGENT_HOME=str(profile), BOX_AGENT_MCP_CONFIG_PATH=str(profile / "config/mcp.json"),
-                   BOX_AGENT_EVAL_AUTH_FILE=str(profile / "config/auth.json"), PYTHONUNBUFFERED="1")
-        # Validate without printing model configuration or credentials into evidence.
-        validation = subprocess.run([str(root / ".venv/bin/python"), "-c",
-                                     "from box_agent.config import Config; Config.load()"],
-                                    cwd=root, env=env, capture_output=True, check=False)
-        if validation.returncode:
-            raise ValueError("The isolated profile configuration is invalid; no model request was sent")
         # The model is fixed in the isolated profile, so no alternate transport/binding is needed.
         command = [str(root / ".venv/bin/python"), str(root / "test_workspace/run_acp_eval.py"),
                    "--repo-root", str(root), "--dataset", str(fixtures / "dataset.jsonl"),

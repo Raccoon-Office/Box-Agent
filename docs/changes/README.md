@@ -11,12 +11,17 @@ of every commit.
 - CLI and desktop main turns no longer wrap up or stop at 300 steps or
   300 direct calls. Goal continuation retains its count and progress checks
   without the four-hour cutoff. Child budgets and operation timeouts remain.
+- Three matching tool failures block only unchanged retries until a tool
+  succeeds or the user adds information. Repeated empty arguments no longer
+  end the turn. Cache evaluations record the effective step limit, with
+  `null` for unlimited runs. Old 40-step reports require a new baseline.
 - Existing YAML keys `max_steps`, `goal_autopilot_max_seconds`,
   `tool_limits.general.max_tool_calls` and `tool_limits.general.final_summary_after_calls`
   are ignored. No file rewrite is required. SDK consumers of `StepStart` and
   hooks must allow `max_steps=None`. Explicit SDK limits still work.
-- Verify with `tests/test_core.py`, `tests/test_cli_config.py` and the ACP Goal
-  tests. The desktop host separately owns the three-hour cancellation and
+- Verify with `tests/test_core.py`, `tests/test_cli_config.py`,
+  `tests/test_context_cache_eval.py` and the ACP Goal tests.
+  The desktop host separately owns the three-hour cancellation and
   ten-minute warning. Update both components together. Rolling either back
   restores its own limits. Source tests do not establish packaged behavior.
 

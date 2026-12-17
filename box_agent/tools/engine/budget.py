@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import logging
 from pathlib import Path
@@ -18,7 +19,9 @@ from ...loop_guards import (
     tool_call_budget_message,
     total_tool_call_budget_message,
 )
+from ..base import ToolInvocationRejected, ToolResult
 from ..execution_result_tool import ExecutionReview
+from .call_contracts import ToolCallRecord
 from .delivery_review import PublicationDrafts
 from .convergence import (
     BLOCKED_DOMAIN_CONSECUTIVE_LIMIT,
@@ -40,6 +43,16 @@ from .convergence import (
     resolve_deliverable_path,
     snapshot_preexisting_workspace_images,
 )
+
+_REPEATED_FAILURE_LIMIT = 3
+_MAX_TRACKED_FAILURES = 64
+
+
+def _operation_key(call: ToolCallRecord) -> bytes:
+    """Compare resolved calls without keeping argument payloads in the retry history."""
+    identity = (call.name, call.server_name, call.tool_id, id(call.target), call.arguments, call.requested_filename)
+    return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()).digest()
+
 
 _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
     "playwright",
@@ -117,6 +130,7 @@ class ToolBudgetState:
     input_file_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
     generated_paths: set[str] = field(default_factory=set)
     _seen_user_message_ids: set[int] = field(default_factory=set)
+    _failed_operations: dict[bytes, tuple[bytes, int]] = field(default_factory=dict)
     blocked_domain_counts: dict[str, int] = field(default_factory=dict)
     blocked_domain_notified: set[str] = field(default_factory=set)
     pending_blocked_domain_guidance: list[str] = field(default_factory=list)
@@ -241,7 +255,7 @@ class ToolBudgetState:
         *,
         workspace_dir: str | None = None,
     ) -> None:
-        """Record image paths referenced by new user messages as input assets."""
+        """Track user inputs and allow retries after new user guidance."""
         self._ensure_workspace_baseline(workspace_dir)
         unseen = []
         for msg in messages:
@@ -251,6 +265,11 @@ class ToolBudgetState:
                 unseen.append(msg)
         if not unseen:
             return
+        if self._failed_operations and any(
+            getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
+            for msg in unseen
+        ):
+            self._failed_operations.clear()
         for norm_path in extract_user_referenced_image_paths(
             unseen, workspace_dir=workspace_dir
         ):
@@ -275,6 +294,35 @@ class ToolBudgetState:
             self.observe_completed_call(name, {"url": url}, result, workspace_dir=workspace_dir)
         finally:
             self.browser_on_local_url, self.last_local_browser_url = previous
+
+    def record_outcome(self, call: ToolCallRecord, result: ToolResult) -> None:
+        """Only actual outcomes count. Fresh progress lets the model retry after a repair."""
+        if result.success:
+            self._failed_operations.clear()
+            return
+        key = _operation_key(call)
+        error = sha256((result.error or result.content).encode("utf-8", "surrogatepass")).digest()
+        previous, count = self._failed_operations.pop(key, (None, 0))
+        self._failed_operations[key] = (error, count + 1 if previous == error else 1)
+        if len(self._failed_operations) > _MAX_TRACKED_FAILURES:
+            self._failed_operations.pop(next(iter(self._failed_operations)))
+
+    def reject_repeated_failure(self, call: ToolCallRecord) -> ToolResult | None:
+        """Check final arguments after hooks and release the skipped call's reservation."""
+        if not self._failed_operations:
+            return None
+        failure = self._failed_operations.get(_operation_key(call))
+        if failure is None or failure[1] < _REPEATED_FAILURE_LIMIT:
+            return None
+        self.tool_call_total -= 1
+        if call.name in self.tool_call_counts:
+            self.tool_call_counts[call.name] -= 1
+        return ToolInvocationRejected(
+            "REPEATED_TOOL_FAILURE",
+            f"This operation failed {failure[1]} times with the same arguments and error. "
+            "This retry was skipped. Use the previous error to adjust the arguments, "
+            "try another approach, or ask for missing information. Other operations remain available.",
+        ).to_result()
 
     def reserve(
         self,

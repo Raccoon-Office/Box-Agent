@@ -224,7 +224,6 @@ from .logger import AgentLogger
 from .kernel.ports import KernelServices
 from .llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from .loop_guards import (
-    EMPTY_ARGS_LIMIT,
     FINAL_SUMMARY_EXCLUDED_TOOLS,
     SEARCH_FILES_TOOL_NAME,
     STREAM_REPEAT_MIN_CHUNKS,
