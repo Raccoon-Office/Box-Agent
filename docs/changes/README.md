@@ -153,6 +153,19 @@ of every commit.
 - See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理)
   and `tests/test_chat_references.py`.
 
+## Runtime font delivery
+
+The [font resolver](../../box_agent/assets/project_fonts.py) accepts catalog paths
+and legacy URLs. Hosts select `RACCOON_RESOURCE_MODE` and supply
+`RACCOON_RESOURCE_BASE_URL`. A private host overrides an inherited `default`
+and can use its legacy resource address when the new one is absent. An empty
+address clears it. Restricted downloads exclude the public CDN and stay on one origin.
+Missing fonts fall back locally. Public hosts keep the original default URLs and cache keys.
+Ship the resolver and catalog together with the desktop environment change. Older
+resolvers ignore paths and can reach the public CDN with legacy catalogs. For private
+rollback keep the updated resolver. Check `tests/test_project_fonts.py` and a cold
+download against the target deployment before release.
+
 ## 2026-12-15 — Recoverable write_file chunk conflicts
 
 - A conflicting retry of an accepted, uncommitted chunk fails with
@@ -657,6 +670,7 @@ decision, read those entries together.
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
+| Runtime fonts | `project_fonts.py`, `fonts/catalog.json` | Private downloads use the configured origin only. | Pairs with desktop resource settings. | [Font delivery](#runtime-font-delivery) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |

@@ -714,7 +714,7 @@ def refresh_host_overlays(output_dir: Path) -> dict:
     if "runtime-fonts" in pending:
         assets = OUTPUT_DIR.parents[1] / "assets"
         catalog = json.loads((assets / "fonts/catalog.json").read_text(encoding="utf-8"))
-        remote = {face["url"].rsplit("/", 1)[-1]: face.get("sha256")
+        remote = {(face.get("path") or face["url"]).rsplit("/", 1)[-1]: face.get("sha256")
                   for entry in catalog["fonts"].values()
                   for face in (entry if isinstance(entry, list) else [entry])
                   if isinstance(face, dict) and face.get("license") == "OFL-1.1"}

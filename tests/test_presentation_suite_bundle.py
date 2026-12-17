@@ -77,8 +77,8 @@ def test_fonts_and_exporter_imports_remain_resolvable():
     assert fonts in font_helper["_font_source_dirs"]()
     for family, entry in catalog.items():
         for face in entry if isinstance(entry, list) else [entry]:
-            assert face["url"].startswith("https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/")
-            name = face["url"].rsplit("/", 1)[1]
+            assert face["path"].startswith("agent-resources/fonts/")
+            name = face["path"].rsplit("/", 1)[1]
             assert any(name in item.source_names for item in font_helper["FAMILY_FACES"][family])
             assert face["license"] == font_helper["FONT_LICENSES"][family]["license"] == "OFL-1.1"
             assert re.fullmatch("[0-9a-f]{64}", face["sha256"])

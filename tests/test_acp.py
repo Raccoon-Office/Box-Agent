@@ -9399,10 +9399,14 @@ async def test_acp_frozen_mode_still_discovers_self_managed_node_runtime(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("private", [False, True])
 async def test_acp_host_env_context_feeds_bash_and_execute_code_runtime_env(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, private
 ):
     monkeypatch.delenv("BOX_AGENT_WORKSPACE_DIR", raising=False)
+    if private:
+        monkeypatch.setenv("RACCOON_RESOURCE_MODE", "configured-only")
+        monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", "http://private.example/office-agent")
     workspace = tmp_path / "workspace"
     python_path = tmp_path / "officev3" / "python" / "python.exe"
     node_path = tmp_path / "officev3" / "node" / "node.exe"
@@ -9461,6 +9465,11 @@ async def test_acp_host_env_context_feeds_bash_and_execute_code_runtime_env(
     assert "BOX_AGENT_WORKSPACE_DIR" not in execute_code_env
     assert execute_code_env["BOX_AGENT_PROJECT_FONTS"].endswith("project_fonts.py")
     assert bash_env["BOX_AGENT_PROJECT_FONTS"] == execute_code_env["BOX_AGENT_PROJECT_FONTS"]
+    if private:
+        sandbox = state.agent.tools["execute_code"]._get_sandbox_env()
+        kernel_env = sandbox._subprocess_env(for_kernel=True)
+        for key in ("RACCOON_RESOURCE_MODE", "RACCOON_RESOURCE_BASE_URL"):
+            assert bash_env[key] == kernel_env[key] == os.environ[key]
     assert bash_env["NODE_PATH"].split(os.pathsep)[-1] == str(node_modules)
     assert bash_env["NPM_CONFIG_PREFIX"] == str(
         Path.home() / ".box-agent" / "skill-tools"

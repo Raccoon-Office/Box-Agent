@@ -1,5 +1,6 @@
 import base64
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 from pathlib import Path
@@ -7,10 +8,22 @@ import re
 import shutil
 import subprocess
 import sys
+from threading import Thread
+from urllib.request import Request
+from urllib.response import addinfourl
 
 import pytest
 
 from box_agent.assets import project_fonts
+
+
+@pytest.fixture(autouse=True)
+def clean_font_environment(monkeypatch):
+    for key in (
+        "RACCOON_RESOURCE_MODE", "RACCOON_RESOURCE_BASE_URL",
+        "RACCOON_PRIVATE_DEPLOYMENT", "RACCOON_RUNTIME_CDN_BASE_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 def _project_font(project: Path, name: str = "NotoSansSC.ttf", directory: str = "fonts") -> Path:
@@ -112,7 +125,14 @@ def test_catalog_downloads_only_requested_face_and_reuses_cache(tmp_path, catalo
     assert not (tmp_path / "fonts").exists()
 
 
-def test_toc_catalog_downloads_the_requested_weight_without_a_bundled_copy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_base", [
+    None, "", "https://sta-volc.xiaohuanxiong.com/office-agent/",
+    "https://sta-volc.xiaohuanxiong.com:443/office-agent",
+    "https://STA-VOLC.xiaohuanxiong.com/office-agent/",
+])
+def test_toc_catalog_downloads_the_requested_weight_without_a_bundled_copy(tmp_path, monkeypatch, legacy_base):
+    if legacy_base is not None:
+        monkeypatch.setenv("RACCOON_RUNTIME_CDN_BASE_URL", legacy_base)
     fonts = project_fonts.bundled_font_dir()
     data = (fonts / "BarlowCondensed-SemiBold.ttf").read_bytes()
     runtime = tmp_path / "runtime"
@@ -130,9 +150,219 @@ def test_toc_catalog_downloads_the_requested_weight_without_a_bundled_copy(tmp_p
     path = project_fonts.font_path(tmp_path, family="Barlow Condensed", weight=600, portable=True, exact=True)
     assert path and path.is_relative_to(tmp_path / "home/cache/fonts")
     assert path.read_bytes() == data
+    monkeypatch.delenv("RACCOON_RUNTIME_CDN_BASE_URL", raising=False)
     assert project_fonts.font_path(tmp_path, family="Barlow Condensed", weight=600, exact=True) == path
-    assert len(calls) == 1
-    assert calls[0].endswith("/BarlowCondensed-SemiBold.ttf")
+    assert calls == [
+        "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/"
+        "presentation-r2/BarlowCondensed-SemiBold.ttf"
+    ]
+
+
+@pytest.mark.parametrize("base,private", [
+    ("https://STA-VOLC.xiaohuanxiong.com:443/office-agent/", True),
+    ("http://sta-volc.xiaohuanxiong.com/office-agent", False),
+    ("https://sta-volc.xiaohuanxiong.com:8443/office-agent", False),
+    ("https://sta-volc.xiaohuanxiong.com:bad/office-agent", False),
+    ("https://sta-volc.xiaohuanxiong.com/other", False),
+    ("https://sta-volc.xiaohuanxiong.com/office-agent?x=1", False),
+])
+def test_legacy_base_does_not_enable_public_fallback(base, private, monkeypatch):
+    monkeypatch.setenv("RACCOON_RUNTIME_CDN_BASE_URL", base)
+    if private:
+        monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setattr(project_fonts, "urlopen", lambda *a, **kw: pytest.fail("public fallback"))
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *a, **kw: pytest.fail("network"))
+    assert project_fonts.catalog_font_path("LXGW WenKai") is None
+
+
+def test_public_base_override_preserves_prefix_and_legacy_public_cache(tmp_path, catalog, monkeypatch):
+    runtime, _, data = catalog
+    relative = "agent-resources/fonts/presentation-r1/ArsenalSC.ttf"
+    original = "https://sta-volc.xiaohuanxiong.com/office-agent/" + relative
+    calls = []
+
+    def fetch(address, *, timeout):
+        calls.append(address)
+        return _response(data)
+
+    monkeypatch.setattr(project_fonts, "urlopen", fetch)
+    for key, value in [("url", original), ("path", relative)]:
+        face = {key: value, "sha256": hashlib.sha256(data).hexdigest()}
+        (runtime / "catalog.json").write_text(json.dumps({"fonts": {"Arsenal SC": face}}))
+        assert project_fonts.font_path(tmp_path, family="Arsenal SC", exact=True)
+    monkeypatch.setenv("RACCOON_RESOURCE_MODE", "default")
+    for base in ("https://STA-VOLC.xiaohuanxiong.com/office-agent/",
+                 "https://sta-volc.xiaohuanxiong.com:443/office-agent"):
+        monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", base)
+        assert project_fonts.font_path(tmp_path, family="Arsenal SC", exact=True)
+        assert calls == [original]
+    monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", "https://cdn.example/custom/")
+    assert project_fonts.font_path(tmp_path, family="Arsenal SC", exact=True)
+    assert calls == [original, "https://cdn.example/custom/" + relative]
+
+
+@pytest.mark.parametrize("mode", ["configured-only", "legacy-private", "legacy-base", "conflicting-default"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_private_font_uses_only_deployment_origin(tmp_path, catalog, monkeypatch, mode, legacy):
+    runtime, _, data = catalog
+    relative = "agent-resources/fonts/presentation-r1/ArsenalSC.ttf"
+    face = {"license": "OFL-1.1", "sha256": hashlib.sha256(data).hexdigest()}
+    if legacy:
+        face["url"] = "https://sta-volc.xiaohuanxiong.com/office-agent/" + relative
+    else:
+        face["path"] = relative
+    (runtime / "catalog.json").write_text(json.dumps({"fonts": {"Arsenal SC": face}}))
+    base_key = "RACCOON_RUNTIME_CDN_BASE_URL"
+    if mode == "configured-only":
+        base_key = "RACCOON_RESOURCE_BASE_URL"
+        monkeypatch.setenv("RACCOON_RESOURCE_MODE", mode)
+        monkeypatch.setenv("RACCOON_RUNTIME_CDN_BASE_URL", "https://unused.example")
+    elif mode in ("legacy-private", "conflicting-default"):
+        monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+        if mode == "conflicting-default":
+            monkeypatch.setenv("RACCOON_RESOURCE_MODE", "default")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(project_fonts, "urlopen", lambda *a, **kw: pytest.fail("public fallback"))
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append(self.path)
+            if self.path == "/file":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(data)
+            elif self.path.startswith("/missing/"):
+                self.send_error(404)
+            else:
+                self.send_response(302)
+                target = "/file"
+                if self.path.startswith("/redirect/"):
+                    target = f"http://localhost:{self.server.server_port}/file"
+                self.send_header("Location", target)
+                self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            monkeypatch.setenv(base_key, base + "/tenant/office-agent/")
+            font = project_fonts.catalog_font_path("Arsenal SC", portable=True)
+            assert font and font.read_bytes() == data
+            assert project_fonts.font_path(tmp_path, family="Arsenal SC", exact=True) == font
+            assert calls == ["/tenant/office-agent/" + relative, "/file"]
+            for prefix in ("/redirect", "/missing"):
+                monkeypatch.setenv(base_key, base + prefix + "/agent-resources/")
+                assert project_fonts.font_path(tmp_path, family="Arsenal SC") == runtime / "NotoSansSC.ttf"
+            assert calls[2:] == ["/redirect/" + relative, "/missing/" + relative]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("scheme,port", [("http", 80), ("https", 443)])
+def test_font_redirect_normalizes_default_ports(scheme, port):
+    origin = f"{scheme}://assets.example"
+    explicit = f"{origin}:{port}"
+    redirect = project_fonts._SameOriginFontRedirect().redirect_request
+    for source, target in ((origin, explicit), (explicit, origin)):
+        request = redirect(Request(source + "/a"), None, 302, "", {}, target + "/b")
+        assert request.full_url == target + "/b"
+    for target in (f"{scheme}://user@assets.example", origin + ":bad", origin + ":0", origin + ":8443"):
+        with pytest.raises(ValueError):
+            redirect(Request(origin + "/a"), None, 302, "", {}, target + "/b")
+
+
+@pytest.mark.parametrize("failure", ["public redirect", "port change", "timeout"])
+def test_private_https_never_falls_back(catalog, monkeypatch, failure):
+    monkeypatch.setenv("RACCOON_RESOURCE_MODE", "configured-only")
+    monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", "https://assets.internal:8443/site/")
+    runtime, _, _ = catalog
+    path = "agent-resources/fonts/r1/Arsenal.ttf"
+    (runtime / "catalog.json").write_text(json.dumps({"fonts": {"Arsenal SC": {"path": path}}}))
+    calls = []
+
+    def fetch(handler, request):
+        calls.append(request.full_url)
+        if len(calls) > 1:
+            pytest.fail("unauthorized second request")
+        if failure == "timeout":
+            raise TimeoutError
+        host = "assets.internal" if failure == "port change" else "sta-volc.xiaohuanxiong.com"
+        headers = {"location": f"https://{host}/office-agent/{path}"}
+        response = addinfourl(io.BytesIO(), headers, request.full_url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setattr("urllib.request.HTTPSHandler.https_open", fetch)
+    assert project_fonts.catalog_font_path("Arsenal SC") is None
+    assert calls == ["https://assets.internal:8443/site/" + path]
+
+
+def test_private_conflict_cannot_reenable_public_fonts(catalog, monkeypatch):
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_RESOURCE_MODE", "default")
+    monkeypatch.setattr(project_fonts, "urlopen", lambda *a, **kw: pytest.fail("public fallback"))
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *a, **kw: pytest.fail("network"))
+    runtime, _, _ = catalog
+    assert project_fonts.catalog_font_path("Arsenal SC") is None  # External legacy URL.
+    (runtime / "catalog.json").write_text(json.dumps({
+        "fonts": {"Arsenal SC": {"path": "agent-resources/fonts/r1/Arsenal.ttf"}}
+    }))
+    assert project_fonts.catalog_font_path("Arsenal SC") is None
+    monkeypatch.setenv("RACCOON_RUNTIME_CDN_BASE_URL", "https://old.example/office-agent")
+    for base in ("", "https://STA-VOLC.xiaohuanxiong.com:443/office-agent/"):
+        monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", base)
+        assert project_fonts.catalog_font_path("Arsenal SC") is None
+    monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", "https://private.example/office-agent")
+    monkeypatch.setenv("RACCOON_RESOURCE_MODE", "offline")
+    assert project_fonts.catalog_font_path("Arsenal SC") is None
+
+
+def test_private_missing_base_and_unrecognized_urls_stay_offline(tmp_path, catalog, monkeypatch):
+    runtime, _, _ = catalog
+    monkeypatch.setenv("RACCOON_RESOURCE_MODE", "configured-only")
+    monkeypatch.setattr(project_fonts, "urlopen", lambda *a, **kw: pytest.fail("public fallback"))
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *a, **kw: pytest.fail("network"))
+    config = runtime / "catalog.json"
+    private = "https://private.example/office-agent"
+    monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", private)
+    assert project_fonts.catalog_font_path("Arsenal SC") is None  # Unrelated legacy host.
+    for path in ("//public.example/font.ttf", "agent-resources/fonts/../file", "agent-resources/fonts/%2e%2e/file"):
+        config.write_text(json.dumps({"fonts": {"Arsenal SC": {"path": path}}}))
+        assert project_fonts.catalog_font_path("Arsenal SC") is None
+    config.write_text(json.dumps({"fonts": {"Arsenal SC": {"path": "agent-resources/fonts/r1/a.ttf"}}}))
+    monkeypatch.delenv("RACCOON_RESOURCE_BASE_URL")
+    assert project_fonts.catalog_font_path("Arsenal SC") is None
+    for bad in ("", "file:///tmp", "https://user@host", "https://host:bad", private + "?q=x", private + "#id"):
+        monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", bad)
+        assert project_fonts.font_path(tmp_path, family="Arsenal SC", exact=True) is None
+        assert project_fonts.font_path(tmp_path, family="Arsenal SC") == runtime / "NotoSansSC.ttf"
+    monkeypatch.setenv("RACCOON_RESOURCE_MODE", "default")
+    monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", "http://plain.example/office-agent")
+    assert project_fonts.catalog_font_path("Arsenal SC") is None
+    assert not (tmp_path / "home/cache/fonts").exists()
+
+
+@pytest.mark.parametrize("mode", ["offline", "", "unknown", "configured-only", None])
+def test_unavailable_resource_policy_never_uses_a_public_default(tmp_path, catalog, monkeypatch, mode):
+    runtime, _, _ = catalog
+    monkeypatch.setattr(project_fonts, "urlopen", lambda *a, **kw: pytest.fail("public fallback"))
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *a, **kw: pytest.fail("network"))
+    if mode is None:
+        monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")  # Older signed-out host.
+    else:
+        monkeypatch.setenv("RACCOON_RESOURCE_MODE", mode)
+        monkeypatch.setenv("RACCOON_RUNTIME_CDN_BASE_URL", "https://unused.example")
+        if mode != "configured-only":
+            monkeypatch.setenv("RACCOON_RESOURCE_BASE_URL", "https://assets.example")
+    (runtime / "catalog.json").write_text(json.dumps({
+        "fonts": {"Arsenal SC": {"path": "agent-resources/fonts/r1/Arsenal.ttf"}}
+    }))
+    assert project_fonts.font_path(tmp_path, family="Arsenal SC", exact=True) is None
+    assert project_fonts.font_path(tmp_path, family="Arsenal SC") == runtime / "NotoSansSC.ttf"
+    assert project_fonts.font_path(tmp_path, family="Noto Sans SC", exact=True) == runtime / "NotoSansSC.ttf"
 
 
 def test_catalog_alias_tries_project_and_runtime_before_downloading(tmp_path, catalog, monkeypatch):
