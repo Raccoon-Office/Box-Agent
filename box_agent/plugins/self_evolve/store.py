@@ -1,4 +1,4 @@
-"""Recovery journal and identifier-only lineage, never a memory authority."""
+"""Recovery journal for background learning and corrections."""
 
 from __future__ import annotations
 
@@ -10,7 +10,16 @@ from contextlib import asynccontextmanager, contextmanager
 from copy import copy
 from pathlib import Path
 
-from .models import EvidenceRejected, canonical, digest
+from .models import canonical
+
+
+def lock_file(fd: int, *, blocking: bool) -> None:
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
 
 
 class ExperienceStore:
@@ -24,18 +33,6 @@ class ExperienceStore:
                     qa_id TEXT PRIMARY KEY, locator TEXT NOT NULL, state TEXT NOT NULL,
                     snapshot TEXT, progress TEXT NOT NULL DEFAULT '{}', error TEXT, attempts INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS sources (path TEXT PRIMARY KEY, cursor TEXT);
-                CREATE TABLE IF NOT EXISTS links (
-                    owner_type TEXT, owner_id TEXT, dep_type TEXT, dep_id TEXT,
-                    PRIMARY KEY(owner_type,owner_id,dep_type,dep_id));
-                CREATE TABLE IF NOT EXISTS merges (
-                    old_id TEXT, keeper_id TEXT, op_id TEXT, confirmed INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY(old_id,keeper_id,op_id));
-                CREATE TABLE IF NOT EXISTS copies (
-                    source_id TEXT, copy_id TEXT, PRIMARY KEY(source_id,copy_id));
-                CREATE TABLE IF NOT EXISTS barriers (
-                    kind TEXT, id TEXT, PRIMARY KEY(kind,id));
-                CREATE TABLE IF NOT EXISTS forgetting (
-                    intent_id TEXT PRIMARY KEY, progress TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
             row = db.execute("SELECT value FROM meta WHERE key='scope'").fetchone()
@@ -69,12 +66,7 @@ class ExperienceStore:
         try:
             while True:
                 try:
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_file(fd, blocking=False)
                     break
                 except (BlockingIOError, PermissionError):
                     await asyncio.sleep(0.05)
@@ -110,7 +102,7 @@ class ExperienceStore:
             # Unknown or unavailable routes stay queued without blocking others.
             row = db.execute("""
                 SELECT qa_id FROM jobs WHERE state = 'committing'
-                    OR (state NOT IN ('completed','redacted','failed')
+                    OR (state IN ('pending','extracting')
                         AND json_extract(locator, '$.learning_route') = ?)
                 ORDER BY state = 'committing' DESC, rowid LIMIT 1
             """, (route,)).fetchone()
@@ -152,151 +144,13 @@ class ExperienceStore:
         else:
             self.checkpoint(job['qa_id'], **updates)
 
-    def link(self, kind: str, identifier: str, deps: list[tuple[str, str]]) -> None:
+    def invalidated_fact_ids(self) -> set[str]:
+        """A correction takes effect as soon as it is journaled, even before JSON saves finish."""
         with self.db() as db:
-            db.executemany("INSERT OR IGNORE INTO links VALUES (?,?,?,?)",
-                           [(kind, identifier, k, i) for k, i in deps])
-
-    def index_fact(self, fact: dict) -> None:
-        self.link('fact', fact['fact_id'], [('qa', fact['source_qa_id'])])
-        for replacement in fact.get('replacement_fact_ids', []):
-            self.link('fact', replacement, [('correction', fact['fact_id'])])
-
-    def index_observation(self, row: dict) -> None:
-        oid = row['observation_id']
-        self.link('observation', oid, [('fact', f) for f in row['fact_ids']])
-        if row.get('superseded_by'):
-            with self.db() as db:
-                db.execute("INSERT OR IGNORE INTO merges VALUES (?,?,?,1)",
-                           (oid, row['superseded_by'], 'observed:' + str(row['revision'])))
-
-    def register_copy(self, source_id: str, copy_id: str):
-        """Register a known semantic copy; do not infer copies from shared Facts."""
-        with self.db() as db:
-            db.execute('INSERT OR IGNORE INTO copies VALUES (?,?)', (source_id, copy_id))
-
-    def barriers(self) -> set[tuple[str, str]]:
-        with self.db() as db:
-            return {tuple(r) for r in db.execute("SELECT kind,id FROM barriers")}
-
-    def add_barriers(self, pairs) -> None:
-        with self.db() as db:
-            db.executemany("INSERT OR IGNORE INTO barriers VALUES (?,?)", list(pairs))
-
-    def blocked(self, kind: str, identifier: str) -> bool:
-        with self.db() as db:
-            return db.execute("SELECT 1 FROM barriers WHERE kind=? AND id=?", (kind, identifier)).fetchone() is not None
-
-    def pending_forget(self) -> bool:
-        return any(not r.get('derived_cleaned') for r in self.forget_intents())
-
-    def fact_usable(self, fact: dict) -> bool:
-        return fact['status'] == 'active' and not any(
-            self.blocked(kind, fact['fact_id']) for kind in ('fact', 'evidence')
-        )
-
-    @staticmethod
-    def observation_barrier(row: dict, blocked) -> str | None:
-        if blocked('observation', row['observation_id']):
-            return 'forgotten_observation'
-        if any(blocked(kind, fid) for fid in row['fact_ids'] for kind in ('fact', 'evidence')):
-            return 'forgotten_evidence'
-        return None
-
-    def check_publish(self, facts=(), observations=()) -> None:
-        if self.pending_forget():
-            raise EvidenceRejected('forget_barrier_pending')
-        for row in facts:
-            if (self.blocked('qa', row['source_qa_id']) or self.blocked('fact', row['fact_id'])
-                    or self.blocked('evidence', row['fact_id'])):
-                raise EvidenceRejected('forgotten_source')
-        for row in observations:
-            reason = self.observation_barrier(row, self.blocked)
-            if reason:
-                raise EvidenceRejected(reason)
-
-    def begin_forget(self, targets: list[dict], *, identity: str, coverage_confirmed=False) -> str:
-        intent_id = 'forget-' + digest(self.scope.key, identity, targets)
-        # This durable intent is the cross-process barrier BEFORE acquiring the
-        # long-lived user lock or doing any remote I/O.
-        value = {'intent_id': intent_id, 'status': 'pending', 'targets': targets,
-                 'deleted': [], 'sources': [],
-                 'coverage_confirmed': coverage_confirmed,
-                 'local': 'pending', 'anti_relearn': 'blocked', 'backups': 'externally_managed'}
-        with self.db() as db:
-            db.execute("INSERT OR IGNORE INTO forgetting VALUES (?,?)", (intent_id, canonical(value)))
-            db.executemany("INSERT OR IGNORE INTO barriers VALUES (?,?)",
-                           [(t['record_type'], t['record_id']) for t in targets])
-        return intent_id
-
-    def forget_intents(self) -> list[dict]:
-        with self.db() as db:
-            return [json.loads(r[0]) for r in db.execute("SELECT progress FROM forgetting ORDER BY rowid")]
-
-    def save_forget(self, progress: dict) -> None:
-        with self.db() as db:
-            db.execute("UPDATE forgetting SET progress=? WHERE intent_id=?",
-                       (canonical(progress), progress['intent_id']))
-
-    def expand(self, targets: list[dict]) -> list[dict]:
-        pairs = {(t['record_type'], t['record_id']) for t in targets}
-        with self.db() as db:
-            links = [tuple(r) for r in db.execute('SELECT * FROM links')]
-            edges = [tuple(r) for r in db.execute('SELECT old_id,keeper_id FROM merges')]
-            edges.extend(tuple(r) for r in db.execute('SELECT source_id,copy_id FROM copies'))
-        while True:
-            before = len(pairs)
-            for owner, oid, dep, did in links:
-                if (dep, did) in pairs and dep == 'fact' and owner in {'fact', 'observation'}:
-                    pairs.add((owner, oid))
-                if dep == 'correction' and (('fact', did) in pairs or ('fact', oid) in pairs):
-                    pairs.update({('fact', did), ('fact', oid)})
-            for old, keeper in edges:
-                if ('observation', old) in pairs or ('observation', keeper) in pairs:
-                    pairs.update({('observation', old), ('observation', keeper)})
-            if len(pairs) == before:
-                break
-        return [{'record_type': k, 'record_id': i} for k, i in sorted(pairs)]
-
-    def scrub(self, targets: list[dict], *, requested: list[dict], retained: set[str]) -> list[str]:
-        """Purge derived bodies; retain unrelated same-QA Facts."""
-        pairs = {(t['record_type'], t['record_id']) for t in targets}
-        # Only an explicit observation request follows its lineage back to
-        # source facts. Withdrawing a fact must not follow sibling evidence
-        # of a dependent observation into a different conversation.
-        observations = [t for t in requested if t['record_type'] == 'observation']
-        facts = {identifier for kind, identifier in pairs if kind == 'fact'}
-        evidence, qas = facts.copy(), set()
-        sources = self.expand(observations) if observations else []
-        with self.db() as db:
-            for source in sources:
-                evidence.update(r[0] for r in db.execute(
-                    "SELECT dep_id FROM links WHERE owner_type='observation' AND owner_id=? AND dep_type='fact'",
-                    (source['record_id'],)))
-            for fid in evidence:
-                qas.update(r[0] for r in db.execute(
-                    "SELECT dep_id FROM links WHERE owner_type='fact' AND owner_id=? AND dep_type='qa'", (fid,)))
-            # Keep blocking replay of the original QA separately from reuse
-            # of facts that support other, surviving observations.
-            blocked = facts | (evidence - retained)
-            db.executemany('INSERT OR IGNORE INTO barriers VALUES (?,?)',
-                           [('evidence', f) for f in blocked] + [('qa', q) for q in qas] + list(pairs))
-            # No second raw transcript is stored here. Snapshots/proposals that
-            # mixed an affected source are removed in full; unrelated authoritative
-            # Facts remain in their JSON file. Tombstones stop re-extracting this old source.
-            for row in db.execute('SELECT qa_id,snapshot,progress FROM jobs').fetchall():
-                serialized = (row['snapshot'] or '') + row['progress']
-                if row['qa_id'] in qas or any(i in serialized for _, i in pairs | {('fact', f) for f in evidence}):
-                    db.execute("UPDATE jobs SET snapshot=NULL,progress='{}',state='redacted',error=NULL WHERE qa_id=?", (row['qa_id'],))
-            for row in db.execute('SELECT key,value FROM meta').fetchall():
-                if row['key'] == 'scope':
-                    continue
-                if any(i in row['value'] for _, i in pairs | {('fact', f) for f in evidence} | {('qa', q) for q in qas}):
-                    db.execute('UPDATE meta SET value=? WHERE key=?',
-                               (canonical({'status': 'redacted'}), row['key']))
-        with self.db() as db:
-            db.execute('VACUUM')
-        return sorted(qas)
+            return {row[0] for row in db.execute("""
+                SELECT fact.value FROM meta AS m, json_each(m.value, '$.fact_ids') AS fact
+                WHERE m.key GLOB 'invalidation:*'
+            """)}
 
     def workflow(self, key: str):
         with self.db() as db:

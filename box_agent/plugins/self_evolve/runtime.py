@@ -22,7 +22,6 @@ from .extractor import FactExtractor, UtilityModel
 from .log_reader import InvalidSource, LogReader
 from .models import PROMPT_VERSION, EvidenceRejected, Scope, digest
 from .qa_context import error_windows
-from .records import LocalRecords
 from .skill_documents import SkillDocuments, bind_documents
 from .store import ExperienceStore
 
@@ -153,7 +152,7 @@ class ExperienceRuntime:
             except (OSError, sqlite3.Error, ValueError) as error:
                 self.diagnose("storage", error)
                 return False
-            self.records = LocalRecords(self.directory / "records")
+            self.records = self.documents.records
         if llm is not None:
             self.model = UtilityModel(llm, self.config)
         return True
@@ -205,7 +204,7 @@ class ExperienceRuntime:
         if self.store is None:
             return 0
         try:
-            return await LearningQueue(self).sync_skills()
+            return await LearningQueue(self).sync_skills(live=True)
         finally:
             if self.skill_loader is not None:
                 await self.skill_loader.refresh()
@@ -225,7 +224,7 @@ class ExperienceRuntime:
             raise EvidenceRejected("learning_unavailable")
         async with self.store.user_lock():
             source = await run_session_io(self.store.job, source_qa_id)
-            if not source or await run_session_io(self.store.blocked, "qa", source_qa_id):
+            if not source or source["state"] == "redacted":
                 raise EvidenceRejected("correction_source_unavailable")
             worker = self._worker
             if (not self.learning or not worker.matches(self.model.llm) or worker.queue.model is None
@@ -234,24 +233,25 @@ class ExperienceRuntime:
             key = "reextract:" + digest(source_qa_id, identity)
             job = self.store.workflow(key) or {"qa_id": source_qa_id, "workflow_key": key,
                                                "snapshot": None, "progress": {}}
-            if job.get("state") == "completed":
+            if job.get("state") != "completed":
+                turn = await run_session_io(self.reader.read_job, source["locator"])
+                facts = await worker.queue.extract_windows(job, turn, identity=identity)
+                groups = {}
+                for fact in facts:
+                    owner = fact_owner(fact)
+                    groups.setdefault(owner.name if owner else None, []).append(fact)
                 saved = []
-                for entry in job["progress"]["saved"]:
-                    doc = await run_session_io(self.records.load, entry["skill"])
-                    saved.extend(doc["facts"][fid] for fid in entry["fact_ids"])
-                return saved
-            turn = await run_session_io(self.reader.read_job, source["locator"])
-            facts = await worker.queue.extract_windows(job, turn, identity=identity)
-            groups = {}
-            for fact in facts:
-                owner = fact_owner(fact)
-                groups.setdefault(owner.name if owner else None, []).append(fact)
-            for skill, group in groups.items():
-                await run_session_io(self.records.commit, skill, group, [], self.store)
-            saved = [{"skill": name, "fact_ids": [f["fact_id"] for f in group]} for name, group in groups.items()]
-            await run_session_io(self.store.checkpoint_learning, job, state="completed", snapshot=None,
-                                 progress={"saved": saved})
-            return [{**fact, "status": "active"} for fact in facts]
+                for skill, group in groups.items():
+                    await run_session_io(self.records.commit, skill, group, [], self.store)
+                    saved.append({"skill": skill, "fact_ids": [f["fact_id"] for f in group]})
+                await run_session_io(self.store.checkpoint_learning, job, state="completed", snapshot=None,
+                                     progress={"saved": saved})
+            # An upgrade may have cleared these facts while the model was running.
+            result = []
+            for entry in job["progress"]["saved"]:
+                doc = await run_session_io(self.records.load, entry["skill"])
+                result.extend(doc["facts"][fid] for fid in entry["fact_ids"] if fid in doc["facts"])
+            return result
 
     async def _management(self):
         from .lifecycle import MemoryLifecycle
@@ -273,11 +273,6 @@ class ExperienceRuntime:
 
     async def correct_fact(self, fact_id, *, replacement_fact_ids=(), reason, identity):
         return await self.invalidate([fact_id], reason, identity=identity, replacement_fact_ids=replacement_fact_ids)
-
-    async def forget(self, targets, *, identity, coverage_confirmed=False, source_cleanup=None):
-        lifecycle = await self._management()
-        return await lifecycle.forget(targets, identity=identity, coverage_confirmed=coverage_confirmed,
-                                      source_cleanup=source_cleanup)
 
     async def drain(self) -> None:
         """Explicit barrier for callers that need completed records."""
@@ -325,9 +320,9 @@ class LearningQueue:
         except Exception as error:
             self.diagnose("skill_sync", error)
 
-    async def sync_skills(self, skills: set[str] | None = None) -> int:
+    async def sync_skills(self, skills: set[str] | None = None, *, live=False) -> int:
         async with self.store.user_lock("publication"):
-            changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store, skills)
+            changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store, skills, live)
         if changed:
             self.emit("self_evolve.skills_updated", files=changed)
         return changed
@@ -348,8 +343,6 @@ class LearningQueue:
         await lifecycle.recover()
         while True:
             async with self.store.user_lock():
-                if await run_session_io(self.store.pending_forget):
-                    return
                 job = await run_session_io(self.store.next_job, self.route)
                 if job is None:
                     return
@@ -365,9 +358,6 @@ class LearningQueue:
 
     async def _learn_job(self, job) -> dict | None:
         qa = job["qa_id"]
-        if await run_session_io(self.store.blocked, "qa", qa):
-            await run_session_io(self.store.checkpoint, qa, state="redacted", snapshot=None, progress={})
-            return
         try:
             if job["state"] == "committing":
                 # Decisions are already durable. Resume only local writes,
@@ -387,9 +377,6 @@ class LearningQueue:
                                  progress=summary, snapshot=None, error=None)
             return summary
         except Exception as error:
-            if getattr(error, "code", None) == "forget_barrier_pending":
-                await run_session_io(self.store.checkpoint, qa, state="pending", error=error.code)
-                return
             if isinstance(error, (OSError, sqlite3.Error)) and "commits" in job["progress"]:
                 # A rename may already have succeeded. Keep the prepared transaction
                 # at the head until storage is available on a later wake or restart.

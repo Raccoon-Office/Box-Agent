@@ -226,20 +226,31 @@ async def test_restart_after_atomic_replace_keeps_all_revisions_without_relearni
     assert all(len(h) == 1 for doc in reopened[0].documents() for h in doc["observations"].values())
 
 
-async def test_two_body_versions_share_one_json_and_consolidate_independently(memory):
+async def test_mixed_batch_only_learns_the_current_skill_version(memory):
     rows = [fact("v1"), fact("v2", version="2" * 64)]
+    records, _ = memory
+    with records.locked(records.path("sheets")):
+        records.select_version(records.load("sheets"), "2" * 64, set())
     provider = Provider()
     await consolidate(memory, rows, provider)
-    assert len(list(memory[0].documents())) == 1
-    assert all(p["related_observations"] == [] for p in provider.requests)
-    assert len(memory[0].load("sheets")["observations"]) == 2
+    payload, = provider.requests
+    assert [f["content"] for f in payload["new_facts"]] == ["v2"]
+    doc, = records.documents()
+    assert set(doc["facts"]) == {"v2"} and len(doc["observations"]) == 1
 
 
-async def test_withdrawn_evidence_is_left_out_of_a_retried_batch(memory):
+async def test_pending_correction_is_left_out_of_a_retried_batch(memory, monkeypatch):
     records, store = memory
     old = fact("old")
     seed(memory, old, observation("previous", [old]))
-    store.add_barriers([("evidence", old["fact_id"])])
+    lifecycle = MemoryLifecycle(SimpleNamespace(records=records, store=store, sync_skills=AsyncMock()))
+    with monkeypatch.context() as patch:
+        def interrupt(doc):
+            raise OSError("interrupted correction")
+
+        patch.setattr(records, "save", interrupt)
+        with pytest.raises(OSError, match="interrupted correction"):
+            await lifecycle.invalidate(["old"], "wrong evidence", identity="correction")
     provider = Provider()
     saved, = await consolidate(memory, [old, fact("new")], provider)
     assert [f["content"] for f in provider.requests[0]["new_facts"]] == ["new"]
@@ -249,10 +260,15 @@ async def test_withdrawn_evidence_is_left_out_of_a_retried_batch(memory):
     assert doc["facts"]["old"]["status"] == "active"
     history = doc["observations"][saved["observation_id"]]
     assert history[-1]["fact_ids"] == ["new"]
+    await lifecycle.recover()
+    doc = records.load("sheets")
+    assert doc["facts"]["old"]["status"] == "invalidated"
+    assert doc["observations"]["previous"][-1]["status"] == "pending_review"
+    assert doc["observations"][saved["observation_id"]] == history
 
 
-@pytest.mark.parametrize("target", ["fact", "observation"])
-async def test_merge_retains_history_and_forgetting_either_source_removes_the_combined_advice(memory, target):
+@pytest.mark.parametrize("target", ["source-a", "source-b"])
+async def test_merge_retains_history_when_either_source_is_corrected(memory, target):
     records, store = memory
     for oid in ("a", "b", "untouched"):
         prior = fact("source-" + oid, qa="earlier")
@@ -268,14 +284,16 @@ async def test_merge_retains_history_and_forgetting_either_source_removes_the_co
     assert histories["b"][-1]["superseded_by"] == "a"
     assert histories["b"][-1]["status"] == "disabled"
     lifecycle = MemoryLifecycle(SimpleNamespace(records=records, store=store, sync_skills=AsyncMock()))
-    result = await lifecycle.forget(
-        [{"record_type": target, "record_id": "source-b" if target == "fact" else "b"}],
-        identity="remove", coverage_confirmed=True, source_cleanup=lambda _: {"earlier": True, "qa": True})
+    result = await lifecycle.invalidate([target], "source corrected", identity="review")
     assert result["status"] == "completed"
     doc = records.load("sheets")
-    assert set(doc["observations"]) == {"untouched"}
-    assert "combined advice" not in json.dumps(doc)
-    assert [r["content"] for r in ranked_observations(doc, fact_owner(fact("fresh")), store.barriers())] == ["untouched"]
+    assert doc["facts"][target]["status"] == "invalidated"
+    assert doc["observations"]["a"][:-1] == histories["a"]
+    assert doc["observations"]["a"][-1]["status"] == "pending_review"
+    assert doc["observations"]["b"] == histories["b"]
+    assert doc["observations"]["untouched"] == histories["untouched"]
+    ranked = ranked_observations(doc, fact_owner(fact("fresh")), store.invalidated_fact_ids())
+    assert [r["content"] for r in ranked] == ["untouched"]
 
 
 @pytest.mark.parametrize("retired", [{}, {"O2": "O2"}, {"O2": "O3"}, {"O3": "O1"},

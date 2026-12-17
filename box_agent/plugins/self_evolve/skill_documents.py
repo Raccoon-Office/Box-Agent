@@ -19,7 +19,7 @@ from box_agent.tools.skill_catalog_tool import ListSkillsTool
 from box_agent.tools.skill_tool import GetSkillTool
 
 from .attribution import SkillVersion
-from .records import atomic_write, file_key, ranked_observations
+from .records import LocalRecords, atomic_write, file_key, ranked_observations
 
 BEGIN = "<!-- box-agent:self-evolve:begin -->"
 END = "<!-- box-agent:self-evolve:end -->"
@@ -91,70 +91,82 @@ def _published_experience(body: str) -> str:
 class SkillDocuments:
     def __init__(self, root: Path):
         self.root = root
+        self.records = LocalRecords(root.parent / "records")
 
     def path(self, skill, version: str) -> Path:
         origin = sha256(str(skill.skill_path.absolute()).encode()).hexdigest()
         return self.root / file_key(skill.name) / origin / version / "SKILL.md"
 
-    def sync(self, loader, records, store, skills: set[str] | None = None) -> int:
-        """Publish changed Skills after a QA, or reconcile all copies on a lifecycle sweep."""
-        if skills is None:
-            paths = {p.stem: p for p in records.paths() if p.parent.name == "skills"}
-            copies = {}
-            for path in self.root.glob("*/*/*/SKILL.md"):
-                copies.setdefault(path.parents[2].name, set()).add(path)
-        else:
-            paths = {file_key(name): records.path(name) for name in skills}
-            copies = {key: set((self.root / key).glob("*/*/SKILL.md")) for key in paths}
-        if not paths and not copies:
-            return 0
-        # Discovery and validation belong to the native loader. A detached
-        # publication task must never walk or reopen the plugin installation.
-        barriers = store.barriers()
+    def _copies(self, key: str) -> set[Path]:
+        folder = self.root / key
+        if folder.is_symlink():
+            return set()
+        # Only the generated origin/version pair belongs to this publisher.
+        return {p for p in folder.glob("*/*/SKILL.md")
+                if all(re.fullmatch(r"[0-9a-f]{64}", d.name) and not d.is_symlink()
+                       for d in (p.parent, p.parent.parent))}
+
+    def select_version(self, skill, version, *, learn):
+        key = file_key(skill.name)
+        path = self.records.path(skill.name)
+        if not learn and not (self.root / key).is_dir() and not path.is_file():
+            return
+        copies = self._copies(key)
+        if copies and all(p.parent.name == version for p in copies):
+            return
+        with self.records.locked(path):
+            self.records.select_version(self.records.load(skill.name), version, self._copies(key))
+
+    def sync(self, loader, records, store, skills: set[str] | None = None, live=True) -> int:
+        """Publish only the current method. A detached worker cannot select an older version."""
+        paths = (records.paths() if skills is None else [records.path(name) for name in sorted(skills)])
+        invalidated = store.invalidated_fact_ids()
         changed = 0
         first_error = None
-        for key in sorted(paths.keys() | copies.keys()):
+        for path in paths:
+            if path.parent.name != "skills":
+                continue
             try:
-                doc = json.loads(paths[key].read_bytes()) if key in paths else None
-                changed += self._sync_skill(loader, doc, copies.get(key, set()), barriers)
+                with records.locked(path):
+                    doc = json.loads(path.read_bytes())
+                    copies = self._copies(path.stem)
+                    changed += self._sync_skill(loader, doc, copies, invalidated, live)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-                # A failed Skill retains its last publication. Other documents
-                # can still advance; lifecycle callers must see an incomplete sweep.
                 if first_error is None:
                     first_error = error
         if first_error is not None:
             raise first_error
         return changed
 
-    def _sync_skill(self, loader, doc, copies, barriers):
-        name = doc["skill"] if doc is not None else None
-        origin = loader.get_skill(name) if name and loader is not None else None
-        versions = {}
-
-        def publish(path, head, body, version):
-            if version not in versions:
-                versions[version] = ranked_observations(doc, SkillVersion(name, version), barriers) if doc else []
-            rows = versions[version]
+    def _sync_skill(self, loader, doc, copies, invalidated, live):
+        origin = loader.get_skill(doc["skill"]) if loader else None
+        current = None
+        if origin and not origin.broken and origin.skill_path and origin._source_markdown:
+            source = source_parts(origin._source_markdown)
+            revision = body_revision(source[1])
+            if live or not doc.get("base_revision"):
+                self.records.select_version(doc, revision, copies)
+            if doc.get("base_revision") == revision:
+                current = self.path(origin, revision)
+                copies.add(current)
+        version = doc.get("base_revision")
+        if not version:
+            return 0
+        rows = ranked_observations(doc, SkillVersion(doc["skill"], version), invalidated)
+        changed = 0
+        for path in copies:
+            if path.parent.name != version:
+                continue
+            head, body = source if path == current else source_parts(path.read_text(encoding="utf-8"))
             data = render_document(head, body, rows)
             try:
                 if path.read_bytes() == data:
-                    return 0
+                    continue
             except FileNotFoundError:
                 if not rows:
-                    return 0
+                    continue
             atomic_write(path, data)
-            return 1
-
-        changed = 0
-        if origin and not origin.broken and origin.skill_path and origin._source_markdown:
-            head, body = source_parts(origin._source_markdown)
-            version = body_revision(body)
-            path = self.path(origin, version)
-            changed += publish(path, head, body, version)
-            copies.discard(path)
-        for path in copies:
-            head, body = source_parts(path.read_text(encoding="utf-8"))
-            changed += publish(path, head, body, path.parent.name)
+            changed += 1
         return changed
 
 
@@ -207,7 +219,7 @@ class UserSkillLoader:
         except (asyncio.TimeoutError, OSError):
             return None
 
-    def _document(self, skill, use_experience):
+    def _document(self, skill, use_experience, *, validated=False):
         if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None
         try:
@@ -215,13 +227,15 @@ class UserSkillLoader:
         except ValueError:
             return skill, None
         version = body_revision(body)
-        if not use_experience:
-            # Learning from the native body still needs its pre-expansion revision.
-            return skill, version
         try:
+            if validated:
+                self.documents.select_version(skill, version, learn=self.settings().learn)
+            if not use_experience:
+                # Learning from the native body still needs its pre-expansion revision.
+                return skill, version
             text = self.documents.path(skill, version).read_text(encoding="utf-8")
             _, private_body = markdown_parts(text)
-        except (OSError, UnicodeError, ValueError):
+        except (OSError, ValueError, KeyError, TypeError):
             return skill, version
         # Only append the bounded experience. Keep the exact native body and
         # paths that passed validation, even if the installation has changed.
@@ -233,6 +247,7 @@ class UserSkillLoader:
         for name in self.source.list_skills():
             if (self.documents.root / file_key(name)).is_dir():
                 original = self.source.get_skill(name)
+                # This catalog may be stale. Only fresh validation can reset a Skill.
                 projected, _ = self._document(original, True)
                 if original and projected:
                     views[name] = (original, projected)
@@ -253,14 +268,14 @@ class UserSkillLoader:
             return replace(original, content=cached[1].content)
         return original
 
-    def _project(self, validation, use_experience):
+    def _project(self, validation, use_experience=None):
         views = {}
         references = dict(validation.references)
         for name, ref in references.items():
             if not isinstance(ref, SkillReferenceSnapshot):
                 continue
             original = validation.catalog.get_skill(name)
-            skill, version = self._document(original, use_experience)
+            skill, version = self._document(original, use_experience, validated=use_experience is not None)
             if version is None:
                 continue
             views[name] = (original, skill)
@@ -278,7 +293,7 @@ class UserSkillLoader:
             projected = None
         # Even without the optional copy, keep the verified source revision
         # for learning. Never replace a native error with a cached document.
-        result, updates = projected or self._project(native, False)
+        result, updates = projected or self._project(native)
         views.update(updates)
         return result
 
@@ -287,9 +302,9 @@ class UserSkillLoader:
         if validation.catalog is None or not (settings.learn or settings.use_experience):
             return validation
         views, projected = self._views, None
-        if settings.use_experience and not validation.timed_out:
+        if not validation.timed_out:
             timeout = self.source.validation_timeout_seconds
-            job = self._start_read(lambda: self._project(validation, True), timeout)
+            job = self._start_read(lambda: self._project(validation, settings.use_experience), timeout)
             if job is not None:
                 try:
                     projected = job.result(timeout)
@@ -309,8 +324,8 @@ class UserSkillLoader:
                 or not any(isinstance(ref, SkillReferenceSnapshot) for ref in native.references.values())):
             return native
         views, projected = self._views, None
-        if settings.use_experience and not native.timed_out:
-            projected = await self._read(lambda: self._project(native, True), deadline - monotonic())
+        if not native.timed_out:
+            projected = await self._read(lambda: self._project(native, settings.use_experience), deadline - monotonic())
         return self._finish(native, views, projected)
 
 

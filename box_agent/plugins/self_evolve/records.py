@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from time import time_ns
 
 from .attribution import SkillVersion, fact_owner
 from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps
+from .store import lock_file
 
 
 def file_key(name: str) -> str:
@@ -39,32 +42,40 @@ def atomic_write(path: Path, data: bytes) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def eligible_observations(document: dict, owner: SkillVersion | None, barriers: set) -> list[dict]:
+def current_fact(document: dict, fact: dict) -> bool:
+    """An old queued result must not cross an upgrade, including an A -> B -> A rollback."""
+    revision = document.get("base_revision")
+    if not revision:
+        return True
+    owner = fact_owner(fact)
+    return (owner is not None and owner.revision == revision
+            and fact["occurred_at"] >= document.get("reset_at", 0))
+
+
+def eligible_observations(document: dict, owner: SkillVersion | None, invalidated: set[str]) -> list[dict]:
     """Return active, supported current revisions in the consolidator's stable order."""
     if owner and not owner.revision:
         return []
-    # A QA barrier prevents replaying the raw turn. Stored facts have their own barriers.
     valid = {
         fid for fid, fact in document["facts"].items()
         if fact["status"] == "active" and fact["extractor_version"] == EXTRACTOR_VERSION
-        and fact_owner(fact) == owner
-        and ("fact", fid) not in barriers and ("evidence", fid) not in barriers
+        and fact_owner(fact) == owner and fid not in invalidated
     }
     rows = []
-    for oid, revisions in sorted(document["observations"].items()):
+    for _, revisions in sorted(document["observations"].items()):
         row = revisions[-1]
         if (row["status"] == "active" and row["memory_type"] == "operation_experience"
-                and ("observation", oid) not in barriers and fact_owner(row) == owner
+                and fact_owner(row) == owner
                 and row["fact_ids"] and valid.issuperset(row["fact_ids"])):
             rows.append(row)
     return rows
 
 
-def ranked_observations(document: dict, owner: SkillVersion, barriers: set) -> list[dict]:
+def ranked_observations(document: dict, owner: SkillVersion, invalidated: set[str]) -> list[dict]:
     """Combine support for identical advice without changing the underlying histories."""
     rows = {}
     evidence = {}
-    for row in eligible_observations(document, owner, barriers):
+    for row in eligible_observations(document, owner, invalidated):
         text = (row["scenario"] + row["content"]).strip()
         rows.setdefault(text, row)  # Eligible rows are ordered by observation ID.
         steps = evidence.setdefault(text, set())
@@ -107,6 +118,35 @@ class LocalRecords:
         except FileNotFoundError:
             return {"skill": skill, "facts": {}, "observations": {}}
 
+    @contextmanager
+    def locked(self, record_path: Path):
+        # A version switch can happen while a model request is running. Only
+        # serialize the local file changes, never wait on that model request.
+        path = record_path.with_suffix(".lock")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            lock_file(fd, blocking=True)
+            yield
+        finally:
+            os.close(fd)
+
+    def select_version(self, doc: dict, revision: str, copies: set[Path]) -> None:
+        """Called under the Skill lock. A change resets the entire method, including rollback."""
+        current = doc.get("base_revision")
+        versions = {path.parent.name for path in copies}
+        if not current:  # Older records stored the version only on the facts.
+            versions.update(owner.revision for f in doc["facts"].values() if (owner := fact_owner(f)))
+        if (current and current != revision) or versions - {revision, None}:
+            for path in copies:
+                path.unlink(missing_ok=True)
+            copies.clear()
+            doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000)
+        elif current == revision:
+            return
+        doc["base_revision"] = revision
+        self._write(doc)
+
     def paths(self) -> list[Path]:
         paths = sorted((self.directory / "skills").glob("*.json"))
         unassigned = self.path(None)
@@ -118,14 +158,25 @@ class LocalRecords:
         for path in self.paths():
             yield json.loads(path.read_bytes())
 
-    def save(self, document: dict) -> None:
+    def save(self, document: dict) -> bool:
+        with self.locked(self.path(document["skill"])):
+            current = self.load(document["skill"])
+            if current.get("reset_at") != document.get("reset_at"):
+                return False
+            self._write(document)
+            return True
+
+    def _write(self, document: dict) -> None:
         payload = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         atomic_write(self.path(document["skill"]), payload.encode())
 
-    def commit(self, skill: str | None, facts: list[dict], operations: list[dict], store) -> None:
+    def commit(self, skill: str | None, facts: list[dict], operations: list[dict], store) -> list[dict]:
         doc = self.load(skill)
+        invalidated = store.invalidated_fact_ids()
         changed = False
         for fact in facts:
+            if not current_fact(doc, fact):
+                continue
             fid = fact["fact_id"]
             existing = doc["facts"].get(fid)
             if existing is not None:
@@ -133,15 +184,20 @@ class LocalRecords:
                        if key not in {"status", "status_reason", "replacement_fact_ids"}):
                     raise EvidenceRejected("fact_id_conflict")
             else:
-                store.check_publish(facts=[fact])
+                if fid in invalidated:
+                    raise EvidenceRejected("invalidated_fact")
                 doc["facts"][fid] = {**fact, "status": "active"}
-                store.index_fact(fact)
                 changed = True
+        accepted = []
         for op in operations:
             record = op["record"]
+            if doc.get("base_revision") and not set(record["fact_ids"]).issubset(doc["facts"]):
+                continue
+            accepted.append(op)
             if apply_operations(doc, [op]):
-                store.check_publish(observations=[record])
-                store.index_observation(doc["observations"][record["observation_id"]][-1])
+                if invalidated.intersection(record["fact_ids"]):
+                    raise EvidenceRejected("invalidated_evidence")
                 changed = True
-        if changed:
-            self.save(doc)
+        if changed and not self.save(doc):
+            return []
+        return accepted

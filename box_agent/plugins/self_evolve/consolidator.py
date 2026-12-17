@@ -7,7 +7,7 @@ from box_agent.correction import classify_forbidden_content
 from .attribution import SkillVersion, fact_owner
 from box_agent.session_log import run_session_io
 
-from .records import apply_operations, eligible_observations
+from .records import apply_operations, current_fact, eligible_observations
 from .models import (
     EXTRACTOR_VERSION, PROMPT_VERSION, ConsolidationInput, EvidenceRejected, digest,
     fact_evidence_steps, valid_text,
@@ -121,7 +121,7 @@ class ObservationConsolidator:
                 groups.setdefault(fact_owner(fact), []).append(fact)
             slots = asyncio.Semaphore(MAX_CONCURRENT_SKILLS)
             checkpoint = asyncio.Lock()
-            barriers = await run_session_io(self.store.barriers)
+            invalidated = await run_session_io(self.store.invalidated_fact_ids)
             cached = progress.setdefault("batches", {})
 
             async def prepare(owner, group):
@@ -129,20 +129,19 @@ class ObservationConsolidator:
                 changes = []
                 async with slots:
                     doc = await run_session_io(self.records.load, name)
+                    group = [fact for fact in group if current_fact(doc, fact)]
                     for start in range(0, len(group), FACTS_PER_BATCH):
                         batch = group[start:start + FACTS_PER_BATCH]
                         usable = []
                         for fact in batch:
                             fid = fact["fact_id"]
                             saved = doc["facts"].setdefault(fid, {**fact, "status": "active"})
-                            if (saved["status"] == "active" and ("fact", fid) not in barriers
-                                    and ("evidence", fid) not in barriers
-                                    and ("qa", fact["source_qa_id"]) not in barriers
+                            if (saved["status"] == "active" and fid not in invalidated
                                     and fact["extractor_version"] == EXTRACTOR_VERSION):
                                 usable.append(fact)
                         if not usable or (owner and not owner.revision):
                             continue
-                        related = eligible_observations(doc, owner, barriers)
+                        related = eligible_observations(doc, owner, invalidated)
                         payload, previous, facts_by_ref = model_view({
                             "new_facts": usable, "related_observations": related,
                         })
@@ -181,9 +180,9 @@ class ObservationConsolidator:
         by_id = {fact["fact_id"]: fact for fact in facts}
         results = {}
         for entry in progress["commits"]:
-            await run_session_io(self.records.commit, entry["skill"], [by_id[fid] for fid in entry["fact_ids"]],
-                                 entry["operations"], self.store)
-            for op in entry["operations"]:
+            applied = await run_session_io(self.records.commit, entry["skill"], [by_id[fid] for fid in entry["fact_ids"]],
+                                           entry["operations"], self.store)
+            for op in applied:
                 oid = op["record"]["observation_id"]
                 results[oid] = {"observation_id": oid, "revision": op["expected_revision"] + 1}
         return list(results.values())

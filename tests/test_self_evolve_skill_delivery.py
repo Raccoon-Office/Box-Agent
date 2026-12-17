@@ -254,15 +254,16 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         assert selected[1].count("ALICE_ONLY") == 1
         monkeypatch.undo()
 
-        # Check version isolation while the old advice is still active.
+        # A new method retires the previous Skill's records even after rollback.
         origin.write_text(source_text + "New method.\n")
         upgraded = await reader.execute("demo")
         assert upgraded.raw_output["skill_reference"]["base_revision"] != version and "New method." in upgraded.content
         assert "ALICE_ONLY" not in upgraded.content
+        assert not experience.records.load("demo")["facts"]
+        assert not experience.records.load("demo")["observations"]
+        assert not experience.documents.path(loader.get_skill("demo"), version).exists()
         origin.write_text(source_text)
-        assert "ALICE_ONLY" in (await reader.execute("demo")).content
-
-        await experience.disable("o", "withdrawn", identity="one")
+        assert "ALICE_ONLY" not in (await reader.execute("demo")).content
         assert not (await reader.execute("demo", offset=meta["next_offset"], revision=meta["revision"])).success
         fresh = await reader.execute("demo")
         assert "ALICE_ONLY" not in fresh.content and "Author note." in fresh.content
@@ -271,8 +272,46 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         await app.aclose()
 
 
+@pytest.mark.parametrize("learn,use", [(True, False), (False, True), (True, True)])
+async def test_version_change_clears_only_that_skill_even_after_rollback(tmp_path, learn, use):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+    from box_agent.plugins.self_evolve.records import LocalRecords
+
+    app, loader = create_runtime(), loader_at(tmp_path / "skills")
+    original = loader.get_skill("demo")
+    source = original.skill_path
+    old_text = source.read_text()
+    cfg = config_at(tmp_path, learn=learn, use_experience=use)
+    try:
+        session, rt = await open_session(app, cfg, loader, LearningProvider())
+        old_copy = seed_experience(rt, original)
+        records = LocalRecords(rt.directory / "records")
+        other = {"skill": "other", "facts": {"keep": fact("keep", "other")}, "observations": {}}
+        records.save(other)
+        tool = session.agent.tools["get_skill"]
+        assert ("PUBLISHED" in (await tool.execute("demo")).content) == use
+        source.write_text(old_text.replace("description: example", "description: updated"))
+        assert ("PUBLISHED" in (await tool.execute("demo")).content) == use
+        assert "seed" in records.load("demo")["facts"]
+        source.write_text(old_text.replace("METHOD_BODY", "VERSION_TWO"))
+        assert "VERSION_TWO" in (await tool.execute("demo")).content
+        assert not old_copy.exists()
+        assert not records.load("demo")["observations"] and not records.load("demo")["facts"]
+        assert records.load("other") == other
+        await session.aclose()
+        source.write_text(old_text)
+        session, rt = await open_session(app, cfg, loader, LearningProvider())
+        result = await session.agent.tools["get_skill"].execute("demo")
+        assert "METHOD_BODY" in result.content and "PUBLISHED" not in result.content
+        assert records.load("other") == other
+        if not learn:
+            assert not (rt.directory / "local-learning.sqlite3").exists()
+    finally:
+        await app.aclose()
+
+
 @pytest.mark.parametrize("other_qa", ["other QA", "qa"], ids=["different-turn", "same-turn"])
-async def test_forgetting_removes_historical_revisions_and_copies_across_installations(tmp_path, other_qa):
+async def test_correction_retains_history_and_shared_evidence_across_installations(tmp_path, other_qa):
     first, second = (loader_at(tmp_path / n) for n in ("install-a", "install-b"))
     cfg = config_at(tmp_path)
     rt = ExperienceRuntime(SessionContext(cfg, SessionOptions(), HostBindings()))
@@ -284,97 +323,41 @@ async def test_forgetting_removes_historical_revisions_and_copies_across_install
         f = fact("target", "demo", version=ver)
         keep = fact("other", "demo", version=ver, qa=other_qa, step=2)
         ops = [{"record": observation("withdraw", [f], "EARLIER"), "reason": "first", "expected_revision": 0},
-               {"record": observation("withdraw", [f], "LATEST"), "reason": "second", "expected_revision": 1},
+               {"record": observation("withdraw", [f, keep], "LATEST"), "reason": "second", "expected_revision": 1},
                {"record": observation("keep", [keep], "UNRELATED"), "reason": "separate", "expected_revision": 0}]
         rt.records.commit("demo", [f, keep], ops, rt.store)
         rt.store.enqueue({"qa_id": f["source_qa_id"]})
-        rt.store.checkpoint(f["source_qa_id"], state="completed")
+        rt.store.checkpoint(f["source_qa_id"], state="completed", progress={"fact_ids": ["target"]})
+        original_job = rt.store.job(f["source_qa_id"])
         await rt.sync_skills()
         rt.source_loader = second
         await rt.sync_skills()
         paths = [rt.documents.path(loader.get_skill("demo"), ver) for loader in (first, second)]
         assert all("LATEST" in path.read_text() for path in paths)
-        result = await rt.forget([{"record_type": "fact", "record_id": "target"}], identity="forget-test",
-                                 coverage_confirmed=True, source_cleanup=lambda _: {f["source_qa_id"]: True})
-        assert result["status"] == "completed"
+        result = await rt.correct_fact("target", reason="wrong source", identity="review")
+        assert result["status"] == "completed" and result["affected"] == ["withdraw"]
         assert all("LATEST" not in path.read_text() and "UNRELATED" in path.read_text() for path in paths)
         doc = rt.records.load("demo")
-        assert set(doc["facts"]) == {"other"} and set(doc["observations"]) == {"keep"}
-        assert rt.store.fact_usable(doc["facts"]["other"])
-        assert rt.store.blocked("qa", f["source_qa_id"])
-        with pytest.raises(EvidenceRejected, match="correction_source_unavailable"):
-            await rt.reextract_facts(f["source_qa_id"], identity="retry")
-        with pytest.raises(EvidenceRejected, match="forgotten_source"):
-            rt.records.commit("demo", [fact("replay", "demo", version=ver, qa=f["source_qa_id"])], [], rt.store)
+        assert doc["facts"]["target"]["status"] == "invalidated"
+        assert doc["facts"]["other"]["status"] == "active"
+        assert doc["observations"]["keep"][-1]["status"] == "active"
+        history = doc["observations"]["withdraw"]
+        assert [row["content"] for row in history] == ["EARLIER", "LATEST", "LATEST"]
+        assert history[-1]["status"] == "pending_review"
+        assert history[-1]["fact_ids"] == ["target", "other"]
+        assert rt.store.job(f["source_qa_id"]) == original_job
+        source = second.get_skill("demo").skill_path
+        source.write_text(source.read_text().replace("METHOD_BODY", "NEW_METHOD"))
+        second.maybe_reload()
+        await rt.sync_skills()
+        assert all(not path.exists() for path in paths)
+        assert not rt.records.load("demo")["facts"] and not rt.records.load("demo")["observations"]
+        assert rt.store.job(f["source_qa_id"]) == original_job
     finally:
         await rt.aclose()
 
 
-@pytest.mark.parametrize("shared_qa, target", [("qa", "fact"), ("independent", "fact"),
-                                              ("independent", "observation")])
-async def test_forget_keeps_shared_support_and_limits_log_cleanup(tmp_path, shared_qa, target, monkeypatch):
-    loader = loader_at(tmp_path / "skills")
-    config = config_at(tmp_path, learn=False, use_experience=True)
-    rt = ExperienceRuntime(SessionContext(config, SessionOptions(), HostBindings()))
-    rt.source_loader = loader
-    await rt._management()
-    version = body_revision("METHOD_BODY")
-    path = rt.documents.path(loader.get_skill("demo"), version)
-    first = fact("first-id", "demo", version=version)
-    shared = fact("shared-id", "demo", qa=shared_qa, step=2, version=version)
-    for qa in {"qa", shared_qa}:
-        rt.store.enqueue({"qa_id": qa})
-        ids = [row["fact_id"] for row in (first, shared) if row["source_qa_id"] == qa]
-        rt.store.checkpoint(qa, state="completed", progress={"fact_ids": ids})
-    ops = [{"record": observation("combined-id", [first, shared], "COMBINED"),
-            "reason": "combined", "expected_revision": 0},
-           {"record": observation("independent-id", [shared], "INDEPENDENT"),
-            "reason": "separate", "expected_revision": 0}]
-    rt.records.commit("demo", [first, shared], ops, rt.store)
-    await rt.sync_skills()
-    assert "COMBINED" in path.read_text() and "INDEPENDENT" in path.read_text()
-    cleaned = []
-
-    def cleanup(locators):
-        cleaned.extend(item["qa_id"] for item in locators)
-        return dict.fromkeys(cleaned, True)
-
-    targets = [{"record_type": target, "record_id": "first-id" if target == "fact" else "combined-id"}]
-    if target == "fact" and shared_qa != "qa":
-        # Restart after removing records but before processing source logs.
-        def interrupt(*args, **kwargs):
-            raise OSError("interrupted")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(rt.store, "scrub", interrupt)
-            with pytest.raises(OSError, match="interrupted"):
-                await rt.forget(targets, identity="withdraw")
-        await rt.aclose()
-        rt = ExperienceRuntime(SessionContext(config, SessionOptions(), HostBindings()))
-        rt.source_loader = loader
-    pending = await rt.forget(targets, identity="withdraw")
-    assert pending["status"] == "pending" and pending["local"] == "derived_cleaned_raw_source_pending"
-    assert "COMBINED" not in path.read_text() and "INDEPENDENT" in path.read_text()
-    receipt = await rt.forget(targets, identity="withdraw", coverage_confirmed=True, source_cleanup=cleanup)
-    assert receipt["status"] == "completed"
-    expected = ["qa"] if target == "fact" else ["independent", "qa"]
-    assert sorted(cleaned) == expected
-    assert rt.store.blocked("qa", "qa")
-    if target == "fact" and shared_qa != "qa":
-        assert not rt.store.blocked("qa", shared_qa)
-        assert rt.store.job(shared_qa)["state"] == "completed"
-    await rt.aclose()
-    reopened = ExperienceRuntime(SessionContext(config, SessionOptions(), HostBindings()))
-    reopened.source_loader = loader
-    await reopened.forget(targets, identity="withdraw", source_cleanup=cleanup)
-    await reopened.sync_skills()
-    assert sorted(cleaned) == expected
-    assert reopened.store.fact_usable(reopened.records.load("demo")["facts"]["shared-id"])
-    assert "INDEPENDENT" in path.read_text()
-    await reopened.aclose()
-
-
-@pytest.mark.parametrize("action", ["disable", "correct", "forget"])
+@pytest.mark.parametrize("action", ["disable", "correct"])
 async def test_read_only_session_manages_experience_without_starting_learning(tmp_path, action):
     loader = loader_at(tmp_path / "skills")
     ctx = SessionContext(config_at(tmp_path), SessionOptions(), HostBindings())
@@ -402,10 +385,12 @@ async def test_read_only_session_manages_experience_without_starting_learning(tm
     assert read.store is None
     if action == "disable":
         await read.disable("o", "incorrect", identity="review")
-    elif action == "correct":
-        await read.correct_fact("f", reason="withdrawn", identity="review")
     else:
-        await read.forget([{"record_type": "fact", "record_id": "f"}], identity="review")
+        await read.correct_fact("f", reason="withdrawn", identity="review")
+    doc = read.records.load("demo")
+    assert doc["observations"]["o"][0]["content"] == "REMOVE_ME"
+    assert doc["observations"]["o"][-1]["status"] == ("disabled" if action == "disable" else "pending_review")
+    assert "f" in doc["facts"]
     assert "REMOVE_ME" not in path.read_text()
     assert not read.learning and not read.store.jobs() and read.model is None
     await read.aclose()

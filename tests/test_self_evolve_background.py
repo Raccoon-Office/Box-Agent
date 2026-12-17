@@ -24,6 +24,48 @@ async def chat(session, **settings):
     assert [event.stop_reason for event in events if isinstance(event, DoneEvent)] == [StopReason.END_TURN]
 
 
+@pytest.mark.parametrize("pause", ["experience_extract", "experience_consolidate"])
+async def test_old_learning_cannot_repopulate_a_rolled_back_skill(tmp_path, monkeypatch, pause):
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    provider = LearningProvider()
+    started, release = asyncio.Event(), asyncio.Event()
+    generate = provider.generate
+
+    async def delayed(messages, *, call_kind):
+        if call_kind == pause:
+            started.set()
+            await release.wait()
+        return await generate(messages, call_kind=call_kind)
+
+    monkeypatch.setattr(provider, "generate", delayed)
+    try:
+        session, rt = await open_session(app, config_at(tmp_path), loader, provider)
+        await chat(session)
+        await asyncio.wait_for(started.wait(), 3)
+        skill = loader.get_skill("demo")
+        original = skill.skill_path.read_text()
+        tool = session.agent.tools["get_skill"]
+        skill.skill_path.write_text(original.replace("METHOD_BODY", "UPDATED_BODY"))
+        assert "UPDATED_BODY" in (await tool.execute("demo")).content
+        skill.skill_path.write_text(original)
+        assert "METHOD_BODY" in (await tool.execute("demo")).content
+        release.set()
+        await asyncio.wait_for(rt.drain(), 3)
+        doc = rt.records.load("demo")
+        assert not doc["facts"] and not doc["observations"]
+        job, = rt.store.jobs()
+        assert job["state"] == "completed" and not job["progress"]["result_refs"]
+        assert "先核对已安装的名称。" not in (await tool.execute("demo")).content
+
+        fresh, new_rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        await chat(fresh)
+        await asyncio.wait_for(new_rt.drain(), 3)
+        assert "先核对已安装的名称。" in (await tool.execute("demo")).content
+    finally:
+        release.set()
+        await app.aclose()
+
+
 def test_route_excludes_credentials_and_distinguishes_model_selection():
     first, second = LearningProvider(), LearningProvider()
     first.api_base += "/"
