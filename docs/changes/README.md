@@ -27,11 +27,13 @@ of every commit.
 
 ## 2026-12-16 — Deleting chat-linked test files
 
-- Recognized deletes no longer require a filename in the user message. Bash
-  uses its ordinary safety prompt and independent filesystem grants. Trusted
-  full access may skip the prompt, including for referenced deliverables.
-  History links can therefore become unavailable. Automatic scratch retention,
-  protected moves and the kernel's one-shot confirmation still apply.
+- Cleanup guidance asks the model to keep uncertain files. Tool permissions
+  depend on the affected paths, independent of user wording. The standard HTML
+  player retains the slide files listed in its script and their dependencies.
+- Deleting a delivered presentation, HTML page, published artifact or a runtime
+  dependency requires a one-shot confirmation describing the impact, even in
+  full access. Other Bash deletes retain normal safety and filesystem checks.
+  Automatic scratch retention and protected moves still apply.
 - A refusal is reported to the Agent and suppresses repeat attempts on the
   same references for that request. Only paths confirmed gone are released.
   A cleanup bookkeeping failure does not authorize retrying a write.

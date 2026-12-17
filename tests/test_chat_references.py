@@ -1,6 +1,8 @@
 """Chat retention, normal deletion approvals, and session recreation."""
 
+import ast
 import asyncio
+import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -431,6 +433,116 @@ def test_invalid_dependency_manifest_protects_bundle_instead_of_discarding_neigh
     assert guard.check("write_file", {"path": "source.csv"})[0] is None
 
 
+@pytest.fixture
+def delivered_deck(tmp_path):
+    deck = tmp_path / "deck"
+    for subdir in ("slides", "assets", "fonts", "qa"):
+        (deck / subdir).mkdir(parents=True)
+    script = (Path(__file__).parents[1] / "box_agent/skills/presentation-suite/skills/"
+              "sn-ppt-standard/scripts/deck.py")
+    template = next(ast.literal_eval(node.value) for node in ast.parse(script.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "TPL")
+    slides = ["slides/slide_01.html", "slides/slide_02.html"]
+    (deck / "present.html").write_text(template.replace("__SLIDES__", json.dumps(slides)), encoding="utf-8")
+    (deck / slides[0]).write_text('<img src="../assets/photo.png">')
+    (deck / slides[1]).write_text('<style>@font-face{src:url(../fonts/text.woff2)}</style>')
+    (deck / "assets/photo.png").write_bytes(b"image")
+    (deck / "fonts/text.woff2").write_bytes(b"font")
+    (deck / "qa/check.txt").write_text("test")
+    with zipfile.ZipFile(deck / "report.pptx", "w") as archive:
+        archive.writestr("ppt/media/image1.png", b"embedded")
+    return deck
+
+
+def test_legacy_player_recovers_dependencies_and_kernel_requires_consent(tmp_path, delivered_deck):
+    page = delivered_deck / "present.html"
+    image = delivered_deck / "assets/photo.png"
+    old = {"type": "chat/reference", "data": {"root": str(page), "paths": [str(page)]}}
+    guard = ChatReferences(tmp_path, session_log=SimpleNamespace(events=[old]))
+    args = {"code": "import os; os.unlink('deck/assets/photo.png')"}
+    question, allowed = guard.check("execute_code", args)
+    assert not allowed
+    assert "present.html" in question.permission_request["risk"]
+    assert "photo.png" in question.permission_request["risk"]
+    assert guard.check("execute_code", args, question.permission_request) == (None, {image})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_text", [
+    "清理无用文件", "把这次任务用不上的文件删掉", "请删除 deck/assets", "请删除 deck/assets，这个目录不再需要了",
+    "Clean up unused files", "不要なファイルを削除して",
+])
+async def test_delivery_approval_is_independent_of_wording(tmp_path, delivered_deck, request_text):
+    guard = ChatReferences(tmp_path, [Message(role="user", content=request_text)])
+    guard.retain(delivered_deck / "present.html")
+    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
+    tool._create_subprocess = AsyncMock(side_effect=AssertionError("approval required"))
+    for command in ("rm -rf deck/assets", "Remove-Item -LiteralPath deck/assets -Recurse -Force"):
+        result = await invoke_tool_once(tool, {"command": command}, ToolInvocationContext(chat_references=guard))
+        assert not result.success and result.permission_request["command"] == command
+        risk = result.permission_request["risk"]
+        assert "present.html" in risk and "photo.png" in risk
+    tool._create_subprocess.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_access", [False, True])
+async def test_delivery_approval_after_reopen_keeps_registered_cleanup_available(tmp_path, delivered_deck, full_access):
+    deck = delivered_deck
+    log = SessionLog.create(tmp_path / "sessions", session_id="cleanup", cwd=tmp_path)
+    try:
+        guard = ChatReferences(tmp_path, session_log=log)
+        guard.retain(deck / "report.pptx")
+        guard.retain(deck / "present.html")
+    finally:
+        log.close()
+    log = SessionLog.open(tmp_path / "sessions", session_id="cleanup", cwd=tmp_path)
+    try:
+        guard = ChatReferences(tmp_path, [Message(role="user", content="清理无用文件")], log)
+        ctx = ToolInvocationContext(chat_references=guard)
+        tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=full_access)
+        tool.owned_file_cleanup.record("deck/qa/check.txt")
+        tool.owned_file_cleanup.record("deck/assets/photo.png")
+        for target, affected in [
+            ("deck/report.pptx", "report.pptx"), ("deck/present.html", "present.html"),
+            ("deck/slides", "slide_02.html"), ("deck/fonts", "text.woff2"),
+            ("deck/assets", "photo.png"), ("deck/qa/check.txt deck/slides", "slide_01.html"),
+            ("deck", "present.html"),
+        ]:
+            result = await invoke_tool_once(tool, {"command": f"rm -rf {target}"}, ctx)
+            assert not result.success and affected in result.permission_request["risk"]
+        result = await invoke_tool_once(tool, {"command": "rm deck/assets/photo.png"}, ctx)
+        assert not result.success and "present.html" in result.permission_request["risk"]
+        assert (deck / "qa/check.txt").exists()
+        result = await invoke_tool_once(tool, {"command": "rm deck/qa/check.txt"}, ctx)
+        assert result.success, result.error
+        assert not (deck / "qa/check.txt").exists()
+        assert all(path.exists() for path in guard.paths)
+    finally:
+        log.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_access", [False, True])
+async def test_explicit_dependency_deletion_explains_impact_and_requires_consent(tmp_path, delivered_deck, full_access):
+    deck = delivered_deck
+    page = deck / "present.html"
+    guard = ChatReferences(tmp_path, [Message(role="user", content="请删除 deck/assets，这个目录不再需要了")])
+    guard.retain(page)
+    ctx = ToolInvocationContext(chat_references=guard)
+    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=full_access)
+    args = {"command": "rm -rf deck/assets"}
+    result = await invoke_tool_once(tool, args, ctx)
+    assert not result.success and (deck / "assets/photo.png").exists()
+    request = result.permission_request
+    assert request["command"] == args["command"] and not request["persistent_supported"]
+    assert "present.html" in request["risk"] and "photo.png" in request["risk"]
+    result = await invoke_tool_once(tool, args, ctx, approved_permission_request=request)
+    assert result.success, result.error
+    assert not (deck / "assets").exists()
+    assert page in guard.paths and deck / "assets/photo.png" not in guard.paths
+
+
 def test_restore_rebuilds_reference_cache_after_compaction_and_reloads_dependencies(tmp_path):
     path = tmp_path / "report.html"
     path.write_text('<img src="chart.png">')
@@ -673,7 +785,7 @@ def test_kernel_allows_edits_and_appends_to_referenced_files(tmp_path, code, exp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("full_access,approve", [(False, True), (False, False), (True, None)])
+@pytest.mark.parametrize("full_access,approve", [(False, True), (False, False), (True, True), (True, False)])
 async def test_cleanup_of_linked_page_and_image_without_naming_paths(tmp_path, posix_shell, full_access, approve):
     from unittest.mock import AsyncMock
 
@@ -689,6 +801,7 @@ async def test_cleanup_of_linked_page_and_image_without_naming_paths(tmp_path, p
     class Approver:
         async def negotiate(self, request):
             assert page.is_file() and image.is_file()
+            assert "index.html" in request["risk"]
             requests.append((request["requested_scope"], request["command"]))
             return approve
 
@@ -704,7 +817,7 @@ async def test_cleanup_of_linked_page_and_image_without_naming_paths(tmp_path, p
         messages=messages,
         workspace_dir=str(tmp_path), permission_negotiator=Approver(), max_steps=3,
     )]
-    assert requests == ([] if full_access else [("dangerous_command", command)])
+    assert requests == [("dangerous_command", command)]
     result, = [event for event in events if isinstance(event, ToolCallResult)]
     if approve is False:
         assert not result.success and "CHAT_REFERENCE_DELETE_DENIED" in result.error

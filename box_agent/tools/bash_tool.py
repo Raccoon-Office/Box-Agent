@@ -29,7 +29,7 @@ from pydantic import Field, model_validator
 from .permissions import local_permission_request
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
-from .chat_references import bash_chat_mutation_error, has_referenced_deletions, release_background_deletions
+from .chat_references import bash_chat_mutation_error, delivery_deletion_risk, has_referenced_deletions, release_background_deletions
 from .base import Tool, ToolResult, current_tool_run_control, tool_cancellation_requested
 from .process_cleanup import await_cleanup, start_cleanup
 from .bash_windows_job import create_owned_windows_subprocess
@@ -1623,6 +1623,7 @@ class BashTool(Tool):
         python = managed_python_shell_command(self.shell_name)
         description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Foreground timeout (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) in seconds. Background starts return a bash_id for bash_output and bash_kill.
 Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
+For cleanup, remove only declared temporary files or verified disposable tests. Keep files of uncertain purpose and ask if needed. Delete deliverables or their dependencies only on explicit user request. Explain the impact first.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
 Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
@@ -1633,7 +1634,7 @@ Host platform: macOS. System strings does not support GNU encoding options: -e, 
         if powershell:
             return description
         return description + """
-Put disposable scripts under "$BOX_AGENT_SCRATCH_DIR"; leave its cleanup to the session. Elsewhere declare temporary_files before creation and remove only unchanged, unpublished files by exact path. Keep deliverables and their dependencies. Clean up your disposable test files through normal permissions.
+Put disposable scripts under "$BOX_AGENT_SCRATCH_DIR"; leave its cleanup to the session. Elsewhere declare temporary_files before creation and remove only unchanged, unpublished files by exact path.
 Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."""
 
     @property
@@ -1890,8 +1891,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             # A visible preview is no longer eligible for silent temporary
             # cleanup. Use the same one-shot prompt even for script deletions.
             referenced_delete = has_referenced_deletions()
+            impact = delivery_deletion_risk()
             if referenced_delete:
-                danger_reason = danger_reason or "deletes chat-referenced files"
+                danger_reason = " ".join(filter(None, (impact, danger_reason))) or "deletes chat-referenced files"
             elif danger_reason:
                 if self._skill_scratch_dir is None:
                     scratch_root = (command_env or {}).get(SKILL_SCRATCH_ENV)
@@ -1908,7 +1910,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 danger_reason = None
             if danger_reason:
                 if (
-                    not self.bypass_dangerous_command_approval
+                    (impact or not self.bypass_dangerous_command_approval)
                     and _safety_approval_key(command, danger_reason) not in approvals
                 ):
                     return BashOutputResult(

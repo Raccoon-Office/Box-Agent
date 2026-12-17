@@ -48,6 +48,8 @@ _CSS_URL = re.compile(r'''(?:url\(\s*|@import\s+(?!url\())(?:"([^"]+)"|'([^']+)'
 _JS_IMPORT = re.compile(r'''(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|\bfetch\s*\(\s*|new\s+(?:URL|Worker)\s*\(\s*)["']([^"']+)["']''')
 _MARKDOWN_LINK = re.compile(r'''!?\[[^\]\n]*\]\(\s*<?([^>\n]+?)>?(?:\s+["'][^\n]*["'])?\s*\)''')
 _MARKDOWN_REFERENCE = re.compile(r"^\s*\[[^\]]+\]:\s*<?([^\n>]+)>?\s*$", re.M)
+# The standard deck player assigns iframe.src from this JSON list at runtime.
+_PLAYER_SLIDES = re.compile(r"\bconst\s+S\s*=\s*(\[[^\r\n]*?\])\s*;")
 # Above this size a document is scanned in bounded chunks instead of parsed whole.
 _FULL_PARSE_LIMIT = 8 * 1024 * 1024
 _STREAMED_SCAN_LIMIT = 64 * 1024 * 1024
@@ -199,8 +201,20 @@ def _declared_dependencies(path: Path, root: Path, *, base: Path | None = None) 
     }
 
 
+def _player_links(text: str) -> list[str]:
+    if "e.src=S[n]" not in text:
+        return []
+    match = _PLAYER_SLIDES.search(text)
+    if not match:
+        return []
+    slides = json.loads(match[1])
+    return [slide for slide in slides if isinstance(slide, str)]
+
+
 def _script_and_markdown_links(text: str, suffix: str) -> list[str]:
     links = _css_links(text) + _JS_IMPORT.findall(text)
+    if suffix in {".html", ".htm"}:
+        links.extend(_player_links(text))
     if suffix == ".md":
         links.extend(_MARKDOWN_LINK.findall(text))
         links.extend(_MARKDOWN_REFERENCE.findall(text))
@@ -242,6 +256,8 @@ def _streamed_text_links(path: Path, suffix: str) -> tuple[list[str], str | None
             # A match starting before the cut lies wholly inside this window
             # unless it is longer than the overlap; later starts wait for more text.
             cut = len(window) if final else max(context, len(window) - _STREAMED_SCAN_OVERLAP)
+            if html:
+                links.extend(_player_links(window))
             for pattern in patterns:
                 for match in pattern.finditer(window, context):
                     if match.start() >= cut:
@@ -611,6 +627,7 @@ class ChatReferences:
         parent = _CURRENT.get()
         self._authority = parent[0] if parent else None
         self.paths: set[Path] = self._authority.paths.copy() if self._authority else set()
+        self._deliveries: dict[Path, frozenset[Path]] = self._authority._deliveries.copy() if self._authority else {}
         self.denials: set[tuple[str, str]] = self._authority.denials if self._authority else set()
         self._restore(restore_history=restore_history)
         self._seen_assistant_messages = {id(message) for message in self.messages if getattr(message, "role", "") == "assistant"}
@@ -684,6 +701,10 @@ class ChatReferences:
                             pass
                     recorded.add(path)
                 self.paths.update(recorded)
+                if isinstance(data.get("root"), str):
+                    root = Path(data["root"])
+                    if root in recorded and (data.get("delivered") or root.suffix.lower() in {".pptx", ".html", ".htm"}):
+                        self._deliveries[root] = frozenset(recorded)
                 if restore_history and any(path.is_relative_to(self._scratch_root) for path in recorded):
                     scratch_references.update(recorded)
             elif event.get("type") == "chat/reference_deleted":
@@ -693,7 +714,7 @@ class ChatReferences:
                     Path(os.path.abspath(value)) for value in data.get("paths", [])
                     if isinstance(value, str)
                 }
-                self.paths.difference_update(released)
+                self._release(released)
                 scratch_references.difference_update(released)
                 deleted.update(released)
             elif restore_history and event.get("type") in {"tool/result", "assistant/message", "user/message"}:
@@ -713,6 +734,10 @@ class ChatReferences:
                                     legacy.add(path)
         if not restore_history:
             return
+        # Older sessions logged the player without its dynamically loaded slides.
+        for path, files in list(self._deliveries.items()):
+            if path.name == "present.html" and not any(p.parent == path.parent / "slides" for p in files):
+                self._retain_paths((path,), exclude=deleted)
         for message in self.messages:
             if getattr(message, "role", "") in {"assistant", "tool", "user"} and getattr(message, "tool_call_id", None) not in temporary_calls:
                 legacy.update(self._references_in_text(message.content))
@@ -742,7 +767,7 @@ class ChatReferences:
     def retain(self, path: Path) -> None:
         self._retain_paths((path,))
 
-    def _retain_paths(self, paths: Iterable[Path], *, scratch_only: bool = False) -> None:
+    def _retain_paths(self, paths: Iterable[Path], *, scratch_only: bool = False, exclude: set[Path] | None = None) -> None:
         absolute_paths = (Path(os.path.abspath(path)) for path in paths)
         references = [
             (path, self._reference_closure(path, scratch_only=scratch_only))
@@ -760,8 +785,19 @@ class ChatReferences:
             scratch_reference = not scratch_paths.isdisjoint(closure)
             if scratch_only and not scratch_reference:
                 continue
-            if closure - self.paths:
-                self._append("chat/reference", {"root": str(path), "paths": sorted(map(str, closure))})
+            if exclude:
+                closure.difference_update(exclude)
+            delivered = path in closure and (
+                path.suffix.lower() in {".pptx", ".html", ".htm"}
+                or read_file_metadata(path, self.root).get("type") == "artifact"
+            )
+            if closure - self.paths or (delivered and self._deliveries.get(path) != closure):
+                record: dict[str, Any] = {"root": str(path), "paths": sorted(map(str, closure))}
+                if delivered:
+                    record["delivered"] = True
+                self._append("chat/reference", record)
+                if delivered:
+                    self._deliveries[path] = frozenset(closure)
                 self.paths.update(closure)
             for candidate in closure:
                 self._cache_reference(candidate, scratch_reference=scratch_reference)
@@ -872,12 +908,42 @@ class ChatReferences:
     def _prepare_check(self) -> None:
         if self._authority is not None:
             self.paths.update(self._authority.paths)
+            self._deliveries.update(self._authority._deliveries)
         # Assistant links can be emitted between tools in the same run, without
         # going through artifact discovery. Capture them before any mutation.
         for message in self.messages:
             if getattr(message, "role", "") == "assistant" and id(message) not in self._seen_assistant_messages:
                 self.retain_text(message.content)
                 self._seen_assistant_messages.add(id(message))
+
+    def _release(self, paths: set[Path]) -> None:
+        self.paths.difference_update(paths)
+        for root, files in list(self._deliveries.items()):
+            if root in paths:
+                del self._deliveries[root]
+            elif not files.isdisjoint(paths):
+                self._deliveries[root] = files - paths
+
+    def delivery_risk(self, paths: set[Path] | frozenset[Path]) -> str:
+        def display(path: Path) -> str:
+            return str(path.relative_to(self.root) if path.is_relative_to(self.root) else path)
+
+        impacts = []
+        for root, files in sorted(self._deliveries.items()):
+            if root in paths:
+                impacts.append(f"将删除已交付的 {display(root)}，原文件将无法打开。")
+            elif affected := files & paths:
+                sample = "、".join(display(path) for path in sorted(affected)[:3])
+                suffixes = {path.suffix.lower() for path in affected}
+                consequence = "缺少运行依赖，可能无法正常显示"
+                if suffixes & {".html", ".htm"}:
+                    consequence = "无法加载对应页面"
+                elif suffixes & {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"}:
+                    consequence = "丢失图片"
+                elif suffixes & {".woff", ".woff2", ".ttf", ".otf"}:
+                    consequence = "无法加载指定字体"
+                impacts.append(f"删除 {sample} 会使 {display(root)} {consequence}。")
+        return " ".join(impacts)
 
     def check(self, name: str, arguments: dict, approval: dict | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
         self._prepare_check()
@@ -918,11 +984,10 @@ class ChatReferences:
             )), frozenset()
         paths = {ref for _, refs in impacted for ref in refs}
         if name == "bash":
-            # Bash owns safety approval, filesystem scope and backups. These
-            # references are only for denial tracking and post-call cleanup.
+            # Bash uses the same references for the impact prompt and release.
             return None, frozenset(paths)
-        # execute_code has no shell approval step. Keep its one-shot consent
-        # bound to this invocation, without parsing the user's wording.
+        # execute_code has no shell approval step. Bind consent to this invocation.
+        impact = self.delivery_risk(paths)
         paths.update(change.path for change, _ in impacted)
         command = arguments.get("command", f"{name} " + json.dumps(arguments, sort_keys=True, ensure_ascii=False))
         fingerprints = {}
@@ -935,8 +1000,8 @@ class ChatReferences:
                 fingerprints[str(path)] = digest.hexdigest()
         request = {
             "type": "permission_request", "scope": "safety", "requested_scope": "dangerous_command",
-            "reason": "本次操作将删除聊天引用的文件，历史文件或页面依赖可能不可用。",
-            "risk": "deletes chat-referenced files", "command": command, "path": "; ".join(sorted(map(str, paths))),
+            "reason": impact or "本次操作将删除聊天引用的文件，历史文件或页面依赖可能不可用。",
+            "risk": impact or "deletes chat-referenced files", "command": command, "path": "; ".join(sorted(map(str, paths))),
             "temporary_supported": True, "persistent_supported": False,
             "chat_reference_delete": {
                 "paths": sorted(map(str, paths)), "fingerprints": fingerprints,
@@ -977,7 +1042,7 @@ class ChatReferences:
                 gone.add(path)
         if gone:
             self._append("chat/reference_deleted", {"paths": sorted(map(str, gone))})
-            self.paths.difference_update(gone)
+            self._release(gone)
             # The release is durable before removing its derived cache. Do not
             # leave an orphan marker that would protect a future unrelated file.
             for path in gone:
@@ -1009,6 +1074,11 @@ def bind_chat_references(guard: ChatReferences | None, allowed: frozenset[Path] 
 def has_referenced_deletions() -> bool:
     current = _CURRENT.get()
     return bool(current and current[1])
+
+
+def delivery_deletion_risk() -> str:
+    current = _CURRENT.get()
+    return current[0].delivery_risk(current[1]) if current and current[1] else ""
 
 
 async def release_background_deletions() -> None:
