@@ -313,13 +313,14 @@ def test_prompt_renders_image_service_unavailable() -> None:
     assert "不要计划调用" not in out
 
 
-def test_prompt_renders_hyperframes_available_policy() -> None:
+def test_ready_hyperframes_only_reports_host_capabilities() -> None:
     ctx = EnvContext.from_meta(
         {
             "hyperframes": {
                 "installed": True,
                 "available": True,
                 "version": "0.7.20",
+                "setup_supported": True,
                 "browser": "managed-headless-shell",
                 "template": True,
                 "ffmpeg": True,
@@ -337,35 +338,11 @@ def test_prompt_renders_hyperframes_available_policy() -> None:
     assert "available=true" in out
     assert "version=0.7.20" in out
     assert "browser=managed-headless-shell" in out
-    assert "短片或可渲染 HTML 动画已选用本地 HyperFrames 方案时" in out
-    assert "优先保真录制原页面的真实渲染结果" in out
-    assert "不要重写文案、重做布局或生成相似页面" in out
-    assert "直接采集原 HTML 帧并用 ffmpeg 编码" in out
-    assert "`hyperframes-video`" in out
-    assert "`hyperframes-video-director`" in out
-    assert "仅在选用 HyperFrames 的镜头" in out
-    assert "仅分析视频、讨论方案或制作非视频内容时无需加载" in out
-    assert "`HYPERFRAMES_RUNNER_PATH`" in out
-    assert "`HYPERFRAMES_CLI_PATH`" in out
-    assert "`HYPERFRAMES_TEMPLATE_DIR`" in out
-    assert "`$BOX_AGENT_NODE" in out
-    assert "StaticGuard stderr 当作失败" in out
-    assert 'cp -R "$HYPERFRAMES_TEMPLATE_DIR"/. <project-dir>/' in out
-    assert "`data-start`" in out
-    assert "`window.__timelines[...]`" in out
-    assert "`window.hyperframesReady` 必须等待资源 load/decode" in out
-    assert "contact sheet 做视觉验收" in out
-    assert "复用指南里的绘制工具" in out and "局部" in out
-    assert "主体动作和切点衔接" in out and "可选渲染器仅按需探测" in out
-    assert "不要用 `rm -rf` 清理帧目录" in out
-    assert "npx --yes" in out
-    assert "5500 字符以内" not in out
-    assert "按返回的 next_chunk_index 续写" in out
-    assert "先处理实际素材或写入工程" in out and "不预查环境和工具源码" in out
-    assert "临时绘制或混音脚本属于内容制作" in out
-    assert "修改软件项目时仍遵循工程规范" in out
-    assert "只补缺项、异常或变更影响的部分" in out
-    assert "Full tool-call argument omitted from model history" in out
+    assert "template=true, ffmpeg=true, ffprobe=true" in out
+    assert "workflow_role" not in out and "hyperframes-video" not in out
+    assert "HYPERFRAMES_" not in out and "StaticGuard" not in out
+    assert "inspect_images" not in out and "scripts/render.py" not in out
+    assert "window.__timelines" not in out and "data-composition-id" not in out
 
 
 def test_prompt_renders_hyperframes_unavailable_policy() -> None:

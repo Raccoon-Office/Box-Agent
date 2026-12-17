@@ -5,7 +5,7 @@ import pytest
 
 from box_agent.plugins.repl.documentation import manual
 from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.skill_preload import build_auto_loaded_skills_prompt, turn_preload_skill_names
+from box_agent.tools.skill_preload import build_auto_loaded_skills_prompt, resolve_explicit_skill_invocation
 
 
 @pytest.mark.parametrize('skill_name,prompt', [
@@ -18,9 +18,9 @@ def test_explicit_cua_skill_is_discoverable_and_loads_from_builtin_manifest(skil
     root = Path(__file__).resolve().parents[1] / 'box_agent' / 'skills'
     loader = SkillLoader(sources=[(root, 'builtin')])
     loader.discover_skills()
-    names = turn_preload_skill_names((), None, prompt,
-                                     selected_skill_names=(skill_name,))
-    loaded = build_auto_loaded_skills_prompt(loader, 'base system', names)
+    selected = resolve_explicit_skill_invocation(loader, f"/{skill_name} {prompt}")
+    assert selected and selected.name == skill_name
+    loaded = build_auto_loaded_skills_prompt(loader, 'base system', (selected.name,))
     if skill_name == "office-gui-basics":
         assert loaded.loaded_names == (skill_name, "computer-use")
         assert loaded.loaded_attributions[1].dependency_of == skill_name

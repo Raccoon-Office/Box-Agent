@@ -1,6 +1,7 @@
 ---
 name: hyperframes-video-director
-description: 直接制作或剪辑视频、动画和短片，按内容选材，检查实际成片。不使用生视频模型。
+description: 直接制作或剪辑视频、动画、短片和宣传片，设计镜头、配音与字幕，检查 MP4 成片。不使用生视频模型。
+keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation, mp4, gif, clip, clips, motion-graphics, explainer, vlog]
 ---
 
 # 视频制作
@@ -26,7 +27,9 @@ description: 直接制作或剪辑视频、动画和短片，按内容选材，�
 
 生图计费由宿主确认。不可用时说明并选现有素材或绘制。通常 1080p、30 帧，画幅和时长按平台与内容定。
 
-直接制作，不查工具源码、装依赖或试跑空场景。按 write_file 回执用 append_file 续写，局部改用 edit_file。工程和成片不用 bash 的 temporary_files。
+先处理实际素材或写入工程，无需预查环境或阅读工具源码。不要安装依赖或试跑空场景。只在镜头需要时探测可选渲染器，缺失就换可用方法。沿用宿主提供的 `HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH` 和 `HYPERFRAMES_FFPROBE_PATH`。
+
+临时绘制或混音脚本属于内容制作，修改软件项目仍要遵循工程规范。长文件按 write_file 返回的 next_chunk_index 用 append_file 续写，不能复制历史占位符 `[Full tool-call argument omitted from model history]`。局部修改用 edit_file。工程和成片不用 bash 的 temporary_files。
 
 ## 独立绘制
 
@@ -67,7 +70,7 @@ async ({canvas,images,event,contact}) => {
 
 ## 看图与交付
 
-用 inspect_images 同看全景和 DETAIL 局部。按播放尺寸看焦点，对齐同一动作前、中、后的主体和参照物，查连接、遮挡和结果。联动只见整块移动就修正。缺局部用 --focus 和 --from-preview 复用原帧。
+渲染后用 inspect_images 看成片抽帧或拼图，同看全景和 DETAIL 局部。按播放尺寸看焦点，对齐同一动作前、中、后的主体和参照物，检查接触点、遮挡和切点衔接。整图推拉和装饰动效不能代替主体动作。缺局部用 --focus 和 --from-preview 复用原帧。read_video 也会抽帧，只在有未覆盖的片段或语音任务时补用。
 
 - 首次导出按连续动作加 `--expect-motion 起秒 止秒`，避开切点和停顿。整片静止可用 `--allow-still`。查退出状态、issues、warnings 和成片拼图。motion 只测帧差，另核对切点衔接、文字和读数与画面是否一致。
 - 试听关键动作的声音，未试听要说明。只补查疑点和缺项，见 `references/finish.md`。只换声音用 `--reuse-video 原片.mp4`，动作时刻改变需重绘。
