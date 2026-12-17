@@ -2,14 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.skill_preload import (
-    build_auto_loaded_skills_prompt,
-    has_roadmap_artifact_intent,
-    roadmap_artifact_intent_signals,
-    semantic_artifact_preload_skill_names,
-    turn_preload_skill_names,
-)
+from box_agent.tools.skill_loader import SkillLoader, SkillSelector
+from box_agent.tools.skill_tool import GetSkillTool
 
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
@@ -29,23 +23,18 @@ def _loader() -> SkillLoader:
         "create a roadmap schedule with swimlanes for each team",
         "I want a 6-month roadmap schedule with milestones and swimlanes",
         "做三个月排期泳道图并标出里程碑",
+        "不要生成 PPT，改为生成三个月路线图并按团队分泳道",
     ],
 )
-def test_ordinary_chat_routes_and_preloads_roadmap_skill(query: str) -> None:
+@pytest.mark.asyncio
+async def test_roadmap_is_discoverable_and_read_on_demand(query: str) -> None:
     loader = _loader()
-    matched_names = tuple(skill.name for skill in loader.filter_by_query(query))
-
-    assert "roadmap" in matched_names
-    assert has_roadmap_artifact_intent(query) is True
-    preload = semantic_artifact_preload_skill_names(
-        matched_names,
-        query,
-    )
-    assert preload == ["roadmap"]
-
-    rendered = build_auto_loaded_skills_prompt(loader, "base system", preload)
-    assert rendered.loaded_names == ("roadmap",)
-    assert "# Roadmap Skill" in rendered.system_prompt
+    selector = SkillSelector(loader)
+    catalog = selector.render_catalog(query, refresh=False)
+    assert "roadmap" in selector.matched_skill_names
+    assert "# Roadmap Skill" not in catalog
+    result = await GetSkillTool(loader).execute("roadmap")
+    assert result.success and "# Roadmap Skill" in result.content
 
 
 @pytest.mark.parametrize(
@@ -63,42 +52,13 @@ def test_ordinary_chat_routes_and_preloads_roadmap_skill(query: str) -> None:
         "帮我做 PPT",
     ],
 )
-def test_non_roadmap_artifact_requests_do_not_preload_roadmap(query: str) -> None:
+def test_roadmap_mentions_do_not_inject_a_workflow(query: str) -> None:
     loader = _loader()
-    matched_names = tuple(skill.name for skill in loader.filter_by_query(query))
-
-    preload = semantic_artifact_preload_skill_names(
-        matched_names,
-        query,
-    )
-    assert "roadmap" not in preload
-
-
-def test_roadmap_intent_reports_stable_ordered_signals() -> None:
-    assert roadmap_artifact_intent_signals(
-        "生成三个月路线图，按团队泳道和按月刻度做甘特排期并标记里程碑"
-    ) == (
-        "roadmap",
-        "schedule",
-        "swimlane",
-        "calendar-scale",
-        "gantt",
-        "milestone",
-    )
-
-
-def test_negated_adapter_request_keeps_later_positive_roadmap_request() -> None:
-    assert has_roadmap_artifact_intent(
-        "不要生成 PPT，改为生成三个月路线图并按团队分泳道"
-    ) is True
-
-
-def test_turn_preload_uses_semantic_roadmap_route_without_a_document_gate() -> None:
-    assert turn_preload_skill_names(
-        ("roadmap",),
-        None,
-        "生成未来三个月路线图，按团队分泳道",
-    ) == ["roadmap"]
+    selector = SkillSelector(loader)
+    catalog = selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == tuple(s.name for s in loader.filter_by_query(query))
+    assert "# Roadmap Skill" not in catalog
+    assert "workflow_role" not in catalog
 
 
 def test_plain_ppt_query_does_not_match_roadmap_metadata() -> None:

@@ -2,16 +2,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from box_agent.plugins.repl.documentation import manual
-from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.skill_preload import (
-    build_auto_loaded_skills_prompt,
-    host_runtime_preload_skill_names,
-)
+from box_agent.tools.skill_loader import SkillLoader, SkillSelector
+from box_agent.tools.skill_tool import GetSkillTool
 
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
@@ -89,60 +85,51 @@ def test_browser_use_skill_matches_browser_intent(query: str) -> None:
     assert "browser-use" in matched_names
 
 
-def test_browser_intent_preloads_full_builtin_instructions() -> None:
+@pytest.mark.asyncio
+async def test_browser_skill_is_read_on_demand() -> None:
     query = "用我当前登录的真实浏览器打开这个网站"
     loader = SkillLoader(sources=[(SKILLS_ROOT, "builtin")])
     loader.discover_skills()
-    matched_names = tuple(skill.name for skill in loader.filter_by_query(query))
-
-    preload_names = host_runtime_preload_skill_names(
-        matched_names,
-        SimpleNamespace(
-            browser_tools=SimpleNamespace(available=True),
-            browser_connector=SimpleNamespace(available=True),
-        ),
-        query,
-    )
-    rendered = build_auto_loaded_skills_prompt(
-        loader,
-        "base system",
-        preload_names,
-    )
-
-    assert rendered.loaded_names == ("browser-use",)
-    assert "browser_repl_js" in rendered.system_prompt
-    assert "explicitly delegate available `managed_browser_*` tools" in rendered.system_prompt
-    assert "User-browser tools, native CUA and both REPL interfaces stay" in rendered.system_prompt
-    assert 'tool_search({"server_name":"browser-gateway"})' in rendered.system_prompt
-    assert 'tool_search({"server_name":"playwright"})' in rendered.system_prompt
-    assert "page_target" not in rendered.system_prompt
-    assert "return to the original tab" in rendered.system_prompt
-    assert "managed browser automation" in rendered.system_prompt
-    assert "visible real browser" in rendered.system_prompt
-    assert 'mcp_config(action="set_browser_mode", mode="headed")' in rendered.system_prompt
-    assert 'mcp_config(action="update", name="playwright"' not in rendered.system_prompt
-    assert "does not modify global configuration or restart other sessions" in rendered.system_prompt
-    assert 'mcp_config(action="inspect_browser")' in rendered.system_prompt
-    assert "fixed headless by default" not in rendered.system_prompt
-    assert "shared **Web Access Routing** policy" in rendered.system_prompt
-    assert "Switch only as permitted by Web Access Routing" in rendered.system_prompt
-    assert "use its presentation control and preserve the session" in rendered.system_prompt
-    assert "There are exactly two browser modes" in rendered.system_prompt
-    assert "Playwright MCP" in rendered.system_prompt
-    assert "Recover from headless-only failures" in rendered.system_prompt
-    assert "the host controls panel visibility in either mode" in rendered.system_prompt
-    assert "A restart can lose open tabs, unsaved forms and element refs" in rendered.system_prompt
-    assert "reopen the intended URL, bind the tab again and take a fresh snapshot" in rendered.system_prompt
-    assert "Verify the page's login state before reporting it" in rendered.system_prompt
-    assert "Retry the blocked step once in headed mode" not in rendered.system_prompt
-    assert "Do not solve, outsource, or circumvent the verification" in rendered.system_prompt
-    assert "submitting retain their confirmation requirements" in rendered.system_prompt
-    assert "Browser checks do not require desktop control" in rendered.system_prompt
-    assert "use the managed browser unless the user specifies another browser" in rendered.system_prompt
-    assert "MCP server names, not connector IDs" in rendered.system_prompt
-    assert "Browser REPL requires repair" in rendered.system_prompt
-    assert "Obtain consent before using the real browser" not in rendered.system_prompt
-    assert "Ask for affirmative consent" not in rendered.system_prompt
+    selector = SkillSelector(loader)
+    catalog = selector.render_catalog(query, refresh=False)
+    assert "browser-use" in selector.matched_skill_names
+    assert "shared **Web Access Routing** policy" not in catalog
+    result = await GetSkillTool(loader).execute("browser-use")
+    assert result.success
+    prompt = result.content
+    assert "browser_repl_js" in prompt
+    assert "explicitly delegate available `managed_browser_*` tools" in prompt
+    assert "User-browser tools, native CUA and both REPL interfaces stay" in prompt
+    assert 'tool_search({"server_name":"browser-gateway"})' in prompt
+    assert 'tool_search({"server_name":"playwright"})' in prompt
+    assert "page_target" not in prompt
+    assert "return to the original tab" in prompt
+    assert "managed browser automation" in prompt
+    assert "visible real browser" in prompt
+    assert 'mcp_config(action="set_browser_mode", mode="headed")' in prompt
+    assert 'mcp_config(action="update", name="playwright"' not in prompt
+    assert "does not modify global configuration or restart other sessions" in prompt
+    assert 'mcp_config(action="inspect_browser")' in prompt
+    assert "fixed headless by default" not in prompt
+    assert "shared **Web Access Routing** policy" in prompt
+    assert "Switch only as permitted by Web Access Routing" in prompt
+    assert "use its presentation control and preserve the session" in prompt
+    assert "There are exactly two browser modes" in prompt
+    assert "Playwright MCP" in prompt
+    assert "Recover from headless-only failures" in prompt
+    assert "the host controls panel visibility in either mode" in prompt
+    assert "A restart can lose open tabs, unsaved forms and element refs" in prompt
+    assert "reopen the intended URL, bind the tab again and take a fresh snapshot" in prompt
+    assert "Verify the page's login state before reporting it" in prompt
+    assert "Retry the blocked step once in headed mode" not in prompt
+    assert "Do not solve, outsource, or circumvent the verification" in prompt
+    assert "submitting retain their confirmation requirements" in prompt
+    assert "Browser checks do not require desktop control" in prompt
+    assert "use the managed browser unless the user specifies another browser" in prompt
+    assert "MCP server names, not connector IDs" in prompt
+    assert "Browser REPL requires repair" in prompt
+    assert "Obtain consent before using the real browser" not in prompt
+    assert "Ask for affirmative consent" not in prompt
 
 
 @pytest.mark.parametrize(
@@ -158,7 +145,8 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
         ),
     ],
 )
-def test_high_priority_browser_scenarios_preload_routing_guidance(
+@pytest.mark.asyncio
+async def test_browser_scenarios_discover_routing_guidance(
     query: str,
     expected_instruction: str,
 ) -> None:
@@ -166,11 +154,9 @@ def test_high_priority_browser_scenarios_preload_routing_guidance(
     loader.discover_skills()
     matched_names = tuple(skill.name for skill in loader.filter_by_query(query))
 
-    preload_names = host_runtime_preload_skill_names(matched_names, SimpleNamespace(), query)
-    rendered = build_auto_loaded_skills_prompt(loader, "base system", preload_names)
-
-    assert rendered.loaded_names == ("browser-use",)
-    assert expected_instruction in rendered.system_prompt
+    assert "browser-use" in matched_names
+    result = await GetSkillTool(loader).execute("browser-use")
+    assert result.success and expected_instruction in result.content
 
 
 def test_browser_guides_reobserve_in_a_separate_cell_after_a_stale_ref():

@@ -307,7 +307,6 @@ from box_agent.tools.runtime import (
 )
 from box_agent.tools.skill_preload import (
     SkillPreloadAttribution,
-    strip_auto_loaded_skills,
     web_search_total_limit_for_active_skills,
 )
 from box_agent.workspace_registry import WorkspaceProfile, WorkspaceRegistry, WorkspaceRegistryError
@@ -1908,9 +1907,6 @@ class BoxACPAgent:
     def _set_agent_system_prompt(self, agent: Agent, system_prompt: str) -> None:
         """Update all live holders of the current system prompt."""
         agent.set_system_prompt(system_prompt, preserve_child_prompt=True)
-
-    def _strip_auto_loaded_skills(self, system_prompt: str) -> str:
-        return strip_auto_loaded_skills(system_prompt)
 
     def _sync_cache_fingerprint_context(self, state: SessionState) -> None:
         sync_skill_cache_fingerprint_context(
