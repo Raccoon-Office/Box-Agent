@@ -49,10 +49,9 @@ def tool_evidence(events: Iterable[dict]) -> list[ToolEvidence]:
             continue
         data = event['data']
         if event['type'] == 'tool/call' and data.get('callId'):
-            calls.setdefault(data['callId'], event)
+            calls.setdefault((data.get('turn'), data['callId']), event)
         elif event['type'] == 'tool/result':
-            call_id = result_call_id(event)
-            call = calls.get(call_id)
-            if call is not None and call['data'].get('turn') == data.get('turn'):
-                results.setdefault(call_id, event)
-    return [ToolEvidence(call, results.get(call_id)) for call_id, call in calls.items()]
+            key = (data.get('turn'), result_call_id(event))
+            if key in calls:
+                results.setdefault(key, event)
+    return [ToolEvidence(call, results.get(key)) for key, call in calls.items()]

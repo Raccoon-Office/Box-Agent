@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,23 @@ class ClosedTurn:
     step_skills: dict[int, SkillVersion | None] = field(default_factory=dict)
 
 
+def join_prompt(parts: list[ClosedTurn], boundary: dict) -> ClosedTurn:
+    """Keep source sequences intact. Tool steps restart at one on each continuation."""
+    first, last = parts[0], parts[-1]
+    job = {**first.job, **boundary, "end_seq": last.job["end_seq"], "closed_at": last.job["closed_at"],
+           "end_reason": last.job["end_reason"], "closure_id": last.job["closure_id"]}
+    events, skills = [], {}
+    for part in parts:
+        offset = max(skills, default=0)
+        skills.update({offset + step: owner for step, owner in part.step_skills.items()})
+        for event in part.events:
+            if offset and event["type"] == "tool/call" and original_event(event):
+                data = event["data"]
+                event = {**event, "data": {**data, "step": offset + data["step"]}}
+            events.append(event)
+    return ClosedTurn(job, first.header, tuple(events), skills)
+
+
 class LogReader:
     def __init__(self, scope: Scope, *, allow_unowned: bool = False) -> None:
         self.scope = scope
@@ -39,6 +57,7 @@ class LogReader:
         path = Path(path).resolve()
         source_id, prefix = digest(str(path)), hashlib.sha256()
         turns, events = [], []
+        prompt = []
         skills = SkillUsage() if attribution else None
         last_read = None
         step_skills = {}
@@ -96,10 +115,24 @@ class LogReader:
                     raise InvalidSource("unknown non-ignorable event")
                 if not isinstance(data, dict):
                     raise InvalidSource("invalid event payload")
+                if kind == "experience/prompt_end":
+                    if (prompt and data.get("scope") == self.scope.__dict__
+                            and data.get("turn") == prompt[0].job["turn"] and active is None):
+                        boundary = {"source_id": source_id, "generation": generation,
+                                    "position": position, "prefix_hash": prefix.hexdigest()}
+                        if position > threshold:
+                            # Never pass recovery evidence to a different model service.
+                            for _, group in groupby(prompt, key=lambda t: t.job["learning_route"]):
+                                turns.append(join_prompt(list(group), boundary))
+                    prompt = []
+                    continue
                 if kind == "user/message" and data.get("message", data).get("source", "user") == "user":
                     latest_user = event
                 if kind == "experience/subjects":
                     ownership = data
+                    if prompt and (data.get("prompt_turn") != prompt[0].job["turn"]
+                                   or data.get("scope") != self.scope.__dict__):
+                        prompt = []
                     if data.get("scope") != self.scope.__dict__:
                         if skills is not None and not self.allow_unowned:
                             skills = SkillUsage()
@@ -135,7 +168,8 @@ class LogReader:
                          and ownership.get("backend") == "local-json"
                          and ownership.get("external_qa") is True and ownership.get("turn") == active
                          and scope_valid)
-                if public and (owned or self.allow_unowned) and position > threshold:
+                deferred = owned and ownership.get("prompt_turn") is not None
+                if public and (owned or self.allow_unowned) and (position > threshold or deferred):
                     job = {**boundary, "path": str(path), "session_id": header["id"], "turn": active,
                            "start_seq": events[0]["seq"], "end_seq": event["seq"],
                            "scope": self.scope.__dict__, "learning_route": ownership.get("learning_route"),
@@ -144,7 +178,8 @@ class LogReader:
                            "closed_at": event.get("time", 0),
                            "closure_id": digest(header["id"], active, event["seq"], data),
                            "end_reason": data.get("reason", {})}
-                    turns.append(ClosedTurn(job, header, tuple(events), step_skills))
+                    target = prompt if deferred else turns
+                    target.append(ClosedTurn(job, header, tuple(events), step_skills))
                 active, events, latest_user = None, [], None
             if not cursor_seen:
                 raise InvalidSource("source truncated or cursor prefix unavailable")

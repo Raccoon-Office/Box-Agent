@@ -37,6 +37,7 @@ class ExperienceRuntime:
         self._main_session = not context.options.utility and not header.get("parentSession")
         self._qa_config = self.config
         self.submitting_qa = False
+        self.prompt_turn = None
         self.scope = self.current_scope()
         settings = context.config.agent
         if self.config.state_dir:
@@ -321,8 +322,8 @@ class LearningQueue:
             self.diagnose("skill_sync", error)
 
     async def sync_skills(self, skills: set[str] | None = None, *, live=False) -> int:
-        async with self.store.user_lock("publication"):
-            changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store, skills, live)
+        # SkillDocuments already locks each Skill independently.
+        changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store, skills, live)
         if changed:
             self.emit("self_evolve.skills_updated", files=changed)
         return changed
@@ -348,10 +349,6 @@ class LearningQueue:
                     return
                 summary = await self._learn_job(job)
             if summary is not None:
-                changed_skills = {entry["skill"] for entry in job["progress"]["commits"]
-                                  if entry["skill"] and entry["operations"]}
-                if changed_skills:
-                    await self.publish(changed_skills)
                 self.emit("self_evolve.qa_completed", qa_id=job["qa_id"], facts=len(summary["fact_ids"]),
                           observation_operations=summary["observations_saved"])
             await asyncio.sleep(0)
@@ -364,11 +361,16 @@ class LearningQueue:
                 # without reopening evidence or calling a different model.
                 if "commits" not in job["progress"]:
                     raise InvalidSource("missing prepared operations")
-                facts = job["snapshot"] or []
+                windows = []
             else:
                 turn = await run_session_io(self.reader.read_job, job["locator"])
-                facts = await self.extract_windows(job, turn)
-            results = await ObservationConsolidator(self.records, self.model, self.store).process(job, facts)
+                windows, unknown = error_windows(turn)
+                job["progress"]["unknown_call_ids"] = unknown
+            job["progress"].setdefault("error_windows", {})
+            facts = job["snapshot"] = job["snapshot"] or []
+            results = await ObservationConsolidator(self.records, self.model, self.store).process(
+                job, facts, windows=windows, extract=self._extract_group, publish=self.publish,
+            )
             summary = {"fact_ids": [f["fact_id"] for f in facts], "observations_saved": len(results),
                        "error_windows": job["progress"]["error_windows"], "prompt_version": PROMPT_VERSION,
                        "unknown_call_ids": job["progress"]["unknown_call_ids"],
@@ -377,7 +379,7 @@ class LearningQueue:
                                  progress=summary, snapshot=None, error=None)
             return summary
         except Exception as error:
-            if isinstance(error, (OSError, sqlite3.Error)) and "commits" in job["progress"]:
+            if isinstance(error, (OSError, sqlite3.Error)) and job["state"] == "committing":
                 # A rename may already have succeeded. Keep the prepared transaction
                 # at the head until storage is available on a later wake or restart.
                 await run_session_io(self.store.checkpoint, qa, state="committing", error=type(error).__name__)
@@ -385,26 +387,38 @@ class LearningQueue:
             attempts = job["attempts"] + 1
             terminal = attempts >= 3 or isinstance(error, InvalidSource)
             code = self.diagnose("learn", error)
-            await run_session_io(self.store.checkpoint, qa, state="failed" if terminal else "pending",
-                                 attempts=attempts, error=code)
+            if terminal:
+                # Only receipts are useful once there will be no further retry.
+                refs = [ref for entry in job["progress"].get("commits", []) for ref in entry.get("result_refs", [])]
+                await run_session_io(self.store.checkpoint, qa, state="failed", attempts=attempts, error=code,
+                                     snapshot=None, progress={"result_refs": refs})
+                return
+            await run_session_io(self.store.checkpoint, qa, state="pending", attempts=attempts, error=code)
 
     async def extract_windows(self, job, turn, *, identity=None):
         windows, unknown = error_windows(turn)
-        progress = job["progress"]
-        progress["unknown_call_ids"] = unknown
-        completed = progress.setdefault("error_windows", {})
-        facts = list(job["snapshot"] or ())
+        job["progress"]["unknown_call_ids"] = unknown
+        job["progress"].setdefault("error_windows", {})
+        job["snapshot"] = job["snapshot"] or []
+        await self._extract_group(job, windows, asyncio.Lock(), identity=identity)
+        return job["snapshot"]
+
+    async def _extract_group(self, job, windows, checkpoint, *, identity=None):
+        completed = job["progress"]["error_windows"]
+        extracted = []
         for window in windows:
             if window.window_id in completed:
                 continue
             extractor = FactExtractor(self.model)
             new_facts = await extractor.extract(window, extraction_id=identity)
-            await run_session_io(self.reader.validate_job, turn.job)
-            facts.extend(new_facts)
+            await run_session_io(self.reader.validate_job, window.turn.job)
+            extracted.extend(new_facts)
             fact_ids = [f["fact_id"] for f in new_facts]
-            completed[window.window_id] = {**window.record(), "fact_ids": fact_ids, "input": extractor.input_profile}
-            await run_session_io(self.store.checkpoint_learning, job, snapshot=facts, progress=progress,
-                                 state="extracting")
+            async with checkpoint:
+                job["snapshot"].extend(new_facts)
+                completed[window.window_id] = {**window.record(), "fact_ids": fact_ids, "input": extractor.input_profile}
+                await run_session_io(self.store.checkpoint_learning, job, snapshot=job["snapshot"],
+                                     progress=job["progress"], state="extracting")
             self.emit("self_evolve.extracted", qa_id=job["qa_id"], window_id=window.window_id,
-                              fact_ids=fact_ids, input_profile=extractor.input_profile)
-        return facts
+                      fact_ids=fact_ids, input_profile=extractor.input_profile)
+        return extracted

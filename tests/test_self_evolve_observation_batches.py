@@ -193,17 +193,89 @@ async def test_unowned_facts_see_only_active_unowned_observations(memory):
     assert memory[0].path(None).name == "unassigned.json"
 
 
-async def test_budget_failure_preserves_completed_sibling_decision_for_retry(memory):
-    row = fact("old")
-    seed(memory, row, observation("long", [row], "x" * 4000))
+async def test_budget_failure_saves_other_skill_immediately_and_retries_only_failed_skill(memory):
+    async def respond(payload):
+        return [new_row("short advice", ["F1"])]
+
     data = [fact("sheet"), fact("slide", "slides")]
-    provider = Provider()
+    data[0]["content"] *= 800
+    provider = Provider(respond)
     with pytest.raises(EvidenceRejected, match="input_too_large"):
         await consolidate(memory, data, provider, max_extraction_input_chars=len(OPERATION_CONSOLIDATION_PROMPT) + 1500)
     assert [p["new_facts"][0]["content"] for p in provider.requests] == ["slide"]
-    assert not memory[0].path("slides").exists()
+    before = memory[0].path("slides").read_bytes()
+    assert len(json.loads(before)["observations"]) == 1
+    assert not memory[0].path("sheets").exists()
     await consolidate(memory, data, provider)
-    assert [p["new_facts"][0]["content"] for p in provider.requests] == ["slide", "sheet"]
+    assert memory[0].path("slides").read_bytes() == before
+    assert [p["new_facts"][0]["content"] for p in provider.requests] == ["slide", data[0]["content"]]
+    assert len(memory[0].load("sheets")["observations"]) == 1
+
+
+async def test_long_historical_rationale_stays_local_without_blocking_new_advice(memory):
+    old = fact("prior")
+    long_reason = "旧报错详情" * 3000
+    seed(memory, old, {**observation("old", [old]), "rationale": long_reason})
+    provider = Provider()
+    await consolidate(memory, [fact("new")], provider,
+                      max_extraction_input_chars=len(OPERATION_CONSOLIDATION_PROMPT) + 1500)
+    assert len(provider.requests[0]["related_observations"][0]["rationale"]) <= 100
+    saved = memory[0].load("sheets")["observations"]
+    assert len(saved) == 2 and len(saved["old"]) == 1
+    assert saved["old"][0]["rationale"] == long_reason
+
+
+async def test_oversize_rewrite_preserves_the_last_published_advice(memory):
+    old = fact("prior")
+    seed(memory, old, observation("old", [old]))
+    before = memory[0].path("sheets").read_bytes()
+
+    async def rewrite(payload):
+        row, = payload["related_observations"]
+        return [{**row, "content": "a" * 101, "fact_refs": ["F1"]}]
+
+    with pytest.raises(EvidenceRejected, match="invalid_observation_content"):
+        await consolidate(memory, [fact("new")], Provider(rewrite))
+    assert memory[0].path("sheets").read_bytes() == before
+
+
+async def test_old_excess_is_trimmed_before_learning_and_after_each_batch(memory):
+    records, store = memory
+    doc = records.load("sheets")
+    for i in range(30):
+        key = f"old-{i:02d}"
+        row = fact(key, qa=key)
+        doc["facts"][key] = {**row, "status": "active"}
+        doc["observations"][key] = [{**observation(key, [row]), "revision": 1}]
+    path = records.path("sheets")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(doc))
+    provider = Provider()
+    saved = await consolidate(memory, [fact(f"new-{i}") for i in range(17)], provider)
+    assert [len(p["related_observations"]) for p in provider.requests] == [10, 10, 10]
+    persisted = json.loads(path.read_bytes())
+    assert sum(map(len, persisted["observations"].values())) == 10
+    assert "old-29" not in path.read_text()
+    assert all(r["observation_id"] in persisted["observations"] for r in saved)
+    assert all(set(h[-1]["fact_ids"]) <= persisted["facts"].keys() for h in persisted["observations"].values())
+
+
+async def test_repeated_updates_never_leave_more_than_ten_advice_texts(memory):
+    records, store = memory
+    row = fact("first")
+    seed(memory, row, observation("one", [row]))
+
+    async def update(payload):
+        old, = payload["related_observations"]
+        return [{**old, "content": payload["new_facts"][0]["content"], "fact_refs": ["F1"]}]
+
+    for i in range(13):
+        key = f"qa-{i}"
+        store.enqueue({"qa_id": key})
+        await consolidate(memory, [fact(key, qa=key)], Provider(update), qa_id=key)
+        history = json.loads(records.path("sheets").read_bytes())["observations"]["one"]
+        assert len(history) <= 10 and history[-1]["content"] == key
+        assert history[-1]["revision"] == i + 2 and len(history[-1]["fact_ids"]) == i + 2
 
 
 async def test_restart_after_atomic_replace_keeps_all_revisions_without_relearning(memory, monkeypatch):

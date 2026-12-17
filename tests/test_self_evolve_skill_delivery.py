@@ -10,7 +10,7 @@ import pytest
 
 from box_agent.agent_session import AgentSession
 from box_agent.events import DoneEvent, StopReason
-from box_agent.plugins.self_evolve import create_runtime
+from box_agent.plugins.self_evolve import create_runtime, run_qa
 from box_agent.plugins.self_evolve.config import SelfEvolveConfig
 from box_agent.plugins.self_evolve.models import EvidenceRejected
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
@@ -147,7 +147,7 @@ def test_published_block_skips_duplicates_and_long_items_without_cutting_instruc
     assert source_parts(text)[1] == "METHOD_BODY"
 
 
-async def test_top10_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp_path):
+async def test_only_ten_ranked_experiences_are_saved_without_a_reserve_list(tmp_path):
     loader = loader_at(tmp_path / "skills")
     config = config_at(tmp_path)
     ctx = SessionContext(config, SessionOptions(workspace_dir=tmp_path), HostBindings())
@@ -164,7 +164,7 @@ async def test_top10_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp
         ops = []
         for i in range(21):
             # Two separate records support the same advice across different QAs.
-            sources = [other] if i == 20 else same_step if i == 9 else [facts[0]]
+            sources = [other] if i == 20 else [same_step[1]] if i == 19 else same_step if i == 9 else [facts[0]]
             advice = 20 if i == 19 else i
             rec = observation(f"o{i:02d}", sources, f"advice-{advice:02d}.")
             ops.append({"record": rec, "expected_revision": 0, "reason": "seed"})
@@ -178,17 +178,19 @@ async def test_top10_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp
         assert text.index("advice-20.") < text.index("advice-00.")
         assert "advice-09." not in text
         mtime = path.stat().st_mtime_ns
-        doc = runtime.records.load("demo")
-        doc["observations"]["o09"][-1]["content"] += " off-page edit"
-        runtime.records.save(doc)
+        doc = json.loads(runtime.records.path("demo").read_bytes())
+        assert len(doc["observations"]) == 10 and "o09" not in doc["observations"]
+        assert set(doc["observations"]["o19"][-1]["fact_ids"]) == {"f1", "other"}
+        assert "f2" not in doc["facts"]
         assert await runtime.sync_skills() == 0 and path.stat().st_mtime_ns == mtime
         await runtime.disable("o00", "withdrawn", identity="disable")
-        assert "advice-09." in path.read_text() and "advice-00." not in path.read_text()
+        assert path.read_text().count("advice-") == 9
+        assert "advice-09." not in path.read_text() and "advice-00." not in path.read_text()
         await runtime.invalidate(["f0"], "incorrect", identity="invalid")
         assert path.read_text().count("advice-") == 1 and "advice-20." in path.read_text()
         await runtime.invalidate(["other"], "incorrect", identity="invalid-other")
         assert BEGIN not in path.read_text() and END not in path.read_text()
-        assert len(runtime.records.load("demo")["observations"]) == 21
+        assert len(runtime.records.load("demo")["observations"]) <= 10
     finally:
         await runtime.aclose()
 
@@ -291,6 +293,38 @@ async def test_unversioned_skill_keeps_experience_across_body_edits(tmp_path):
         result = await session.agent.tools["get_skill"].execute("demo")
         assert "REVISED_BODY" in result.content and "PUBLISHED" in result.content
         assert copy.exists()
+    finally:
+        await app.aclose()
+
+
+async def test_missing_version_keeps_reading_and_learning_on_the_last_known_version(tmp_path):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    app, loader = create_runtime(), loader_at(tmp_path / "skills")
+    source = loader.get_skill("demo").skill_path
+    plain = source.read_text()
+    source.write_text(plain.replace("name: demo", "name: demo\nversion: release-a"))
+    loader.discover_skills()
+    try:
+        session, rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        await rt.drain()
+        copy = seed_experience(rt, loader.get_skill("demo"))
+        await rt.sync_skills()
+        source.write_text(plain)
+        loader.discover_skills()
+        tool = session.agent.tools["get_skill"]
+        read = await tool.execute("demo")
+        assert read.raw_output["skill_reference"]["base_revision"] == "release-a"
+        assert "PENDING" in read.content
+        await rt.skill_loader.refresh()
+        assert "PENDING" in rt.skill_loader.get_skill("demo").content
+        _ = [event async for event in run_qa(session, "Try demo again.")]
+        await rt.drain()
+        assert "先核对已安装的名称。" in copy.read_text()
+        assert "先核对已安装的名称。" in (await tool.execute("demo")).content
+        source.write_text(plain.replace("name: demo", "name: demo\nversion: release-b"))
+        assert BEGIN not in (await tool.execute("demo")).content
+        assert not copy.exists() and not rt.records.load("demo")["facts"]
     finally:
         await app.aclose()
 

@@ -14,6 +14,9 @@ from .attribution import UNVERSIONED, SkillVersion, fact_owner
 from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps
 from .store import lock_file
 
+MAX_ITEMS = 10
+MAX_ITEM_CHARS = 100
+
 
 def file_key(name: str) -> str:
     if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,100}", name):
@@ -40,6 +43,11 @@ def atomic_write(path: Path, data: bytes) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def recorded_version(doc: dict) -> str | None:
+    # Older files recorded the version only on individual facts.
+    return doc.get("base_revision") or next((o.revision for f in doc["facts"].values() if (o := fact_owner(f))), None)
 
 
 def current_fact(document: dict, fact: dict) -> bool:
@@ -71,19 +79,55 @@ def eligible_observations(document: dict, owner: SkillVersion | None, invalidate
     return rows
 
 
-def ranked_observations(document: dict, owner: SkillVersion, invalidated: set[str]) -> list[dict]:
-    """Combine support for identical advice without changing the underlying histories."""
+def _best(document: dict, candidates: list[dict]) -> list[dict]:
+    """The same ten suggestions, with their evidence, are stored, learned and published."""
     rows = {}
     evidence = {}
-    for row in eligible_observations(document, owner, invalidated):
-        text = (row["scenario"] + row["content"]).strip()
-        rows.setdefault(text, row)  # Eligible rows are ordered by observation ID.
+    for row in candidates:
+        text = row["scenario"] + row["content"]
+        if len(text) > MAX_ITEM_CHARS or len(text.splitlines()) != 1:
+            continue
+        text = text.strip()
+        if text in rows:
+            ids = dict.fromkeys([*rows[text]["fact_ids"], *row["fact_ids"]])
+            rows[text] = {**rows[text], "fact_ids": list(ids)}
+        else:
+            rows[text] = row
         steps = evidence.setdefault(text, set())
         for fid in row["fact_ids"]:
             fact = document["facts"][fid]
             steps.update((fact["source_qa_id"], step) for step in fact_evidence_steps(fact))
     ranked = sorted(rows, key=lambda text: (-len(evidence[text]), rows[text]["observation_id"]))
-    return [rows[text] for text in ranked]
+    return [rows[text] for text in ranked[:MAX_ITEMS]]
+
+
+def ranked_observations(document: dict, owner: SkillVersion | None, invalidated: set[str]) -> list[dict]:
+    return _best(document, eligible_observations(document, owner, invalidated))
+
+
+def compact_observations(document: dict) -> bool:
+    """Drop excess advice and evidence used only by discarded entries."""
+    histories = document["observations"]
+    if not histories:
+        return False
+    active = [h[-1] for _, h in sorted(histories.items()) if h[-1]["status"] == "active"]
+    best = _best(document, active)
+    if len(best) == len(active) and sum(map(len, histories.values())) <= MAX_ITEMS:
+        return False
+    retained = {row["observation_id"]: [row] for row in best}
+    for oid, history in histories.items():
+        if len(retained) == MAX_ITEMS:
+            break
+        if history[-1]["status"] != "active":
+            retained[oid] = [history[-1]]
+    used = {fid for history in retained.values() for fid in history[-1]["fact_ids"]}
+    for history in histories.values():
+        for row in history:
+            for fid in row["fact_ids"]:
+                if fid not in used:
+                    document["facts"].pop(fid, None)
+    document["observations"] = retained
+    return True
 
 
 def apply_operations(document: dict, operations: list[dict]) -> bool:
@@ -94,9 +138,9 @@ def apply_operations(document: dict, operations: list[dict]) -> bool:
         revisions = document["observations"].setdefault(record["observation_id"], [])
         index = operation["expected_revision"]
         new = {**record, "revision": index + 1, "change_reason": operation["reason"]}
-        if index < len(revisions) and revisions[index] == new:
+        if new in revisions:
             continue
-        if index != len(revisions):
+        if index != (revisions[-1]["revision"] if revisions else 0):
             raise EvidenceRejected("observation_revision_conflict")
         revisions.append(new)
         changed = True
@@ -133,17 +177,16 @@ class LocalRecords:
 
     def select_version(self, doc: dict, revision: str, copies: set[Path]) -> None:
         """Called under the Skill lock. A change resets the entire method, including rollback."""
-        current = doc.get("base_revision")
-        if current == revision:
+        current = recorded_version(doc)
+        if current and revision == UNVERSIONED:
+            revision = current
+        if doc.get("base_revision") == revision:
             return
-        if not current:  # Older records stored the version only on the facts.
-            current = next((owner.revision for f in doc["facts"].values() if (owner := fact_owner(f))), None)
         if current and current != revision:
-            if revision == UNVERSIONED:  # No version number, no confirmed upgrade.
-                return
             for path in copies:
                 path.unlink(missing_ok=True)
             copies.clear()
+            doc.pop("last_qa_id", None)
             doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000)
         doc["base_revision"] = revision
         self._write(doc)
@@ -168,13 +211,27 @@ class LocalRecords:
             return True
 
     def _write(self, document: dict) -> None:
+        compact_observations(document)
+        self._persist(document)
+
+    def _persist(self, document: dict) -> None:
         payload = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         atomic_write(self.path(document["skill"]), payload.encode())
 
-    def commit(self, skill: str | None, facts: list[dict], operations: list[dict], store) -> list[dict]:
+    def load_for_sync(self, path: Path) -> dict:
+        """Migrate legacy files under the same Skill lock used for publication."""
+        doc = json.loads(path.read_bytes())
+        if compact_observations(doc):
+            self._persist(doc)
+        return doc
+
+    def commit(self, skill: str | None, facts: list[dict], operations: list[dict], store, *, qa_id=None) -> list[dict]:
         doc = self.load(skill)
+        # A crash can happen after the JSON rename but before its queue receipt.
+        if qa_id and doc.get("last_qa_id") == qa_id:
+            return [op for op in operations if op["record"]["observation_id"] in doc["observations"]]
         invalidated = store.invalidated_fact_ids()
-        changed = False
+        changed = compact_observations(doc)
         for fact in facts:
             if not current_fact(doc, fact):
                 continue
@@ -199,6 +256,9 @@ class LocalRecords:
                 if invalidated.intersection(record["fact_ids"]):
                     raise EvidenceRejected("invalidated_evidence")
                 changed = True
-        if changed and not self.save(doc):
-            return []
-        return accepted
+        if changed:
+            if qa_id:
+                doc["last_qa_id"] = qa_id
+            if not self.save(doc):
+                return []
+        return [op for op in accepted if op["record"]["observation_id"] in doc["observations"]]

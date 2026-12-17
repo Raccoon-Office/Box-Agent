@@ -63,7 +63,7 @@ class ErrorWindow:
         calls = (*self.previous, *self.failed, *(row for group in self.following for row in group))
         for row in calls:
             outcome = row.outcome
-            rows[row.call_id] = {
+            rows[row.call['seq']] = {
                 'step': row.call['data']['step'], 'tool_name': row.name,
                 'arguments': safe(row.call['data'].get('arguments', {})),
                 'result': {'success': row.success, 'content': safe(outcome.get('content'))}
@@ -72,16 +72,16 @@ class ErrorWindow:
             }
         for limit in (12000, 6000, 3000, 1500, 750):
             view = {}
-            for call_id, original in rows.items():
+            for seq, original in rows.items():
                 row = {**original, 'arguments': excerpt(original['arguments'], limit),
                        'error': excerpt(original['error'], limit)}
                 if original['result'] is not None:
                     row['result'] = {**original['result'], 'content': excerpt(original['result']['content'], limit)}
-                view[call_id] = row
+                view[seq] = row
             payload = {
-                'previous_round': [view[row.call_id] for row in self.previous],
-                'failed_round': [view[row.call_id] for row in self.failed],
-                'following_rounds': [[view[row.call_id] for row in group] for group in self.following],
+                'previous_round': [view[row.call['seq']] for row in self.previous],
+                'failed_round': [view[row.call['seq']] for row in self.failed],
+                'following_rounds': [[view[row.call['seq']] for row in group] for group in self.following],
             }
             if len(canonical(payload)) <= budget:
                 break
@@ -92,9 +92,9 @@ class ErrorWindow:
         for call in self.failed:
             if call.success is not False:
                 continue
-            row = view[call.call_id]
+            row = view[call.call['seq']]
             seqs = [call.call['seq'], call.result['seq']]
-            cropped = row != rows[call.call_id]
+            cropped = row != rows[call.call['seq']]
             refs.append({
                 'evidence_id': f'EV-{self.failed_step}-{digest(self.window_id, seqs)}',
                 'source_id': source_id, 'session_id': self.turn.header['id'],

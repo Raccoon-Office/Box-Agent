@@ -46,6 +46,20 @@ async def qa_scope(session: AgentSession, runtime: ExperienceRuntime, settings: 
         finally:
             if token is not None:
                 _prepared_run.reset(token)
+            if runtime.prompt_turn is not None:
+                first, runtime.prompt_turn = runtime.prompt_turn, None
+                log = session.agent.session_log
+
+                def close_prompt():
+                    log.append("experience/prompt_end", {"turn": first, "scope": runtime.scope.__dict__},
+                               ignorable=True)
+                    log.flush()
+
+                try:
+                    await run_session_write(log, close_prompt)
+                    await runtime.enqueue_closed(log.path)
+                except Exception as error:
+                    runtime.diagnose("close_prompt", error)
     finally:
         runtime.submitting_qa = False
 
@@ -116,21 +130,28 @@ class ExperienceBindings:
                         yield event
                 return
 
+            context = self.runtime.context
+            defer = (self.runtime.submitting_qa and context.options.profile == "acp"
+                     and context.config.agent.goal_autopilot_enabled)
+
             def mark_owner():
-                log.append("experience/subjects", {"turn": log.next_turn_number(), "scope": self.runtime.scope.__dict__,
-                           "external_qa": True, "backend": "local-json", "learning_route": route,
-                           "conditions": self.runtime.conditions},
-                           ignorable=True)
+                turn = log.next_turn_number()
+                owner = {"turn": turn, "scope": self.runtime.scope.__dict__, "external_qa": True,
+                         "backend": "local-json", "learning_route": route, "conditions": self.runtime.conditions}
+                if defer:
+                    self.runtime.prompt_turn = self.runtime.prompt_turn or turn
+                    owner["prompt_turn"] = self.runtime.prompt_turn
+                log.append("experience/subjects", owner, ignorable=True)
 
             try:
                 await run_session_write(log, mark_owner)
             except Exception as error:
                 self.runtime.diagnose("mark_owner", error)
             events = original(*args, **kwargs)
-            collected = False
+            collected = defer
             try:
                 async for event in events:
-                    if isinstance(event, DoneEvent):
+                    if not collected and isinstance(event, DoneEvent):
                         await self.runtime.enqueue_closed(log.path)
                         collected = True
                     yield event

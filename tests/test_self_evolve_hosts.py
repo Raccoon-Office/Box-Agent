@@ -14,6 +14,7 @@ from box_agent.api import RunRequest
 from box_agent.plugins.self_evolve import run_qa
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.plugins.self_evolve.skill_documents import BEGIN
+from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from box_agent.sdk import AgentClient
@@ -146,6 +147,53 @@ async def test_acp_learning_uses_the_selected_endpoint_even_on_a_deferred_switch
         second = runtime.store.jobs()[-1]
         assert first["locator"]["learning_route"] != second["locator"]["learning_route"]
         assert ".invalid" not in json.dumps([first["locator"], second["locator"]])
+    finally:
+        await adapter.aclose()
+
+
+async def test_acp_autopilot_learns_one_prompt_including_the_successful_retry(tmp_path):
+    class RetryProvider(LearningProvider):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if len(self.requests) == 3:
+                # The first run read demo, failed to read absent, then ended.
+                await runtime.drain()
+                during.extend(runtime.store.jobs())
+                self.requests.append([])
+                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[ToolCall(
+                    id="read-2", type="function", function=FunctionCall(
+                        name="get_skill", arguments={"skill_name": "demo"}))])
+            else:
+                async for event in super().generate_stream(messages, tools=tools, **kwargs):
+                    yield event
+
+        async def generate(self, messages, *args, call_kind="", **kwargs):
+            if call_kind == "experience_extract":
+                windows.append(json.loads(messages[1].content))
+            return await super().generate(messages, *args, call_kind=call_kind, **kwargs)
+
+    config = config_at(tmp_path, learn=True, use_experience=False)
+    config.agent.goal_autopilot_enabled = True
+    config.agent.goal_autopilot_max_turns = 1
+    loader = loader_at(tmp_path / "skills")
+    during, windows = [], []
+    adapter = BoxACPAgent(AsyncMock(), config, RetryProvider(), [GetSkillTool(loader)], "BASE", skill_loader=loader)
+    try:
+        session = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], sessionMode="general",
+                                            goal={"objective": "finish this", "status": "active"})
+        state = adapter._sessions[session.session_id]
+        runtime = state.plugin_session.activation.registry.require(ExperienceRuntime)
+        result = await adapter.prompt(session.session_id, [{"type": "text", "text": "Try the method."}])
+        assert result.field_meta["goalAutopilot"]["continuations"] == 1
+        await runtime.drain()
+        assert not during
+        job, = runtime.store.jobs()
+        assert job["state"] == "completed"
+        window, = windows
+        assert window["failed_round"][0]["result"]["success"] is False
+        assert window["following_rounds"][0][0]["result"]["success"] is True
+        assert window["following_rounds"][0][0]["arguments"] == {"skill_name": "demo"}
+        assert len(runtime.records.load("demo")["observations"]) == 1
+        assert runtime.reader.read_job(job["locator"]).job["qa_id"] == job["qa_id"]
     finally:
         await adapter.aclose()
 

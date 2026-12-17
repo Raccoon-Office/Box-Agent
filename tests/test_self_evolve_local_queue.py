@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from threading import Event
 
 import pytest
 
@@ -11,6 +12,7 @@ from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.schema import LLMResponse
 from box_agent.session_context import HostBindings, SessionContext, SessionOptions
 from box_agent.session_log import SessionLog
+from box_agent.tools.skill_loader import SkillLoader
 from tests.test_agent_session import session_config
 
 
@@ -71,6 +73,121 @@ def close_qa(log, turn, name, scope, *, backend="local-json", model=None, legacy
                                   "message": {"role": "tool", "tool_call_id": call, "content": name}})
     log.append("turn/end", {"turn": turn})
     log.flush()
+
+
+def close_two_skills(log, scope, model, first="slow"):
+    log.append("user/message", {"message": {"role": "user", "content": "update both"}})
+    log.append("experience/subjects", {"scope": scope.__dict__, "turn": 1, "external_qa": True,
+                                      "backend": "local-json", "learning_route": learning_route(model)}, ignorable=True)
+    log.append("turn/start", {"turn": 1})
+    for step, name in enumerate(["get_skill", first, "get_skill", "fast"], 1):
+        call = f"call-{step}"
+        log.append("tool/call", {"turn": 1, "step": step, "name": name, "callId": call, "arguments": {}})
+        result = {"success": name == "get_skill", "content": name}
+        if result["success"]:
+            result["rawOutput"] = {"skill_reference": {"name": "sheets" if step == 1 else "slides",
+                                                       "base_revision": "1.0"}}
+        log.append("tool/result", {"turn": 1, "step": step, "result": result,
+                                   "message": {"role": "tool", "tool_call_id": call, "content": name}})
+    log.append("turn/end", {"turn": 1})
+    log.flush()
+
+
+def two_skill_runtime(tmp_path):
+    rt = runtime_at(tmp_path)
+    for name in ("sheets", "slides"):
+        folder = tmp_path / "skills" / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: example\nversion: 1.0\n---\nBODY")
+    rt.source_loader = SkillLoader(sources=[(tmp_path / "skills", "user")])
+    rt.source_loader.discover_skills()
+    return rt
+
+
+@pytest.mark.parametrize("stage", ["experience_extract", "experience_consolidate", "save", "publish"])
+async def test_one_slow_skill_does_not_delay_another_skills_publication(tmp_path, monkeypatch, stage):
+    model, rt = QueueModel(), two_skill_runtime(tmp_path)
+    log = SessionLog.create(tmp_path / "logs", session_id="two-skills", cwd=tmp_path)
+    started, release = Event(), Event()
+    generate, sync = model.generate, rt.documents.sync
+
+    async def delayed(messages, *, call_kind):
+        if call_kind == stage:
+            payload = json.loads(messages[1].content)
+            name = (payload["failed_round"][0]["tool_name"] if stage == "experience_extract"
+                    else payload["new_facts"][0]["content"])
+            if name == "slow":
+                started.set()
+                await asyncio.to_thread(release.wait, 8)
+        return await generate(messages, call_kind=call_kind)
+
+    try:
+        monkeypatch.setattr(model, "generate", delayed)
+        await rt.start(model, log)
+        await rt.drain()
+        save = rt.records.save
+
+        def slow_save(doc):
+            if stage == "save" and doc["skill"] == "sheets":
+                started.set()
+                release.wait(8)
+            return save(doc)
+
+        def slow_sync(loader, records, store, skills, live):
+            if stage == "publish" and skills and "sheets" in skills:
+                started.set()
+                release.wait(8)
+            return sync(loader, records, store, skills, live)
+
+        monkeypatch.setattr(rt.records, "save", slow_save)
+        monkeypatch.setattr(rt.documents, "sync", slow_sync)
+        close_two_skills(log, rt.scope, model)
+        await rt.enqueue_closed(log.path)
+        assert await asyncio.to_thread(started.wait, 2)
+        path = rt.documents.path(rt.source_loader.get_skill("slides"), "1.0")
+        for _ in range(150):
+            if path.exists():
+                break
+            await asyncio.sleep(.01)
+        assert path.exists() and "fast" in path.read_text()
+        assert len(rt.records.load("slides")["observations"]) == 1
+        assert not rt.documents.path(rt.source_loader.get_skill("sheets"), "1.0").exists()
+        release.set()
+        await asyncio.wait_for(rt.drain(), 3)
+        assert rt.store.jobs()[0]["state"] == "completed"
+        assert len(rt.store.jobs()[0]["progress"]["result_refs"]) == 2
+        assert "slow" in rt.documents.path(rt.source_loader.get_skill("sheets"), "1.0").read_text()
+    finally:
+        release.set()
+        await rt.aclose()
+        await rt.drain()
+        log.close()
+
+
+@pytest.mark.parametrize("first", ["invalid", "invalid-ref"])
+async def test_only_the_failing_skill_is_retried_and_the_next_qa_still_runs(tmp_path, first):
+    model, rt = QueueModel(), two_skill_runtime(tmp_path)
+    log = SessionLog.create(tmp_path / "logs", session_id="failed-skill", cwd=tmp_path)
+    try:
+        await rt.start(model, log)
+        close_two_skills(log, rt.scope, model, first)
+        close_qa(log, 2, "later", rt.scope, model=model)
+        await rt.enqueue_closed(log.path)
+        await rt.drain()
+        failed, later = rt.store.jobs()
+        assert (failed["state"], failed["attempts"], later["state"]) == ("failed", 3, "completed")
+        assert failed["snapshot"] is None and len(failed["progress"]["result_refs"]) == 1
+        assert model.extracted.count(first) == (3 if first == "invalid" else 1)
+        assert model.extracted.count("fast") == 1
+        calls = [p["new_facts"][0]["content"] for p in model.consolidations]
+        assert calls.count(first) == (0 if first == "invalid" else 3)
+        assert calls.count("fast") == 1 and calls[-1] == "later"
+        assert not rt.records.path("sheets").exists()
+        assert rt.documents.path(rt.source_loader.get_skill("slides"), "1.0").read_text().count("fast") == 1
+    finally:
+        await rt.aclose()
+        await rt.drain()
+        log.close()
 
 
 async def test_recovery_and_correction_never_borrow_a_different_endpoint(tmp_path):

@@ -21,15 +21,15 @@ from box_agent.tools.skill_tool import GetSkillTool
 
 from .attribution import UNVERSIONED, SkillVersion
 from .models import valid_text
-from .records import LocalRecords, atomic_write, file_key, ranked_observations
+from .records import (
+    MAX_ITEMS, MAX_ITEM_CHARS, LocalRecords, atomic_write, file_key, ranked_observations, recorded_version,
+)
 
 BEGIN = "<!-- box-agent:self-evolve:begin -->"
 END = "<!-- box-agent:self-evolve:end -->"
 NOTICE = "以下经验来自以往操作，请结合当前任务和已有的工具反馈，判断哪些做法可以沿用。"
 BLOCK_HEADER = "\n\n" + BEGIN + "\n## 操作经验\n\n" + NOTICE + "\n\n"
 BLOCK_FOOTER = END + "\n"
-MAX_ITEMS = 10
-MAX_ITEM_CHARS = 100
 MAX_BLOCK_CHARS = 800
 # Stuck optional reads must not occupy session-log threads or hold up exit.
 _READ_SLOTS = BoundedSemaphore(4)
@@ -118,12 +118,14 @@ class SkillDocuments:
         key = file_key(skill.name)
         path = self.records.path(skill.name)
         if not learn and not (self.root / key).is_dir() and not path.is_file():
-            return
+            return version
         copies = self._copies(key)
         if copies and all(p.parent.name == version_folder(version) for p in copies):
-            return
+            return version
         with self.records.locked(path):
-            self.records.select_version(self.records.load(skill.name), version, self._copies(key))
+            doc = self.records.load(skill.name)
+            self.records.select_version(doc, version, self._copies(key))
+            return doc["base_revision"]
 
     def sync(self, loader, records, store, skills: set[str] | None = None, live=True) -> int:
         """Publish only the current method. A detached worker cannot select an older version."""
@@ -136,7 +138,7 @@ class SkillDocuments:
                 continue
             try:
                 with records.locked(path):
-                    doc = json.loads(path.read_bytes())
+                    doc = records.load_for_sync(path)
                     copies = self._copies(path.stem)
                     changed += self._sync_skill(loader, doc, copies, invalidated, live)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
@@ -152,6 +154,8 @@ class SkillDocuments:
         if origin and not origin.broken and origin.skill_path and origin._source_markdown:
             source = source_parts(origin._source_markdown)
             revision = skill_version(origin)
+            if revision == UNVERSIONED:
+                revision = recorded_version(doc) or revision
             if live or not doc.get("base_revision"):
                 self.records.select_version(doc, revision, copies)
             if doc.get("base_revision") == revision:
@@ -233,7 +237,9 @@ class UserSkillLoader:
         version = skill_version(skill)
         try:
             if validated:
-                self.documents.select_version(skill, version, learn=self.settings().learn)
+                version = self.documents.select_version(skill, version, learn=self.settings().learn)
+            elif use_experience and version == UNVERSIONED:
+                version = recorded_version(self.documents.records.load(skill.name)) or version
             if not use_experience:
                 return skill, version
             text = self.documents.path(skill, version).read_text(encoding="utf-8")
