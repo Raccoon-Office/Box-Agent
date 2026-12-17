@@ -25,6 +25,123 @@ def make_shell(bash_id="shell", *, owner="owner", returncode=None):
     return bash.BackgroundShell(bash_id, "test", process, 0, owner_id=owner, lifetime="runtime")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code, status", [(0, "completed"), (7, "failed")])
+async def test_wait_wakes_on_silent_exit_and_retains_real_exit_status(manager, code, status):
+    shell = make_shell()
+    manager.add(shell)
+    tool = bash.BashOutputTool("owner")
+    poll = await tool.execute(shell.bash_id)
+    assert poll.status == "running" and poll.exit_code is None
+    assert "[status]:\nrunning" in poll.content and "[exit_code]" not in poll.content
+    pending = asyncio.create_task(tool.execute(shell.bash_id, wait_seconds=30))
+    await asyncio.sleep(0)
+    assert not pending.done()
+    shell.update_status(False, code)
+    result = await asyncio.wait_for(pending, 1)
+    assert result.success and result.status == status and result.exit_code == code
+    assert f"[status]:\n{status}" in result.content and f"[exit_code]:\n{code}" in result.content
+    assert (await asyncio.wait_for(tool.execute(shell.bash_id, wait_seconds=30), 1)).status == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX inherited stdout")
+@pytest.mark.parametrize("mode", ["output", "completion"])
+@pytest.mark.parametrize("code", [0, 7])
+async def test_shell_exit_wakes_wait_before_inherited_stdout_closes(manager, tmp_path, mode, code):
+    tool = bash.BashTool(workspace_dir=str(tmp_path), process_owner_id="owner")
+    reader = bash.BashOutputTool("owner")
+    started = await tool.execute(
+        "while [ ! -f go ]; do sleep 0.02; done; "
+        "(while [ ! -f release ]; do sleep 0.02; done; printf tail) & "
+        f"exit {code}",
+        run_in_background=True,
+    )
+    assert started.success, started.error
+    monitor = manager._monitor_tasks[started.bash_id]
+    try:
+        pending = asyncio.create_task(reader.execute(started.bash_id, wait_seconds=30, wait_for=mode))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        (tmp_path / "go").touch()
+        result = await asyncio.wait_for(pending, 3)
+        assert result.status == ("failed" if code else "completed")
+        assert result.exit_code == code and not monitor.done()
+        assert (await reader.execute(started.bash_id)).exit_code == code
+        (tmp_path / "release").touch()
+        await asyncio.wait_for(asyncio.shield(monitor), 3)
+        tail = await reader.execute(started.bash_id)
+        assert tail.stdout == "tail" and tail.exit_code == code
+        assert (await reader.execute(started.bash_id)).stdout == ""
+    finally:
+        (tmp_path / "go").touch()
+        (tmp_path / "release").touch()
+        await tool.cleanup_background_processes()
+
+
+@pytest.mark.asyncio
+async def test_completion_includes_buffered_tail_if_shell_exited_before_reader_starts(manager):
+    shell = make_shell(returncode=7)
+    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=[b"final", b""]))
+    shell.process.wait = AsyncMock(return_value=7)
+    manager.add(shell)
+    await manager.start_monitor(shell.bash_id)
+    monitor = manager._monitor_tasks[shell.bash_id]
+    result = await bash.BashOutputTool("owner").execute(shell.bash_id, wait_seconds=1, wait_for="completion")
+    await asyncio.wait_for(monitor, 1)
+    assert result.status == "failed" and result.exit_code == 7
+    assert result.stdout == "final" and shell.get_new_output() == []
+
+
+@pytest.mark.asyncio
+async def test_wait_reads_matching_lines_or_waits_for_completion_without_losing_output(manager):
+    shell = make_shell()
+    manager.add(shell)
+    tool = bash.BashOutputTool("owner")
+    shell.add_output("unrelated")
+    pending = asyncio.create_task(tool.execute(shell.bash_id, filter_str="frame", wait_seconds=30))
+    await asyncio.sleep(0)
+    assert not pending.done()
+    shell.add_output("frame 1")
+    result = await asyncio.wait_for(pending, 1)
+    assert result.status == "running" and result.stdout == "frame 1"
+    shell.add_output("frame 2")
+    assert (await asyncio.wait_for(tool.execute(shell.bash_id, wait_seconds=30), 1)).stdout == "frame 2"
+    shell.add_output("frame 3")
+    pending = asyncio.create_task(tool.execute(shell.bash_id, wait_seconds=30, wait_for="completion"))
+    await asyncio.sleep(0)
+    assert not pending.done()
+    shell.add_output("frame 4")
+    shell.update_status(False, 0)
+    result = await asyncio.wait_for(pending, 1)
+    assert result.status == "completed" and result.stdout == "frame 3\nframe 4"
+    assert (await tool.execute(shell.bash_id)).stdout == ""
+
+
+@pytest.mark.asyncio
+async def test_wait_timeout_cancellation_and_invalid_requests_leave_shell_available(manager):
+    shell = make_shell()
+    manager.add(shell)
+    tool = bash.BashOutputTool("owner")
+    result = await tool.execute(shell.bash_id, wait_seconds=0.01)
+    assert result.success and result.status == "running"
+    shell.add_output("progress")
+    result = await tool.execute(shell.bash_id, wait_seconds=0.01, wait_for="completion")
+    assert result.status == "running" and result.stdout == "progress"
+    shell.add_output("retained")
+    denied = await asyncio.wait_for(bash.BashOutputTool("peer").execute(shell.bash_id, wait_seconds=30), 1)
+    assert not denied.success and "Shell not found" in denied.error
+    for options in ({"wait_for": "never"}, {"wait_seconds": -1}, {"wait_seconds": float("nan")},
+                    {"wait_seconds": 301}, {"wait_seconds": True}):
+        assert not (await tool.execute(shell.bash_id, **options)).success
+    pending = asyncio.create_task(tool.execute(shell.bash_id, wait_seconds=30, wait_for="completion"))
+    await asyncio.sleep(0)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert shell.status == "running" and (await tool.execute(shell.bash_id)).stdout == "retained"
+
+
 def test_unterminated_utf8_line_survives_chunk_boundaries_and_polls(monkeypatch):
     monkeypatch.setattr(bash, "_BACKGROUND_MEMORY_BYTES", 64)
     buffer = bash._BackgroundOutputBuffer()
@@ -83,6 +200,7 @@ async def test_repeated_reads_release_consumed_output_without_exposing_peer_data
         result = await owner.execute(shell.bash_id)
         assert result.success
         assert expected in result.persistence_content
+        assert "[status]:\nrunning" in result.persistence_content
         assert len(result.stdout) <= bash.MAX_BASH_OUTPUT_CHARS + 500
         assert result.raw_output["original_stdout_chars"] == len(expected)
         assert stream.closed
@@ -98,16 +216,26 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
     shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=OSError("read failed")))
     shell.process.wait = AsyncMock(return_value=0)
     manager.add(shell)
+    pending = asyncio.create_task(bash.BashOutputTool("owner").execute(shell.bash_id, wait_seconds=30))
+    await asyncio.sleep(0)
+    assert not pending.done()
     await manager.start_monitor(shell.bash_id)
     await asyncio.wait_for(manager._monitor_tasks[shell.bash_id], 5)
-    result = await bash.BashOutputTool("owner").execute(shell.bash_id)
+    result = await asyncio.wait_for(pending, 1)
     assert not result.success
     assert "read failed" in result.error
+    assert "[status]:\nerror" in result.error
+    assert "partial" in result.error and "[exit_code]" not in result.error
     assert result.stdout == "partial"
     assert shell.status == "error"
+    assert result.status == "error" and result.exit_code is None
     assert manager.get(shell.bash_id) is shell
     shell.process.stdout.read.assert_awaited_once()
     shell.process.wait.assert_not_awaited()
+    shell.process.returncode = 7
+    later = await bash.BashOutputTool("owner").execute(shell.bash_id)
+    assert later.status == "error" and later.exit_code == 7 and later.stdout == ""
+    assert "[exit_code]:\n7" in later.error and "partial" not in later.error
 
 
 @pytest.mark.asyncio
@@ -203,6 +331,33 @@ def test_history_pruning_preserves_live_groups_readers_and_failed_reads(manager,
 
 
 @pytest.mark.asyncio
+async def test_wait_reports_termination_even_if_monitor_observes_exit_before_kill_returns(manager, monkeypatch):
+    shell = make_shell()
+    shell.process.stdout = None
+    exited = asyncio.Event()
+
+    async def wait():
+        await exited.wait()
+        return shell.process.returncode
+
+    async def kill(process):
+        process.returncode = -15
+        exited.set()
+        await monitor
+        assert (await asyncio.wait_for(pending, 1)).status == "terminated"
+
+    shell.process.wait = wait
+    manager.add(shell)
+    await manager.start_monitor(shell.bash_id)
+    monitor = manager._monitor_tasks[shell.bash_id]
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", kill)
+    pending = asyncio.create_task(bash.BashOutputTool("owner").execute(shell.bash_id, wait_seconds=30))
+    result = await bash.BashKillTool("owner").execute(shell.bash_id)
+    assert result.success, result.error
+    assert result.status == "terminated" and result.exit_code == -15
+
+
+@pytest.mark.asyncio
 async def test_kill_drains_final_partial_output_and_closes_spool(manager):
     shell = make_shell()
     killed = asyncio.Event()
@@ -229,6 +384,7 @@ async def test_kill_drains_final_partial_output_and_closes_spool(manager):
     assert expected in result.persistence_content
     assert len(result.stdout) <= bash.MAX_BASH_OUTPUT_CHARS + 500
     assert result.exit_code == -15
+    assert result.status == "terminated"
     assert shell.status == "terminated"
     assert shell._output._stream is None
     assert not manager._shells
@@ -424,12 +580,11 @@ async def test_live_process_long_line_is_complete_before_exit(manager, tmp_path,
         started = await tool.execute("synthetic producer", run_in_background=True, lifetime="runtime")
         assert started.success
         shell = manager.get(started.bash_id)
-        for _ in range(250):
-            result = await bash.BashOutputTool("owner").execute(started.bash_id)
-            if result.stdout:
-                break
-            await asyncio.sleep(.01)
+        result = await asyncio.wait_for(
+            bash.BashOutputTool("owner").execute(started.bash_id, wait_seconds=30), 5,
+        )
         assert result.success
+        assert result.status == "running" and result.exit_code is None
         assert shell.process.returncode is None
         assert text in result.persistence_content
         assert result.raw_output["original_stdout_chars"] == len(text)

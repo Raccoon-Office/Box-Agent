@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from box_agent.tools.skill_loader import SkillLoader
+from box_agent.tools.skill_loader import SkillLoader, SkillSelector
 from box_agent.tools.skill_tool import GetSkillTool
 
 
@@ -32,6 +32,20 @@ def plugin(tmp_path, monkeypatch):
     return loader
 
 
+@pytest.mark.parametrize("query", [
+    "帮我做一段 3D 动画", "制作三维机械联动动画", "生成 3D 产品展示动画",
+    "Make a 3D animation", "Render a 3D product animation", "做个 Blender 动画",
+])
+def test_3d_animation_uses_the_regular_skill_catalog(plugin, query):
+    selector = SkillSelector(plugin)
+    catalog = selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == tuple(s.name for s in plugin.filter_by_query(query))
+    assert {ENTRY, DIRECTOR} <= set(selector.matched_skill_names)
+    assert "workflow_role" not in catalog
+    assert plugin.get_skill(DIRECTOR).description in catalog
+    assert "低成本预览" not in catalog
+
+
 @pytest.mark.asyncio
 async def test_video_request_discovers_the_installed_director_and_its_tools(plugin):
     matches = plugin.filter_by_query("帮我做个视频")
@@ -42,6 +56,7 @@ async def test_video_request_discovers_the_installed_director_and_its_tools(plug
     assert entry.success and DIRECTOR in entry.content
     director = await reader.execute(DIRECTOR)
     assert director.success and "scripts/produce.py" in director.content.replace("\\", "/")
+    assert "低成本预览" in director.content and "正式渲染" in director.content
     assert "禁止生视频模型" in director.content
     assert "references/hyperframes-render.md" in director.content.replace("\\", "/")
     root = plugin.get_skill(DIRECTOR).skill_path.parent

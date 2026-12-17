@@ -27,9 +27,11 @@ from box_agent.tools.argument_limits import (
     RECOMMENDED_WRITE_FILE_CHUNK_CHARS,
 )
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
+from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashOutputResult, BashOutputTool
 from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
 from box_agent.tools.engine.budget import ToolBudgetState
+from box_agent.tools.engine.wait_guidance import WaitGuidance
 from box_agent.tools.engine.convergence import (
     DELIVERABLE_REPAIR_ROUND_LIMIT,
     TOOL_CALL_CLOSEOUT_RESERVE,
@@ -126,6 +128,131 @@ class _StubTool(Tool):
 
     async def execute(self, **kwargs) -> ToolResult:
         return await self._handler(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_repeated_waits_prompt_the_next_request_once_and_allow_more_work(tmp_path):
+    async def run(**kwargs):
+        return ToolResult(success=True, content="(No output)" if "code" in kwargs else "(no output)")
+
+    calls = [
+        ("bash", {"command": "sleep 60"}),
+        ("execute_code", {"code": "import time\ntime.sleep(285)"}),
+        ("bash", {"command": "sleep 900"}),
+        ("bash", {"command": "make preview"}),
+    ]
+    llm = _ScriptedVisionLLM([
+        ToolCall(id=f"wait-{i}", type="function", function=FunctionCall(name=name, arguments=args))
+        for i, (name, args) in enumerate(calls)
+    ] + ["Done."])
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={name: _StubTool(name, run) for name, _ in calls},
+        messages=[Message(role="user", content="Make a preview.")],
+        workspace_dir=str(tmp_path), max_steps=8, no_progress_limit=1,
+    )]
+    notices = [e.content for e in events if isinstance(e, InjectedMessageEvent) and "重新评估等待策略" in e.content]
+    assert len(notices) == 1
+    assert "先做能独立推进的工作" in notices[0] and "单独调用 bash_output" in notices[0]
+    assert not any(notices[0] in str(m.content) for m in llm.requests[1])
+    assert any(notices[0] in str(m.content) for m in llm.requests[2])
+    assert len([e for e in events if isinstance(e, ToolCallResult) and e.success]) == len(calls)
+    assert events[-1].stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [0, 12_000, 60_000])
+async def test_background_read_error_preserves_output_and_exit_code_for_next_request(tmp_path, monkeypatch, size):
+    shell = BackgroundShell("render", "render", SimpleNamespace(returncode=7), 0, owner_id="owner")
+    shell.add_output("preview saved\n" + "x" * size + "\nlast frame")
+    shell.output_error = "Failed to read background output: pipe closed"
+    shell.update_status(False, 7)
+    monkeypatch.setattr(BackgroundShellManager, "_shells", {shell.bash_id: shell})
+    reader = BashOutputTool("owner")
+    call = ToolCall(id="wait", type="function", function=FunctionCall(
+        name="bash_output", arguments={"bash_id": shell.bash_id, "wait_seconds": 30, "wait_for": "completion"},
+    ))
+    llm = _ScriptedVisionLLM([call, "Use the saved preview."])
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={reader.name: reader}, messages=[Message(role="user", content="Check render.")],
+        workspace_dir=str(tmp_path), max_steps=3,
+    )]
+    message = next(m.content for m in llm.requests[1] if m.tool_call_id == "wait")
+    assert "pipe closed" in message and "[status]:\nerror" in message
+    assert "preview saved" in message and "last frame" in message and "[exit_code]:\n7" in message
+    assert len(message) < 10_000
+    assert not next(event for event in events if isinstance(event, ToolCallResult)).success
+    assert events[-1].stop_reason == "end_turn"
+    assert (await reader.execute(shell.bash_id)).stdout == ""
+
+
+def test_unchanged_queries_notice_once_and_reset_when_progress_resumes():
+    guidance = WaitGuidance()
+
+    def check(command, output="12%"):
+        guidance.observe("bash", {"command": command}, ToolResult(success=True, content=output))
+        return guidance.take()
+
+    assert not check("ps -p 10")
+    assert not check("ps -p 10")
+    assert not check("ps -p 20")
+    assert not check("tail -1 render.log")
+    assert not check("sleep 10; tail -1 render.log")
+    notice = check("sleep 20 && tail -1 render.log")
+    assert "结果没有变化" in notice and "render.log" not in notice and "12%" not in notice
+    assert not check("tail -1 render.log")
+    assert not check("tail -1 render.log", "13%")
+    assert not check("tail -1 render.log", "13%")
+    assert check("tail -1 render.log", "13%")
+
+
+def test_background_polling_distinguishes_new_lines_even_when_text_repeats():
+    guidance = WaitGuidance()
+
+    def check(shell="a", line="", status="running"):
+        result = BashOutputResult(success=True, bash_id=shell, status=status, stdout=line,
+                                  stderr="", exit_code=None if status == "running" else 0)
+        guidance.observe("bash_output", {"bash_id": shell}, result)
+        return guidance.take()
+
+    assert not check() and not check() and not check("b")
+    assert not check() and not check() and check()
+    assert not check()
+    for _ in range(4):
+        assert not check(line="working")
+    assert not check() and not check() and check()
+    for _ in range(4):
+        assert not check(status="completed")
+
+
+def test_fixed_sleeps_between_file_queries_do_not_mask_stale_output():
+    guidance = WaitGuidance()
+    for _ in range(2):
+        guidance.observe("read_file", {"path": "render.log"}, ToolResult(success=True, content="10%"))
+        assert not guidance.take()
+        guidance.observe("bash", {"command": "Start-Sleep -Seconds 10"}, ToolResult(success=True))
+        assert not guidance.take()
+    guidance.observe("read_file", {"path": "render.log"}, ToolResult(success=True, content="10%"))
+    assert "结果没有变化" in guidance.take()
+    guidance.observe("read_file", {"path": "render.log"}, ToolResult(success=False, error="missing"))
+    for _ in range(2):
+        guidance.observe("read_file", {"path": "render.log"}, ToolResult(success=True, content="10%"))
+        assert not guidance.take()
+
+
+@pytest.mark.parametrize("name, args", [
+    ("bash", {"command": "sleep 1 && make preview"}),
+    ("bash", {"command": "tail render.log > copy.log"}),
+    ("bash", {"command": "echo sleep 100"}),
+    ("bash", {"command": "sleep 30", "run_in_background": True}),
+    ("execute_code", {"code": "import time; time.sleep(1); render()"}),
+    ("execute_code", {"code": "print('time.sleep(60)')"}),
+    ("write_file", {"path": "render.log"}),
+])
+def test_repeated_work_with_identical_output_is_not_a_wait(name, args):
+    guidance = WaitGuidance()
+    for _ in range(4):
+        guidance.observe(name, args, ToolResult(success=True, content="(no output)"))
+        assert guidance.take() is None
 
 
 # ── 1. Deliverable QA-repair convergence & visual QA soft/hard caps ──────────

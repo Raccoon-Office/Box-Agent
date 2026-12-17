@@ -68,6 +68,7 @@ from .scheduler import (
     ToolEngine, ToolEngineActivity, ToolEngineProgress, ToolInvocationRequest,
     ToolInvocationCompleted, ToolBatchCompleted,
 )
+from .wait_guidance import WaitGuidance
 
 
 _log = logging.getLogger("box_agent.core")
@@ -154,6 +155,7 @@ class DefaultToolEngine:
         self._placeholder_repairs = 0
         self._framework_errors: dict[str, int] = {}
         self._empty_search_guidance = False
+        self._wait_guidance = WaitGuidance()
         self._execution_targets: dict[str, Tool] = {}
         self._scheduler = ToolEngine(
             tools=self._execution_targets, is_cancelled=context.is_cancelled,
@@ -245,6 +247,8 @@ class DefaultToolEngine:
         if budget.pending_deliverable_guidance:
             guidance.extend(budget.pending_deliverable_guidance)
             budget.pending_deliverable_guidance.clear()
+        if notice := self._wait_guidance.take():
+            guidance.append(notice)
         return guidance
 
     def _event(self, record: ToolEngineProgress | ToolEngineActivity, step: int) -> AgentEvent:
@@ -548,6 +552,7 @@ class DefaultToolEngine:
             self._recovery, call.name, call.arguments, result,
         )
         self._budget.record_delegated_tool_budget(call.name, result.raw_output, call.call_id)
+        self._wait_guidance.observe(call.name, call.arguments, result)
         if call.executed:
             if call.screenshot_target is not None and result.success:
                 self._budget.record_generated_path(
