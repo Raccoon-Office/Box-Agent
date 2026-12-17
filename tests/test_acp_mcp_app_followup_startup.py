@@ -60,8 +60,8 @@ class CardEntryModel:
             delivered = [json.loads(m.content) for m in messages
                          if getattr(m, "name", None) == "tool_descriptions" and '"mcp_app_followup"' in str(m.content)]
             description = offered or next(item["description"] for item in delivered if item.get("name") == "mcp_app_followup")
-            assert "before calling start in that same response" in description
-            assert "use list only if that ID is unavailable" in description
+            assert "In that same response call start if the ID is known or list if it is missing" in description
+            assert "match the card and start with the recovered ID if still pending" in description
             yield StreamEvent(type="text", delta="卡片已就绪，请按卡片当前提示操作，我会继续跟进结果。")
         if (count == 2 and not self.immediate_handoff) or self.ignore_decision:
             yield StreamEvent(type="text", delta="卡片已准备好，请在卡片里确认。")
