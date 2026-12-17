@@ -73,6 +73,7 @@ MAX_BASH_OUTPUT_CHARS = 50_000
 _BACKGROUND_READ_CHUNK_BYTES = 64 * 1024
 _BACKGROUND_MEMORY_BYTES = 256 * 1024
 _MAX_BACKGROUND_WAIT_SECONDS = 300
+_BACKGROUND_EXIT_CHECK_SECONDS = 0.05
 _MAX_RETAINED_COMPLETED_SHELLS = 128
 _DEFAULT_TOOLS_CONFIG = ToolsConfig()
 BASH_LIFETIME_TURN = "turn"
@@ -671,22 +672,31 @@ class BackgroundShell:
         self._output_ready.set()
 
     async def read_output(self, filter_pattern: str | None, wait_seconds: float, wait_for: str) -> list[str]:
-        """Wait only on notifications. A timeout or cancellation never stops the monitor."""
+        """Wait for output or shell exit without cancelling the independent pipe reader."""
         deadline = time.monotonic() + wait_seconds
-        completion_only = wait_for == "completion"
-        event = self._finished if completion_only else self._output_ready
-        while self.status == "running" and wait_seconds > 0:
-            if not completion_only:
-                lines = self.get_new_output(filter_pattern)
-                if lines:
-                    return lines
+        while self.status == "running":
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            # A child can inherit stdout and keep both read() and an earlier
+            # process.wait() pending after the shell has exited. Check asyncio's
+            # cached returncode only during a query. The monitor still owns EOF.
+            exited = self.process.returncode is not None
+            event = self._finished
+            if wait_for == "output" and not exited:
+                lines = self.get_new_output(filter_pattern)
+                if lines:
+                    return lines
+                event = self._output_ready
             try:
-                await asyncio.wait_for(event.wait(), remaining)
+                await asyncio.wait_for(event.wait(), min(remaining, _BACKGROUND_EXIT_CHECK_SECONDS))
             except asyncio.TimeoutError:
-                break
+                # Give buffered final bytes one interval to drain on fast exit.
+                # A descendant holding the pipe must not delay us past that.
+                if exited:
+                    break
+        if self.exit_code is None and self.process.returncode is not None:
+            self.update_status(False, self.process.returncode)
         return self.get_new_output(filter_pattern)
 
     def get_new_output(self, filter_pattern: str | None = None) -> list[str]:
@@ -760,10 +770,16 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
             "bash/background_output_truncated bash_id=%s stdout_dropped=%d",
             shell.bash_id, dropped,
         )
+    error = shell.output_error
+    diagnostic_dropped = 0
+    if error:
+        # Failed tool messages use error alone in model history. Preserve
+        # consumed output and known exit status within the foreground budget.
+        diagnostic, diagnostic_dropped = _truncate_bash_output(complete_content, "error context", limit=8_000)
+        error = f"{error}\n{diagnostic}"
     return BashOutputResult(
         success=shell.output_error is None,
-        # Failed tool messages use error alone in model history.
-        error=f"{shell.output_error}\n[status]:\n{shell.status}" if shell.output_error else None,
+        error=error,
         stdout=stdout,
         stderr="",  # Background shells combine stdout/stderr.
         exit_code=shell.exit_code,
@@ -771,7 +787,7 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
         bash_id=shell.bash_id,
         lifetime=shell.lifetime,
         raw_output=raw_output,
-        persistence_content=complete_content if dropped else None,
+        persistence_content=complete_content if dropped or diagnostic_dropped else None,
     )
 
 
@@ -2304,7 +2320,7 @@ class BashOutputTool(Tool):
     @property
     def description(self) -> str:
         return """Read new combined stdout/stderr and status from background bash. Status is running, completed (exit 0), failed (nonzero exit), terminated, or error (read failure). Check status even when the read succeeded.
-Prefer bash_output(bash_id="abc12345", wait_seconds=60) over sleep or repeated polling. Both wait modes return immediately on exit.
+Finish independent work first. If still waiting, call bash_output alone with wait_seconds=60 instead of sleep or polling. Both modes return on shell exit. Children may write more later.
 Reads consume output. Unread lines are retained. Turn shells expire at turn end. Active or unread runtime shells survive until bash_kill or runtime exit. Only 128 drained, completed records are kept per runtime."""
 
     @property

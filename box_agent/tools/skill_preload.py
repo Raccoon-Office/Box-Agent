@@ -134,6 +134,15 @@ _ANIMATION_OTHER_OUTPUT_RE = re.compile(
     r"(?<![a-z0-9])(?:web(?:site|page)?|html|css|ui|interactive|editor|tutorial|code|component)(?![a-z0-9])",
     re.IGNORECASE,
 )
+_ANIMATION_NEGATED_RE = re.compile(
+    r"(?:不需要|不想要?|不要|不必|无需|不用|别)(?:再)?(?:做|制作|生成|渲染)?\s*(?:任何|一?[段条个部])?$|"
+    r"\b(?:no|without|not)(?:\s+(?:a|an|any))?$",
+    re.IGNORECASE,
+)
+_ANIMATION_FROM_SOURCE_RE = re.compile(
+    r"转(?:换)?[为成]|制作|生成|渲染|创建|做|\b(?:into|to|make|create|produce|generate|render)\b",
+    re.IGNORECASE,
+)
 _VIDEO_DELIVERABLE_INTENT_RE = re.compile(
     r"\b(?:animate|build|convert|create|export|generate|make|need|output|preview|"
     r"produce|record|render|save|turn|use|want)\b",
@@ -147,6 +156,10 @@ _VIDEO_NON_DELIVERY_RE = re.compile(
 )
 _VIDEO_OTHER_OUTPUT_RE = re.compile(
     r"文案|脚本|分镜|方案|海报|封面|(?<![a-z0-9])(?:pptx?|docx?|pdf|xlsx?|script|storyboard)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_ANIMATION_ARTIFACT_RE = re.compile(
+    _VIDEO_OTHER_OUTPUT_RE.pattern + r"|幻灯片|演示文稿|(?<![a-z0-9])(?:powerpoint|presentations?|slides?)(?![a-z0-9])",
     re.IGNORECASE,
 )
 _VIDEO_DELIVERABLE_ZH_INTENTS = (
@@ -292,10 +305,20 @@ def has_explicit_video_deliverable_intent(user_text: str | None) -> bool:
             signal = _ANIMATION_3D_RE.search(part)
             if not signal or _ANIMATION_OTHER_OUTPUT_RE.search(part):
                 continue
-            make_animation = part[:signal.start()].rstrip().endswith("做")
-        if _VIDEO_NON_DELIVERY_RE.search(part):
+            prefix = part[:signal.start()].rstrip()
+            if _ANIMATION_NEGATED_RE.search(prefix):
+                continue
+            # "Make a PPT about 3D animation" asks for slides. In "turn a
+            # PPT into a 3D animation", the action after PPT makes it input.
+            other = _ANIMATION_ARTIFACT_RE.search(prefix)
+            if other and not _ANIMATION_FROM_SOURCE_RE.search(prefix, other.end()):
+                continue
+            if _ANIMATION_ARTIFACT_RE.search(part, signal.end()):
+                continue
+            make_animation = prefix.endswith("做")
+        elif _VIDEO_OTHER_OUTPUT_RE.search(part, signal.end()):
             continue
-        if _VIDEO_OTHER_OUTPUT_RE.search(part, signal.end()):
+        if _VIDEO_NON_DELIVERY_RE.search(part):
             continue
         if make_animation or _VIDEO_DELIVERABLE_INTENT_RE.search(part) or any(
             intent in part for intent in _VIDEO_DELIVERABLE_ZH_INTENTS

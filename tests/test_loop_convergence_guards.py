@@ -27,7 +27,7 @@ from box_agent.tools.argument_limits import (
     RECOMMENDED_WRITE_FILE_CHUNK_CHARS,
 )
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
-from box_agent.tools.bash_tool import BashOutputResult
+from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashOutputResult, BashOutputTool
 from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
 from box_agent.tools.engine.budget import ToolBudgetState
@@ -152,10 +152,37 @@ async def test_repeated_waits_prompt_the_next_request_once_and_allow_more_work(t
     )]
     notices = [e.content for e in events if isinstance(e, InjectedMessageEvent) and "重新评估等待策略" in e.content]
     assert len(notices) == 1
+    assert "先做能独立推进的工作" in notices[0] and "单独调用 bash_output" in notices[0]
     assert not any(notices[0] in str(m.content) for m in llm.requests[1])
     assert any(notices[0] in str(m.content) for m in llm.requests[2])
     assert len([e for e in events if isinstance(e, ToolCallResult) and e.success]) == len(calls)
     assert events[-1].stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [0, 12_000, 60_000])
+async def test_background_read_error_preserves_output_and_exit_code_for_next_request(tmp_path, monkeypatch, size):
+    shell = BackgroundShell("render", "render", SimpleNamespace(returncode=7), 0, owner_id="owner")
+    shell.add_output("preview saved\n" + "x" * size + "\nlast frame")
+    shell.output_error = "Failed to read background output: pipe closed"
+    shell.update_status(False, 7)
+    monkeypatch.setattr(BackgroundShellManager, "_shells", {shell.bash_id: shell})
+    reader = BashOutputTool("owner")
+    call = ToolCall(id="wait", type="function", function=FunctionCall(
+        name="bash_output", arguments={"bash_id": shell.bash_id, "wait_seconds": 30, "wait_for": "completion"},
+    ))
+    llm = _ScriptedVisionLLM([call, "Use the saved preview."])
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={reader.name: reader}, messages=[Message(role="user", content="Check render.")],
+        workspace_dir=str(tmp_path), max_steps=3,
+    )]
+    message = next(m.content for m in llm.requests[1] if m.tool_call_id == "wait")
+    assert "pipe closed" in message and "[status]:\nerror" in message
+    assert "preview saved" in message and "last frame" in message and "[exit_code]:\n7" in message
+    assert len(message) < 10_000
+    assert not next(event for event in events if isinstance(event, ToolCallResult)).success
+    assert events[-1].stop_reason == "end_turn"
+    assert (await reader.execute(shell.bash_id)).stdout == ""
 
 
 def test_unchanged_queries_notice_once_and_reset_when_progress_resumes():

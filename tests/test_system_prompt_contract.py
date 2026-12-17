@@ -20,7 +20,7 @@ def test_system_prompt_guides_observable_background_work():
     assert "可观察进度的后台执行" in prompt
     assert "避免使用长时间固定 sleep" in prompt
     assert "进程状态、输出变化和实际耗时" in prompt
-    assert "等待期间优先推进其他独立工作" in prompt
+    assert "先做能独立推进的工作，确需等待时再单独调用" in prompt
 
 
 def test_system_prompt_keeps_the_stable_template_compact():

@@ -525,6 +525,8 @@ def video_catalog(monkeypatch):
     "只用本地程序动画，不联网找素材，不用生视频模型。只交付一个可播放的 MP4。",
     "制作一条3秒的MP4",
     "做一段 3D 动画",
+    "把这份 PPT 转成 3D 动画",
+    "根据脚本制作三维动画",
     "做一条产品短片",
     "把这份PPT转成视频",
     "根据脚本制作短片",
@@ -567,6 +569,12 @@ def test_video_catalog_prioritizes_ready_workflow_without_delivering_bodies(vide
     "How do I render an MP4?",
     "Make a video script",
     "Do not render the MP4",
+    "我不需要 3D 动画",
+    "我不想要三维动画",
+    "帮我做一个 PPT 介绍 3D 动画的历史",
+    "帮我做一个介绍 3D 动画的 PPT",
+    "Create a storyboard for a 3D animation",
+    "I don't need a 3D animation",
 ])
 def test_video_catalog_respects_named_skills_and_non_video_outputs(video_catalog, query):
     catalog = SkillSelector(video_catalog).render_catalog(query, refresh=False)

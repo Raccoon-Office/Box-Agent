@@ -45,6 +45,55 @@ async def test_wait_wakes_on_silent_exit_and_retains_real_exit_status(manager, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX inherited stdout")
+@pytest.mark.parametrize("mode", ["output", "completion"])
+@pytest.mark.parametrize("code", [0, 7])
+async def test_shell_exit_wakes_wait_before_inherited_stdout_closes(manager, tmp_path, mode, code):
+    tool = bash.BashTool(workspace_dir=str(tmp_path), process_owner_id="owner")
+    reader = bash.BashOutputTool("owner")
+    started = await tool.execute(
+        "while [ ! -f go ]; do sleep 0.02; done; "
+        "(while [ ! -f release ]; do sleep 0.02; done; printf tail) & "
+        f"exit {code}",
+        run_in_background=True,
+    )
+    assert started.success, started.error
+    monitor = manager._monitor_tasks[started.bash_id]
+    try:
+        pending = asyncio.create_task(reader.execute(started.bash_id, wait_seconds=30, wait_for=mode))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        (tmp_path / "go").touch()
+        result = await asyncio.wait_for(pending, 3)
+        assert result.status == ("failed" if code else "completed")
+        assert result.exit_code == code and not monitor.done()
+        assert (await reader.execute(started.bash_id)).exit_code == code
+        (tmp_path / "release").touch()
+        await asyncio.wait_for(asyncio.shield(monitor), 3)
+        tail = await reader.execute(started.bash_id)
+        assert tail.stdout == "tail" and tail.exit_code == code
+        assert (await reader.execute(started.bash_id)).stdout == ""
+    finally:
+        (tmp_path / "go").touch()
+        (tmp_path / "release").touch()
+        await tool.cleanup_background_processes()
+
+
+@pytest.mark.asyncio
+async def test_completion_includes_buffered_tail_if_shell_exited_before_reader_starts(manager):
+    shell = make_shell(returncode=7)
+    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=[b"final", b""]))
+    shell.process.wait = AsyncMock(return_value=7)
+    manager.add(shell)
+    await manager.start_monitor(shell.bash_id)
+    monitor = manager._monitor_tasks[shell.bash_id]
+    result = await bash.BashOutputTool("owner").execute(shell.bash_id, wait_seconds=1, wait_for="completion")
+    await asyncio.wait_for(monitor, 1)
+    assert result.status == "failed" and result.exit_code == 7
+    assert result.stdout == "final" and shell.get_new_output() == []
+
+
+@pytest.mark.asyncio
 async def test_wait_reads_matching_lines_or_waits_for_completion_without_losing_output(manager):
     shell = make_shell()
     manager.add(shell)
@@ -176,12 +225,17 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
     assert not result.success
     assert "read failed" in result.error
     assert "[status]:\nerror" in result.error
+    assert "partial" in result.error and "[exit_code]" not in result.error
     assert result.stdout == "partial"
     assert shell.status == "error"
     assert result.status == "error" and result.exit_code is None
     assert manager.get(shell.bash_id) is shell
     shell.process.stdout.read.assert_awaited_once()
     shell.process.wait.assert_not_awaited()
+    shell.process.returncode = 7
+    later = await bash.BashOutputTool("owner").execute(shell.bash_id)
+    assert later.status == "error" and later.exit_code == 7 and later.stdout == ""
+    assert "[exit_code]:\n7" in later.error and "partial" not in later.error
 
 
 @pytest.mark.asyncio

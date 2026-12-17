@@ -44,6 +44,8 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
             assert "[exit_code]" not in result["content"]
             schema = next(t["function"] for t in body["tools"] if t["function"]["name"] == "bash_output")
             assert {"wait_seconds", "wait_for"} <= schema["parameters"]["properties"].keys()
+            assert "Finish independent work first" in schema["description"]
+            assert "call bash_output alone" in schema["description"]
             name, arguments = "bash_output", {"bash_id": shell_id, "wait_seconds": 5, "wait_for": "completion"}
         elif step == 3:
             result = next(message for message in body["messages"]

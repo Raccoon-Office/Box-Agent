@@ -82,6 +82,6 @@ class WaitGuidance:
         reason = "连续执行了纯等待" if self.sleeps >= 2 else "重复查询同一目标，结果没有变化"
         return (
             f"{reason}。请重新评估等待策略，结合进程状态、日志和实际耗时判断是否需要继续等。"
-            "有独立工作就先推进。若有可用的 bash_output，用 wait_seconds 等新输出或结束，"
-            "避免固定 sleep 或重复启动同一任务。"
+            "先做能独立推进的工作。仍需等待且支持后台查询时，单独调用 bash_output，"
+            "设置 wait_seconds 等新输出或结束。避免固定 sleep 或重复启动同一任务。"
         )

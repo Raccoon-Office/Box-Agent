@@ -177,6 +177,10 @@ def test_browser_use_preloads_without_host_state_so_it_can_explain_availability(
         "做3D动画",
         "请制作三维动画",
         "Create a 3D animation",
+        "Convert this PPT into a 3D animation",
+        "Make a video from slides",
+        "做一段不需要配音的 3D 动画",
+        "用这份分镜做一段三维动画",
     ],
 )
 def test_hyperframes_preload_accepts_explicit_video_deliverables(
@@ -203,6 +207,11 @@ def test_hyperframes_preload_accepts_explicit_video_deliverables(
         "告诉我怎么制作 3D 动画",
         "不要制作三维动画",
         "不做 3D 动画",
+        "我不需要 3D 动画",
+        "我不需要任何 3D 动画",
+        "请帮我做个幻灯片介绍三维动画的历史",
+        "Make a presentation about 3D animation",
+        "Create a storyboard for a 3D animation",
         "帮我写一个 3D 动画脚本",
         "制作一个带 3D 动画的网页",
         "帮我做网页上的三维动画",
