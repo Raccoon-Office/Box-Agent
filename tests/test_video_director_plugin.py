@@ -35,6 +35,7 @@ def plugin(tmp_path, monkeypatch):
 @pytest.mark.parametrize("query", [
     "制作一条有旁白的科普短片", "把 PPT 转成视频", "Render an MP4",
     "剪辑成一条产品宣传片", "导出 GIF 动图", "制作一条 motion graphic",
+    "Edit clips", "Make two short clips", "Create a GSAP timeline",
     "帮我做一段 3D 动画", "制作三维机械联动动画", "生成 3D 产品展示动画",
     "Make a 3D animation", "Render a 3D product animation", "做个 Blender 动画",
 ])
@@ -46,6 +47,16 @@ def test_video_and_animation_use_the_regular_skill_catalog(plugin, query):
     assert "workflow_role" not in catalog
     assert plugin.get_skill(DIRECTOR).description in catalog
     assert "低成本预览" not in catalog
+
+
+@pytest.mark.parametrize("query", [
+    "明天的会议时间是什么", "现在北京时间几点", "做一个项目时间轴",
+    "做一份产品发布时间轴的 PPT", "Create a project timeline",
+])
+def test_time_and_schedule_queries_do_not_recommend_video(plugin, query):
+    selector = SkillSelector(plugin)
+    selector.render_catalog(query, refresh=False)
+    assert {ENTRY, DIRECTOR}.isdisjoint(selector.matched_skill_names)
 
 
 def test_director_is_discoverable_from_its_own_keywords(plugin):
