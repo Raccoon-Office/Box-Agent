@@ -124,6 +124,16 @@ _VIDEO_DELIVERABLE_SIGNAL_RE = re.compile(
     r"\bexplainer[\s-]+clips?\b|视频(?!模型)|短片|动图|成片|宣传片",
     re.IGNORECASE,
 )
+_ANIMATION_3D_RE = re.compile(
+    r"(?:(?<![a-z0-9])(?:3[ -]?d|blender|three\.?js)(?![a-z0-9])|三维)"
+    r".{0,32}?(?:动画|(?<![a-z])animations?\b)",
+    re.IGNORECASE,
+)
+_ANIMATION_OTHER_OUTPUT_RE = re.compile(
+    r"不做|不制作|不想做|网页|网站|交互|界面|控件|组件|按钮|编辑器|工具|教程|代码|原理|动画模型|"
+    r"(?<![a-z0-9])(?:web(?:site|page)?|html|css|ui|interactive|editor|tutorial|code|component)(?![a-z0-9])",
+    re.IGNORECASE,
+)
 _VIDEO_DELIVERABLE_INTENT_RE = re.compile(
     r"\b(?:animate|build|convert|create|export|generate|make|need|output|preview|"
     r"produce|record|render|save|turn|use|want)\b",
@@ -275,11 +285,19 @@ def has_explicit_video_deliverable_intent(user_text: str | None) -> bool:
     # the source ("turn this PPT into a video") or the requested output.
     for part in re.split(r"[,，。;；!?！？\n]", user_text):
         signal = _VIDEO_DELIVERABLE_SIGNAL_RE.search(part)
-        if not signal or _VIDEO_NON_DELIVERY_RE.search(part):
+        make_animation = False
+        if not signal:
+            # A standalone 3D animation can be the deliverable without a file
+            # extension. Don't promote UI effects or requests for source code.
+            signal = _ANIMATION_3D_RE.search(part)
+            if not signal or _ANIMATION_OTHER_OUTPUT_RE.search(part):
+                continue
+            make_animation = part[:signal.start()].rstrip().endswith("做")
+        if _VIDEO_NON_DELIVERY_RE.search(part):
             continue
         if _VIDEO_OTHER_OUTPUT_RE.search(part, signal.end()):
             continue
-        if _VIDEO_DELIVERABLE_INTENT_RE.search(part) or any(
+        if make_animation or _VIDEO_DELIVERABLE_INTENT_RE.search(part) or any(
             intent in part for intent in _VIDEO_DELIVERABLE_ZH_INTENTS
         ):
             return True

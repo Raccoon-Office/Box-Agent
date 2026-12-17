@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from box_agent.tools.skill_loader import SkillLoader
+from box_agent.tools.skill_loader import SkillLoader, SkillSelector
 from box_agent.tools.skill_tool import GetSkillTool
 
 
@@ -30,6 +30,20 @@ def plugin(tmp_path, monkeypatch):
     loader = SkillLoader(sources=[(root, "plugin")])
     loader.discover_skills()
     return loader
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [
+    "帮我做一段 3D 动画", "制作三维机械联动动画", "生成 3D 产品展示动画",
+    "Make a 3D animation", "Render a 3D product animation", "做个 Blender 动画",
+])
+async def test_3d_animation_recommends_the_installed_director_and_preview_first(plugin, query):
+    selector = SkillSelector(plugin)
+    catalog = selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names[0] == DIRECTOR
+    assert "workflow_role" in catalog
+    content = (await GetSkillTool(plugin).execute(DIRECTOR)).content
+    assert "低成本预览" in content and "正式渲染" in content
 
 
 @pytest.mark.asyncio

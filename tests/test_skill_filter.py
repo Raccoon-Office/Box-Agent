@@ -524,6 +524,7 @@ def video_catalog(monkeypatch):
     "橙色网球落到蓝色球场上弹起两次，反弹越来越低，投影跟着球走。"
     "只用本地程序动画，不联网找素材，不用生视频模型。只交付一个可播放的 MP4。",
     "制作一条3秒的MP4",
+    "做一段 3D 动画",
     "做一条产品短片",
     "把这份PPT转成视频",
     "根据脚本制作短片",
@@ -572,9 +573,10 @@ def test_video_catalog_respects_named_skills_and_non_video_outputs(video_catalog
     assert "workflow_role" not in catalog
 
 
-def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_catalog, monkeypatch):
-    query = "帮我制作一条 MP4 视频"
+@pytest.mark.parametrize("query", ["帮我制作一条 MP4 视频", "帮我做一段 3D 动画"])
+def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_catalog, monkeypatch, query):
     for options in ({"explicitly_allowed_skill_names": {"custom-movie"}},
+                    {"skill_filter": lambda skill: skill.name != "hyperframes-video"},
                     {"blocked_skill_names": {"hyperframes-video"}}):
         catalog = SkillSelector(video_catalog, **options).render_catalog(query, refresh=False)
         assert "workflow_role" not in catalog
@@ -588,3 +590,13 @@ def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_cat
         catalog = selector.render_catalog(query, refresh=False)
         assert "workflow_role" not in catalog
         assert "custom-movie" in selector.matched_skill_names
+
+
+def test_animation_preference_preserves_public_visibility_and_primary_limit(video_catalog):
+    query = "帮我做一段三维动画"
+    matched = video_catalog.filter_by_query(query, max_skills=1, preferred_skill="hyperframes-video")
+    assert [skill.name for skill in matched] == ["hyperframes-video", "hyperframes-video-director"]
+    video_catalog.loaded_skills["hyperframes-video"].metadata = {"user_visible": False}
+    selector = SkillSelector(video_catalog)
+    assert "workflow_role" not in selector.render_catalog(query, refresh=False)
+    assert selector.matched_skill_names == ("custom-movie",)

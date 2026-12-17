@@ -17,10 +17,12 @@ description: 直接制作或剪辑视频、动画和短片，按内容选材，�
 | 设计镜头、引导视线 | 比较前后保留参照，看不清细节或空间关系再换景别或角度。见 `references/shots.md`。 |
 | 连续动作、电影化转场 | 沿动作、轮廓或遮挡切镜，避免反复闪白淡黑。二维关节与跨镜衔接用 `await continuity(c)`，见 `references/continuity.md`。 |
 | 物理实验、数学公式、讲解 | 优先 HTML 动画，图形、公式和读数共用计算结果，见 `references/hyperframes-render.md`。 |
-| 模拟实拍、产品、三维 | 默认写实和真实材质贴图。转向、多视角用 Three.js，见 `references/three.md`。需要 Blender 时按 `references/blender.md` 探测本机，不可用就跳过。 |
+| 模拟实拍、产品、三维动画（3D） | 默认写实和真实材质贴图。转向、多视角用 Three.js，见 `references/three.md`。需要 Blender 时按 `references/blender.md` 探测本机，不可用就跳过。 |
 | 原片剪辑、字幕、合成 | 先看原片和音轨。按 `references/assembly.md` 写 `film/timeline.json`，分层见 `references/motion.md`。用 `"$BOX_AGENT_PYTHON" "scripts/produce.py" film --out film/movie-01`。 |
 | 网页、实操演示 | 录制原页面和操作，保留原动画，见 `references/recording.md`。 |
 | 明确要求相册、幻灯片或逐页图文 | 见 `references/slides.md`。动效用 `assets/slides.js`，静图按时切换。 |
+
+3D 动画先做低成本预览。选最关键的动作，Three.js 用 preview 抽帧，Blender 先试一小段。用 inspect_images 对照动作前、中、后，确认主体动作、镜头、遮挡和光照，修好问题再按交付规格正式渲染。长渲染优先放后台，按进度推进其他独立工作。
 
 生图计费由宿主确认。不可用时说明并选现有素材或绘制。通常 1080p、30 帧，画幅和时长按平台与内容定。
 

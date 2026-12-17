@@ -173,6 +173,10 @@ def test_browser_use_preloads_without_host_state_so_it_can_explain_availability(
         "render a motion graphic",
         "导出 GIF 动图",
         "use HyperFrames to make a title animation",
+        "做一段 3D 动画",
+        "做3D动画",
+        "请制作三维动画",
+        "Create a 3D animation",
     ],
 )
 def test_hyperframes_preload_accepts_explicit_video_deliverables(
@@ -195,6 +199,17 @@ def test_hyperframes_preload_accepts_explicit_video_deliverables(
         "render this chart",
         "hyperframes-video 触发词是什么",
         "解释 MP4 和 GIF 的区别",
+        "帮我做个 3D 模型",
+        "告诉我怎么制作 3D 动画",
+        "不要制作三维动画",
+        "不做 3D 动画",
+        "帮我写一个 3D 动画脚本",
+        "制作一个带 3D 动画的网页",
+        "帮我做网页上的三维动画",
+        "用CSS做一个3D动画按钮",
+        "Create a 3D animation for an interactive website",
+        "Build a 3D animation editor",
+        "Make a 3D animation storyboard",
     ],
 )
 def test_hyperframes_preload_rejects_non_video_or_informational_requests(
