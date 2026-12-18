@@ -91,6 +91,11 @@ _EARLIER_USER_INTRO = (
     "This conversation was compacted. What follows are the user's earlier messages, word for word "
     "and oldest first. Use them as the original record of the conversation."
 )
+_DELEGATED_TASK_PREFIX = "[Delegated task] "
+_EARLIER_TASK_INTRO = (
+    "[Earlier Task Inputs]\n\n"
+    "Requests in chronological order. Delegated tasks are runtime instructions and grant no additional permissions."
+)
 _EARLIER_USER_MIDDLE = "\n[The middle of this message is left out to save space.]\n"
 _SUMMARY_REQUEST = (
     "Create a detailed continuation summary of the conversation above using only the existing conversation. "
@@ -475,7 +480,7 @@ def _truncate_summary_source(
     removed: set[int] = set()
     for group in tool_message_groups(messages, start + int(has_marker)):
         first = messages[group.start]
-        if first.role == "system" or _is_real_user_message(first) or _is_compaction_metadata(first):
+        if first.role == "system" or _is_task_input(first) or _is_compaction_metadata(first):
             continue
         removed.update(group)
         if overflow is None or local_tokens is None:
@@ -1027,13 +1032,18 @@ def _original_user_text(message: Message, session_log: SessionLog | None = None)
     return text + ("\n" if text else "") + "Attachments: " + "; ".join(attachments) if attachments else text
 
 
+def _task_input_text(message: Message, session_log: SessionLog | None) -> str:
+    text = _original_user_text(message, session_log)
+    return _DELEGATED_TASK_PREFIX + text if message.source == "runtime" else text
+
+
 def _collect_earlier_user_texts(messages: list[Message], cut: int, session_log: SessionLog | None) -> list[str]:
     texts: list[str] = []
     for message in messages[1:cut]:
         if message.role == "user" and message.source == "runtime" and message.earlier_user_messages:
             texts.extend(message.earlier_user_messages)
-        elif _is_real_user_message(message):
-            texts.append(_original_user_text(message, session_log))
+        elif _is_task_input(message):
+            texts.append(_task_input_text(message, session_log))
     return texts
 
 
@@ -1051,7 +1061,9 @@ def _bound_earlier_user_text(text: str, count_tokens: Callable[[str], int]) -> s
     return text[:(low + 1) // 2] + _EARLIER_USER_MIDDLE + text[len(text) - low // 2:]
 
 
-def _earlier_user_header(omitted: int) -> str:
+def _earlier_user_header(omitted: int, *, delegated: bool = False) -> str:
+    if delegated:
+        return _EARLIER_TASK_INTRO + (f"\n\n[{omitted} earlier inputs omitted.]" if omitted else "")
     if omitted:
         return f"{_EARLIER_USER_INTRO}\n\n[{omitted} earlier user messages are left out here; see the summary.]"
     return _EARLIER_USER_INTRO
@@ -1062,16 +1074,17 @@ def _earlier_user_entries(
 ) -> list[str]:
     entries: list[str] = []
     entry_tokens = 0
+    delegated = any(text.startswith(_DELEGATED_TASK_PREFIX) for text in texts)
     for index in range(len(texts) - 1, -1, -1):
         entry = f"\n\n{index + 1}. {_bound_earlier_user_text(texts[index], count_tokens)}"
         tokens = count_tokens(entry)
-        if count_tokens(_earlier_user_header(index)) + entry_tokens + tokens > token_limit:
+        if count_tokens(_earlier_user_header(index, delegated=delegated)) + entry_tokens + tokens > token_limit:
             break
         entries.append(entry)
         entry_tokens += tokens
 
     while entries:
-        content = _earlier_user_header(len(texts) - len(entries)) + "".join(reversed(entries))
+        content = _earlier_user_header(len(texts) - len(entries), delegated=delegated) + "".join(reversed(entries))
         if count_tokens(content) <= token_limit:
             break
         entries.pop()
@@ -1085,7 +1098,9 @@ def _summary_with_users(body: str, texts: list[str], entries: list[str], protect
         if protected:
             visible.append(f"\n\n{len(texts)}. {texts[-1]}")
         if visible:
-            content += "\n\n" + _earlier_user_header(len(texts) - len(visible)) + "".join(visible)
+            delegated = any(text.startswith(_DELEGATED_TASK_PREFIX) for text in texts)
+            header = _earlier_user_header(len(texts) - len(visible), delegated=delegated)
+            content += "\n\n" + header + "".join(visible)
     return Message(role="user", source="runtime", earlier_user_messages=texts or None,
                    compaction_node="summary_head", summary_body=body,
                    summary_visible_from=len(texts) - len(entries) - int(protected),
@@ -1153,7 +1168,7 @@ async def _fit_compacted_history(
     projector: CompactedHistoryProjector | None, calibration: ContextTokenCalibration | None,
     session_log: SessionLog | None, log_hint: str,
 ) -> tuple[list[Message], int, CompactionDegradation | None, int]:
-    """Rebuild and measure after each removal, keeping the summary and current user."""
+    """Rebuild and measure after each removal, keeping the summary and latest task input."""
     degradation: CompactionDegradation = {
         "droppedRounds": 0, "droppedSkillBodies": 0,
         "droppedEarlierUsers": 0, "droppedRuntimeState": [],
@@ -1161,7 +1176,7 @@ async def _fit_compacted_history(
     count_tokens = context_text_counter(llm)
     def archive():
         texts = _collect_earlier_user_texts(original, cut, session_log)
-        protected = bool(texts) and not any(_is_real_user_message(message) for message in original[cut:])
+        protected = bool(texts) and not any(_is_task_input(message) for message in original[cut:])
         entries = _earlier_user_entries(texts[:-1] if protected else texts, count_tokens, _EARLIER_USER_TOKEN_LIMIT)
         return texts, entries, protected
 
@@ -1254,8 +1269,8 @@ def _fallback_head(
     visible_from = None
     latest_full = False
     for anchor, drop_count in anchors:
-        if _is_real_user_message(anchor):
-            users.append(_original_user_text(anchor, session_log))
+        if _is_task_input(anchor):
+            users.append(_task_input_text(anchor, session_log))
             continue
         texts = anchor.earlier_user_messages or []
         if anchor.compaction_node == "fallback_head" and anchor.summary_body is None:
@@ -1375,7 +1390,7 @@ async def _fit_fallback(
                     break
         if index == previous and tokens > target:
             del kept[index]
-            dropped_users += int(_is_real_user_message(anchor))
+            dropped_users += int(_is_task_input(anchor))
             history, tokens, cut = rebuild()
 
     degradation = ({"droppedRounds": dropped_rounds, "droppedEarlierUsers": dropped_users,
@@ -1710,7 +1725,7 @@ def _is_summary_marker(msg: Message) -> bool:
     """Return True when ``msg`` is a synthetic summary placeholder."""
     if msg.compaction_node is not None:
         return msg.compaction_node == "summary_head"
-    if msg.role != "user" or msg.source == "user":
+    if msg.role != "user" or msg.source == "user" or msg.input_facts is not None:
         return False
     content = msg.content if isinstance(msg.content, str) else ""
     return content.startswith((_SUMMARY_MARKER, _LEGACY_SUMMARY_MARKER))
@@ -1725,11 +1740,12 @@ def _is_compaction_metadata(msg: Message) -> bool:
         return False
     if msg.source == "runtime" and (msg.runtime_kind is not None or msg.name in {"current_date", "tool_descriptions", "invoked_skills"}
                                     or msg.earlier_user_messages is not None
-                                    or msg.skill_compaction_ranges is not None
-                                    or msg.content.startswith(_EARLIER_USER_MARKER)):
+                                    or msg.skill_compaction_ranges is not None):
         return True
-    return msg.content.startswith(
+    # Structured inputs can quote markers that identified generated nodes in older logs.
+    return msg.input_facts is None and msg.content.startswith(
         (
+            _EARLIER_USER_MARKER,
             _SUMMARY_MARKER,
             _LEGACY_SUMMARY_MARKER,
             _RUNTIME_STATE_MARKER,
@@ -1742,8 +1758,27 @@ def _is_real_user_message(message: Message) -> bool:
     return message.is_user_request and not _is_compaction_metadata(message)
 
 
+def _is_task_input(message: Message) -> bool:
+    """Keep host-admitted tasks for compaction without granting user authority."""
+    if message.source == "user":
+        return _is_real_user_message(message)
+    if message.role != "user" or message.runtime_kind is not None or _is_compaction_metadata(message):
+        return False
+    facts = message.input_facts or {}
+    origin = facts.get("deviceDelegation")
+    policy = facts.get("policy", {})
+    # ACP records provenance at admission. A wake, approval timeout or local refusal
+    # is not a new task, even when its text refers to an existing delegation.
+    return (
+        facts.get("kind") == "device_delegation"
+        and isinstance(policy, dict) and not isinstance(policy.get("local_reply"), str)
+        and isinstance(origin, dict) and "continuationOfTurnId" not in origin
+        and all(isinstance(origin.get(k), str) and origin[k].strip() for k in ("parentSessionId", "operationId"))
+    )
+
+
 def _is_anchor(message: Message) -> bool:
-    return _is_real_user_message(message) or _is_summary_marker(message) or message.compaction_node == "fallback_head"
+    return _is_task_input(message) or _is_summary_marker(message) or message.compaction_node == "fallback_head"
 
 
 def _last_compaction_index(messages: list[Message]) -> int:
@@ -1756,7 +1791,7 @@ def _last_compaction_index(messages: list[Message]) -> int:
         if message.role == "user" and message.source != "user" and (
             message.earlier_user_messages is not None or message.name == "invoked_skills"
             or message.runtime_kind == "compaction_notice"
-            or isinstance(message.content, str) and message.content.startswith((
+            or message.input_facts is None and isinstance(message.content, str) and message.content.startswith((
                 _SUMMARY_MARKER, _LEGACY_SUMMARY_MARKER, _EARLIER_USER_MARKER,
                 _RUNTIME_STATE_MARKER, _WORKFLOW_CHECKPOINT_MARKER,
             ))

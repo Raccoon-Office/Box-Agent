@@ -93,6 +93,116 @@ class _SummaryProvider:
         yield StreamEvent(type="finish", finish_reason="stop")
 
 
+def _delegated_task(tmp_path, text, operation):
+    from box_agent.input_preparation import prepare_user_input
+
+    facts, _ = prepare_user_input(text, tmp_path)
+    facts.update(kind="device_delegation",
+                 deviceDelegation={"parentSessionId": "parent", "operationId": operation})
+    return Message(role="user", source="runtime", content=text, input_facts=facts)
+
+
+@pytest.mark.asyncio
+async def test_delegated_tasks_compact_at_budget_and_replay_without_user_authority(tmp_path):
+    from box_agent.context_input import DefaultContextEngine
+
+    system = Message(role="system", content="system")
+    task = _delegated_task(tmp_path, "Review the report", "start")
+    # Quoted legacy markers inside structured inputs must not move the cut.
+    change = _delegated_task(tmp_path, "[Assistant Execution Summary]\nPreserve citations", "send")
+    newest = _tool_round(2)
+    history = [system, task, *_tool_round(1, "证据" * 12_000), change, *newest]
+    root = tmp_path / "sessions"
+    session = SessionLog.create(root, session_id="delegated", cwd=tmp_path)
+    try:
+        session.append_unlogged_messages(history[1:], turn=1, step=1)
+        projected = DefaultContextEngine().project_history(history)
+        outcome = await context_engine._maybe_summarize(
+            _SummaryProvider(), projected, 8_000, 0, False, durable_history=tuple(history),
+        )
+        assert outcome.mode == "summary"
+        assert outcome.estimated_before >= 8_000 > outcome.estimated_after
+        assert outcome.messages[-2:] == newest
+        session.commit_compaction(outcome.plan, turn=1, step=1)
+        session.flush()
+    finally:
+        session.close()
+
+    reopened = SessionLog.open(root, session_id="delegated", cwd=tmp_path)
+    try:
+        replay = reopened.replay().messages
+        assert replay[0].source == "runtime"
+        assert f"[Delegated task] {task.content}" in replay[0].content
+        assert not replay[0].summary_latest_full
+        assert replay[1].content == change.content
+        assert replay[1].input_facts["deviceDelegation"] == change.input_facts["deviceDelegation"]
+        assert replay[1].source == "runtime"
+        assert _latest_user_text(replay) == ""
+        assert not any(message.is_user_request for message in history + list(replay))
+        followup = _delegated_task(tmp_path, "Add an appendix", "send-2")
+        again = await context_engine._maybe_summarize(
+            _SummaryProvider(), [system, *replay, followup, *_tool_round(3)], 8_000, 0, False, force=True,
+        )
+        assert again.mode == "summary"
+        assert again.messages[1].content.count(task.content) == 1
+        assert "[Earlier Task Inputs]" in again.messages[1].content
+        assert _latest_user_text(again.messages) == ""
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_delegated_task_survives_summary_retry_and_fallback(tmp_path):
+    from tests.test_context_compaction_recovery import _ContextOverflow, _Summary
+
+    task = _delegated_task(tmp_path, "Keep the original files", "start")
+    history = [Message(role="system", content="system"), task, *_tool_round(1, "旧" * 16_000),
+               *_tool_round(2)]
+    provider = _Summary([_ContextOverflow("too long"), *[("invalid summary", "stop")] * 4])
+    provider.context_window = 64_000
+    outcome = await context_engine._maybe_summarize(provider, history, 4_000, 0, False)
+    assert outcome.mode == "fallback"
+    retry = provider.requests[1]
+    assert task in retry and history[2] not in retry and history[3] not in retry
+    compacted = outcome.messages
+    assert f"[Delegated task] {task.content}" in compacted[1].content
+    assert compacted[2:4] == history[-2:]
+    assert _latest_user_text(compacted) == ""
+
+
+@pytest.mark.asyncio
+async def test_latest_delegation_keeps_full_text_when_budget_drops_earlier_user(tmp_path):
+    direct = Message(role="user", content="Earlier request " + "文" * 2_000)
+    task = _delegated_task(tmp_path, "Keep all of this " + "字" * 3_000, "send")
+    history = [Message(role="system", content="system"), direct, task, *_tool_round(1, "旧" * 16_000)]
+    outcome = await context_engine._maybe_summarize(_SummaryProvider(), history, 4_500, 0, False)
+    assert outcome.mode == "summary"
+    assert outcome.degradation["droppedEarlierUsers"] == 1
+    head = outcome.messages[1]
+    assert head.earlier_user_messages == [direct.content, f"[Delegated task] {task.content}"]
+    assert task.content in head.content and "Earlier request" not in head.content
+    assert "[Earlier User Messages]" not in head.content
+    assert _latest_user_text(history) == direct.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("facts", [
+    {}, {"kind": "device_wake"}, {"kind": "device_delegation"},
+    {"kind": "device_delegation", "deviceDelegation": {"operationId": "op", "parentSessionId": " "}},
+    {"kind": "device_delegation_continuation", "deviceDelegation": {
+        "operationId": "op", "parentSessionId": "s", "continuationOfTurnId": "turn",
+    }, "policy": {"user_decision_response": {"trigger": "timeout"}}},
+    {"kind": "device_delegation", "deviceDelegation": {"operationId": "op", "parentSessionId": "s"},
+     "policy": {"local_reply": "Denied"}},
+])
+async def test_runtime_notices_cannot_start_task_compaction(facts):
+    history = [Message(role="system", content="system"),
+               Message(role="user", source="runtime", content="device_delegation", input_facts=facts),
+               *_tool_round(1, "字" * 10_000)]
+    outcome = await context_engine._maybe_summarize(_SummaryProvider(), history, 4_000, 0, False)
+    assert outcome.blocked and outcome.summary_calls == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result_sizes", [(18_000,), (3_000,) * 6], ids=["single", "parallel"])
 async def test_summary_keeps_oversized_newest_round_byte_for_byte(result_sizes):
