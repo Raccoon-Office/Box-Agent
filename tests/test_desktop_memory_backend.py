@@ -123,8 +123,11 @@ def host(tmp_path, monkeypatch):
             pytest.fail("Unexpected operation: " + operation)
         return httpx.Response(200, json={"protocol": 2, "identity_epoch": bootstrap["identity_epoch"], "ok": True, "data": data})
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    # Keep the client type intact for SDKs doing isinstance checks in the same ACP process.
+    from box_agent.network_tls import async_http_client
+
+    monkeypatch.setattr("box_agent.desktop_memory.transport.async_http_client",
+                        lambda **kwargs: async_http_client(transport=httpx.MockTransport(respond), **kwargs))
     return state
 
 
@@ -168,8 +171,12 @@ async def test_desktop_factory_never_constructs_local_memory_or_corrections(tmp_
     assert manager.corrections is manager.correction_curator is None
     assert manager.recall() == "" and manager.recall_corrections() == []
     assert manager.auto_match_context("anything") == []
-    assert {tool.name for tool in create_memory_tools(manager)} == {
+    tools = {tool.name: tool for tool in create_memory_tools(manager)}
+    assert set(tools) == {
         "memory_read", "memory_write", "memory_edit", "memory_search", "memory_managed_read", "memory_experience_search"}
+    for name in ("memory_read", "memory_write", "memory_edit"):
+        help_text = tools[name].parameters["properties"]["path"]["description"]
+        assert "user.md 保存用户画像" in help_text and "memory.md 保存长期指令" in help_text
     assert not (tmp_path / "must-not-exist").exists()
     assert host.calls == []
     await manager.aclose()

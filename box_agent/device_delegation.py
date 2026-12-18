@@ -19,14 +19,13 @@ from acp import RequestError
 
 from box_agent.auth import current_request_org
 from box_agent.device_artifacts import artifact_refs, cloud_workspace_id, delivered_update, project_artifacts
-from box_agent.injections import InjectionKind, MessageInjection
+from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
 from box_agent.schema import Message
 from box_agent.session_history import device_wake_turn_id, effective_events
-from box_agent.session_log import session_write_lock
+from box_agent.session_log import run_on_session_loop, run_session_io, run_session_write, session_write_lock
 from box_agent.task_context import new_turn_id
 from box_agent.tools.base import Tool, ToolResult
-from box_agent.tools.request_user_decision_tool import decision_response_fields
-from box_agent.tools.schema_validation import ToolArgumentIssue
+from box_agent.tools.request_user_decision_tool import decision_response_fields, matches_input_response
 
 if TYPE_CHECKING:
     from box_agent.session_log import SessionLog
@@ -57,6 +56,8 @@ GRANT_REQUIREMENTS = {
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 READY = TERMINAL | {"waiting_approval", "waiting_input"}
 RPC_TIMEOUT_SECONDS = 10
+COLD_DISPATCH_SECONDS = 30
+_DISPATCH_DEADLINE: ContextVar[float | None] = ContextVar("dispatch_deadline", default=None)
 CANCEL_RETRY_INITIAL_SECONDS = 0.25
 CANCEL_RETRY_MAX_SECONDS = 8
 CANCEL_RETRY_CONCURRENCY = 4
@@ -119,6 +120,17 @@ def approval_snapshot(value: Any) -> dict[str, Any]:
     return {**{key: value[key] for key in fields}, **descriptor}
 
 
+def permission_decision(session_id: str, record: dict, approval_id: str, decision: str | None) -> dict:
+    outcome = ({"outcome": "cancelled"} if decision is None else
+               {"outcome": "selected", "optionId": decision})
+    return {
+        "version": 1, "sessionId": session_id, "deviceId": record["deviceId"],
+        "operation": "permission.apply_decision", "operationId": approval_id,
+        "args": {"sessionId": record["sessionId"], "turnId": record["turnId"],
+                 "approvalRequestId": approval_id, "outcome": outcome},
+    }
+
+
 def permission_issue_snapshot(value: Any) -> dict[str, str]:
     fields = ("code", "message")
     if not isinstance(value, dict) or any(
@@ -128,13 +140,23 @@ def permission_issue_snapshot(value: Any) -> dict[str, str]:
     return {key: value[key] for key in fields}
 
 
-def input_request_snapshot(value: Any) -> dict[str, str]:
+def input_request_snapshot(value: Any) -> dict[str, Any]:
+    from box_agent.tools.request_user_decision_tool import delegated_input_card
+
     if not isinstance(value, dict):
         raise ValueError("invalid device input request")
     question = value.get("question")
     if not isinstance(question, str) or not question.strip():
         raise ValueError("invalid device input request question")
-    return {"question": question}
+    if not any(key in value for key in ("toolCallId", "continuationOfTurnId", "rawOutput")):
+        return {"question": question}
+    for key in ("toolCallId", "continuationOfTurnId"):
+        item = value.get(key)
+        if not isinstance(item, str) or not item.strip() or len(item) > 4096 or "\0" in item:
+            raise ValueError("invalid device input binding")
+    raw = delegated_input_card(value.get("rawOutput"), question, value["toolCallId"])
+    return {"question": question, "toolCallId": value["toolCallId"],
+            "continuationOfTurnId": value["continuationOfTurnId"], "rawOutput": raw}
 
 
 def current_snapshot(
@@ -165,12 +187,26 @@ def current_snapshot(
 
 
 
+def valid_start_receipt(result: Any, device_id: str, session_id: str | None) -> bool:
+    """Validate both live device acceptance and a receipt recovered by operation ID."""
+    return (isinstance(result, dict) and result.get("deviceId") == device_id
+            and result.get("status") == "accepted"
+            and (session_id is None or result.get("sessionId") == session_id)
+            and all(isinstance(result.get(k), str) and result[k].strip() for k in ("sessionId", "turnId")))
+
+
 def turn_identity(value: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(value.get(key) for key in IDENTITY_FIELDS)
 
 
 def canonical_status(status: Any) -> Any:
     return "waiting_approval" if status == "approval_required" else status
+
+
+def valid_session_title(value: Any) -> bool:
+    """A delegated title is display metadata, never part of the execution prompt."""
+    return (isinstance(value, str) and 1 <= len(value) <= 32 and bool(value.strip())
+            and not re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value))
 
 
 def validate_delegation_input(value: Any, turn_id: str) -> dict[str, str]:
@@ -270,41 +306,10 @@ def delegated_approval_turn(
         message = data.get("message", {})
         result = data.get("result", {})
         if message.get("tool_call_id") == call_id and result.get("success") is True:
-            if _matches_input_response(message.get("name"), result.get("rawOutput"), response):
+            if matches_input_response(message.get("name"), result.get("rawOutput"), response):
                 return root
             break
     raise RequestError(-32602, "DEVICE_DELEGATION_CONTINUATION_INVALID_RESPONSE")
-
-
-def _matches_input_response(tool: Any, request: Any, response: dict[str, Any]) -> bool:
-    if not isinstance(request, dict) or request.get("status") != "waiting":
-        return False
-    choice = response.get("selected_option_id")
-    custom = response.get("custom_text")
-    if ((choice is not None and not isinstance(choice, str))
-            or (custom is not None and not isinstance(custom, str))):
-        return False
-    custom_text = isinstance(custom, str) and bool(custom.strip())
-    trigger = response.get("trigger")
-    if tool in {"request_user_input", "clarify"} and request.get("type") == "user_input_request":
-        return (response.get("request_type") == "input"
-                and response.get("request_id") == (request.get("requestId") or response["tool_call_id"])
-                and response.get("decision_kind") == "missing_input" and trigger == "user"
-                and not choice and custom_text
-                and response.get("missing_fields", request.get("missingFields")) == request.get("missingFields"))
-    if tool != "request_user_decision" or request.get("type") != "user_decision_request":
-        return False
-    if (response.get("request_type") != "decision" or response.get("request_id") != request.get("requestId")
-            or response.get("decision_kind") != request.get("decisionKind")):
-        return False
-    if trigger == "timeout":
-        return (request.get("autoSubmit", {}).get("allowed") is True and isinstance(choice, str)
-                and choice == request.get("defaultOptionId") and not custom_text)
-    if trigger != "user":
-        return False
-    if choice:
-        return not custom_text and any(option.get("id") == choice for option in request.get("options", []))
-    return custom_text and request.get("allowFreeform") is True
 
 
 _DEFINITE_REJECTIONS = {
@@ -351,6 +356,63 @@ def _is_definite_rejection(error: Any, codes: set[str] = _DEFINITE_REJECTIONS) -
             or isinstance(data, dict) and str(data.get("code")) in codes)
 
 
+def definitive_device_failure(error: Any, device_id: str, *, cancel: bool = False) -> bool:
+    """Only an explicit refusal or evidence of non-delivery makes a new write safe."""
+    delivery = _delivery_problem(error, device_id)
+    if delivery:
+        return delivery["delivery"] == "not_sent"
+    return _is_definite_rejection(error, _DEFINITE_CANCEL_REJECTIONS if cancel else _DEFINITE_REJECTIONS)
+
+
+class DeviceNames:
+    """Translate trusted directory and session identities without granting device access."""
+
+    def __init__(self) -> None:
+        self.listed: dict[str, str] = {}
+        # Stable identities present in this conversation. Never cache grants or presence here.
+        self.context: dict[str, str] = {}
+        # A search hit or receipt identifies only that session, never a new dispatch.
+        self.sessions: dict[tuple[str, str], set[str]] = {}
+
+    @staticmethod
+    def label(device_id: str, name: Any = None) -> str:
+        if isinstance(name, str) and name.strip():
+            return name
+        # Older directories have no name. Keep the label stable across workers and pages.
+        return "设备-" + sha256(device_id.encode()).hexdigest()[:12]
+
+    @classmethod
+    def identities(cls, rows: Any) -> dict[str, str]:
+        """Extract names from structured device results, never from model or user text."""
+        if not isinstance(rows, list):
+            return {}
+        return {row["deviceId"]: cls.label(row["deviceId"], row.get("deviceName")) for row in rows
+                if isinstance(row, dict) and isinstance(row.get("deviceId"), str) and row["deviceId"].strip()}
+
+    def project(self, target: dict[str, Any], *, bind_session: bool = False) -> dict[str, Any]:
+        """Project protocol metadata only. Never interpret message text as a device binding."""
+        view = dict(target)
+        device_id = view.pop("deviceId", None)
+        if isinstance(device_id, str) and device_id:
+            session = view.get("sessionId")
+            name = view.get("deviceName") or self.listed.get(device_id)
+            if not name and isinstance(session, str):
+                name = next((label for (label, sid), ids in self.sessions.items()
+                             if sid == session and device_id in ids), None)
+            name = self.label(device_id, name)
+            view["deviceName"] = name
+            if bind_session and isinstance(session, str) and session:
+                self.sessions.setdefault((name, session), set()).add(device_id)
+        for key in ("devices", "sessions", "results", "states", "unavailable", "artifactRefs", "artifacts"):
+            if isinstance(view.get(key), list):
+                view[key] = [self.project(item, bind_session=key == "sessions" and bind_session)
+                             if isinstance(item, dict) else item for item in view[key]]
+        for key in ("error", "data", "result"):
+            if isinstance(view.get(key), dict):
+                view[key] = self.project(view[key])
+        return view
+
+
 class DeviceDelegations:
     """Own device state on the loop. Serialize synchronous log writes with session_write_lock."""
 
@@ -358,10 +420,14 @@ class DeviceDelegations:
         self, session_id: str,
         request: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
         turn_id: Callable[[], str], session_log: SessionLog | None = None, *,
-        cwd: str | None = None,
+        cwd: str | None = None, names: DeviceNames | None = None,
         ask_permission: Callable[[str, str, dict], Awaitable[str | None]] | None = None,
         notify_state: Callable[[dict[str, Any], bool], Awaitable[None]] | None = None,
     ) -> None:
+        self.on_snapshot: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self.require_discovery = False
+        self.input_artifacts: set[str] = set()
+        self._cold_dispatch: set[str] = set()
         self.session_id = session_id
         self.workspace_id = cloud_workspace_id(cwd)
         self.request = request
@@ -386,7 +452,8 @@ class DeviceDelegations:
         self.operations: dict[str, dict[str, Any]] = {}
         self._dispatching: set[str] = set()
         self._returned_starts: set[str] = set()
-        self.device_names: dict[str, str] = {}
+        self.names = names or DeviceNames()
+        self.previous_directory: dict[str, str] = {}
         self._turn_operations: dict[tuple[str, ...], str] = {}
         self.stopped_turns: set[str] = set()
         self.pending: set[asyncio.Task] = set()
@@ -414,6 +481,8 @@ class DeviceDelegations:
                 if item["type"] == "device/state":
                     data = item["data"]
                     record = deepcopy(data)
+                    if "instruction" in record:  # Before device/state used a retry fingerprint.
+                        record["instructionDigest"] = sha256(record.pop("instruction").encode()).hexdigest()
                     record["status"] = canonical_status(record["status"])
                     self._index_record(record)
                     self._state_revisions[record["operationId"]] = self._record_sequence
@@ -495,9 +564,26 @@ class DeviceDelegations:
         self.superseded_wakes.clear()
         self.recovery_wakes.clear()
         legacy_cursors: dict[str, int] = {}
+        self.previous_directory.clear()
+        page_cursor = None
+        listing_calls: dict[str, Any] = {}
         for item in active:
             kind, data = item["type"], item["data"]
-            if kind == "device/consumed":
+            if kind == "compaction/end":
+                self.previous_directory.clear()
+                listing_calls.clear()
+                page_cursor = None
+            elif kind == "tool/result" and data.get("message", {}).get("name") == "device_list":
+                message, result = data["message"], data.get("result") or {}
+                raw = result.get("rawOutput")
+                if (message.get("role") == "tool" and result.get("success") is True and isinstance(raw, dict)
+                        and not data.get("surfaceDerived") and not message.get("compaction_node")):
+                    cursor = listing_calls.get(message.get("tool_call_id"))
+                    if not cursor or cursor != page_cursor:
+                        self.previous_directory.clear()
+                    self.previous_directory.update(DeviceNames.identities(raw.get("devices")))
+                    page_cursor = raw.get("nextCursor")
+            elif kind == "device/consumed":
                 legacy_cursors.update(data["cursors"])
             elif kind == "tool/result" and data.get("message", {}).get("name") in {"session_start", "session_send"}:
                 # Only the committed tool result proves the caller got its receipt before a restart.
@@ -507,6 +593,11 @@ class DeviceDelegations:
                     if op := self._operation_for(receipt):
                         self._returned_starts.add(op)
             elif kind == "assistant/message":
+                listing_calls.clear()
+                for call in data.get("message", {}).get("tool_calls") or ():
+                    function = call.get("function") or {}
+                    if function.get("name") == "device_list" and isinstance(args := function.get("arguments"), dict):
+                        listing_calls[call["id"]] = args.get("cursor")
                 self.confirm_receipts({"device": legacy_cursors})
                 self.confirm_receipts(data.get("runtimeInputReceipts", {}))
                 legacy_cursors.clear()
@@ -613,17 +704,22 @@ class DeviceDelegations:
             return self._turn_operations.get(identity)
         return None
 
-    def _cursor_key(self, target: dict[str, Any]) -> str:
+    @staticmethod
+    def _cursor_key(target: dict[str, Any]) -> str:
         identity = turn_identity(target)
         if all(isinstance(value, str) and value for value in identity):
             return json.dumps(identity, ensure_ascii=False)
         return target.get("operationId", "")
 
+    @classmethod
+    def confirmed_seq(cls, target: dict[str, Any], cursors: dict[str, int]) -> int:
+        """Read a committed model receipt, including older operation-keyed logs."""
+        return max(cursors.get(cls._cursor_key(target), 0), cursors.get(target.get("operationId", ""), 0))
+
     def _consumed_seq(self, target: dict[str, Any]) -> int:
         # Old Session Logs stored cursors by command ID.
         operation = target.get("operationId") or self._operation_for(target)
-        return max(self.consumed.get(self._cursor_key(target), 0),
-                   self.consumed.get(operation or target.get("operationId", ""), 0))
+        return self.confirmed_seq({**target, "operationId": operation or ""}, self.consumed)
 
     async def cancel_target(self, target: dict[str, Any]) -> dict[str, Any]:
         operation = self._operation_for(target)
@@ -700,13 +796,24 @@ class DeviceDelegations:
         return (*injections, injection)
 
     def save(self, record: dict[str, Any]) -> None:
+        revision = self._record("device/state", record)
+        run_on_session_loop(self._publish_record, record, revision)
+
+    def _publish_record(self, record: dict[str, Any], revision: int) -> None:
+        """Publish only after flush. Notification queues belong to the event loop."""
         op = record["operationId"]
         previous = self._public_state(self.operations.get(op, {}))
-        revision = self._record("device/state", record)
         self._index_record(record)
         self._state_revisions[op] = revision
         if self._public_state(record) != previous:
             self._queue_state_update(op, replay=False)
+
+    async def _save_locked(self, record: dict[str, Any]) -> None:
+        """Persist an update whose read/modify step already holds session_write_lock."""
+        if self.log is None:
+            self.save(record)
+        else:
+            await run_session_io(self.save, record)
 
     @staticmethod
     def _public_state(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -747,6 +854,10 @@ class DeviceDelegations:
                 if choice.get("kind"):
                     snapshot["approvalDecision"]["kind"] = choice["kind"]
         return snapshot
+
+    def state_for_target(self, target: dict[str, Any]) -> dict[str, Any] | None:
+        operation = self._operation_for(target)
+        return self.state_snapshot(operation) if operation else None
 
     def state_snapshot(self, operation_id: str) -> dict[str, Any] | None:
         if operation_id in self.discarded_operations:
@@ -863,16 +974,9 @@ class DeviceDelegations:
                 async with session_write_lock(self.log):
                     if not current():
                         return
-                    self.save({**self.operations[op], "approvalChoice": choice})
+                    await self._save_locked({**self.operations[op], "approvalChoice": choice})
             decision = choice["decision"]
-            outcome = ({"outcome": "cancelled"} if decision is None else
-                       {"outcome": "selected", "optionId": decision})
-            params = {
-                "version": 1, "sessionId": self.session_id, "deviceId": record["deviceId"],
-                "operation": "permission.apply_decision", "operationId": approval_id,
-                "args": {"sessionId": record["sessionId"], "turnId": record["turnId"],
-                         "approvalRequestId": approval_id, "outcome": outcome},
-            }
+            params = permission_decision(self.session_id, record, approval_id, decision)
             delay = CANCEL_RETRY_INITIAL_SECONDS
             # Keep a click made during a cancel attempt, but fence delivery until its outcome is known.
             while current() and not self.operations[op].get("cancelRequested"):
@@ -886,7 +990,7 @@ class DeviceDelegations:
                         raise ValueError("invalid device approval acknowledgement")
                     async with session_write_lock(self.log):
                         if self.operations[op].get("approvalChoice", {}).get("id") == approval_id:
-                            self.save({**self.operations[op], "approvalApplied": approval_id})
+                            await self._save_locked({**self.operations[op], "approvalApplied": approval_id})
                     return
                 await asyncio.sleep(min(delay, max(0, deadline - clock())))
                 delay = min(delay * 2, CANCEL_RETRY_MAX_SECONDS)
@@ -911,16 +1015,32 @@ class DeviceDelegations:
     def bind_grant_turn(self, turn: str, source_device_id: str,
                         ask: Callable[[str, str, str], Awaitable[bool]] | None, *,
                         lookup_unlisted: bool = True) -> None:
+        if turn != self.grant_turn:
+            self.names.listed.clear()
         self.grant_turn = turn
         self.source_device_id = source_device_id
         self.ask_grant = ask
         self._used_grants.clear()
         self._grant_locks.clear()
         self._listed_grants.clear()
+        self._cold_dispatch.clear()
         self._lookup_unlisted = lookup_unlisted
 
-    async def _grant_device(self, device_id: str, deadline: float) -> dict[str, Any]:
+    @property
+    def has_current_directory(self) -> bool:
+        return bool(self._listed_grants if self.require_discovery else self.names.listed)
+
+    @property
+    def can_request_new_upload(self) -> bool:
+        # Only a mandatory directory constrains every possible new target.
+        # Continuations and hosts with unlisted devices still require their own grant check.
+        return (not self.require_discovery or not self.has_current_directory
+                or any("artifact.upload" in row.get("capabilities", []) for row in self._listed_grants.values()))
+
+    async def _grant_device(self, device_id: str, deadline: float, *,
+                            expected_name: str | None = None) -> dict[str, Any]:
         args: dict[str, Any] = {"limit": 100}
+        selected = None
         seen = set()
         while True:
             page = await self._request({
@@ -930,10 +1050,26 @@ class DeviceDelegations:
             if not isinstance(page, dict) or not isinstance(page.get("devices"), list):
                 raise ValueError("DEVICE_AUTHORIZATION_UNAVAILABLE")
             for row in page["devices"]:
-                if isinstance(row, dict) and row.get("deviceId") == device_id:
+                if not isinstance(row, dict):
+                    continue
+                if expected_name is not None:
+                    # A remembered name may now be shared, renamed or assigned to a different device.
+                    current_id = row.get("deviceId")
+                    if not isinstance(current_id, str) or not current_id:
+                        raise ValueError("DEVICE_AUTHORIZATION_UNAVAILABLE")
+                    name = self.names.label(current_id, row.get("deviceName"))
+                    if name == expected_name and current_id != device_id:
+                        raise ValueError("Device name changed or ambiguous. Refresh device_list.")
+                    if current_id == device_id:
+                        if name != expected_name:
+                            raise ValueError("Device renamed. Refresh device_list.")
+                        selected = row
+                elif row.get("deviceId") == device_id:
                     return row
             cursor = page.get("nextCursor")
             if cursor is None:
+                if selected is not None:
+                    return selected
                 raise ValueError("DEVICE_NOT_FOUND")
             if not isinstance(cursor, str) or not cursor or cursor in seen:
                 raise ValueError("invalid device directory cursor")
@@ -963,9 +1099,16 @@ class DeviceDelegations:
 
         def inspect(row: dict[str, Any]) -> tuple[bool, str]:
             check_turn()
-            if row.get("online") is False:
+            dispatch = operation in ("session.start", "session.send")
+            cold = dispatch and row.get("online") is False and row.get("autoStartOnDispatch") is True
+            if dispatch:
+                if cold:
+                    self._cold_dispatch.add(device_id)
+                else:
+                    self._cold_dispatch.discard(device_id)
+            if not cold and row.get("online") is False:
                 raise RequestError(-32004, "DEVICE_OFFLINE", {"deviceId": device_id, "delivery": "not_sent"})
-            if row.get("online") is not True:
+            if not cold and row.get("online") is not True:
                 raise ValueError("DEVICE_PRESENCE_UNKNOWN")
             capabilities = row.get("capabilities")
             if (not isinstance(capabilities, list) or capability not in capabilities
@@ -975,10 +1118,13 @@ class DeviceDelegations:
             if not isinstance(grants, dict) or type(grants.get(permission)) is not bool:
                 raise ValueError("DEVICE_AUTHORIZATION_UNAVAILABLE")
             name = row.get("deviceName")
-            return grants[permission], name if isinstance(name, str) and name.strip() else device_id
+            return grants[permission], self.names.label(device_id, name)
 
         async def read() -> tuple[bool, str]:
-            row = await self._grant_device(device_id, asyncio.get_running_loop().time() + RPC_TIMEOUT_SECONDS)
+            expected = (self.names.context.get(device_id)
+                        if operation == "session.start" and listed is None and self.require_discovery else None)
+            row = await self._grant_device(device_id, asyncio.get_running_loop().time() + RPC_TIMEOUT_SECONDS,
+                                           expected_name=expected)
             return inspect(row)
 
         async with self._grant_locks.setdefault(device_id, asyncio.Lock()):
@@ -1009,7 +1155,20 @@ class DeviceDelegations:
 
     async def start(self, device_id: str, instruction: str, *,
                     session_id: str | None = None, artifact_delivery: str | None = None,
-                    device_name: str | None = None, expert_id: str | None = None) -> dict[str, Any]:
+                    device_name: str | None = None, expert_id: str | None = None,
+                    artifacts: list[str] | None = None, title: str | None = None) -> dict[str, Any]:
+        if session_id is None:
+            if not valid_session_title(title):
+                raise ValueError("session.start requires a non-blank, single-line title of at most 32 characters")
+            title = title.strip()
+        elif title is not None:
+            raise ValueError("session.send cannot change the session title")
+        if self.require_discovery and session_id is None and device_id not in self._listed_grants:
+            if (self.names.listed or not device_name or self.names.context.get(device_id) != device_name
+                    or not self.ask_grant or not self._lookup_unlisted):
+                raise ValueError("Unknown device. Use device_list before starting work on it.")
+        if artifacts and not self.input_artifacts.issuperset(artifacts):
+            raise ValueError("unknown_resource_reference")
         if artifact_delivery not in (None, "cloud"):
             raise ValueError("unsupported artifact delivery")
         if expert_id is not None and (session_id is not None or not isinstance(expert_id, str)
@@ -1019,20 +1178,20 @@ class DeviceDelegations:
             raise RuntimeError("device delegations are closed")
         turn = self.turn_id()
         self.bind_turn_org(turn, current_request_org() or "")
-        async with session_write_lock(self.log):
-            payload, is_retry = self._prepare_start(device_id, instruction, turn, session_id, artifact_delivery,
-                                                     device_name, expert_id)
-            op = payload["operationId"]
-            if payload.get("status") == "accepted":
-                self._returned_starts.add(op)
-                return payload
-            self._dispatching.add(op)
+        payload, is_retry = await run_session_write(
+            self.log, self._prepare_start, device_id, instruction, turn, session_id, artifact_delivery,
+            device_name, expert_id, artifacts, title,
+        )
+        op = payload["operationId"]
+        if payload.get("status") == "accepted":
+            self._returned_starts.add(op)
+            return payload
+        self._dispatching.add(op)
         try:
             await self.check_grant(payload["operation"], device_id, upload=artifact_delivery == "cloud")
         except (Exception, asyncio.CancelledError) as exc:
             try:
-                async with session_write_lock(self.log):
-                    self._settle_start_failure(op, exc, is_retry=is_retry, rejected=True)
+                await run_session_write(self.log, self._settle_start_failure, op, exc, is_retry=is_retry, rejected=True)
             finally:
                 self._dispatching.discard(op)
             raise
@@ -1105,11 +1264,11 @@ class DeviceDelegations:
                         if ("error" not in result
                                 and (isinstance(result.get("accepted"), bool) or result.get("status") == "accepted")):
                             async with session_write_lock(self.log):
-                                self.save({**self.operations[op], "stopCancelAcknowledged": True})
+                                await self._save_locked({**self.operations[op], "stopCancelAcknowledged": True})
                             return
                         if _is_definite_rejection(result.get("error"), _DEFINITE_CANCEL_REJECTIONS):
                             async with session_write_lock(self.log):
-                                self.save({**self.operations[op], "stopCancelRejected": True})
+                                await self._save_locked({**self.operations[op], "stopCancelRejected": True})
                             return
                     if attempt + 1 < STOP_CANCEL_ATTEMPTS and self._needs_stop_cancel(op):
                         await asyncio.sleep(delay)
@@ -1125,10 +1284,11 @@ class DeviceDelegations:
 
     def _unreturned_starts(self, turn: str, instruction: str, session_id: str | None,
                            artifact_delivery: str | None, expert_id: str | None = None) -> Iterator[dict[str, Any]]:
+        instruction_digest = sha256(instruction.encode()).hexdigest()
         return (item for op, item in self.operations.items()
                 if op not in self._returned_starts and op not in self.discarded_operations
                 and item["parentTurnId"] == turn and item["status"] != "rejected"
-                and item.get("instruction") == instruction and item.get("artifactDelivery") == artifact_delivery
+                and item.get("instructionDigest") == instruction_digest and item.get("artifactDelivery") == artifact_delivery
                 and item.get("requestedSessionId") == session_id and item.get("expertId") == expert_id)
 
     @staticmethod
@@ -1140,11 +1300,13 @@ class DeviceDelegations:
     def _prepare_start(
         self, device_id: str, instruction: str, turn: str,
         session_id: str | None, artifact_delivery: str | None, device_name: str | None = None,
-        expert_id: str | None = None,
+        expert_id: str | None = None, artifacts: list[str] | None = None, title: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        if self.closed or not turn or turn != self.turn_id() or turn in self.stopped_turns:
+        if self.closed or not turn or turn != run_on_session_loop(self.turn_id) or turn in self.stopped_turns:
             raise ValueError("parent turn is not active")
         args = {"instruction": instruction}
+        if artifacts:
+            args["artifacts"] = artifacts
         if artifact_delivery:
             args["artifactDelivery"] = artifact_delivery
         if session_id is not None:
@@ -1152,7 +1314,8 @@ class DeviceDelegations:
         if expert_id is not None:
             args["expertId"] = expert_id
         matching = [item for item in self._unreturned_starts(turn, instruction, session_id, artifact_delivery, expert_id)
-                    if item["deviceId"] == device_id or (device_name and device_name == item.get("deviceName"))]
+                    if item.get("artifacts") == artifacts
+                    and (item["deviceId"] == device_id or (device_name and device_name == item.get("deviceName")))]
         if any(item["deviceId"] != device_id for item in matching):
             raise ValueError("deviceName changed ownership while delivery to the original device was unconfirmed")
         if any(item["operationId"] in self._dispatching for item in matching):
@@ -1161,12 +1324,21 @@ class DeviceDelegations:
             raise ValueError("multiple unconfirmed device dispatches match this request")
         record = deepcopy(matching[0]) if matching else None
         is_retry = record is not None
+        if record is not None:
+            # A retry must preserve the original wire arguments, including a pre-title operation.
+            title = record.get("title")
+        if title is not None:
+            args["title"] = title
         if record is not None and not record.get("startReceiptPending") and (receipt := self._known_receipt(record)):
             return receipt, True
         if record is None:
             record = {"operationId": uuid4().hex, "deviceId": device_id,
-                      "parentTurnId": turn, "instruction": instruction,
+                      "parentTurnId": turn, "instructionDigest": sha256(instruction.encode()).hexdigest(),
                       "requestedSessionId": session_id, "seq": 0}
+            if title is not None:
+                record["title"] = title
+            if artifacts:
+                record["artifacts"] = list(artifacts)
             if expert_id is not None:
                 record["expertId"] = expert_id
             if device_name:
@@ -1187,19 +1359,29 @@ class DeviceDelegations:
             **({"workspaceId": record["workspaceId"]} if artifact_delivery else {}),
         }, is_retry
 
+    @staticmethod
+    def dispatch_deadline() -> float | None:
+        """Host adapters share the dispatch budget without adding a model or ACP parameter."""
+        return _DISPATCH_DEADLINE.get()
+
     async def _dispatch_start(self, payload: dict, session_id: str | None, is_retry: bool) -> dict[str, Any]:
         op = payload["operationId"]
         try:
             try:
-                result = await self._request(payload)
+                seconds = COLD_DISPATCH_SECONDS if payload["deviceId"] in self._cold_dispatch else RPC_TIMEOUT_SECONDS
+                deadline = asyncio.get_running_loop().time() + seconds
+                token = _DISPATCH_DEADLINE.set(deadline)
+                try:
+                    result = await self._request(payload, deadline=deadline)
+                finally:
+                    _DISPATCH_DEADLINE.reset(token)
             except (Exception, asyncio.CancelledError) as exc:
-                async with session_write_lock(self.log):
-                    receipt = self._settle_start_failure(op, exc, is_retry=is_retry)
-                    if receipt:
-                        return receipt
+                receipt = await run_session_write(self.log, self._settle_start_failure, op, exc, is_retry=is_retry)
+                if receipt:
+                    return receipt
                 raise
-            async with session_write_lock(self.log):
-                return self._settle_start_receipt(op, result, payload["deviceId"], session_id, is_retry=is_retry)
+            return await run_session_write(self.log, self._settle_start_receipt, op, result, payload["deviceId"],
+                                           session_id, is_retry=is_retry)
         finally:
             self._dispatching.discard(op)
 
@@ -1212,14 +1394,7 @@ class DeviceDelegations:
                 op, error, is_retry=is_retry, rejected=result.get("accepted") is False,
             )
             return receipt or {"error": error}
-        if (
-            not isinstance(result, dict)
-            or result.get("deviceId") != device_id
-            or result.get("status") != "accepted"
-            or (session_id is not None and result.get("sessionId") != session_id)
-            or not all(isinstance(result.get(k), str) and result[k]
-                       for k in ("sessionId", "turnId"))
-        ):
+        if not valid_start_receipt(result, device_id, session_id):
             self._settle_start_failure(op, "invalid device start receipt", is_retry=is_retry, invalid_receipt=True)
             raise ValueError("invalid device start receipt")
         # Events can arrive before the start receipt. Preserve their state.
@@ -1234,8 +1409,8 @@ class DeviceDelegations:
         record.pop("receiptVerificationRequired", None)
         record.pop("startReceiptPending", None)
         self.save(record)
-        self.retry_stopped_cancellation(op)
-        return {**result, "operationId": op}
+        run_on_session_loop(self.retry_stopped_cancellation, op)
+        return {**{k: v for k, v in result.items() if k != "instruction"}, "operationId": op}
 
     def _settle_start_failure(
         self, op: str, error: Any, *, is_retry: bool, rejected: bool = False, invalid_receipt: bool = False,
@@ -1283,7 +1458,7 @@ class DeviceDelegations:
             cancel_id = record.get("cancelOperationId") or uuid4().hex
             already_requested = record.get("cancelRequested", False)
             if not already_requested:
-                self.save({**record, "cancelOperationId": cancel_id, "cancelRequested": True})
+                await self._save_locked({**record, "cancelOperationId": cancel_id, "cancelRequested": True})
         request = {
             "version": 1, "sessionId": self.session_id,
             "deviceId": record["deviceId"], "operation": "session.cancel",
@@ -1304,7 +1479,7 @@ class DeviceDelegations:
                 if (_is_definite_rejection(error, _DEFINITE_CANCEL_REJECTIONS)
                         or (problem and problem["delivery"] == "not_sent")):
                     async with session_write_lock(self.log):
-                        self.save({**self.operations[operation_id], "cancelRequested": False})
+                        await self._save_locked({**self.operations[operation_id], "cancelRequested": False})
                         self._sync_approval(operation_id)
         # Acceptance is deliberately not a terminal event.
         if not isinstance(result, dict) or any(
@@ -1332,7 +1507,7 @@ class DeviceDelegations:
                     elif published.get(aid, observed.get(aid)) != name:
                         raise ValueError("conflicting device artifact name")
                 if observed != record.get("observedArtifacts", {}):
-                    self.save({**record, "observedArtifacts": observed})
+                    await self._save_locked({**record, "observedArtifacts": observed})
 
     def _upload_workspace_id(self) -> str:
         if self.workspace_id is None:
@@ -1354,7 +1529,7 @@ class DeviceDelegations:
                 pickups[target] = "failed"
             else:
                 del pickups[target]
-            self.save({**record, "artifactPickups": pickups})
+            await self._save_locked({**record, "artifactPickups": pickups})
 
     async def _fetch_artifact(self, artifact_id: str, directory: str) -> dict[str, Any]:
         if directory != "." and (
@@ -1413,44 +1588,43 @@ class DeviceDelegations:
         return {**ref, "destinationDir": directory}
 
     def wire_target(self, target: dict[str, Any]) -> dict[str, Any]:
-        if "deviceName" not in target:
-            return target
+        if "deviceId" in target or "deviceName" not in target:
+            raise ValueError("Copy deviceName from device_list or an existing session.")
         name = target["deviceName"]
         session = target.get("sessionId")
         # A receipt stays bound to its original device across rename, rediscovery and resume.
         matches = set()
         if session:
             matches = {item["deviceId"] for item in self.operations.values()
-                       if item.get("sessionId") == session and item.get("deviceName") == name
+                       if item.get("sessionId") == session
+                       and self.names.label(item["deviceId"], item.get("deviceName")) == name
                        and ("turnId" not in target or target["turnId"] == item.get("turnId"))}
+            matches.update(self.names.sessions.get((name, session), ()))
         if not matches:
-            matches = {device_id for device_id, listed_name in self.device_names.items() if listed_name == name}
+            matches = {device_id for device_id, listed_name in self.names.listed.items() if listed_name == name}
+        if (self.require_discovery and not session and "instruction" in target and not self.names.listed):
+            matches = {did for did, known in self.names.context.items() if known == name}
         if not matches and "instruction" in target:
             # Resume restores the original dispatch before the next device_list.
             matches = {item["deviceId"] for item in self._unreturned_starts(
                 self.turn_id(), target["instruction"], session, target.get("artifactDelivery"))
-                if item.get("deviceName") == name}
+                if self.names.label(item["deviceId"], item.get("deviceName")) == name}
         if len(matches) != 1:
             raise ValueError("deviceName does not identify one listed device; refresh device_list")
         return {**{k: v for k, v in target.items() if k != "deviceName"}, "deviceId": matches.pop()}
 
     def model_target(self, target: dict[str, Any]) -> dict[str, Any]:
-        device_id = target.get("deviceId")
-        if not isinstance(device_id, str):
-            return target
         record = self.operations.get(self._operation_for(target))
-        name = record.get("deviceName") if record else self.device_names.get(device_id)
-        if not name:
-            return {k: v for k, v in target.items() if k != "deviceName"}
-        projected = {k: v for k, v in target.items() if k != "deviceId"}
-        projected["deviceName"] = name
-        result = projected.get("result")
-        if isinstance(result, dict) and "artifactRefs" in result:
-            projected["result"] = {**result, "artifactRefs": [
-                {**{k: v for k, v in ref.items() if k != "deviceId"}, "deviceName": name}
-                for ref in artifact_refs(result, device_id)
-            ]}
-        return projected
+        if record and record.get("deviceName"):
+            target = {**target, "deviceName": record["deviceName"]}
+        view = self.names.project(target)
+        result = target.get("result")
+        if "deviceId" in target and "deviceName" in view and isinstance(result, dict) and "artifactRefs" in result:
+            view["result"]["artifactRefs"] = [
+                {**{k: v for k, v in ref.items() if k != "deviceId"}, "deviceName": view["deviceName"]}
+                for ref in artifact_refs(result, target["deviceId"])
+            ]
+        return view
 
     async def query(self, operation: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if operation == "artifact.upload":
@@ -1459,6 +1633,9 @@ class DeviceDelegations:
             result = await self._wait(arguments["targets"], arguments.get("timeoutMs", 30000))
             if "error" not in result:
                 await self._remember_artifacts(result.get("results", []) + result.get("states", []))
+                if self.on_snapshot:
+                    for snapshot in result.get("results", []):
+                        await self.on_snapshot(snapshot)
             return result
         args = deepcopy(arguments)
         device_id = args.pop("deviceId", None)
@@ -1487,10 +1664,12 @@ class DeviceDelegations:
                 raise ValueError("device turn snapshot must come from the device")
             snapshot = self._snapshot(result, include_result=True)
             await self._remember_artifacts([snapshot])
+            if self.on_snapshot:
+                await self.on_snapshot(snapshot)
             return snapshot
         if operation == "list":
             devices = []
-            names = self.device_names.copy() if args.get("cursor") else {}
+            names = self.names.listed.copy() if args.get("cursor") else {}
             for device in result["devices"]:
                 if not isinstance(device, dict) or not isinstance(device.get("deviceId"), str) or not device["deviceId"]:
                     raise ValueError("invalid device discovery entry")
@@ -1504,12 +1683,12 @@ class DeviceDelegations:
                 name = row.pop("deviceName", None)
                 device_id = device["deviceId"]
                 if isinstance(name, str) and name.strip():
-                    names[device_id] = name
                     row["deviceName"] = name
-                else:
-                    names.pop(device_id, None)
+                names[device_id] = self.names.label(device_id, name)
                 devices.append(row)
-            self.device_names = names
+            self.names.listed = names
+            if self.require_discovery and not args.get("cursor"):
+                self.names.context.clear()
             if self.ask_grant and discovery_turn == self.grant_turn == self.turn_id():
                 if not args.get("cursor"):
                     self._listed_grants.clear()
@@ -1705,6 +1884,11 @@ class DeviceDelegations:
                 cursors[key] = max(cursors.get(key, 0), target["seq"])
         return cursors
 
+    def bind_receipts(self, queue: InjectionManager) -> None:
+        """A full result must reach a committed model response before the host can acknowledge it."""
+        queue.model_response_receipts = self.response_receipts
+        queue.on_model_commit = self.confirm_receipts
+
     def response_receipts(self, messages: list[Message]) -> dict[str, dict[str, int]]:
         cursors = {key: seq for key, seq in self._offered_sequences(
             messages, include_runtime=True,
@@ -1855,6 +2039,11 @@ class DeviceDelegations:
 
 
 
+def create_device_tools(delegations: DeviceDelegations, *, allow_pickup: bool = True) -> list["DeviceTool"]:
+    return [DeviceTool(delegations, action) for action in TOOL_NAMES
+            if allow_pickup or action != "artifact.upload"]
+
+
 class DeviceTool(Tool):
     def __init__(self, delegations: DeviceDelegations, action: str) -> None:
         self.delegations = delegations
@@ -1868,35 +2057,43 @@ class DeviceTool(Tool):
 
     @property
     def description(self) -> str:
+        discovery = "No known device. Use device_list to discover the target first. "
+        if self.delegations is not None:
+            if self.delegations.has_current_directory:
+                discovery = "Use the deviceName from the current device directory. "
+            elif self.delegations.require_discovery and self.delegations.names.context:
+                discovery = "Reuse a unique deviceName from context directly. Only list unknown or ambiguous devices. "
         approval_guidance = (
             "For waiting_approval, the host handles the user's decision. "
             "Continue other available work. If there is none, tell the user approval is pending and end the parent turn. "
             "The Harness delivers the terminal result when it is available. Do not sleep or poll for it. "
-            "For waiting_input, relay the question when available and let the user respond on the device. "
-            "Continue other available work or end the parent turn to receive subsequent updates."
+            "For waiting_input, let the user answer through the host's pending question. "
+            "If only a question summary is available, relay it. Never send a guessed answer as new work."
         )
         return {
             "list": (
-                "Discover registered device names, online state, capabilities and execute authorization. "
-                "Select by the exact deviceName. isCurrent marks the desktop that submitted this prompt. "
-                "Older directories may return only deviceId. "
+                "Discover available devices to enable session_start for new tasks. "
+                "Reuse known devices directly. Refresh here for current status or missing names. "
+                "isCurrent marks the submitting desktop. "
                 "Follow nextCursor for more devices."
             ),
-            "session.list": "List device session history with cursor pagination; the host can request execute access.",
+            "session.list": ("Browse an online device's existing session history with cursor pagination. "
+                             "Not needed for new tasks. Cannot start offline devices."),
             "session.read": "Read one page of authorized device session messages; follow nextCursor for remaining history.",
             "session.start": (
-                "Start a task on a device and return acceptance immediately. First use device_list to discover "
-                "the target. For 'this computer' use the entry marked isCurrent. Copy the device selector. "
-                "If it is online and advertises session.execute, proceed with the user's requested task; "
-                "the host asks for missing authorization. If multiple devices qualify and the user has not identified a "
-                "target, ask which device to use. Completion arrives separately."
+                discovery + "Start one new task without a history lookup. Use a session.execute device. "
+                "For 'this computer' use isCurrent. "
+                "Offline devices with autoStartOnDispatch=true start automatically. Ask if the target is ambiguous. "
+                "When asked to start now, delegate discovery of missing files and details to the device. "
+                "Report acceptance without polling. Progress and results arrive separately."
             ),
             "session.send": (
-                "Append work to an authorized device session in its original directory. An idle session "
+                "Append work to an authorized device session in its original directory. "
+                "If the intended session is ambiguous, ask the user before sending any work. An idle session "
                 "starts a new turn; a running session queues a supplement into its current turn and returns "
                 "a separate receipt for that supplement. The supplement succeeds when it is injected, not "
                 "when the original task finishes. Cloud artifact delivery is unavailable for supplements. "
-                "Copy the device selector and sessionId from the previous accepted start/send receipt or "
+                "Copy deviceName and sessionId from the previous accepted start/send receipt or "
                 "authorized session_list/session_read. The device must belong to the same account and have "
                 "execute authorization. The new turn belongs to the current cloud session; previous turns keep their "
                 "original parents. Do not pass turnId. "
@@ -1904,11 +2101,12 @@ class DeviceTool(Tool):
                 "lookup is unnecessary. Sessions outside an active run may still return SESSION_BUSY."
             ),
             "session.get_turn": (
-                "Read the current state and result of one exact device turn. Use the device selector, sessionId and turnId "
+                "Read the current state and result of one exact device turn. Use deviceName, sessionId and turnId "
                 "from start/send. The source device answers or the tool reports a delivery error. " + approval_guidance
             ),
             "session.wait": (
-                "Wait for any target to be terminal, waiting_approval, or waiting_input. Ready states return immediately, "
+                "Wait only when the user asks to wait or the next action depends on a result. "
+                "An accepted task reports back automatically. Ready states return immediately, "
                 "including repeat waits for the same pending approval or input. If timedOut, results is empty and states "
                 "contains snapshots observed by the devices. Unavailable devices may be listed separately. "
                 "Waiting does not cancel tasks or decide user approval. "
@@ -1919,7 +2117,7 @@ class DeviceTool(Tool):
                 "Copy the artifactId from the child result. Returns the cloud file URI."
             ),
             "session.cancel": (
-                "Request cancellation of an exact device turn using its device, sessionId and turnId. "
+                "Request cancellation of an exact device turn using its deviceName, sessionId and turnId. "
                 "A currently authorized cloud session may cancel another cloud session's turn on the same "
                 "account's device; cancellation does not transfer its result or event ownership."
             ),
@@ -1929,10 +2127,8 @@ class DeviceTool(Tool):
     def parameters(self) -> dict[str, Any]:
         text = {"type": "string", "minLength": 1}
         instruction = {**text, "maxLength": 4096, "pattern": r"\S"}
-        selector = {
-            "deviceName": {**text, "description": "Exact name from device_list or the child receipt."},
-            "deviceId": {**text, "description": "Use only when a legacy directory or receipt supplies an ID instead of a name."},
-        }
+        selector = {"deviceName": {**text, "pattern": r"\S", "description": (
+            "Exact deviceName from device_list, an authorized session or its receipt.")}}
         identity = {
             **selector,
             "sessionId": {**text, "description": "Local child session ID returned by start/send."},
@@ -1943,7 +2139,17 @@ class DeviceTool(Tool):
             "list": paging,
             "session.list": {**selector, **paging},
             "session.read": {**selector, "sessionId": text, **paging},
-            "session.start": {**selector, "instruction": instruction},
+            "session.start": {
+                "title": {**text, "maxLength": 32, "pattern": r"\S",
+                          "description": "One-line session title describing the goal, distinct from other tasks."},
+                "deviceName": {**selector["deviceName"], "description": (
+                    "Exact deviceName from the trusted device context or device_list."
+                )},
+                "instruction": {**instruction, "description": (
+                    "The only text executed. Merge all corrections into the final goal and constraints before "
+                    "dispatch. The device can locate files in its authorized workspace and confirm open choices."
+                )},
+            },
             "session.send": {
                 **selector,
                 "sessionId": {**text, "description": (
@@ -1962,23 +2168,38 @@ class DeviceTool(Tool):
             "session.wait": {
                 "targets": {"type": "array", "minItems": 1, "maxItems": 32,
                             "items": {"type": "object", "properties": identity,
-                                      "required": ["sessionId", "turnId"], "additionalProperties": False}},
+                                      "required": ["deviceName", "sessionId", "turnId"], "additionalProperties": False}},
                 "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 60000,
                               "description": "Maximum wait in milliseconds. Use 0 to check immediately."}},
         }[self.operation]
+        # Only a host requiring a directory can narrow valid inputs to the discovered set.
+        # Other hosts keep stable definitions across tool discovery and pagination.
+        if (self.operation == "session.start" and self.delegations and self.delegations.require_discovery
+                and self.delegations.has_current_directory):
+            names = self.delegations.names.listed
+            if 0 < len(names) <= 24:
+                fields["deviceName"]["enum"] = sorted(set(names.values()))
         if self.operation in {"session.start", "session.send"}:
-            fields["artifactDelivery"] = {"type": "string", "enum": ["cloud"], "description": (
-                "Require cloud copies of the produced files before reporting success. "
-                "Use only on devices advertising artifact.upload. Omit when a summary or local output suffices.")}
+            if getattr(self.delegations, "input_artifacts", None):
+                fields["artifacts"] = {"type": "array", "minItems": 1, "maxItems": 32,
+                                       "description": "Input attachments. Pass authorized references here, not in instruction.",
+                                       "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+            if (self.operation == "session.send" or self.delegations is None
+                    or self.delegations.can_request_new_upload):
+                fields["artifactDelivery"] = {"type": "string", "enum": ["cloud"], "description": (
+                    "Omit by default. Only for an explicit request to upload generated files from a device "
+                    "with artifact.upload. Cloud execution and input attachments do not require this field.")}
         required = {
             "artifact.upload": ["artifactId", "destinationDir"],
             "list": [], "session.list": [],
             "session.read": ["sessionId"],
-            "session.start": ["instruction"],
+            "session.start": ["title", "instruction"],
             "session.send": ["sessionId", "instruction"],
             "session.get_turn": ["sessionId", "turnId"], "session.cancel": ["sessionId", "turnId"],
             "session.wait": ["targets"],
         }[self.operation]
+        if "deviceName" in fields:
+            required.insert(0, "deviceName")
         return {"type": "object", "properties": fields, "required": required, "additionalProperties": False}
 
     async def execute(self, **arguments: Any) -> ToolResult:
@@ -1986,11 +2207,6 @@ class DeviceTool(Tool):
             device_name = arguments.get("deviceName")
             if self.operation.startswith("session."):
                 targets = arguments["targets"] if self.operation == "session.wait" else [arguments]
-                for index, target in enumerate(targets):
-                    if ("deviceName" in target) == ("deviceId" in target):
-                        path = f"/targets/{index}" if self.operation == "session.wait" else "/"
-                        return self._invalid_arguments_result((ToolArgumentIssue(
-                            path, "required", "Specify deviceName, or deviceId for an ID-only receipt."),))
                 resolved = [self.delegations.wire_target(target) for target in targets]
                 if self.operation == "session.wait":
                     arguments["targets"] = resolved
@@ -2000,7 +2216,7 @@ class DeviceTool(Tool):
                 result = await self.delegations.start(
                     arguments["deviceId"], arguments["instruction"],
                     session_id=arguments.get("sessionId"), artifact_delivery=arguments.get("artifactDelivery"),
-                    device_name=device_name)
+                    device_name=device_name, artifacts=arguments.get("artifacts"), title=arguments.get("title"))
             elif self.operation == "session.cancel":
                 result = await self.delegations.cancel_target(arguments)
             else:
@@ -2008,7 +2224,8 @@ class DeviceTool(Tool):
                     arguments.setdefault("timeoutMs", 30000)
                 result = await self.delegations.query(self.operation, arguments)
             if "error" in result and not result.get("status"):
-                return ToolResult(success=False, error=json.dumps(result["error"]), raw_output=result)
+                return ToolResult(success=False, error=json.dumps(self.delegations.model_target(result)["error"],
+                                                                  ensure_ascii=False), raw_output=result)
             result = {key: value for key, value in result.items() if key != "operationId"}
             if self.operation == "session.wait":
                 result["results"] = [
@@ -2016,19 +2233,17 @@ class DeviceTool(Tool):
                     for item in result["results"]
                 ]
             view = self.delegations.model_target(result)
-            if self.operation == "list":
-                view = {**result, "devices": [self.delegations.model_target(row) for row in result["devices"]]}
-            elif self.operation == "session.wait":
+            if self.operation == "session.wait":
                 view = {**view, **{key: [self.delegations.model_target(item) for item in result[key]]
                                    for key in ("results", "states", "unavailable") if key in result}}
             content = json.dumps(view, ensure_ascii=False)
             if self.operation in {"session.get_turn", "session.wait"}:
-                async with session_write_lock(self.delegations.log):
-                    self.delegations.offer(content, result)
+                await run_session_write(self.delegations.log, self.delegations.offer, content, result)
             return ToolResult(success=True, content=content, raw_output=result)
         except Exception as exc:
             code = getattr(exc, "code", None)
             if code is not None:
                 error = _error_details(exc)
-                return ToolResult(success=False, error=json.dumps(error, ensure_ascii=False), raw_output=error)
+                return ToolResult(success=False, error=json.dumps(self.delegations.names.project(error),
+                                                                  ensure_ascii=False), raw_output=error)
             return ToolResult(success=False, error=str(exc))

@@ -19,7 +19,7 @@ All nine tools use id-bearing `_device/request` with `version: 1`, the parent AC
 | `device_list` | `list` | none | `cursor`, `limit` |
 | `session_list` | `session.list` | `deviceName` | `cursor`, `limit` |
 | `session_read` | `session.read` | `deviceName`, `sessionId` | `cursor`, `limit` |
-| `session_start` | `session.start` | `deviceName`, `instruction` | `artifactDelivery: "cloud"` on devices supporting `artifact.upload` |
+| `session_start` | `session.start` | `deviceName`, `title`, `instruction` | `artifactDelivery: "cloud"` on devices supporting `artifact.upload` |
 | `session_send` | `session.send` | `deviceName`, `sessionId`, `instruction` | `artifactDelivery: "cloud"` on devices supporting `artifact.upload` |
 | `session_get_turn` | `session.get_turn` | `deviceName`, `sessionId`, `turnId` | none |
 | `session_wait` | `session.wait` | `targets: [{deviceName, sessionId, turnId}]` | `timeoutMs` |
@@ -32,7 +32,7 @@ Registration and device discovery use the same `capabilities` array. `session.hi
 
 Pagination limits are 1–100. Wait accepts 1–32 targets and timeoutMs 0–60000 (default 30000). Unknown properties and invalid argument types fail before RPC.
 
-The desktop registers its persistent installation UUID as `deviceId` and its hostname as `deviceName`. The router returns both and resolves name collisions within an account. The model uses the listed name, and Box-Agent sends the corresponding stable ID. A directory or receipt without a name still uses `deviceId`. Existing child receipts stay bound to their device ID across rename and resume. Select an online device with execute authorization and the `session.execute` capability.
+The desktop registers its persistent installation UUID as `deviceId` and its hostname as `deviceName`. The router returns both and resolves name collisions within an account. The model uses the listed name, and Box-Agent sends the corresponding stable ID. Tools require `deviceName` wherever a device is selected, including each `session_wait` target. For old directories and receipts without a name, Box-Agent derives a stable label from the device ID. Copy the returned label exactly. A tool call containing `deviceId` is rejected. Existing child receipts stay bound to their device ID across rename and resume. Select an online device with execute authorization and the `session.execute` capability.
 
 With the same authenticated account and current device execute authorization, `session_send` can append work to a device session found by authorized `session_list` or `session_read`, including a session created by another cloud conversation. Copy its device selector and local `sessionId`; omit the old `turnId`. An idle target starts a new child turn. A running target queues the text through ACP `_inject` and returns a separate receipt for the supplement. `accepted` or `pending` does not prove the supplement was applied; its receipt succeeds only after an `injected` status. A discarded supplement fails. Cloud artifact delivery is unavailable for a running supplement. Other busy states retain `SESSION_BUSY`.
 
@@ -52,7 +52,7 @@ To discover and delegate in one parent turn, send a `session/prompt` text block 
 {"instruction":"write result.txt"}
 ```
 
-The deterministic model follows the list pages and delegates when exactly one device can execute. If several qualify, include `"deviceName":"<registered deviceName>"` in the prompt to select one by its exact name. To exercise start directly, pass a discovered `deviceName` and `instruction`. The host receives an id-bearing `_device/request` with operation `session.start`. Reply with that `deviceId`, local `sessionId`, `turnId`, and `status: accepted`. Acceptance returns immediately without waiting for task completion.
+The deterministic model follows the list pages and delegates when exactly one device can execute. If several qualify, include `"deviceName":"<registered deviceName>"` in the prompt to select one by its exact name. To select a specific device, pass a discovered `deviceName` and `instruction`. The host receives an id-bearing `_device/request` with operation `session.start`. Reply with that `deviceId`, local `sessionId`, `turnId`, and `status: accepted`. Acceptance returns immediately without waiting for task completion.
 
 Use the same endpoint for a local device session without device metadata. A normal text prompt invokes the real `write_file` tool and writes `result.txt` containing `ok` in that session workspace. An instruction containing `wait` waits for 300 seconds in the model stream and supports standard `session/cancel`. The exact instruction `ask for project code then write result.txt` invokes the real `request_user_input` tool with the question “Which project code should I use?”. Respond on the device in the same session to exercise the local write path.
 

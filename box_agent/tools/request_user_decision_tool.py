@@ -31,13 +31,91 @@ _FORBIDDEN_AUTO_SUBMIT_KINDS = frozenset(
 )
 
 
+def _decision_options(options: Any, *, strict: bool = False) -> tuple[list[dict[str, str]], set[str]]:
+    """Keep local argument normalization and remote option validation on the same contract."""
+    if not isinstance(options, list) or not _MIN_OPTIONS <= len(options) <= _MAX_OPTIONS:
+        raise ValueError(f"options must contain {_MIN_OPTIONS}-{_MAX_OPTIONS} choices")
+    normalized = []
+    option_ids: set[str] = set()
+    for option in options:
+        if not isinstance(option, dict):
+            raise ValueError("each option must be an object")
+        if strict and any(not isinstance(option.get(key, ""), str) for key in ("id", "label", "description")):
+            raise ValueError("invalid decision option field")
+        option_id = str(option.get("id") or "").strip()
+        label = str(option.get("label") or "").strip()
+        description = str(option.get("description") or "").strip()
+        if not _OPTION_ID_RE.fullmatch(option_id) or strict and option_id != option.get("id"):
+            raise ValueError("option ids must be unique stable ASCII identifiers")
+        if option_id in option_ids:
+            raise ValueError("option ids must be unique")
+        if not label or len(label) > 120:
+            raise ValueError("option labels must contain 1-120 characters")
+        if len(description) > 500:
+            raise ValueError("option descriptions must contain at most 500 characters")
+        option_ids.add(option_id)
+        item = {"id": option_id, "label": label}
+        if description:
+            item["description"] = description
+        normalized.append(item)
+    return normalized, option_ids
+
+
+def delegated_input_card(raw: Any, question: str, tool_call_id: str) -> dict[str, Any]:
+    """Allow only a pending, user-visible Ask User result to cross the device boundary."""
+    if (not isinstance(raw, dict) or raw.get("status") != "waiting" or raw.get("question") != question
+            or raw.get("resumeBehavior", "continue_existing_task") != "continue_existing_task"):
+        raise ValueError("invalid device input card")
+    kind = raw.get("type")
+    is_text = kind == "user_input_request"
+    key = "version" if is_text else "schemaVersion"
+    request = raw.get("requestId", tool_call_id if is_text else None)
+    reason = raw.get("reason", "")
+    if (kind not in ("user_input_request", "user_decision_request")
+            or type(raw.get(key)) is not int or raw[key] != 1
+            or not isinstance(request, str) or not request.strip() or len(request) > 4096 or "\0" in request
+            or not isinstance(reason, str)):
+        raise ValueError("invalid device input card identity")
+    card = {"type": kind, key: 1, "status": "waiting", "question": question, "requestId": request,
+            "reason": reason, "resumeBehavior": "continue_existing_task"}
+    if is_text:
+        fields = raw.get("missingFields")
+        if (not isinstance(fields, list) or not 1 <= len(fields) <= 6
+                or any(not isinstance(field, str) or not field.strip() for field in fields)):
+            raise ValueError("invalid device input fields")
+        return {**card, "missingFields": list(fields)}
+
+    decision = raw.get("decisionKind")
+    allow_freeform = raw.get("allowFreeform", False)
+    preview = raw.get("preview", "")
+    multiple = raw.get("selectionMode") == "multiple"
+    if (not isinstance(decision, str) or not _DECISION_KIND_RE.fullmatch(decision)
+            or len(question) > 1000 or len(reason) > 500 or not isinstance(allow_freeform, bool)
+            or not isinstance(preview, str) or len(preview) > 4000
+            or raw.get("selectionMode", "single") not in ("single", "multiple")):
+        raise ValueError("invalid device decision")
+    options, ids = _decision_options(raw.get("options"), strict=True)
+    # A device can recommend a choice. Only an explicit response may resume its task.
+    card.update(decisionKind=decision, options=options, allowFreeform=allow_freeform, autoSubmit={"allowed": False})
+    if multiple:
+        card["selectionMode"] = "multiple"
+    if preview:
+        card["preview"] = preview
+    if "defaultOptionId" in raw:
+        default = raw["defaultOptionId"]
+        if multiple or not isinstance(default, str) or default not in ids:
+            raise ValueError("invalid device decision default")
+        card["defaultOptionId"] = default
+    return card
+
+
 def decision_response_fields(raw: Any, *, strict: bool = False) -> dict[str, Any]:
     """Read the two ACP spellings without coercing authorization inputs."""
     if not isinstance(raw, dict):
         return {}
     fields = {"trigger": raw.get("trigger")}
     for key in ("request_id", "decision_kind", "tool_call_id", "request_type",
-                "selected_option_id", "selected_option_label", "custom_text", "missing_fields"):
+                "selected_option_id", "selected_option_ids", "selected_option_label", "custom_text", "missing_fields"):
         first, *parts = key.split("_")
         alias = first + "".join(part.title() for part in parts)
         if strict and key in raw and alias in raw and raw[key] != raw[alias]:
@@ -47,12 +125,57 @@ def decision_response_fields(raw: Any, *, strict: bool = False) -> dict[str, Any
     return fields
 
 
+def matches_input_response(tool: Any, request: Any, response: dict[str, Any]) -> bool:
+    if not isinstance(request, dict) or request.get("status") != "waiting":
+        return False
+    choice = response.get("selected_option_id")
+    choices = response.get("selected_option_ids")
+    custom = response.get("custom_text")
+    if ((choice is not None and not isinstance(choice, str))
+            or (custom is not None and not isinstance(custom, str))):
+        return False
+    custom_text = isinstance(custom, str) and bool(custom.strip())
+    trigger = response.get("trigger")
+    if choices is not None and request.get("selectionMode") != "multiple":
+        return False
+    if tool in {"request_user_input", "clarify"} and request.get("type") == "user_input_request":
+        return (response.get("request_type") == "input"
+                and response.get("request_id") == (request.get("requestId") or response["tool_call_id"])
+                and response.get("decision_kind") == "missing_input" and trigger == "user"
+                and not choice and custom_text
+                and response.get("missing_fields", request.get("missingFields")) == request.get("missingFields"))
+    if tool != "request_user_decision" or request.get("type") != "user_decision_request":
+        return False
+    if (response.get("request_type") != "decision" or response.get("request_id") != request.get("requestId")
+            or response.get("decision_kind") != request.get("decisionKind")):
+        return False
+    if request.get("selectionMode") == "multiple":
+        if trigger != "user" or choice:
+            return False
+        if choices is not None:
+            valid = {item["id"] for item in request.get("options", [])}
+            return (isinstance(choices, list) and 0 < len(choices) <= len(valid)
+                    and all(isinstance(v, str) and v in valid for v in choices)
+                    and len(set(choices)) == len(choices) and not custom_text)
+        return custom_text and request.get("allowFreeform") is True
+    if trigger == "timeout":
+        return (request.get("autoSubmit", {}).get("allowed") is True and isinstance(choice, str)
+                and choice == request.get("defaultOptionId") and not custom_text)
+    if trigger != "user":
+        return False
+    if choice:
+        return not custom_text and any(option.get("id") == choice for option in request.get("options", []))
+    return custom_text and request.get("allowFreeform") is True
+
+
 class RequestUserDecisionTool(Tool):
     """Pause for one user-visible execution decision without losing task state."""
 
     ends_turn_on_success = True
 
-    def __init__(self, *, auto_resolve_defaults: bool = False, defaults_only: bool = False) -> None:
+    def __init__(self, *, auto_resolve_defaults: bool = False, defaults_only: bool = False,
+                 rich_cards: bool = False) -> None:
+        self._rich_cards = rich_cards
         super().__init__()
         # Unattended entry points have no host to render the
         # card or run its countdown. There, a decision whose timeout default the
@@ -101,7 +224,7 @@ class RequestUserDecisionTool(Tool):
 
     @property
     def parameters(self) -> dict[str, Any]:
-        return {
+        schema = {
             "type": "object",
             "properties": {
                 "question": {
@@ -187,6 +310,12 @@ class RequestUserDecisionTool(Tool):
             ],
             "additionalProperties": False,
         }
+        if self._rich_cards:
+            schema["properties"].update({
+                "multiple": {"type": "boolean", "description": "Allow several options. Manual choice only."},
+                "preview": {"type": "string", "maxLength": 4000, "description": "Plain text to review."},
+            })
+        return schema
 
     async def execute(
         self,
@@ -200,7 +329,14 @@ class RequestUserDecisionTool(Tool):
         preserves_user_intent: bool | None = None,
         allow_freeform: bool = True,
         reason: str = "",
+        multiple: bool = False,
+        preview: str = "",
     ) -> ToolResult:
+        if (not isinstance(multiple, bool) or not isinstance(preview, str) or len(preview) > 4000
+                or (multiple or preview) and not self._rich_cards):
+            return ToolResult(success=False, error="Unsupported decision card fields")
+        if multiple and (default_option_id or requested_auto_submit_seconds is not None):
+            return ToolResult(success=False, error="Multiple choice requires explicit user input, omit defaults")
         normalized_question = str(question).strip()
         normalized_kind = str(decision_kind).strip().lower()
         normalized_reason = str(reason).strip()
@@ -214,44 +350,10 @@ class RequestUserDecisionTool(Tool):
                 success=False,
                 error="decision_kind must be a stable snake_case identifier",
             )
-        if not isinstance(options, list) or not (
-            _MIN_OPTIONS <= len(options) <= _MAX_OPTIONS
-        ):
-            return ToolResult(
-                success=False,
-                error=f"options must contain {_MIN_OPTIONS}-{_MAX_OPTIONS} choices",
-            )
-
-        normalized_options: list[dict[str, str]] = []
-        option_ids: set[str] = set()
-        for option in options:
-            if not isinstance(option, dict):
-                return ToolResult(success=False, error="each option must be an object")
-            option_id = str(option.get("id") or "").strip()
-            label = str(option.get("label") or "").strip()
-            description = str(option.get("description") or "").strip()
-            if not _OPTION_ID_RE.fullmatch(option_id):
-                return ToolResult(
-                    success=False,
-                    error="option ids must be unique stable ASCII identifiers",
-                )
-            if option_id in option_ids:
-                return ToolResult(success=False, error="option ids must be unique")
-            if not label or len(label) > 120:
-                return ToolResult(
-                    success=False,
-                    error="option labels must contain 1-120 characters",
-                )
-            if len(description) > 500:
-                return ToolResult(
-                    success=False,
-                    error="option descriptions must contain at most 500 characters",
-                )
-            option_ids.add(option_id)
-            normalized_option = {"id": option_id, "label": label}
-            if description:
-                normalized_option["description"] = description
-            normalized_options.append(normalized_option)
+        try:
+            normalized_options, option_ids = _decision_options(options)
+        except ValueError as exc:
+            return ToolResult(success=False, error=str(exc))
 
         normalized_default = str(default_option_id).strip()
         auto_requested = requested_auto_submit_seconds is not None
@@ -320,6 +422,10 @@ class RequestUserDecisionTool(Tool):
             "autoSubmit": auto_submit,
             "resumeBehavior": "continue_existing_task",
         }
+        if multiple:
+            payload["selectionMode"] = "multiple"
+        if preview.strip():
+            payload["preview"] = preview.strip()
         if normalized_default:
             payload["defaultOptionId"] = normalized_default
 
