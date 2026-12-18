@@ -439,14 +439,26 @@ def extract_tool_generated_paths(
         if action not in {"publish", "commit"}:
             return ()
     elif tool_name == "apply_patch":
-        if raw_dict.get("file_changes_version") != 2:
+        changes = raw_dict.get("file_changes")
+        if not workspace_dir or raw_dict.get("file_changes_version") != 2 or not isinstance(changes, list):
             return ()
-        root = Path(workspace_dir).resolve() if workspace_dir else None
-        return tuple(
-            str(path) for change in raw_dict.get("file_changes", [])
-            if isinstance(change, Mapping) and isinstance(change.get("path"), str)
-            and (path := _resolve_candidate_path(change["path"], root)) is not None
-        )
+        # V2 receipt paths are literal workspace-relative names, not shell input.
+        root = Path(workspace_dir).resolve()
+        paths = []
+        for change in changes:
+            name = change.get("path") if isinstance(change, Mapping) else None
+            if not isinstance(name, str) or not name or "\0" in name:
+                continue
+            try:
+                relative = Path(name)
+                if relative.anchor or ".." in relative.parts or not relative.parts:
+                    continue
+                path = (root / relative).resolve()
+                if path.is_relative_to(root) and path != root:
+                    paths.append(str(path))
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return tuple(paths)
     elif tool_name not in {
         "edit_file",
         "append_file",

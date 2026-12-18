@@ -262,7 +262,7 @@ Patch 按路径排序加锁，同一目标的不同拼写会在加锁前被拒�
 写入失败时会在释放锁前尝试恢复已写文件，只恢复内容仍与本次写入相同的文件。
 跨文件没有原子性保证。取消时，中断回执的 `rollback` 会记录每个文件的恢复状态。
 若调度器结束等待时写入或恢复仍在进行，状态为 `unconfirmed`。它与 `skipped_external_change`、
-`rollback_failed` 都会列入 `needs_review`，重试前先检查这些路径。
+`rollback_failed` 都会列入 `needs_review`，并撤销对应产物的旧验证标记。重试前先检查这些路径。
 成功回执的 `write_verified=true` 表示已核对落盘字节，
 版式和业务要求仍需单独验证。
 

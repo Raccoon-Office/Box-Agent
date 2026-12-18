@@ -16,7 +16,7 @@ from box_agent.project_context import compose_prompt_segments
 from box_agent.run_control import RunControl
 from box_agent.session_assembly import build_session_prompt
 from box_agent.tools import ApplyPatchTool, EditTool, ReadTool, safety
-from box_agent.tools.base import bind_tool_cancellation
+from box_agent.tools.base import ToolResult, bind_tool_cancellation
 from box_agent.tools.engine.budget import ToolBudgetState
 from box_agent.tools.engine.convergence import extract_tool_generated_paths
 from box_agent.tools.file import apply_patch_tool as patch_module
@@ -655,3 +655,44 @@ async def test_patch_rejects_coalescing_cr_and_lf_before_any_write(tool, tmp_pat
     assert not result.success and "line ending" in result.error
     assert path.read_bytes() == before
     assert (tmp_path / "a.txt").read_text() == "old\n"
+
+
+@pytest.mark.parametrize("restore", [True, False])
+async def test_failed_patch_invalidates_only_unrestored_deliverables(tool, tmp_path, monkeypatch, restore):
+    html = tmp_path / "report.html"
+    html.write_text("v1\n")
+    state = ToolBudgetState({}, None, None, 3)
+    initial = {"patch": patch(update(html.name, "v1", "v2"))}
+    state.observe_completed_call(tool.name, initial, await tool.invoke(initial), workspace_dir=str(tmp_path))
+    state.observe_completed_call("bash", {"command": "playwright screenshot report.html report.png"},
+                                 ToolResult(success=True), workspace_dir=str(tmp_path))
+    assert state.deliverable_verified_since_write[str(html)]
+    replace = patch_module.replace_preserving_access
+
+    def fail(draft, target):
+        if target != html or (not restore and draft.read_bytes() == b"v2\n"):
+            raise OSError("disk failure")
+        replace(draft, target)
+
+    monkeypatch.setattr(patch_module, "replace_preserving_access", fail)
+    request = {"patch": patch(update(html.name, "v2", "v3") + "\n" + update("a.txt"))}
+    result = await tool.invoke(request)
+    assert not result.success and html.read_text().strip() == ("v2" if restore else "v3")
+    state.observe_completed_call(tool.name, request, result, workspace_dir=str(tmp_path))
+    assert state.deliverable_verified_since_write == {str(html): restore}
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_patch_receipts_preserve_literal_tilde_and_skip_invalid_paths(tool, tmp_path, malformed):
+    path = tmp_path / "~backup.md"
+    path.write_text("old\n")
+    request = batch(str(path))
+    result = await tool.invoke(request)
+    assert result.success and path.read_text() == "new\n"
+    if malformed:
+        result.raw_output["file_changes"][:0] = [
+            {"path": "../outside.html"}, {"path": "bad\0name"}, {"path": str(tmp_path / "other.html")},
+        ]
+    state = ToolBudgetState({}, None, None, 3)
+    state.observe_completed_call(tool.name, request, result, workspace_dir=str(tmp_path))
+    assert state.generated_paths == {str(path)}

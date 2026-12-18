@@ -515,6 +515,16 @@ class ToolBudgetState:
             elif outcome == "clean":
                 self.blocked_domain_counts[domain] = 0
 
+        if tool_name == "apply_patch" and not result.success:
+            # Failed batches are not new outputs. Only revoke stale QA for
+            # known files whose original bytes could not be confirmed.
+            raw = result.raw_output
+            uncertain = raw.get("needs_review") if isinstance(raw, Mapping) else None
+            if isinstance(uncertain, list):
+                for path in uncertain:
+                    if isinstance(path, str) and path in self.deliverable_verified_since_write:
+                        self.deliverable_verified_since_write[path] = False
+
         for gen_path in extract_tool_generated_paths(
             tool_name, arguments, result, workspace_dir=workspace_dir
         ):
