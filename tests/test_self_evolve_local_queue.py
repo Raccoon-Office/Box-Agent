@@ -133,11 +133,11 @@ async def test_one_slow_skill_does_not_delay_another_skills_publication(tmp_path
                 release.wait(8)
             return save(doc)
 
-        def slow_sync(loader, records, store, skills, live):
+        def slow_sync(loader, records, store, skills, *args):
             if stage == "publish" and skills and "sheets" in skills:
                 started.set()
                 release.wait(8)
-            return sync(loader, records, store, skills, live)
+            return sync(loader, records, store, skills, *args)
 
         monkeypatch.setattr(rt.records, "save", slow_save)
         monkeypatch.setattr(rt.documents, "sync", slow_sync)

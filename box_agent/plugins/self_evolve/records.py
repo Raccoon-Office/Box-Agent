@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from time import time_ns
+from urllib.parse import quote
 
 from .attribution import UNVERSIONED, SkillVersion, fact_owner
 from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps
@@ -147,6 +148,24 @@ def apply_operations(document: dict, operations: list[dict]) -> bool:
     return changed
 
 
+def _drop_other_versions(document: dict, revision: str, copies: set[Path]) -> bool:
+    """Keep only the selected version's facts, advice and published copies."""
+    folder = "v-" + quote(revision, safe="")
+    stale = {p for p in copies if p.parent.name != folder}
+    for path in stale:
+        path.unlink(missing_ok=True)
+    copies.difference_update(stale)
+    facts = document["facts"]
+    keep_facts = {fid: f for fid, f in facts.items() if (o := fact_owner(f)) is not None and o.revision == revision}
+    histories = document["observations"]
+    keep_rows = {oid: h for oid, h in histories.items()
+                 if (o := fact_owner(h[-1])) is not None and o.revision == revision}
+    if len(keep_facts) == len(facts) and len(keep_rows) == len(histories):
+        return bool(stale)
+    document["facts"], document["observations"] = keep_facts, keep_rows
+    return True
+
+
 class LocalRecords:
     def __init__(self, directory: Path):
         self.directory = directory
@@ -175,21 +194,38 @@ class LocalRecords:
         finally:
             os.close(fd)
 
-    def select_version(self, doc: dict, revision: str, copies: set[Path]) -> None:
-        """Called under the Skill lock. A change resets the entire method, including rollback."""
+    def select_version(self, doc: dict, revision: str, copies: set[Path],
+                       sampled: tuple[int, int] | None = None) -> str:
+        """Called under the Skill lock. A change resets the entire method, including rollback.
+
+        ``sampled`` is the (start, end) wall-clock window in which the caller read
+        the Skill catalog. A catalog read that finished before the recorded
+        version was confirmed is stale: it must never switch back and clear the
+        newer version's experience. Returns the version the caller may use.
+        """
         current = recorded_version(doc)
         if current and revision == UNVERSIONED:
             revision = current
-        if doc.get("base_revision") == revision:
-            return
-        if current and current != revision:
-            for path in copies:
-                path.unlink(missing_ok=True)
-            copies.clear()
-            doc.pop("last_qa_id", None)
-            doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000)
-        doc["base_revision"] = revision
-        self._write(doc)
+        confirmed = doc.get("version_seen_at", 0)
+        if current and current != revision and sampled is not None and confirmed > sampled[1]:
+            return revision
+        changed = False
+        if doc.get("base_revision") != revision:
+            if current and current != revision:
+                for path in copies:
+                    path.unlink(missing_ok=True)
+                copies.clear()
+                doc.pop("last_qa_id", None)
+                doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000)
+            doc["base_revision"] = revision
+            changed = True
+        changed |= _drop_other_versions(doc, revision, copies)
+        if sampled is not None and sampled[0] > confirmed:
+            doc["version_seen_at"] = sampled[0]
+            changed = True
+        if changed:
+            self._write(doc)
+        return revision
 
     def paths(self) -> list[Path]:
         paths = sorted((self.directory / "skills").glob("*.json"))

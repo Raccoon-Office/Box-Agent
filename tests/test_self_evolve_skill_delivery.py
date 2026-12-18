@@ -603,3 +603,81 @@ async def test_publication_and_rendering_never_reopen_a_validated_source(tmp_pat
         monkeypatch.undo()
         await rt.aclose()
         await rt.drain()
+
+
+async def test_stale_background_catalog_never_rolls_back_a_newer_version(tmp_path, monkeypatch):
+    """A catalog read before an upgrade must not clear the newer version after the upgrade."""
+    from time import time_ns
+
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+    from box_agent.plugins.self_evolve.records import LocalRecords
+
+    app, loader = create_runtime(), loader_at(tmp_path / "skills")
+    # The frontmatter version comes from the catalog snapshot (unlike a market marker read live).
+    source = loader.get_skill("demo").skill_path
+    original = source.read_text()
+    source.write_text(original.replace("name: demo", "name: demo\nversion: release-a"))
+    loader.discover_skills()
+    try:
+        session, rt = await open_session(app, config_at(tmp_path, learn=True, use_experience=True),
+                                          loader, LearningProvider())
+        tool = session.agent.tools["get_skill"]
+        seed_experience(rt, loader.get_skill("demo"))
+        assert "PUBLISHED" in (await tool.execute("demo")).content
+        records = LocalRecords(rt.directory / "records")
+
+        # The background sync has read the catalog (still release-a) and now waits for the Skill lock.
+        paused, release, sync = Event(), Event(), rt.documents.sync
+
+        def blocked_sync(*args):
+            paused.set()
+            release.wait(8)
+            return sync(*args)
+
+        monkeypatch.setattr(rt.documents, "sync", blocked_sync)
+        background = asyncio.create_task(rt.sync_skills())
+        assert await asyncio.to_thread(paused.wait, 5)
+
+        # Meanwhile the Skill is upgraded, the foreground confirms it and learns on it.
+        source.write_text(original.replace("name: demo", "name: demo\nversion: release-b"))
+        upgraded = await tool.execute("demo")
+        assert upgraded.raw_output["skill_reference"]["base_revision"] == "release-b"
+        assert "PUBLISHED" not in upgraded.content
+        new = {**fact("new", "demo", version="release-b"), "occurred_at": time_ns() // 1_000_000 + 1}
+        op = {"record": observation("fresh", [new], "LEARNED_ON_B"), "reason": "new", "expected_revision": 0}
+        assert records.commit("demo", [new], [op], rt.store)
+        skill = loader.get_skill("demo")
+        copy = rt.documents.path(skill, "release-b")
+        head, body = source_parts(skill.skill_path.read_text())
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(render_document(head, body, [records.load("demo")["observations"]["fresh"][-1]]))
+
+        release.set()
+        await background
+        doc = records.load("demo")
+        assert doc["base_revision"] == "release-b"
+        assert set(doc["facts"]) == {"new"} and set(doc["observations"]) == {"fresh"}
+        assert copy.exists() and "LEARNED_ON_B" in copy.read_text()
+        assert "LEARNED_ON_B" in (await tool.execute("demo")).content
+    finally:
+        release.set()
+        await app.aclose()
+
+
+def test_selected_version_drops_every_other_versions_experience(tmp_path):
+    from box_agent.plugins.self_evolve.records import LocalRecords
+
+    records = LocalRecords(tmp_path / "records")
+    old, cur = fact("old", "demo", version="1"), fact("cur", "demo", version="2")
+    doc = {"skill": "demo", "base_revision": "2", "facts": {"old": old, "cur": cur},
+           "observations": {"o1": [{**observation("o1", [old]), "revision": 1}],
+                            "o2": [{**observation("o2", [cur]), "revision": 1}]}}
+    origin = tmp_path / "published" / "demo" / ("0" * 64)
+    copies = {origin / "v-1" / "SKILL.md", origin / "v-2" / "SKILL.md"}
+    for path in copies:
+        path.parent.mkdir(parents=True)
+        path.write_text("x")
+    assert records.select_version(doc, "2", copies) == "2"
+    saved = records.load("demo")
+    assert set(saved["facts"]) == {"cur"} and set(saved["observations"]) == {"o2"}
+    assert copies == {origin / "v-2" / "SKILL.md"} and not (origin / "v-1" / "SKILL.md").exists()

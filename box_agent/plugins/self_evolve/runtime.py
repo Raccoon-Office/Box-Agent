@@ -7,6 +7,7 @@ from dataclasses import replace
 import logging
 import sqlite3
 from pathlib import Path
+from time import time_ns
 import weakref
 
 from box_agent.image_store import SessionImageStore
@@ -325,12 +326,17 @@ class LearningQueue:
 
     async def sync_skills(self, skills: set[str] | None = None, *, live=False) -> int:
         loader = self.source_loader
+        sampled = None
         if live and isinstance(loader, SkillLoader):
+            # Remember when the catalog was read: by the time the Skill lock is
+            # held, a foreground read may already have confirmed a newer version.
+            started = time_ns()
             validation = await loader.avalidate_references((), allow_stale=False)
             if validation.timed_out or validation.catalog is None:
                 return 0
             loader = validation.catalog
-        changed = await run_session_io(self.documents.sync, loader, self.records, self.store, skills, live)
+            sampled = (started, time_ns())
+        changed = await run_session_io(self.documents.sync, loader, self.records, self.store, skills, live, sampled)
         if changed:
             self.emit("self_evolve.skills_updated", files=changed)
         return changed

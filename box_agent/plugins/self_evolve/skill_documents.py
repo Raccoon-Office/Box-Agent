@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from stat import S_ISREG
 from threading import BoundedSemaphore, Lock, Thread
-from time import monotonic
+from time import monotonic, time_ns
 from urllib.parse import quote
 
 from box_agent.skill_state import SkillReferenceSnapshot
@@ -127,7 +127,7 @@ class SkillDocuments:
                 and re.fullmatch(r"v-[\w.%~-]+|[0-9a-f]{64}", p.parent.name)
                 and not p.parent.is_symlink() and not p.parent.parent.is_symlink()}
 
-    def select_version(self, skill, version, *, learn):
+    def select_version(self, skill, version, *, learn, sampled=None):
         key = file_key(skill.name)
         path = self.records.path(skill.name)
         if not learn and not (self.root / key).is_dir() and not path.is_file():
@@ -137,10 +137,9 @@ class SkillDocuments:
             return version
         with self.records.locked(path):
             doc = self.records.load(skill.name)
-            self.records.select_version(doc, version, self._copies(key))
-            return doc["base_revision"]
+            return self.records.select_version(doc, version, self._copies(key), sampled)
 
-    def sync(self, loader, records, store, skills: set[str] | None = None, live=True) -> int:
+    def sync(self, loader, records, store, skills: set[str] | None = None, live=True, sampled=None) -> int:
         """Only a fresh catalog can change a known version during synchronization."""
         paths = (records.paths() if skills is None else [records.path(name) for name in sorted(skills)])
         invalidated = store.invalidated_fact_ids()
@@ -153,7 +152,7 @@ class SkillDocuments:
                 with records.locked(path):
                     doc = records.load_for_sync(path)
                     copies = self._copies(path.stem)
-                    changed += self._sync_skill(loader, doc, copies, invalidated, live)
+                    changed += self._sync_skill(loader, doc, copies, invalidated, live, sampled)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                 if first_error is None:
                     first_error = error
@@ -161,7 +160,7 @@ class SkillDocuments:
             raise first_error
         return changed
 
-    def _sync_skill(self, loader, doc, copies, invalidated, live):
+    def _sync_skill(self, loader, doc, copies, invalidated, live, sampled=None):
         origin = loader.get_skill(doc["skill"]) if loader else None
         current = None
         if origin and not origin.broken and origin.skill_path and origin._source_markdown:
@@ -170,7 +169,8 @@ class SkillDocuments:
             if revision == UNVERSIONED:
                 revision = recorded_version(doc) or revision
             if live or not doc.get("base_revision"):
-                self.records.select_version(doc, revision, copies)
+                # A stale catalog read leaves the newer recorded version alone.
+                self.records.select_version(doc, revision, copies, sampled if live else None)
             if doc.get("base_revision") == revision:
                 current = self.path(origin, revision)
                 copies.add(current)
@@ -244,14 +244,15 @@ class UserSkillLoader:
         except (asyncio.TimeoutError, OSError):
             return None
 
-    def _document(self, skill, use_experience, *, validated=False):
+    def _document(self, skill, use_experience, *, validated=False, sampled=None):
         if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None
         # The synchronous fallback after a timeout must never start another file read.
         version = skill_version(skill, read_marker=use_experience is not None)
         try:
             if validated:
-                version = self.documents.select_version(skill, version, learn=self.settings().learn)
+                version = self.documents.select_version(skill, version, learn=self.settings().learn,
+                                                        sampled=sampled)
             elif use_experience and version == UNVERSIONED:
                 version = recorded_version(self.documents.records.load(skill.name)) or version
             if not use_experience:
@@ -291,14 +292,15 @@ class UserSkillLoader:
             return replace(original, content=cached[1].content)
         return original
 
-    def _project(self, validation, use_experience=None):
+    def _project(self, validation, use_experience=None, sampled=None):
         views = {}
         references = dict(validation.references)
         for name, ref in references.items():
             if not isinstance(ref, SkillReferenceSnapshot):
                 continue
             original = validation.catalog.get_skill(name)
-            skill, version = self._document(original, use_experience, validated=use_experience is not None)
+            skill, version = self._document(original, use_experience, validated=use_experience is not None,
+                                            sampled=sampled)
             if version is None:
                 continue
             views[name] = (original, skill)
@@ -320,14 +322,14 @@ class UserSkillLoader:
         views.update(updates)
         return result
 
-    def _with_documents(self, validation):
+    def _with_documents(self, validation, sampled=None):
         settings = self.settings()
         if validation.catalog is None or not (settings.learn or settings.use_experience):
             return validation
         views, projected = self._views, None
         if not validation.timed_out:
             timeout = self.source.validation_timeout_seconds
-            job = self._start_read(lambda: self._project(validation, settings.use_experience), timeout)
+            job = self._start_read(lambda: self._project(validation, settings.use_experience, sampled), timeout)
             if job is not None:
                 try:
                     projected = job.result(timeout)
@@ -336,19 +338,24 @@ class UserSkillLoader:
         return self._finish(validation, views, projected)
 
     def validate_references(self, names):
-        return self._with_documents(self.source.validate_references(names))
+        started = time_ns()
+        native = self.source.validate_references(names)
+        return self._with_documents(native, (started, time_ns()))
 
     async def avalidate_references(self, names, **kwargs):
         timeout = kwargs.get("timeout")
         deadline = monotonic() + (self.source.validation_timeout_seconds if timeout is None else timeout)
+        started = time_ns()
         native = await self.source.avalidate_references(names, **kwargs)
+        sampled = (started, time_ns())
         settings = self.settings()
         if (not (settings.learn or settings.use_experience) or native.catalog is None
                 or not any(isinstance(ref, SkillReferenceSnapshot) for ref in native.references.values())):
             return native
         views, projected = self._views, None
         if not native.timed_out:
-            projected = await self._read(lambda: self._project(native, settings.use_experience), deadline - monotonic())
+            projected = await self._read(lambda: self._project(native, settings.use_experience, sampled),
+                                         deadline - monotonic())
         return self._finish(native, views, projected)
 
 
