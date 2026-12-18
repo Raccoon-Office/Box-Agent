@@ -58,7 +58,8 @@ async def test_model_read_views_expose_newline_difference_hidden_by_numbered_lin
             result_storage=ToolResultStorage(tmp_path / "results"),
         ))
         views.append(outcome)
-    assert views[0].visible_content == views[1].visible_content
+    # Bodies match after each view's own source header; only the byte view differs.
+    assert [v.visible_content.split("\n", 1)[1] for v in views] == [views[0].visible_content.split("\n", 1)[1]] * 2
     assert views[0].model_content != views[1].model_content
     assert "File EOF newline: '\\n';" in views[0].model_content
     assert "File EOF newline: '';" in views[1].model_content
@@ -245,7 +246,7 @@ async def test_oversized_line_page_starts_at_requested_line_and_continues_to_eof
         result = await tool.execute(str(path), byte_offset=position, offset=1, limit=1)
     assert "".join(parts) == selected + "after\n"
     following = await tool.execute(str(path), offset=4, limit=1)
-    assert following.content == "     4|after"
+    assert following.content == f"[File: {path}]\n     4|after"
 
 
 @pytest.mark.parametrize("ending", ["\n", "\r\n", ""])
@@ -351,7 +352,7 @@ async def test_large_selected_and_skipped_lines_do_not_expand_read_buffers(tmp_p
     finally:
         tracemalloc.stop()
     assert first.success and first.raw_output["next_byte_offset"]
-    assert second.content == "     2|small"
+    assert second.content == f"[File: {path}]\n     2|small"
     assert peak < 3 * 1024 * 1024
 
 
@@ -472,3 +473,15 @@ async def test_script_usage_paging_is_limited_to_opted_in_installed_scripts(tmp_
     link.unlink()
     link.write_text(header + "print(42)\n")
     assert "print(42)" in (await read.execute(str(link))).content
+
+
+async def test_read_result_names_its_source_first(tmp_path):
+    # Parallel read bodies are only numbered lines; without the path a weak model
+    # attributed one file's value to another, and compaction preserved the error.
+    (tmp_path / "logs").mkdir()
+    for name, text in (("a.txt", "alpha\n"), ("b.txt", "beta\n")):
+        (tmp_path / "logs" / name).write_text(text)
+    tool = ReadTool(str(tmp_path))
+    first, second = [await tool.execute(f"logs/{name}") for name in ("a.txt", "b.txt")]
+    assert first.content == "[File: logs/a.txt]\n     1|alpha"
+    assert second.content == "[File: logs/b.txt]\n     1|beta"
