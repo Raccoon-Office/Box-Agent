@@ -1,5 +1,9 @@
+import shutil
+
 import pytest
 
+from box_agent.plugins.standard_package import inspect_standard_plugin
+from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_loader import SkillLoader
 from scripts.generate_skills_manifest import (
     BUILTIN_SKILL_NAMES,
@@ -77,6 +81,7 @@ def test_builtin_memory_guide_shows_core_memory_append_and_forget_workflows():
         ("dynamic-motion-design", "dynamic-motion-design/SKILL.md"),
         ("midu-writing", "midu-writing/SKILL.md"),
         ("raccoon-poster-media", "raccoon-poster-media/SKILL.md"),
+        ("raccoon-plugin-dev", "raccoon-plugin-dev/SKILL.md"),
         ("dev-code-init", "superpowers/dev-code-init/SKILL.md"),
         ("zhihu", "zhihu/SKILL.md"),
         ("viral-topic", "viral-topic/SKILL.md"),
@@ -87,6 +92,32 @@ def test_market_skills_stay_packaged_but_out_of_builtin_manifest(
 ):
     assert (SKILLS_DIR / relative_path).is_file()
     assert skill_name not in dict(_collect_skills())
+
+
+def test_plugin_tutorial_installs_as_one_skill_and_produces_a_valid_example(tmp_path):
+    name = "raccoon-plugin-dev"
+    root = tmp_path / "skills"
+    installed = root / name
+    shutil.copytree(SKILLS_DIR / name, installed)
+    loader = SkillLoader(sources=[(root, "user")])
+    loader.discover_skills()
+    # A nested SKILL.md in the template would register an extra user skill.
+    assert loader.list_skills(include_disabled=True) == [name]
+    runtime = SkillRuntime(loader)
+    runtime.select((name,))
+    ((selected, body),) = runtime.materialize_selected_messages([])
+    assert selected == name
+    assert "教学模式" in body
+
+    example = "sample-session-stats"
+    project = tmp_path / example
+    shutil.copytree(installed / "assets" / example, project)
+    template = project / "skills" / example / "SKILL.template.md"
+    template.rename(template.with_name("SKILL.md"))
+    plan = inspect_standard_plugin(project)
+    assert plan["id"] == example
+    assert [skill["name"] for skill in plan["skills"]] == [example]
+    assert plan["slots"][0]["skill"] == example
 
 
 def test_dev_code_init_remains_loadable_as_a_user_skill_source():
