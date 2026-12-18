@@ -7,7 +7,7 @@ from box_agent.session_log import run_session_io
 
 from .attribution import fact_owner
 from .models import (
-    EXTRACTOR_VERSION, PROMPT_VERSION, ConsolidationInput, EvidenceRejected, digest,
+    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, digest,
     fact_evidence_steps, valid_text,
 )
 from .prompts import OPERATION_CONSOLIDATION_PROMPT
@@ -120,7 +120,7 @@ class ObservationConsolidator:
                                'expected_revision': old['revision'], 'record': record})
         return operations
 
-    async def _prepare(self, job, name, facts, checkpoint):
+    async def _prepare(self, name, facts):
         doc = await run_session_io(self.records.load, name)
         compact_observations(doc)
         groups = {}
@@ -128,8 +128,7 @@ class ObservationConsolidator:
             if current_fact(doc, fact):
                 groups.setdefault(fact_owner(fact), []).append(fact)
         invalidated = await run_session_io(self.store.invalidated_fact_ids)
-        cached = job["progress"]["batches"]
-        changes, batches = [], []
+        changes = []
         for owner, group in groups.items():
             for start in range(0, len(group), FACTS_PER_BATCH):
                 batch = group[start:start + FACTS_PER_BATCH]
@@ -147,79 +146,45 @@ class ObservationConsolidator:
                     "new_facts": usable, "related_observations": related,
                 })
                 batch_id = digest(owner, [f["fact_id"] for f in batch])
-                batches.append(batch_id)
-                signature = digest(PROMPT_VERSION, payload, [f["fact_id"] for f in usable],
-                                   [(r["observation_id"], r["revision"]) for r in related])
-                entry = cached.get(batch_id)
-                if entry is None or entry["input"] != signature:
-                    proposal = await self.model.ask(OPERATION_CONSOLIDATION_PROMPT, payload,
-                                                    call_kind="experience_consolidate")
-                    ops = self.operations(batch_id, proposal, previous, facts_by_ref)
-                    entry = {"input": signature, "operations": ops}
-                    async with checkpoint:
-                        cached[batch_id] = entry
-                        await run_session_io(self.store.checkpoint, job["qa_id"], progress=job["progress"])
-                apply_operations(doc, entry["operations"])
-                changes.extend(entry["operations"])
-        return {"skill": name, "fact_ids": [f["fact_id"] for f in facts], "operations": changes}, batches
+                proposal = await self.model.ask(OPERATION_CONSOLIDATION_PROMPT, payload,
+                                                call_kind="experience_consolidate")
+                operations = self.operations(batch_id, proposal, previous, facts_by_ref)
+                apply_operations(doc, operations)
+                changes.extend(operations)
+        return changes
 
     async def process(self, job, facts, *, windows=(), extract=None, publish=None) -> list[dict]:
-        """Run each Skill through extraction, consolidation and publication independently."""
-        progress = job["progress"]
-        prepared = {entry["skill"]: entry for entry in progress.get("commits", [])}
-        groups = {name: [] for name in prepared}
-        rows = {}
+        """A Skill publishes its own result once, even if another Skill fails."""
+        groups, rows = {}, {}
+        for window in windows:
+            owner = window.turn.step_skills[window.failed_step]
+            groups.setdefault(owner.name if owner else None, []).append(window)
         for fact in facts:
             owner = fact_owner(fact)
             name = owner.name if owner else None
+            groups.setdefault(name, [])
             rows.setdefault(name, []).append(fact)
-            if job["state"] != "committing":
-                groups.setdefault(name, [])
-        if job["state"] != "committing":
-            for window in windows:
-                owner = window.turn.step_skills[window.failed_step]
-                groups.setdefault(owner.name if owner else None, []).append(window)
-        cached = progress.setdefault("batches", {})
-        checkpoint = asyncio.Lock()
+
+        refs = job["progress"]["result_refs"] = []
         slots = asyncio.Semaphore(MAX_CONCURRENT_SKILLS)
 
         async def learn(name, pending):
-            entry = prepared.get(name)
-            if entry and "result_refs" in entry:
-                return entry["result_refs"]
             async with slots:
                 group = rows.get(name, [])
-                if entry is None:
-                    if pending:
-                        group.extend(await extract(job, pending, checkpoint))
-                    entry, batches = await self._prepare(job, name, group, checkpoint)
-                    async with checkpoint:
-                        for key in batches:
-                            cached.pop(key, None)
-                        commits = progress.setdefault("commits", [])
-                        commits.append(entry)
-                        # Only fully prepared jobs may resume on another model route.
-                        state = "committing" if len(commits) == len(groups) else "extracting"
-                        await run_session_io(self.store.checkpoint, job["qa_id"], progress=progress, state=state)
-                        job["state"] = state
-                by_id = {f["fact_id"]: f for f in group}
-                applied = await run_session_io(
-                    self.records.commit, name, [by_id[fid] for fid in entry["fact_ids"]],
-                    entry["operations"], self.store, qa_id=job["qa_id"],
-                )
+                if pending:
+                    group.extend(await extract(job, pending))
+                if not group:
+                    return
+                changes = await self._prepare(name, group)
+                applied = await run_session_io(self.records.commit, name, group, changes, self.store)
+                results = {op["record"]["observation_id"]: op["expected_revision"] + 1 for op in applied}
+                refs.extend({"observation_id": oid, "revision": revision} for oid, revision in results.items())
                 if publish and name and applied:
                     await publish({name})
-                results = {op["record"]["observation_id"]: op["expected_revision"] + 1 for op in applied}
-                refs = [{"observation_id": oid, "revision": revision} for oid, revision in results.items()]
-                async with checkpoint:
-                    entry["result_refs"] = refs
-                    del entry["operations"]
-                    await run_session_io(self.store.checkpoint, job["qa_id"], progress=progress)
-                return refs
 
         outcomes = await asyncio.gather(*(learn(name, pending) for name, pending in groups.items()),
                                         return_exceptions=True)
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
                 raise outcome
-        return [ref for outcome in outcomes for ref in outcome]
+        return refs

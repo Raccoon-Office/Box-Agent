@@ -193,7 +193,7 @@ async def test_unowned_facts_see_only_active_unowned_observations(memory):
     assert memory[0].path(None).name == "unassigned.json"
 
 
-async def test_budget_failure_saves_other_skill_immediately_and_retries_only_failed_skill(memory):
+async def test_budget_failure_saves_other_skill_immediately_without_retry(memory):
     async def respond(payload):
         return [new_row("short advice", ["F1"])]
 
@@ -206,10 +206,7 @@ async def test_budget_failure_saves_other_skill_immediately_and_retries_only_fai
     before = memory[0].path("slides").read_bytes()
     assert len(json.loads(before)["observations"]) == 1
     assert not memory[0].path("sheets").exists()
-    await consolidate(memory, data, provider)
-    assert memory[0].path("slides").read_bytes() == before
-    assert [p["new_facts"][0]["content"] for p in provider.requests] == ["slide", data[0]["content"]]
-    assert len(memory[0].load("sheets")["observations"]) == 1
+    assert not memory[1].job("qa")["progress"].get("batches")
 
 
 async def test_long_historical_rationale_stays_local_without_blocking_new_advice(memory):
@@ -278,24 +275,26 @@ async def test_repeated_updates_never_leave_more_than_ten_advice_texts(memory):
         assert history[-1]["revision"] == i + 2 and len(history[-1]["fact_ids"]) == i + 2
 
 
-async def test_restart_after_atomic_replace_keeps_all_revisions_without_relearning(memory, monkeypatch):
+async def test_interrupted_save_does_not_retry_or_block_the_other_skill(memory, monkeypatch):
     records, store = memory
     data = [fact(f"sheet-{i}") for i in range(9)] + [fact("slide", "slides")]
     provider = Provider()
     original = records.save
+    writes = []
 
     def interrupt(doc):
-        original(doc)
-        raise OSError("crash after rename")
+        writes.append(doc["skill"])
+        if doc["skill"] == "sheets":
+            raise OSError("disk full")
+        return original(doc)
 
     monkeypatch.setattr(records, "save", interrupt)
     with pytest.raises(OSError):
         await consolidate(memory, data, provider)
-    assert len(store.job("qa")["progress"]["commits"]) == 2
-    reopened = (LocalRecords(records.directory), ExperienceStore(store.path, store.scope))
-    saved = await consolidate(reopened, data, provider)
-    assert len(provider.requests) == 3 and len(saved) == 3
-    assert all(len(h) == 1 for doc in reopened[0].documents() for h in doc["observations"].values())
+    assert sorted(writes) == ["sheets", "slides"] and len(provider.requests) == 3
+    assert not records.path("sheets").exists()
+    assert len(records.load("slides")["observations"]) == 1
+    assert not store.job("qa")["progress"].get("commits")
 
 
 async def test_mixed_batch_only_learns_the_current_skill_version(memory):

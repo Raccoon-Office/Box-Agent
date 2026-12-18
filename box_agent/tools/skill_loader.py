@@ -213,6 +213,7 @@ class Skill:
     # Before path expansion, from the same read as instruction_digest.
     _source_markdown: str | None = field(default=None, repr=False, compare=False, kw_only=True)
     version: str | None = field(default=None, kw_only=True)
+    _market_marker: Path | None = field(default=None, repr=False, compare=False, kw_only=True)
     source: SkillSource = "builtin"
     owner_id: Optional[str] = None
     disabled: bool = False
@@ -411,7 +412,11 @@ class SkillLoader:
 
     def detached_copy(self) -> "SkillLoader":
         """Share the published catalog without carrying validation tasks or cached exceptions."""
-        loader = SkillLoader(sources=[], skill_settings_path=self._skill_settings_path)
+        projection = getattr(self, "_standard_plugin_skills", None)
+        options = {"standard_plugin_skills": projection} if projection else {}
+        loader = SkillLoader(sources=[], skill_settings_path=self._skill_settings_path, **options)
+        loader._market_skill_bindings = self._market_skill_bindings
+        loader._dependency_market_skill_bindings = self._dependency_market_skill_bindings
         loader._catalog = self._catalog
         return loader
 
@@ -1091,8 +1096,6 @@ class SkillLoader:
             # in at runtime.
             if entry.source == "builtin":
                 self._load_manifest(entry)
-            elif entry.source == "user":
-                entry.package_versions = self._market_versions(entry.directory, signature)
 
             # 已绑定正文消失时仍保留入口，返回损坏诊断，不能静默换成内置版本。
             skill_files = dict.fromkeys([*self._iter_skill_files(entry), *entry.bound_skill_paths])
@@ -1124,6 +1127,10 @@ class SkillLoader:
 
                 if skill.broken and skill_file in entry.bound_skill_paths:
                     skill.name = entry.bound_skill_paths[skill_file]
+                # Optional installation metadata must never be opened under the
+                # shared catalog lock. Standard plugin projections are not market installs.
+                if entry.source == "user" and entry.directory != getattr(self, "_standard_plugin_skills", None):
+                    skill._market_marker = skill_file.parent / ".skill-installation.json"
                 if entry.package_versions:
                     # A desktop package can include several nested Skills.
                     skill.version = next((entry.package_versions[p] for p in skill_file.parents
@@ -1298,23 +1305,6 @@ class SkillLoader:
         error = None if resolved.is_relative_to(root) else "Skill file is outside the expert skill directory"
         return str(resolved), error
 
-    @staticmethod
-    def _market_versions(root: Path, signature: tuple) -> dict[Path, str]:
-        versions = {}
-        for name, _, size in signature:
-            if not name.endswith(".skill-installation.json") or size > 64 * 1024:
-                continue
-            marker = root / name
-            try:
-                if not S_ISREG(marker.lstat().st_mode):
-                    continue
-                data = json.loads(marker.read_text(encoding="utf-8"))
-            except (OSError, ValueError, RecursionError):
-                continue
-            if isinstance(data, dict) and data.get("source") == "hub" and isinstance(data.get("versionId"), str):
-                versions[marker.parent] = data["versionId"]
-        return versions
-
     def _load_manifest(self, entry: _SourceEntry) -> None:
         """Apply the current manifest or keep the last valid policy on failure."""
         manifest_path = entry.directory / MANIFEST_FILENAME
@@ -1477,7 +1467,7 @@ class SkillLoader:
             candidates.extend(self._iter_skill_files(entry))
 
         candidates.extend(entry.bound_skill_paths)
-        if entry.source == "user":
+        if (self._market_skill_bindings or self._dependency_market_skill_bindings) and entry.source == "user":
             candidates.extend(path.parent / ".skill-installation.json"
                               for path in tuple(candidates) if path.name == "SKILL.md")
         signatures = []

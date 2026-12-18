@@ -9,6 +9,7 @@ import logging
 from uuid import uuid4
 
 from box_agent.llm import LLMClient, SessionBoundLLM
+from box_agent.retry import RetryConfig
 from box_agent.session_log import run_session_io
 
 from .extractor import UtilityModel, learning_route
@@ -28,7 +29,7 @@ def _client_factory(llm):
     # for_model() only creates a view of the original SDK connection pool.
     return partial(
         LLMClient, api_key=client.api_key, provider=client.provider, api_base=client.api_base,
-        model=client.model, retry_config=client.retry_config, max_output_tokens=llm.max_output_tokens,
+        model=client.model, retry_config=RetryConfig(single_attempt=True), max_output_tokens=llm.max_output_tokens,
         auth_token=client.auth_token, auth_file=client.auth_file, timeout=client.timeout,
         reasoning_effort_when_disabled=client.reasoning_effort_when_disabled,
         max_request_body_bytes=client.max_request_body_bytes,
@@ -140,7 +141,6 @@ class LearningWorker:
                 raise ValueError("learning route changed while starting worker")
             timer = asyncio.create_task(self._periodic_sync(), name="self-evolve-skill-sync")
             await self._consume()
-            await self.queue.publish()
         except Exception as error:
             self.queue.diagnose("worker", error)
         finally:
@@ -178,7 +178,7 @@ class LearningManager:
         grace = min(0.1, timeout / 10)
         _, pending = await asyncio.wait([worker.task], timeout=timeout - grace)
         if pending:
-            _log.warning("self_evolve shutdown timed out; pending jobs will resume on next activation")
+            _log.warning("self_evolve shutdown timed out; interrupted learning will not be retried")
             worker.task.cancel()
             await asyncio.wait(pending, timeout=grace)
 

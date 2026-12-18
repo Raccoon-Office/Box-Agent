@@ -96,17 +96,25 @@ class ExperienceStore:
             db.execute("UPDATE sources SET cursor=? WHERE path=?", (canonical(boundary), path))
             return True
 
-    def next_job(self, route: str) -> dict | None:
+    def claim_next(self, route: str) -> dict | None:
+        """Called under the user lock. Consume the one attempt before any model I/O."""
         with self.db() as db:
-            # Finish prepared disk writes first, even after an endpoint switch.
-            # Unknown or unavailable routes stay queued without blocking others.
+            db.execute("BEGIN IMMEDIATE")
+            # An interrupted request may already have reached the service. This
+            # also retires unfinished retries from earlier versions of the queue.
+            db.execute("""
+                UPDATE jobs SET state='failed', error=coalesce(error, 'interrupted')
+                WHERE state IN ('running', 'extracting', 'committing') OR (state='pending' AND attempts>0)
+            """)
             row = db.execute("""
-                SELECT qa_id FROM jobs WHERE state = 'committing'
-                    OR (state IN ('pending','extracting')
-                        AND json_extract(locator, '$.learning_route') = ?)
-                ORDER BY state = 'committing' DESC, rowid LIMIT 1
+                SELECT qa_id FROM jobs WHERE state='pending' AND attempts=0
+                    AND json_extract(locator, '$.learning_route') = ?
+                ORDER BY rowid LIMIT 1
             """, (route,)).fetchone()
-        return self.job(row[0]) if row else None
+            if row is None:
+                return None
+            db.execute("UPDATE jobs SET state='running', attempts=1 WHERE qa_id=?", (row[0],))
+        return self.job(row[0])
 
     def enqueue(self, locator: dict) -> None:
         with self.db() as db:

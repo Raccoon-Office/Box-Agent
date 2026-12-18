@@ -3,16 +3,21 @@
 import asyncio
 from contextvars import ContextVar
 import gc
+import json
+from pathlib import Path
 from threading import Event
 import weakref
 
+import httpx
 import pytest
 
 from box_agent.events import DoneEvent, StopReason
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.plugins.self_evolve import create_runtime, run_qa
+from box_agent.plugins.self_evolve.background import _client_factory
 from box_agent.plugins.self_evolve.extractor import learning_route
-from box_agent.schema import LLMProvider
+from box_agent.retry import RetryConfig
+from box_agent.schema import LLMProvider, Message
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from tests.test_skill_entry_boundaries import loader_at
@@ -224,7 +229,10 @@ async def test_learning_faults_leave_the_foreground_available(tmp_path, monkeypa
     session, runtime = await open_session(app, config, loader, provider)
     generate = provider.generate
 
+    calls = []
+
     async def failed_model(messages, *, call_kind):
+        calls.append(call_kind)
         if call_kind == "experience_extract":
             if failure == "timeout":
                 await asyncio.Event().wait()
@@ -254,13 +262,13 @@ async def test_learning_faults_leave_the_foreground_available(tmp_path, monkeypa
                 assert await runtime.sync_skills() == 1
                 assert "先核对已安装的名称。" in (await session.agent.tools["get_skill"].execute("demo")).content
             else:
-                assert first["attempts"] == 3
+                assert first["attempts"] == 1 and calls == ["experience_extract"]
             assert second["state"] == "completed"
     finally:
         await app.aclose()
 
 
-async def test_only_application_shutdown_times_out_and_next_runtime_recovers(tmp_path, monkeypatch):
+async def test_interrupted_learning_is_not_sent_again_on_restart(tmp_path, monkeypatch):
     config = config_at(tmp_path, shutdown_timeout_seconds=0.1)
     loader, app, llm = loader_at(tmp_path / "skills"), create_runtime(), LearningProvider()
     entered, cancelled = asyncio.Event(), asyncio.Event()
@@ -282,7 +290,7 @@ async def test_only_application_shutdown_times_out_and_next_runtime_recovers(tmp
     finally:
         await asyncio.wait_for(app.aclose(), 2)
     assert cancelled.is_set()
-    assert runtime.store.jobs()[0]["state"] == "pending"
+    assert runtime.store.jobs()[0]["state"] == "failed"
 
     app = create_runtime()
     resumed = LearningProvider()
@@ -290,9 +298,108 @@ async def test_only_application_shutdown_times_out_and_next_runtime_recovers(tmp
         session, runtime = await open_session(app, config, loader, resumed)
         await chat(session, learn=False)
         assert not resumed.learning
+        # Give the new prompt its own failed step. Only this step should be learned.
+        resumed.requests.clear()
         await chat(session)
         await asyncio.wait_for(runtime.drain(), 3)
-        assert [job["state"] for job in runtime.store.jobs()] == ["completed", "completed"]
+        assert [job["state"] for job in runtime.store.jobs()] == ["failed", "completed"]
         assert resumed.learning == ["experience_extract", "experience_consolidate"]
     finally:
         await app.aclose()
+
+
+@pytest.mark.parametrize("provider,status", [
+    (LLMProvider.OPENAI, 503), (LLMProvider.ANTHROPIC, 429), (LLMProvider.OPENAI, 400),
+])
+async def test_learning_sends_one_http_request_without_changing_chat_retries(monkeypatch, provider, status):
+    requests = []
+
+    async def reject(self, request, **kwargs):
+        requests.append(request.url.path)
+        error = {"message": "use max_completion_tokens", "code": "unsupported_parameter", "param": "max_tokens"}
+        return httpx.Response(status, json={"error": error}, headers={"retry-after-ms": "1"}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", reject)
+    policy = RetryConfig(max_retries=1, initial_delay=0.001)
+    chat_client = LLMClient(api_key="test", api_base="https://test.invalid/v1", provider=provider,
+                            model="offline", retry_config=policy)
+    factory, owned = _client_factory(chat_client)
+    learning = factory()
+    try:
+        assert owned
+        messages = [Message(role="user", content="test")]
+        with pytest.raises(Exception) as error:
+            await learning.for_model("offline").generate(messages, call_kind="experience_extract")
+        assert len(requests) == 1
+        assert getattr(error.value, "status_code", None) == status
+        assert chat_client.retry_config is policy and policy.enabled and policy.max_retries == 1
+        assert chat_client._client.client.max_retries > 0
+        with pytest.raises(Exception) as chat_error:
+            await chat_client.generate(messages)
+        assert len(requests) > 2 and str(status) in str(chat_error.value)
+    finally:
+        await learning.aclose()
+        await chat_client.aclose()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+async def test_background_sync_observes_upgrade_and_rollback_without_foreground_read(tmp_path, installed):
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    source = loader.get_skill("demo").skill_path
+    original = source.read_text()
+
+    def version(value):
+        if installed:
+            (source.parent / ".skill-installation.json").write_text(
+                json.dumps({"source": "hub", "versionId": value}))
+        else:
+            source.write_text(original.replace("name: demo", f"name: demo\nversion: {value}"))
+
+    version("release-a")
+    loader.discover_skills()
+    try:
+        provider = LearningProvider()
+        session, rt = await open_session(app, config_at(tmp_path), loader, provider)
+        await rt.start(provider)
+        await rt.drain()
+        old = seed_experience(rt, loader.get_skill("demo"))
+        await rt.sync_skills()
+        queue = rt._worker.queue
+        version("release-b")
+        await queue.publish()
+        doc = rt.records.load("demo")
+        assert doc["base_revision"] == "release-b"
+        assert not doc["facts"] and not doc["observations"] and not old.exists()
+        version("release-a")
+        await queue.publish()
+        assert rt.records.load("demo")["base_revision"] == "release-a"
+        read = await session.agent.tools["get_skill"].execute("demo")
+        assert read.success and "PENDING" not in read.content
+    finally:
+        await app.aclose()
+
+
+async def test_market_marker_never_blocks_the_native_catalog_or_another_skill(tmp_path, monkeypatch):
+    root = tmp_path / "skills"
+    loader = loader_at(root)
+    folder = root / "other"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text("---\nname: other\ndescription: other\n---\nBODY")
+    marker = folder / ".skill-installation.json"
+    marker.write_text(json.dumps({"source": "hub", "versionId": "1.0"}))
+    entered, release = Event(), Event()
+    original = Path.read_text
+
+    def blocked(path, *args, **kwargs):
+        if path == marker:
+            entered.set()
+            release.wait(6)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", blocked)
+    try:
+        result = await loader.avalidate_references(("demo",), timeout=1, allow_stale=False)
+        assert not entered.is_set() and not result.timed_out
+        assert "METHOD_BODY" in result.resolve("demo").prompt
+    finally:
+        release.set()

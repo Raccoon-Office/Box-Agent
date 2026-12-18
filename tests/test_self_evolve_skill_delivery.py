@@ -495,12 +495,15 @@ async def test_read_only_session_manages_experience_without_starting_learning(tm
     await read.aclose()
 
 
-@pytest.mark.parametrize("stage", ["read", "refresh", "sync"])
+@pytest.mark.parametrize("stage", ["read", "refresh", "sync", "marker"])
 async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(tmp_path, monkeypatch, stage):
     from tests.test_self_evolve_qa_switches import open_session, seed_experience
 
     loader, app = loader_at(tmp_path / "skills"), create_runtime()
     loader.validation_timeout_seconds = 0.1
+    marker = loader.get_skill("demo").skill_path.parent / ".skill-installation.json"
+    if stage == "marker":
+        marker.write_text(json.dumps({"source": "hub", "versionId": "release-a"}))
     session, rt = await open_session(app, config_at(tmp_path, learn=False), loader, LearningProvider())
     path = seed_experience(rt, loader.get_skill("demo"))
     tool = session.agent.tools["get_skill"]
@@ -510,7 +513,7 @@ async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(t
 
     def stall(file, *args, **kwargs):
         data = original(file, *args, **kwargs)
-        if file == path and not release.is_set():
+        if file == (marker if stage == "marker" else path) and not release.is_set():
             reads.append(file)
             started.set()
             release.wait(4)
@@ -520,7 +523,7 @@ async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(t
     try:
         assert "PUBLISHED" in (await tool.execute("demo")).content
         monkeypatch.setattr(Path, "read_text", stall)
-        if stage == "read":
+        if stage in ("read", "marker"):
             operation = tool.execute("demo")
         elif stage == "sync":
             operation = asyncio.to_thread(session.skill_loader.validate_references, ("demo",))
@@ -531,7 +534,7 @@ async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(t
             assert await asyncio.to_thread(started.wait, 1)
             done, _ = await asyncio.wait([task], timeout=0.7)
             assert task in done, "optional experience read blocked the native Skill"
-            if stage == "read":
+            if stage in ("read", "marker"):
                 result = task.result()
                 assert result.success and "METHOD_BODY" in result.content and "PUBLISHED" not in result.content
                 assert result.raw_output["skill_reference"]["base_revision"] == "_unversioned"

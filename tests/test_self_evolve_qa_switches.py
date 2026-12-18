@@ -198,8 +198,8 @@ async def test_switching_off_does_not_cancel_or_wait_for_queued_learning(tmp_pat
             return [e async for e in run_qa(session, "Pause learning.", learn=False)]
 
         await asyncio.wait_for(pause(), 2)
-        pending, = runtime.store.jobs()
-        assert pending["state"] == "pending" and not llm.learning
+        running, = runtime.store.jobs()
+        assert running["state"] == "running" and running["attempts"] == 1 and not llm.learning
         release.set()
         await asyncio.wait_for(runtime.drain(), 3)
         assert runtime.store.jobs()[0]["state"] == "completed"

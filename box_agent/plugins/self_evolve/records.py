@@ -225,11 +225,8 @@ class LocalRecords:
             self._persist(doc)
         return doc
 
-    def commit(self, skill: str | None, facts: list[dict], operations: list[dict], store, *, qa_id=None) -> list[dict]:
+    def commit(self, skill: str | None, facts: list[dict], operations: list[dict], store) -> list[dict]:
         doc = self.load(skill)
-        # A crash can happen after the JSON rename but before its queue receipt.
-        if qa_id and doc.get("last_qa_id") == qa_id:
-            return [op for op in operations if op["record"]["observation_id"] in doc["observations"]]
         invalidated = store.invalidated_fact_ids()
         changed = compact_observations(doc)
         for fact in facts:
@@ -256,9 +253,6 @@ class LocalRecords:
                 if invalidated.intersection(record["fact_ids"]):
                     raise EvidenceRejected("invalidated_evidence")
                 changed = True
-        if changed:
-            if qa_id:
-                doc["last_qa_id"] = qa_id
-            if not self.save(doc):
-                return []
+        if changed and not self.save(doc):
+            return []
         return [op for op in accepted if op["record"]["observation_id"] in doc["observations"]]

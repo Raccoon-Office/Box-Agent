@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from stat import S_ISREG
 from threading import BoundedSemaphore, Lock, Thread
 from time import monotonic
 from urllib.parse import quote
@@ -52,8 +53,20 @@ def source_parts(text: str) -> tuple[str, str]:
     return head, body
 
 
-def skill_version(skill) -> str:
-    # Use the installation or author's version, never the Markdown contents.
+def skill_version(skill, *, read_marker=True) -> str:
+    # Read only the selected market Skill's optional metadata, off the foreground path.
+    marker = skill._market_marker
+    if read_marker and marker is not None:
+        try:
+            info = marker.lstat()
+            if S_ISREG(info.st_mode) and info.st_size <= 64 * 1024:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("source") == "hub" and valid_text(data.get("versionId"), 120):
+                    return data["versionId"]
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, RecursionError):
+            return UNVERSIONED
     return skill.version if valid_text(skill.version, 120) else UNVERSIONED
 
 
@@ -128,7 +141,7 @@ class SkillDocuments:
             return doc["base_revision"]
 
     def sync(self, loader, records, store, skills: set[str] | None = None, live=True) -> int:
-        """Publish only the current method. A detached worker cannot select an older version."""
+        """Only a fresh catalog can change a known version during synchronization."""
         paths = (records.paths() if skills is None else [records.path(name) for name in sorted(skills)])
         invalidated = store.invalidated_fact_ids()
         changed = 0
@@ -234,7 +247,8 @@ class UserSkillLoader:
     def _document(self, skill, use_experience, *, validated=False):
         if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None
-        version = skill_version(skill)
+        # The synchronous fallback after a timeout must never start another file read.
+        version = skill_version(skill, read_marker=use_experience is not None)
         try:
             if validated:
                 version = self.documents.select_version(skill, version, learn=self.settings().learn)

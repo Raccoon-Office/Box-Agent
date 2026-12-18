@@ -165,7 +165,7 @@ async def test_one_slow_skill_does_not_delay_another_skills_publication(tmp_path
 
 
 @pytest.mark.parametrize("first", ["invalid", "invalid-ref"])
-async def test_only_the_failing_skill_is_retried_and_the_next_qa_still_runs(tmp_path, first):
+async def test_failed_skill_is_skipped_once_and_the_next_qa_still_runs(tmp_path, first):
     model, rt = QueueModel(), two_skill_runtime(tmp_path)
     log = SessionLog.create(tmp_path / "logs", session_id="failed-skill", cwd=tmp_path)
     try:
@@ -175,12 +175,12 @@ async def test_only_the_failing_skill_is_retried_and_the_next_qa_still_runs(tmp_
         await rt.enqueue_closed(log.path)
         await rt.drain()
         failed, later = rt.store.jobs()
-        assert (failed["state"], failed["attempts"], later["state"]) == ("failed", 3, "completed")
+        assert (failed["state"], failed["attempts"], later["state"]) == ("failed", 1, "completed")
         assert failed["snapshot"] is None and len(failed["progress"]["result_refs"]) == 1
-        assert model.extracted.count(first) == (3 if first == "invalid" else 1)
+        assert model.extracted.count(first) == 1
         assert model.extracted.count("fast") == 1
         calls = [p["new_facts"][0]["content"] for p in model.consolidations]
-        assert calls.count(first) == (0 if first == "invalid" else 3)
+        assert calls.count(first) == (0 if first == "invalid" else 1)
         assert calls.count("fast") == 1 and calls[-1] == "later"
         assert not rt.records.path("sheets").exists()
         assert rt.documents.path(rt.source_loader.get_skill("slides"), "1.0").read_text().count("fast") == 1
@@ -188,6 +188,32 @@ async def test_only_the_failing_skill_is_retried_and_the_next_qa_still_runs(tmp_
         await rt.aclose()
         await rt.drain()
         log.close()
+
+
+async def test_restart_skips_claimed_work_and_processes_only_new_queued_learning(tmp_path):
+    model, rt = QueueModel(), runtime_at(tmp_path)
+    log = SessionLog.create(tmp_path / "logs", session_id="interrupted", cwd=tmp_path)
+    await rt.start(model, log)
+    await rt.aclose()
+    await rt.drain()
+    for turn in range(1, 6):
+        close_qa(log, turn, f"qa-{turn}", rt.scope)
+    log.close()
+    rt.reader.collect(str(log.path), rt.store)
+    claimed = rt.store.claim_next(learning_route(model))
+    assert claimed["state"] == "running" and claimed["attempts"] == 1
+    # Simulate a crash after dispatch and three unfinished jobs from an old queue.
+    for job, state in zip(rt.store.jobs()[1:4], ["extracting", "committing", "pending"]):
+        rt.store.checkpoint(job["qa_id"], state=state, attempts=1)
+    resumed = runtime_at(tmp_path)
+    try:
+        await resumed.start(model)
+        await resumed.drain()
+        assert model.extracted == ["qa-5"] and len(model.consolidations) == 1
+        assert [job["state"] for job in resumed.store.jobs()] == ["failed"] * 4 + ["completed"]
+    finally:
+        await resumed.aclose()
+        await resumed.drain()
 
 
 async def test_recovery_and_correction_never_borrow_a_different_endpoint(tmp_path):
@@ -259,10 +285,10 @@ async def test_same_user_sessions_are_fifo_and_other_user_can_finish_while_head_
 
 
 @pytest.mark.parametrize(("failure", "error", "extractions", "consolidations"), [
-    ("invalid", "invalid_model_json", 3, 0),
-    ("invalid-ref", "invalid_observation_fact_refs", 1, 3),
+    ("invalid", "invalid_model_json", 1, 0),
+    ("invalid-ref", "invalid_observation_fact_refs", 1, 1),
 ])
-async def test_restart_enqueues_missing_closures_skips_remote_history_and_advances_after_three_failures(
+async def test_restart_enqueues_missing_closures_skips_remote_history_and_never_retries_failure(
     tmp_path, failure, error, extractions, consolidations,
 ):
     log = SessionLog.create(tmp_path / "logs", session_id="recover", cwd=tmp_path)
@@ -282,7 +308,7 @@ async def test_restart_enqueues_missing_closures_skips_remote_history_and_advanc
             await rt.start(model)
             await rt.drain()
             jobs = rt.store.jobs()
-            assert [(j["state"], j["attempts"]) for j in jobs] == [("failed", 3), ("completed", 1), ("completed", 1)]
+            assert [(j["state"], j["attempts"]) for j in jobs] == [("failed", 1), ("completed", 1), ("completed", 1)]
             assert jobs[0]["error"] == error
             assert jobs[1]["progress"]["fact_ids"] == []
             assert len(rt.records.load(None)["facts"]) == 1
@@ -293,7 +319,7 @@ async def test_restart_enqueues_missing_closures_skips_remote_history_and_advanc
 
 
 @pytest.mark.parametrize("switch_endpoint", [False, True])
-async def test_prepared_write_resumes_before_next_qa_and_correction_reads_local_facts(tmp_path, monkeypatch,
+async def test_interrupted_write_is_not_replayed_and_correction_reads_saved_facts(tmp_path, monkeypatch,
                                                                                    switch_endpoint):
     model = QueueModel()
     rt = runtime_at(tmp_path)
@@ -304,15 +330,17 @@ async def test_prepared_write_resumes_before_next_qa_and_correction_reads_local_
         write = rt.records.save
 
         def interrupted(doc):
-            write(doc)
-            raise OSError("rename completed before acknowledgement")
+            saved = write(doc)
+            if len(doc["facts"]) == 1:
+                raise OSError("rename completed before acknowledgement")
+            return saved
 
         monkeypatch.setattr(rt.records, "save", interrupted)
         close_qa(log, 1, "first", rt.scope)
         close_qa(log, 2, "second", rt.scope)
         await rt.enqueue_closed(log.path)
         await rt.drain()
-        assert [j["state"] for j in rt.store.jobs()] == ["committing", "pending"]
+        assert [j["state"] for j in rt.store.jobs()] == ["failed", "completed"]
     finally:
         await rt.aclose()
         log.close()
@@ -325,14 +353,16 @@ async def test_prepared_write_resumes_before_next_qa_and_correction_reads_local_
             await resumed.start(other)
             await resumed.drain()
             assert not other.extracted and not other.consolidations
-            assert [j["state"] for j in resumed.store.jobs()] == ["completed", "pending"]
+            assert [j["state"] for j in resumed.store.jobs()] == ["failed", "completed"]
         await resumed.start(model)
         await resumed.drain()
         first, second = resumed.store.jobs()
-        assert first["state"] == second["state"] == "completed"
+        assert (first["state"], second["state"]) == ("failed", "completed")
         assert model.extracted == ["first", "second"] and len(model.consolidations) == 2
-        fid, = first["progress"]["fact_ids"]
-        oid = first["progress"]["result_refs"][0]["observation_id"]
+        saved = resumed.records.load(None)
+        assert len(saved["observations"]) == 2 and all(len(h) == 1 for h in saved["observations"].values())
+        oid, = [key for key, h in saved["observations"].items() if h[-1]["content"] == "first"]
+        fid, = saved["observations"][oid][-1]["fact_ids"]
         replacements = await resumed.reextract_facts(first["qa_id"], identity="review")
         assert replacements == await resumed.reextract_facts(first["qa_id"], identity="review")
         assert len(model.extracted) == 3
