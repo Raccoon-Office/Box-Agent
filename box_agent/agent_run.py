@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from .config import Config
 
 
+class InactiveRunError(RuntimeError):
+    """A control arrived after its target run stopped accepting commands."""
+
+
 @dataclass(slots=True)
 class AgentRunHandle:
     """A protocol-independent view over one session's mutable run state.
@@ -289,7 +293,7 @@ class AgentRunHandle:
             raise TypeError("command must be a ControlCommand")
         if (not self.is_active or self._collector.result is not None
                 or getattr(self._state, "_run_handle", self) is not self):
-            raise RuntimeError("command does not belong to the active run")
+            raise InactiveRunError("command does not belong to the active run")
         if command.kind is ControlCommandKind.PERMISSION_RESPONSE:
             if self._permission_broker is None:
                 raise RuntimeError("permission response channel is not available")

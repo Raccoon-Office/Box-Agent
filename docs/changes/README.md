@@ -6,6 +6,16 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-16 — Cloud assistant
+
+`feat/cloud-service` starts from 2ccb47c7. [Phase B](../design/CLOUD_SERVICE_CN.md)
+adds an opt-in cloud entry point. It supersedes the sandbox-hosted assistant
+proposal. Existing CLI, desktop, sandbox and client ACP methods stay compatible.
+Before routing traffic, verify the 2c event and operation contract, including
+fencing, deduplication, service authorization and receipts, against the cloud
+tests. Roll back by stopping ingress and draining workers. Retain the database,
+pending operations and both streams for replay by a compatible worker.
+
 ## 2026-12-15 — Recoverable write_file chunk conflicts
 
 - A conflicting retry of an accepted, uncommitted chunk fails with
@@ -498,6 +508,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Cloud assistant | `box_agent/cloud` | Independent assistant workers delegate through 2c | Supersedes the proposed sandbox-first rollout | [Phase B](../design/CLOUD_SERVICE_CN.md) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
