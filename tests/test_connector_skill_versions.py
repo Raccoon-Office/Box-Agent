@@ -79,6 +79,26 @@ def test_same_name_connector_selectors_share_neither_rows_nor_grants(tmp_path):
     assert reader.check_access(names[1]) is not None
 
 
+@pytest.mark.parametrize("active", ["first", "second"])
+def test_disabled_connector_does_not_hide_another_owners_enabled_method(tmp_path, active):
+    root = tmp_path / "skills"
+    for owner in ("first", "second"):
+        folder = root / f"connector-{owner}"
+        folder.mkdir(parents=True)
+        disabled = "disable: true\n" if owner != active else ""
+        (folder / "SKILL.md").write_text(
+            f"---\nname: guide\ndescription: Guide\n{disabled}---\n{owner}", encoding="utf-8"
+        )
+    loader = SkillLoader(sources=[(root, "connector")])
+    loader.discover_skills()
+    for include_disabled in (False, True):
+        assert loader.get_skill("guide", include_disabled=include_disabled).owner_id == active
+    assert loader.get_skill(f"connector:{active}:guide") is not None
+    disabled = "first" if active == "second" else "second"
+    assert loader.get_skill(f"connector:{disabled}:guide") is None
+    assert loader.get_skill(f"connector:{disabled}:guide", include_disabled=True).disabled
+
+
 def test_switching_receipts_reloads_only_the_published_version(tmp_path: Path) -> None:
     root = tmp_path / "skills"
     receipts = root / ".installations"

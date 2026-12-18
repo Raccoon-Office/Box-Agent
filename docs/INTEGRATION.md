@@ -144,9 +144,13 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 返回 `search_id` 和最多 10 个候选。模型可用 `suggest_connectors({search_id, connector_ids})`
 提交本轮最近一次搜索中的 1～3 个候选。工具通过 `tool_call_update.rawOutput` 发出
 `connector_action_required` 回执并结束当前轮次。多候选时回执增加 `candidates` 数组，
-每项包含 `connector_id` 和 `action`。宿主在选中一个候选后负责连接、授权及就绪检查。
+每项包含 `connector_id` 和 `action`。用户可选中一项或多项，宿主负责连接、授权及就绪检查。
 `suggest_connectors` 同时用于新连接器准备和已配置连接器恢复，不按是否曾授权拆工具。
-候选的当前 `action` 区分连接、启用、重新授权、重试或选择；`action: null` 则直接使用。
+候选的当前 `action` 区分连接、启用、重新授权、重试、选择、等待或复查。`action: null` 表示可直接使用。
+市场查询不会扩大本轮授权。已选 CLI 在实时搜索中就绪，但本轮快照尚未允许执行或缺少新技能时，
+返回 `recheck` 供宿主复查。等待宿主在新一轮提供有效快照后才能使用新能力。
+已就绪 CLI 的搜索结果最多列出三个技能，使用可直接传给 `get_skill` 的限定名，
+例如 `connector:tmeet:tmeet-skill`。若限定名已被占用，应使用搜索返回的完整名称（含后缀）。
 工具只提交卡片，不执行连接或授权，不能将一般权限不足、网络错误或缺少工具一律解释为授权失效。
 跳过整张卡时，宿主可在原有续跑元数据中附带 `skipConnectorIds`，排除该卡全部候选。
 未声明这项能力的宿主继续使用 `tool_search(connector=…)` 的单候选回执。
@@ -244,9 +248,9 @@ server_name、tool_names、混合查询和不唯一的名称不会生成设置�
 就绪后在原会话继续，暂缓时不发送继续消息。旧版回执可缺省此字段，沿用回合完成后的恢复入口。
 当视频制作、短视频或分镜故事创作未指定服务或本地方案时，提示词建议先发现 SEKO；明确指定的方案优先。
 
-发现不授予权限。`selected_connector_ids` 是选择状态的唯一来源；执行还要求当前
-快照 configured/enabled/connected/execution_ready，并保留实际 MCP runtime 与工具
-门禁检查。CLI 的 execution_ready 必须由宿主核验驱动/文件/owner/技能启用，
+发现不授予权限。`selectedConnectorIds` 是选择状态的唯一来源。执行还要求当前
+快照 configured/enabled/connected/executionReady，并保留实际 MCP runtime 与工具
+门禁检查。CLI 的 executionReady 必须由宿主核验驱动/文件/owner/技能启用，
 Agent 只允许加载真实 Skill loader 中属于该已选连接器且与快照 skills 名称一致的
 启用方法；不会伪造 MCP schema 或仅凭已加载的历史技能恢复授权。
 自定义 MCP 和 computer use 沿用原有独立发现、开关和权限流程。

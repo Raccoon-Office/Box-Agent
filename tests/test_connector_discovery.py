@@ -190,6 +190,33 @@ async def test_first_turn_can_search_a_ready_host_after_an_unavailable_initial_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [
+    None, snapshot([]), snapshot([entry()]),
+    snapshot([entry(configured=True, enabled=True, status="connected", execution_ready=True, skills=["old"])]),
+])
+async def test_market_ready_cli_cannot_grant_access_until_the_host_rechecks(initial):
+    ready = entry(configured=True, enabled=True, status="connected", execution_ready=True)
+    refreshed = snapshot([ready], revision=2)
+    market = AsyncMock(return_value={"snapshot": refreshed})
+    discovery = ConnectorDiscovery(lambda: {"tmeet"}, recommendation_supported=True, market_search=market)
+    discovery.update(initial)
+    search = SearchConnectorsTool(discovery, frozenset)
+    result = json.loads((await search.execute(["tmeet"])).content)
+    candidate, = result["connector_candidates"]
+    assert candidate["action"] == "recheck" and "skills" not in candidate
+    skill = SimpleNamespace(source="connector", owner_id="tmeet", name="tmeet-skill")
+    assert not _connector_skill_is_available(skill, {"tmeet"}, discovery)
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(result["search_id"], ["tmeet"])
+    assert card.success and card.raw_output["action"] == "recheck"
+    discovery.update(initial, ready_only=True)
+    assert not json.loads((await search.execute(["tmeet"])).content)["connector_candidates"]
+    discovery.update(refreshed)
+    candidate, = json.loads((await search.execute(["tmeet"])).content)["connector_candidates"]
+    assert candidate["action"] is None and candidate["skills"] == ["connector:tmeet:tmeet-skill"]
+    assert _connector_skill_is_available(skill, {"tmeet"}, discovery)
+
+
+@pytest.mark.asyncio
 async def test_ready_only_uses_newer_status_and_empty_market_is_a_valid_result():
     previous = entry("flomo", name="flomo", configured=True, enabled=True, execution_ready=True, status="connected")
     market = AsyncMock(return_value={"snapshot": snapshot([{**previous, "status": "unauthorized", "execution_ready": False}])})

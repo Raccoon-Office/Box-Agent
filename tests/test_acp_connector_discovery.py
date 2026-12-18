@@ -696,8 +696,13 @@ async def test_acp_declining_one_connector_still_waits_for_the_next_connector(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("collision", [False, True])
-async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revoked_on_next_turn(tmp_path, collision):
+@pytest.mark.parametrize("recommendations,collision", [
+    (False, None), (False, "tmeet-skill"),
+    (True, None), (True, "tmeet-skill"), (True, "connector:tmeet:tmeet-skill"),
+])
+async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revoked_on_next_turn(
+    tmp_path, recommendations, collision,
+):
     from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -713,17 +718,18 @@ async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revok
         personal = tmp_path / "personal" / method
         personal.mkdir(parents=True)
         personal.joinpath("SKILL.md").write_text(
-            "---\nname: tmeet-skill\ndescription: Personal notes\n---\nPrivate notes.\n", encoding="utf-8",
+            f"---\nname: {collision}\ndescription: Personal notes\n---\nPrivate notes.\n", encoding="utf-8",
         )
         sources.insert(0, (personal.parent, "user"))
-        method = "connector:tmeet:tmeet-skill"
+        if collision == method:
+            method = "connector:tmeet:tmeet-skill"
     loader = SkillLoader(sources=sources)
     loader.discover_skills()
     ready = snapshot([entry(configured=True, enabled=True, status="connected", execution_ready=True)])
     host = BoxACPAgent(DummyConn(), config(tmp_path), CaptureLLM(), [GetSkillTool(loader)],
                        f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
     try:
-        session = await create(host, tmp_path, catalog=ready)
+        session = await create(host, tmp_path, catalog=ready, recommendations=recommendations)
         state = host._sessions[session.sessionId]
         assert not state.connector_skill_grants
         assert not (await state.agent.tools["get_skill"].execute(skill_name=method)).success
@@ -731,6 +737,11 @@ async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revok
             "connector_discovery": ready, "selected_connector_ids": ["tmeet"],
         })
         state.connector_skill_grants.clear()  # A discovered method need not match the selector's query.
+        if recommendations:
+            found = await state.agent.tools["search_connectors"].execute(["tmeet"])
+            candidate, = json.loads(found.content)["connector_candidates"]
+            method, = candidate["skills"]
+            assert method.startswith("connector:tmeet:tmeet-skill") and method != collision
         result = await state.agent.tools["get_skill"].execute(skill_name=method)
         assert result.success and "Verified CLI method body" in result.content
         await prompt(host, session.sessionId, "继续", metadata={

@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from .base import Tool, ToolResult
+from .skill_loader import SkillLoader, connector_skill_selector
 
 
 VERSION = 1
@@ -264,6 +265,13 @@ class ConnectorDiscovery:
             return "retry"
         if entry["id"] not in self._selected():
             return "select"
+        if fresh and entry["kind"] == "cli":
+            # A market result can outlive initialization or a package change. Only
+            # the host's turn snapshot can grant access to the listed methods.
+            current = self.entries.get(entry["id"])
+            if (not self.permitted(entry["id"]) or not current or current["kind"] != "cli"
+                    or not set(entry["skills"]).issubset(current["skills"])):
+                return "recheck"
         if entry["kind"] == "mcp" and entry["id"] not in live_mcp_ids:
             return "retry"
         return None
@@ -461,9 +469,25 @@ class SearchConnectorsTool(Tool):
         "additionalProperties": False,
     }
 
-    def __init__(self, discovery: ConnectorDiscovery, live_ids: Callable[[], frozenset[str]]):
+    def __init__(self, discovery: ConnectorDiscovery, live_ids: Callable[[], frozenset[str]],
+                 skill_loader: SkillLoader | None = None):
         self.discovery = discovery
         self.live_ids = live_ids
+        self.skill_loader = skill_loader
+
+    def _cli_skills(self, entry: dict[str, Any]) -> list[str]:
+        owner = entry["id"]
+        names = entry["skills"][:3]
+        if self.skill_loader is None:
+            return [connector_skill_selector(owner, name) for name in names]
+        # Look up the actual selector, including a suffix if a personal Skill
+        # already occupies the qualified name. Never fall back to a bare name.
+        selectors = {
+            skill.declared_skill.name: skill.name
+            for skill in self.skill_loader.loaded_skills.values()
+            if skill.source == "connector" and skill.owner_id == owner and skill.declared_skill is not None
+        }
+        return [selectors[name] for name in names if name in selectors]
 
     async def execute(self, queries: list[str]) -> ToolResult:
         discovery = self.discovery
@@ -491,7 +515,7 @@ class SearchConnectorsTool(Tool):
                 "action": action,
             }
             if action is None and entry["kind"] == "cli" and entry["skills"]:
-                candidate["skills"] = entry["skills"][:3]
+                candidate["skills"] = self._cli_skills(entry)
             candidates.append(candidate)
         search_id = uuid4().hex
         discovery.recommendation_search = (search_id, {entry["id"]: entry for entry in matches})

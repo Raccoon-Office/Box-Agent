@@ -298,6 +298,10 @@ All files and references in this skill are relative to this directory.
         }
 
 
+def connector_skill_selector(owner_id: str | None, name: str) -> str:
+    return f"connector:{owner_id or ''}:{name}"
+
+
 def catalog_skills(skills: List[Skill], in_scope: Optional[Callable[[str], bool]] = None) -> List[Skill]:
     """Use one selector per Skill in both the prompt and list_skills, before applying limits."""
     paths: Dict[str, Set[Path | int]] = {}
@@ -1346,9 +1350,13 @@ class SkillLoader:
                             if directory.startswith("connector-"):
                                 skill.owner_id = directory.removeprefix("connector-")
                             break
-                if skill.source == "connector":
-                    selector = f"connector:{skill.owner_id or ''}:{skill.name}"
+                    selector = connector_skill_selector(skill.owner_id, skill.name)
                     connector_names.setdefault(selector, {})[skill_file] = skill
+                    # A disabled copy remains addressable for diagnostics, but
+                    # cannot hide another connector's enabled plain-name entry.
+                    if (current and current.source == "connector" and current.owner_id != skill.owner_id
+                            and skill.name in loaded and not is_enabled(skill)):
+                        continue
                 all_skills[skill.name] = skill
                 if bound_package_skill:
                     selected_bound_names.add(skill.name)
@@ -1531,7 +1539,7 @@ class SkillLoader:
                 files.extend(child.rglob("SKILL.md"))
             elif child.name == "SKILL.md":
                 files.append(child)
-        return files
+        return sorted(files)
 
     @staticmethod
     def _is_skill_file(path: Path) -> bool:

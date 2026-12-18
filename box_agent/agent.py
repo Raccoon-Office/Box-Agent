@@ -619,7 +619,9 @@ class Agent:
                 from .tools.connector_discovery import SearchConnectorsTool, SuggestConnectorsTool
 
                 live_ids = allowed_connector_ids_provider or frozenset
-                self.tools["search_connectors"] = SearchConnectorsTool(discovery, live_ids)
+                self.tools["search_connectors"] = SearchConnectorsTool(
+                    discovery, live_ids, getattr(self.tools.get("get_skill"), "skill_loader", None),
+                )
                 self.tools["suggest_connectors"] = SuggestConnectorsTool(discovery, live_ids)
             for name, create_tool in discovery_tools.items():
                 self.tools[name] = create_tool(self, catalog, allowed_connector_ids_provider)
