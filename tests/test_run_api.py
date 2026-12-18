@@ -6,6 +6,7 @@ import json
 import pytest
 
 from box_agent.agent_service import AgentService
+from box_agent.agent_run import InactiveRunError
 from box_agent.agent import AgentRunOptions
 from box_agent.agent_session import AgentSession
 from box_agent.api import ControlCommand, RunRequest
@@ -307,7 +308,7 @@ async def test_terminal_run_rejects_commands_while_cleanup_is_pending():
     handle = await AgentService().start(RunRequest("run", "session", "work"), session=session)
     await cleaning.wait()
     try:
-        with pytest.raises(RuntimeError, match="active run"):
+        with pytest.raises(InactiveRunError, match="active run"):
             await handle.send(ControlCommand.inject_message("too late"))
         assert session.inject_queue.empty()
     finally:

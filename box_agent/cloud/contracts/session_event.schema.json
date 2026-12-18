@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "session_event",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "sequence",
+    "record"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "record": {
+      "type": "object",
+      "required": [
+        "seq",
+        "type",
+        "data",
+        "time"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "time": {
+          "type": "integer"
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "data": {
+          "type": "object"
+        },
+        "surfaceOp": {
+          "type": [
+            "object",
+            "string"
+          ]
+        },
+        "sourceEventSeqs": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "ignorable": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

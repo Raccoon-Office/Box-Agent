@@ -152,6 +152,15 @@ of every commit.
   future operations and cannot recover files already deleted.
 - See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理)
   and `tests/test_chat_references.py`.
+## 2026-12-16 — Cloud assistant
+
+`feat/cloud-service` starts from 2ccb47c7. [Phase B](../design/CLOUD_SERVICE_CN.md)
+adds an opt-in cloud entry point. It supersedes the sandbox-hosted assistant
+proposal. Existing CLI, desktop, sandbox and client ACP methods stay compatible.
+Before routing traffic, verify the 2c event and operation contract, including
+fencing, deduplication, service authorization and receipts, against the cloud
+tests. Roll back by stopping ingress and draining workers. Retain the database,
+pending operations and both streams for replay by a compatible worker.
 
 ## 2026-12-15 — Recoverable write_file chunk conflicts
 
@@ -657,6 +666,7 @@ decision, read those entries together.
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
+| Cloud assistant | `box_agent/cloud` | Independent assistant workers delegate through 2c | Supersedes the proposed sandbox-first rollout | [Phase B](../design/CLOUD_SERVICE_CN.md) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |

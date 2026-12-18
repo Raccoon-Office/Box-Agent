@@ -431,9 +431,14 @@ class SessionLog:
         path: Path,
         header: dict[str, Any],
         events: list[dict[str, Any]],
-        handle: BinaryIO,
-        lock_handle: BinaryIO | WindowsSessionLock,
+        handle: BinaryIO | None,
+        lock_handle: BinaryIO | WindowsSessionLock | None,
+        *,
+        commit_events: Callable[[int, list[dict[str, Any]]], None] | None = None,
     ) -> None:
+        if (handle is None) != (lock_handle is None) or (handle is None) != (commit_events is not None):
+            raise ValueError("supply a file and writer lock or a transactional event sink")
+        self._commit_events = commit_events
         self.path = path
         self.header = dict(header)
         self._last_header_bytes: bytes | None = None
@@ -656,12 +661,12 @@ class SessionLog:
             self._staged.append((event_type, data, ready))
         return ready
 
-    def events_of_type(self, event_type: str):
+    def events_of_type(self, event_type: str, *, reverse: bool = False):
         """Iterate detached events of one type without copying unrelated payloads."""
         if self._closed or self._failed:
             raise SessionLogDurabilityError("session log unavailable")
-        end = len(self._events)
-        for index in range(end):
+        indices = range(len(self._events))
+        for index in reversed(indices) if reverse else indices:
             event = self._events[index]
             if event["type"] == event_type:
                 yield deepcopy(event)
@@ -1008,7 +1013,11 @@ class SessionLog:
             stored_event = {**event, "data": dict(data)}
             self._share_request_header(stored_event)
         try:
-            self._handle.write(encoded)
+            if self._handle is not None:
+                self._handle.write(encoded)
+            else:
+                # Freeze the exact event image until the next durability barrier.
+                stored_event = json.loads(encoded)
         except OSError as exc:
             self._failed = True
             raise SessionLogDurabilityError("session log append failed") from exc
@@ -1034,8 +1043,12 @@ class SessionLog:
                     # file. Required conversation records can still be flushed.
                     ready.set_exception(exc)
             event_count = len(self._events)
-            self._handle.flush()
-            _timed_fsync(self._handle.fileno())
+            if self._handle is not None:
+                self._handle.flush()
+                _timed_fsync(self._handle.fileno())
+            elif self._commit_events is not None and event_count > self._durable_event_count:
+                start = self._durable_event_count
+                self._commit_events(start, self._events[start:event_count])
             self._durable_event_count = event_count
         except Exception as exc:
             for _, _, ready in staged:
@@ -1897,8 +1910,9 @@ class SessionLog:
                 ready.set_exception(SessionLogDurabilityError("session log closed before checkpoint"))
         self._pending_message_metadata.clear()
         try:
-            self._handle.close()
-            _release_writer_lock(self._lock_handle)
+            if self._handle is not None and self._lock_handle is not None:
+                self._handle.close()
+                _release_writer_lock(self._lock_handle)
         except BaseException:
             # _closed gates new staging during close. A failed resource close
             # must still be retryable, while _failed forbids further writes.
