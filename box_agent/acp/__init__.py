@@ -204,7 +204,8 @@ from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.llm.base import closing_llm_stream
 from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_client
 from box_agent.llm.task_budgets import (
-    SMALL_TASK_MAX_OUTPUT_TOKENS, TITLE_MAX_OUTPUT_TOKENS, lightweight_output_budget,
+    CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS, SMALL_TASK_MAX_OUTPUT_TOKENS, TITLE_MAX_OUTPUT_TOKENS,
+    lightweight_output_budget,
 )
 from box_agent.llm.model_profiles import client_for_model_profile
 from box_agent.llm.token_meter import get_token_meter, reset_token_meter, start_token_meter
@@ -1333,7 +1334,6 @@ _prompt_owner: ContextVar[tuple[str, SessionState, str] | None] = ContextVar(
 )
 
 
-_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS = SMALL_TASK_MAX_OUTPUT_TOKENS
 _TITLE_MAX_OUTPUT_TOKENS = TITLE_MAX_OUTPUT_TOKENS
 _CONNECTOR_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _CONNECTOR_STATUS_VALUES = frozenset({"connected", "disconnected"})
@@ -1875,7 +1875,7 @@ class BoxACPAgent:
             session_llm,
             task="总结压缩会话上下文，保留关键事实与执行状态",
             strategy="utility",
-            max_output_tokens_cap=_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
+            max_output_tokens_cap=CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
             task_tags=("summary",),
             required_ability_level=1,
             estimated_input_tokens=required_input_tokens,
