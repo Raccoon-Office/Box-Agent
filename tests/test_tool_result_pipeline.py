@@ -1312,3 +1312,791 @@ def test_global_search_replies_remove_seen_rows_without_reintroducing_numeric_ta
         links = {ref["reference_tag"]: ref["url"] for ref in events[0].payload["refs"]}
         assert {row["reference_tag"]: row["Url"] for row in rows} == links
         assert all(tag.startswith("ref_web_") for tag in links)
+
+
+def test_single_oversized_search_keeps_query_evidence_and_client_sources(tmp_path):
+    url = "https://example.org/ops?id=27&signature=xyz"
+    sentence = 'Project Orion recorded 45.6 units on 2026.12.15 at https://example.org/a.b.'
+    data = {"results": [{
+        "Title": "Source", "Url": url, "Snippet": [{"Text": "Background. " * 300}],
+        "Summary": "A" * 5000 + ". " + sentence,
+    }]}
+    text = json.dumps(data)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="one", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="search",
+    ))
+    reply = json.loads(outcome.model_content)
+    ref, = reply["refs"]
+    assert len(outcome.model_content) <= 1_000
+    assert ref["passage"].splitlines()[0] == sentence
+    assert ref["url"] == url and ref["title"] == "Source"
+    assert ref["reference_tag"] == outcome.events[1].payload["refs"][0]["reference_tag"]
+    assert Path(reply["full_result_path"]).read_text() == outcome.events[0].content
+    assert outcome.tool_message.tool_result_budget_exempt
+
+
+def test_parallel_search_matches_queries_by_call_id_and_keeps_whole_sentences(tmp_path):
+    calls = [ToolCall(id=k, type="function", function=FunctionCall(
+        name="web_search", arguments={"Query": k},
+    )) for k in ("零售", "出口")]
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    evidence = {"零售": "零售额为 23.7 亿元。", "出口": "出口额为 17.6 亿元。"}
+    for k in reversed(evidence):
+        content = json.dumps({"results": [{
+            "Url": "https://example.org", "Title": "Source", "reference_tag": "ref_web_a",
+            "Snippet": [{"Text": "背景材料" * 600 + "。"}, {"Text": "".join(evidence.values())}],
+        }]}, ensure_ascii=False)
+        messages.append(Message(role="tool", content=content, name="web_search", tool_call_id=k))
+    messages.append(Message(role="user", content="include both"))
+    storage = ToolResultStorage(tmp_path, aggregate_budget=1_300)
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.remaining_chars == sum(len(m.content) for m in messages[1:3]) <= 1_300
+    for row in messages[1:3]:
+        ref, = json.loads(row.content)["refs"]
+        assert ref["passage"].splitlines()[0] == evidence[row.tool_call_id]
+        assert "背景材料" not in ref["passage"]
+        assert ref["reference_tag"] == "ref_web_a"
+
+
+def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp_path):
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(128_000)
+    counts = (8, 8, 10, 9, 10)
+    calls = [ToolCall(id=f"search-{i}", type="function", function=FunctionCall(
+        name="web_search", arguments={"query": "销量"},
+    )) for i in range(len(counts))]
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    originals = []
+    sources = []
+    for i, count in enumerate(counts):
+        data = {"Result": {"WebResults": [
+            {
+                "Title": f"Report {i}-{j}",
+                "Url": f"https://example.org/{i}/{j}?id={j}&sig=" + "k" * 60,
+                "Snippet": [{"Text": "背景资料" * 450 + "。"}, {"Text": f"第{j}项销量为 23.7 万辆。"}],
+            }
+            for j in range(count)
+        ]}}
+        text = json.dumps(data, ensure_ascii=False)
+        external = i in (0, 2, 3)
+        result = ToolResult(success=True, content=text, raw_output={"body": "x" * (70_000 if external else 100)})
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=calls[i].id, tool_name="web_search", arguments=calls[i].function.arguments,
+            result=result, visible_content=text, visible_error=None, result_storage=storage, session_id="s",
+        ))
+        assert ("_persisted_output" in outcome.events[0].raw_output) == external
+        assert not messages[-1].tool_result_budget_exempt
+        originals.append(messages[-1].content)
+        sources.append(outcome.events[1].payload["refs"])
+
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.original_chars == sum(map(len, originals)) > 64_000
+    assert budget.remaining_chars == sum(len(m.content) for m in messages[1:]) <= 64_000
+    assert sum(map(len, sources)) == 45
+    for i, message in enumerate(messages[1:]):
+        if i + 1 not in budget.edits:
+            assert message.content == originals[i]
+            continue
+        preview = json.loads(message.content)
+        assert Path(preview["full_result_path"]).read_text() == originals[i]
+        if i in (0, 2, 3):
+            assert json.loads(Path(preview["raw_output_path"]).read_text()) == {"body": "x" * 70_000}
+        else:
+            assert "raw_output_path" not in preview
+        for ref, original in zip(preview["refs"], sources[i], strict=True):
+            for key in ("url", "reference_tag", "title"):
+                assert ref[key] == original[key]
+            assert "销量为 23.7 万辆。" in ref["passage"].splitlines()[0]
+    assert not storage.enforce_fresh_budget(messages, tools={}, session_id="s").edits
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single-with-raw-receipt"])
+@pytest.mark.parametrize("thumbnail", [False, True], ids=["original-only", "with-thumbnail"])
+def test_search_preview_keeps_signed_image_urls_for_stream_repair(tmp_path, immediate, thumbnail):
+    from box_agent.core import _SignedWebImageUrlStreamRewriter, _signed_web_image_url_map
+
+    storage = ToolResultStorage(tmp_path, default_result_limit=6_000 if immediate else 32_000,
+                                aggregate_budget=64_000)
+    messages = []
+    if not immediate:
+        for i, size in enumerate((27_000, 26_000)):
+            snippet = " ".join(f"Train on route {n}." for n in range(1600))[:size]
+            text = json.dumps({"results": [{"Url": f"https://example.org/report/{i}", "Snippet": snippet}]})
+            process_tool_result(ToolResultPipelineInput(
+                messages=messages, tool_call_id=f"report-{i}", tool_name="web_search", arguments={},
+                result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+                result_storage=storage, session_id="s",
+            ))
+
+    images = {
+        f"https://example.org/source/{i}":
+        f"https://p26-volcsearch-sign.byteimg.com/train-{i}.jpg?x-expires=9&x-signature=a%2Fb"
+        for i in range(14)
+    }
+    extra = {"thumbnail": "https://example.org/t.jpg"} if thumbnail else {}
+    text = json.dumps({"Result": {"ImageResults": [
+        {"Title": "Train", "Url": source, "Image": {"Url": signed, **extra},
+         "Snippet": " ".join(f"Photo from route {n}." for n in range(23))}
+        for source, signed in images.items()
+    ]}})
+    raw = {"body": "x" * 70_000} if immediate else None
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="photos", tool_name="web_search", arguments={"Query": "train"},
+        result=ToolResult(success=True, content=text, raw_output=raw), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    client_refs = outcome.events[1].payload["refs"]
+    assert {ref["url"]: ref["images"] for ref in client_refs} == {
+        source: [extra.get("thumbnail", signed)] for source, signed in images.items()
+    }
+    if immediate:
+        assert outcome.events[0].raw_output["_persisted_output"]["path"] == json.loads(messages[-1].content)["raw_output_path"]
+    else:
+        budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+        assert budget.original_chars > 64_000 and 2 in budget.edits
+        assert budget.remaining_chars == sum(len(m.content) for m in messages) <= 64_000
+
+    preview, end = json.JSONDecoder().raw_decode(messages[-1].content)
+    assert end <= (6_000 if immediate else 64_000)
+    assert {ref["url"]: ref["reference_tag"] for ref in preview["refs"]} == {
+        ref["url"]: ref["reference_tag"] for ref in client_refs
+    }
+    assert {ref["url"]: ref["images"] for ref in preview["refs"]} == {
+        source: [extra["thumbnail"], signed] if thumbnail else [signed] for source, signed in images.items()
+    }
+    restored = Message.model_validate_json(messages[-1].model_dump_json())
+    unrelated = restored.model_copy(update={"content": restored.content[:end] + "\nUnrelated text"})
+    assert not _signed_web_image_url_map([unrelated])
+    mapping = _signed_web_image_url_map([unrelated, restored])
+    assert mapping == {url.split("?")[0]: url for url in images.values()}
+    repair = _SignedWebImageUrlStreamRewriter(mapping)
+    assert repair.feed(" ".join(mapping)) + repair.flush() == " ".join(mapping.values())
+
+
+def test_search_uses_custom_store_without_extra_query_parameters(tmp_path):
+    class CustomStore(ToolResultStorage):
+        def process_message(self, message, *, tool, session_id="", persistence_content=None,
+                            content_already_processed=False):
+            return message.model_copy(update={"content": "custom projection"})
+
+    result = ToolResult(success=True, content="search")
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="lookup", tool_name="web_search", arguments={"query": "topic"},
+        result=result, visible_content=result.content, visible_error=None, result_storage=CustomStore(tmp_path),
+    ))
+    assert outcome.model_content == "custom projection"
+
+
+def test_unbound_array_preview_preserves_original_client_delivery(tmp_path):
+    from box_agent.events import WebSearchEvent
+
+    text = json.dumps([{"Url": "https://example.org/a", "Title": "Report", "Snippet": "Background. " * 500}])
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="array", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="s",
+    ))
+    assert json.loads(outcome.visible_content) == json.loads(text)
+    assert not any(isinstance(event, WebSearchEvent) for event in outcome.events)
+    preview = json.loads(outcome.model_content)
+    assert preview["refs"][0]["url"] == "https://example.org/a"
+    assert "reference_tag" not in preview["refs"][0] and "Cite" not in preview["notice"]
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_search_preview_prefers_complete_evidence_over_its_snippet_prefix(tmp_path, immediate):
+    # The complete sentence fits, but the fragment and the sentence together do not.
+    fragment = "Orion " + "A" * 360 + " 本季度销量增长 12%，"
+    sentence = fragment + "但仅限欧洲市场，全球销量同比下降 5%。"
+    text = json.dumps({"results": [{
+        "Title": "Report", "Url": "https://example.org", "Snippet": [{"Text": fragment}],
+        "Summary": sentence, "Extra": "x" * 1_000,
+    }]}, ensure_ascii=False)
+    storage = ToolResultStorage(tmp_path, default_result_limit=1_000 if immediate else 20_000,
+                                aggregate_budget=1_000)
+    messages = []
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="orion", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        assert storage.enforce_fresh_budget(messages, tools={}, session_id="s").persisted_count == 1
+    assert len(messages[0].content) <= 1_000
+    ref, = json.loads(messages[0].content)["refs"]
+    assert ref["passage"] == sentence
+
+
+def test_search_preview_uses_only_summary_even_when_its_sentence_does_not_fit():
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    short = "Orion revenue rose 12%"
+    full = short + " in Europe only."
+    longer = short + " after excluding a substantial one-time adjustment."
+    text = json.dumps({"results": [{
+        "Url": "https://x.org", "Snippet": short, "Summary": longer + " " + full, "Content": "Other.",
+    }]})
+    preview = SearchPreview.parse(text, "Orion")
+    assert preview is not None
+    path = Path("result.json")
+    limit = preview.minimum_chars(path) + len(',"passage":""') + len(full)
+    for budget, expected in [(limit - 1, None), (limit, full), (1000, longer + "\n" + full)]:
+        rendered = preview.render(path, budget)
+        assert len(rendered) <= budget
+        assert json.loads(rendered)["refs"][0].get("passage") == expected
+
+
+@pytest.mark.parametrize(("field", "value", "expected"), [
+    ("Summary", "The pilot did not\nreduce costs.", "The pilot did not\nreduce costs."),
+    ("Content", "The pilot did not\r\n  reduce costs.", "The pilot did not\r\n  reduce costs."),
+    ("Snippet", [{"Text": "The pilot did not"}, "reduce costs."], "The pilot did not\nreduce costs."),
+])
+def test_search_preview_keeps_soft_wrapped_negation_with_its_sentence(field, value, expected):
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    row = {"Url": "https://example.org", field: value}
+    preview = SearchPreview.parse(json.dumps({"results": [row]}), "reduce costs")
+    assert preview is not None
+    path = Path("result.json")
+    overhead = preview.minimum_chars(path) + len(',"passage":')
+    for candidate, passage in [("reduce costs.", None), (expected, expected)]:
+        limit = overhead + len(json.dumps(candidate))
+        rendered = preview.render(path, limit)
+        assert len(rendered) <= limit
+        assert json.loads(rendered)["refs"][0].get("passage") == passage
+
+
+@pytest.mark.parametrize("separator", [" ", "  ", "\n", "\r\n", " \r\n  "])
+@pytest.mark.parametrize(("field", "subject", "tail"), [
+    ("Summary", "Acme Inc.", "reduced costs."),
+    ("Snippet", "Acme Ltd.", "reduced costs."),
+    ("Content", "the U.S.", "reduced costs."),
+    ("Summary", "Dr.", "Smith reported a benefit."),
+    ("Snippet", "J.", "Smith reported a benefit."),
+    ("Summary", "Smith et al.", "reported a benefit."),
+    ("Summary", "“Acme Inc.”", "reduced costs."),
+    ("Snippet", '"Smith et al."', "reported a benefit."),
+    ("Content", "‘Smith et al.’", "reported a benefit."),
+])
+def test_search_preview_keeps_qualifier_after_abbreviation(field, subject, tail, separator):
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    sentence = "There is no evidence that " + subject + separator + tail
+    row = {"Url": "https://example.org", field: sentence}
+    preview = SearchPreview.parse(json.dumps({"results": [row]}), tail)
+    assert preview is not None
+    path = Path("result.json")
+    overhead = preview.minimum_chars(path) + len(',"passage":')
+    full_size = len(json.dumps(sentence, ensure_ascii=False))
+    for size, expected in [(len(json.dumps(tail)), None), (full_size - 1, None), (full_size, sentence)]:
+        rendered = preview.render(path, overhead + size)
+        assert len(rendered) <= overhead + size
+        assert json.loads(rendered)["refs"][0].get("passage") == expected
+
+
+@pytest.mark.parametrize(("previous", "fact"), [
+    ("The trial ended.\n", "Orion reduced costs."),
+    ("Acme Inc.\r\n\r\n", "Orion reduced costs."),
+    ("Smith et al.\n\n", "reported a benefit."),
+    ("“Acme Inc.”\r\n \r\n", "reduced costs."),
+    ("The trial ended. ", "iPhone sales rose."),
+    ("The trial ended. ", "Orion reduced costs."),
+    ("The pilot was final. ", "reported figures vary."),
+])
+def test_search_preview_preserves_sentence_and_paragraph_breaks(previous, fact):
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    row = {"Url": "https://example.org", "Summary": previous + fact}
+    preview = SearchPreview.parse(json.dumps({"results": [row]}), fact)
+    assert preview is not None
+    path = Path("result.json")
+    limit = preview.minimum_chars(path) + len(',"passage":""') + len(fact)
+    assert json.loads(preview.render(path, limit))["refs"][0]["passage"] == fact
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+@pytest.mark.parametrize("qualifier", [
+    "did not\nreduce costs.",
+    "found no evidence that Smith et al. reported an Orion benefit.",
+])
+def test_search_preview_skips_oversized_qualified_sentence_and_keeps_other_facts(tmp_path, immediate, qualifier):
+    summary = "The pilot in " + "region A, " * 120 + "and region B " + qualifier + "\nOrion completed the trial."
+    row = {"Url": "https://example.org", "Summary": summary}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate)
+    preview = json.loads(message.content)
+    ref, = preview["refs"]
+    assert ref["passage"] == "Orion completed the trial."
+    assert ref["reference_tag"] == client["reference_tag"]
+    saved, = json.loads(Path(preview["full_result_path"]).read_text())["results"]
+    assert saved["Summary"] == summary
+
+
+@pytest.mark.parametrize("paragraph_break", ["\n\n", "\r\n \r\n"])
+def test_search_preview_prefers_sentence_end_only_on_equal_query_scores(paragraph_break):
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    short = "Orion revenue rose 12%"
+    full = short + " in Europe but fell 5% globally."
+    path = Path("result.json")
+
+    def passage(query, size, sentence=full):
+        row = {
+            "Url": "https://example.org", "Title": "Report", "reference_tag": "ref_web_a",
+            "Summary": short + paragraph_break + sentence,
+        }
+        preview = SearchPreview.parse(json.dumps({"results": [row]}), query)
+        assert preview is not None
+        limit = preview.minimum_chars(path) + len(',"passage":""') + size
+        rendered = preview.render(path, limit)
+        assert len(rendered) <= limit
+        return json.loads(rendered)["refs"][0]["passage"]
+
+    assert passage("Orion", len(full)) == full
+    assert passage("Orion", len(full) - 1) == short
+    assert passage("", len(full)) == short
+    other = "Orion expanded in Europe."
+    assert passage("Orion revenue", len(other), other) == short
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+@pytest.mark.parametrize(("field", "quoted", "separator"), [
+    ("Summary", "报告称“新能源成为市场主线。”", ""),
+    ("Snippet", "报道写道「专家说『销量上升！』」", ""),
+    ("Summary", 'The report said "Sales rose."', " "),
+    ("Snippet", "Did she say ‘Sales rose?’", " "),
+])
+def test_search_preview_keeps_closing_quotes_when_reordering(tmp_path, immediate, field, quoted, separator):
+    following = "Orion sold 45 units."
+    row = {"Url": "https://example.org/report", field: quoted + separator + following}
+    message, _ = _deliver_snippet_preview(tmp_path, row, immediate)
+    preview = json.loads(message.content)
+    ref, = preview["refs"]
+    assert ref["passage"] == following + "\n" + quoted
+    saved, = json.loads(Path(preview["full_result_path"]).read_text())["results"]
+    assert saved[field] == row[field]
+
+
+@pytest.mark.parametrize("quoted", [
+    "“Orion revenue rose 12% in Europe but fell 5% globally.”",
+    '"Orion launched!"',
+    "「Orion 真的发布了吗？」",
+])
+def test_search_preview_counts_closing_quotes_in_score_and_budget(quoted):
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    short = "Orion"
+    row = {"Url": "https://example.org", "Summary": short + "\n\n" + quoted}
+    preview = SearchPreview.parse(json.dumps({"results": [row]}), "Orion")
+    assert preview is not None
+    path = Path("result.json")
+    limit = preview.minimum_chars(path) + len(',"passage":') + len(json.dumps(quoted, ensure_ascii=False))
+    for budget, expected in [(limit, quoted), (limit - 1, short)]:
+        rendered = preview.render(path, budget)
+        assert len(rendered) <= budget
+        assert json.loads(rendered)["refs"][0]["passage"] == expected
+
+
+@pytest.mark.parametrize("snippet", [
+    "吉利星愿销量为8\n2270辆，位居第一。",
+    "累计销量达572\r\n  175辆。",
+    "Price: 45.\n67 dollars.",
+    "Revenue: 12\n,345 units.",
+    "2025\n2026",
+])
+def test_snippet_numeric_wrap_keeps_original_separator_and_both_sides_or_neither(snippet):
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    row = {"Url": "https://x.org", "Summary": " ", "snippet": snippet}
+    preview = SearchPreview.parse(json.dumps({"results": [row]}), "2270")
+    assert preview is not None
+    path = Path("result.json")
+    limit = preview.minimum_chars(path) + len(',"passage":') + len(json.dumps(snippet, ensure_ascii=False))
+    for budget, expected in [(limit - 1, None), (limit, snippet)]:
+        rendered = preview.render(path, budget)
+        assert len(rendered) <= budget
+        assert json.loads(rendered)["refs"][0].get("passage") == expected
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_snippet_numeric_wrap_skips_oversized_pair_and_keeps_other_evidence(tmp_path, immediate):
+    snippet = [{"Text": "Orion sold 8"}, {"Text": "2270 units " + "x" * 1200 + "."}, {"Text": "Other fact."}]
+    row = {"Url": "https://example.org/report", "Snippet": snippet}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate)
+    preview = json.loads(message.content)
+    ref, = preview["refs"]
+    assert ref["passage"] == "Other fact."
+    assert ref["reference_tag"] == client["reference_tag"]
+    assert client["passage"] == "\n".join(part["Text"] for part in snippet)
+    saved, = json.loads(Path(preview["full_result_path"]).read_text())["results"]
+    assert saved["Snippet"] == snippet
+
+
+def test_parallel_search_keeps_summary_qualifications_for_all_sources(tmp_path):
+    short = "Orion regional revenue rose 12%"
+    full = short + " in Europe but fell 5% globally."
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(128_000)
+    calls = [ToolCall(id=f"s{i}", type="function", function=FunctionCall(
+        name="web_search", arguments={"query": "Orion"},
+    )) for i in range(5)]
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    for call in calls:
+        text = json.dumps({"results": [
+            {"Url": f"https://example.org/{call.id}/{j}?token=" + "a" * 1_040,
+             "Title": f"Report {call.id}-{j}", "Snippet": short, "Summary": full, "Extra": "x" * 360}
+            for j in range(10)
+        ]})
+        process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=call.id, tool_name="web_search", arguments=call.function.arguments,
+            result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+            result_storage=storage, session_id="s",
+        ))
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.original_chars > 64_000
+    assert budget.remaining_chars == sum(len(m.content) for m in messages[1:]) <= 64_000
+    refs = [ref for message in messages[1:] for ref in json.loads(message.content)["refs"]]
+    assert len(refs) == 50
+    assert all(ref["passage"] == full for ref in refs)
+
+
+def test_search_preview_selects_the_evidence_field_per_source(tmp_path):
+    fragment = "Orion produced 45 units,"
+    sentence = fragment + " all in Europe."
+    text = json.dumps({"results": [
+        {"Url": "https://example.org/a", "Snippet": fragment + "\nBackground.",
+         "Summary": sentence, "Extra": "x" * 2_000},
+        {"Url": "https://example.org/b", "Snippet": fragment},
+    ]})
+    result = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="orion", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_500), session_id="s",
+    ))
+    first, second = json.loads(result.model_content)["refs"]
+    assert first["passage"] == sentence
+    assert second["passage"] == fragment
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"Summary": "Background. Orion report.", "Snippet": "Orion snippet.", "Content": "Orion page."},
+     "Orion report.\nBackground."),
+    ({"summary": ["Overview.", {"Text": "Orion report."}], "snippet": "Orion snippet."},
+     "Orion report.\nOverview."),
+    ({"Summary": "  ", "Snippet": "Background.", "Content": "Orion page."}, "Background."),
+    ({"Summary": [], "snippet": [{"text": "  "}], "content": "Background. Orion page."},
+     "Orion page.\nBackground."),
+    ({"Content": "Orion page."}, "Orion page."),
+    ({"passage": "Legacy passage."}, "Legacy passage."),
+    ({"Description": "Legacy description."}, "Legacy description."),
+    ({}, None),
+])
+def test_search_preview_uses_one_nonempty_field_and_preserves_original(tmp_path, immediate, fields, expected):
+    row = {"Url": "https://example.org", **fields}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate)
+    preview = json.loads(message.content)
+    ref, = preview["refs"]
+    assert ref.get("passage") == expected
+    assert ref["reference_tag"] == client["reference_tag"]
+    if "Snippet" in fields:
+        assert client["passage"] == fields["Snippet"]
+    saved, = json.loads(Path(preview["full_result_path"]).read_text())["results"]
+    assert all(saved[key] == value for key, value in fields.items())
+
+
+@pytest.mark.parametrize(("fragment", "continuation", "complete"), [
+    ("Orion produced 45.", "67 units.", False),
+    ("Open the Orion report at https://example.org/report?token=abc", "def&view=full.", False),
+    ("Open the Orion report at https://example.org/report!part", "two.", False),
+    ("Orion produced 45.", " More details.", True),
+    ("Did Orion launch?", " More details.", True),
+    ("Orion launched!", " More details.", True),
+    ('"Orion launched!"', " More details.", True),
+])
+def test_search_preview_distinguishes_sentence_ends_from_cut_values(fragment, continuation, complete):
+    from box_agent.tools.web_search_preview import SearchPreview
+    from box_agent.tools.web_search_runtime import _compact_web_search_model_content
+
+    page = "Earlier fact.".ljust(300 - len(fragment)) + fragment + continuation
+    text = json.dumps({"results": [{
+        "Url": "https://example.org", "Snippet": "Background.", "Content": page,
+    }]})
+    excerpt = json.loads(_compact_web_search_model_content(text))["results"][0]["Content"]
+    # A result with only an excerpt can use it as the fallback evidence field.
+    fallback = json.dumps({"results": [{"Url": "https://example.org", "Content": excerpt}]})
+    preview = SearchPreview.parse(fallback, "Orion")
+    assert preview is not None
+    evidence = json.loads(preview.render(Path("result.json"), 1000))["refs"][0]["passage"].splitlines()
+    assert "Earlier fact." in evidence
+    if complete:
+        assert evidence[0] == fragment
+    else:
+        assert all("Orion" not in sentence for sentence in evidence)
+
+
+def test_search_preview_skips_partial_summary_and_duplicate_snippet_marker():
+    from box_agent.tools.web_search_preview import SearchPreview
+    from box_agent.tools.web_search_runtime import _compact_web_search_model_content
+
+    text = json.dumps({"results": [{
+        "Url": "https://example.org", "Summary": "x" * 800, "Snippet": "x" * 800,
+        "Content": "Orion reported 42 units.",
+    }]})
+    compacted = _compact_web_search_model_content(text, lambda _: Path("full.json"), passage_chars=220)
+    assert "[same as summary]" in compacted
+    preview = SearchPreview.parse(compacted, "Orion")
+    assert preview is not None
+    assert preview.refs[0]["sentences"] == ["Orion reported 42 units."]
+
+
+@pytest.mark.parametrize("step", [1, 20])
+@pytest.mark.parametrize("immediate", [True, False])
+def test_search_preview_directly_recovers_original_page_tail(tmp_path, immediate, step):
+    page = "prefix " * 1_000 + "Final fact: 987 units."
+    # Long runs can excerpt the passage as well as the page before budget enforcement.
+    snippet = "Background. " * 150 if step == 1 else "Background. " + "正文" * 6_500
+    text = json.dumps({"results": [{
+        "Title": "Report", "Url": "https://example.org", "Snippet": snippet,
+        "Content": page,
+    }]}, ensure_ascii=False)
+    storage = ToolResultStorage(tmp_path, default_result_limit=1_000 if immediate else 20_000,
+                                aggregate_budget=1_000)
+    # A reused call ID must reference this result, even when the default path is occupied.
+    existing = storage.save_full_result("{}", "orion", session_id="s", label="full")
+    assert existing is not None
+    messages = []
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="orion", tool_name="web_search", step=step, arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text, raw_output={"data": "x" * 70_000}),
+        visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        assert "Final fact" not in messages[0].content
+        if step == 20:
+            assert "Search passages are partial." in messages[0].content
+        messages = [Message.model_validate_json(messages[0].model_dump_json())]
+        budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+        assert budget.remaining_chars == len(messages[0].content) <= 1_000
+        edit = budget.edits[0]
+    preview, _ = json.JSONDecoder().raw_decode(messages[0].content)
+    path = Path(preview["full_result_path"])
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["results"][0]["Content"] == page
+    assert saved["results"][0]["Snippet"] == snippet
+    assert preview["refs"][0]["passage"] == "Background."
+    assert saved == json.JSONDecoder().raw_decode(outcome.visible_content)[0]
+    if not immediate:
+        assert str(path) == edit["persistedPath"]
+    assert path != existing and existing.read_text() == "{}"
+    raw = Path(outcome.events[0].raw_output["_persisted_output"]["path"])
+    assert preview["raw_output_path"] == str(raw)
+    assert json.loads(raw.read_text()) == {"data": "x" * 70_000}
+    assert set(path.parent.iterdir()) == {existing, path, raw}
+
+
+def _deliver_snippet_preview(tmp_path, row, immediate):
+    args = {"query": "Orion"}
+    call = ToolCall(id="s", type="function", function=FunctionCall(name="web_search", arguments=args))
+    messages = [Message(role="assistant", content="", tool_calls=[call])]
+    storage = ToolResultStorage(tmp_path, default_result_limit=1_000 if immediate else 20_000,
+                                aggregate_budget=1_000)
+    text = json.dumps({"results": [{**row, "Extra": "x" * 5_000}]})
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="s", tool_name="web_search", arguments=args,
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+        assert budget.remaining_chars == len(messages[-1].content) <= 1_000
+    client_ref, = outcome.events[1].payload["refs"]
+    return messages[-1], client_ref
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+@pytest.mark.parametrize(("short", "long"), [
+    ("Orion revenue: $10", "Orion revenue: $100 was the forecast, not the actual result."),
+    ("Orion revenue: $10", "Orion revenue: $10.50 was the forecast."),
+    ("Orion revenue: $10", "Orion revenue: $10,000 was the forecast."),
+    ("Orion sold", "Orion solders components."),
+    ("Orion produced 45", "Orion produced 45 million units."),
+])
+def test_search_preview_keeps_independent_facts_within_summary(tmp_path, immediate, short, long):
+    row = {"Url": "https://example.org/report", "Summary": short + "\n" + long}
+    message, _ = _deliver_snippet_preview(tmp_path, row, immediate)
+    ref, = json.loads(message.content)["refs"]
+    assert ref["passage"] == short + "\n" + long
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_search_preview_ranks_string_and_dict_snippet_segments(tmp_path, immediate):
+    fact = "Orion delivered 42 units."
+    row = {"Url": "https://example.org", "Snippet": [{"Text": "Background."}, fact, {"text": "Overview."}]}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate)
+    ref, = json.loads(message.content)["refs"]
+    assert ref["passage"].splitlines() == [fact, "Background.", "Overview."]
+    assert client["passage"] == "Background.\nOverview."
+    assert ref["reference_tag"] == client["reference_tag"]
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_search_preview_skips_only_the_invalid_source(tmp_path, immediate):
+    from box_agent.core import _signed_web_image_url_map
+
+    rows = [
+        {"Title": f"Report {i}", "Url": f"https://example.org/report-{i}",
+         "Snippet": f"Orion report {i}.", "Extra": "x" * 520}
+        for i in range(7)
+    ]
+    urls = {row["Url"] for row in rows}
+    caption = "https://p26-volcsearch-sign.byteimg.com/a.jpg?x-expires=9&x-signature=abc caption"
+    rows.insert(3, {"Title": "Photo", "Snippet": [caption]})
+    text = json.dumps({"results": rows})
+    storage = ToolResultStorage(tmp_path, default_result_limit=1_600 if immediate else 20_000,
+                                aggregate_budget=1_600)
+    messages = []
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="mixed", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        assert storage.enforce_fresh_budget(messages, tools={}, session_id="s").persisted_count == 1
+    client = {ref["url"]: ref["reference_tag"] for ref in outcome.events[1].payload["refs"]}
+    assert set(client) == urls | {caption}
+    assert len(messages[0].content) <= 1_600
+    preview = json.loads(messages[0].content)
+    assert preview["result_count"] == len(urls)
+    assert {ref["url"]: ref["reference_tag"] for ref in preview["refs"]} == {url: client[url] for url in urls}
+    assert not _signed_web_image_url_map(messages)
+    assert Path(preview["full_result_path"]).read_text(encoding="utf-8") == outcome.visible_content
+    assert caption in outcome.visible_content
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_search_preview_falls_back_when_image_source_contains_caption(tmp_path, immediate):
+    from box_agent.core import _signed_web_image_url_map
+    from box_agent.tool_result_storage import is_persisted_output
+
+    url = "https://p26-volcsearch-sign.byteimg.com/a.jpg?x-expires=9&x-signature=abc"
+    caption = url + " " + "caption " * 430
+    row = {"Title": "Photo", "Snippet": [caption, url.replace("a.jpg", "b.jpg")]}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate)
+    assert client["url"] == caption.strip()
+    assert is_persisted_output(message.content)
+    assert not _signed_web_image_url_map([message])
+
+
+def test_search_preview_keeps_valid_image_source_without_repeating_it_as_evidence(tmp_path):
+    from box_agent.core import _signed_web_image_url_map
+
+    url = "https://p26-volcsearch-sign.byteimg.com/a.jpg?x-expires=9&x-signature=abc"
+    row = {"Title": "Photo", "Snippet": [url, "Orion launch."]}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate=True)
+    ref, = json.loads(message.content)["refs"]
+    assert ref["url"] == client["url"] == url
+    assert ref["reference_tag"] == client["reference_tag"]
+    assert ref["passage"] == "Orion launch."
+    assert _signed_web_image_url_map([message]) == {url.split("?")[0]: url}
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_search_preview_rejects_invalid_signed_images_before_budgeting(tmp_path, immediate):
+    from box_agent.core import _SignedWebImageUrlStreamRewriter, _signed_web_image_url_map
+
+    base = "https://p26-volcsearch-sign.byteimg.com/train.jpg"
+    valid = base + "?x-expires=9&x-signature=a%2Fb"
+    invalid = [
+        valid.replace(".com/", ".com:70000/") + "a" * 1_500,
+        valid.replace("https://", "https://demo@"),
+        base + "?x-expires=9&not-x-signature=abc",
+        base + "?q=x-expires=9&x-signature=abc",
+        base + "?x-signature=abc&x-expires=",
+        base + "?x-expires=9&x-signature=",
+    ]
+    row = {"Url": "https://example.org/report", "Images": [valid, *invalid], "Snippet": "Orion launched."}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate)
+    assert client["images"] == row["Images"]
+    assert len(message.content) <= 1_000
+    ref, = json.loads(message.content)["refs"]
+    assert ref["images"] == [valid]
+    assert ref["passage"] == "Orion launched."
+    repair = _SignedWebImageUrlStreamRewriter(_signed_web_image_url_map([message]))
+    assert repair.feed(base) + repair.flush() == valid
+
+
+def test_search_preview_drops_bad_image_link_but_keeps_snippet_caption(tmp_path):
+    from box_agent.core import _signed_web_image_url_map
+
+    bad = "https://p26-volcsearch-sign.byteimg.com/train.jpg?x-expires=9&x-signature="
+    caption = bad + "abc Orion launched."
+    row = {"Url": "https://example.org/report", "Snippet": [bad, caption]}
+    message, _ = _deliver_snippet_preview(tmp_path, row, immediate=True)
+    ref, = json.loads(message.content)["refs"]
+    assert "images" not in ref
+    assert ref["passage"] == caption
+    assert not _signed_web_image_url_map([message])
+
+
+def test_search_preview_rejects_invalid_signed_source_without_rebinding(tmp_path):
+    from box_agent.core import _signed_web_image_url_map
+    from box_agent.tool_result_storage import is_persisted_output
+
+    bad = "https://p26-volcsearch-sign.byteimg.com/train.jpg?x-expires=9&x-signature="
+    row = {"Title": "Train", "Images": [bad, "https://example.org/train.jpg"]}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate=False)
+    assert client["url"] == bad
+    assert is_persisted_output(message.content)
+    assert not _signed_web_image_url_map([message])
+
+
+def test_replayed_search_preview_cannot_replace_valid_signature_with_invalid_one():
+    from box_agent.core import _signed_web_image_url_map
+
+    base = "https://p26-volcsearch-sign.byteimg.com/train.jpg"
+    valid = base + "?x-expires=9&x-signature=abc"
+    payload = {"type": "web_search", "full_result_path": "saved.txt", "refs": [
+        {"url": valid, "images": [base + "?x-expires=9&not-x-signature=abc"]},
+        {"url": base + "?x-signature=abc&x-expires="},
+    ]}
+    message = Message(role="tool", name="web_search", tool_call_id="s", content=json.dumps(payload))
+    assert _signed_web_image_url_map([message]) == {base: valid}
+
+
+def test_search_preview_skips_signed_site_logos_and_preserves_original_image(tmp_path):
+    base = "https://p26-volcsearch-sign.byteimg.com/"
+    photo = base + "photo.jpg?x-expires=9&x-signature=abc"
+    logo = base + "logo.png?x-expires=9&x-signature=" + "a" * 1_500
+    row = {"Url": "https://example.org/report", "LogoUrl": logo, "metadata": {"logo_url": logo},
+           "Image": {"thumbnail": "https://example.org/thumb.jpg", "Url": photo}, "Snippet": "Orion photo."}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate=False)
+    preview = json.loads(message.content)
+    assert preview["refs"][0]["images"] == [*client["images"], photo]
+    assert logo not in message.content
+    assert logo in Path(preview["full_result_path"]).read_text(encoding="utf-8")
+
+
+def test_preview_stream_repair_uses_image_fields_not_ranked_passages(tmp_path):
+    from box_agent.core import _signed_web_image_url_map
+
+    url = "https://p26-volcsearch-sign.byteimg.com/a.jpg?x-expires=9&x-signature=first"
+    other = url.replace("first", "second")
+    text = json.dumps({"results": [{
+        "Title": url, "Url": url, "Images": [url, other], "Snippet": "Photo. " * 500,
+    }, {
+        "Url": "https://example.org", "Snippet": "Background. " + url.replace("a.jpg", "b.jpg") + " caption. " + "x" * 3000,
+    }]})
+    messages = []
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="img", tool_name="web_search", arguments={"query": "caption"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="s",
+    ))
+    refs = {ref["url"]: ref for ref in json.loads(messages[0].content)["refs"]}
+    photo, page = refs[url], refs["https://example.org"]
+    assert photo["url"] == url and photo["images"] == [other] and "title" not in photo
+    assert "caption." in page["passage"] and "images" not in page
+    assert _signed_web_image_url_map(messages) == {url.split("?")[0]: other}

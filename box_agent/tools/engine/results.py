@@ -35,12 +35,14 @@ from ..file_result_adapter import (
     _repeatable_framework_error,
     _tool_message_content_for_model,
 )
+from ..web_search_preview import SearchDelivery
 from ..web_search_runtime import (
     _bind_web_search_citations,
     _compact_web_search_model_content,
     _dedupe_web_search_content,
     _extract_web_search_payload,
     _log_web_search_model_results,
+    _normalize_web_search_query,
     _normalize_web_search_refs,
 )
 from .execution import _permission_event_kwargs
@@ -258,8 +260,17 @@ def process_tool_result(
         tool_result_budget_exempt=None if result.success else False,
     )
     original_model_content = model_content
+    search_context = None
     try:
-        tool_message = pipeline_input.result_storage.process_message(
+        process_message = pipeline_input.result_storage.process_message
+        # Keep the existing call signature for plugins and storage overrides.
+        options = {}
+        if (pipeline_input.tool_name == "web_search"
+                and getattr(process_message, "__func__", None) is ToolResultStorage.process_message):
+            search_context = SearchDelivery(_normalize_web_search_query(pipeline_input.arguments))
+            process_message = pipeline_input.result_storage.process_message_with_context
+            options["search_context"] = search_context
+        tool_message = process_message(
             tool_message,
             tool=pipeline_input.tool,
             session_id=pipeline_input.session_id,
@@ -271,6 +282,7 @@ def process_tool_result(
                 or (result.success and not hook_text_modified and result.model_context is not None
                     and model_content == result.model_context)
             ),
+            **options,
         )
     except Exception as exc:
         # Only output presentation/storage is best-effort. The durable result
@@ -333,10 +345,15 @@ def process_tool_result(
             policy_decision=None, tool_id=None, server_name=None,
         )
     visible_content, visible_error, model_content = delivery.content, delivery.error, delivery.model_content
+    # Older storage plugins return only the four original delivery fields.
+    raw_path_only = getattr(delivery, "raw_path_only", False)
+    if (search_context is not None and search_context.preview is not None
+            and raw_path_only and delivery.raw_output is not None):
+        model_content = search_context.with_raw_path(delivery.raw_output["_persisted_output"]["path"])
     if model_content != tool_message.content:
         # A raw JSON path alone leaves the existing rewrite policy unchanged.
         updates: dict[str, Any] = {"content": model_content}
-        if not delivery.raw_path_only:
+        if not raw_path_only:
             updates["tool_result_budget_exempt"] = True
         tool_message = tool_message.model_copy(update=updates)
     result_event = ToolCallResult(

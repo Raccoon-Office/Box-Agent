@@ -308,6 +308,42 @@ _WEB_SEARCH_PASSAGE_KEYS: Final[tuple[str, ...]] = ("Summary", "summary", "Snipp
 _WEB_SEARCH_MODEL_PAGE_BODY_CHARS: Final[int] = 300
 
 
+_OMITTED_TAIL = re.compile(r"…\[(?:\+\d+ chars omitted|excerpt)\]$")
+_DUPLICATE_SNIPPET = "[same as summary]"
+_CLOSING_QUOTES = "”’」』\"'"
+_SINGLE_LINE_BREAK = r"[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*"
+_ABBREVIATION = r"(?ai:\b(?:inc|corp|co|ltd|mr|mrs|ms|dr|prof|jr|sr|vs|etc|et[^\S\r\n]+al|[a-z])\.)"
+# Keep closing quotes on the preceding sentence. A single line break can
+# separate a negation from its verb, so only a blank line ends a paragraph.
+_SENTENCE_BOUNDARY = re.compile(
+    # Keep known abbreviations and initials with their continuation on either
+    # side of a soft wrap. Only apply the lowercase heuristic across a wrap.
+    rf"(?P<abbreviation_wrap>{_ABBREVIATION}[{_CLOSING_QUOTES}]*"
+    rf"(?:[^\S\r\n]+|{_SINGLE_LINE_BREAK})(?=\S)"
+    rf"|\.[{_CLOSING_QUOTES}]*{_SINGLE_LINE_BREAK}(?=[a-z]))"
+    rf"|(?<=[。！？])[{_CLOSING_QUOTES}]*|(?<=[.!?])[{_CLOSING_QUOTES}]*\s+"
+    r"|(?:\n|\r(?!\n))[^\S\r\n]*[\r\n]"
+)
+_EXCERPT_NOTICE = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
+_PASSAGE_NOTICE = "Search passages are partial. Verify figures, dates and quotations in the original. "
+_SAVED_PREFIX = "The complete result, with every page body, is saved at "
+_SAVED_SUFFIX = (
+    ". Before relying on a figure, date or quotation that is not visible here, read the "
+    "fields you need from that file (search it or read a bounded range; do not print "
+    "the whole file), or read the result URL with a page-read tool such as web_extract."
+)
+
+
+def _search_excerpt_path(payload: Any) -> Path | None:
+    """Recover the upstream file from the same notice on first send and replay."""
+    notice = payload.get("ExcerptNotice") if isinstance(payload, dict) else None
+    if isinstance(notice, str) and notice.endswith(_SAVED_SUFFIX):
+        for prefix in (_EXCERPT_NOTICE + _SAVED_PREFIX, _PASSAGE_NOTICE + _SAVED_PREFIX):
+            if notice.startswith(prefix):
+                return Path(notice[len(prefix):-len(_SAVED_SUFFIX)])
+    return None
+
+
 def _compact_web_search_model_content(
     model_content: str,
     save_full: Callable[[str], Path | None] | None = None,
@@ -340,14 +376,19 @@ def _compact_web_search_model_content(
         for key in _WEB_SEARCH_PAGE_BODY_KEYS if has_passage else ():
             value = updated.get(key)
             if isinstance(value, str) and len(value) > limit:
-                updated[key] = value[:limit].rstrip() + f"…[+{len(value) - limit} chars omitted]"
+                prefix = value[:limit].rstrip()
+                # Preserve a real separator at the cut without treating the
+                # omission marker itself as a sentence boundary.
+                if prefix.rstrip(_CLOSING_QUOTES).endswith((".", "!", "?")) and value[len(prefix)].isspace():
+                    prefix += " "
+                updated[key] = prefix + f"…[+{len(value) - limit} chars omitted]"
                 trimmed = True
         if passage_chars and save_full:
             for key in _WEB_SEARCH_PASSAGE_KEYS:
                 passage = updated.get(key)
                 if (isinstance(passage, str) and passage_chars < _WEB_SEARCH_MODEL_PAGE_BODY_CHARS
                         and key.lower() == "snippet" and passage and passage in (item.get("Summary"), item.get("summary"))):
-                    updated[key] = "[same as summary]"
+                    updated[key] = _DUPLICATE_SNIPPET
                     excerpts = trimmed = True
                 elif isinstance(passage, str) and len(passage) > passage_chars:
                     updated[key] = passage[:passage_chars] + "…[excerpt]"
@@ -370,16 +411,9 @@ def _compact_web_search_model_content(
             # Without the saved copy the omitted text could be lost to the model
             # when no page-read tool works, so keep the result whole.
             return model_content
-    notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
-    if excerpts:
-        notice = "Search passages are partial. Verify figures, dates and quotations in the original. "
+    notice = _PASSAGE_NOTICE if excerpts else _EXCERPT_NOTICE
     if full_path is not None:
-        notice += (
-            f"The complete result, with every page body, is saved at {full_path}. "
-            "Before relying on a figure, date or quotation that is not visible here, read the "
-            "fields you need from that file (search it or read a bounded range; do not print "
-            "the whole file), or read the result URL with a page-read tool such as web_extract."
-        )
+        notice += f"{_SAVED_PREFIX}{full_path}{_SAVED_SUFFIX}"
     else:
         notice += (
             "Read the result URL with a page-read tool such as web_extract before relying on "

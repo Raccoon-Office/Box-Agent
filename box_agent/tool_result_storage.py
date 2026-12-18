@@ -5,6 +5,7 @@ from __future__ import annotations
 import filecmp
 import hashlib
 import json
+import logging
 import math
 import re
 from contextlib import suppress
@@ -15,9 +16,12 @@ from uuid import uuid4
 
 from .schema import Message
 from .tools.base import Tool
-from .tools.output_capture import OUTPUT_REPLY_BYTES, bound_output_text
+from .tools.output_capture import OUTPUT_REPLY_BYTES, RAW_OUTPUT_NOTICE, bound_output_text
+from .tools.web_search_preview import SearchDelivery, SearchPreview
+from .tools.web_search_runtime import _normalize_web_search_query
 
 
+_log = logging.getLogger(__name__)
 DEFAULT_MAX_RESULT_SIZE_CHARS = 20_000
 DEFAULT_TOOL_RESULTS_BUDGET_CHARS = 50_000
 PREVIEW_SIZE_CHARS = 2_000
@@ -518,7 +522,7 @@ class ToolResultStorage:
                     stream.write(chunk)
             reference = {"path": str(path), "format": "json", "file_complete": True, "output_truncated": True}
             notice = (
-                f"Structured output externalized. Full JSON saved to: {path}\n"
+                f"{RAW_OUTPUT_NOTICE}{path}\n"
                 "Inline metadata is incomplete. Inspect selected fields or bounded ranges; do not print the whole file."
             )
         except Exception as exc:
@@ -562,6 +566,22 @@ class ToolResultStorage:
         session_id: str = "",
         persistence_content: str | list[dict[str, Any]] | None = None,
         content_already_processed: bool = False,
+    ) -> Message:
+        """Keep the store port independent of tool-specific call arguments."""
+        return self.process_message_with_context(
+            message, tool=tool, session_id=session_id, persistence_content=persistence_content,
+            content_already_processed=content_already_processed, search_context=None,
+        )
+
+    def process_message_with_context(
+        self,
+        message: Message,
+        *,
+        tool: Tool | None,
+        session_id: str,
+        persistence_content: str | list[dict[str, Any]] | None,
+        content_already_processed: bool,
+        search_context: SearchDelivery | None,
     ) -> Message:
         """Apply empty-result and immediate per-tool persistence policy.
 
@@ -617,6 +637,21 @@ class ToolResultStorage:
         if _content_size(model_content) <= threshold:
             return message
 
+        if message.name == "web_search" and isinstance(model_content, str):
+            search = SearchPreview.parse(model_content, search_context.query if search_context else "")
+            if search is not None:
+                saved = self._save_search(message, session_id, search)
+                if saved is None:
+                    return message
+                limit = min(threshold, search.minimum_chars(saved) + PREVIEW_SIZE_CHARS, len(model_content) - 1)
+                if search_context is not None:
+                    search_context.preview = search
+                    search_context.path = saved
+                    search_context.limit = limit
+                return message.model_copy(update={
+                    "content": search.render(saved, limit), "tool_result_budget_exempt": True,
+                })
+
         persisted = self._persist_content(
             model_content,
             message.tool_call_id,
@@ -630,6 +665,45 @@ class ToolResultStorage:
             return message
         replacement = build_persisted_output(persisted)
         return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": not require_budget})
+
+    def _result_path(self, session_id: str, tool_use_id: str, is_json: bool = False) -> Path:
+        session = _safe_path_segment(session_id or self._default_session_id, "local")
+        identifier = _safe_path_segment(tool_use_id, "tool-result")
+        suffix = ".json" if is_json else ".txt"
+        return self.root_dir / session / "tool-results" / (identifier + suffix)
+
+    def _search_path(self, message: Message, session_id: str, search: SearchPreview) -> Path | None:
+        call_id = message.tool_call_id or "tool-result"
+        path = self._result_path(session_id, call_id)
+        full = search.full_path
+        if full is None:
+            return path
+        # Only reuse the full-result writer's in-session paths, including its
+        # collision fallbacks. Never publish an excerpt as the missing original.
+        stem = re.escape(_safe_path_segment(f"{call_id}-full", "tool-result"))
+        if full.parent != path.parent or not re.fullmatch(
+            rf"(?:{stem}(?:-[0-9a-f]{{12}})?|\.[0-9a-f]{{32}})\.json", full.name,
+        ):
+            return None
+        try:
+            return full if not full.is_symlink() and full.is_file() else None
+        except OSError:
+            return None
+
+    def _save_search(self, message: Message, session_id: str, search: SearchPreview) -> Path | None:
+        assert isinstance(message.content, str) and message.tool_call_id
+        path = self._search_path(message, session_id, search)
+        if path is None:
+            return None
+        if search.minimum_chars(path) >= len(message.content):
+            return None
+        if search.full_path is not None:
+            return path
+        try:
+            saved = _save_result_text(path, message.content)
+        except OSError:
+            return None
+        return saved if search.minimum_chars(saved) < len(message.content) else None
 
     def enforce_fresh_budget(
         self,
@@ -661,6 +735,27 @@ class ToolResultStorage:
             if size and not message.tool_result_budget_exempt:
                 candidates.append((size, index, message))
 
+        searches: dict[int, tuple[SearchPreview, int]] = {}
+        reducible = 0
+        if original_chars > self.aggregate_budget:
+            # Match each result to its own call, even when parallel calls finish
+            # out of order or a user injection follows the batch.
+            calls = (messages[last_assistant].tool_calls or []) if last_assistant >= 0 else []
+            queries = {
+                call.id: _normalize_web_search_query(call.function.arguments)
+                for call in calls if call.function.name == "web_search"
+            }
+            for size, index, message in candidates:
+                if message.name != "web_search" or not isinstance(message.content, str):
+                    continue
+                query = queries.get(message.tool_call_id or "", "")
+                search = SearchPreview.parse(message.content, query)
+                if search is not None:
+                    path = self._search_path(message, session_id, search)
+                    capacity = max(0, size - search.minimum_chars(path)) if path is not None else 0
+                    searches[index] = search, capacity
+                    reducible += capacity
+
         remaining_chars = original_chars
         edits: dict[int, dict[str, Any]] = {}
         for size, index, message in sorted(candidates, key=lambda item: -item[0]):
@@ -668,13 +763,27 @@ class ToolResultStorage:
                 break
             required_reduction = remaining_chars - self.aggregate_budget
             target_replacement_size = max(1, size - required_reduction)
-            proposal = self._budget_replacement(
-                message, target_replacement_size, session_id=session_id,
-                pinned_field=getattr(tools.get(message.name or ""), "preview_pinned_field", None),
-            )
-            if proposal is None:
-                continue
-            replacement, path = proposal
+            if index in searches:
+                search, capacity = searches[index]
+                # Reserve all source records. Share the required reduction in
+                # proportion to removable text and reallocate after each edit.
+                if not capacity:
+                    continue
+                reduction = (required_reduction * capacity + reducible - 1) // reducible
+                target_replacement_size = size - reduction
+                reducible -= capacity
+                path = self._save_search(message, session_id, search)
+                if path is None:
+                    continue
+                replacement = search.render(path, target_replacement_size)
+            else:
+                proposal = self._budget_replacement(
+                    message, target_replacement_size, session_id=session_id,
+                    pinned_field=getattr(tools.get(message.name or ""), "preview_pinned_field", None),
+                )
+                if proposal is None:
+                    continue
+                replacement, path = proposal
             replacement_size = len(replacement)
             if replacement_size >= size:
                 continue
@@ -682,8 +791,31 @@ class ToolResultStorage:
             remaining_chars += replacement_size - size
             edits[index] = {"reason": "tool_result_budget", "originalChars": size}
             if path is not None:
-                edits[index]["persistedPath"] = path
+                edits[index]["persistedPath"] = str(path)
 
+        # A later write can fail or require a longer path. Reclaim space from
+        # this pass's drafts only, before any edits reach the Session Log.
+        if remaining_chars > self.aggregate_budget and searches:
+            for index, edit in edits.items():
+                if index not in searches:
+                    continue
+                search, _ = searches[index]
+                path = Path(edit["persistedPath"])
+                draft = messages[index]
+                size = len(draft.content)
+                if size <= search.minimum_chars(path):
+                    continue
+                replacement = search.render(path, size - (remaining_chars - self.aggregate_budget))
+                messages[index] = draft.model_copy(update={"content": replacement})
+                remaining_chars += len(replacement) - size
+                if remaining_chars <= self.aggregate_budget:
+                    break
+
+        if remaining_chars > self.aggregate_budget and searches:
+            _log.info(
+                "Search batch exceeds budget after preserving sources and protected or unsaved results "
+                "(remaining=%d, budget=%d)", remaining_chars, self.aggregate_budget,
+            )
         return ToolResultBudgetOutcome(
             fresh_count=len(candidates),
             persisted_count=len(edits),
@@ -753,12 +885,7 @@ class ToolResultStorage:
         if serialized is None:
             return None
         content_text, is_json = serialized
-        effective_session_id = session_id or self._default_session_id
-        session = _safe_path_segment(effective_session_id, "local")
-        identifier = _safe_path_segment(tool_use_id, "tool-result")
-        path = self.root_dir / session / "tool-results" / (
-            f"{identifier}.json" if is_json else f"{identifier}.txt"
-        )
+        path = self._result_path(session_id, tool_use_id, is_json)
 
         try:
             path = _save_result_text(path, content_text)

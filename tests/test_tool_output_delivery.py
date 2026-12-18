@@ -282,6 +282,34 @@ def test_search_summary_keeps_post_citation_eligibility_with_or_without_raw_path
     assert not message.tool_result_budget_exempt
 
 
+@pytest.mark.parametrize("tool_name", ["execute_code", "web_search"])
+def test_legacy_delivery_commits_and_protects_rewritten_model_text(tmp_path, tool_name):
+    class LegacyStore(ToolResultStorage):
+        def prepare_delivery(self, **kwargs):
+            if tool_name == "web_search":
+                assert "full_result_path" in json.loads(kwargs["model_content"])
+            return SimpleNamespace(
+                content=kwargs["content"], error=kwargs["error"], raw_output=kwargs["raw_output"],
+                model_content="Legacy projection",
+            )
+
+    text = "ordinary result"
+    if tool_name == "web_search":
+        text = json.dumps({"results": [{"Url": "https://example.org", "Snippet": "Fact. " * 1000}]})
+    result = ToolResult(success=True, content=text, raw_output={"status": "ok"})
+    store = LegacyStore(tmp_path, default_result_limit=1000, aggregate_budget=5)
+    pipeline = replace(_pipeline(tmp_path, result), result_storage=store, tool_name=tool_name)
+    outcome = process_tool_result(pipeline)
+
+    message, = pipeline.messages
+    assert message.content == outcome.model_content == "Legacy projection"
+    assert message.tool_result_budget_exempt
+    assert outcome.events[0].success and outcome.events[0].raw_output == result.raw_output
+    budget = store.enforce_fresh_budget(pipeline.messages, tools={}, session_id=pipeline.session_id)
+    assert budget.original_chars == budget.remaining_chars == len(message.content)
+    assert not budget.edits
+
+
 def test_raw_path_does_not_reopen_text_bounded_during_delivery(tmp_path):
     text = "x" * (MAX_INLINE_OUTPUT_BYTES + 1)
     result = ToolResult(success=True, content=text, raw_output={"body": "y" * 70_000})
