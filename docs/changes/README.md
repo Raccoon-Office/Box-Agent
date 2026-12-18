@@ -150,6 +150,17 @@ Linux are unchanged. Rollback is a runtime revert. See the
   desktop validation, and real provider acceptance remain separate release
   checks; earlier runtime evidence cannot certify the main-synchronized Head.
 
+## Optional analytics for Skill learning
+
+- [Analytics](../../box_agent/plugins/analytics/README.md) requires an explicit
+  opt-in and a project key from the host environment. Learning reports the
+  source session ID once per job after saving an active Skill experience.
+  Recovery skips turns without a matching project marker. No migration is needed.
+- Delivery can drop events on overflow, failure or exit. Disable
+  `plugins.analytics.enabled` and restart to stop reporting. Check
+  `tests/test_analytics_plugin.py` and `tests/test_self_evolve_analytics.py`
+  for payload, recovery, blocked network and shutdown coverage.
+
 ## Desktop-managed builtin Skill sources (PR #269)
 
 - [PR #269](https://github.com/Raccoon-Office/Box-Agent/pull/269) adds

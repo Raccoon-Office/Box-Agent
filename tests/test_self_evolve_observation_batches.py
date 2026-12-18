@@ -70,6 +70,30 @@ def seed(memory, row, obs):
                    [{"record": obs, "expected_revision": 0, "reason": "prior QA"}], store)
 
 
+@pytest.mark.parametrize("case", ["retired", "unassigned", "unchanged"])
+async def test_only_active_skill_changes_notify_learning(memory, case):
+    records, store = memory
+    old = fact("old")
+    seed(memory, old, observation("prior", [old]))
+
+    async def respond(payload):
+        if case == "retired":
+            return []
+        if case == "unchanged":
+            return [{**payload["related_observations"][0], "fact_refs": []}]
+        return [new_row("suggestion", ["F1"])]
+
+    provider = Provider(respond, retired={"O1": None} if case == "retired" else None)
+    model = UtilityModel(provider, SelfEvolveConfig())
+    events = []
+    fresh = fact("fresh", None if case == "unassigned" else "sheets")
+    refs = await ObservationConsolidator(records, model, store).process(
+        store.job("qa"), [fresh], on_learned=lambda: events.append(1),
+    )
+    assert bool(refs) == (case != "unchanged")
+    assert not events
+
+
 async def test_skill_batches_overlap_and_later_batches_see_earlier_decisions(memory):
     ready = {name: asyncio.Event() for name in ("sheets", "slides")}
 

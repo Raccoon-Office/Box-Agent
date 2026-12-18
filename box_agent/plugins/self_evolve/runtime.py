@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from functools import partial
 import logging
 import sqlite3
 from pathlib import Path
@@ -31,7 +32,8 @@ _DISABLED = SelfEvolveConfig()
 
 
 class ExperienceRuntime:
-    def __init__(self, context, *, resources=None, manager=None, conditions=None, project_id=None):
+    def __init__(self, context, *, resources=None, manager=None, conditions=None, project_id=None, tracker=None):
+        self.tracker = tracker
         self.context, self.resources = context, resources
         self.config = SelfEvolveConfig.for_session(context)
         header = getattr(context.host.session_log, "header", {})
@@ -298,6 +300,7 @@ class LearningQueue:
     def __init__(self, runtime: ExperienceRuntime, model=None):
         self.store, self.records = runtime.store, runtime.records
         self.reader, self.documents = runtime.reader, runtime.documents
+        self.tracker = runtime.tracker
         # Use the native catalog, never the session's settings-bound UserSkillLoader.
         self.source_loader = runtime.source_loader
         self.model = model
@@ -373,8 +376,15 @@ class LearningQueue:
             turn = await run_session_io(self.reader.read_job, job["locator"])
             windows, unknown = error_windows(turn)
             progress["error_windows"] = {}
+            # A worker may recover a different session's queued turn. Only the
+            # original opt-in and the same project may authorize reporting it.
+            on_learned = None
+            if self.tracker is not None and turn.job.get("analytics_route") == self.tracker.route:
+                on_learned = partial(self.tracker.track, "skill_experience_learned",
+                                     session_id=turn.job["session_id"])
+
             results = await ObservationConsolidator(self.records, self.model, self.store).process(
-                job, [], windows=windows, extract=self._extract_group, publish=self.publish,
+                job, [], windows=windows, extract=self._extract_group, publish=self.publish, on_learned=on_learned,
             )
             summary = {"fact_ids": [fid for w in progress["error_windows"].values() for fid in w["fact_ids"]],
                        "observations_saved": len(results), "error_windows": progress["error_windows"],

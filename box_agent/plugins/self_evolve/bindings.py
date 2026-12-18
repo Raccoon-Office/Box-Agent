@@ -138,6 +138,8 @@ class ExperienceBindings:
                 turn = log.next_turn_number()
                 owner = {"turn": turn, "scope": self.runtime.scope.__dict__, "external_qa": True,
                          "backend": "local-json", "learning_route": route, "conditions": self.runtime.conditions}
+                if self.runtime.tracker is not None:
+                    owner["analytics_route"] = self.runtime.tracker.route
                 if defer:
                     self.runtime.prompt_turn = self.runtime.prompt_turn or turn
                     owner["prompt_turn"] = self.runtime.prompt_turn

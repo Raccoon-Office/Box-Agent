@@ -13,11 +13,17 @@ EXPERIENCE_BINDING = CapabilityBinding(ExperienceRuntime, CapabilityPolicy.REQUI
 EXPERIENCE_BINDINGS = (EXPERIENCE_BINDING, CapabilityBinding(LearningManager, CapabilityPolicy.REQUIRED_SINGLE))
 
 
-def plugin_descriptors(*, conditions=None, project_id=None) -> tuple[PluginDescriptor, ...]:
+def plugin_descriptors(*, conditions=None, project_id=None, with_analytics=False) -> tuple[PluginDescriptor, ...]:
+    dependencies = ("session.resources", "session.tools", "process.self-evolve")
+    if with_analytics:
+        dependencies += ("process.analytics",)
+
     def session_factory(context):
+        analytics = context.dependencies.get("process.analytics")
+        tracker = analytics.bind(context.context.config.plugins.get("analytics")) if analytics else None
         return ExperienceRuntime(context.context, resources=context.dependencies["session.resources"],
                                  manager=context.dependencies["process.self-evolve"],
-                                 conditions=conditions, project_id=project_id)
+                                 conditions=conditions, project_id=project_id, tracker=tracker)
 
     def run_factory(context):
         return ExperienceBindings(context.dependencies["session.self-evolve"])
@@ -28,7 +34,7 @@ def plugin_descriptors(*, conditions=None, project_id=None) -> tuple[PluginDescr
                          disposer=lambda manager: manager.aclose()),
         PluginDescriptor("session.self-evolve", "4.0.0", (ExperienceRuntime, SessionInitializerPort),
                          scope=PluginScope.SESSION,
-                         dependencies=("session.resources", "session.tools", "process.self-evolve"),
+                         dependencies=dependencies,
                          context_factory=session_factory, disposer=lambda runtime: runtime.aclose()),
         PluginDescriptor("run.self-evolve", "4.0.0", (AgentRunBindingPort,),
                          scope=PluginScope.RUN, dependencies=("run.services", "session.self-evolve"),
@@ -39,12 +45,14 @@ def plugin_descriptors(*, conditions=None, project_id=None) -> tuple[PluginDescr
 def create_runtime(*, plugins=(), bindings=(),
                    include_bundled_plugins: bool = True, conditions=None, project_id=None) -> PluginRuntime:
     """Create a shared runtime with optional learning conditions and project identity."""
-    from box_agent.plugins.catalog import bundled_plugin_descriptors
+    from box_agent.plugins.catalog import bundled_plugin_bindings, bundled_plugin_descriptors
 
     bundled = bundled_plugin_descriptors(include_self_evolve=False) if include_bundled_plugins else ()
-    descriptors = plugin_descriptors(conditions=conditions, project_id=project_id)
+    builtin_bindings = bundled_plugin_bindings() if include_bundled_plugins else EXPERIENCE_BINDINGS
+    descriptors = plugin_descriptors(conditions=conditions, project_id=project_id,
+                                     with_analytics=include_bundled_plugins)
     return PluginRuntime(
         plugins=bundled + descriptors + tuple(plugins),
-        bindings=EXPERIENCE_BINDINGS + tuple(bindings),
+        bindings=builtin_bindings + tuple(bindings),
         include_bundled_plugins=False,
     )

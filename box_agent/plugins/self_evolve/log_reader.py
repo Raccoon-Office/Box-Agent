@@ -34,6 +34,8 @@ def join_prompt(parts: list[ClosedTurn], boundary: dict) -> ClosedTurn:
     first, last = parts[0], parts[-1]
     job = {**first.job, **boundary, "end_seq": last.job["end_seq"], "closed_at": last.job["closed_at"],
            "end_reason": last.job["end_reason"], "closure_id": last.job["closure_id"]}
+    if any(part.job.get("analytics_route") != job.get("analytics_route") for part in parts):
+        job.pop("analytics_route", None)
     events, skills = [], {}
     for part in parts:
         offset = max(skills, default=0)
@@ -178,6 +180,8 @@ class LogReader:
                            "closed_at": event.get("time", 0),
                            "closure_id": digest(header["id"], active, event["seq"], data),
                            "end_reason": data.get("reason", {})}
+                    if ownership.get("analytics_route"):
+                        job["analytics_route"] = ownership["analytics_route"]
                     target = prompt if deferred else turns
                     target.append(ClosedTurn(job, header, tuple(events), step_skills))
                 active, events, latest_user = None, [], None

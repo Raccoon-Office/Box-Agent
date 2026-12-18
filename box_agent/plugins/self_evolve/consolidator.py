@@ -153,7 +153,7 @@ class ObservationConsolidator:
                 changes.extend(operations)
         return changes
 
-    async def process(self, job, facts, *, windows=(), extract=None, publish=None) -> list[dict]:
+    async def process(self, job, facts, *, windows=(), extract=None, publish=None, on_learned=None) -> list[dict]:
         """A Skill publishes its own result once, even if another Skill fails."""
         groups, rows = {}, {}
         for window in windows:
@@ -169,6 +169,7 @@ class ObservationConsolidator:
         slots = asyncio.Semaphore(MAX_CONCURRENT_SKILLS)
 
         async def learn(name, pending):
+            nonlocal on_learned
             async with slots:
                 group = rows.get(name, [])
                 if pending:
@@ -177,8 +178,16 @@ class ObservationConsolidator:
                     return
                 changes = await self._prepare(name, group)
                 applied = await run_session_io(self.records.commit, name, group, changes, self.store)
-                results = {op["record"]["observation_id"]: op["expected_revision"] + 1 for op in applied}
-                refs.extend({"observation_id": oid, "revision": revision} for oid, revision in results.items())
+                results = {op["record"]["observation_id"]: op for op in applied}
+                refs.extend({"observation_id": oid, "revision": op["expected_revision"] + 1}
+                            for oid, op in results.items())
+                # Report at most once per job, even if a sibling later fails.
+                if on_learned and name and any(op["record"]["status"] == "active" for op in results.values()):
+                    notify, on_learned = on_learned, None
+                    try:
+                        notify()
+                    except Exception:
+                        pass  # Optional telemetry must never suppress publication.
                 if publish and name and applied:
                     await publish({name})
 
