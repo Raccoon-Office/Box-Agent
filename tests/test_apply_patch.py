@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import os
 import threading
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -517,9 +518,9 @@ async def test_checkpoints_and_delivery_review_cover_both_outputs(tool, tmp_path
         assert budget.deliverable_verified_since_write[str(tmp_path / name)] is False
 
 
-async def test_revalidate_symlink_after_waiting_for_lock(tool, tmp_path, monkeypatch):
+@pytest.fixture
+def waiting_for_lock(monkeypatch):
     waiting = asyncio.Event()
-    from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def wait_for_destination(path):
@@ -528,10 +529,35 @@ async def test_revalidate_symlink_after_waiting_for_lock(tool, tmp_path, monkeyp
             yield
 
     monkeypatch.setattr(patch_module, "destination_lock", wait_for_destination)
+    return waiting
+
+
+@pytest.mark.parametrize("current", ["old", "changed"])
+async def test_batch_uses_current_file_identities_after_lock_wait(tool, tmp_path, waiting_for_lock, current):
+    first, second = tmp_path / "a.txt", tmp_path / "b.txt"
+    replacement = tmp_path / "replacement"
+    replacement.write_text(current + "\n")
+    async with destination_lock(first), destination_lock(second):
+        task = asyncio.create_task(tool.invoke(batch("b.txt", "a.txt")))
+        await asyncio.wait_for(waiting_for_lock.wait(), timeout=2)
+        # Give B the former identity of A without relying on filesystem inode reuse.
+        first.replace(second)
+        replacement.replace(first)
+    result = await asyncio.wait_for(task, timeout=3)
+    if current == "old":
+        assert result.success, result.error
+        assert first.read_text() == second.read_text() == "new\n"
+    else:
+        assert not result.success and result.raw_output["code"] == "NO_MATCH"
+        assert first.read_text() == "changed\n"
+        assert second.read_text() == "old\n"
+
+
+async def test_revalidate_symlink_after_waiting_for_lock(tool, tmp_path, waiting_for_lock):
     path = tmp_path / "a.txt"
     async with destination_lock(path):
         task = asyncio.create_task(tool.invoke(batch("a.txt")))
-        await asyncio.wait_for(waiting.wait(), timeout=2)
+        await asyncio.wait_for(waiting_for_lock.wait(), timeout=2)
         path.rename(tmp_path / "original")
         path.symlink_to(tmp_path / "b.txt")
     result = await asyncio.wait_for(task, timeout=3)

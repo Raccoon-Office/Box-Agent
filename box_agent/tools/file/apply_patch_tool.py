@@ -65,9 +65,15 @@ def _stale(path: Path) -> PatchError:
 
 def _prepare(
     path: Path, hunks: list[Hunk], source_version: tuple[int, int, str] | None, remaining_bytes: int,
+    seen_files: set[tuple[int, int]],
 ) -> _Update:
     check_tool_cancellation()
     info = _check_path(path)
+    # Only compare identities under the batch locks. A replacement can recycle an inode while we wait.
+    identity = (info.st_dev, info.st_ino)
+    if identity in seen_files:
+        raise PatchError("DUPLICATE_TARGET", "Two paths reference the same file.")
+    seen_files.add(identity)
     if info.st_size > remaining_bytes:
         raise PatchError("PATCH_TOO_LARGE", "Split the batch into at most 32 MiB of input.")
     if info.st_size > MAX_WRITE_FILE_BYTES:
@@ -308,15 +314,11 @@ class ApplyPatchTool(Tool):
 
             async with AsyncExitStack() as locks:
                 # Every direct path has one lock key. Use the same order across calls.
-                identities = set()
                 for path in sorted(targets, key=str):
                     current = str(path)
-                    info = await run_session_io(_check_path, path)
-                    identity = (info.st_dev, info.st_ino)
-                    if identity in identities:
-                        raise PatchError("DUPLICATE_TARGET", "Two paths reference the same file.")
-                    identities.add(identity)
+                    await run_session_io(_check_path, path)
                     await asyncio.wait_for(locks.enter_async_context(destination_lock(path)), timeout=30)
+                seen_files: set[tuple[int, int]] = set()
                 updates: list[_Update] = []
                 remaining_bytes = MAX_BATCH_INPUT_BYTES
                 for path, hunks in targets.items():
@@ -324,7 +326,7 @@ class ApplyPatchTool(Tool):
                     baseline = await run_session_io(attachment_baseline, self, path)
                     if denied := await run_session_io(self._denied, path, context):
                         return denied
-                    update = await run_session_io(_prepare, path, hunks, baseline, remaining_bytes)
+                    update = await run_session_io(_prepare, path, hunks, baseline, remaining_bytes, seen_files)
                     remaining_bytes -= len(update.original)
                     if update.before != update.after:
                         updates.append(update)
