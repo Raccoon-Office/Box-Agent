@@ -43,12 +43,13 @@ class DesktopMemoryTool(ExternalMemoryTool):
 
     @property
     def parameters(self) -> dict[str, Any]:
-        path = {"type": "string", "enum": ["user.md", "memory.md"]}
+        purpose = "user.md 保存用户画像和稳定偏好，memory.md 保存长期指令、项目背景和已确认的决定。"
+        path = {"type": "string", "enum": ["user.md", "memory.md"], "description": purpose}
         if self.operation == "read":
             properties = {"path": {
                 "type": "string",
                 "pattern": rf"^(?:user\.md|memory\.md|{DATE_READ_PATH_PATTERN})$",
-                "description": "user.md、memory.md 或 date-memory/YYYY-MM-DD.md（UTC 日期）",
+                "description": purpose + "也可按 UTC 日期读取 date-memory/YYYY-MM-DD.md。",
             }}
             required = ["path"]
         elif self.operation == "write":
@@ -88,10 +89,10 @@ class DesktopMemoryTool(ExternalMemoryTool):
                 # Explicit tools can use a nearly-ready Host binding, but an
                 # unavailable optional journal must never hold a model tool round.
                 await asyncio.wait((pending,), timeout=3)
-            method = {"read": self._backend.read_memory, "write": self._backend.write_core_memory,
-                      "edit": self._backend.edit_core_memory, "search": self._backend.search_memory,
-                      "managed_read": self._backend.managed_read, "experience_search": self._backend.experience_search}[self.operation]
-            data = await method(**arguments)
+            method = {"read": "read_memory", "write": "write_core_memory", "edit": "edit_core_memory",
+                      "search": "search_memory", "managed_read": "managed_read",
+                      "experience_search": "experience_search"}[self.operation]
+            data = await getattr(self._backend, method)(**arguments)
             content = model_json(data)
             return ToolResult(
                 success=True,
@@ -123,5 +124,6 @@ class DesktopMemoryTool(ExternalMemoryTool):
             return self._empty_result(type(exc).__name__)
 
 
-def create_desktop_memory_tools(backend) -> list[Tool]:
-    return [DesktopMemoryTool(backend, operation) for operation in ("read", "write", "edit", "search", "managed_read", "experience_search")]
+def create_desktop_memory_tools(backend, *, capabilities: frozenset[str] | None = None) -> list[Tool]:
+    operations = ("read", "write", "edit", "search", "managed_read", "experience_search")
+    return [DesktopMemoryTool(backend, op) for op in operations if capabilities is None or op in capabilities]

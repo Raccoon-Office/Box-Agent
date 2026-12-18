@@ -34,6 +34,8 @@ def restore_title(store: SessionLog, has_messages: bool) -> tuple[bool, SessionT
             deferred = True
             continue
         if isinstance(marker, dict):
+            if facts.get("kind") == "device_delegation" and marker.get("title"):
+                return False, SessionTitle(facts["id"], title=marker["title"])
             text = "\n".join(b["text"] for b in facts["blocks"] if b["type"] == "text")
             return False, SessionTitle(facts["id"], original_request(text, facts["context"]),
                                        marker.get("attachmentName", ""))

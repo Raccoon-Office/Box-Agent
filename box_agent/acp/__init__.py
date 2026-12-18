@@ -67,6 +67,10 @@ from acp import (
     update_tool_call,
 )
 from acp.agent.connection import AgentSideConnection
+from ..acp_content import (
+    ask_device_grant, device_permission, device_state, input_update,
+    message_chunk, permission_choice, prompt_input, prompt_stop_reason, session_state, with_turn_id,
+)
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
 from acp.schema import LoadSessionResponse, SessionInfoUpdate, UserMessageChunk
 from acp.schema import (
@@ -496,12 +500,6 @@ def _text_stream_event_like(event: Any, text: str) -> Any:
             "activity": None,
         }
     )
-
-
-def _injected_marker(text: str, injection_id: str | None = None) -> str:
-    if injection_id:
-        return f"[Injected:{injection_id}] {text}"
-    return f"[Injected] {text}"
 
 
 def _meta_bool(meta: Any, *keys: str) -> bool:
@@ -3161,7 +3159,7 @@ class BoxACPAgent:
         process_owner_id = f"acp-runtime-{uuid4().hex}"
 
         if device_enabled:
-            from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
+            from box_agent.device_delegation import DeviceDelegations, TOOL_NAMES, create_device_tools
 
         def preflight_expert_dependencies(session_log: SessionLog | None) -> str | None:
             # Check a saved device selection before retiring an existing session.
@@ -3432,12 +3430,10 @@ class BoxACPAgent:
                             )
                             break
                 state.inject_queue.request_injections = state.device_delegations.request_injections
-                state.inject_queue.model_response_receipts = state.device_delegations.response_receipts
-                state.inject_queue.on_model_commit = state.device_delegations.confirm_receipts
-                for action in TOOL_NAMES:
-                    tool = DeviceTool(
-                        state.device_delegations, action, on_demand=self._config.tools.on_demand_tool_exposure,
-                    )
+                state.device_delegations.bind_receipts(state.inject_queue)
+                for tool in create_device_tools(
+                    state.device_delegations, on_demand=self._config.tools.on_demand_tool_exposure,
+                ):
                     agent.tools[tool.name] = tool
             tools = list(agent.tools.values())
             if runtime_environment_tool is not None:
@@ -4216,7 +4212,7 @@ class BoxACPAgent:
             if broker.reserves_wake_turn_id(requested_turn_id):
                 raise RequestError(-32602, "RESERVED_DEVICE_WAKE_TURN_ID")
         requested_turn_id = requested_turn_id or new_turn_id()
-        input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
+        input_value = prompt_input(params.prompt, context, requested_turn_id)
         input_fingerprint = input_value.fingerprint()
         if provenance is not None:
             input_fingerprint = sha256(
@@ -4477,6 +4473,7 @@ class BoxACPAgent:
             dispatched = await broker.start(
                 device_id, instruction, session_id=state.device_expert_session_id,
                 expert_id=None if state.device_expert_session_id else state.device_expert_id,
+                title=None if state.device_expert_session_id else " ".join(instruction.split())[:32],
             )
             if "error" in dispatched:
                 raise RequestError(-32003, "DEVICE_EXPERT_START_FAILED", {"detail": dispatched["error"]})
@@ -4549,11 +4546,9 @@ class BoxACPAgent:
         if snapshot is None:
             return
         session_log = state.agent.session_log
-        await self._conn.ext_notification("session/device_state_update", {
-            "version": 1, "sessionId": session_id, "update": snapshot,
-            "_meta": {"turnId": snapshot["parentTurnId"], "replay": replay,
-                      "historyRevisionId": session_log.current_revision() if session_log else "initial"},
-        })
+        await self._conn.ext_notification("session/device_state_update", device_state(
+            session_id, snapshot, replay, session_log.current_revision() if session_log else "initial",
+        ))
 
     def _enable_device_approvals(self, state: SessionState) -> None:
         broker = state.device_delegations
@@ -4562,51 +4557,12 @@ class BoxACPAgent:
             broker.restore_approvals()
 
     async def _ask_device_permission(self, session_id: str, device: str, approval: dict) -> str | None:
-        from acp.schema import AllowedOutcome, PermissionOption, ToolCallUpdate
-
-        from box_agent.device_delegation import approval_options
-
-        options = [PermissionOption.model_validate(item) for item in approval_options(approval)]
-        reply = await self._conn.request_permission(
-            session_id=session_id,
-            tool_call=ToolCallUpdate(tool_call_id=f"device-approval-{approval['approvalRequestId']}",
-                                     title=f"{device} · {approval['title']}"),
-            options=options,
-            deviceApproval={key: approval[key] for key in ("approvalRequestId", "expiresAt")},
-        )
-        if isinstance(reply.outcome, AllowedOutcome):
-            if reply.outcome.option_id not in {option.option_id for option in options}:
-                raise ValueError("unrecognized delegated permission option")
-            return reply.outcome.option_id
-        return None if "options" in approval else "deny"
+        reply = await self._conn.request_permission(**device_permission(session_id, device, approval))
+        return permission_choice(reply, approval)
 
     async def _ask_device_grant(self, session_id: str, language: str, device_id: str,
                                 device_name: str, permission: str) -> bool:
-        from acp.schema import AllowedOutcome, PermissionOption, ToolCallUpdate
-
-        if permission != "execute":
-            raise ValueError("unsupported device authorization")
-        if language == "en":
-            title = f'Allow the cloud agent to view sessions and run tasks on "{device_name}"?'
-            grant, decline = "Enable for this account and continue", "Not now"
-        elif language == "ja":
-            title = f"クラウドから「{device_name}」のセッションを閲覧し、タスクを実行することを許可しますか？"
-            grant, decline = "このアカウントで有効にして続ける", "今回は許可しない"
-        else:
-            title = f"允许云端查看「{device_name}」上的会话并执行任务？"
-            grant, decline = "为此账号持续开启并继续", "这次不开启"
-        reply = await self._conn.request_permission(
-            session_id=session_id,
-            tool_call=ToolCallUpdate(
-                tool_call_id=f"device-grant-{uuid4().hex}", title=title,
-                raw_input={"action": "grant_device_permission", "deviceId": device_id, "permission": permission},
-            ),
-            options=[
-                PermissionOption(option_id="grant", kind="allow_always", name=grant),
-                PermissionOption(option_id="decline", kind="reject_once", name=decline),
-            ],
-        )
-        return isinstance(reply.outcome, AllowedOutcome) and reply.outcome.option_id == "grant"
+        return await ask_device_grant(self._conn, session_id, language, device_id, device_name, permission)
 
     def _schedule_device_wake(self, session_id: str, state: SessionState) -> None:
         broker = state.device_delegations
@@ -4678,10 +4634,9 @@ class BoxACPAgent:
         if "error" in details:
             details["stopReason"] = "error"
         try:
-            await asyncio.wait_for(notify("session/state_update", {
-                "sessionId": session_id, "_meta": {"turnId": turn},
-                "update": {"sessionUpdate": "state_update", "state": state, **details},
-            }), timeout=self._SESSION_UPDATE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(notify("session/state_update", session_state(
+                session_id, turn, state, **details,
+            )), timeout=self._SESSION_UPDATE_TIMEOUT_SECONDS)
         except Exception as exc:
             log.warn("session/state_notification_failed", session_id=session_id, error=str(exc))
 
@@ -4881,12 +4836,9 @@ class BoxACPAgent:
                         state.connector_statuses = None
         user_decision_response = _user_decision_response_from_meta(prompt_meta)
         if user_decision_response is not None:
-            user_text = (
-                "[HOST_USER_DECISION_RESPONSE]\n"
-                f"{_json.dumps(user_decision_response, ensure_ascii=False)}\n"
-                "[/HOST_USER_DECISION_RESPONSE]\n\n"
-                f"{user_text}"
-            )
+            from box_agent.acp_content import decision_message
+
+            user_text = f"{decision_message(user_decision_response)}\n\n{user_text}"
         # Host-only language guidance must not influence semantic skill routing.
         skill_selection_text = request_text if "input_context" in context else user_text
         if (
@@ -5435,6 +5387,13 @@ class BoxACPAgent:
             title_input = None
             if state.auto_title_pending:
                 prepared_input["policy"]["session_title"] = "deferred"
+                if input_kind == "device_delegation" and provided_title:
+                    from box_agent.device_delegation import valid_session_title
+
+                    if valid_session_title(provided_title):
+                        # Commit the supplied title atomically with the first delegated input.
+                        title_input = SessionTitle(turn_id, title=provided_title)
+                        prepared_input["policy"]["session_title"] = {"title": provided_title}
                 if (not self._closing and input_kind not in _DEVICE_INPUT_KINDS and not cloud_handoff
                         and not user_decision_response and not prompt_meta.get("auto_recovery")
                         and not prompt_meta.get("history_edit")):
@@ -5452,7 +5411,7 @@ class BoxACPAgent:
             if title_input:
                 state.auto_title_pending = False
                 state.session_title = title_input
-            if state.session_title and state.session_title.title is None:
+            if title_input or (state.session_title and state.session_title.title is None):
                 self._start_session_title(session_id, state, pending_llm)
 
         if not cloud_handoff and state.pending_plan_approval is not None:
@@ -5608,8 +5567,7 @@ class BoxACPAgent:
             state.turn_active = False
             state.inject_queue.end_run()
             for identifier, status in state.inject_queue.terminal_receipts():
-                update = update_agent_message(text_block(""))
-                update.field_meta = {"inputStatus": {"injectionId": identifier, "status": status}}
+                update = input_update(identifier, status)
                 try:
                     await self._send(session_id, turn_id, update)
                 except Exception:
@@ -5754,15 +5712,7 @@ class BoxACPAgent:
         )
         # Map box-agent stop reasons to ACP-valid StopReason values.
         # ACP only accepts: "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"
-        _ACP_STOP_REASON_MAP = {
-            "end_turn": "end_turn",
-            "cancelled": "cancelled",
-            "max_steps": "max_turn_requests",
-            "max_tokens": "max_tokens",
-            "waiting_for_user": "end_turn",
-            "error": "end_turn",
-        }
-        acp_stop_reason = _ACP_STOP_REASON_MAP.get(stop_reason, "end_turn")
+        acp_stop_reason = prompt_stop_reason(stop_reason)
         if stop_reason == StopReason.ERROR.value and state.last_error_category == "content_filter":
             acp_stop_reason = "refusal"
         elif (
@@ -7641,7 +7591,7 @@ class BoxACPAgent:
                                 # Credential labels and values can arrive in different deltas.
                                 # llm/output and the session trace log the assembled text.
                                 log.debug("content/stream", session_id=session_id, chars=len(event.content))
-                                update = update_agent_message(text_block(event.content))
+                                update = message_chunk(event.content)
                                 update.field_meta = {"messageDisplay": display_meta}
                                 await self._send(session_id, turn_id, update)
 
@@ -7939,8 +7889,7 @@ class BoxACPAgent:
 
                         case InjectedMessageEvent(content=text, injection_id=injection_id, user_visible=user_visible, status=status, local_reply=local_reply):
                             if status != "injected":
-                                update = update_agent_message(text_block(""))
-                                update.field_meta = {"inputStatus": {"injectionId": injection_id, "status": status}}
+                                update = input_update(injection_id, status)
                                 await self._send(session_id, turn_id, update)
                                 continue
                             diagnostic_text = None
@@ -7955,9 +7904,7 @@ class BoxACPAgent:
                             )
                             if not user_visible:
                                 continue
-                            update = update_agent_message(text_block(_injected_marker(text, injection_id)))
-                            if injection_id:
-                                update.field_meta = {"inputStatus": {"injectionId": injection_id, "status": "injected"}}
+                            update = input_update(injection_id, status, text)
                             await self._send(session_id, turn_id, update)
                             if local_reply is not None:
                                 await self._send(session_id, turn_id, update_agent_message(text_block(local_reply)))
@@ -8217,9 +8164,7 @@ class BoxACPAgent:
             wake_turn = (state.device_delegations.current_wake_turn()
                          if state.device_delegations is not None else None)
             turn_id = wake_turn or owner_turn_id
-        metadata = dict(getattr(update, "field_meta", None) or {})
-        metadata.pop("turn_id", None)
-        update = update.model_copy(update={"field_meta": {**metadata, "turnId": turn_id}})
+        update = with_turn_id(update, turn_id)
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         update_type = getattr(update, "session_update", type(update).__name__)
         warning = None

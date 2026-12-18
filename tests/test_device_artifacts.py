@@ -158,12 +158,13 @@ async def test_cloud_delivery_survives_restart_and_wakes_parent_once(required):
         return DeviceDelegations("parent", request, lambda: "turn", log, cwd="/mnt/user/workspaces/cloud-reports")
 
     broker = reopen()
-    args = {"deviceId": target["deviceId"], "instruction": "prepare report"}
+    broker.names.listed[target["deviceId"]] = "Work PC"
+    args = {"deviceName": "Work PC", "title": "Report", "instruction": "prepare report"}
     if required:
         args["artifactDelivery"] = "cloud"
     assert (await DeviceTool(broker, "session.start").invoke(args)).success
     first = calls[0]
-    assert first["args"] == {key: value for key, value in args.items() if key != "deviceId"}
+    assert first["args"] == {key: value for key, value in args.items() if key != "deviceName"}
     assert first.get("workspaceId") == ("cloud-reports" if required else None)
     op = first["operationId"]
 
@@ -217,7 +218,7 @@ async def test_transfer_failure_wakes_parent_with_source_error():
     async def request(_, params):
         return {**target, "status": "accepted"}
     run = DeviceDelegations("p", request, lambda: "t", Log(), cwd="/mnt/user/workspaces/cloud-reports")
-    ack = await run.start("workstation", "prepare", artifact_delivery="cloud")
+    ack = await run.start("workstation", "prepare", title="Device task", artifact_delivery="cloud")
     event = {**target, "operationId": ack["operationId"], "seq": 1, "status": "failed",
              "deliveryStatus": "failed", "error": "SOURCE_CHANGED", "result": {"artifactRefs": [ref]}}
     run.event({"version": 1, "sessionId": "p", "event": event})
@@ -278,7 +279,7 @@ async def test_missing_cloud_workspace_only_affects_file_delivery(cwd):
         calls.append(params)
         return {**target, "status": "accepted"}
     run = DeviceDelegations("parent", request, lambda: "t", cwd=cwd)
-    ack = await run.start(target["deviceId"], "summary only")
+    ack = await run.start(target["deviceId"], "summary only", title="Device task")
     assert "workspaceId" not in calls[0]
     run.event({"version": 1, "sessionId": "parent", "event": {
         **target, "operationId": ack["operationId"], "seq": 1, "status": "succeeded",
@@ -287,5 +288,5 @@ async def test_missing_cloud_workspace_only_affects_file_delivery(cwd):
     with pytest.raises(ValueError, match="workspace unavailable"):
         await run.query("artifact.upload", {"artifactId": ref["artifactId"], "destinationDir": "."})
     with pytest.raises(ValueError, match="workspace unavailable"):
-        await run.start(target["deviceId"], "deliver files", artifact_delivery="cloud")
+        await run.start(target["deviceId"], "deliver files", title="Device task", artifact_delivery="cloud")
     assert len(calls) == 1

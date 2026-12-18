@@ -78,7 +78,7 @@ class DeterministicLLM:
         tool_messages = [message for message in tail if message.get("role") == "tool"]
         # Search is a model step, not a device response or a page of the device directory.
         search = tool_messages.pop() if tool_messages and tool_messages[-1].get("name") == "tool_search" else None
-        if (args and "instruction" in args and "operation" not in args and "deviceId" not in args
+        if (args and "instruction" in args and "operation" not in args
                 and any(tool.name == "device_list" for tool in tools or ())
                 and (not tool_messages or tool_messages[-1].get("name") == "device_list")):
             event = self._discover_device(args, tool_messages, tools, search)
@@ -95,7 +95,11 @@ class DeterministicLLM:
                 yield StreamEvent(type="text", delta=str(tool_messages[-1].get("content", "")))
                 yield StreamEvent(type="finish", finish_reason="stop")
             return
-        if tool_messages:
+        explicit_device = args and "operation" in args and "deviceName" in args
+        if explicit_device and not tool_messages:
+            yield self._tool_call("device_list", {})
+            return
+        if tool_messages and not (explicit_device and tool_messages[-1].get("name") == "device_list"):
             if (self._original_text(facts).strip() == "publish fixture report"
                     and tool_messages[-1].get("name") == "write_file"):
                 yield self._tool_call("publish_artifact", {"path": "output/result.txt"})
@@ -137,12 +141,8 @@ class DeterministicLLM:
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return
             arguments = dict(args.get("args", {}))
-            for key in ("deviceName", "deviceId"):
-                if key in args:
-                    arguments[key] = args[key]
-        elif args and "deviceId" in args:
-            name = "session_start"
-            arguments = {"deviceId": args["deviceId"], "instruction": args["instruction"]}
+            if "deviceName" in args:
+                arguments["deviceName"] = args["deviceName"]
         else:
             if asks_for_code:
                 yield self._tool_call("request_user_input", {
@@ -199,7 +199,7 @@ class DeterministicLLM:
                 candidate, _ = decoder.raw_decode(text, match.start())
             except ValueError:
                 continue
-            if isinstance(candidate, dict) and {"deviceId", "operation", "instruction"}.intersection(candidate):
+            if isinstance(candidate, dict) and {"deviceName", "operation", "instruction"}.intersection(candidate):
                 return candidate
         return None
 
@@ -216,14 +216,13 @@ class DeterministicLLM:
             except (ValueError, TypeError, KeyError):
                 return StreamEvent(type="text", delta="Device discovery failed.")
             for device in devices:
-                selector = "deviceName" if "deviceName" in device else "deviceId"
-                value = device.get(selector)
+                value = device.get("deviceName")
                 if (value and device.get("online") is True
                         and (device.get("authorization", {}).get("execute") is True
                              or args.get("deviceName") == value or device.get("isCurrent") is True)
                         and "session.execute" in device.get("capabilities", ())
                         and args.get("deviceName", value) == value):
-                    eligible_devices.add((selector, value))
+                    eligible_devices.add(value)
             cursor = page.get("nextCursor")
             if cursor in seen_cursors:
                 return StreamEvent(type="text", delta="Device discovery returned a repeated cursor.")
@@ -232,9 +231,9 @@ class DeterministicLLM:
         if cursor:
             return self._tool_call("device_list", {"cursor": cursor})
         if len(eligible_devices) == 1:
-            (selector, value), = eligible_devices
+            value, = eligible_devices
             return self._device_call("session_start", {
-                selector: value, "instruction": args["instruction"],
+                "deviceName": value, "title": args.get("title", "Device task"), "instruction": args["instruction"],
                 **({"artifactDelivery": args["artifactDelivery"]} if "artifactDelivery" in args else {}),
             }, tools, search)
         if eligible_devices:

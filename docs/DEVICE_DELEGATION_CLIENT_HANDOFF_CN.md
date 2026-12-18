@@ -44,10 +44,12 @@
 3. **运行本地 ACP**。原生宿主在 `initialize.params._meta` 声明 `{"deviceDelegationReceiver":{"version":1}}`。用 `createExternalSession` 建立或复用实际 ACP 会话，透传下面的委派元数据。`remote-device-01` 是桌面对外 ID，`acp-child-01` 是本地 ACP ID。普通用户在本地自行发起的会话沿用原有路径。
 4. **上报状态**。每个逻辑子轮独立分配递增 `seq`，从 1 起，初始接单尚未产生事件。`_device/event` 是带 ID 的请求；收到 `recorded:true` 后删除本地相应待投递项。`get` 返回本机快照；`cancel` 的 `accepted` 只是接收取消请求，最终以子轮事件为准。
 
+**ACP 扩展**　新发送方必填 `session.start.args.title`，长度为 1 到 32 个字符，单行且不能全为空白。接收端用它创建桌面会话，并在首轮 `session/prompt._meta.title` 中转给启用了 `deviceDelegationReceiver` 的 BoxAgent。标题随第一条委派输入持久化，沿用 `session_info_update`，恢复后也不再生成标题。续接、答卡不携带标题，不覆盖手动改名。旧发送端漏传时兼容原有行为。先升级接收端，旧版严格白名单会拒绝该字段。
+
 例如，桌面收到的 start 请求、返回的接单结果和发给本地 ACP 的首轮请求如下。`operationId` 贯穿接单和事件；查询、取消用接单返回的 `deviceId/sessionId/turnId`。
 
 ```json
-{"jsonrpc":"2.0","id":11,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","parentTurnId":"c1","deviceId":"installation-a","operation":"session.start","operationId":"start-01","args":{"instruction":"生成 report.txt；缺少项目编号时先询问"}}}
+{"jsonrpc":"2.0","id":11,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","parentTurnId":"c1","deviceId":"installation-a","operation":"session.start","operationId":"start-01","args":{"title":"生成报告","instruction":"生成 report.txt；缺少项目编号时先询问"}}}
 ```
 
 ```json
@@ -55,7 +57,7 @@
 ```
 
 ```json
-{"jsonrpc":"2.0","id":31,"method":"session/prompt","params":{"sessionId":"acp-child-01","prompt":[{"type":"text","text":"生成 report.txt；缺少项目编号时先询问"}],"_meta":{"turnId":"t1","deviceDelegation":{"parentSessionId":"cloud-1","operationId":"start-01","parentTurnId":"c1"}}}}
+{"jsonrpc":"2.0","id":31,"method":"session/prompt","params":{"sessionId":"acp-child-01","prompt":[{"type":"text","text":"生成 report.txt；缺少项目编号时先询问"}],"_meta":{"turnId":"t1","title":"生成报告","deviceDelegation":{"parentSessionId":"cloud-1","operationId":"start-01","parentTurnId":"c1"}}}}
 ```
 
 ### 客户端响应设备请求
@@ -89,7 +91,9 @@
 
 ## 3. 子轮等答复，与子轮等授权
 
-**等待用户输入**　解析本地 ACP `session/update` 中的有效输入或决策工具结果，结合该轮的完成状态判断；普通 checkpoint 暂停不能靠一张没有请求 ID 的空卡继续。可取到问题时，按原逻辑子轮报 `waiting_input`。用户在原桌面子会话答复；云父会话可读状态和问题。二者使用不同的交付入口。
+**主助理委派。** 交互入口统一在主助理。桌面从本地 ACP 保留原 `toolCallId`、实际等待轮 `continuationOfTurnId` 和卡片 `rawOutput`，随问题一起上报。接收 `input.respond` 后复用下文的续接流程。权限卡保持原审批路径。详见[主助理处理委派卡片](design/CLOUD_SERVICE_DEVICES_CN.md#主助理处理委派卡片)。
+
+**普通云父会话的旧版文本上报**　解析本地 ACP `session/update` 中的有效输入或决策工具结果，结合该轮的完成状态判断；普通 checkpoint 暂停不能靠一张没有请求 ID 的空卡继续。可取到问题时，按原逻辑子轮报 `waiting_input`。用户在原桌面子会话答复；云父会话可读状态和问题。二者使用不同的交付入口。
 
 ```json
 {"jsonrpc":"2.0","id":23,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","operationId":"start-01","seq":2,"status":"waiting_input","inputRequest":{"question":"项目编号是什么？"}}}}
@@ -207,7 +211,7 @@ Box-Agent 新增可选 `_session/device_state_update`。本节是桌面配合事
 例如，需要桌面生成的报告直接进入云工作区时，云 Harness 发出以下报文。2c 将请求转给目标桌面。
 
 ```json
-{"jsonrpc":"2.0","id":16,"method":"_device/request","params":{"version":1,"sessionId":"cloud-parent","parentTurnId":"c1","deviceId":"installation-a","operation":"session.start","operationId":"start-report","workspaceId":"cloud-work-42","args":{"instruction":"生成并发布 report.csv","artifactDelivery":"cloud"}}}
+{"jsonrpc":"2.0","id":16,"method":"_device/request","params":{"version":1,"sessionId":"cloud-parent","parentTurnId":"c1","deviceId":"installation-a","operation":"session.start","operationId":"start-report","workspaceId":"cloud-work-42","args":{"title":"生成报告","instruction":"生成并发布 report.csv","artifactDelivery":"cloud"}}}
 ```
 
 事后取件时，模型传已发布的 `artifactId` 和云工作区相对目录 `destinationDir`。Harness 根据父会话的产物记录补齐来源，并从会话上下文填入 `params.workspaceId`。例中的 `reports/2026` 为目标目录，`.` 表示工作区根目录。

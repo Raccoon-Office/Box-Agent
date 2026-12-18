@@ -570,6 +570,9 @@ async def test_cursor_replay_includes_card_started_before_the_cursor(tmp_path):
     dispatched = []
 
     async def request(method, params):
+        if params["operation"] == "list":
+            return {"devices": [{"deviceId": "desktop", "deviceName": "Desktop", "online": True,
+                                 "capabilities": ["session.execute"], "authorization": {"execute": True}}]}
         assert params["operation"] == "session.start"
         dispatched.append(params)
         return {"deviceId": "desktop", "sessionId": "child", "turnId": "child-turn", "status": "accepted"}
@@ -579,7 +582,7 @@ async def test_cursor_replay_includes_card_started_before_the_cursor(tmp_path):
     metadata = {"device": {"version": 1, "stateUpdates": 1}}
     try:
         sid = (await app.new_session(str(tmp_path), [], **metadata)).session_id
-        await app.prompt(sid, [text_block('{"deviceId":"desktop","instruction":"work"}')], turnId="original-parent")
+        await app.prompt(sid, [text_block('{"deviceName":"Desktop","instruction":"work"}')], turnId="original-parent")
         await app.prompt(sid, [text_block("hello")], turnId="later-parent")
         broker = app._sessions[sid].device_delegations
         op = dispatched[0]["operationId"]
@@ -713,9 +716,15 @@ asyncio.run(main())
         sid = (await receive(lambda frame: frame.get("id") == 2))["result"]["sessionId"]
         await send(3, "session/prompt", {"sessionId": sid, "_meta": {"turnId": "parent-original"},
                                        "prompt": [{"type": "text", "text": json.dumps({
-                                           "deviceId": "desktop", "instruction": "write"})}]})
-        request = await receive(lambda frame: frame.get("method") == "_device/request")
-        assert request["params"]["operation"] == "session.start"
+                                           "deviceName": "Desktop", "instruction": "write"})}]})
+        listing = await receive(lambda frame: frame.get("method") == "_device/request")
+        assert listing["params"]["operation"] == "list"
+        directory = {"devices": [{"deviceId": "desktop", "deviceName": "Desktop", "online": True,
+                                  "capabilities": ["session.execute"], "authorization": {"execute": True}}]}
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": listing["id"], "result": directory}) + "\n").encode())
+        await proc.stdin.drain()
+        request = await receive(lambda frame: frame.get("method") == "_device/request"
+                                and frame["params"]["operation"] == "session.start")
         identity = {**IDENTITY, "operationId": request["params"]["operationId"]}
         proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {
             "deviceId": "desktop", "sessionId": "child", "turnId": "child-turn", "status": "accepted",
@@ -756,7 +765,8 @@ asyncio.run(main())
         assert final["params"]["update"]["seq"] == 2
         assert final["params"]["update"]["revision"] > first["params"]["update"]["revision"]
         assert final["params"]["update"]["parentTurnId"] == "parent-original"
-        assert len([frame for frame in frames if frame.get("method") == "_device/request"]) == 1
+        assert [frame["params"]["operation"] for frame in frames
+                if frame.get("method") == "_device/request"] == ["list", "session.start"]
     finally:
         proc.stdin.close()
         try:
@@ -788,7 +798,7 @@ async def test_early_running_is_not_published_until_start_receipt_is_confirmed(t
 
     log = SessionLog.create(tmp_path / 'logs', session_id='saved', cwd=tmp_path)
     broker = DeviceDelegations('cloud', request, lambda: 'original-parent', log, notify_state=notify)
-    starting = asyncio.create_task(broker.start('desktop', 'work'))
+    starting = asyncio.create_task(broker.start('desktop', 'work', title="Device task"))
     try:
         await asyncio.wait_for(entered.wait(), 2)
         broker.event(event(1, 'running') | {'event': {**event(1, 'running')['event'], 'operationId': operation}})
@@ -921,7 +931,7 @@ async def test_restarted_unconfirmed_early_event_retries_same_start_before_publi
     try:
         await broker.replay_states()
         assert updates == []
-        await broker.start('desktop', 'work')
+        await broker.start('desktop', 'work', title="Device task")
         await drain(broker)
         assert len(requests) == 1 and requests[0]['operationId'] == op
         assert len(updates) == 1 and updates[0]['status'] == 'running'
@@ -993,7 +1003,7 @@ asyncio.run(main())
                                     '_meta': {'device': {'version': 1, 'stateUpdates': 1}}})
         sid = (await receive(lambda f: f.get('id') == 2))['result']['sessionId']
         await send(3, 'session/prompt', {'sessionId': sid, '_meta': {'turnId': 'A'},
-            'prompt': [{'type': 'text', 'text': json.dumps({'deviceId': 'desktop', 'instruction': 'read'})}]})
+            'prompt': [{'type': 'text', 'text': json.dumps({'deviceName': 'Desktop', 'instruction': 'read'})}]})
         listing = await receive(lambda f: f.get('method') == '_device/request' and f['params']['operation'] == 'list')
         await write({'id': listing['id'], 'result': {'devices': [{'deviceId': 'desktop', 'deviceName': 'Desktop', 'online': True, 'capabilities': ['session.execute'], 'authorization': {'execute': True, 'view': True}}], 'nextCursor': None}})
         start = await receive(lambda f: f.get('method') == '_device/request' and f['params']['operation'] == 'session.start')
@@ -1053,7 +1063,7 @@ async def test_late_event_after_unknown_delivery_can_publish_without_repeating_s
     broker = DeviceDelegations('cloud', request, lambda: 'original-parent', notify_state=notify)
     try:
         with pytest.raises(RequestError):
-            await broker.start('desktop', 'work')
+            await broker.start('desktop', 'work', title="Device task")
         op = requests[0]['operationId']
         broker.event({'version': 1, 'sessionId': 'cloud', 'event': {**IDENTITY, 'operationId': op, 'seq': 1, 'status': 'running'}})
         await drain(broker)
