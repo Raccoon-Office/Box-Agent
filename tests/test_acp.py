@@ -5352,6 +5352,37 @@ async def test_acp_restored_session_binds_user_history_without_assistant_text(tm
 
 
 @pytest.mark.asyncio
+async def test_progress_activity_keeps_fallback_and_nested_metadata(acp_agent, monkeypatch):
+    from box_agent.agent import Agent
+    from box_agent.events import ProgressEvent, SubAgentEvent
+
+    activity = {"code": "videoSent", "elapsed": "1", "total": "10"}
+
+    async def run(self, **kwargs):
+        yield ProgressEvent(step=1, content="plain")
+        event = ProgressEvent(step=2, content="fallback", activity=activity)
+        yield event
+        yield SubAgentEvent(parent_tool_call_id="parent", task_preview="task", event=event)
+        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="done")
+
+    monkeypatch.setattr(Agent, "run_events", run)
+    agent, conn = acp_agent
+    session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None)))
+    response = await agent.prompt(**acp_params(SimpleNamespace(
+        sessionId=session.sessionId, prompt=[{"text": "hello"}],
+    )))
+    assert response.stopReason == "end_turn"
+    updates = [getattr(item.update, "rawOutput", None) for item in conn.updates]
+    progress = [p for p in updates if isinstance(p, dict) and p.get("type") == "agent_progress"]
+    assert progress == [
+        {"type": "agent_progress", "step": 1, "content": "plain"},
+        {"type": "agent_progress", "step": 2, "content": "fallback", "activity": activity},
+    ]
+    nested = next(p for p in updates if isinstance(p, dict) and p.get("type") == "sub_agent_progress")
+    assert nested["content"] == "fallback" and nested["activity"] == activity
+
+
+@pytest.mark.asyncio
 async def test_acp_turn_executes_tool(acp_agent):
     agent, conn = acp_agent
     # Explicit session_mode is consumed at session creation; DummyLLM's first

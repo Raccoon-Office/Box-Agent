@@ -181,9 +181,11 @@ class ReadVideoTool(EventEmittingTool):
             }, "required": ["path", "instruction"],
         }
 
-    def _progress(self, message: str) -> None:
+    def _progress(self, code: str, message: str, **params: str) -> None:
         if self._event_queue is not None:
-            self._event_queue.put_nowait(ProgressEvent(step=0, content=message))
+            self._event_queue.put_nowait(
+                ProgressEvent(step=0, content=message, activity={"code": code, **params})
+            )
 
     async def execute(
         self, path: str, instruction: str, start_seconds: float = 0,
@@ -206,7 +208,7 @@ class ReadVideoTool(EventEmittingTool):
                 raise VideoReadError("VIDEO_INPUT_INVALID", "Expected a supported local video file no larger than 2 GiB")
             env = os.environ if self._runtime_env is None else self._runtime_env
             ffmpeg, ffprobe = _executable("ffmpeg", env), _executable("ffprobe", env)
-            self._progress("read_video：正在读取视频信息")
+            self._progress("videoMetadata", "read_video：正在读取视频信息")
             metadata = await self._probe(ffprobe, source)
             duration = metadata["duration_seconds"]
             requested_end = min(end_seconds if end_seconds is not None else duration, duration)
@@ -218,7 +220,7 @@ class ReadVideoTool(EventEmittingTool):
             prepared = self._cache.get(key)
             cached = prepared is not None and Path(prepared.directory.name).is_dir()
             if not cached:
-                self._progress("read_video：正在抽取带时间戳的视频画面")
+                self._progress("videoFrames", "read_video：正在抽取带时间戳的视频画面")
                 prepared = await self._prepare(ffmpeg, source, metadata, start_seconds, end, frame_count)
                 self._cache[key] = prepared
                 while len(self._cache) > _MAX_CACHE_ENTRIES:
@@ -229,7 +231,7 @@ class ReadVideoTool(EventEmittingTool):
             async with prepared.audio_lock:
                 audio = await self._audio(prepared, ffmpeg, source, metadata, start_seconds, end, transcribe, env)
             check_tool_cancellation()
-            self._progress("read_video：正在通过图片理解链路分析画面")
+            self._progress("videoAnalysis", "read_video：正在通过图片理解链路分析画面")
             image_llm = self._proxy_llm_resolver() if self._proxy_llm_resolver else self.llm
             frame_paths = [item["file"] for item in prepared.frames]
             if image_llm is None:
@@ -425,7 +427,7 @@ class ReadVideoTool(EventEmittingTool):
                 return {"status": "unavailable", "reason": "Desktop Volc ASR credentials are not configured (VOLC_ASR_API_KEY or legacy APP_ID/ACCESS_KEY)"}
             if prepared.audio_path is None:
                 pcm = Path(prepared.directory.name) / "speech.pcm"
-                self._progress("read_video：正在提取语音音轨")
+                self._progress("videoAudio", "read_video：正在提取语音音轨")
                 await _run_process([
                     ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", str(start),
                     "-protocol_whitelist", "file,pipe", "-format_whitelist", _FORMATS,
@@ -436,11 +438,14 @@ class ReadVideoTool(EventEmittingTool):
                 if not 0 < pcm.stat().st_size <= math.ceil(end - start) * 32000 + 32000:
                     raise TranscriptionError("Decoded audio has an invalid size")
                 prepared.audio_path = pcm
-            self._progress("read_video：正在复用火山语音服务转写（按音频时长发送，可取消）")
+            self._progress("videoTranscription", "read_video：正在复用火山语音服务转写（按音频时长发送，可取消）")
             prepared.transcript = await transcribe_pcm(
                 prepared.audio_path, config=config, start_seconds=start, duration=end - start,
                 on_progress=lambda seconds: self._progress(
-                    f"read_video：语音已发送 {seconds:.0f}/{end - start:.0f} 秒，等待最终转写"),
+                    "videoSent",
+                    f"read_video：语音已发送 {seconds:.0f}/{end - start:.0f} 秒，等待最终转写",
+                    elapsed=f"{seconds:.0f}", total=f"{end - start:.0f}",
+                ),
             )
             return prepared.transcript
         except (TranscriptionError, VideoReadError) as exc:

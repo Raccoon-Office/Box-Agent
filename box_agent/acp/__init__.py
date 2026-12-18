@@ -7589,12 +7589,14 @@ class BoxACPAgent:
                                 },
                             ))
 
-                        case ProgressEvent(step=s, content=text):
+                        case ProgressEvent(step=s, content=text, activity=activity):
                             payload = {
                                 "type": "agent_progress",
                                 "step": s,
                                 "content": text,
                             }
+                            if activity:
+                                payload["activity"] = activity
                             log.debug("progress", session_id=session_id, step=s, content=text)
                             await _send_progress(
                                 update_tool_call(f"agent-progress-{s}", raw_output=payload),
@@ -8034,10 +8036,12 @@ class BoxACPAgent:
                                 case ErrorEvent(message=msg):
                                     progress["event"] = "error"
                                     progress["message"] = msg
-                                case ProgressEvent(step=s, content=content):
+                                case ProgressEvent(step=s, content=content, activity=activity):
                                     progress["event"] = "agent_progress"
                                     progress["step"] = s
                                     progress["content"] = content
+                                    if activity:
+                                        progress["activity"] = activity
                                 case LLMOutputEvent(
                                     step=s,
                                     content=content,

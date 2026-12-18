@@ -67,10 +67,11 @@ class ContentEvent:
 
 @dataclass(frozen=True)
 class ProgressEvent:
-    """User-visible progress text that must not become final answer content."""
+    """Non-answer progress. Hosts can localize activity or display content as-is."""
 
     step: int
     content: str
+    activity: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
