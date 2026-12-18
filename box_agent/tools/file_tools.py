@@ -1984,6 +1984,11 @@ class EditTool(FileChangeReceiptMixin, Tool):
         new_content = _replace_preserving_newlines(
             text, old_str, new_str, -1 if replace_all is True else 1,
         )
+        normalized = _lf(new_content)
+        if "\r" in text and "\n" in text and normalized != content.replace(old_str, new_str, count):
+            return ToolResult(
+                success=False, error="Change would merge line endings. Include adjacent lines. No changes made.",
+            )
         try:
             encoded = new_content.encode(encoding)
         except UnicodeEncodeError:
@@ -1993,7 +1998,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
         if replace_all is True and len(encoded) > byte_limit:
             return ToolResult(success=False, error="Replacement exceeds the file write size limit.")
         # A replacement can introduce old_str again, including across a boundary.
-        remaining = _lf(new_content).count(old_str)
+        remaining = normalized.count(old_str)
         return _PreparedEdit(original, encoded, before, stamp, count, remaining)
 
     def _commit_edit(

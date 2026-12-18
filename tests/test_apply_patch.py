@@ -630,3 +630,28 @@ async def test_lock_timeout_reports_target_and_releases_earlier_locks(tool, tmp_
     assert result.raw_output["files_changed"] == 0
     assert (tmp_path / "a.txt").read_text() == "old\n"
     assert (await asyncio.wait_for(tool.invoke(batch("a.txt")), timeout=2)).success
+
+
+@pytest.mark.parametrize("before,body,after", [
+    (b"A\n\nB", "-B", b"A\n\n"),
+    (b"A", " A\n+", b"A\n\n"),
+    (b"A\r\n\r\nB", "-B", b"A\r\n\r\n"),
+    (b"A\r\nB", "-B\n+", b"A\r\n\r\n"),
+    (b"A\nB", "-B", b"A"),
+])
+async def test_patch_preserves_empty_rows_at_eof(tool, tmp_path, before, body, after):
+    path = tmp_path / "a.txt"
+    path.write_bytes(before)
+    result = await tool.invoke({"patch": patch("*** Update File: a.txt\n@@\n" + body)})
+    assert result.success and result.raw_output["write_verified"]
+    assert path.read_bytes() == after
+
+
+async def test_patch_rejects_coalescing_cr_and_lf_before_any_write(tool, tmp_path):
+    path = tmp_path / "b.txt"
+    before = b"A\rB\n\nC\n"
+    path.write_bytes(before)
+    result = await tool.invoke({"patch": patch(update("a.txt") + "\n*** Update File: b.txt\n@@\n-B")})
+    assert not result.success and "line ending" in result.error
+    assert path.read_bytes() == before
+    assert (tmp_path / "a.txt").read_text() == "old\n"

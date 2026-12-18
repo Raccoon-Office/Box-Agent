@@ -76,6 +76,16 @@ async def test_mixed_endings_match_whole_newlines_and_leave_other_lines_intact(t
     assert path.read_bytes() == b"one\r\ntwo\nthree\nthird\rlast\n"
 
 
+@pytest.mark.parametrize("old", ["B", "B\n"])
+async def test_edit_rejects_coalescing_cr_and_lf_without_writing(tmp_path, editor, old):
+    path = tmp_path / "mixed.txt"
+    before = b"A\rB\n\nC\n"
+    path.write_bytes(before)
+    result = await editor.invoke(dict(path=path.name, old_str=old, new_str=""))
+    assert not result.success and "line ending" in result.error
+    assert path.read_bytes() == before
+
+
 async def test_gbk_fragments_resume_on_character_boundaries(tmp_path, monkeypatch):
     path = tmp_path / "gbk.txt"
     text = "中文内容\r\n" * 5

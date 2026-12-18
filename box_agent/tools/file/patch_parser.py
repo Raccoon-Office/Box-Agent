@@ -99,9 +99,13 @@ def _unique_line(lines: list[str], expected: list[str], start: int, eof: bool) -
     raise PatchError("NO_MATCH", "Original lines not found. Use read_file and retry with current context.")
 
 
+def _line_breaks(text: str) -> int:
+    return text.count("\n") + text.count("\r") - text.count("\r\n")
+
+
 def apply_hunks(text: str, hunks: list[Hunk]) -> str:
     # Keep original line endings, including mixed endings and an unterminated last line.
-    if text.count("\n") + text.count("\r") - text.count("\r\n") > 250_000:
+    if _line_breaks(text) > 250_000:
         raise PatchError("FILE_TOO_LARGE", "Too many lines for apply_patch.")
     rows = re.findall(r"([^\r\n]*)(\r\n|\n|\r|$)", text)[:-1]
     lines = [line for line, _ in rows]
@@ -151,6 +155,15 @@ def apply_hunks(text: str, hunks: list[Hunk]) -> str:
             (value, (rows[i][1] if i < end else "") or local or default)
             for i, value in enumerate(added, begin)
         ]
-    if rows and not text.endswith(("\n", "\r")):
+    # An empty final row needs its own terminator, even in an originally
+    # unterminated file. Otherwise deleting the last line can erase two rows.
+    if rows and rows[-1][0] and not text.endswith(("\n", "\r")):
         rows[-1] = (rows[-1][0], "")
-    return "".join(line + (eol or (default if i < len(rows) - 1 else "")) for i, (line, eol) in enumerate(rows))
+    result = "".join(line + (eol or (default if i < len(rows) - 1 else "")) for i, (line, eol) in enumerate(rows))
+    # A bare CR followed by an empty LF row would be decoded as a single CRLF.
+    expected_breaks = len(rows)
+    if rows and not rows[-1][1]:
+        expected_breaks -= 1
+    if _line_breaks(result) != expected_breaks:
+        raise PatchError("UNSAFE_NEWLINES", "Change would merge line endings. Include adjacent lines in the edit.")
+    return result
