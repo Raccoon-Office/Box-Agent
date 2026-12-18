@@ -54,34 +54,48 @@ def source_parts(text: str) -> tuple[str, str]:
     return head, body
 
 
-def skill_version(skill, *, read_marker=True, sampled=None) -> str | None:
+def _resolve_version(skill, *, read_marker=True, sampled=None) -> tuple[str | None, bool]:
+    """Return the candidate revision and whether the market confirmed it."""
     # Read only the selected market Skill's optional metadata, off the foreground path.
     marker = skill._market_marker
+    if marker is not None and not read_marker and skill.version:
+        # On timeout the frontmatter cannot establish a market version.
+        return None, False
     if read_marker and marker is not None:
         try:
             info = marker.lstat()
         except FileNotFoundError:
             pass
         except OSError:
-            return None
+            return None, False
         else:
             if not S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
-                return None
+                return None, False
             try:
                 data = json.loads(marker.read_text(encoding="utf-8"))
                 after = marker.lstat()
             except (OSError, ValueError, RecursionError):
-                return None
+                return None, False
             # The market installer can replace the package between native
             # validation and this optional read. Never pair A's body with B's ID.
             if (not skill._source_identity or source_identity(skill.skill_path) != skill._source_identity
                     or (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
                     != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size)
                     or (sampled and info.st_mtime_ns > sampled[0])):
-                return None
-            if isinstance(data, dict) and data.get("source") == "hub" and valid_text(data.get("versionId"), 120):
-                return data["versionId"]
-    return skill.version if valid_text(skill.version, 120) else UNVERSIONED
+                return None, False
+            if isinstance(data, dict) and data.get("source") == "hub":
+                if valid_text(data.get("versionId"), 120):
+                    return data["versionId"], True
+                return None, False
+    return (skill.version if valid_text(skill.version, 120) else UNVERSIONED), False
+
+
+def skill_version(skill, *, read_marker=True, sampled=None) -> str | None:
+    return _resolve_version(skill, read_marker=read_marker, sampled=sampled)[0]
+
+
+def _origin(skill) -> str:
+    return sha256(str(skill.skill_path.absolute()).encode()).hexdigest()
 
 
 def version_folder(version: str) -> str:
@@ -128,8 +142,7 @@ class SkillDocuments:
         self.records = LocalRecords(root.parent / "records")
 
     def path(self, skill, version: str) -> Path:
-        origin = sha256(str(skill.skill_path.absolute()).encode()).hexdigest()
-        return self.root / file_key(skill.name) / origin / version_folder(version) / "SKILL.md"
+        return self.root / file_key(skill.name) / _origin(skill) / version_folder(version) / "SKILL.md"
 
     def _copies(self, key: str) -> set[Path]:
         folder = self.root / key
@@ -141,19 +154,20 @@ class SkillDocuments:
                 and re.fullmatch(r"v-[\w.%~-]+|[0-9a-f]{64}", p.parent.name)
                 and not p.parent.is_symlink() and not p.parent.parent.is_symlink()}
 
-    def select_version(self, skill, version, *, learn, sampled=None):
+    def select_version(self, skill, version, *, learn, sampled=None, market=False):
         key = file_key(skill.name)
         path = self.records.path(skill.name)
         if not learn and not (self.root / key).is_dir() and not path.is_file():
             return version
         with self.records.locked(path) as fd:
             copies = self._copies(key)
-            if copies and all(p.parent.name == version_folder(version) for p in copies):
+            if not market and copies and all(p.parent.name == version_folder(version) for p in copies):
                 if sampled is not None:
                     self.records.copy_seen_at(fd, sampled[1])
                 return version
             doc = self.records.load(skill.name)
-            return self.records.select_version(doc, version, copies, sampled, lock_fd=fd)
+            return self.records.select_version(doc, version, copies, sampled, lock_fd=fd,
+                                               origin=_origin(skill), market=market)
 
     def sync(self, loader, records, store, skills: set[str] | None = None, live=True, sampled=None) -> int:
         """Only a fresh catalog can change a known version during synchronization."""
@@ -181,14 +195,17 @@ class SkillDocuments:
         current = None
         if origin and not origin.broken and origin.skill_path and origin._source_markdown:
             source = source_parts(origin._source_markdown)
-            revision = skill_version(origin, sampled=sampled)
+            revision, market = _resolve_version(origin, sampled=sampled)
             if revision is None:
                 return 0
             if revision == UNVERSIONED:
                 revision = recorded_version(doc) or revision
             if live or not doc.get("base_revision"):
                 # A stale catalog read leaves the newer recorded version alone.
-                self.records.select_version(doc, revision, copies, sampled if live else None, lock_fd=lock_fd)
+                selected = self.records.select_version(doc, revision, copies, sampled if live else None,
+                                                       lock_fd=lock_fd, origin=_origin(origin), market=market)
+                if selected is None:
+                    return 0
             if doc.get("base_revision") == revision:
                 current = self.path(origin, revision)
                 copies.add(current)
@@ -266,13 +283,15 @@ class UserSkillLoader:
         if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None
         # The synchronous fallback after a timeout must never start another file read.
-        version = skill_version(skill, read_marker=use_experience is not None, sampled=sampled)
+        version, market = _resolve_version(skill, read_marker=use_experience is not None, sampled=sampled)
         if version is None:
             return skill, None
         try:
             if validated:
                 version = self.documents.select_version(skill, version, learn=self.settings().learn,
-                                                        sampled=sampled)
+                                                        sampled=sampled, market=market)
+                if version is None:
+                    return skill, None
             elif use_experience and version == UNVERSIONED:
                 version = recorded_version(self.documents.records.load(skill.name)) or version
             if not use_experience:

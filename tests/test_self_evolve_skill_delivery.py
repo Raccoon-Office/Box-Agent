@@ -789,3 +789,71 @@ async def test_market_upgrade_after_validation_never_labels_old_body_with_new_ve
         assert not published.exists()
     finally:
         await app.aclose()
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_missing_market_marker_never_promotes_the_frontmatter_version(tmp_path, background):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    path = loader.get_skill("demo").skill_path
+    path.write_text(path.read_text().replace("name: demo", "name: demo\nversion: 1.0"))
+    marker = path.parent / ".skill-installation.json"
+    installed = json.dumps({"source": "hub", "versionId": "release-a"})
+    marker.write_text(installed)
+    loader.discover_skills()
+    try:
+        session, rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        await rt.drain()
+        published = seed_experience(rt, loader.get_skill("demo"))
+        tool = session.agent.tools["get_skill"]
+        assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "release-a"
+
+        await session.aclose()
+        marker.unlink()
+        # A new session must not mistake the gap for a local installation.
+        session, rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        await rt.drain()
+        tool = session.agent.tools["get_skill"]
+        if background:
+            await rt.sync_skills()
+        else:
+            read = await tool.execute("demo")
+            assert read.success and "METHOD_BODY" in read.content
+            assert read.raw_output["skill_reference"].get("base_revision") != "1.0"
+        saved = rt.documents.records.load("demo")
+        assert saved["facts"] and saved["observations"] and published.exists()
+
+        marker.write_text(installed)
+        restored = await tool.execute("demo")
+        assert restored.raw_output["skill_reference"]["base_revision"] == "release-a"
+        assert BEGIN in restored.content
+        marker.write_text(json.dumps({"source": "hub", "versionId": "release-b"}))
+        assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "release-b"
+        assert not published.exists() and not rt.documents.records.load("demo")["facts"]
+    finally:
+        await app.aclose()
+
+
+async def test_busy_optional_reader_cannot_confirm_a_market_version_from_frontmatter(tmp_path, monkeypatch):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    path = loader.get_skill("demo").skill_path
+    path.write_text(path.read_text().replace("name: demo", "name: demo\nversion: 1.0"))
+    marker = path.parent / ".skill-installation.json"
+    marker.write_text(json.dumps({"source": "hub", "versionId": "release-a"}))
+    loader.discover_skills()
+    try:
+        session, rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        await rt.drain()
+        published = seed_experience(rt, loader.get_skill("demo"))
+        tool = session.agent.tools["get_skill"]
+        assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "release-a"
+        monkeypatch.setattr(rt.skill_loader, "_start_read", lambda *_: None)
+        read = await tool.execute("demo")
+        assert read.success and "METHOD_BODY" in read.content and BEGIN not in read.content
+        assert not read.raw_output["skill_reference"].get("base_revision")
+        assert published.exists()
+    finally:
+        await app.aclose()

@@ -211,7 +211,8 @@ class LocalRecords:
         return previous
 
     def select_version(self, doc: dict, revision: str, copies: set[Path],
-                       sampled: tuple[int, int] | None = None, *, lock_fd: int | None = None) -> str:
+                       sampled: tuple[int, int] | None = None, *, lock_fd: int | None = None,
+                       origin: str | None = None, market: bool = False) -> str | None:
         """Called under the Skill lock. A change resets the entire method, including rollback.
 
         ``sampled`` is the (start, end) wall-clock window in which the caller read
@@ -220,6 +221,10 @@ class LocalRecords:
         A rejected read still identifies its own source for attribution.
         """
         current = recorded_version(doc)
+        # An installer may remove its marker for a while. A lower-priority
+        # frontmatter version from that same installation cannot replace it.
+        if not market and origin and origin in doc.get("market_origins", ()):
+            return None
         if current and revision == UNVERSIONED:
             revision = current
         confirmed = doc.get("version_seen_at", 0)
@@ -234,8 +239,12 @@ class LocalRecords:
                     path.unlink(missing_ok=True)
                 copies.clear()
                 doc.pop("last_qa_id", None)
+                doc.pop("market_origins", None)
                 doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000)
             doc["base_revision"] = revision
+            changed = True
+        if market and origin and origin not in doc.setdefault("market_origins", []):
+            doc["market_origins"].append(origin)
             changed = True
         changed |= _drop_other_versions(doc, revision, copies)
         if sampled is not None and sampled[1] > confirmed:
@@ -266,6 +275,8 @@ class LocalRecords:
                 if current.get("base_revision") != document.get("base_revision"):
                     return False
                 document["version_seen_at"] = current["version_seen_at"]
+            if "market_origins" in current:
+                document["market_origins"] = current["market_origins"]
             self._write(document)
             return True
 
