@@ -54,7 +54,7 @@ def test_patch_guidance_follows_each_agents_own_tools(tool, tmp_path, available)
         config, "Task instructions", session_mode="general", workspace=tmp_path,
         sandbox_mode=False, available_tools=available, child_prompt_segments=segments,
     )
-    marker = "优先使用一次 `apply_patch` 完成"
+    marker = "优先用一次 `apply_patch` 完成"
     assert parent.count(marker) == int("apply_patch" in (available or ()))
     inherited = compose_prompt_segments(segments[0], segments=segments[1:])
     assert marker not in inherited
@@ -299,6 +299,8 @@ async def test_second_write_failure_rolls_back_only_our_bytes(tool, tmp_path, mo
     result = await tool.invoke(batch(first.name, second.name))
     assert not result.success and "disk failure" in result.error
     assert result.raw_output["rollback"][str(first)] == ("skipped_external_change" if external else "rolled_back")
+    # Recovery guidance rides on the error instead of every system prompt.
+    assert ("Read the needs_review files again" in result.error) is external
     assert first.read_text() == ("user edit" if external else "old\n")
     assert second.read_text() == "old\n"
     assert not list(tmp_path.glob(".box-patch-*"))
@@ -446,6 +448,7 @@ async def test_failed_restore_marks_only_uncertain_files_for_inspection(tool, tm
     result = await tool.invoke(batch("a.txt", "b.txt"))
     assert not result.success and result.raw_output["needs_review"] == [str(first)]
     assert "rollback_failed" in result.error
+    assert "Read the needs_review files again before retrying" in result.error
     assert first.read_text() == "new\n"
     assert (tmp_path / "b.txt").read_text() == "old\n"
     assert not list(tmp_path.glob(".box-patch-*"))
@@ -696,3 +699,14 @@ async def test_patch_receipts_preserve_literal_tilde_and_skip_invalid_paths(tool
     state = ToolBudgetState({}, None, None, 3)
     state.observe_completed_call(tool.name, request, result, workspace_dir=str(tmp_path))
     assert state.generated_paths == {str(path)}
+
+
+def test_patch_guidance_is_capability_gated_and_brief():
+    from box_agent.prompt_capabilities import render_apply_patch_guidance
+
+    assert render_apply_patch_guidance(None) == ""
+    assert render_apply_patch_guidance({"edit_file"}) == ""
+    guidance = render_apply_patch_guidance({"edit_file", "apply_patch"})
+    assert "`apply_patch`" in guidance and "完整的原文行" in guidance
+    # Format, preflight and rollback details belong to the tool schema and its errors.
+    assert "回滚" not in guidance and len(guidance.encode()) < 300

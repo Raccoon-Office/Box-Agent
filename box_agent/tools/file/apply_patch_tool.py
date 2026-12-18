@@ -398,6 +398,8 @@ class ApplyPatchTool(Tool):
             status = "No changes made." if not rollback else "Rollback: " + ", ".join(
                 f"{name}={state}" for name, state in rollback.items()
             )
+            if any(state != "rolled_back" for state in rollback.values()):
+                status += ". Read the needs_review files again before retrying"
             result.error = f"{code}{where}: {str(exc).rstrip('.')}. {status}"
             result.raw_output = {
                 "code": code, "path": path, "hunk": hunk, **_recovery_output(rollback),
