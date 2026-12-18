@@ -605,7 +605,8 @@ async def test_publication_and_rendering_never_reopen_a_validated_source(tmp_pat
         await rt.drain()
 
 
-async def test_stale_background_catalog_never_rolls_back_a_newer_version(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pause", ["before_validation_returns", "before_sync"])
+async def test_stale_background_catalog_never_rolls_back_a_newer_version(tmp_path, monkeypatch, pause):
     """A catalog read before an upgrade must not clear the newer version after the upgrade."""
     from time import time_ns
 
@@ -626,15 +627,28 @@ async def test_stale_background_catalog_never_rolls_back_a_newer_version(tmp_pat
         assert "PUBLISHED" in (await tool.execute("demo")).content
         records = LocalRecords(rt.directory / "records")
 
-        # The background sync has read the catalog (still release-a) and now waits for the Skill lock.
-        paused, release, sync = Event(), Event(), rt.documents.sync
+        # Delay an already captured A either inside validation or just before commit.
+        paused, release = Event(), Event()
+        if pause == "before_validation_returns":
+            validate = rt.source_loader.avalidate_references
 
-        def blocked_sync(*args):
-            paused.set()
-            release.wait(8)
-            return sync(*args)
+            async def blocked_validation(names, **kwargs):
+                result = await validate(names, **kwargs)
+                if not names:
+                    paused.set()
+                    assert await asyncio.to_thread(release.wait, 8)
+                return result
 
-        monkeypatch.setattr(rt.documents, "sync", blocked_sync)
+            monkeypatch.setattr(rt.source_loader, "avalidate_references", blocked_validation)
+        else:
+            sync = rt.documents.sync
+
+            def blocked_sync(*args):
+                paused.set()
+                assert release.wait(8)
+                return sync(*args)
+
+            monkeypatch.setattr(rt.documents, "sync", blocked_sync)
         background = asyncio.create_task(rt.sync_skills())
         assert await asyncio.to_thread(paused.wait, 5)
 
@@ -662,6 +676,24 @@ async def test_stale_background_catalog_never_rolls_back_a_newer_version(tmp_pat
     finally:
         release.set()
         await app.aclose()
+
+
+def test_pending_save_preserves_version_confirmation_and_allows_later_rollback(tmp_path):
+    from box_agent.plugins.self_evolve.records import LocalRecords
+
+    records = LocalRecords(tmp_path / "records")
+    doc = records.load("demo")
+    records.select_version(doc, "B", set(), (10, 20))
+    pending = records.load("demo")
+    records.select_version(doc, "B", set(), (30, 50))
+    assert records.save(pending)
+    current = records.load("demo")
+    # An old source captured during the confirmation is ambiguous, even
+    # when its call started later. A subsequent independent read can roll back.
+    records.select_version(current, "A", set(), (40, 60))
+    assert records.load("demo")["base_revision"] == "B"
+    records.select_version(current, "A", set(), (61, 70))
+    assert records.load("demo")["base_revision"] == "A"
 
 
 def test_selected_version_drops_every_other_versions_experience(tmp_path):

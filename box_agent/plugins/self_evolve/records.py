@@ -199,15 +199,15 @@ class LocalRecords:
         """Called under the Skill lock. A change resets the entire method, including rollback.
 
         ``sampled`` is the (start, end) wall-clock window in which the caller read
-        the Skill catalog. A catalog read that finished before the recorded
-        version was confirmed is stale: it must never switch back and clear the
-        newer version's experience. Returns the version the caller may use.
+        the Skill catalog. Overlapping reads can return in either order. Only
+        a read started after the last confirmation may clear another version.
+        A rejected read still identifies its own source for attribution.
         """
         current = recorded_version(doc)
         if current and revision == UNVERSIONED:
             revision = current
         confirmed = doc.get("version_seen_at", 0)
-        if current and current != revision and sampled is not None and confirmed > sampled[1]:
+        if current and current != revision and sampled is not None and confirmed >= sampled[0]:
             return revision
         changed = False
         if doc.get("base_revision") != revision:
@@ -220,8 +220,8 @@ class LocalRecords:
             doc["base_revision"] = revision
             changed = True
         changed |= _drop_other_versions(doc, revision, copies)
-        if sampled is not None and sampled[0] > confirmed:
-            doc["version_seen_at"] = sampled[0]
+        if sampled is not None and sampled[1] > confirmed:
+            doc["version_seen_at"] = sampled[1]
             changed = True
         if changed:
             self._write(doc)
@@ -243,6 +243,11 @@ class LocalRecords:
             current = self.load(document["skill"])
             if current.get("reset_at") != document.get("reset_at"):
                 return False
+            # A pending write must not undo a later confirmation of the same version.
+            if current.get("version_seen_at", 0) > document.get("version_seen_at", 0):
+                if current.get("base_revision") != document.get("base_revision"):
+                    return False
+                document["version_seen_at"] = current["version_seen_at"]
             self._write(document)
             return True
 
