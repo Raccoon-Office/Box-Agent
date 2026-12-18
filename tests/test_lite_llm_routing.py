@@ -584,21 +584,14 @@ async def test_routed_child_checks_full_input_against_its_selected_model_window(
         while not queue.empty():
             events.append(queue.get_nowait().event)
         if reference_repetitions == 7_000:
-            # The independent summary fits without the large system message.
-            # A main request would still have to carry that system message.
-            assert len(requests) == 1
-            summary_request = requests[0]
-            assert summary_request["model"] == selected_model
-            assert summary_request["messages"][0] == {
-                "role": "system",
-                "content": "You are a helpful AI assistant tasked with summarizing conversations.",
-            }
-            assert all(message["content"] != reference for message in summary_request["messages"])
-            assert not summary_request.get("tools")
+            # The selected child's system message alone exceeds its input budget.
+            # Neither a main request nor an independent summary can help.
+            assert requests == []
             assert not result.success
             assert result.raw_output["stop_reason"] == "error"
-            assert any(isinstance(event, ErrorEvent)
-                       and event.error_code == "CONTEXT_INPUT_BUDGET_EXCEEDED" for event in events)
+            error = next(event for event in events if isinstance(event, ErrorEvent)
+                         and event.error_code == "CONTEXT_INPUT_BUDGET_EXCEEDED")
+            assert error.error_details["totalLimitTokens"] == routing["input_token_budget"]
             assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.ERROR
                        for event in loop_events)
         else:
