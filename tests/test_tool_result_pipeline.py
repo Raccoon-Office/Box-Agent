@@ -1160,8 +1160,92 @@ def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp
     assert not storage.enforce_fresh_budget(messages, tools={}, session_id="s").edits
 
 
+def test_image_source_url_counts_once_in_batch_previews(tmp_path):
+    from box_agent.core import _signed_web_image_url_map
+
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(128_000)
+    messages = []
+    expected = {}
+    for i in range(5):
+        rows = []
+        for j in range(10):
+            signed = f"https://p26-volcsearch-sign.byteimg.com/{i}-{j}.jpg?x-expires=9&x-signature=" + "a" * 650
+            rows.append({
+                "Title": f"Train {i}-{j}", "Url": "",
+                "Image": {"Url": signed, "Features": {"Description": "x" * 700}},
+            })
+        text = json.dumps({"Result": {"ImageResults": rows}})
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=f"photos-{i}", tool_name="web_search",
+            arguments={"Query": "train", "SearchType": "image"},
+            result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+            result_storage=storage, session_id="s",
+        ))
+        for ref in outcome.events[1].payload["refs"]:
+            assert ref["images"] == [ref["url"]]
+            expected[ref["url"]] = ref["reference_tag"]
+
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.original_chars > 64_000
+    assert budget.remaining_chars == sum(len(m.content) for m in messages) <= 64_000
+    assert len(expected) == 50
+    assert set(_signed_web_image_url_map(messages).values()) == set(expected)
+    tags = set()
+    for index, message in enumerate(messages):
+        payload = json.loads(message.content)
+        if index in budget.edits:
+            assert all("images" not in ref for ref in payload["refs"])
+            tags.update(ref["reference_tag"] for ref in payload["refs"])
+        else:
+            tags.update(row["reference_tag"] for row in payload["Result"]["ImageResults"])
+    assert tags == set(expected.values()) and len(tags) == 50
+
+
+def test_image_source_url_keeps_other_signatures_and_thumbnail_fallback(tmp_path):
+    original = "https://example.org/train.jpg?sig=first"
+    other = "https://example.org/train.jpg?sig=second"
+    thumb = "https://example.org/thumb.jpg"
+    text = json.dumps({"Result": {"ImageResults": [{
+        "Url": "", "Images": [{"Url": original}, {"url": other}],
+        "Snippet": "Photo. " * 500,
+    }, {
+        "Title": "Thumbnail only", "Url": "https://example.org/page", "Image": {"thumbnail": thumb},
+    }]}})
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="photos", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="s",
+    ))
+    refs = {ref["url"]: ref for ref in json.loads(outcome.model_content)["refs"]}
+    assert refs[original]["images"] == [other]
+    assert outcome.model_content.count(original) == 1
+    assert refs["https://example.org/page"]["images"] == [thumb]
+
+
+def test_preview_keeps_thumbnail_citation_and_signed_original_without_source_page(tmp_path):
+    thumb = "https://example.org/thumbnail.jpg"
+    signed = "https://p26-volcsearch-sign.byteimg.com/train.jpg?x-expires=9&x-signature=a%2Fb"
+    text = json.dumps({"Result": {"ImageResults": [{
+        "Url": "", "Image": {"Url": signed, "thumbnail": thumb}, "Snippet": "Photo. " * 500,
+    }]}})
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="photos", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="s",
+    ))
+    client, = outcome.events[1].payload["refs"]
+    preview, = json.loads(outcome.model_content)["refs"]
+    assert client["images"] == [thumb]
+    assert client["url"] == preview["url"] == thumb
+    assert client["reference_tag"] == preview["reference_tag"] == "ref_web_" + sha256(thumb.encode()).hexdigest()[:24]
+    assert preview["images"] == [signed]
+    assert outcome.model_content.count(thumb) == outcome.model_content.count(signed) == 1
+
+
 @pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single-with-raw-receipt"])
-def test_search_preview_keeps_signed_image_urls_for_stream_repair(tmp_path, immediate):
+@pytest.mark.parametrize("thumbnail", [False, True], ids=["original-only", "with-thumbnail"])
+def test_search_preview_keeps_signed_image_urls_for_stream_repair(tmp_path, immediate, thumbnail):
     from box_agent.core import _SignedWebImageUrlStreamRewriter, _signed_web_image_url_map
 
     storage = ToolResultStorage(tmp_path, default_result_limit=6_000 if immediate else 32_000,
@@ -1182,8 +1266,9 @@ def test_search_preview_keeps_signed_image_urls_for_stream_repair(tmp_path, imme
         f"https://p26-volcsearch-sign.byteimg.com/train-{i}.jpg?x-expires=9&x-signature=a%2Fb"
         for i in range(14)
     }
+    extra = {"thumbnail": "https://example.org/t.jpg"} if thumbnail else {}
     text = json.dumps({"Result": {"ImageResults": [
-        {"Title": "Train", "Url": source, "Image": {"Url": signed},
+        {"Title": "Train", "Url": source, "Image": {"Url": signed, **extra},
          "Snippet": " ".join(f"Photo from route {n}." for n in range(23))}
         for source, signed in images.items()
     ]}})
@@ -1193,6 +1278,10 @@ def test_search_preview_keeps_signed_image_urls_for_stream_repair(tmp_path, imme
         result=ToolResult(success=True, content=text, raw_output=raw), visible_content=text, visible_error=None,
         result_storage=storage, session_id="s",
     ))
+    client_refs = outcome.events[1].payload["refs"]
+    assert {ref["url"]: ref["images"] for ref in client_refs} == {
+        source: [extra.get("thumbnail", signed)] for source, signed in images.items()
+    }
     if immediate:
         assert outcome.events[0].raw_output["_persisted_output"]["path"] in messages[-1].content
     else:
@@ -1202,8 +1291,11 @@ def test_search_preview_keeps_signed_image_urls_for_stream_repair(tmp_path, imme
 
     preview, end = json.JSONDecoder().raw_decode(messages[-1].content)
     assert end <= (6_000 if immediate else 64_000)
+    assert {ref["url"]: ref["reference_tag"] for ref in preview["refs"]} == {
+        ref["url"]: ref["reference_tag"] for ref in client_refs
+    }
     assert {ref["url"]: ref["images"] for ref in preview["refs"]} == {
-        source: [signed] for source, signed in images.items()
+        source: [extra["thumbnail"], signed] if thumbnail else [signed] for source, signed in images.items()
     }
     restored = Message.model_validate_json(messages[-1].model_dump_json())
     unrelated = restored.model_copy(update={"content": restored.content[:end] + "\nUnrelated text"})

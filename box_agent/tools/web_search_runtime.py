@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -32,6 +32,28 @@ _WEB_SEARCH_IMAGE_LIST_KEYS: Final[tuple[str, ...]] = (
     "image_urls",
     "imageUrls",
 )
+
+
+def iter_signed_web_image_urls(value: Any) -> Iterator[str]:
+    """Find the exact VolcSearch URLs that can repair stripped signatures."""
+    if isinstance(value, dict):
+        for nested in value.values():
+            yield from iter_signed_web_image_urls(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            yield from iter_signed_web_image_urls(nested)
+    elif isinstance(value, str) and "?" in value:
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return
+        if (
+            parts.scheme.casefold() == "https"
+            and (parts.hostname or "").casefold().endswith("volcsearch-sign.byteimg.com")
+            and "x-expires=" in parts.query
+            and "x-signature=" in parts.query
+        ):
+            yield value
 
 
 def _web_search_http_url(value: Any) -> str:
@@ -170,7 +192,15 @@ def _normalize_web_search_refs(payload: Any, *, for_preview: bool = False) -> li
         title = _search_item_title(item)
         if not title and image_details:
             title = str(image_details[0].get("alt") or "").strip()
-        title = title or source_url
+        images = [detail["url"] for detail in image_details]
+        if for_preview:
+            # A client thumbnail can hide the signed original needed for stream repair.
+            images = list(dict.fromkeys([*images, *iter_signed_web_image_urls(item)]))
+        if for_preview and source_url in images:
+            # Keep the source once, including when the title would fall back to it.
+            images.remove(source_url)
+        else:
+            title = title or source_url
 
         domain = str(
             _first_present(
@@ -201,7 +231,7 @@ def _normalize_web_search_refs(payload: Any, *, for_preview: bool = False) -> li
 
         ref: dict[str, Any] = {
             "date": str(publish_time or "").strip(),
-            "images": [detail["url"] for detail in image_details],
+            "images": images,
             "score": score,
             "title": title,
             "url": source_url,

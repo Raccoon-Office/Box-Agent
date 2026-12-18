@@ -24,13 +24,12 @@ from itertools import count as step_counter
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable, Final
-from urllib.parse import urlsplit
 
 from ..cache_fingerprint import build_cache_fingerprint
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
 from ..tools.local_tool_exposure import event_reports_file_change, triggered_local_tools
-from ..tools.web_search_runtime import decode_web_search_result
+from ..tools.web_search_runtime import decode_web_search_result, iter_signed_web_image_urls
 from ..config import AgentConfig, OUTPUT_RESERVE_CAP_TOKENS, ToolLimitsConfig
 from ..llm.capabilities import bound_context_token_limit, model_context_window
 from ..context_resources import (
@@ -580,32 +579,6 @@ def _signed_web_image_url_map(messages: list[Message]) -> dict[str, str]:
     """Map unsigned VolcSearch image paths to exact signed tool-result URLs."""
     signed_urls: dict[str, str] = {}
 
-    def visit(value: Any) -> None:
-        if isinstance(value, dict):
-            for nested in value.values():
-                visit(nested)
-            return
-        if isinstance(value, list):
-            for nested in value:
-                visit(nested)
-            return
-        if not isinstance(value, str) or "?" not in value:
-            return
-        try:
-            parts = urlsplit(value)
-        except ValueError:
-            return
-        hostname = (parts.hostname or "").casefold()
-        if (
-            parts.scheme.casefold() != "https"
-            or not hostname.endswith("volcsearch-sign.byteimg.com")
-            or "x-expires=" not in parts.query
-            or "x-signature=" not in parts.query
-        ):
-            return
-        unsigned = value.split("?", 1)[0]
-        signed_urls[unsigned] = value
-
     for message in messages:
         if message.role != "tool" or message.name != WEB_SEARCH_TOOL_NAME:
             continue
@@ -618,7 +591,8 @@ def _signed_web_image_url_map(messages: list[Message]) -> dict[str, str]:
             payload, _ = decode_web_search_result(content)
         except (ValueError, RecursionError):
             continue
-        visit(payload)
+        for url in iter_signed_web_image_urls(payload):
+            signed_urls[url.split("?", 1)[0]] = url
     return signed_urls
 
 def _restore_signed_web_image_urls(

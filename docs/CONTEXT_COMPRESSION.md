@@ -302,11 +302,12 @@ and results whose write fails retain their current content.
 When either limit requires shortening an eligible structured `web_search`
 result, storage saves the full text first. The model preview includes
 `full_result_path`, a source count and `refs`. It reserves titles, complete
-URLs and citation tags for every source. When present, `refs[].images` keeps
-the full image URLs, including signatures, separately from the source page.
-These URLs count toward the budget and remain available for signature recovery.
-Searches share the required reduction
-in proportion to the text that can be removed, including path and JSON escaping
+URLs and citation tags for every source. The preview keeps the client's
+image selection and adds any signed VolcSearch URLs needed to restore image
+links, even when the client receives a thumbnail. Within each source, an
+exact match with `url` is omitted from `images`. Distinct signatures count
+separately toward the budget. Searches share the required reduction in
+proportion to the text that can be removed, including path and JSON escaping
 costs in the calculation. Top-level arrays remain arrays in client tool results.
 Source events and model previews share URL-based tags. Previews of older results
 without bound tags omit positional citations.
