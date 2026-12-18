@@ -65,6 +65,34 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_delegated_title_survives_restart_and_ordinary_followup_without_title_model(tmp_path):
+    origin = {"parentSessionId": "cloud", "operationId": "start"}
+    titles = asyncio.Queue()
+
+    def observe(params):
+        if params["update"]["sessionUpdate"] == "session_info_update":
+            titles.put_nowait(params["update"]["title"])
+
+    async with wire_agent(tmp_path, on_update=observe) as (rpc, host, requests, _):
+        await rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+                                 "_meta": {"deviceDelegationReceiver": {"version": 1}}})
+        sid = await new(rpc, tmp_path)
+        await prompt(rpc, sid, turnId="first", deviceDelegation=origin, title="展会预算")
+        assert await asyncio.wait_for(titles.get(), 3) == "展会预算"
+        await prompt(rpc, sid, turnId="send", deviceDelegation={**origin, "operationId": "send"})
+        assert not host._sessions[sid].auto_title_pending and titles.empty()
+        assert not any(r.headers.get("X-RACCOON-Call-Kind") == "title_generate" for r in requests)
+
+    async with wire_agent(tmp_path, on_update=observe) as (rpc, host, requests, _):
+        await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert await asyncio.wait_for(titles.get(), 3) == "展会预算"
+        await prompt(rpc, sid, turnId="user")
+        await asyncio.gather(*host._session_title_tasks.values())
+        assert titles.empty()
+        assert not any(r.headers.get("X-RACCOON-Call-Kind") == "title_generate" for r in requests)
+
+
+@pytest.mark.asyncio
 async def test_pending_title_finishes_before_idle_retirement(tmp_path):
     started, release = asyncio.Event(), asyncio.Event()
     titles = asyncio.Queue()

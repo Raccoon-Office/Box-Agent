@@ -25,7 +25,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
+import json
 from typing import Any
 
 from .base import Tool, ToolResult
@@ -133,10 +135,28 @@ def _validate_fire_at(value: str) -> tuple[bool, str]:
     return True, ""
 
 
+ScheduleHost = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+async def _schedule_action(host: ScheduleHost, action: str, params: dict[str, Any]) -> ToolResult:
+    try:
+        data = await host(action, params)
+    except Exception as exc:
+        return ToolResult(success=False, error=str(exc))
+    if action == "list":
+        return ToolResult(success=True, content=json.dumps(data, ensure_ascii=False), raw_output=data)
+    if not data.get("draftId"):
+        return ToolResult(success=False, error="未收到待确认的计划草稿，请先核对操作结果。")
+    return ToolResult(success=True, content="已提交定时计划草稿，等待用户确认。尚未保存变更。", raw_output=data)
+
+
 class CreateScheduledTaskTool(Tool):
     """在桌面端弹出"预填好的定时任务创建窗口"，由用户最终确认保存。"""
 
     parallel_safe = False
+
+    def __init__(self, host: ScheduleHost | None = None):
+        self.host = host
 
     @property
     def name(self) -> str:
@@ -144,6 +164,10 @@ class CreateScheduledTaskTool(Tool):
 
     @property
     def description(self) -> str:
+        if self.host is not None:
+            return ("向用户提交待确认的定时计划草稿。先确认任务、频率和时间。使用北京时间，"
+                    "周期任务使用五段 cron，至少相隔 60 分钟。一次性计划用 once 和 fire_at。"
+                    "用户确认保存后才生效。")
         return (
             "在桌面客户端弹出一个【预填好的定时任务创建窗口】，由用户最终核对并点击保存来真正创建任务。\n"
             "\n"
@@ -248,6 +272,9 @@ class CreateScheduledTaskTool(Tool):
             "fire_at": draft_fire_at,
         }
 
+        if self.host is not None:
+            return await _schedule_action(self.host, "create", draft)
+
         return ToolResult(
             success=True,
             content=(
@@ -256,3 +283,52 @@ class CreateScheduledTaskTool(Tool):
             ),
             raw_output={"kind": SCHEDULE_DRAFT_KIND, "draft": draft},
         )
+
+
+class ScheduleTool(Tool):
+    """Optional plan management for hosts offering user-confirmed changes."""
+
+    parallel_safe = False
+
+    def __init__(self, host: ScheduleHost, action: str):
+        self.host, self.action = host, action
+
+    @property
+    def name(self) -> str:
+        return "schedule_" + self.action
+
+    @property
+    def description(self) -> str:
+        return {"list": "查询用户的定时计划及版本。", "cancel": "提交取消指定计划的草稿，等待用户确认。",
+                "update": "提交完整的修改计划草稿，保留原计划中未修改的设置，等待用户确认。"}[self.action]
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        text = {"type": "string", "minLength": 1, "maxLength": 256}
+        if self.action == "list":
+            fields = {"cursor": text, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}
+            required = []
+        else:
+            fields = {"scheduleId": text, "version": text}
+            required = list(fields)
+            if self.action == "update":
+                schema = CreateScheduledTaskTool().parameters
+                fields.update(schema["properties"])
+                required.extend(schema["required"])
+        return {"type": "object", "properties": fields, "required": required, "additionalProperties": False}
+
+    async def execute(self, **params: Any) -> ToolResult:
+        if self.action == "update":
+            identity = {k: params.pop(k) for k in ("scheduleId", "version")}
+            draft = await CreateScheduledTaskTool().execute(**params)
+            if not draft.success:
+                return draft
+            params = {**identity, **draft.raw_output["draft"]}
+        return await _schedule_action(self.host, self.action, params)
+
+
+def create_schedule_tools(host: ScheduleHost | None = None) -> list[Tool]:
+    tools: list[Tool] = [CreateScheduledTaskTool(host)]
+    if host:
+        tools.extend(ScheduleTool(host, action) for action in ("list", "update", "cancel"))
+    return tools
