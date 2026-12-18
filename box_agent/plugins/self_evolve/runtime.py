@@ -413,6 +413,10 @@ class LearningQueue:
         for window in windows:
             if window.window_id in completed:
                 continue
+            owner = window.turn.step_skills[window.failed_step]
+            if owner is not None and owner.generation is None:
+                completed[window.window_id] = {**window.record(), "fact_ids": [], "skipped": "unconfirmed_version"}
+                continue
             extractor = FactExtractor(self.model)
             new_facts = await extractor.extract(window, extraction_id=identity)
             await run_session_io(self.reader.validate_job, window.turn.job)

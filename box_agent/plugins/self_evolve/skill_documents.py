@@ -158,9 +158,12 @@ class SkillDocuments:
         with self.records.locked(path) as fd:
             copies = self._copies(key)
             if not market and copies and all(p.parent.name == version_folder(version) for p in copies):
+                generation, reset = self.records.copy_epoch(fd)
                 if sampled is not None:
+                    if sampled[0] <= reset:
+                        return None, None
                     self.records.copy_seen_at(fd, sampled[1])
-                return version, self.records.copy_generation(fd)
+                return version, generation
             doc = self.records.load(skill.name)
             selected = self.records.select_version(doc, version, copies, sampled, lock_fd=fd,
                                                    origin=_origin(skill), market=market)
@@ -209,8 +212,9 @@ class SkillDocuments:
         version = doc.get("base_revision")
         if not version:
             return 0
-        if copies and self.records.copy_generation(lock_fd) != doc.get("base_generation", 0):
-            self.records.copy_generation(lock_fd, doc.get("base_generation", 0))
+        epoch = doc.get("base_generation", 0), doc.get("generation_started_ns", 0)
+        if copies and self.records.copy_epoch(lock_fd) != epoch:
+            self.records.copy_epoch(lock_fd, epoch)
         rows = ranked_observations(doc, SkillVersion(doc["skill"], version), invalidated)
         changed = 0
         for path in copies:
@@ -279,7 +283,7 @@ class UserSkillLoader:
             return None
 
     def _document(self, skill, use_experience, *, validated=False, sampled=None):
-        generation = 0
+        generation = None
         if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None, generation
         # The synchronous fallback after a timeout must never start another file read.
@@ -344,11 +348,13 @@ class UserSkillLoader:
             )
             if original is not None:
                 views[name] = (original, skill)
+            metadata = json.loads(ref.metadata_json)
             if version is None:
+                metadata["base_generation"] = None
+                references[name] = replace(ref, metadata_json=json.dumps(metadata, ensure_ascii=False))
                 continue
             prompt = skill.to_prompt()
             revision = sha256(prompt.encode()).hexdigest()
-            metadata = json.loads(ref.metadata_json)
             metadata.update(base_revision=version, base_generation=generation,
                             revision=revision, total_lines=len(prompt.splitlines()))
             references[name] = replace(ref, prompt=prompt, revision=revision,

@@ -7,6 +7,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 import re
+from struct import Struct
 from tempfile import NamedTemporaryFile
 from time import time_ns
 from urllib.parse import quote
@@ -17,6 +18,7 @@ from .store import lock_file
 
 MAX_ITEMS = 10
 MAX_ITEM_CHARS = 100
+_COPY_EPOCH = Struct(">QQ")  # Generation and its reset time in nanoseconds.
 
 
 def file_key(name: str) -> str:
@@ -220,14 +222,15 @@ class LocalRecords:
         return previous
 
     @staticmethod
-    def copy_generation(fd: int, generation: int | None = None) -> int:
-        """Cache the published generation after the 8-byte confirmation timestamp."""
+    def copy_epoch(fd: int, epoch: tuple[int, int] | None = None) -> tuple[int, int]:
+        """Cache the published generation and reset boundary after the confirmation timestamp."""
         os.lseek(fd, 9, os.SEEK_SET)
-        if generation is None:
-            return int.from_bytes(os.read(fd, 8), "big")
-        if os.write(fd, generation.to_bytes(8, "big")) != 8:
+        if epoch is None:
+            data = os.read(fd, _COPY_EPOCH.size)
+            return _COPY_EPOCH.unpack(data.ljust(_COPY_EPOCH.size, b"\0"))
+        if os.write(fd, _COPY_EPOCH.pack(*epoch)) != _COPY_EPOCH.size:
             raise OSError("Incomplete Skill generation")
-        return generation
+        return epoch
 
     def select_version(self, doc: dict, revision: str, copies: set[Path],
                        sampled: tuple[int, int] | None = None, *, lock_fd: int | None = None,
@@ -237,8 +240,11 @@ class LocalRecords:
         ``sampled`` is the (start, end) wall-clock window in which the caller read
         the Skill catalog. Overlapping reads can return in either order. Only
         a read started after the last confirmation may clear another version.
-        A rejected read still identifies its own source for attribution.
+        Never give a pre-reset sample the new generation, even after rollback
+        to a version with the same name.
         """
+        if sampled is not None and sampled[0] <= doc.get("generation_started_ns", 0):
+            return None
         current = recorded_version(doc)
         # An installer may remove its marker for a while. A lower-priority
         # frontmatter version from that same installation cannot replace it.
@@ -250,7 +256,7 @@ class LocalRecords:
         if lock_fd is not None:
             confirmed = max(confirmed, self.copy_seen_at(lock_fd))
         if current and current != revision and sampled is not None and confirmed >= sampled[0]:
-            return revision
+            return None
         changed = False
         if doc.get("base_revision") != revision:
             if current and current != revision:
@@ -259,7 +265,8 @@ class LocalRecords:
                 copies.clear()
                 doc.pop("last_qa_id", None)
                 doc.pop("market_origins", None)
-                doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000,
+                reset = time_ns()
+                doc.update(facts={}, observations={}, reset_at=reset // 1_000_000, generation_started_ns=reset,
                            base_generation=doc.get("base_generation", 0) + 1)
             doc["base_revision"] = revision
             changed = True

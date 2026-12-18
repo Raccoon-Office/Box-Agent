@@ -439,3 +439,47 @@ async def test_open_turn_before_upgrade_cannot_relearn_after_rollback(tmp_path):
         assert {row["base_generation"] for row in latest["facts"].values()} == {2}
     finally:
         await app.aclose()
+
+
+@pytest.mark.parametrize("published", [False, True])
+async def test_catalog_captured_before_rollback_cannot_claim_the_new_generation(
+    tmp_path, monkeypatch, published,
+):
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    path = loader.get_skill("demo").skill_path
+    original = path.read_text().replace("name: demo", "name: demo\nversion: release-a")
+    path.write_text(original)
+    loader.discover_skills()
+    try:
+        llm = LearningProvider()
+        first, rt = await open_session(app, config_at(tmp_path), loader, llm)
+        second, current = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        tool = second.agent.tools["get_skill"]
+        assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "release-a"
+        native = rt.source_loader.avalidate_references
+        switched = False
+
+        async def roll_back_after_sampling(names, **kwargs):
+            nonlocal switched
+            snapshot = await native(names, **kwargs)
+            if "demo" in names and not switched:
+                switched = True
+                path.write_text(original.replace("release-a", "release-b"))
+                assert (await tool.execute("demo")).raw_output["skill_reference"]["base_generation"] == 1
+                path.write_text(original)
+                assert (await tool.execute("demo")).raw_output["skill_reference"]["base_generation"] == 2
+                if published:
+                    await chat(second)
+                    await asyncio.wait_for(current.drain(), 3)
+            return snapshot
+
+        monkeypatch.setattr(rt.source_loader, "avalidate_references", roll_back_after_sampling)
+        await chat(first)
+        assert switched
+        await asyncio.wait_for(rt.drain(), 3)
+        doc = rt.records.load("demo")
+        assert len(doc["facts"]) == len(doc["observations"]) == int(published)
+        assert not llm.learning
+        assert ("先核对已安装的名称。" in (await tool.execute("demo")).content) == published
+    finally:
+        await app.aclose()

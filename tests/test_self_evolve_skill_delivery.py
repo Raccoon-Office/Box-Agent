@@ -854,7 +854,14 @@ async def test_busy_optional_reader_cannot_confirm_a_market_version_from_frontma
         read = await tool.execute("demo")
         assert read.success and "METHOD_BODY" in read.content and BEGIN not in read.content
         assert not read.raw_output["skill_reference"].get("base_revision")
+        assert read.raw_output["skill_reference"]["base_generation"] is None
         assert published.exists()
+        _ = [event async for event in run_qa(session, "Read demo and try an absent Skill.")]
+        await asyncio.wait_for(rt.drain(), 3)
+        job, = rt.store.jobs()
+        window, = job["progress"]["error_windows"].values()
+        assert window["skipped"] == "unconfirmed_version" and not window["fact_ids"]
+        assert not job["progress"]["result_refs"]
     finally:
         await app.aclose()
 
