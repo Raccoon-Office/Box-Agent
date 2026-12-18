@@ -209,7 +209,7 @@ class SkillDocuments:
             if doc.get("base_revision") == revision:
                 current = self.path(origin, revision)
                 copies.add(current)
-        version = doc.get("base_revision")
+        version = recorded_version(doc)
         if not version:
             return 0
         epoch = doc.get("base_generation", 0), doc.get("generation_started_ns", 0)

@@ -457,15 +457,23 @@ async def test_correction_retains_history_and_shared_evidence_across_installatio
 
 
 @pytest.mark.parametrize("action", ["disable", "correct"])
-async def test_read_only_session_manages_experience_without_starting_learning(tmp_path, action):
+@pytest.mark.parametrize("market", [False, True])
+async def test_read_only_session_manages_experience_without_starting_learning(tmp_path, action, market):
     loader = loader_at(tmp_path / "skills")
+    version = "release-a" if market else "_unversioned"
+    if market:
+        source = loader.get_skill("demo").skill_path
+        source.write_text(source.read_text().replace("name: demo", "name: demo\nversion: 1.0"))
+        marker = source.parent / ".skill-installation.json"
+        installed = json.dumps({"source": "hub", "versionId": version})
+        marker.write_text(installed)
+        loader.discover_skills()
     ctx = SessionContext(config_at(tmp_path), SessionOptions(), HostBindings())
     writer = ExperienceRuntime(ctx)
     writer.source_loader = loader
     await writer.start(LearningProvider())
     await writer.drain()
     try:
-        version = "_unversioned"
         f = fact("f", "demo", version=version)
         writer.records.commit("demo", [f], [{"record": observation("o", [f], "REMOVE_ME"),
                                             "reason": "prior", "expected_revision": 0}], writer.store)
@@ -475,6 +483,8 @@ async def test_read_only_session_manages_experience_without_starting_learning(tm
     finally:
         await writer.aclose()
         await writer.drain()
+    if market:
+        marker.unlink()
     read = ExperienceRuntime(SessionContext(config_at(tmp_path, learn=False, use_experience=True),
                                             SessionOptions(), HostBindings()))
     read.source_loader = loader
@@ -493,6 +503,19 @@ async def test_read_only_session_manages_experience_without_starting_learning(tm
     assert "REMOVE_ME" not in path.read_text()
     assert not read.learning and not read.store.jobs() and read.model is None
     await read.aclose()
+    if market:
+        from tests.test_self_evolve_qa_switches import open_session
+
+        marker.write_text(installed)
+        app = create_runtime()
+        try:
+            cfg = config_at(tmp_path, learn=False, use_experience=True)
+            session, _ = await open_session(app, cfg, loader, LearningProvider())
+            result = await session.agent.tools["get_skill"].execute("demo")
+            assert result.raw_output["skill_reference"]["base_revision"] == version
+            assert result.success and "REMOVE_ME" not in result.content
+        finally:
+            await app.aclose()
 
 
 @pytest.mark.parametrize("stage", ["read", "refresh", "sync", "marker"])

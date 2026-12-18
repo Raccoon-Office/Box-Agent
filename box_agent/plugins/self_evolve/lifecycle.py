@@ -34,7 +34,7 @@ class MemoryLifecycle:
             raise ValueError("disable reason must be nonempty valid text")
         async with self.store.user_lock():
             result = await run_session_io(self._disable, oid, reason, "disable:" + digest(oid, reason, identity))
-            await self.runtime.sync_skills()
+            await self.runtime.sync_skills(published_only=True)
             return result
 
     def _invalidate(self, key, state):
@@ -73,7 +73,7 @@ class MemoryLifecycle:
     async def _finish_invalidation(self, key, state):
         if state["status"] != "completed":
             await run_session_io(self._invalidate, key, state)
-            await self.runtime.sync_skills()
+            await self.runtime.sync_skills(published_only=True)
             state["status"] = "completed"
             await run_session_io(self.store.save_workflow, key, state)
         return state

@@ -209,11 +209,11 @@ class ExperienceRuntime:
             self._worker = self._manager.start(queue, llm, self.config)
             return queue.route
 
-    async def sync_skills(self) -> int:
+    async def sync_skills(self, *, published_only=False) -> int:
         if self.store is None:
             return 0
         try:
-            return await LearningQueue(self).sync_skills(live=True)
+            return await LearningQueue(self).sync_skills(live=True, published_only=published_only)
         finally:
             if self.skill_loader is not None:
                 await self.skill_loader.refresh()
@@ -332,8 +332,9 @@ class LearningQueue:
         except Exception as error:
             self.diagnose("skill_sync", error)
 
-    async def sync_skills(self, skills: set[str] | None = None, *, live=False) -> int:
-        loader = self.source_loader
+    async def sync_skills(self, skills: set[str] | None = None, *, live=False, published_only=False) -> int:
+        # Withdrawals must update existing copies even during a market reinstall.
+        loader = None if published_only else self.source_loader
         sampled = None
         if live and isinstance(loader, SkillLoader):
             # Remember when the catalog was read: by the time the Skill lock is
