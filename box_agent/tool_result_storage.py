@@ -101,6 +101,7 @@ class ToolResultDelivery:
     error: str | None
     raw_output: dict[str, Any] | None
     model_content: str
+    raw_path_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,6 +473,8 @@ class ToolResultStorage:
             error = content
         elif error is not None:
             error = bound_output_text(error, directory, label + "-error", inline_limit=MAX_INLINE_OUTPUT_BYTES)
+        raw_path_only = False
+        incoming_model_content = model_content
         model_content = (
             content if model_content == original_content else
             bound_output_text(model_content, directory, label + "-model", inline_limit=MAX_INLINE_OUTPUT_BYTES)
@@ -480,6 +483,9 @@ class ToolResultStorage:
             raw_output, notice = self._externalize_raw_output(raw_output, directory, label, raw_output_preview)
             content += "\n\n" + notice
             if raw_output_notice_in_model:
+                raw_path_only = (
+                    model_content == incoming_model_content and raw_output["_persisted_output"]["file_complete"]
+                )
                 model_content += "\n\n" + notice
             if error is not None:
                 error += "\n\n" + notice
@@ -494,7 +500,7 @@ class ToolResultStorage:
                 error = content
             elif error is not None:
                 error = bound_output_text(error, directory, label + "-event-error", inline_limit=OUTPUT_REPLY_BYTES)
-        return ToolResultDelivery(content, error, raw_output, model_content)
+        return ToolResultDelivery(content, error, raw_output, model_content, raw_path_only=raw_path_only)
 
     def _externalize_raw_output(
         self, raw_output: dict[str, Any], directory: Path, label: str,
@@ -635,6 +641,7 @@ class ToolResultStorage:
         """Persist largest fresh results until their aggregate fits the budget."""
 
         candidates: list[tuple[int, int, Message]] = []
+        original_chars = 0
         # User/host injections can follow a tool batch before it is first sent.
         # Only a model response closes that batch; a local reply has not sent it.
         last_assistant = next(
@@ -642,18 +649,18 @@ class ToolResultStorage:
         )
         for index in range(last_assistant + 1, len(messages)):
             message = messages[index]
-            if (message.role != "tool" or not message.tool_call_id
-                    or message.tool_result_budget_exempt or message._tool_result_submitted):
-                continue
-            # Legacy receipts stay frozen. New failure previews still occupy
-            # the unsent batch, even after their full log has been saved.
-            if message.tool_result_budget_exempt is None and is_persisted_output(message.content):
+            if message.role != "tool" or not message.tool_call_id or message._tool_result_submitted:
                 continue
             size = _content_size(message.content)
-            if size > 0:
+            # Protected text still consumes context even when it cannot be rewritten.
+            original_chars += size
+            # Legacy receipts stay frozen. New failure previews explicitly allow
+            # the batch to shorten them while keeping the path to the full log.
+            if message.tool_result_budget_exempt is None and is_persisted_output(message.content):
+                continue
+            if size and not message.tool_result_budget_exempt:
                 candidates.append((size, index, message))
 
-        original_chars = sum(size for size, _, _ in candidates)
         remaining_chars = original_chars
         edits: dict[int, dict[str, Any]] = {}
         for size, index, message in sorted(candidates, key=lambda item: -item[0]):

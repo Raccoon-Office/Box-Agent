@@ -334,11 +334,11 @@ def process_tool_result(
         )
     visible_content, visible_error, model_content = delivery.content, delivery.error, delivery.model_content
     if model_content != tool_message.content:
-        # Final delivery may have added a file reference or a failure notice.
-        # Preserve that bounded reply in the projected message, including on resume.
-        tool_message = tool_message.model_copy(update={
-            "content": model_content, "tool_result_budget_exempt": True,
-        })
+        # A raw JSON path alone leaves the existing rewrite policy unchanged.
+        updates: dict[str, Any] = {"content": model_content}
+        if not delivery.raw_path_only:
+            updates["tool_result_budget_exempt"] = True
+        tool_message = tool_message.model_copy(update=updates)
     result_event = ToolCallResult(
         **event_metadata,
         content=visible_content,

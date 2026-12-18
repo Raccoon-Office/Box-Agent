@@ -165,6 +165,7 @@ def test_processed_model_context_is_not_persisted_or_reprocessed(
 
     assert immediate.content == processed.content
     assert aggregate.fresh_count == 0
+    assert aggregate.original_chars == aggregate.remaining_chars == len(processed.content)
     assert messages[0].content == "compact semantic context"
     assert not (tmp_path / "session-a" / "tool-results").exists()
 
@@ -336,6 +337,7 @@ def test_receipt_from_an_older_log_is_not_persisted_again(tmp_path: Path) -> Non
         reopened, tools={"bash": _Tool()}, session_id="s",
     )
     assert outcome.persisted_count == 0
+    assert outcome.original_chars == outcome.remaining_chars == len(receipt)
     assert reopened[0].content == receipt
 
 
@@ -506,6 +508,7 @@ def test_local_reply_preserves_pending_batch_and_submission_boundary(tmp_path, s
     outcome = storage.enforce_fresh_budget(messages, tools={"bash": _Tool()}, session_id="pending")
     if submitted:
         assert outcome.fresh_count == outcome.persisted_count == 0
+        assert outcome.original_chars == outcome.remaining_chars == 0
         assert messages[1:5] == results
     else:
         assert outcome.fresh_count == 4
