@@ -265,7 +265,7 @@ async def test_agent_sends_and_replays_full_long_summary_with_original_whitespac
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("history_chars", [100_000, 45_000], ids=["history-overflow", "summary-instruction-overflow"])
+@pytest.mark.parametrize("history_chars", [100_000, 46_000], ids=["history-overflow", "summary-instruction-overflow"])
 async def test_agent_trims_an_over_budget_summary_and_resumes(tmp_path, history_chars):
     llm = CompactionE2ELLM()
     token_limit = 16_000
@@ -288,7 +288,7 @@ async def test_agent_trims_an_over_budget_summary_and_resumes(tmp_path, history_
     summary_tokens = _fallback_context_estimate([
         *agent.messages, Message(role="user", source="runtime", content=_summary_request(8_192)),
     ], {}, llm=llm)
-    if history_chars == 45_000:
+    if history_chars == 46_000:
         assert history_tokens < token_limit
     else:
         assert history_tokens > token_limit
