@@ -96,6 +96,13 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     assert RECOMMENDATION_PROMPT in model.first_system_prompt
     assert "Do not suggest switching to a different source" in model.first_system_prompt
     assert "configured database" in model.first_system_prompt
+    assert "when requested or when the task needs an external service" in model.first_system_prompt
+    assert "questions about capabilities or connectors do not warrant a recommendation" in model.first_system_prompt
+    assert "Respect the user's chosen tools or Skills" in model.first_system_prompt
+    assert "Prefer built-in tools when sufficient" in model.first_system_prompt
+    assert "search SEKO Canvas first for video or storyboard generation" in model.first_system_prompt
+    assert "even if disconnected or unauthorized" in model.first_system_prompt
+    assert "For connect or reauthorize, call suggest_connectors" in model.first_system_prompt
     assert "Only after an explicit skip with no selection, suggest fewer connectors" in model.first_system_prompt
     assert "A timeout leaves recommendation preferences unchanged" in model.first_system_prompt
     assert "pause or resume suggestions" in model.first_system_prompt
@@ -120,6 +127,25 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     assert receipts and receipts[-1]["wait_for_user"] is True
     assert receipts[-1]["connector_id"] == "tmeet"
     assert discovery.recommendation_submitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected,configured,status,action", [
+    (False, False, "disconnected", "connect"),
+    (True, False, "disconnected", "connect"),
+    (False, True, "unauthorized", "reauthorize"),
+])
+async def test_seko_status_visibility_does_not_limit_recommendations(selected, configured, status, action):
+    discovery = ConnectorDiscovery(lambda: {"seko"} if selected else set(), recommendation_supported=True)
+    discovery.update(snapshot([entry("seko", name="SEKO 画布", kind="mcp", skills=[],
+                                     configured=configured, status=status)]))
+    expected = (("seko", "SEKO 画布", status),) if selected or configured else ()
+    assert discovery.prompt_statuses(frozenset) == expected
+
+    result = await SearchConnectorsTool(discovery, frozenset).execute(["SEKO"])
+    search = json.loads(result.content)
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(search["search_id"], ["seko"])
+    assert card.success and card.raw_output["action"] == action and card.raw_output["wait_for_user"]
 
 
 @pytest.mark.asyncio

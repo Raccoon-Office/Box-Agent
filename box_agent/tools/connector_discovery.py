@@ -40,8 +40,14 @@ RECOMMENDATION_PROMPT = (
     "with the latest search_id and up to three exact candidate IDs for the same step. For an "
     "uninstalled cloud connector (action=connect), the client downloads it after the user's choice. "
     "Use another source only if it meets the user's requirements. "
-    "For videos and storyboards, search SEKO Canvas first unless the user chose another route. "
-    "If SEKO is unavailable, offer another route. Load HyperFrames only on the chosen local route. "
+    "Recommend connectors when requested or when the task needs an external service. "
+    "Mere mentions, comparisons, or questions about capabilities or connectors do not warrant a recommendation. "
+    "Respect the user's chosen tools or Skills. Prefer built-in tools when sufficient "
+    "(e.g., drafting PPTs or documents). "
+    "Unless the user chooses another route, search SEKO Canvas first for video or storyboard generation, "
+    "even if disconnected or unauthorized. For connect or reauthorize, call suggest_connectors "
+    "to show the card. A text reply alone is insufficient. "
+    "Offer alternatives only if SEKO cannot fulfill the request. Load HyperFrames only on the chosen local route. "
     "After a skip or timeout, do not repeat that card in the automatic continuation. "
     "Only after an explicit skip with no selection, suggest fewer connectors in this chat, especially for the same task. "
     "A timeout leaves recommendation preferences unchanged. "
@@ -216,7 +222,8 @@ class ConnectorDiscovery:
             connector_id = entry["id"]
             if connector_id in self.skipped_connector_ids:
                 continue
-            if connector_id != "seko" and not entry["configured"] and connector_id not in selected:
+            legacy_seko = connector_id == "seko" and not self.recommendation_supported
+            if not legacy_seko and not entry["configured"] and connector_id not in selected:
                 continue
             name = escape(" ".join(entry["name"].splitlines()), quote=False)
             if live_mcp_ids is None and entry["kind"] == "mcp" and self.permitted(connector_id):
