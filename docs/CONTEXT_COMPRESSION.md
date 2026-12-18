@@ -299,18 +299,40 @@ contents and counts each preview's actual length, including its recovery path.
 It stops when the batch fits or it exhausts the candidates. Multimedia results
 and results whose write fails retain their current content.
 
+For a short tool outcome followed by a raw JSON notice, storage can shorten
+the notice and retain the outcome and direct path. In this case `persistedPath`
+points to the existing JSON file and no extra text receipt is written.
+If the path is missing, points to a symlink or directory, or cannot be
+checked, storage keeps the original message and continues with other results.
+
 When either limit requires shortening an eligible structured `web_search`
 result, storage saves the full text first. The model preview includes
 `full_result_path`, a source count and `refs`. It reserves titles, complete
 URLs and citation tags for every source. The preview keeps the client's
 image selection and adds any signed VolcSearch URLs needed to restore image
 links, even when the client receives a thumbnail. Within each source, an
-exact match with `url` is omitted from `images`. Distinct signatures count
+exact match with `url` is omitted from `images`. The preview omits a missing
+title or one identical to `url`, preserving the client title. Distinct signatures count
 separately toward the budget. Searches share the required reduction in
 proportion to the text that can be removed, including path and JSON escaping
 costs in the calculation. Top-level arrays remain arrays in client tool results.
-Source events and model previews share URL-based tags. Previews of older results
+Before binding URL-based tags, source events and model previews use the same
+image candidates, excluding addresses with unescaped whitespace or control
+characters. Previews of older results
 without bound tags omit positional citations.
+
+Deduplication, citation binding and previews recognize `source_url`,
+`article_url` and their camelCase variants. Protocol-relative links and bare
+domains default to HTTPS, preserving the query string. For top-level `refs`,
+the source event uses `url` and a deduplicated `images` list so the desktop
+client cannot reinsert a discarded or duplicate thumbnail through an alias.
+The original tool result retains the provider fields.
+
+The preview skips site logos from `LogoUrl` when collecting signed images.
+The client and the saved result retain the original field.
+Signature recovery accepts only whole URLs with
+separate, nonempty `x-expires` and `x-signature` parameters. Strings with
+unescaped whitespace or control characters are excluded.
 
 If the page body was already excerpted, the preview points directly to the full
 file for this session. If that file is unavailable, the existing excerpt stays

@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ..evidence import normalize_search_url as _normalize_search_url
 from .output_capture import RAW_OUTPUT_NOTICE
@@ -17,57 +17,88 @@ from .output_capture import RAW_OUTPUT_NOTICE
 _log = logging.getLogger("box_agent.core")
 
 
-_WEB_SEARCH_IMAGE_URL_KEYS: Final[tuple[str, ...]] = (
-    "image_url",
-    "imageUrl",
-    "ImageUrl",
-    "thumbnail",
-    "thumbnail_url",
-    "thumbnailUrl",
-)
-
-_WEB_SEARCH_IMAGE_LIST_KEYS: Final[tuple[str, ...]] = (
-    "images",
-    "Images",
-    "image_urls",
-    "imageUrls",
-)
+# Desktop citation fields are case insensitive. Keep aliases in preference order.
+_WEB_SEARCH_SOURCE_URL_KEYS = ("url", "href", "link", "source_url", "sourceurl", "article_url", "articleurl")
+_WEB_SEARCH_IMAGE_URL_KEYS = ("image_url", "imageurl", "thumbnail", "thumbnail_url", "thumbnailurl")
+_WEB_SEARCH_IMAGE_LIST_KEYS = ("images", "image_urls", "imageurls")
+_REF_LINK_FIELDS = frozenset((*_WEB_SEARCH_SOURCE_URL_KEYS, *_WEB_SEARCH_IMAGE_URL_KEYS, *_WEB_SEARCH_IMAGE_LIST_KEYS))
+_BARE_WEB_HOST = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/?#]|$)", re.IGNORECASE)
+_UNESCAPED_URL_SPACE_OR_CONTROL = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 
 
-def iter_signed_web_image_urls(value: Any) -> Iterator[str]:
+def iter_signed_web_image_urls(value: Any, *, skip_logos: bool = False) -> Iterator[str]:
     """Find the exact VolcSearch URLs that can repair stripped signatures."""
     if isinstance(value, dict):
-        for nested in value.values():
-            yield from iter_signed_web_image_urls(nested)
+        if value.get("type") == "web_search" and "full_result_path" in value and isinstance(value.get("refs"), list):
+            # A sentence selected from prose may now look like an isolated URL.
+            # Preview links have already been collected before sentence splitting.
+            for ref in value["refs"]:
+                if isinstance(ref, dict):
+                    yield from iter_signed_web_image_urls(ref.get("url"))
+                    yield from iter_signed_web_image_urls(ref.get("images"))
+            return
+        for key, nested in value.items():
+            # Site branding can use the same signing service as image results.
+            if skip_logos and key.casefold() in {"logourl", "logo_url"}:
+                continue
+            yield from iter_signed_web_image_urls(nested, skip_logos=skip_logos)
     elif isinstance(value, list):
         for nested in value:
-            yield from iter_signed_web_image_urls(nested)
-    elif isinstance(value, str) and "?" in value:
+            yield from iter_signed_web_image_urls(nested, skip_logos=skip_logos)
+    elif isinstance(value, str) and "?" in value and value[:8].casefold() == "https://":
+        # urlsplit silently strips some controls and accepts prose after the
+        # query. Only an entire URL value is safe to insert into a reply.
+        if _UNESCAPED_URL_SPACE_OR_CONTROL.search(value):
+            return
         try:
             parts = urlsplit(value)
         except ValueError:
             return
-        if (
-            parts.scheme.casefold() == "https"
-            and (parts.hostname or "").casefold().endswith("volcsearch-sign.byteimg.com")
-            and "x-expires=" in parts.query
-            and "x-signature=" in parts.query
-        ):
+        if not (parts.hostname or "").casefold().endswith("volcsearch-sign.byteimg.com"):
+            return
+        params = parse_qs(parts.query)
+        if "x-expires" in params and "x-signature" in params:
             yield value
 
 
-def _web_search_http_url(value: Any) -> str:
-    """Return an HTTP(S) URL without rewriting signed image query strings."""
-    url = str(value or "").strip()
+def _link_values(item: dict[str, Any], keys: tuple[str, ...]) -> Iterator[Any]:
+    """Try every supplied variant so an empty or invalid alias cannot shadow a usable link."""
+    fields: dict[str, list[Any]] = {}
+    for name, value in item.items():
+        key = name.casefold()
+        if key in keys:
+            fields.setdefault(key, []).append(value)
+    for key in keys:
+        yield from fields.get(key, ())
+
+
+def _web_search_http_url(value: Any, *, allow_bare_host: bool = True) -> str:
+    """Match desktop citation URLs without rewriting signed query strings."""
+    url = value.strip() if isinstance(value, str) else ""
     if not url:
         return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    elif allow_bare_host and _BARE_WEB_HOST.match(url):
+        url = "https://" + url
     try:
         parts = urlsplit(url)
+        # Reading port also rejects malformed or out-of-range port numbers.
+        _ = parts.port
     except ValueError:
         return ""
-    if parts.scheme.casefold() not in {"http", "https"} or not parts.netloc:
+    if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password
+            or _UNESCAPED_URL_SPACE_OR_CONTROL.search(parts.netloc)):
         return ""
     return url
+
+
+def _web_search_image_url(value: Any, *, allow_bare_host: bool = True) -> str:
+    # Snippets can start with a URL followed by prose. Check before urlsplit
+    # removes controls and before a bad thumbnail can hide a valid original.
+    if not isinstance(value, str) or _UNESCAPED_URL_SPACE_OR_CONTROL.search(value):
+        return ""
+    return _web_search_http_url(value, allow_bare_host=allow_bare_host)
 
 
 def _web_search_image_detail(
@@ -76,7 +107,7 @@ def _web_search_image_detail(
     allow_plain_url: bool = False,
 ) -> dict[str, Any] | None:
     if isinstance(value, str):
-        url = _web_search_http_url(value)
+        url = _web_search_image_url(value, allow_bare_host=allow_plain_url)
         return {"url": url} if url else None
     if not isinstance(value, dict):
         return None
@@ -84,12 +115,15 @@ def _web_search_image_detail(
     nested = _first_present(value, ("image", "Image"))
     candidate = nested if isinstance(nested, dict) else value
     url_keys = (
-        (*_WEB_SEARCH_IMAGE_URL_KEYS, "url", "Url")
+        (*_WEB_SEARCH_IMAGE_URL_KEYS, "url")
         if isinstance(nested, dict) or allow_plain_url
         else _WEB_SEARCH_IMAGE_URL_KEYS
     )
-    url = _web_search_http_url(_first_present(candidate, url_keys))
-    if not url:
+    for address in _link_values(candidate, url_keys):
+        url = _web_search_image_url(address)
+        if url:
+            break
+    else:
         return None
 
     detail: dict[str, Any] = {"url": url}
@@ -126,28 +160,40 @@ def _web_search_image_detail(
 
 def _search_item_image_details(item: dict[str, Any]) -> list[dict[str, Any]]:
     candidates: list[tuple[Any, bool]] = [(item, False)]
-    image_values = _first_present(item, _WEB_SEARCH_IMAGE_LIST_KEYS)
-    if isinstance(image_values, list):
-        candidates.extend((value, True) for value in image_values)
+    for image_values in _link_values(item, _WEB_SEARCH_IMAGE_LIST_KEYS):
+        if isinstance(image_values, list):
+            candidates.extend((value, True) for value in image_values)
 
     snippets = _first_present(item, ("snippet", "Snippet"))
     if isinstance(snippets, list):
-        candidates.extend((value, True) for value in snippets)
+        # Do not turn ordinary text like "report.pdf" into an image host.
+        candidates.extend((value, not isinstance(value, str)) for value in snippets)
     elif isinstance(snippets, dict):
         candidates.append((snippets, True))
 
-    details: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
+    details: dict[str, dict[str, Any]] = {}
     for candidate, allow_plain_url in candidates:
         detail = _web_search_image_detail(
             candidate,
             allow_plain_url=allow_plain_url,
         )
-        if detail is None or detail["url"] in seen_urls:
-            continue
-        seen_urls.add(detail["url"])
-        details.append(detail)
-    return details
+        if detail is not None:
+            details.setdefault(detail["url"], detail)
+    # Preformatted refs can carry richer metadata or only image_details.
+    # Updating an existing key keeps the original image preference order.
+    if isinstance(item.get("image_details"), list):
+        for detail in item["image_details"]:
+            if isinstance(detail, dict) and (url := _web_search_image_url(detail.get("url"))):
+                details[url] = {**details.get(url, {}), **detail, "url": url}
+    return list(details.values())
+
+
+def _search_item_source(item: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    details = _search_item_image_details(item)
+    url = _search_item_url(item)
+    if not url and details:
+        url = details[0]["url"]
+    return url, details
 
 
 def _search_item_reference_tag(item: dict[str, Any], index: int) -> str:
@@ -182,10 +228,7 @@ def _search_item_metadata(item: dict[str, Any], key: str) -> Any:
 def _normalize_web_search_refs(payload: Any, *, for_preview: bool = False) -> list[dict[str, Any]]:
     refs: list[dict[str, Any]] = []
     for index, item in enumerate(_candidate_search_items(payload)):
-        image_details = _search_item_image_details(item)
-        source_url = _web_search_http_url(_search_item_url(item))
-        if not source_url and image_details:
-            source_url = image_details[0]["url"]
+        source_url, image_details = _search_item_source(item)
         if not source_url:
             continue
 
@@ -195,10 +238,10 @@ def _normalize_web_search_refs(payload: Any, *, for_preview: bool = False) -> li
         images = [detail["url"] for detail in image_details]
         if for_preview:
             # A client thumbnail can hide the signed original needed for stream repair.
-            images = list(dict.fromkeys([*images, *iter_signed_web_image_urls(item)]))
-        if for_preview and source_url in images:
-            # Keep the source once, including when the title would fall back to it.
-            images.remove(source_url)
+            distinct = dict.fromkeys([*images, *iter_signed_web_image_urls(item, skip_logos=True)])
+            images = [url for url in distinct if url != source_url]
+            if title == source_url:
+                title = ""
         else:
             title = title or source_url
 
@@ -294,7 +337,25 @@ def _extract_web_search_payload(tool_name: str, content: str) -> dict[str, Any] 
         return None
 
     if isinstance(payload.get("refs"), list):
-        return payload
+        # Keep provider metadata on preformatted refs. Only the client event
+        # gets filtered images, leaving the full tool result available for reads.
+        refs = []
+        for item in payload["refs"]:
+            if not isinstance(item, dict):
+                continue
+            source_url, details = _search_item_source(item)
+            if not source_url:
+                continue
+            # Desktop reads aliases case-insensitively and prepends scalar
+            # thumbnails. Publish each validated link through one field only.
+            ref = {key: value for key, value in item.items() if key.casefold() not in _REF_LINK_FIELDS}
+            ref["url"] = source_url
+            if details or "images" in item:
+                ref["images"] = [detail["url"] for detail in details]
+            if "image_details" in item:
+                ref["image_details"] = details
+            refs.append(ref)
+        return {**payload, "refs": refs}
 
     refs = _normalize_web_search_refs(payload)
     if not refs:
@@ -600,8 +661,7 @@ def _normalize_search_title(value: Any) -> str:
 
 
 def _web_search_result_key(item: dict[str, Any]) -> str:
-    url = _first_present(item, ("url", "Url", "href", "link", "Link"))
-    normalized_url = _normalize_search_url(url)
+    normalized_url = _normalize_search_url(_search_item_url(item))
     if normalized_url:
         return f"url:{normalized_url}"
 
@@ -613,7 +673,10 @@ def _web_search_result_key(item: dict[str, Any]) -> str:
 
 
 def _search_item_url(item: dict[str, Any]) -> str:
-    return str(_first_present(item, ("url", "Url", "href", "link", "Link")) or "").strip()
+    for address in _link_values(item, _WEB_SEARCH_SOURCE_URL_KEYS):
+        if url := _web_search_http_url(address):
+            return url
+    return ""
 
 
 def _url_matches_domain(value: Any, domain: str) -> bool:
@@ -1004,9 +1067,7 @@ def _dedupe_web_search_content(
         if key:
             seen_result_keys.add(key)
         filtered_items.append(item)
-        label = _first_present(item, ("title", "Title", "name", "Name")) or _first_present(
-            item, ("url", "Url", "href", "link", "Link")
-        )
+        label = _first_present(item, ("title", "Title", "name", "Name")) or _search_item_url(item)
         if label:
             new_labels.append(_short_tool_text(label, 100))
 

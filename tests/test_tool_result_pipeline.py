@@ -1160,6 +1160,140 @@ def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp
     assert not storage.enforce_fresh_budget(messages, tools={}, session_id="s").edits
 
 
+@pytest.mark.parametrize("suffix", [
+    " photo caption", "\n下一段说明", "\tcaption", "\x00caption", "\x7fcaption", "\u3000说明",
+])
+@pytest.mark.parametrize("shape", ["text", "strings", "segments"])
+def test_signed_url_in_prose_does_not_expand_preview_or_stream_reply(tmp_path, suffix, shape):
+    from box_agent.core import _SignedWebImageUrlStreamRewriter, _signed_web_image_url_map
+
+    unsigned = "https://p26-volcsearch-sign.byteimg.com/train.jpg"
+    prose = unsigned + "?x-expires=9&x-signature=a%2Fb" + suffix + "a" * 2200
+    snippet = {"text": prose, "strings": [prose], "segments": [{"Text": prose}]}[shape]
+    text = json.dumps({"results": [{"Url": "https://example.org", "Snippet": snippet}]})
+    messages = []
+    storage = ToolResultStorage(tmp_path, aggregate_budget=500)
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="photos", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    mapping = _signed_web_image_url_map(messages)
+    rewriter = _SignedWebImageUrlStreamRewriter(mapping)
+    assert rewriter.feed(unsigned) + rewriter.flush() == unsigned
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.remaining_chars == len(messages[0].content) <= 500
+    assert "images" not in json.loads(messages[0].content)["refs"][0]
+    assert not _signed_web_image_url_map(messages)
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single"])
+@pytest.mark.parametrize("valid_image", [False, True], ids=["only-prose", "valid-fallback"])
+def test_image_citations_share_valid_source_when_snippet_starts_with_prose(tmp_path, immediate, valid_image):
+    prose = "https://example.org/one.jpg Photo caption"
+    image = "https://example.org/two%20photos.jpg"
+    page = "https://example.org/report"
+    snippet = [prose, {"Image": {"ImageUrl": image}}] if valid_image else [prose]
+    text = json.dumps({"Result": {"Documents": [
+        {"Title": "Photo", "Snippet": snippet},
+        {"Title": "Report", "Url": page, "Snippet": "Background. " * 500},
+    ]}})
+    messages = []
+    storage = ToolResultStorage(tmp_path, default_result_limit=1000 if immediate else 20_000,
+                                aggregate_budget=1000)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="photos", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+
+    urls = [page, image] if valid_image else [page]
+    expected = {"ref_web_" + sha256(url.encode()).hexdigest()[:24]: url for url in urls}
+    client = outcome.events[1].payload["refs"]
+    preview = json.loads(messages[0].content)["refs"]
+    for refs in (client, preview):
+        assert {ref["reference_tag"]: ref["url"] for ref in refs} == expected
+        assert all(prose not in ref.get("images", []) for ref in refs)
+
+
+def test_signed_image_url_parameters_are_distinct_and_nonempty():
+    from box_agent.tools.web_search_runtime import iter_signed_web_image_urls
+
+    base = "https://p26-volcsearch-sign.byteimg.com/train.jpg?"
+    valid = base + "x-signature=a%2Fb%20c&x-expires=9&extra=ok"
+    values = [valid, base + "x-expires=9&not-x-signature=abc", base + "x-expires=9&x-signature=",
+              base + "q=x-expires=9&x-signature=abc", base + "x-signature=a&x-expires="]
+    assert list(iter_signed_web_image_urls(values)) == [valid]
+
+
+@pytest.mark.parametrize("kind", ["untitled", "url-title", "image-title", "image-alt"])
+def test_preview_omits_title_equal_to_source_without_changing_client(tmp_path, kind):
+    url = "https://p26-volcsearch-sign.byteimg.com/train.jpg?x-expires=9&x-signature=" + "a" * 650
+    if kind == "untitled":
+        url = url.replace("p26-volcsearch-sign.byteimg.com", "example.org")
+    row = {"Url": url, "Snippet": "Orion delivered 42 units. " + "x" * 3000}
+    if kind.startswith("image"):
+        row["Image"] = {"Url": url}
+    if kind.endswith("title"):
+        row["Title"] = url
+    if kind == "image-alt":
+        row["Image"]["Alt"] = url
+    text = json.dumps({"results": [row]})
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="photos", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path, default_result_limit=1300), session_id="s",
+    ))
+    client, = outcome.events[1].payload["refs"]
+    assert client["title"] == client["url"] == url
+    ref, = json.loads(outcome.model_content)["refs"]
+    assert "title" not in ref and ref["url"] == url
+    assert outcome.model_content.count(url) == 1
+    assert len(outcome.model_content) <= 1300
+    assert "Orion delivered 42 units." in ref["passage"]
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single"])
+def test_search_preview_omits_website_logo_but_keeps_signed_image_and_evidence(tmp_path, immediate):
+    from box_agent.core import _signed_web_image_url_map
+
+    base = "https://p26-volcsearch-sign.byteimg.com/"
+    logo = base + "site.png?x-expires=9&x-signature=" + "a" * 1000
+    photo = base + "train.jpg?x-expires=9&x-signature=a%2Fb"
+    text = json.dumps({"Result": {
+        "WebResults": [
+            {"Title": "Report", "Url": "https://example.org/report", "LogoUrl": logo,
+             "Snippet": "Orion delivered 42 units. " + "x" * 3000},
+            {"Title": "Train", "Url": "https://example.org/train", "LogoUrl": logo,
+             "Image": {"Url": photo, "thumbnail": "https://example.org/thumb.jpg"}},
+        ],
+        "ImageResults": None,
+    }})
+    messages = []
+    storage = ToolResultStorage(tmp_path, default_result_limit=1000 if immediate else 20_000,
+                                aggregate_budget=1000)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="report", tool_name="web_search", arguments={"query": "Orion"},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        assert logo in messages[0].content
+        storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert logo not in messages[0].content
+    assert len(messages[0].content) <= 1000
+    preview = json.loads(messages[0].content)
+    refs = {ref["title"]: ref for ref in preview["refs"]}
+    assert "images" not in refs["Report"]
+    assert "Orion delivered 42 units." in refs["Report"]["passage"]
+    assert photo in refs["Train"]["images"]
+    assert _signed_web_image_url_map(messages) == {photo.split("?")[0]: photo}
+    assert logo in outcome.visible_content
+    assert Path(preview["full_result_path"]).read_text(encoding="utf-8") == outcome.visible_content
+
+
 def test_image_source_url_counts_once_in_batch_previews(tmp_path):
     from box_agent.core import _signed_web_image_url_map
 
@@ -1223,24 +1357,123 @@ def test_image_source_url_keeps_other_signatures_and_thumbnail_fallback(tmp_path
     assert refs["https://example.org/page"]["images"] == [thumb]
 
 
-def test_preview_keeps_thumbnail_citation_and_signed_original_without_source_page(tmp_path):
-    thumb = "https://example.org/thumbnail.jpg"
+@pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single"])
+@pytest.mark.parametrize(("thumb", "valid"), [
+    ("https://example.org/thumbnail%20photo.jpg", True),
+    ("https://example.org/thumbnail.jpg Photo caption", False),
+    ("https://example.org/thumbnail\tphoto.jpg", False),
+    ("ftp://example.org/thumbnail.jpg", False),
+])
+def test_preview_cites_first_valid_image_without_source_page(tmp_path, immediate, thumb, valid):
     signed = "https://p26-volcsearch-sign.byteimg.com/train.jpg?x-expires=9&x-signature=a%2Fb"
+    source = thumb if valid else signed
     text = json.dumps({"Result": {"ImageResults": [{
         "Url": "", "Image": {"Url": signed, "thumbnail": thumb}, "Snippet": "Photo. " * 500,
     }]}})
+    messages = []
+    storage = ToolResultStorage(tmp_path, default_result_limit=1000 if immediate else 20_000,
+                                aggregate_budget=1000)
     outcome = process_tool_result(ToolResultPipelineInput(
-        messages=[], tool_call_id="photos", tool_name="web_search", arguments={},
+        messages=messages, tool_call_id="photos", tool_name="web_search", arguments={},
         result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
-        result_storage=ToolResultStorage(tmp_path, default_result_limit=1_000), session_id="s",
+        result_storage=storage, session_id="s",
     ))
+    if not immediate:
+        storage.enforce_fresh_budget(messages, tools={}, session_id="s")
     client, = outcome.events[1].payload["refs"]
-    preview, = json.loads(outcome.model_content)["refs"]
-    assert client["images"] == [thumb]
-    assert client["url"] == preview["url"] == thumb
-    assert client["reference_tag"] == preview["reference_tag"] == "ref_web_" + sha256(thumb.encode()).hexdigest()[:24]
-    assert preview["images"] == [signed]
-    assert outcome.model_content.count(thumb) == outcome.model_content.count(signed) == 1
+    preview, = json.loads(messages[0].content)["refs"]
+    assert client["images"] == [source]
+    assert client["url"] == preview["url"] == source
+    assert client["reference_tag"] == preview["reference_tag"] == "ref_web_" + sha256(source.encode()).hexdigest()[:24]
+    assert preview.get("images", []) == ([signed] if valid else [])
+    assert messages[0].content.count(source) == messages[0].content.count(signed) == 1
+    assert json.loads(outcome.visible_content)["Result"]["ImageResults"][0]["Image"]["thumbnail"] == thumb
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single"])
+@pytest.mark.parametrize(("page", "details_only"), [
+    ("https://example.org/page", False), ("", False), ("", True),
+])
+def test_top_level_refs_filter_images_only_in_client_and_preview(tmp_path, immediate, page, details_only):
+    prose = "https://example.org/test.jpg Photo caption"
+    image = "https://example.org/photo%20original.jpg?signature=a%2Fb"
+    detail = {"url": image, "width": 900, "description": "Photo", "provider_id": 42}
+    row = {
+        "title": "Photo", "url": page,
+        "image_details": [{"url": prose}, detail], "passage": "Fact. " * 800,
+        "reference_aliases": ["ref_photo"], "score": 0.75, "extra": "keep",
+    }
+    if not details_only:
+        row["images"] = [prose, image]
+    text = json.dumps({"type": "web_search", "refs": [row]})
+    messages = []
+    storage = ToolResultStorage(tmp_path, default_result_limit=1000 if immediate else 20_000,
+                                aggregate_budget=1000)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="photos", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    client, = outcome.events[1].payload["refs"]
+    preview = json.loads(messages[0].content)
+    ref, = preview["refs"]
+    source = page or image
+    tag = "ref_web_" + sha256(source.encode()).hexdigest()[:24]
+    assert client == {**row, "reference_tag": tag, "url": source, "images": [image], "image_details": [detail]}
+    assert ref["reference_tag"] == tag and ref["url"] == source
+    assert ref.get("images", []) == ([image] if page else [])
+    original = json.loads(outcome.visible_content)["refs"][0]
+    assert original == {**row, "reference_tag": tag}
+    assert json.loads(Path(preview["full_result_path"]).read_text())["refs"][0] == original
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single"])
+def test_preformatted_refs_use_one_source_and_image_list_for_desktop_and_preview(tmp_path, immediate):
+    image = "https://cdn.example.org/photo.jpg?sig=a%2Fb"
+    thumb = "https://cdn.example.org/thumb.jpg"
+    bad = thumb + " Photo caption"
+    rows = [
+        ({"source_url": "https://example.org/report"}, "https://example.org/report", []),
+        ({"sourceUrl": "//example.org/doc?key=a%2Fb", "images": [image]},
+         "https://example.org/doc?key=a%2Fb", [image]),
+        ({"article_url": "www.example.org/news", "thumbnail": thumb}, "https://www.example.org/news", [thumb]),
+        ({"articleUrl": "example.org:8443/story", "Images": [bad, image]},
+         "https://example.org:8443/story", [image]),
+        ({"Url": "", "Images": [bad, image], "images": []}, image, [image]),
+        ({"Url": "https://example.org/page", "url": "", "Thumbnail": bad, "imageUrls": [image]},
+         "https://example.org/page", [image]),
+        ({"url": "www.example.org/photo", "ImageUrl": thumb, "image_urls": [thumb, image]},
+         "https://www.example.org/photo", [thumb, image]),
+    ]
+    # Identical titles must not collapse distinct pages before citation binding.
+    originals = [{"title": "Report", "passage": "Evidence. " * 150, **fields} for fields, _, _ in rows]
+    text = json.dumps({"type": "web_search", "refs": originals})
+    messages = []
+    storage = ToolResultStorage(tmp_path, default_result_limit=2500 if immediate else 20_000,
+                                aggregate_budget=2500)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="photos", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="s",
+    ))
+    if not immediate:
+        storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    preview = json.loads(messages[0].content)
+    client = outcome.events[1].payload["refs"]
+    saved = json.loads(Path(preview["full_result_path"]).read_text())["refs"]
+    assert len(client) == len(preview["refs"]) == len(saved) == len(rows)
+    for (_, url, images), raw, event, ref, full in zip(rows, originals, client, preview["refs"], saved, strict=True):
+        tag = "ref_web_" + sha256(url.encode()).hexdigest()[:24]
+        assert event["url"] == ref["url"] == url
+        assert event["reference_tag"] == ref["reference_tag"] == tag
+        # The desktop reader looks up keys case-insensitively and prepends
+        # individual thumbnails. Only canonical fields may reach it.
+        assert set(event) == {"title", "passage", "reference_tag", "url"} | ({"images"} if images else set())
+        assert event.get("images", []) == images
+        assert ref.get("images", []) == [address for address in images if address != url]
+        assert full == {**raw, "reference_tag": tag}
 
 
 @pytest.mark.parametrize("immediate", [False, True], ids=["batch", "single-with-raw-receipt"])

@@ -37,6 +37,34 @@ def test_search_result_without_url_does_not_register_a_clickable_source():
     })) is None
 
 
+def test_desktop_url_aliases_respect_site_filter_and_deduplicate_before_binding():
+    from box_agent.tools.web_search_runtime import _dedupe_web_search_content
+
+    url = "https://example.org/report"
+    content = json.dumps({"refs": [
+        {"sourceUrl": "//example.org/report", "title": "First"},
+        {"article_url": url, "title": "Duplicate"},
+        {"articleUrl": "elsewhere.org/report", "title": "Off site"},
+    ]})
+    filtered, new, duplicates, _, _ = _dedupe_web_search_content(content, set(), {"query": "site:example.org"})
+    assert (new, duplicates) == (1, 1)
+    assert json.loads(filtered)["SiteFilterDroppedCount"] == 1
+    assert _extract_web_search_payload("web_search", filtered)["refs"] == [{"title": "First", "url": url}]
+
+
+def test_desktop_url_aliases_reject_unusable_links_and_keep_image_metadata():
+    image = "https://cdn.example.org/p.jpg?sig=a%2Fb"
+    content = json.dumps({"refs": [
+        {"url": "https://user:pass@example.org/", "articleUrl": "example.org:70000"},
+        {"Snippet": ["report.pdf"]},
+        {"Url": "", "Thumbnail": "https://bad host/p.jpg",
+         "image_details": [{"url": "//cdn.example.org/p.jpg?sig=a%2Fb", "width": 640}]},
+    ]})
+    assert _extract_web_search_payload("web_search", content)["refs"] == [
+        {"url": image, "images": [image], "image_details": [{"url": image, "width": 640}]},
+    ]
+
+
 def test_citation_binding_preserves_model_summary_and_rejects_numeric_aliases():
     from box_agent.tools.web_search_runtime import _bind_web_search_citations
 

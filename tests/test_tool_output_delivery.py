@@ -291,6 +291,72 @@ def test_small_status_fields_after_large_containers_are_preserved(tmp_path):
     assert len(json.dumps(projected).encode()) <= MAX_RAW_OUTPUT_BYTES
 
 
+@pytest.mark.parametrize("success", [False, True])
+def test_budget_shortens_raw_notice_without_hiding_short_tool_outcome(tmp_path, success):
+    text = "Saved successfully." if success else "Update failed: no space left."
+    result = ToolResult(success=success, content=text, error=None if success else text,
+                        raw_output={"body": "x" * 70_000})
+    pipeline = _pipeline(tmp_path, result)
+    outcome = process_tool_result(pipeline)
+    path = outcome.events[0].raw_output["_persisted_output"]["path"]
+    message = Message.model_validate_json(outcome.tool_message.model_dump_json())
+    status = text if success else "Error: " + text
+    storage = pipeline.result_storage
+    protected = Message(role="tool", tool_call_id="report", name="report", tool_result_budget_exempt=True,
+                        content="x" * (storage.aggregate_budget - len(path) - 110))
+    messages = [protected, message]
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id=pipeline.session_id)
+    assert budget.original_chars > storage.aggregate_budget >= budget.remaining_chars
+    assert messages[1].content.startswith(status) and path in messages[1].content
+    assert budget.edits[1]["persistedPath"] == path
+    assert list(Path(path).parent.iterdir()) == [Path(path)]
+    assert not storage.enforce_fresh_budget(messages, tools={}, session_id=pipeline.session_id).edits
+
+
+@pytest.mark.parametrize("state", ["missing", "directory", "symlink", "stat-error"])
+def test_budget_skips_unavailable_raw_receipt_and_continues_on_replay(tmp_path, monkeypatch, state):
+    result = ToolResult(success=False, content="", error="Update failed: no space left.",
+                        raw_output={"body": "x" * 70_000})
+    pipeline = _pipeline(tmp_path, result)
+    outcome = process_tool_result(pipeline)
+    path = Path(outcome.events[0].raw_output["_persisted_output"]["path"])
+    other = process_tool_result(replace(
+        pipeline, tool_call_id="other", result=ToolResult(success=True, content="ok", raw_output=result.raw_output),
+        visible_content="ok", visible_error=None,
+    ))
+    if state == "stat-error":
+        original_lstat = Path.lstat
+
+        def fail_lstat(self):
+            if self == path:
+                raise PermissionError("unavailable")
+            return original_lstat(self)
+
+        monkeypatch.setattr(Path, "lstat", fail_lstat)
+    else:
+        moved = path.rename(tmp_path / "moved.json")
+        if state == "directory":
+            path.mkdir()
+        elif state == "symlink":
+            try:
+                path.symlink_to(moved)
+            except OSError:
+                pytest.skip("symlinks unavailable")
+
+    storage = pipeline.result_storage
+    first = Message.model_validate_json(outcome.tool_message.model_dump_json())
+    second = other.tool_message
+    protected = Message(role="tool", tool_call_id="report", name="report", tool_result_budget_exempt=True,
+                        content="x" * (storage.aggregate_budget - len(first.content) - len(second.content) + 10))
+    messages = [protected, first, second]
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id=pipeline.session_id)
+    assert budget.original_chars > storage.aggregate_budget >= budget.remaining_chars
+    assert messages[1] is first and not first.tool_result_budget_exempt
+    assert set(budget.edits) == {2}
+    assert budget.edits[2]["persistedPath"] == other.events[0].raw_output["_persisted_output"]["path"]
+    assert not list(path.parent.glob("*.txt"))
+
+
 def test_search_batch_with_raw_paths_stays_within_first_send_budget(tmp_path):
     storage = ToolResultStorage(tmp_path)
     storage.set_context_token_limit(128_000)

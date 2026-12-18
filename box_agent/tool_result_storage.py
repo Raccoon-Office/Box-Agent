@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import stat
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -22,6 +23,9 @@ from .tools.web_search_runtime import _normalize_web_search_query
 
 
 _log = logging.getLogger(__name__)
+_RAW_OUTPUT_GUIDANCE = (
+    "\nInline metadata is incomplete. Inspect selected fields or bounded ranges; do not print the whole file."
+)
 DEFAULT_MAX_RESULT_SIZE_CHARS = 20_000
 DEFAULT_TOOL_RESULTS_BUDGET_CHARS = 50_000
 PREVIEW_SIZE_CHARS = 2_000
@@ -289,6 +293,14 @@ def _safe_path_segment(value: str, fallback: str) -> str:
     return safe[:180] or fallback
 
 
+def _is_regular_result_file(path: Path) -> bool:
+    """Reuse only an existing regular file, without following a symlink."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def _save_result_text(
     path: Path, text: str, *, max_path_chars: int | None = None,
 ) -> Path | None:
@@ -473,10 +485,7 @@ class ToolResultStorage:
                 for chunk in _json_chunks(raw_output, ascii_only=True):
                     stream.write(chunk)
             reference = {"path": str(path), "format": "json", "file_complete": True, "output_truncated": True}
-            notice = (
-                f"{RAW_OUTPUT_NOTICE}{path}\n"
-                "Inline metadata is incomplete. Inspect selected fields or bounded ranges; do not print the whole file."
-            )
+            notice = f"{RAW_OUTPUT_NOTICE}{path}{_RAW_OUTPUT_GUIDANCE}"
         except Exception as exc:
             reference = {"format": "json", "file_complete": False, "output_truncated": True, "error": type(exc).__name__}
             if path is not None:
@@ -624,10 +633,7 @@ class ToolResultStorage:
             rf"(?:{stem}(?:-[0-9a-f]{{12}})?|\.[0-9a-f]{{32}})\.json", full.name,
         ):
             return None
-        try:
-            return full if not full.is_symlink() and full.is_file() else None
-        except OSError:
-            return None
+        return full if _is_regular_result_file(full) else None
 
     def _save_search(self, message: Message, session_id: str, search: SearchPreview) -> Path | None:
         assert isinstance(message.content, str) and message.tool_call_id
@@ -760,6 +766,25 @@ class ToolResultStorage:
         self, message: Message, tools: Mapping[str, Tool], session_id: str,
         size: int, target_replacement_size: int,
     ) -> tuple[Path, str] | None:
+        # If only the framework notice needs shortening, keep the actual tool
+        # outcome and direct JSON path instead of writing a receipt for a receipt.
+        text = message.content
+        if isinstance(text, str) and text.endswith(_RAW_OUTPUT_GUIDANCE):
+            body, marker, raw = text.removesuffix(_RAW_OUTPUT_GUIDANCE).rpartition("\n\n" + RAW_OUTPUT_NOTICE)
+            if marker:
+                path = Path(raw)
+                expected = self._result_path(session_id, message.tool_call_id or "result")
+                compact = f"{body}\nFull JSON saved to: {raw}"
+                # When the notice costs more than the outcome itself, preserve
+                # the outcome even if protected siblings consume the whole budget.
+                if (
+                    path.parent == expected.parent
+                    and re.fullmatch(rf"{re.escape(expected.stem)}-raw-[0-9a-f]{{12}}\.json", path.name)
+                    and (len(compact) <= target_replacement_size or len(body) <= size - len(compact))
+                ):
+                    if not _is_regular_result_file(path):
+                        return None
+                    return path, compact
         pinned_field = getattr(tools.get(message.name or ""), "preview_pinned_field", None)
         recovery = ""
         if message.name == "read_file":
