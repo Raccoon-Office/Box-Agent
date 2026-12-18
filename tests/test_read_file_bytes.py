@@ -1,5 +1,6 @@
 """Line pagination remains exact; oversized pages can also resume mid-line."""
 
+import asyncio
 import hashlib
 import io
 import json
@@ -246,7 +247,7 @@ async def test_oversized_line_page_starts_at_requested_line_and_continues_to_eof
         result = await tool.execute(str(path), byte_offset=position, offset=1, limit=1)
     assert "".join(parts) == selected + "after\n"
     following = await tool.execute(str(path), offset=4, limit=1)
-    assert following.content == f"[File: {path}]\n     4|after"
+    assert following.content == f"File: {path}\n     4|after"
 
 
 @pytest.mark.parametrize("ending", ["\n", "\r\n", ""])
@@ -352,7 +353,7 @@ async def test_large_selected_and_skipped_lines_do_not_expand_read_buffers(tmp_p
     finally:
         tracemalloc.stop()
     assert first.success and first.raw_output["next_byte_offset"]
-    assert second.content == f"[File: {path}]\n     2|small"
+    assert second.content == f"File: {path}\n     2|small"
     assert peak < 3 * 1024 * 1024
 
 
@@ -483,5 +484,24 @@ async def test_read_result_names_its_source_first(tmp_path):
         (tmp_path / "logs" / name).write_text(text)
     tool = ReadTool(str(tmp_path))
     first, second = [await tool.execute(f"logs/{name}") for name in ("a.txt", "b.txt")]
-    assert first.content == "[File: logs/a.txt]\n     1|alpha"
-    assert second.content == "[File: logs/b.txt]\n     1|beta"
+    assert first.content == "File: logs/a.txt\n     1|alpha"
+    assert second.content == "File: logs/b.txt\n     1|beta"
+
+
+def test_read_source_header_is_not_an_artifact_reference(tmp_path, monkeypatch):
+    # "[name.ext]" means an artifact. A bracketed header made every read scan the workspace.
+    from box_agent.tools.engine import artifact_results
+
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "a.txt").write_text("alpha\n")
+    content = asyncio.run(ReadTool(str(tmp_path)).execute("logs/a.txt")).content
+    scans = []
+    real_scan_root = artifact_results._artifact_scan_root
+    monkeypatch.setattr(artifact_results, "_artifact_scan_root",
+                        lambda workspace: scans.append(workspace) or real_scan_root(workspace))
+    assert artifact_results._detect_artifacts("call", "read_file", content, str(tmp_path)) == []
+    assert scans == []
+    # A real reference still reaches the scan.
+    (tmp_path / "out.png").write_bytes(b"\x89PNG")
+    artifact_results._detect_artifacts("call", "write_file", "Saved [out.png]", str(tmp_path))
+    assert scans and set(scans) == {str(tmp_path)}
