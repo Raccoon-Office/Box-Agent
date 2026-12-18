@@ -15,7 +15,7 @@ from box_agent.kernel.tool_engine import ToolEngine, ToolInvocationRequest
 from box_agent.project_context import compose_prompt_segments
 from box_agent.run_control import RunControl
 from box_agent.session_assembly import build_session_prompt
-from box_agent.tools import ApplyPatchTool, ReadTool, safety
+from box_agent.tools import ApplyPatchTool, EditTool, ReadTool, safety
 from box_agent.tools.base import bind_tool_cancellation
 from box_agent.tools.engine.budget import ToolBudgetState
 from box_agent.tools.engine.convergence import extract_tool_generated_paths
@@ -563,3 +563,70 @@ async def test_revalidate_symlink_after_waiting_for_lock(tool, tmp_path, waiting
     result = await asyncio.wait_for(task, timeout=3)
     assert not result.success and result.raw_output["code"] == "UNSAFE_PATH"
     assert path.is_symlink() and path.read_text() == "old\n"
+
+
+@pytest.mark.parametrize("use_edit", [False, True])
+async def test_case_alias_waits_for_the_actual_destination(tool, tmp_path, use_edit):
+    folder = tmp_path / "Reports"
+    folder.mkdir()
+    path = folder / "Item.md"
+    path.write_text("A\nold\n")
+    alias = tmp_path / "reports" / "ITEM.md"
+    if not alias.exists() or not alias.samefile(path):
+        pytest.skip("Requires a case-insensitive filesystem")
+    if use_edit:
+        call = EditTool(str(tmp_path)).invoke(dict(path=str(alias), old_str="old", new_str="new"))
+    else:
+        call = tool.invoke(batch(str(alias)))
+    async with destination_lock(path):
+        task = asyncio.create_task(call)
+        done, _ = await asyncio.wait([task], timeout=0.25)
+        path.write_text("B\nold\n")
+    result = await asyncio.wait_for(task, timeout=3)
+    assert not done
+    assert result.success, result.error
+    assert path.read_text() == "B\nnew\n"
+
+
+async def test_case_variants_share_a_lock_only_when_they_name_the_same_file(tool, tmp_path):
+    first, second = tmp_path / "a.txt", tmp_path / "A.txt"
+    if not second.exists():
+        second.write_text("old\n")
+    same = first.samefile(second)
+    result = await asyncio.wait_for(tool.invoke(batch(first.name, second.name)), timeout=3)
+    if same:
+        assert not result.success and result.raw_output["code"] == "DUPLICATE_TARGET"
+        assert first.read_text() == "old\n"
+    else:
+        assert result.success and first.read_text() == second.read_text() == "new\n"
+
+
+async def test_case_only_rename_during_lock_wait_does_not_use_stale_lock(tool, tmp_path, waiting_for_lock):
+    first, alias = tmp_path / "a.txt", tmp_path / "A.txt"
+    if not alias.exists() or not alias.samefile(first):
+        pytest.skip("Requires a case-insensitive filesystem")
+    async with destination_lock(first):
+        task = asyncio.create_task(tool.invoke(batch(first.name)))
+        await asyncio.wait_for(waiting_for_lock.wait(), timeout=2)
+        first.rename(alias)
+    result = await asyncio.wait_for(task, timeout=3)
+    assert not result.success and result.raw_output["code"] == "FILE_CHANGED"
+    assert alias.read_text() == "old\n"
+
+
+async def test_lock_timeout_reports_target_and_releases_earlier_locks(tool, tmp_path, monkeypatch):
+    @asynccontextmanager
+    async def timeout_on_second(path):
+        if path.name == "b.txt":
+            raise asyncio.TimeoutError()
+        async with destination_lock(path):
+            yield
+
+    monkeypatch.setattr(patch_module, "destination_lock", timeout_on_second)
+    result = await tool.invoke(batch("a.txt", "b.txt"))
+    assert not result.success and "Timed out waiting for a file lock" in result.error
+    assert result.raw_output["code"] == "LOCK_TIMEOUT"
+    assert result.raw_output["path"] == str(tmp_path / "b.txt")
+    assert result.raw_output["files_changed"] == 0
+    assert (tmp_path / "a.txt").read_text() == "old\n"
+    assert (await asyncio.wait_for(tool.invoke(batch("a.txt")), timeout=2)).success

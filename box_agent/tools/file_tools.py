@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -1680,6 +1681,28 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             return ToolResult(success=False, content="", error=str(e))
 
 
+def _edit_destination(path: Path) -> Path:
+    """Use the existing entry's spelling for Edit/Patch, including parent directories."""
+    if sys.platform != "darwin":
+        return path.resolve() if os.name == "nt" else path
+
+    # On macOS resolve() follows symlinks but preserves the caller's case.
+    # Ask the filesystem for the actual name, without reading any file data.
+    import fcntl
+
+    if not path.is_file():
+        return path
+    fd = os.open(path, os.O_EVTONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        name = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+        actual = Path(os.fsdecode(name))
+        if actual != path and not actual.samefile(path):
+            raise OSError("File changed while resolving its name. Retry the edit.")
+        return actual
+    finally:
+        os.close(fd)
+
+
 def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
@@ -1749,6 +1772,13 @@ class EditTool(FileChangeReceiptMixin, Tool):
     """Edit file by replacing text."""
 
     aliases = ("edit",)
+
+    def _direct_file_target(self, arguments: dict) -> Path:
+        target = super()._direct_file_target(arguments)
+        try:
+            return _edit_destination(target)
+        except OSError as exc:
+            raise ToolInvocationRejected("EDIT_PATH_ERROR", str(exc)) from exc
 
     def __init__(
         self,

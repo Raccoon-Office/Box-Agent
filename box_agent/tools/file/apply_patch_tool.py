@@ -25,7 +25,7 @@ from ..file_change_receipts import (
     FileWriteInvocationContext, acapture_before_bytes, destination_lock, file_change_result, file_hash,
 )
 from ..file_tools import (
-    MAX_WRITE_FILE_BYTES, _binary_file_error, _decode_text, _file_stamp,
+    MAX_WRITE_FILE_BYTES, _binary_file_error, _decode_text, _edit_destination, _file_stamp,
     _model_history_placeholder_error, _resolve_from_active_root,
 )
 from ..pptx_safety import detect_pptx_self_check_bypass
@@ -69,6 +69,8 @@ def _prepare(
 ) -> _Update:
     check_tool_cancellation()
     info = _check_path(path)
+    if str(_edit_destination(path)) != str(path):
+        raise _stale(path)  # A case-only rename while waiting changed the lock key.
     # Only compare identities under the batch locks. A replacement can recycle an inode while we wait.
     identity = (info.st_dev, info.st_ino)
     if identity in seen_files:
@@ -307,17 +309,29 @@ class ApplyPatchTool(Tool):
         rollback: dict[str, str] = {}
         receipt = context.interruption_receipt if context is not None else None
         try:
-            targets = await run_session_io(self._targets, arguments["patch"])
-            for path in targets:
+            requested = await run_session_io(self._targets, arguments["patch"])
+            targets: dict[Path, list[Hunk]] = {}
+            for path, hunks in requested.items():
+                current = str(path)
                 if denied := await run_session_io(self._denied, path, context):
                     return denied
+                await run_session_io(_check_path, path)
+                target = await run_session_io(_edit_destination, path)
+                if not target.is_relative_to(self.workspace_dir):
+                    raise PatchError("UNSAFE_PATH", "Expected a direct workspace path.", current)
+                if target in targets:
+                    raise PatchError("DUPLICATE_TARGET", "Use one spelling per target.", current)
+                targets[target] = hunks
 
             async with AsyncExitStack() as locks:
                 # Every direct path has one lock key. Use the same order across calls.
                 for path in sorted(targets, key=str):
                     current = str(path)
                     await run_session_io(_check_path, path)
-                    await asyncio.wait_for(locks.enter_async_context(destination_lock(path)), timeout=30)
+                    try:
+                        await asyncio.wait_for(locks.enter_async_context(destination_lock(path)), timeout=30)
+                    except asyncio.TimeoutError as exc:
+                        raise PatchError("LOCK_TIMEOUT", "Timed out waiting for a file lock", current) from exc
                 seen_files: set[tuple[int, int]] = set()
                 updates: list[_Update] = []
                 remaining_bytes = MAX_BATCH_INPUT_BYTES
@@ -384,8 +398,7 @@ class ApplyPatchTool(Tool):
             status = "No changes made." if not rollback else "Rollback: " + ", ".join(
                 f"{name}={state}" for name, state in rollback.items()
             )
-            reason = "Timed out waiting for a file lock" if isinstance(exc, TimeoutError) else str(exc)
-            result.error = f"{code}{where}: {reason.rstrip('.')}. {status}"
+            result.error = f"{code}{where}: {str(exc).rstrip('.')}. {status}"
             result.raw_output = {
                 "code": code, "path": path, "hunk": hunk, **_recovery_output(rollback),
             }
