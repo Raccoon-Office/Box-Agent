@@ -112,6 +112,17 @@ async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypa
         assert not (home / "plugins/mcp.json").exists()
         assert not (home / "plugins/skills" / name).exists()
 
+        def busy(*args):
+            raise PermissionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(installed, "_verify", busy)
+            failed = await agent.ext_method("mcp/reconcile", change)
+            assert failed["success"] is False
+            assert list(mcp_loader.get_mcp_tools_for_server(name)) == [first]
+            other = await agent.ext_method("mcp/reconcile", {**change, "serverNames": ["unrelated"]})
+            assert other["success"]
+        assert await refresh()
         row = disable(home, row)
         assert not await claims()
         assert not await refresh()

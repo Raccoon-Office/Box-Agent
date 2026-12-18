@@ -391,3 +391,21 @@ def test_real_video_guides_keep_their_contents_and_references(tmp_path):
         for file in (source / name).rglob("*"):
             if file.is_file():
                 assert (installed / file.relative_to(source / name)).read_bytes() == file.read_bytes()
+
+
+def test_video_cleanup_failure_preserves_published_install(tmp_path, monkeypatch):
+    runtime = tmp_path / "hyperframes-runtime/v1-0123456789abcdef"
+    pending = runtime.with_name(runtime.name + ".tmp-123-456")
+    _put(runtime / ".provision-complete", {"target": "old"})
+    _put(pending / ".provision-complete", {"target": "new"})
+    remove = shutil.rmtree
+
+    def busy(path, *args, **kwargs):
+        if Path(path).name.startswith(".previous-"):
+            raise PermissionError
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", busy)
+    _manage(tmp_path, "video", "install", stage=_stage(tmp_path, "video"), runtimeStage=pending.name)
+    assert _get(runtime / ".provision-complete")["target"] == "new"
+    assert (tmp_path / "plugins/packages/video/root/skills/hyperframes-video/SKILL.md").is_file()

@@ -172,3 +172,24 @@ def test_damaged_migration_marker_neither_reinstalls_nor_blocks_the_catalog(prof
     result = manage(home, {"action": "list", "userData": str(legacy.parent)})
     assert [r["id"] for r in result["items"]] == ["keep"]
     assert marker.read_text(encoding="utf-8") == "broken"
+
+
+def test_retry_unreadable_ledger_after_recovery(profile, monkeypatch):
+    from box_agent.plugins import legacy_installations as legacy_io
+
+    home, legacy = profile
+    scope = legacy / ("a" * 32)
+    save(scope, entry(home, scope, "local", active=True))
+    read = legacy_io._read_json
+
+    def busy(path):
+        if path == scope / "ledger.json":
+            raise PermissionError
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(legacy_io, "_read_json", busy)
+        migrate_legacy(home, legacy)
+        assert not installed.list_installed(home)
+    migrate_legacy(home, legacy)
+    assert [row["id"] for row in installed.list_installed(home)] == ["local"]

@@ -148,7 +148,7 @@ def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None
         return None
 
 
-def enabled_installations(root: Path) -> list[dict]:
+def enabled_installations(root: Path, *, strict_mcp: bool = False, servers: set[str] | None = None) -> list[dict]:
     """Read one registry snapshot for both loaders, never walking package data."""
     index = root / "installed.json"
     if standard_plugin_resource("mcp.json") != index:
@@ -160,8 +160,17 @@ def enabled_installations(root: Path) -> list[dict]:
     from box_agent.plugins.installed import list_installed
 
     try:
-        return [row for row in list_installed(root.parent)
-                if row["state"] == "enabled" and row.get("source", "extension") == "extension"]
+        result = []
+        for row in list_installed(root.parent):
+            if row.get("source") != "extension" or not row["enabled"]:
+                continue
+            if row["state"] == "enabled":
+                result.append(row)
+            elif strict_mcp and any(servers is None or name.casefold() in servers
+                                    for name in row["plan"]["mcpServers"]):
+                # An unreadable active package is not evidence of withdrawal.
+                raise OSError("Active plugin is unavailable")
+        return result
     except (ValueError, RecursionError) as error:
         raise OSError("Standard plugin registry is invalid") from error
 
