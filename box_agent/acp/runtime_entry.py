@@ -14,6 +14,7 @@ WEB_EXTRACT_MCP_ARG = "--web-extract-mcp"
 CUA_MCP_ARG = "--cua-mcp"
 CUA_NATIVE_ARG = "--cua-native"
 BOOTSTRAP_MCP_CONFIG_ARG = "--bootstrap-mcp-config"
+MANAGE_PLUGINS_ARG = "--manage-plugins"
 INSPECT_STANDARD_PLUGIN_ARG = "--inspect-standard-plugin"
 
 
@@ -55,6 +56,11 @@ def _preload_frozen_acp_schema() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:] == [MANAGE_PLUGINS_ARG]:
+        from box_agent.plugins.management import main as manage_plugins
+        manage_plugins()
+        return
+
     if sys.argv[1:2] == [INSPECT_STANDARD_PLUGIN_ARG]:
         from box_agent.plugins.standard_package import inspect_standard_plugin
 

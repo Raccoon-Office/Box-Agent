@@ -168,6 +168,11 @@ def _plugin_usage_page(path: Path, lines: list[str]) -> int | None:
         root = host_plugin_skills_dir()
         if root is None or not path.resolve().is_relative_to(root):
             return None
+        if root.name == "packages":
+            from ..standard_plugin_projection import enabled_desktop_skills
+
+            if path.resolve().parent.parent / "SKILL.md" not in enabled_desktop_skills(root):
+                return None
     except (OSError, RuntimeError, ValueError):
         return None
     for n, line in enumerate(lines[1:16], start=2):
