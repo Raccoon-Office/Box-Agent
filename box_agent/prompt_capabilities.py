@@ -96,6 +96,19 @@ def render_skill_routing(tools: Collection[str] | None) -> str:
     )
 
 
+def render_apply_patch_guidance(tools: Collection[str] | None) -> str:
+    """Only advertise batch edits when this agent has the tool."""
+    if not tools or "apply_patch" not in tools:
+        return ""
+    return "\n".join([
+        "## 批量修改文本",
+        "对同一文件中不相邻的多处修改，或涉及多个文件的关联修改，优先使用一次 `apply_patch` 完成。",
+        "每个修改块都应基于当前文件的原始内容，提供足够的上下文以唯一定位。即使只修改一个词，也需要保留完整的原文行。",
+        "所有修改块在写入前统一检查。预检失败不会修改任何文件。写入过程中失败会尝试回滚，"
+        "重试前请检查回滚结果，必要时重新读取受影响的文件。",
+    ])
+
+
 def render_image_generation_policy(tools: Collection[str] | None) -> str:
     """Shared service selection, inherited without a parent's tool inventory."""
     if tools is not None and not (
@@ -326,6 +339,7 @@ __all__ = [
     "SKILL_ROUTING_PLACEHOLDER",
     "PLANNING_TOOLS_PLACEHOLDER",
     "render_code_search_tools",
+    "render_apply_patch_guidance",
     "render_image_generation_policy",
     "render_planning_tools",
     "render_skill_routing",

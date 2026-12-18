@@ -18,6 +18,17 @@ def editor(tmp_path, monkeypatch):
     return EditTool(str(tmp_path), allow_full_access=False)
 
 
+async def test_missing_edit_suggests_retry_with_a_unique_substring(tmp_path, editor):
+    path = tmp_path / "page.html"
+    path.write_text("<button>Send</button>")
+    result = await editor.execute(path.name, "<p>Send</p>", "Submit")
+    assert not result.success and "No changes made" in result.error
+    assert "read_file" in result.error and "unique substring" in result.error
+    assert path.read_text() == "<button>Send</button>"
+    retry = await editor.execute(path.name, "Send", "Submit")
+    assert retry.success and path.read_text() == "<button>Submit</button>"
+
+
 async def test_edit_requires_unique_nonempty_text_unless_explicitly_replacing_all(tmp_path, editor):
     path = tmp_path / "a.txt"
     original = b"aaa\r\nfoo\nfoo"
@@ -201,3 +212,23 @@ async def test_busy_file_tool_leaves_loop_free_for_another_file(tmp_path, editor
         assert path.read_bytes() == b"newer external edit"
     else:
         assert result.success
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "utf-8-sig"])
+async def test_encoded_edits_verify_against_current_bytes_and_preserve_user_notes(tmp_path, encoding):
+    reader = ReadTool(str(tmp_path))
+    editor = EditTool(str(tmp_path))
+    path = tmp_path / "report.txt"
+    path.write_bytes("旧标题\r\n旧标题\n".encode(encoding))
+    assert (await reader.invoke(dict(path=path.name))).success
+    user_edit = "旧标题\r\n旧标题\n用户备注".encode(encoding)
+    path.write_bytes(user_edit)
+    args = dict(path=path.name, old_str="旧标题", new_str="新标题", replace_all=True)
+    result = await editor.invoke(args)
+    assert result.success and result.raw_output["write_verified"] is True
+    assert result.raw_output["replacements"] == 2
+    assert result.raw_output["remaining_matches"] == 0
+    assert result.raw_output["file_changes"][0]["before_sha256"] == hashlib.sha256(user_edit).hexdigest()
+    second = await editor.invoke(dict(path=path.name, old_str="备注", new_str="注释"))
+    assert second.success and second.raw_output["write_verified"] is True
+    assert path.read_bytes() == "新标题\r\n新标题\n用户注释".encode(encoding)

@@ -34,7 +34,7 @@ DEFAULT_SAFE_TOOL_NAMES = frozenset(
 )
 DEFAULT_READ_TOOL_NAMES = DEFAULT_SAFE_TOOL_NAMES | frozenset({"web_extract", "web_search"})
 SKILL_READ_TOOL_NAMES = frozenset({"get_skill", "list_skills"})
-PATH_SCOPED_WRITE_TOOLS = frozenset({"append_file", "edit_file", "write_file", "extract_email_attachment"})
+PATH_SCOPED_WRITE_TOOLS = frozenset({"append_file", "apply_patch", "edit_file", "write_file", "extract_email_attachment"})
 TRUSTED_NETWORK_TOOL_NAMES = frozenset(
     {"generate_image", "inspect_images", "web_extract", "web_search"}
 )
@@ -72,6 +72,7 @@ BUILTIN_TOOL_CAPABILITIES: dict[str, ToolCapabilityMetadata] = {
     "write_file": ToolCapabilityMetadata(write=True),
     "append_file": ToolCapabilityMetadata(write=True),
     "edit_file": ToolCapabilityMetadata(write=True),
+    "apply_patch": ToolCapabilityMetadata(write=True),
     "bash": ToolCapabilityMetadata(read=True, write=True, network=True, process=True),
     "bash_output": ToolCapabilityMetadata(read=True, process=True),
     "bash_kill": ToolCapabilityMetadata(process=True),
@@ -241,7 +242,7 @@ class CapabilityFailure:
                         "message": (
                             "write_scope declares outputs, but explicit required_tools "
                             "contains no file-write tool. For a write task, include "
-                            "write_file, edit_file, append_file, or extract_email_attachment in required_tools, "
+                            "write_file, edit_file, apply_patch, append_file, or extract_email_attachment in required_tools, "
                             "or omit required_tools to use scoped file-tool defaults. "
                             "For a read-only task, remove write_scope."
                         ),

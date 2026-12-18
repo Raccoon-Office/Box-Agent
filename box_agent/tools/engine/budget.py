@@ -518,7 +518,10 @@ class ToolBudgetState:
         for gen_path in extract_tool_generated_paths(
             tool_name, arguments, result, workspace_dir=workspace_dir
         ):
-            self.record_generated_path(gen_path)
+            if tool_name == "apply_patch" and (target := resolve_deliverable_path(gen_path, workspace_dir)):
+                self._record_deliverable_write(target, workspace_dir)
+            else:
+                self.record_generated_path(gen_path)
 
         if tool_name == "managed_browser_navigate" and bool(
             getattr(result, "success", False)

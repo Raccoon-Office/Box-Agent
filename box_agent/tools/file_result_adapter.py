@@ -21,12 +21,13 @@ _MODEL_HISTORY_PLACEHOLDER_ARGUMENTS: Final[dict[str, tuple[str, ...]]] = {
     "write_file": ("content",),
     "append_file": ("content",),
     "edit_file": ("old_str", "new_str"),
+    "apply_patch": ("patch",),
     "execute_code": ("code",),
     "staged_file_write": ("content",),
 }
 
 _MODEL_HISTORY_FILE_MUTATION_TOOLS: Final[frozenset[str]] = frozenset(
-    {"write_file", "append_file", "edit_file"}
+    {"write_file", "append_file", "edit_file", "apply_patch"}
 )
 
 _MODEL_HISTORY_PLACEHOLDER_RECOVERY_REQUIRED = (

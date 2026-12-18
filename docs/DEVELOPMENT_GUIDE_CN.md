@@ -216,6 +216,53 @@ class MyTool(Tool):
 参数 Schema；别名不会转换其他 Agent 的参数格式。`read_file`、`write_file`、
 `search_files`、`execute_code`、`memory_search` 等已经同名的等价工具无需额外别名。
 
+#### 修改已有文本
+
+`edit_file` 用 `old_str` 和 `new_str` 做精确替换，可以只替换一行中的片段，也可以跨行。
+默认只接受唯一匹配。多处相同时，
+可把相邻文字一起放进两个参数来确定位置，或显式传 `replace_all=true` 全部替换。
+
+`apply_patch` 接受一个字符串参数 `patch`。同一文件多处修改可重复写 `@@`，
+多个文件可重复写 `*** Update File:`。例如一次修改页面标题、按钮和样式，可以传入以下文本。
+
+```diff
+*** Begin Patch
+*** Update File: page.html
+@@
+-<h1>旧标题</h1>
++<h1>新标题</h1>
+@@
+ <footer>
+-  <button>发送</button>
++  <button class="primary">提交</button>
+*** Update File: page.css
+@@
+-.submit { color: blue; }
++.primary { color: blue; }
+*** End Patch
+```
+
+每行首字符分别用空格、`-`、`+` 表示上下文、删除和新增。每段需带原文，全部按修改前
+的同一版本定位。先精确匹配整行，找不到时仅忽略行末空格和制表符。多处匹配需补充上下文，
+不要依赖行号。相邻两段可共享未修改的上下文。
+
+对普通工作区文件，`edit_file` 和 `apply_patch` 按调用时的磁盘内容匹配。上次读取后其他位置的改动
+不会单独阻止编辑。`replace_all=true` 会替换当前文件中的所有非重叠匹配，包括新出现的匹配。
+用户选中的附件原件仍受版本保护，读取后原件发生变化时需重新读取。
+
+首版仅更新工作区已有普通文本文件，拒绝符号链接和硬链接。一次最多 24,000 个字符、
+32 个文件、128 段，单文件最多 10 MiB 和 250,000 个换行，原文件合计最多 32 MiB。
+如果补丁中的原文只是长行中的片段，`NO_MATCH` 会提示改用 `edit_file` 或提供完整行。
+新文件使用 `write_file`。
+
+工具按路径排序获取既有文件锁，所有文件通过预检后逐个原子替换。预检失败不会写入目标。
+写入失败时会在释放锁前尝试恢复已写文件，只恢复内容仍与本次写入相同的文件。
+跨文件没有原子性保证。取消时，中断回执的 `rollback` 会记录每个文件的恢复状态。
+若调度器结束等待时写入或恢复仍在进行，状态为 `unconfirmed`。它与 `skipped_external_change`、
+`rollback_failed` 都会列入 `needs_review`，重试前先检查这些路径。
+成功回执的 `write_verified=true` 表示已核对落盘字节，
+版式和业务要求仍需单独验证。
+
 #### Windows 工具输出中的产物路径
 
 脚本返回工作区内已变更文件的路径时，Windows 支持正斜杠或反斜杠的相对

@@ -438,6 +438,15 @@ def extract_tool_generated_paths(
         action = str(arguments.get("action") or "publish").casefold()
         if action not in {"publish", "commit"}:
             return ()
+    elif tool_name == "apply_patch":
+        if raw_dict.get("file_changes_version") != 2:
+            return ()
+        root = Path(workspace_dir).resolve() if workspace_dir else None
+        return tuple(
+            str(path) for change in raw_dict.get("file_changes", [])
+            if isinstance(change, Mapping) and isinstance(change.get("path"), str)
+            and (path := _resolve_candidate_path(change["path"], root)) is not None
+        )
     elif tool_name not in {
         "edit_file",
         "append_file",
