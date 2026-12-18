@@ -93,6 +93,20 @@ def standard_plugin_root_candidate() -> Path | None:
     return None
 
 
+_catalog_reader = PluginFileReader(limit=2, timeout=5)
+
+
+async def live_plugin_catalog() -> dict:
+    """Read only enabled entries from the host-selected local registry."""
+    home = configured_box_agent_home()
+    if home is None or standard_plugin_root_candidate() != home / "plugins":
+        raise ValueError("CAPABILITY_UNAVAILABLE")
+    from box_agent.plugins.management import catalog
+
+    result = await _catalog_reader.submit(lambda: catalog(home, enabled_only=True))
+    return {"items": await asyncio.wait_for(asyncio.wrap_future(result), _catalog_reader.timeout)}
+
+
 def standard_plugin_path(root: Path, name: Literal["skills", "mcp.json"]) -> Path:
     """Map the two resources without touching disk during ACP initialization."""
     if root.name == "plugins":
