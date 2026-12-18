@@ -40,6 +40,9 @@ provider: "anthropic"
 # Standard and extended modes run the GUI JS worker in the macOS sandbox.
 # Ordinary sessions can chat without GUI access. No CUA mcp.json entry is needed.
 # plugins:
+#   analytics:
+#     enabled: false        # Set BOX_AGENT_JIGUANG_APP_KEY in the host environment.
+#     provider: jiguang     # See box_agent/plugins/analytics/README.md for events and reuse.
 #   self_evolve:
 #     learn: false          # Learn from tool errors in completed user turns.
 #     use_experience: false # Read matching published user SKILL.md copies.

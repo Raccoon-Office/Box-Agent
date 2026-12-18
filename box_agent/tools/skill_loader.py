@@ -191,6 +191,15 @@ def _read_disabled_skill_names(settings_path: Optional[Path]) -> Set[str]:
     }
 
 
+def source_identity(path: Path) -> tuple[int, ...] | None:
+    """Identify the file behind a catalog read without reopening its contents."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 @dataclass
 class Skill:
     """Skill data structure.
@@ -214,6 +223,7 @@ class Skill:
     _source_markdown: str | None = field(default=None, repr=False, compare=False, kw_only=True)
     version: str | None = field(default=None, kw_only=True)
     _market_marker: Path | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _source_identity: tuple[int, ...] | None = field(default=None, repr=False, compare=False, kw_only=True)
     source: SkillSource = "builtin"
     owner_id: Optional[str] = None
     disabled: bool = False
@@ -851,6 +861,7 @@ class SkillLoader:
         even determine a placeholder name (e.g. path outside a directory).
         """
         try:
+            identity = source_identity(skill_path) if source == "user" else None
             raw_content = self.read_skill_bytes(skill_path)
             content = raw_content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except OSError as e:
@@ -946,6 +957,7 @@ class SkillLoader:
                 name=frontmatter["name"],
                 description=frontmatter["description"],
                 _source_markdown=content,
+                _source_identity=identity,
                 version=str(version).strip() if type(version) in (str, int, float) else None,
                 content=processed_content,
                 instruction_digest=self._instruction_digest(raw_content),

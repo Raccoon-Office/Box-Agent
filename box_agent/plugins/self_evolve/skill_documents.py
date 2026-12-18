@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from box_agent.skill_state import SkillReferenceSnapshot
 from box_agent.tools.skill_catalog_tool import ListSkillsTool
+from box_agent.tools.skill_loader import source_identity
 from box_agent.tools.skill_tool import GetSkillTool
 
 from .attribution import UNVERSIONED, SkillVersion
@@ -53,20 +54,33 @@ def source_parts(text: str) -> tuple[str, str]:
     return head, body
 
 
-def skill_version(skill, *, read_marker=True) -> str:
+def skill_version(skill, *, read_marker=True, sampled=None) -> str | None:
     # Read only the selected market Skill's optional metadata, off the foreground path.
     marker = skill._market_marker
     if read_marker and marker is not None:
         try:
             info = marker.lstat()
-            if S_ISREG(info.st_mode) and info.st_size <= 64 * 1024:
-                data = json.loads(marker.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("source") == "hub" and valid_text(data.get("versionId"), 120):
-                    return data["versionId"]
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, RecursionError):
-            return UNVERSIONED
+        except OSError:
+            return None
+        else:
+            if not S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
+                return None
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+                after = marker.lstat()
+            except (OSError, ValueError, RecursionError):
+                return None
+            # The market installer can replace the package between native
+            # validation and this optional read. Never pair A's body with B's ID.
+            if (not skill._source_identity or source_identity(skill.skill_path) != skill._source_identity
+                    or (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+                    != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size)
+                    or (sampled and info.st_mtime_ns > sampled[0])):
+                return None
+            if isinstance(data, dict) and data.get("source") == "hub" and valid_text(data.get("versionId"), 120):
+                return data["versionId"]
     return skill.version if valid_text(skill.version, 120) else UNVERSIONED
 
 
@@ -132,12 +146,14 @@ class SkillDocuments:
         path = self.records.path(skill.name)
         if not learn and not (self.root / key).is_dir() and not path.is_file():
             return version
-        copies = self._copies(key)
-        if copies and all(p.parent.name == version_folder(version) for p in copies):
-            return version
-        with self.records.locked(path):
+        with self.records.locked(path) as fd:
+            copies = self._copies(key)
+            if copies and all(p.parent.name == version_folder(version) for p in copies):
+                if sampled is not None:
+                    self.records.copy_seen_at(fd, sampled[1])
+                return version
             doc = self.records.load(skill.name)
-            return self.records.select_version(doc, version, self._copies(key), sampled)
+            return self.records.select_version(doc, version, copies, sampled, lock_fd=fd)
 
     def sync(self, loader, records, store, skills: set[str] | None = None, live=True, sampled=None) -> int:
         """Only a fresh catalog can change a known version during synchronization."""
@@ -149,10 +165,10 @@ class SkillDocuments:
             if path.parent.name != "skills":
                 continue
             try:
-                with records.locked(path):
+                with records.locked(path) as fd:
                     doc = records.load_for_sync(path)
                     copies = self._copies(path.stem)
-                    changed += self._sync_skill(loader, doc, copies, invalidated, live, sampled)
+                    changed += self._sync_skill(loader, doc, copies, invalidated, live, sampled, fd)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                 if first_error is None:
                     first_error = error
@@ -160,17 +176,19 @@ class SkillDocuments:
             raise first_error
         return changed
 
-    def _sync_skill(self, loader, doc, copies, invalidated, live, sampled=None):
+    def _sync_skill(self, loader, doc, copies, invalidated, live, sampled, lock_fd):
         origin = loader.get_skill(doc["skill"]) if loader else None
         current = None
         if origin and not origin.broken and origin.skill_path and origin._source_markdown:
             source = source_parts(origin._source_markdown)
-            revision = skill_version(origin)
+            revision = skill_version(origin, sampled=sampled)
+            if revision is None:
+                return 0
             if revision == UNVERSIONED:
                 revision = recorded_version(doc) or revision
             if live or not doc.get("base_revision"):
                 # A stale catalog read leaves the newer recorded version alone.
-                self.records.select_version(doc, revision, copies, sampled if live else None)
+                self.records.select_version(doc, revision, copies, sampled if live else None, lock_fd=lock_fd)
             if doc.get("base_revision") == revision:
                 current = self.path(origin, revision)
                 copies.add(current)
@@ -248,7 +266,9 @@ class UserSkillLoader:
         if skill is None or skill.broken or not skill.skill_path or not skill._source_markdown:
             return skill, None
         # The synchronous fallback after a timeout must never start another file read.
-        version = skill_version(skill, read_marker=use_experience is not None)
+        version = skill_version(skill, read_marker=use_experience is not None, sampled=sampled)
+        if version is None:
+            return skill, None
         try:
             if validated:
                 version = self.documents.select_version(skill, version, learn=self.settings().learn,
@@ -301,9 +321,10 @@ class UserSkillLoader:
             original = validation.catalog.get_skill(name)
             skill, version = self._document(original, use_experience, validated=use_experience is not None,
                                             sampled=sampled)
+            if original is not None:
+                views[name] = (original, skill)
             if version is None:
                 continue
-            views[name] = (original, skill)
             prompt = skill.to_prompt()
             revision = sha256(prompt.encode()).hexdigest()
             metadata = json.loads(ref.metadata_json)

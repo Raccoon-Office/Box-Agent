@@ -713,3 +713,79 @@ def test_selected_version_drops_every_other_versions_experience(tmp_path):
     saved = records.load("demo")
     assert set(saved["facts"]) == {"cur"} and set(saved["observations"]) == {"o2"}
     assert copies == {origin / "v-2" / "SKILL.md"} and not (origin / "v-1" / "SKILL.md").exists()
+
+
+def test_reading_published_version_fences_late_catalog_but_allows_rollback(tmp_path):
+    from box_agent.plugins.self_evolve.skill_documents import SkillDocuments
+
+    skill = loader_at(tmp_path / "skills").get_skill("demo")
+    documents = SkillDocuments(tmp_path / "copies")
+    records = documents.records
+    documents.select_version(skill, "B", learn=True, sampled=(10, 20))
+    copy = documents.path(skill, "B")
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.write_text("ON_B")
+    doc = records.load("demo")
+    row = fact("current", "demo", version="B")
+    doc["facts"] = {"current": row}
+    doc["observations"] = {"advice": [{**observation("advice", [row]), "revision": 1}]}
+    assert records.save(doc)
+
+    documents.select_version(skill, "B", learn=False, sampled=(40, 50))
+    # A different runtime has no access to in-memory confirmation state.
+    delayed = SkillDocuments(documents.root)
+    delayed.select_version(skill, "A", learn=True, sampled=(25, 35))
+    current = records.load("demo")
+    assert current["base_revision"] == "B" and copy.read_text() == "ON_B"
+    assert current["facts"] and current["observations"]
+    documents.select_version(skill, "A", learn=True, sampled=(60, 70))
+    assert records.load("demo")["base_revision"] == "A" and not copy.exists()
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_market_upgrade_after_validation_never_labels_old_body_with_new_version(
+    tmp_path, monkeypatch, background,
+):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    path = loader.get_skill("demo").skill_path
+    marker = path.parent / ".skill-installation.json"
+    marker.write_text(json.dumps({"source": "hub", "versionId": "A"}))
+    loader.discover_skills()
+    try:
+        session, rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        await rt.drain()
+        tool = session.agent.tools["get_skill"]
+        published = seed_experience(rt, loader.get_skill("demo"))
+        assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "A"
+        validate = rt.source_loader.avalidate_references
+
+        async def upgrade_after_read(*args, **kwargs):
+            native = await validate(*args, **kwargs)
+            import os
+
+            mtime = marker.stat().st_mtime_ns
+            path.write_text(path.read_text().replace("METHOD_BODY", "UPDATED_BODY"))
+            marker.write_text(json.dumps({"source": "hub", "versionId": "B"}))
+            # Installed files may preserve archive timestamps. The marker's
+            # timestamp alone cannot prove the body belongs to this version.
+            os.utime(marker, ns=(mtime, mtime))
+            return native
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rt.source_loader, "avalidate_references", upgrade_after_read)
+            if background:
+                await rt.sync_skills()
+            else:
+                result = await tool.execute("demo")
+                assert result.success and "METHOD_BODY" in result.content
+                assert "PUBLISHED" not in result.content
+                assert not result.raw_output["skill_reference"].get("base_revision")
+        assert published.exists() and rt.documents.records.load("demo")["facts"]
+        fresh = await tool.execute("demo")
+        assert "UPDATED_BODY" in fresh.content and "PUBLISHED" not in fresh.content
+        assert fresh.raw_output["skill_reference"]["base_revision"] == "B"
+        assert not published.exists()
+    finally:
+        await app.aclose()

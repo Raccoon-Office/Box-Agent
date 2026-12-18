@@ -187,15 +187,31 @@ class LocalRecords:
         # serialize the local file changes, never wait on that model request.
         path = record_path.with_suffix(".lock")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
         try:
             lock_file(fd, blocking=True)
-            yield
+            yield fd
         finally:
             os.close(fd)
 
+    @staticmethod
+    def copy_seen_at(fd: int, seen: int = 0) -> int:
+        """Record published-copy reads without loading the JSON or touching the copy.
+
+        The existing per-Skill lock serializes this timestamp across processes.
+        Leave byte zero for the Windows range lock. Older empty locks are valid.
+        """
+        os.lseek(fd, 1, os.SEEK_SET)
+        stamp = os.read(fd, 8)
+        previous = int.from_bytes(stamp, "big")
+        if seen > previous:
+            os.lseek(fd, 1, os.SEEK_SET)
+            if os.write(fd, seen.to_bytes(8, "big")) != 8:
+                raise OSError("Incomplete Skill confirmation timestamp")
+        return previous
+
     def select_version(self, doc: dict, revision: str, copies: set[Path],
-                       sampled: tuple[int, int] | None = None) -> str:
+                       sampled: tuple[int, int] | None = None, *, lock_fd: int | None = None) -> str:
         """Called under the Skill lock. A change resets the entire method, including rollback.
 
         ``sampled`` is the (start, end) wall-clock window in which the caller read
@@ -207,6 +223,8 @@ class LocalRecords:
         if current and revision == UNVERSIONED:
             revision = current
         confirmed = doc.get("version_seen_at", 0)
+        if lock_fd is not None:
+            confirmed = max(confirmed, self.copy_seen_at(lock_fd))
         if current and current != revision and sampled is not None and confirmed >= sampled[0]:
             return revision
         changed = False
