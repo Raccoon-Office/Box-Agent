@@ -59,7 +59,7 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
 
 # Tools that can change the workspace. After one runs (even if it fails), the turn may owe the
 # host an execution receipt (ArtifactEvent alone misses in-place shell edits).
-WORKSPACE_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "append_file", "bash", "execute_code"})
+WORKSPACE_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "apply_patch", "append_file", "bash", "execute_code"})
 
 
 def triggered_local_tools(targets: Iterable[Tool], available: Mapping[str, Tool]) -> tuple[str, ...]:

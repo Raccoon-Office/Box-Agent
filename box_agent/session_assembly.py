@@ -32,7 +32,8 @@ from .tools.setup import (
     render_system_prompt_template,
 )
 from .prompt_capabilities import (
-    render_image_generation_policy, render_web_access_policy, resolve_capability_placeholders,
+    render_apply_patch_guidance, render_image_generation_policy, render_web_access_policy,
+    resolve_capability_placeholders,
 )
 from .project_context import (
     WORKSPACE_STATEMENT_PREFIX, append_prompt_segment, build_project_workspace_mode_prompt, compose_prompt_segments,
@@ -349,11 +350,12 @@ async def prepare_tools(resources: SessionResources) -> None:
     )
     if grant_store is not None:
         # Version protection is independent of filesystem permission mode.
-        from .tools import ReadTool, WriteTool, AppendTool, EditTool, StagedFileWriteTool
+        from .tools import ReadTool, WriteTool, AppendTool, EditTool, ApplyPatchTool, StagedFileWriteTool
         from .tools.bash_tool import BashTool
         from .tools.jupyter_tool import JupyterSandboxTool
         for tool in resources.tools:
-            if isinstance(tool, (ReadTool, WriteTool, AppendTool, EditTool, StagedFileWriteTool, BashTool, JupyterSandboxTool)):
+            if isinstance(tool, (ReadTool, WriteTool, AppendTool, EditTool, ApplyPatchTool,
+                                 StagedFileWriteTool, BashTool, JupyterSandboxTool)):
                 tool._attachment_versions = grant_store.attachment_versions
     resources.tools.extend(host.extra_tools)
     from .plugins.repl import prepare_repl
@@ -797,6 +799,7 @@ def _compose_session_prompt(
 
     base_prompt = append(render_web_access_policy(available_tools))
     base_prompt = append(render_image_generation_policy(available_tools))
+    base_prompt = append(render_apply_patch_guidance(available_tools), inherit=False)
 
     if workspace is not None:
         base_prompt = append(

@@ -92,7 +92,7 @@ class ExecutionReview:
         workspace: str | None, unchanged: bool,
     ) -> None:
         """Record inspections of reported outputs and reruns of failed commands."""
-        if name in {"write_file", "edit_file", "append_file"}:
+        if name in {"write_file", "edit_file", "apply_patch", "append_file"}:
             self._invalidate()
         elif name in {"bash", "execute_code"}:
             self._observe_command(args, result, workspace, unchanged)

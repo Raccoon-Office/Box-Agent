@@ -35,7 +35,7 @@ class PublicationDrafts:
                 self.drafts.pop(arguments.get("write_id"), None)
                 if not self.drafts:
                     self.needs_flush = False
-        elif self.drafts and name in {"write_file", "edit_file", "execute_code", "bash"}:
+        elif self.drafts and name in {"write_file", "edit_file", "apply_patch", "execute_code", "bash"}:
             self.needs_flush = True
 
     def flush(self, workspace: str) -> list[str]:

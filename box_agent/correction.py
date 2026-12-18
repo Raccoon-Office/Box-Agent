@@ -270,8 +270,14 @@ class CorrectionCurator:
         self._repairs = {key: stamp for key, stamp in self._repairs.items() if stamp >= cutoff}
         if not call_id:
             return None
+        repaired = []
         if success and subject.name in {"edit_file", "write_file", "append_file"} and arguments.get("path"):
-            path = str(arguments["path"])
+            repaired.append(str(arguments["path"]))
+        elif success and subject.name == "apply_patch":
+            # The patch request may include no-ops. Only the receipt lists committed paths.
+            repaired = [line.removeprefix("Updated: ") for line in content.splitlines()
+                        if line.startswith("Updated: ")]
+        for path in repaired:
             path = os.path.normpath(path if os.path.isabs(path) else os.path.join(workspace or ".", path))
             self._repairs[(scope, os.path.abspath(path))] = now
             while len(self._repairs) > 128:
