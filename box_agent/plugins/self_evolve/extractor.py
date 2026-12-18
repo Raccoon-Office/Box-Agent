@@ -153,6 +153,7 @@ class FactExtractor:
                 "source_qa_id": source_qa_id,
                 "content": content,
                 "entities": skill.entities if skill else [],
+                **({"base_generation": skill.generation} if skill and skill.revision else {}),
                 "evidence_ids": [window.failed_step],
                 "source_refs": self.source_refs,
                 "fact_id": "F-" + digest(source_qa_id, window.window_id, EXTRACTOR_VERSION, extraction_id, i),

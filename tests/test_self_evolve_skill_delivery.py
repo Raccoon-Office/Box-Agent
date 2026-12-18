@@ -857,3 +857,26 @@ async def test_busy_optional_reader_cannot_confirm_a_market_version_from_frontma
         assert published.exists()
     finally:
         await app.aclose()
+
+
+async def test_long_market_version_can_publish_read_and_clear(tmp_path):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    skill = loader.get_skill("demo")
+    marker = skill.skill_path.parent / ".skill-installation.json"
+    version = "版" * 32
+    marker.write_text(json.dumps({"source": "hub", "versionId": version}))
+    try:
+        session, rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        await rt.drain()
+        copy = seed_experience(rt, skill)
+        await rt.sync_skills()
+        tool = session.agent.tools["get_skill"]
+        read = await tool.execute("demo")
+        assert BEGIN in read.content and read.raw_output["skill_reference"]["base_revision"] == version
+        marker.write_text(json.dumps({"source": "hub", "versionId": "other"}))
+        assert BEGIN not in (await tool.execute("demo")).content
+        assert not copy.exists()
+    finally:
+        await app.aclose()

@@ -10,6 +10,7 @@ UNVERSIONED = "_unversioned"
 class SkillVersion(NamedTuple):
     name: str
     revision: str | None
+    generation: int = 0
 
     @property
     def entities(self) -> list[str]:
@@ -22,7 +23,8 @@ class SkillVersion(NamedTuple):
         revision = ref.get('base_revision')
         if not valid_text(revision, 120):
             revision = None
-        return cls(ref['name'], revision)
+        generation = ref.get('base_generation', 0)
+        return cls(ref['name'], revision, generation if type(generation) is int else 0)
 
 
 def fact_owner(row: dict) -> SkillVersion | None:

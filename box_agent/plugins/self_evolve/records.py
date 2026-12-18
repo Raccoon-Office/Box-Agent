@@ -57,8 +57,12 @@ def current_fact(document: dict, fact: dict) -> bool:
     if not revision:
         return True
     owner = fact_owner(fact)
-    return (owner is not None and owner.revision == revision
-            and fact["occurred_at"] >= document.get("reset_at", 0))
+    if owner is None or owner.revision != revision:
+        return False
+    if "base_generation" in fact:
+        return fact["base_generation"] == document.get("base_generation", 0)
+    # Older records predate generation-aware receipts.
+    return fact["occurred_at"] >= document.get("reset_at", 0)
 
 
 def eligible_observations(document: dict, owner: SkillVersion | None, invalidated: set[str]) -> list[dict]:
@@ -148,9 +152,14 @@ def apply_operations(document: dict, operations: list[dict]) -> bool:
     return changed
 
 
+def version_folder(version: str) -> str:
+    encoded = "v-" + quote(version, safe="")
+    return encoded if len(encoded) <= 255 else "h-" + digest(version)
+
+
 def _drop_other_versions(document: dict, revision: str, copies: set[Path]) -> bool:
     """Keep only the selected version's facts, advice and published copies."""
-    folder = "v-" + quote(revision, safe="")
+    folder = version_folder(revision)
     stale = {p for p in copies if p.parent.name != folder}
     for path in stale:
         path.unlink(missing_ok=True)
@@ -210,6 +219,16 @@ class LocalRecords:
                 raise OSError("Incomplete Skill confirmation timestamp")
         return previous
 
+    @staticmethod
+    def copy_generation(fd: int, generation: int | None = None) -> int:
+        """Cache the published generation after the 8-byte confirmation timestamp."""
+        os.lseek(fd, 9, os.SEEK_SET)
+        if generation is None:
+            return int.from_bytes(os.read(fd, 8), "big")
+        if os.write(fd, generation.to_bytes(8, "big")) != 8:
+            raise OSError("Incomplete Skill generation")
+        return generation
+
     def select_version(self, doc: dict, revision: str, copies: set[Path],
                        sampled: tuple[int, int] | None = None, *, lock_fd: int | None = None,
                        origin: str | None = None, market: bool = False) -> str | None:
@@ -240,7 +259,8 @@ class LocalRecords:
                 copies.clear()
                 doc.pop("last_qa_id", None)
                 doc.pop("market_origins", None)
-                doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000)
+                doc.update(facts={}, observations={}, reset_at=time_ns() // 1_000_000,
+                           base_generation=doc.get("base_generation", 0) + 1)
             doc["base_revision"] = revision
             changed = True
         if market and origin and origin not in doc.setdefault("market_origins", []):
@@ -268,7 +288,8 @@ class LocalRecords:
     def save(self, document: dict) -> bool:
         with self.locked(self.path(document["skill"])):
             current = self.load(document["skill"])
-            if current.get("reset_at") != document.get("reset_at"):
+            if (current.get("reset_at") != document.get("reset_at")
+                    or current.get("base_generation", 0) != document.get("base_generation", 0)):
                 return False
             # A pending write must not undo a later confirmation of the same version.
             if current.get("version_seen_at", 0) > document.get("version_seen_at", 0):

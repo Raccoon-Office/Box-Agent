@@ -11,7 +11,7 @@ import weakref
 import httpx
 import pytest
 
-from box_agent.events import DoneEvent, StopReason
+from box_agent.events import DoneEvent, StopReason, ToolCallResult
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.plugins.self_evolve import create_runtime, run_qa
 from box_agent.plugins.self_evolve.background import _client_factory
@@ -403,3 +403,39 @@ async def test_market_marker_never_blocks_the_native_catalog_or_another_skill(tm
         assert "METHOD_BODY" in result.resolve("demo").prompt
     finally:
         release.set()
+
+
+async def test_open_turn_before_upgrade_cannot_relearn_after_rollback(tmp_path):
+    loader, app = loader_at(tmp_path / "skills"), create_runtime()
+    source = loader.get_skill("demo").skill_path
+    original = source.read_text().replace("name: demo", "name: demo\nversion: release-a")
+    source.write_text(original)
+    loader.discover_skills()
+    try:
+        first, rt = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        second, current = await open_session(app, config_at(tmp_path), loader, LearningProvider())
+        tool = second.agent.tools["get_skill"]
+        switched = False
+        async for event in run_qa(first, "Read the demo, then try the absent Skill."):
+            if isinstance(event, ToolCallResult) and not event.success and not switched:
+                source.write_text(original.replace("release-a", "release-b"))
+                assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "release-b"
+                source.write_text(original)
+                assert (await tool.execute("demo")).raw_output["skill_reference"]["base_revision"] == "release-a"
+                switched = True
+        assert switched
+        await asyncio.wait_for(rt.drain(), 3)
+        doc = rt.records.load("demo")
+        assert not doc["facts"] and not doc["observations"]
+        job, = rt.store.jobs()
+        assert job["state"] == "completed" and not job["progress"]["result_refs"]
+        assert "先核对已安装的名称。" not in (await tool.execute("demo")).content
+        await chat(second)
+        await asyncio.wait_for(current.drain(), 3)
+        reread = await tool.execute("demo")
+        assert "先核对已安装的名称。" in reread.content
+        latest = current.records.load("demo")
+        assert reread.raw_output["skill_reference"]["base_generation"] == latest["base_generation"] == 2
+        assert {row["base_generation"] for row in latest["facts"].values()} == {2}
+    finally:
+        await app.aclose()
