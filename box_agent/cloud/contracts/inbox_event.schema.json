@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "inbox_event",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "scope",
+    "eventId",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "scope": {
+      "type": "object",
+      "required": [
+        "tenantId",
+        "userId",
+        "workspaceId",
+        "sessionId"
+      ],
+      "properties": {
+        "tenantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "eventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "type": {
+      "enum": [
+        "user.message",
+        "user.supplement",
+        "session.updated",
+        "session.completed",
+        "session.failed",
+        "session.waiting",
+        "timer.triggered",
+        "run.cancel",
+        "delivery.updated",
+        "memory.revoked"
+      ]
+    },
+    "payload": {
+      "type": "object",
+      "properties": {
+        "runId": {"$ref": "#/$defs/id"},
+        "sessionId": {"$ref": "#/$defs/id"},
+        "turnId": {"$ref": "#/$defs/id"},
+        "deviceId": {"$ref": "#/$defs/id"},
+        "operationId": {"$ref": "#/$defs/id"},
+        "requestId": {"$ref": "#/$defs/id"},
+        "text": {"type": "string", "minLength": 1},
+        "seq": {"type": "integer", "minimum": 1}
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 256}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"type": {"const": "user.message"}}},
+      "then": {"properties": {"payload": {"required": ["text"]}}}
+    },
+    {
+      "if": {"properties": {"type": {"const": "user.supplement"}}},
+      "then": {"properties": {"payload": {"required": ["text", "runId"]}}}
+    },
+    {
+      "if": {"properties": {"type": {"pattern": "^session[.]"}}},
+      "then": {"properties": {"payload": {"required": ["operationId", "deviceId", "sessionId", "turnId", "seq"]}}}
+    },
+    {
+      "if": {"properties": {"type": {"const": "timer.triggered"}}},
+      "then": {"properties": {"payload": {"required": ["scheduleId", "scheduledAt"]}}}
+    },
+    {
+      "if": {"properties": {"type": {"const": "run.cancel"}}},
+      "then": {"properties": {"payload": {"anyOf": [{"required": ["runId"]}, {"required": ["operationId"]}]}}}
+    },
+    {
+      "if": {"properties": {"type": {"const": "delivery.updated"}}},
+      "then": {"properties": {"payload": {
+        "required": ["outputEventId", "status"],
+        "properties": {"status": {"enum": ["sent", "delivered", "read", "failed"]}}
+      }}}
+    }
+  ],
+  "additionalProperties": false
+}
