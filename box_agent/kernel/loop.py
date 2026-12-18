@@ -1332,6 +1332,17 @@ async def _run_agent_loop_impl(
                 main_request = (*main_request, transient_message)
         else:
             main_request = tuple(main_projection.messages)
+
+        # Independent summaries may drop schemas and replace the system message.
+        # Both remain fixed for the main request, even after trimming all history.
+        if not skip_check and main_request and main_request[0].role == "system":
+            fixed_tokens = _calibrated_context_estimate(
+                [main_request[0]], estimate_tools, llm=llm, calibration=calibration,
+            )
+            if fixed_tokens > token_limit:
+                estimated = request_input_tokens(effective_messages, estimate_tools, llm=llm, calibration=calibration)
+                return CompactionOutcome(None, estimated, estimated, mode="blocked")
+
         # Request-only tool follow-ups and embedded Skill references are priced
         # in the main request, but must not be forwarded to the summary.
         share_prefix = transient_message is None and not getattr(main_projection, "input_tokens", 0)
@@ -1877,7 +1888,7 @@ async def _run_agent_loop_impl(
                     "skillReferenceTokens": 0,
                 }
                 msg = (
-                    "Context remains above the safe context budget after bounded compaction "
+                    "Context exceeds the safe context budget "
                     f"({result.estimated_after} estimated history tokens; history limit {compaction_limit}; "
                     f"total input limit {token_limit}; extra input {extra_tokens}; transient input {transient_tokens}; "
                     "Skill references not yet projected). "
