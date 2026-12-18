@@ -385,11 +385,11 @@ def mcp_credential_key(owner: str, reference: str) -> str | tuple[str, str]:
     return (owner, reference) if owner == "user" else reference
 
 
-def _installed_servers(index: Path, names: frozenset[str] | None) -> dict[str, dict]:
+def _installed_servers(index: Path, names: frozenset[str] | None, *, strict: bool) -> dict[str, dict]:
     """Bind portable declarations in memory. No executable config is published separately."""
     selected = None if names is None else {name.casefold() for name in names}
     result = {}
-    for row in enabled_installations(index.parent):
+    for row in enabled_installations(index.parent, strict_mcp=strict, servers=selected):
         plan = row["plan"]
         directory = index.parent / "packages" / row["id"]
         variables = {"PLUGIN_ROOT": str(directory / "root"), "PLUGIN_DATA": str(directory / "data")}
@@ -413,11 +413,11 @@ def _installed_servers(index: Path, names: frozenset[str] | None) -> dict[str, d
     return result
 
 
-def _read_projection(source: McpConfigSource, names: frozenset[str] | None) -> dict[str, dict]:
+def _read_projection(source: McpConfigSource, names: frozenset[str] | None, *, strict: bool) -> dict[str, dict]:
     if source.path != standard_plugin_resource("mcp.json"):
         raise ValueError("Projection path is unavailable")
     if source.path.name == "installed.json":
-        return _installed_servers(source.path, names)
+        return _installed_servers(source.path, names, strict=strict)
     return _read_servers(source, projection_names=names)[0]
 
 
@@ -448,7 +448,7 @@ def resolve_mcp_sources(
             if not plugins_enabled:
                 continue
             try:
-                servers = plugin_mcp_io.read(lambda source=source: _read_projection(source, projection_names))
+                servers = plugin_mcp_io.read(lambda source=source: _read_projection(source, projection_names, strict=strict_projection))
             except (OSError, ValueError, RecursionError):
                 # Discovery can skip this source. A live update must not mistake
                 # a failed read for the empty snapshot returned on FileNotFoundError.

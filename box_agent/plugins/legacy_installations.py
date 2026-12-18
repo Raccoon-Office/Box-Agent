@@ -27,7 +27,12 @@ def _local_rows(scope: Path, local_scope: str | None) -> list[dict] | None:
     # identify its never-enabled siblings. A bare activation also exists on cloud.
     try:
         rows = _read_json(installed._directory(scope) / "ledger.json")
-    except (OSError, ValueError, RuntimeError):
+    except FileNotFoundError:
+        return []
+    except OSError:
+        # A temporarily unreadable ledger is not an empty migration.
+        return None
+    except (ValueError, RuntimeError):
         return []
     if not isinstance(rows, list) or len(rows) > 64 or not all(isinstance(r, dict) for r in rows):
         return []
@@ -94,8 +99,8 @@ def migrate_legacy(home: Path, legacy: Path, *, local_scope: str | None = None) 
     """Return only unresolved import conflicts. A new installation always wins.
 
     local_scope is the desktop's old local directory name, never a catalog key.
-    On later logins revisit only previously ambiguous ledgers identified by the
-    desktop. Completed sources stay retired even after an explicit uninstall.
+    Retry only unresolved ledgers. Completed sources stay retired even after
+    an explicit uninstall.
     """
     from box_agent.tools.mcp_bootstrap import _atomic_write_json
 
@@ -115,11 +120,10 @@ def migrate_legacy(home: Path, legacy: Path, *, local_scope: str | None = None) 
             except OSError:
                 logging.getLogger(__name__).warning("Skipping plugin migration: unreadable legacy folder")
                 return []
-        elif isinstance(local_scope, str) and local_scope in pending:
-            scopes = [legacy / local_scope]
-            pending.remove(local_scope)
         else:
-            scopes = []
+            # A previously busy ledger can become readable without a login change.
+            scopes = [legacy / name for name in sorted(pending)]
+            pending.clear()
 
         seen = set(state.get("seen", []))
         conflicts = dict(state.get("conflicts", {}))

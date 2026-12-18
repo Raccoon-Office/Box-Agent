@@ -95,7 +95,9 @@ def _video_runtime(home: Path, stage: object):
             backup.rename(target)
         raise
     if previous:
-        shutil.rmtree(backup)
+        # Publication succeeded. Cleanup cannot roll back only the Skill.
+        with suppress(OSError):
+            shutil.rmtree(backup)
 
 
 def _driver_record(path: Path, record: dict[str, Any]) -> None:
