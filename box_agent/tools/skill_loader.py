@@ -634,6 +634,11 @@ class SkillLoader:
     def skills_dir(self) -> Path:
         return self._sources[0].directory if self._sources else Path("./skills")
 
+    @property
+    def expert_skill_directories(self) -> tuple[Path, ...]:
+        """Ordered package roots registered by the host, independent of file contents."""
+        return tuple(entry.directory for entry in self._sources if entry.source == "expert")
+
     def get_bound_expert_resource(self, name: str, relative_path: str) -> Optional[Path]:
         """返回当前选中且明确绑定的专家技能资源；每次使用时复核目录边界。"""
         self.maybe_reload()

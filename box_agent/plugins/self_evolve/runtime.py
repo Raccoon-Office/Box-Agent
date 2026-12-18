@@ -99,6 +99,11 @@ class ExperienceRuntime:
         resources = self.resources
         runtime = resources.state.get("skill_runtime")
         self.source_loader = runtime.loader if runtime is not None else resources.skill_loader
+        # A package may shadow a builtin with the same name. Keep its whole
+        # learning queue, including delayed work, in the same scope as its copies.
+        if isinstance(self.source_loader, SkillLoader) and (roots := self.source_loader.expert_skill_directories):
+            self.directory = self.directory / "experts" / digest([str(root) for root in roots])
+            self.documents = SkillDocuments(self.directory / "skill-documents")
         # ACP can override either default on the very first prompt, including
         # opting out of a configured learning session before it touches storage.
         if not self.enabled() or self.context.options.profile == "acp":

@@ -18,6 +18,7 @@ from box_agent.plugins.self_evolve.background import _client_factory
 from box_agent.plugins.self_evolve.extractor import learning_route
 from box_agent.retry import RetryConfig
 from box_agent.schema import LLMProvider, Message
+from box_agent.tools.skill_loader import SkillLoader
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from tests.test_skill_entry_boundaries import loader_at
@@ -26,6 +27,42 @@ from tests.test_skill_entry_boundaries import loader_at
 async def chat(session, **settings):
     events = [event async for event in run_qa(session, "Read the demo, then try the absent Skill.", **settings)]
     assert [event.stop_reason for event in events if isinstance(event, DoneEvent)] == [StopReason.END_TURN]
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "2.0.0"])
+async def test_expert_package_cannot_replace_builtin_experience(tmp_path, version):
+    builtin, package = tmp_path / "builtin", tmp_path / "package"
+    for directory, revision in ((builtin, "1.0.0"), (package, version)):
+        path = directory / "demo" / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: demo\ndescription: example\nversion: {revision}\n---\n{directory.name}\n")
+    loader = SkillLoader(sources=[(builtin, "builtin")])
+    loader.discover_skills()
+    expert = loader.with_expert_skill_sources(["demo"], skill_directories=[package / "demo"])
+    assert expert.get_skill("demo").source == "expert"
+    app = create_runtime()
+    cfg = config_at(tmp_path, learn=False, use_experience=True)
+    try:
+        regular, rt = await open_session(app, cfg, loader, LearningProvider())
+        copy = seed_experience(rt, loader.get_skill("demo"))
+        tool = regular.agent.tools["get_skill"]
+        assert "PUBLISHED" in (await tool.execute("demo")).content
+        prior = rt.documents.records.load("demo")
+        other, scoped = await open_session(app, cfg, expert, LearningProvider())
+        read = await other.agent.tools["get_skill"].execute("demo")
+        assert "package" in read.content and "PUBLISHED" not in read.content
+        assert rt.documents.records.load("demo") == prior and copy.is_file()
+        await chat(other, learn=True)
+        await scoped.drain()
+        assert scoped.store.jobs()[0]["state"] == "completed"
+        assert "先核对已安装的名称。" in (await other.agent.tools["get_skill"].execute("demo")).content
+        await other.aclose()
+        reopened, _ = await open_session(app, cfg, expert, LearningProvider())
+        assert "先核对已安装的名称。" in (await reopened.agent.tools["get_skill"].execute("demo")).content
+        assert "PUBLISHED" in (await tool.execute("demo")).content
+        assert rt.documents.records.load("demo") == prior
+    finally:
+        await app.aclose()
 
 
 @pytest.mark.parametrize("pause", ["experience_extract", "experience_consolidate"])
