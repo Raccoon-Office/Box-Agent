@@ -11,7 +11,9 @@ import stat
 
 import yaml
 
-from .standard_formats import LEGACY, NATIVE, PackageFormat, native_version_metadata, select_manifest, validate_native_skill
+from .standard_formats import (
+    LEGACY, NATIVE, PackageFormat, matches_identity, native_version_metadata, select_manifest, validate_native_skill,
+)
 
 
 STANDARD_TOOL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}")
@@ -119,7 +121,7 @@ def conversation_header(root: Path, plugin_id: str) -> dict:
     manifest = _MetadataReader(None).read_json(path)
     # The validated projection owns the version. A native package can omit it
     # or use a non-portable version that the installer maps to a different ID.
-    if manifest.get("name") != plugin_id:
+    if not matches_identity(manifest, plugin_id):
         raise ValueError("Plugin identity changed")
     header = manifest
     for key in ("extensions", "com.raccoon", "conversationHeader"):

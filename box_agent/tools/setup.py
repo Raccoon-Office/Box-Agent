@@ -84,7 +84,7 @@ from box_agent.tools.skill_scratch import SessionSkillScratch
 from box_agent.tools.mcp_config_tool import McpConfigTool
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_tool import create_skill_tools
-from box_agent.tools.standard_plugin_projection import standard_plugin_root_candidate
+from box_agent.tools.standard_plugin_projection import standard_plugin_path, standard_plugin_root_candidate
 from box_agent.tools.sub_agent_tool import SubAgentTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
@@ -433,7 +433,7 @@ async def initialize_base_tools(
     # Discovery validates the physical root and each resource before reading.
     projection = standard_plugin_root_candidate()
     has_projection = projection is not None
-    projected_skills = projection / "skills" if projection else None
+    projected_skills = standard_plugin_path(projection, "skills") if projection else None
 
     # 2. Claude Skills (loaded from package directory)
     if config.tools.enable_skills:
@@ -462,8 +462,17 @@ async def initialize_base_tools(
                 *((directory, "builtin") for directory in bundled_gui_skill_dirs(builtin_dir)),
                 (builtin_dir, "builtin"),
             ]
-            plugin_dir = host_plugin_skills_dir()
+            try:
+                plugin_dir = host_plugin_skills_dir()
+            except (OSError, RuntimeError, ValueError) as exc:
+                _out(f"{Colors.YELLOW}Could not load native plugin skills: {exc}{Colors.RESET}")
+                plugin_dir = None
             if plugin_dir is not None:
+                if plugin_dir.name == "packages":
+                    # A redirected ordinary source must not recursively publish
+                    # package data or the previous host's retired skills.
+                    sources = [(directory, source) for directory, source in sources
+                               if not directory.is_relative_to(plugin_dir.parent)]
                 # The host owns these methods; a same-name user file cannot make
                 # a readiness-checked plugin execute different instructions.
                 sources.insert(0, (plugin_dir, "plugin"))

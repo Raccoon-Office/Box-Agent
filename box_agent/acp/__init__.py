@@ -6157,6 +6157,15 @@ class BoxACPAgent:
                 removed=removed,
             )
             return {"ok": removed}
+        if method == "plugins/catalog":
+            # Live read for the composer and header. Management is a separate native-host command.
+            from box_agent.plugins.management import live_catalog
+            if params:
+                raise RequestError(-32602, "Invalid plugin catalog query")
+            try:
+                return await live_catalog()
+            except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as exc:
+                raise RequestError(-32000, "Plugin catalog unavailable") from exc
         if method == "list_skills":
             if "standardPluginLifecycle" in params:
                 version = params["standardPluginLifecycle"]

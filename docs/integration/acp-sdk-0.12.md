@@ -213,11 +213,17 @@ Windows 上，如果 ACP 的 stdin 不是控制台（即由宿主通过管道托
 
 ### 标准插件运行时更新
 
-标准插件运行时默认关闭。只有宿主在启动 Agent 时设置 `BOX_AGENT_STANDARD_PLUGINS_ENABLED=1` 才开启；本机另需 `BOX_AGENT_STANDARD_PLUGIN_ROOT` 指向当前账号的投影，云端由部署方单独设置开关并重启 Agent。不要通过客户端 RPC 或插件清单开启。关闭时忽略本机及云端的标准插件 Skill 和 MCP 投影，不声明生命周期能力，不影响普通 MCP、用户 Skill 或只读的 `--inspect-standard-plugin`。降级前先用已开启的配套宿主完成撤回。
+标准插件运行时默认关闭。宿主在启动 Agent 时设置 `BOX_AGENT_STANDARD_PLUGINS_ENABLED=1`，本机同时设置 `BOX_AGENT_STANDARD_PLUGIN_ROOT=$BOX_AGENT_HOME/plugins`。云端由部署方单独开启并重启 Agent。客户端 RPC 和插件声明均不能开启此能力。关闭时不加载标准插件，不影响普通 MCP、用户 Skill 或只读的 `--inspect-standard-plugin`。
 
-桌面本机写入已授权插件后可调用 `_mcp/reconcile`，指定 `source: "standard-plugin"` 和
+同一 Agent 目录的桌面账号共用本机插件和开关。内置浏览器、桌面控制、视频生成和本地扩展共用 `plugins/installed.json`。每个安装项由 Agent 写入来源 `source`（`builtin` 或 `extension`），插件声明不能授予内置身份。每个程序包位于 `plugins/packages/<id>/root`，持久数据在同级的 `data`。程序包根目录遵循 [Agent Plugins 1.0.0 清单](https://agent-plugins.org/schemas/1.0.0/plugin.schema.json)，含 `plugin.json`，按需提供 `skills/<name>/SKILL.md` 和 [`mcp.json`](https://agent-plugins.org/schemas/1.0.0/mcp.schema.json)。兼容包在安装副本中转换，保留原文件。内置插件通过 `extensions.com.raccoon` 声明平台能力，驱动、权限及浏览器启动参数由宿主提供。启动时设置 `BOX_AGENT_PLUGIN_SKILLS_DIR=$BOX_AGENT_HOME/plugins/packages`，仅从登记中读取已启用的内置技能。扩展另受上述运行时开关控制。
+
+桌面主进程调用 `box-agent-acp --manage-plugins`，从标准输入传一个 JSON 请求，读取一行 JSON 响应。两种来源共用 `list`、`status`、`install`、`setEnabled` 和 `uninstall`。主进程提供文件选择、用户确认、原生权限、运行中的任务检查和下载进度。安装扩展时，先用 `preview` 预览 `folder`，安装时带回确认凭据，启用前可用 `check` 检查依赖。内置插件的原生适配器另支持 `sync` 和相关资源的 `update`、`rollback`。Agent 统一发布程序包和登记开关，卸载时保留数据及已更改的文件，并记住已卸载的内置插件，避免启动时自动恢复。对话进程提供只读 `_plugins/catalog`，写入操作不注册为模型工具。
+
+首次导入内置插件时，Agent 从旧版 `plugins/skills` 和原生配置读取已安装的技能与开关。导入后只读统一登记，原有 `mcp.system.json` 用于连接浏览器服务。首次请求管理列表时，Agent 从旧版客户端的 `standard-plugins` 目录识别本机安装，校验完整的包并默认停用。原账号的授权和私有数据不自动共享，旧文件留在原处。缺失项可卸载或重装，同名冲突由用户重新选择安装包。只有旧宿主指定原路径时才读取原投影。新客户端需要配套的 Agent，不向旧目录回写。降级前请先停用新插件，并检查旧目录内独立保留的授权。
+
+Agent 提交启停变更后，桌面主进程可调用 `_mcp/reconcile`，指定 `source: "standard-plugin"` 和
 `serverNames`（该包声明的 1–64 个服务名，区分大小写）。只协调这些名称，新定义仍由当前
-账号的文件投影和原有来源优先级决定，不接收客户端传入的服务配置。省略列表仍协调整个来源；
+Agent 目录中的安装记录和原有来源优先级决定，不接收客户端传入的服务配置。省略列表仍协调整个来源，
 旧运行时可能忽略列表。回包不代替 `_list_skills`、`_mcp/status` 的归属及就绪检查。
 
 指定 `serverNames` 时，其他服务的坏配置不阻止目标服务启停。若目标定义损坏、整份文件不可读、

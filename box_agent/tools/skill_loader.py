@@ -37,7 +37,8 @@ import yaml
 from box_agent.execution_profile import is_skill_blocked
 from box_agent.user_paths import state_path
 from .standard_plugin_projection import (
-    PluginFileReader, check_projected_skill_file, projected_skill_files, standard_plugins_enabled,
+    PluginFileReader, check_projected_skill_file, desktop_skill_paths, enabled_desktop_skills,
+    projected_skill_files, standard_plugins_enabled,
 )
 
 _log = logging.getLogger(__name__)
@@ -319,6 +320,7 @@ class _SourceEntry:
     containment_root: Optional[Path] = None
     bound_skill_names: frozenset[str] = frozenset()
     bound_skill_paths: Dict[Path, str] = field(default_factory=dict)
+    projected: bool = False
 
 
 @dataclass(frozen=True)
@@ -408,14 +410,26 @@ class SkillLoader:
         self._sources = [
             _SourceEntry(directory=Path(d).expanduser(), source=s) for d, s in sources
         ]
+        # Built-in desktop methods keep their protected "plugin" source and
+        # load before the first prompt, even without extension opt-in. The
+        # optional extension source can share this directory but not its names.
+        self._desktop_packages = next((
+            entry.directory for entry in self._sources
+            if entry.source == "plugin" and entry.directory.parts[-2:] == ("plugins", "packages")
+        ), None)
+        self._desktop_files = desktop_skill_paths(self._desktop_packages) if self._desktop_packages else {}
+        self._desktop_names = frozenset(self._desktop_files.values())
         self._plugin_snapshot: _PluginSkills | None = None
         self._plugin_refresh: asyncio.Task | None = None
         self._standard_plugin_skills = None
-        if standard_plugin_skills is not None and all(s.directory != standard_plugin_skills for s in self._sources):
+        if standard_plugin_skills is not None and all(
+            s.directory != standard_plugin_skills or (s.source == "plugin" and s.directory == self._desktop_packages)
+            for s in self._sources
+        ):
             self._standard_plugin_skills = standard_plugin_skills
             # Do not queue another scan behind an unresponsive plugin directory.
             self._projection_io = PluginFileReader(limit=1, timeout=0.3)
-            self._sources.append(_SourceEntry(directory=standard_plugin_skills, source="user"))
+            self._sources.append(_SourceEntry(directory=standard_plugin_skills, source="user", projected=True))
         self._skill_settings_path: Optional[Path] = (
             Path(skill_settings_path).expanduser()
             if skill_settings_path
@@ -485,13 +499,19 @@ class SkillLoader:
     def read_skill_bytes(self, path: Path) -> bytes:
         started = perf_counter()
         try:
+            if self._desktop_packages is not None and path in self._desktop_files:
+                if path not in enabled_desktop_skills(self._desktop_packages):
+                    raise OSError("Desktop plugin skill is no longer enabled")
+                return path.read_bytes()
             projected = self._standard_plugin_skills
             if projected is not None and path.is_relative_to(projected):
+                discovering = getattr(self._validation_local, "reading_projection", False)
+
                 def read() -> bytes:
-                    check_projected_skill_file(projected, path)
+                    check_projected_skill_file(projected, path, discovering=discovering)
                     return path.read_bytes()
 
-                if not getattr(self._validation_local, "reading_projection", False):
+                if not discovering:
                     return self._projection_io.read(read)
                 return read()
             return path.read_bytes()
@@ -832,7 +852,7 @@ class SkillLoader:
         seen_names: Set[str] = set()
         for name in requested_names:
             current = self.get_skill(name, include_disabled=True)
-            if name in seen_names or (current and not (
+            if name.casefold() in self._desktop_names or name in seen_names or (current and not (
                 self._standard_plugin_skills and current.skill_path
                 and current.skill_path.is_relative_to(self._standard_plugin_skills)
             )):
@@ -1210,7 +1230,7 @@ class SkillLoader:
         order = (reversed(sources) if self._standard_plugin_skills is None
                  else [*reversed(sources[:-1]), sources[-1]])
         for entry in order:
-            is_projection = entry.directory == self._standard_plugin_skills
+            is_projection = entry.projected
             if is_projection:
                 occupied = {name.casefold() for name in (*all_skills, *RESERVED_BUILTIN_SKILL_NAMES)}
                 occupied.update(name.casefold() for source in sources for name in source.unavailable_skills)
@@ -1267,6 +1287,13 @@ class SkillLoader:
                     skill = self.load_skill(skill_file, source=entry.source)
                 if skill is None:
                     continue
+                if entry.source == "plugin" and entry.directory == self._desktop_packages:
+                    if self._desktop_files.get(skill_file) != skill.name or skill.broken:
+                        continue
+                elif skill.name.casefold() in self._desktop_names:
+                    # Disabled/removed desktop methods never fall back to bundled
+                    # guides, stale user copies, or a same-name extension.
+                    continue
                 if is_projection:
                     key = skill.name.casefold()
                     if key in occupied or skill.broken or not skill.user_visible:
@@ -1316,7 +1343,8 @@ class SkillLoader:
 
                 # 专家包来源不受普通技能的同名开关影响；不改全局配置和其他限制。
                 if skill.disabled or (
-                    skill.source != "expert" and skill.name in disabled_skill_names
+                    skill.source != "expert" and skill_file not in self._desktop_files
+                    and skill.name in disabled_skill_names
                 ):
                     loaded.pop(skill.name, None)
                     continue
@@ -1411,8 +1439,10 @@ class SkillLoader:
         bundles on every discovery. User skills keep recursive discovery so
         officev3-authored skills are picked up without regenerating a manifest.
         """
-        if entry.directory == self._standard_plugin_skills:
+        if entry.projected:
             return projected_skill_files(entry.directory)
+        if entry.source == "plugin" and entry.directory == self._desktop_packages:
+            return enabled_desktop_skills(entry.directory)
         if (
             entry.source == "builtin"
             and entry.manifest_names is not None
@@ -1427,8 +1457,12 @@ class SkillLoader:
                 return [entry.directory / "SKILL.md"]
         paths: list[Path] = []
         try:
+            # The native skill directory may be replaced while the Agent runs.
+            # Never recursively import a redirected tree of inactive packages.
+            if entry.source == "plugin" and entry.directory.resolve() != entry.directory:
+                return []
             paths.extend(entry.directory.rglob("SKILL.md"))
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             _warn(f"⚠️  Could not finish scanning skill source {entry.directory}: {exc}.")
         return paths
 
@@ -1592,7 +1626,7 @@ class SkillLoader:
         """Return a lightweight signature for files that affect skill loading."""
         started = perf_counter()
         try:
-            if entry.directory == self._standard_plugin_skills:
+            if entry.projected:
                 try:
                     if self._plugin_snapshot is not None:
                         self._validation_local.projection_unavailable = self._plugin_snapshot.unavailable
@@ -1606,11 +1640,11 @@ class SkillLoader:
             self._record_time("source_scan", started)
 
     def _scan_source_signature(self, entry: _SourceEntry) -> Tuple[Tuple[str, int, int], ...]:
-        if (entry.directory != self._standard_plugin_skills and not entry.bound_skill_paths
+        if (not entry.projected and not entry.bound_skill_paths
                 and not self._source_exists(entry.directory)):
             return ()
 
-        candidates = [] if entry.directory == self._standard_plugin_skills else [entry.directory / MANIFEST_FILENAME]
+        candidates = [] if entry.projected else [entry.directory / MANIFEST_FILENAME]
 
         if (
             entry.source == "builtin"
@@ -1718,7 +1752,7 @@ class SkillLoader:
         if validation.timed_out or validation.projection_unavailable or catalog is None:
             raise asyncio.TimeoutError
         requested = {name.casefold(): name for name in names}
-        reserved = {name.casefold() for name in RESERVED_BUILTIN_SKILL_NAMES}
+        reserved = {name.casefold() for name in (*RESERVED_BUILTIN_SKILL_NAMES, *self._desktop_names)}
         reserved.update(name.casefold() for entry in catalog.sources for name in entry.unavailable_skills)
         claims = {}
         for name, skill in (catalog.all_skills or catalog.enabled).items():
@@ -1757,6 +1791,8 @@ class SkillLoader:
         for entry in reversed(catalog.sources):
             diagnostics.update(entry.unavailable_skills)
         for name in catalog.all_skills or catalog.enabled:
+            diagnostics.pop(name, None)
+        for name in self._desktop_names:
             diagnostics.pop(name, None)
         return [dict(diagnostics[name]) for name in sorted(diagnostics)]
 
@@ -2076,9 +2112,14 @@ class SkillSelector:
             return None
         child = self._loader.get_skill(target)
         if (not child or child.source != "plugin" or child.broken or not any(s is child for s in skills)
-                or not child.skill_path or not entry.skill_path or not child._plugin_path
-                or child.skill_path.parent.parent != entry.skill_path.parent
-                or child._plugin_path.parent.parent != entry._plugin_path.parent):
+                or not child.skill_path or not entry.skill_path or not child._plugin_path):
+            return None
+        # Managed guides are siblings under the same package's root/skills.
+        # A legacy guide is nested inside the entry Skill.
+        managed = entry.skill_path in self._loader._desktop_files
+        parent = entry.skill_path.parent.parent if managed else entry.skill_path.parent
+        resolved = entry._plugin_path.parent.parent if managed else entry._plugin_path.parent
+        if child.skill_path.parent.parent != parent or child._plugin_path.parent.parent != resolved:
             return None
         from .runtime_components import plugin_skill_requirement
 

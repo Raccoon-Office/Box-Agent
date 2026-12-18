@@ -6,23 +6,27 @@ from pathlib import Path
 
 from .config import Config
 from .resource_paths import bundled_resource_dir
-from .user_paths import configured_box_agent_home, state_path
+from .user_paths import box_agent_home, configured_box_agent_home, state_path
 
 BUILTIN_SKILLS_ENV = "BOX_AGENT_BUILTIN_SKILLS_DIR"
 _BUNDLED_GUI_SKILLS = ("browser-use", "computer-use", "office-gui-basics")
 
 
 def host_plugin_skills_dir() -> Path | None:
-    """Opt-in host-owned plugin methods; never discover another profile's Skills."""
+    """The desktop selects the Agent registry or the legacy host-owned tree."""
     raw = os.environ.get("BOX_AGENT_PLUGIN_SKILLS_DIR")
     if raw is None:
         return None
     path = Path(raw.strip()).expanduser()
     if not raw.strip() or not path.is_absolute():
         raise ValueError("BOX_AGENT_PLUGIN_SKILLS_DIR must be an absolute directory")
-    expected = state_path("plugins/skills").resolve()
+    plugins = box_agent_home().resolve() / "plugins"
+    if path == plugins / "packages":
+        # The loader consults the registry, never recursively scans this tree.
+        return path
+    expected = plugins / "skills"
     if path.resolve() != expected:
-        raise ValueError("Plugin Skills must be inside the active profile's plugins/skills directory")
+        raise ValueError("Plugin Skills must be inside the active profile's plugin directory")
     return expected
 
 
