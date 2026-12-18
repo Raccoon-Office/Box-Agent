@@ -217,8 +217,11 @@ def _similar_file_suggestions(file_path: Path, limit: int = 5) -> list[str]:
 
 
 def source_header(path: str) -> str:
-    """First line of a read result. Callers that already label the file may strip it."""
-    return f"[File: {path}]"
+    """First line of a read result. Callers that already label the file may strip it.
+
+    No brackets: "[name.ext]" is an artifact reference and would trigger a workspace scan.
+    """
+    return f"File: {path}"
 
 
 class ReadTool(Tool):
