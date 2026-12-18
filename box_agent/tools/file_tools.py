@@ -613,6 +613,7 @@ class SearchFilesTool(EventEmittingTool):
                         queue.put_nowait(
                             ProgressEvent(
                                 step=0,
+                                activity={"code": "searchScanning", "name": str(search_path)},
                                 content=(
                                     f"search_files is still scanning {search_path}; "
                                     "the search remains cancellable."

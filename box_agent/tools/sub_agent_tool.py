@@ -1704,7 +1704,10 @@ class SubAgentTool(EventEmittingTool):
             _parallel_window.on_wrapup = lambda: self._put_sub_event(
                 queue, parent_tool_call_id=parent_tool_call_id, task_preview=task_preview,
                 sub_agent_id=sub_agent_id, title=sub_title,
-                event=ProgressEvent(step=0, content="Sub-agent is wrapping up and preserving completed work."),
+                event=ProgressEvent(
+                    step=0, content="Sub-agent is wrapping up and preserving completed work.",
+                    activity={"code": "subAgentWrappingUp"},
+                ),
             )
 
         skill_loader = self._resolve_skill_loader()

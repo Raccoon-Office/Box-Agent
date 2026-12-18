@@ -343,7 +343,7 @@ ACP 标题是会话元数据，通知中的 `_meta.turnId` 指向提供标题来
 
 | 功能 / type | 当前参数 | 示例 rawOutput | 应使用参数 |
 |---|---|---|---|
-| 主循环进度 `agent_progress` | step,content | `{"type":"agent_progress","step":1,"content":"检查资料"}` | 保留 |
+| 主循环进度 `agent_progress` | step,content,可选activity | `{"type":"agent_progress","step":1,"content":"检查资料"}` | 保留 |
 | 模型输出快照 `llm_output` | messageDisplay,step,content,thinking,tool_calls,finish_reason,usage,provider_request_id | `{"type":"llm_output","step":1,"content":"结果","thinking":"","tool_calls":[],"finish_reason":"stop","usage":{},"provider_request_id":null,"messageDisplay":{"version":1,"messageId":"m1","outputId":"o1"}}` | 按outputId对齐完整快照与已接收正文，不将快照再追加一遍；补写规则见6.1 |
 | 模型活动 `agent_activity_v1` | type,step,protocol:agent_activity_v1,phase:provider_stream/tool_arguments；tool_arguments另含tool_name,argument_chars | `{"type":"agent_activity_v1","step":1,"protocol":"agent_activity_v1","phase":"provider_stream"}` | 保留开放活动字段，不虚构固定枚举 |
 | 轮次用量 `turn_usage` | **version:3**；sessionId/session_id,acpSessionId,taskId/task_id,turnId/turn_id,skills,skillInvocations,tools,mcp,tokenUsage,current? | `{"type":"turn_usage","version":3,"sessionId":"chat-a","session_id":"chat-a","acpSessionId":"s","taskId":"task-a","task_id":"task-a","turnId":"t-1","turn_id":"t-1","skills":[],"skillInvocations":[],"tools":[],"mcp":[],"tokenUsage":{"promptTokens":10,"completionTokens":5,"totalTokens":15,"calls":1}}` | 保留v3；旧文档v1示例不是当前完整合同 |
@@ -370,7 +370,13 @@ HTML 代码容器按客户端实际渲染的标签边界结束：正文中的普
 
 tokenUsage为promptTokens/completionTokens/totalTokens/calls，缓存报告有效时带cachedTokens。tools项为name/count，mcp项为server/tool/name/count；current可为 `{type:tool,name}`、`{type:mcp,name,server,tool}` 或 `{type:skill,name}`，这些是嵌套判别值，不是新的ACP方法。
 
-sub_agent_progress.event 已知：step_start(step,max_steps)、tool_start(tool_name)、tool_result(tool_name,success,可选file_changes)、artifact(artifact完整对象)、error(message)、agent_progress(step,content)、llm_output(模型快照字段)。其他内部事件可用类名兜底，宿主保留未知详情，不能因未识别而丢失父工具终态。
+主循环与子代理的 `agent_progress` 均保留可直接展示的 `content`。可选 `activity` 为字符串字段组成的对象，宿主可按当前界面语言展示已知的 `code`。无此字段、标识未知或参数不完整时继续使用原文，旧记录无需迁移。该字段仅供展示，不参与任务调度或恢复。
+
+- `retryRepeatedOutput`、`resizeImageBatch`、`reduceImageCount`、`recoverConnection`、`subAgentWrappingUp` 表示运行状态。
+- `searchScanning` 的 `name` 是搜索路径。
+- `videoMetadata`、`videoFrames`、`videoAnalysis`、`videoAudio`、`videoTranscription` 表示视频处理阶段。`videoSent` 的 `elapsed`、`total` 是已发送和总音频秒数。
+
+sub_agent_progress.event 已知：step_start(step,max_steps)、tool_start(tool_name)、tool_result(tool_name,success,可选file_changes)、artifact(artifact完整对象)、error(message)、agent_progress(step,content,可选activity)、llm_output(模型快照字段)。其他内部事件可用类名兜底，宿主保留未知详情，不能因未识别而丢失父工具终态。
 
 plan包含id/title/objective/scope/status/steps[{id,title,details}]/verification/risks/assumptions/created_at/updated_at；可能附审批数据。todo项包含id/task/status/priority/created_at等。裁剪preview不是完整方案正文，宿主不能拿preview覆盖原始业务文档。
 
