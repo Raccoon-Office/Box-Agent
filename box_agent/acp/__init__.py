@@ -142,7 +142,7 @@ from box_agent.tools.bash_tool import (
 )
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
-from box_agent.tools.standard_plugin_projection import standard_plugins_enabled
+from box_agent.tools.standard_plugin_projection import live_plugin_catalog, standard_plugins_enabled
 from box_agent.tools.skillhub_search_tool import (
     HARD_CAPABILITY_GAP_PROMPT,
     SKILLHUB_SEARCH_CAPABILITY_VERSION,
@@ -6206,11 +6206,10 @@ class BoxACPAgent:
             return {"ok": removed}
         if method == "plugins/catalog":
             # Live read for the composer and header. Management is a separate native-host command.
-            from box_agent.plugins.management import live_catalog
             if params:
                 raise RequestError(-32602, "Invalid plugin catalog query")
             try:
-                return await live_catalog()
+                return await live_plugin_catalog()
             except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as exc:
                 raise RequestError(-32000, "Plugin catalog unavailable") from exc
         if method == "list_skills":

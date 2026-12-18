@@ -240,7 +240,7 @@ async def test_native_skill_source_cannot_alias_disabled_packages(home, live, mo
     assert loader.list_skills() == ["ordinary"]
 
 
-async def test_live_catalog_is_read_only_and_withdrawal_preserves_other_sessions(home):
+async def test_live_catalog_is_read_only_and_withdrawal_preserves_other_sessions(home, monkeypatch):
     from acp import RequestError, text_block
     from box_agent.acp import BoxACPAgent
     from tests.test_acp import DoneLLM, DummyConn
@@ -275,6 +275,11 @@ async def test_live_catalog_is_read_only_and_withdrawal_preserves_other_sessions
             home / "plugins/packages/standard-view/root/skills/standard-view/SKILL.md"
         )}]
         assert not {"mcpServers", "plan", "command", "env"} & view.keys()
+        with monkeypatch.context() as env:
+            env.delenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED")
+            with pytest.raises(RequestError, match="Plugin catalog unavailable"):
+                await catalog()
+        assert await catalog() == before
         # Even an observed catalog ticket and a forged confirmation cannot authorize an ACP write.
         mutation = {"action": "setEnabled", "enabled": False, "id": view["id"], "confirmed": True,
                     "activation": view["activation"], "digest": view["digest"]}

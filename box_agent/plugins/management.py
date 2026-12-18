@@ -1,14 +1,12 @@
 """Desktop-owned prompts, Agent-owned operations. Never expose write commands as model tools."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
-from box_agent.tools.standard_plugin_projection import PluginFileReader, standard_plugin_root_candidate
 from box_agent.user_paths import configured_box_agent_home
 
 from .install_preview import compatibility, local_package_choices, presentation
@@ -53,21 +51,8 @@ def _public(home: Path, row: dict) -> dict:
     return result
 
 
-def catalog(home: Path) -> list[dict]:
-    return [_public(home, row) for row in list_installed(home)]
-
-
-_catalog_reader = PluginFileReader(limit=2, timeout=5)
-
-
-async def live_catalog() -> dict:
-    home = configured_box_agent_home()
-    if home is None or standard_plugin_root_candidate() != home / "plugins":
-        raise ValueError("CAPABILITY_UNAVAILABLE")
-    result = await _catalog_reader.submit(
-        lambda: [_public(home, row) for row in list_installed(home) if row["enabled"]]
-    )
-    return {"items": await asyncio.wait_for(asyncio.wrap_future(result), _catalog_reader.timeout)}
+def catalog(home: Path, *, enabled_only: bool = False) -> list[dict]:
+    return [_public(home, row) for row in list_installed(home) if not enabled_only or row["enabled"]]
 
 
 def _report(plan: dict, root: Path, request: dict) -> dict:
