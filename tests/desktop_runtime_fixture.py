@@ -165,6 +165,15 @@ class FixtureLLM:
                         pass
                 (root / "provider-exited").touch()
             return
+        if mode == "shell_continue":
+            commands = ("echo blocked > marker", "echo continued")
+            if len(results) < len(commands):
+                invocation = call("bash", {"command": commands[len(results)]}, len(results))
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[invocation])
+            else:
+                yield StreamEvent(type="text", delta=f"Follow-up tool completed: {results[-1].content}")
+                yield StreamEvent(type="finish", finish_reason="stop")
+            return
         if mode in {"shell_exit", "shell_wait", "relative_parent"}:
             if not has_results:
                 command = {

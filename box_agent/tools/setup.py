@@ -767,6 +767,7 @@ def _workspace_tool_registrations(
     auto_resolve_decisions: bool = False,
     skill_entry: str | None = None,
     tools: List[Tool] | None = None,
+    bash_tool_cls: type[BashTool] = BashTool,
 ) -> Iterator[tuple[str, Callable[[], Tool]]]:
     """One ordered declaration for both preflight and actual registration.
 
@@ -794,7 +795,7 @@ def _workspace_tool_registrations(
             sandbox_venv_path = None
             if sandbox_mode and not getattr(sys, "frozen", False):
                 sandbox_venv_path = str(SandboxEnvironment().venv_dir)
-            return BashTool(
+            return bash_tool_cls(
                 workspace_dir=str(relative_root),
                 scope_root_dir=str(workspace_dir),
                 allow_full_access=allow_full_access,
@@ -1044,7 +1045,8 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                         session_mode: str | None = None,
                         auto_resolve_decisions: bool = False,
                         skill_entry: str | None = None, session_dir: Path | None = None,
-                        session_id: str | None = None):
+                        session_id: str | None = None,
+                        bash_tool_cls: type[BashTool] = BashTool):
     """Add workspace-dependent tools
 
     These tools need to know the workspace directory.
@@ -1077,6 +1079,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         skill_entry: Session profile (``"cli"``, ``"acp"``, ...). Only
             ``"cli"`` changes Skill script behavior; see
             ``build_skill_execution_env``.
+        bash_tool_cls: Host-specific Bash adapter, defaulting to the standard tool.
     """
     workspace_dir.mkdir(parents=True, exist_ok=True)
     runtime_context = skill_runtime_context or build_skill_runtime_context(sandbox_mode=sandbox_mode)
@@ -1106,6 +1109,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         skill_access_filter=skill_access_filter, env_context=env_context,
         bypass_dangerous_command_approval=bypass_dangerous_command_approval,
         auto_resolve_decisions=auto_resolve_decisions, skill_entry=skill_entry, tools=tools,
+        bash_tool_cls=bash_tool_cls,
     ):
         tool = create()
         if name in {"generate_image", "sub_agent"}:

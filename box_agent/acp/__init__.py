@@ -96,6 +96,7 @@ from box_agent.session_assembly import (
 from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
 from box_agent.tools.base import bind_tool_cancellation
+from box_agent.tools.command_policy import PolicyBashTool, bind_policy
 from box_agent.agent_runtime import (
     build_agent,
     build_llm_client,
@@ -1182,6 +1183,7 @@ def _prompt_blocks_for_trace(prompt: list[Any]) -> list[Any]:
 class SessionState(AgentSession):
     """ACP metadata layered over the independent Agent session state."""
 
+    _command_policy: bool = field(default=False, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
@@ -2709,6 +2711,7 @@ class BoxACPAgent:
         skillhub_install_enabled = False
         runtime_environment_enabled = False
         execution_result_partial = False
+        command_policy = False
         host_operation_cancellation = False
         connector_discovery_requested = False
         connector_recommendation_requested = False
@@ -2772,6 +2775,10 @@ class BoxACPAgent:
             )
             host_capabilities = meta.get("host_capabilities")
             if isinstance(host_capabilities, dict):
+                command_policy = (
+                    type(host_capabilities.get("command_policy")) is int
+                    and host_capabilities["command_policy"] == 1
+                )
                 host_operation_cancellation = (
                     type(host_capabilities.get("host_operation_cancellation")) is int
                     and host_capabilities["host_operation_cancellation"] == 1
@@ -3340,7 +3347,10 @@ class BoxACPAgent:
                     memory_manager=self._memory, hooks=self._hooks,
                     skill_loader=session_skill_loader, mcp_task=self._mcp_task,
                     skill_task=self._skill_task, session_log=session_log,
-                    workspace_tools_factory=add_workspace_tools,
+                    workspace_tools_factory=(
+                        partial(add_workspace_tools, bash_tool_cls=PolicyBashTool)
+                        if command_policy else add_workspace_tools
+                    ),
                     capability_state_provider=self._sub_agent_capability_state,
                     skill_access_filter=skill_access_filter,
                     skill_catalog_filter=lambda skill: _connector_skill_is_available(
@@ -3500,6 +3510,7 @@ class BoxACPAgent:
                 session_id=upstream_session_id or session_id,
                 acp_session_id=session_id,
             )
+            state._command_policy = command_policy
             state.trace_writer = trace_writer
             async def prepare_images(paths, text):
                 return await self._run_image_attachment_tool(
@@ -4358,7 +4369,16 @@ class BoxACPAgent:
                     # Capture this immutable owner, not state.cancelled: the
                     # next prompt may reset mutable session flags while an old
                     # task is still unwinding.
-                    with bind_tool_cancellation(lambda: control.cancelled, control):
+                    async def read_policy():
+                        return await self._request_host_tool(
+                            "session/command_policy", {"sessionId": session_id, "turn_id": turn_id},
+                            cancellable=True,
+                        )
+
+                    with bind_tool_cancellation(lambda: control.cancelled, control), bind_policy(
+                        read_policy if state._command_policy else None,
+                        ui_language=_meta_string(meta, "ui_language", "uiLanguage").lower(),
+                    ):
                         try:
                             if state.device_expert_id and wake_turn is None:
                                 return await self._prompt_for_device_expert(
