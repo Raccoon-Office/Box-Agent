@@ -6358,6 +6358,7 @@ class BoxACPAgent:
             if source is not None and not isinstance(source, str):
                 return {"success": False, "error": "source must be a string"}
             from box_agent.tools.mcp_loader import (
+                bind_mcp_recovery_notifications,
                 get_all_mcp_tools,
                 get_mcp_tools_for_server,
                 reconcile_mcp_sources,
@@ -6369,17 +6370,19 @@ class BoxACPAgent:
                     return {"success": False, "error": "source and config are required"}
                 connector_ids = params.get("connectorIds")
                 if connector_ids is not None:
-                    result = await replace_mcp_source(source, config, connector_ids)
+                    update = replace_mcp_source(source, config, connector_ids)
                 else:
-                    result = await replace_mcp_source(source, config)
+                    update = replace_mcp_source(source, config)
             elif source == "standard-plugin" and "serverNames" in params:
                 names = params["serverNames"]
                 if (not isinstance(names, list) or not 1 <= len(names) <= 64
                         or not all(isinstance(name, str) and name.strip() and len(name) <= 128 for name in names)):
                     return {"success": False, "error": "Invalid standard plugin serverNames"}
-                result = await reconcile_mcp_sources(source, server_names=frozenset(names))
+                update = reconcile_mcp_sources(source, server_names=frozenset(names))
             else:
-                result = await reconcile_mcp_sources(source)
+                update = reconcile_mcp_sources(source)
+            with bind_mcp_recovery_notifications(self._notify_mcp_status_changed):
+                result = await update
             if not self._config.tools.mcp.deferred_loading_enabled:
                 self._sync_mcp_registries(get_all_mcp_tools())
             injected = 0
@@ -8909,15 +8912,23 @@ async def run_acp_server(config: Config | None = None) -> None:
         # AgentSideConnection are ready. A cold `npx` server can take tens of
         # seconds to initialize; it must not compete with the protocol
         # handshake or make MCP connection logs look like the readiness gate.
+        from box_agent.tools.mcp_loader import bind_mcp_recovery_notifications
+
+        def server_started() -> None:
+            # The MCP task inherits this context and starts after adapter creation.
+            if server_adapter is not None:
+                server_adapter._notify_mcp_status_changed()
+
         mcp_start_gate = asyncio.Event()
-        base_tools, skill_loader, mcp_task, skill_task = await initialize_base_tools(
-            config,
-            output=_stderr_print,
-            memory_manager=memory_mgr,
-            llm=llm,
-            defer_skills=True,
-            mcp_start_gate=mcp_start_gate,
-        )
+        with bind_mcp_recovery_notifications(server_started):
+            base_tools, skill_loader, mcp_task, skill_task = await initialize_base_tools(
+                config,
+                output=_stderr_print,
+                memory_manager=memory_mgr,
+                llm=llm,
+                defer_skills=True,
+                mcp_start_gate=mcp_start_gate,
+            )
         prompt_path = Config.find_prompt_file(config.agent.system_prompt_path, "system_prompt.md")
         if prompt_path and prompt_path.exists():
             # Keep {{.CurrentDate}} unrendered: build_acp_session_prompt renders

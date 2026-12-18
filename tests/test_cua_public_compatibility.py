@@ -154,6 +154,20 @@ async def test_raw_driver_choice_keeps_lazy_readiness_discovery_and_revocation(
 
 
 @pytest.mark.asyncio
+async def test_driver_readiness_ignores_unrelated_mcp_handshakes(monkeypatch):
+    catalog = mcp_tool_catalog.MCPToolCatalog()
+    catalog.mark_loading()
+    monkeypatch.setattr(mcp_tool_catalog, "get_mcp_tool_catalog", lambda: catalog)
+    monkeypatch.setattr(catalog, "wait_until_ready", AsyncMock(return_value=False))
+    reconnect = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect)
+    service = SimpleNamespace(name="desktop-raw", uses_driver_tools=True, check_mcp_policy=lambda: None)
+    assert (await EnsureCuaReadyTool(service).execute()).success
+    reconnect.assert_awaited_once_with("desktop-raw")
+    catalog.wait_until_ready.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_native_and_repl_share_readiness_and_honor_mcp_disable():
     service = CuaService(CuaConfig(tool_interface="app", runtime=CuaRuntimeConfig(
         enabled=True, mode="external", driver_path="/host/old-driver", endpoint="/host/private.sock")))

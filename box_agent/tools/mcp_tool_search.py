@@ -239,6 +239,8 @@ class ToolSearchTool(Tool):
         self._seen_server_instructions: set[tuple[str, str]] = set()
 
     def _entry_is_allowed(self, entry) -> bool:
+        if entry.server_name and self._catalog.is_server_refreshing(entry.server_name):
+            return False
         if not mcp_tool_allows(entry.tool, "model"):
             return False
         if self.model_tool_filter is not None and not self.model_tool_filter(entry.tool):
@@ -630,17 +632,14 @@ class ToolSearchTool(Tool):
                         "Plugin unavailable, changed, or still starting. Check its status and retry tool_search."
                     ))
 
-        # A partial MCP source must never hold up a local query. Legacy MCP-only
-        # callers keep the existing readiness wait, including explicit server queries.
-        mcp_ready = selected_plugin or (
-            not self._catalog.loading
-            if (
-                (self._local_tools_provider is not None
-                 and normalized_server_name is None and normalized_connector is None)
-                or (self._connector_discovery is not None and connector_direct)
-            )
-            else await self._catalog.wait_until_ready(self._readiness_timeout)
-        )
+        # Desktop discovery always searches already published schemas, even for
+        # explicit server and connector lookups. Only legacy MCP-only consumers
+        # wait for an empty starting catalog.
+        mcp_ready = selected_plugin or not self._catalog.loading
+        if (not mcp_ready and self._local_tools_provider is None
+                and self._connector_discovery is None and not self._catalog.snapshot()):
+            await self._catalog.wait_for_first_tools(self._readiness_timeout)
+            mcp_ready = not self._catalog.loading
 
         resolved_connector_id = (
             self._catalog.resolve_connector_id(
@@ -678,7 +677,7 @@ class ToolSearchTool(Tool):
         }
         mcp_entries = tuple(
             entry for entry in self._catalog.snapshot()
-            if mcp_ready and entry_is_in_scope(entry)
+            if entry_is_in_scope(entry)
         )
         catalog_tool_count = len(mcp_entries) if mcp_ready else None
         missing: list[str] = []
@@ -694,11 +693,10 @@ class ToolSearchTool(Tool):
                     [local_entries[local.name]]
                     if local is not None and local.name in local_entries else []
                 )
-                if mcp_ready:
-                    matches.extend(self._catalog.lookup_exact(
-                        [requested_name], server_name=normalized_server_name,
-                        entry_filter=entry_is_in_scope,
-                    )[0])
+                matches.extend(self._catalog.lookup_exact(
+                    [requested_name], server_name=normalized_server_name,
+                    entry_filter=entry_is_in_scope,
+                )[0])
                 if not matches:
                     (missing if mcp_ready else pending).append(requested_name)
                 for entry in matches:
@@ -915,8 +913,9 @@ class ToolSearchTool(Tool):
                 state="partial_catalog_loading" if activated_results else "catalog_loading",
                 pending_tool_names=([name[:256] for name in pending[:12]] if self._stable_manager is not None else pending),
                 notice=(
-                    "Local discovery completed; the MCP catalog is still loading. "
-                    "Retry MCP searches after the runtime readiness update."
+                    f"{payload['notice']} Other MCP servers are still loading."
+                    if activated_results else
+                    "The MCP catalog is still loading. Retry after the runtime readiness update."
                 ),
             )
             if not activated_results:

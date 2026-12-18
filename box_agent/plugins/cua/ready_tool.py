@@ -84,10 +84,8 @@ class EnsureCuaReadyTool(Tool):
             self.service.check_mcp_policy()
             if self.service.uses_driver_tools:
                 from box_agent.tools.mcp_loader import reconnect_mcp_server
-                from box_agent.tools.mcp_tool_catalog import get_mcp_tool_catalog
 
-                if not await get_mcp_tool_catalog().wait_until_ready(timeout=30):
-                    return ToolResult(success=False, error="MCP discovery is still loading; retry after readiness")
+                # Reconnect waits for the source definition and the driver itself.
                 result = await reconnect_mcp_server(self.service.name)
             else:
                 await self.service.prepare(require_pinned=False)

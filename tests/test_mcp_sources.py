@@ -235,16 +235,12 @@ def test_private_search_with_explicit_official_host_boundary_is_preserved(
 
 @pytest.mark.asyncio
 async def test_replace_runtime_connector_source_reconciles_in_memory(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, isolated_connector_runtime,
 ) -> None:
-    monkeypatch.setattr(mcp_loader, "_mcp_source_overrides", {})
-    captured: list[str | None] = []
+    from unittest.mock import AsyncMock
 
-    async def reconcile(source: str | None) -> dict:
-        captured.append(source)
-        return {"success": True, "source": source, "results": []}
-
-    monkeypatch.setattr(mcp_loader, "_reconcile_mcp_sources_locked", reconcile)
+    connect = AsyncMock(return_value=True)
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
 
     result = await mcp_loader.replace_mcp_source(
         "connector",
@@ -259,7 +255,9 @@ async def test_replace_runtime_connector_source_reconciles_in_memory(
     )
 
     assert result["success"] is True
-    assert captured == ["connector"]
+    assert result["source"] == "connector"
+    assert result["results"][0]["name"] == "law"
+    connect.assert_awaited_once()
     assert set(mcp_loader._mcp_source_overrides["connector"]) == {"law"}
 
 
@@ -273,11 +271,14 @@ def isolated_connector_runtime(monkeypatch, tmp_path):
     monkeypatch.delenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", raising=False)
     monkeypatch.delenv("BOX_AGENT_CONNECTOR_MCP_CONFIG_PATH", raising=False)
     monkeypatch.setattr(mcp_loader, "_mcp_config_path", str(user))
-    for name in ("_mcp_server_definitions", "_mcp_source_overrides", "_mcp_runtime_credentials", "_mcp_credential_targets",
+    for name in ("_mcp_server_definitions", "_mcp_source_overrides", "_mcp_pending_source_servers",
+                 "_mcp_runtime_credentials", "_mcp_credential_targets",
                  "_mcp_runtime_credential_versions", "_mcp_status", "_mcp_reconnect_locks", "_mcp_connection_epochs"):
         monkeypatch.setattr(mcp_loader, name, {})
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [])
     monkeypatch.setattr(mcp_loader, "_mcp_loading", False)
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections_ready", None)
     monkeypatch.setattr(mcp_loader, "_mcp_source_reconcile_lock", asyncio.Lock())
     return {
         "mcpServers": {
@@ -701,16 +702,12 @@ async def test_late_credential_is_not_acknowledged_by_another_server_reconnect(
 
     attempts = []
     credential_arrived = asyncio.Event()
-    reconnect = mcp_loader.reconnect_mcp_server
     headers = {"Authorization": "Bearer test"}
 
-    async def reconnect_after_credential(name):
-        if name == "oauth":
-            # Its config read must see the new version, not just its connect call.
-            await asyncio.wait_for(credential_arrived.wait(), 3)
-        return await reconnect(name)
-
     async def connect(name):
+        if name == "oauth":
+            # Finishing a peer handshake cannot advance the version used by law.
+            await asyncio.wait_for(credential_arrived.wait(), 3)
         attempts.append(name)
         definition = mcp_loader._mcp_server_definitions[name]
         if name == "law" and not credential_arrived.is_set():
@@ -722,7 +719,6 @@ async def test_late_credential_is_not_acknowledged_by_another_server_reconnect(
             assert mcp_loader._materialize_server_config(definition)["headers"] == headers
         return {"success": True}
 
-    monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect_after_credential)
     monkeypatch.setattr(mcp_loader, "_reconnect_mcp_server_locked", connect)
     first = await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime)
     assert not first["success"] and sorted(attempts) == ["law", "oauth"]
@@ -782,6 +778,153 @@ async def test_scoped_source_rejects_invalid_connector_filter(isolated_connector
     result = await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime, [])
     assert result["success"] is False
     assert mcp_loader._mcp_source_overrides == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow_action", ["connect", "disconnect"])
+async def test_slow_source_change_does_not_hold_other_connector_switches_or_file_updates(
+    monkeypatch, tmp_path, isolated_connector_runtime, slow_action,
+):
+    import asyncio
+
+    started, release = asyncio.Event(), asyncio.Event()
+    servers = {name: {"url": f"https://{name}.test/mcp", "_connectorId": name}
+               for name in ("panpan", "seko", "xmind")}
+
+    async def toggle(name, enabled):
+        # The host sends its whole saved file, but only the named choice is committed.
+        config = {key: {**value, "disabled": key != name or not enabled}
+                  for key, value in servers.items()}
+        return await mcp_loader.replace_mcp_source("connector", {"mcpServers": config}, [name])
+
+    async def stall(connection, action):
+        if connection.name == "panpan" and action == slow_action:
+            started.set()
+            await release.wait()
+
+    async def connect(connection):
+        await stall(connection, "connect")
+        return True
+
+    async def disconnect(connection):
+        await stall(connection, "disconnect")
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "disconnect", disconnect)
+    system = tmp_path / "system.json"
+    monkeypatch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(system))
+    assert (await toggle("xmind", True))["success"]
+    if slow_action == "disconnect":
+        assert (await toggle("panpan", True))["success"]
+    slow = asyncio.create_task(toggle("panpan", slow_action == "connect"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        _write(system, {"internal": {"url": "https://internal.test/mcp"}})
+        _write(Path(mcp_loader._mcp_config_path), {"custom": {"url": "https://custom.test/mcp"}})
+        results = await asyncio.wait_for(asyncio.gather(
+            toggle("seko", True), toggle("xmind", False),
+            mcp_loader.reconcile_mcp_sources("system"), mcp_loader.reconcile_mcp_sources("user"),
+        ), 2)
+        assert all(result["success"] for result in results)
+        assert not slow.done()
+        for name in ("seko", "custom", "internal"):
+            assert mcp_loader._mcp_status[name].state == "connected"
+        assert mcp_loader._mcp_status["xmind"].state == "disabled"
+        # A rejected update must not roll back anyone else's accepted configuration.
+        invalid = await asyncio.wait_for(mcp_loader.replace_mcp_source(
+            "connector", {"mcpServers": {"broken": {}}},
+        ), 2)
+        assert not invalid["success"]
+    finally:
+        release.set()
+        assert (await asyncio.wait_for(slow, 2))["success"]
+    stored = mcp_loader._mcp_source_overrides["connector"]
+    assert {name: entry["disabled"] for name, entry in stored.items()} == {
+        "panpan": slow_action == "disconnect", "seko": False, "xmind": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_same_server_updates_finish_in_order_without_holding_an_unrelated_change(
+    monkeypatch, isolated_connector_runtime,
+):
+    import asyncio
+
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def connect(connection):
+        calls.append(("connect", connection.name))
+        if connection.name == "oauth":
+            started.set()
+            await release.wait()
+        return True
+
+    async def disconnect(connection):
+        calls.append(("disconnect", connection.name))
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "disconnect", disconnect)
+    config = {"mcpServers": {"oauth": isolated_connector_runtime["mcpServers"]["oauth"]}}
+    enabling = asyncio.create_task(mcp_loader.replace_mcp_source("connector", config, ["qixin"]))
+    await asyncio.wait_for(started.wait(), 2)
+    removing = asyncio.create_task(mcp_loader.replace_mcp_source("connector", {"mcpServers": {}}, ["qixin"]))
+    readding = asyncio.create_task(mcp_loader.replace_mcp_source("connector", config, ["qixin"]))
+    try:
+        mcp_loader.set_mcp_runtime_credential("law-token", {"Authorization": "Bearer test"})
+        other = await asyncio.wait_for(mcp_loader.replace_mcp_source(
+            "connector", isolated_connector_runtime, ["pkulaw"],
+        ), 2)
+        assert other["success"]
+        assert not removing.done() and not readding.done()
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(enabling, removing, readding), 3)
+    assert all(result["success"] for result in results)
+    assert [action for action, name in calls if name == "oauth"] == ["connect", "disconnect", "connect"]
+    assert {item.name for item in mcp_loader._mcp_connections} == {"law", "oauth"}
+
+
+@pytest.mark.asyncio
+async def test_removal_sees_queued_add_even_if_a_later_update_was_cancelled(
+    monkeypatch, isolated_connector_runtime,
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", AsyncMock(return_value=True))
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "disconnect", AsyncMock())
+    queued = asyncio.Event()
+
+    class Gate(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                queued.set()
+            return await super().acquire()
+
+    lock = mcp_loader._mcp_reconnect_locks["oauth"] = Gate()
+
+    async def update(config):
+        # Wait for the asynchronous config read and registration of this waiter.
+        queued.clear()
+        task = asyncio.create_task(mcp_loader.replace_mcp_source("connector", config, ["qixin"]))
+        await asyncio.wait_for(queued.wait(), 2)
+        return task
+
+    async with lock:
+        adding = await update(isolated_connector_runtime)
+        retry = await update(isolated_connector_runtime)
+        assert len(mcp_loader._mcp_pending_source_servers) == 2
+        retry.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await retry
+        assert len(mcp_loader._mcp_pending_source_servers) == 1
+        removing = await update({"mcpServers": {}})
+    added, removed = await asyncio.wait_for(asyncio.gather(adding, removing), 2)
+    assert added["success"] and removed["success"]
+    assert [item["action"] for item in removed["results"]] == ["removed"]
+    assert not mcp_loader._mcp_connections and not mcp_loader._mcp_server_definitions
+    assert not mcp_loader._mcp_pending_source_servers
 
 
 @pytest.mark.asyncio
@@ -1203,26 +1346,293 @@ async def test_partial_connector_removal_keeps_remaining_healthy_server_availabl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["replace", "reconcile"])
-@pytest.mark.parametrize("loader_entered", [False, True], ids=["pre-gate", "cold-connect"])
-async def test_source_update_does_not_mutate_state_when_startup_readiness_times_out(
-    monkeypatch, isolated_connector_runtime, operation, loader_entered,
+async def test_user_reconcile_can_restore_a_connector_during_its_own_handshake(
+    monkeypatch, isolated_connector_runtime,
 ):
+    import asyncio
+
+    _write(Path(mcp_loader._mcp_config_path), {"custom": {"url": "https://custom.test/mcp"}})
+    calls = []
+
+    async def connect(connection):
+        calls.append(connection.name)
+        if connection.name == "custom":
+            restored = await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime, ["qixin"])
+            assert restored["success"]
+        return True
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+    result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources("user"), 2)
+    assert result["success"] and calls == ["custom", "oauth"]
+    assert {item.name for item in mcp_loader._mcp_connections} == {"custom", "oauth"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hot_reload", [False, True], ids=["cold-start", "oauth-reconnect"])
+async def test_slow_user_mcp_does_not_delay_connector_or_system_restore(
+    monkeypatch, tmp_path, isolated_connector_runtime, hot_reload,
+):
+    import asyncio
+
+    user = Path(mcp_loader._mcp_config_path)
+    system = tmp_path / "system.json"
+    monkeypatch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(system))
+    _write(user, {"custom": {"url": "https://custom.test/mcp"}})
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def connect(connection):
+        if connection.name == "custom":
+            started.set()
+            await finish.wait()
+            return False
+        return True
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+    mcp_loader.prepare_mcp_loading()
+    restore = asyncio.create_task(mcp_loader.replace_mcp_source(
+        "connector", isolated_connector_runtime, ["qixin"],
+    ))
+    await asyncio.sleep(0)
+    assert not restore.done() and not mcp_loader._mcp_source_overrides
+    if hot_reload:
+        mcp_loader.get_mcp_tool_catalog().mark_server_loading("custom")
+        _write(user, {})
+    cold = asyncio.create_task(mcp_loader.load_mcp_tools_async(str(user)))
+    try:
+        if hot_reload:
+            await asyncio.wait_for(asyncio.shield(cold), 2)
+        else:
+            await asyncio.wait_for(started.wait(), 2)
+        _write(system, {"internal": {"url": "https://internal.test/mcp"}})
+        assert (await asyncio.wait_for(asyncio.shield(restore), 2))["success"]
+        assert (await asyncio.wait_for(mcp_loader.reconcile_mcp_sources("system"), 2))["success"]
+        assert mcp_loader.is_mcp_loading()
+        assert mcp_loader._mcp_status["oauth"].state == "connected"
+        assert mcp_loader._mcp_status["internal"].state == "connected"
+    finally:
+        finish.set()
+        if hot_reload:
+            mcp_loader.get_mcp_tool_catalog().mark_server_ready("custom")
+        await asyncio.wait_for(asyncio.gather(cold, restore), 3)
+    assert not mcp_loader.is_mcp_loading()
+    assert mcp_loader._mcp_status["oauth"].state == "connected"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["system", "user", "connector"])
+@pytest.mark.parametrize("stage", ["startup", "hot", "remove", "disable"])
+async def test_full_refresh_does_not_join_an_unchanged_sibling_operation(
+    monkeypatch, tmp_path, isolated_connector_runtime, source, stage,
+):
+    import asyncio
+
+    path = Path(mcp_loader._mcp_config_path)
+    if source == "system":
+        path = tmp_path / "system.json"
+        monkeypatch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(path))
+    slow = {"url": "https://slow.test/mcp"}
+    fast = {"url": "https://fast.test/mcp"}
+    if source == "connector":
+        slow["_connectorId"] = fast["_connectorId"] = "shared"
+    calls = []
+    started, release = asyncio.Event(), asyncio.Event()
+    closing = stage in {"remove", "disable"}
+    remaining = {"slow": slow}
+
+    async def connect(connection):
+        calls.append(connection.name)
+        if connection.name == "slow" and not closing:
+            started.set()
+            await release.wait()
+        return True
+
+    async def disconnect(connection):
+        if connection.name == "slow" and closing:
+            started.set()
+            await release.wait()
+
+    async def refresh(servers):
+        if source == "connector":
+            return await mcp_loader.replace_mcp_source(source, {"mcpServers": servers})
+        _write(path, servers)
+        return await mcp_loader.reconcile_mcp_sources(source)
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "disconnect", disconnect)
+    if stage == "startup":
+        if source == "connector":
+            mcp_loader._mcp_source_overrides["connector"] = {"slow": slow}
+        else:
+            _write(path, {"slow": slow})
+        first = asyncio.create_task(mcp_loader.load_mcp_tools_async(mcp_loader._mcp_config_path))
+    else:
+        if closing:
+            assert (await refresh(remaining))["success"]
+            remaining = {} if stage == "remove" else {"slow": {**slow, "disabled": True}}
+        first = asyncio.create_task(refresh(remaining))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        enabled = await asyncio.wait_for(refresh({**remaining, "fast": fast}), 2)
+        assert enabled["success"] and [item["name"] for item in enabled["results"]] == ["fast"]
+        assert mcp_loader._mcp_status["fast"].state == "connected"
+        disabled = await asyncio.wait_for(refresh(remaining), 2)
+        assert disabled["success"] and "fast" not in mcp_loader._mcp_server_definitions
+        assert not first.done() and calls == ["slow", "fast"]
+    finally:
+        release.set()
+        await asyncio.wait_for(first, 2)
+    assert [connection.name for connection in mcp_loader._mcp_connections] == ([] if closing else ["slow"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["startup", "replace", "reconcile"])
+async def test_acp_notifies_completed_server_before_a_slow_sibling_only_on_changes(
+    monkeypatch, tmp_path, isolated_connector_runtime, operation,
+):
+    import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+    from tests.test_acp_history_edit import CaptureLLM, adapter
 
-    monkeypatch.setattr(mcp_loader, "_mcp_loading", loader_entered)
-    wait = AsyncMock(return_value=False)
-    monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: SimpleNamespace(initial_loading=True, wait_until_ready=wait))
+    notices = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def notify(method, params):
+        assert (method, params) == ("mcp/status_changed", {})
+        notices.put_nowait({name for name, status in mcp_loader._mcp_status.items() if status.state == "connected"})
+
+    async def connect(connection):
+        if connection.name == "slow":
+            await release.wait()
+        return True
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "disconnect", AsyncMock())
+    host = adapter(tmp_path, CaptureLLM())
+    host._conn = SimpleNamespace(ext_notification=notify)
+    servers = {name: {"url": f"https://{name}.test/mcp"} for name in ("slow", "fast")}
     if operation == "replace":
-        result = await mcp_loader.replace_mcp_source("connector", isolated_connector_runtime)
+        for name, server in servers.items():
+            server["_connectorId"] = name
+        method = "mcp/source/replace"
+        params = {"source": "connector", "config": {"mcpServers": servers}}
     else:
-        result = await mcp_loader.reconcile_mcp_sources("connector")
+        _write(Path(mcp_loader._mcp_config_path), servers)
+        method, params = "mcp/reconcile", {"source": "user"}
+    if operation == "startup":
+        with mcp_loader.bind_mcp_recovery_notifications(host._notify_mcp_status_changed):
+            update = asyncio.create_task(mcp_loader.load_mcp_tools_async(mcp_loader._mcp_config_path))
+    else:
+        update = asyncio.create_task(host.ext_method(method, params))
+    try:
+        assert await asyncio.wait_for(notices.get(), 2) == {"fast"}
+        assert not update.done()
+        release.set()
+        assert await asyncio.wait_for(notices.get(), 2) == {"fast", "slow"}
+        await asyncio.wait_for(update, 2)
+        assert (await host.ext_method(method, params))["results"] == []
+        await host.ext_method("mcp/credential/set", {"credentialRef": "unrelated", "headers": {"X-Test": "1"}})
+        await host._mcp_status_notice
+        assert notices.empty()
+    finally:
+        release.set()
+        await asyncio.gather(update, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_user_server_readded_while_its_previous_connection_closes(monkeypatch, isolated_connector_runtime):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    closing, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Gate(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                queued.set()
+            return await super().acquire()
+
+    async def disconnect(connection):
+        closing.set()
+        await release.wait()
+
+    async def refresh(config):
+        _write(Path(mcp_loader._mcp_config_path), config)
+        return await mcp_loader.reconcile_mcp_sources("user")
+
+    config = {"custom": {"url": "https://custom.test/mcp"}}
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", AsyncMock(return_value=True))
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "disconnect", disconnect)
+    mcp_loader._mcp_reconnect_locks["custom"] = Gate()
+    assert (await refresh(config))["success"]
+    original, = mcp_loader._mcp_connections
+    removal = asyncio.create_task(refresh({}))
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        restore = asyncio.create_task(refresh(config))
+        await asyncio.wait_for(queued.wait(), 2)
+    finally:
+        release.set()
+    removed, restored = await asyncio.wait_for(asyncio.gather(removal, restore), 2)
+    assert removed["success"] and restored["success"], (removed, restored)
+    replacement, = mcp_loader._mcp_connections
+    assert replacement is not original and replacement.name == "custom"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["replace", "reconcile"])
+@pytest.mark.parametrize("loader_entered", [False, True], ids=["pre-gate", "cold-connect"])
+async def test_startup_timeout_distinguishes_unaccepted_batch_from_one_busy_server(
+    monkeypatch, isolated_connector_runtime, operation, loader_entered,
+):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    @asynccontextmanager
+    async def immediate_timeout(delay):
+        async with original_timeout(0):
+            yield
+
+    original_timeout = mcp_loader._timeout
+    monkeypatch.setattr(mcp_loader, "_timeout", immediate_timeout)
+    mcp_loader.prepare_mcp_loading()
+    cold = None
+    config = {"mcpServers": {"fast": {"url": "https://fast.test/mcp", "_connectorId": "fast"}}}
+    if loader_entered:
+        mcp_loader._mcp_source_overrides["connector"] = {"oauth": isolated_connector_runtime["mcpServers"]["oauth"]}
+        mcp_loader._mcp_server_definitions = mcp_loader._resolve_registered_sources(mcp_loader._mcp_config_path)
+        if operation == "reconcile":
+            mcp_loader._mcp_source_overrides["connector"] = config["mcpServers"]
+        cold = asyncio.create_task(asyncio.Event().wait())
+        mcp_loader._mcp_initial_connections["oauth"] = cold
+        mcp_loader._mcp_initial_connections_ready.set()
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", AsyncMock(return_value=True))
+    previous = mcp_loader._mcp_source_overrides.copy()
+    definitions = mcp_loader._mcp_server_definitions.copy()
+    try:
+        if operation == "replace":
+            result = await mcp_loader.replace_mcp_source("connector", config)
+        else:
+            result = await mcp_loader.reconcile_mcp_sources("connector")
+        if cold:
+            assert not cold.done()
+    finally:
+        if cold:
+            cold.cancel()
+            await asyncio.gather(cold, return_exceptions=True)
     assert result["success"] is False
+    if loader_entered:
+        assert result["busy"] and "'oauth' is still starting" in result["error"]
+        assert [item["name"] for item in result["results"]] == ["fast"]
+        assert mcp_loader._mcp_status["fast"].state == "connected"
+        assert mcp_loader._mcp_server_definitions["oauth"] is definitions["oauth"]
+        assert mcp_loader._mcp_source_overrides["connector"] == config["mcpServers"]
+        return
     assert "startup is still loading" in result["error"]
-    wait.assert_awaited_once()
-    assert mcp_loader._mcp_source_overrides == {}
-    assert mcp_loader._mcp_server_definitions == {}
+    assert mcp_loader._mcp_source_overrides == previous
+    assert mcp_loader._mcp_server_definitions == definitions
     assert mcp_loader._mcp_connections == []
 
 
@@ -1242,14 +1652,7 @@ async def test_source_update_waits_for_cold_discovery_before_replacing_its_conne
     monkeypatch.setattr(mcp_loader, "_mcp_sources", ())
     catalog = MCPToolCatalog()
     monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
-    started, finish, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    wait_until_ready = catalog.wait_until_ready
-
-    async def wait(**kwargs):
-        waiting.set()
-        return await wait_until_ready(**kwargs)
-
-    monkeypatch.setattr(catalog, "wait_until_ready", wait)
+    started, finish = asyncio.Event(), asyncio.Event()
 
     async def connect_old():
         started.set()
@@ -1271,9 +1674,14 @@ async def test_source_update_waits_for_cold_discovery_before_replacing_its_conne
     }}
     update = asyncio.create_task(mcp_loader.replace_mcp_source("connector", {"mcpServers": replacement}, ["law"]))
     try:
-        await asyncio.wait_for(waiting.wait(), timeout=1)
+        async def wait_until_queued():
+            while not mcp_loader._mcp_pending_source_servers:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(wait_until_queued(), 2)
         assert not update.done()
-        assert mcp_loader._mcp_source_overrides["connector"] == {"law": server}
+        assert mcp_loader._mcp_server_definitions["law"].config["url"] == server["url"]
+        old.disconnect.assert_not_awaited()
     finally:
         finish.set()
         _, result = await asyncio.wait_for(asyncio.gather(cold, update), timeout=5)
@@ -1294,12 +1702,8 @@ async def test_source_update_checks_startup_after_acquiring_the_source_lock(
 ):
     import asyncio
     from unittest.mock import AsyncMock
-    from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 
-    catalog = MCPToolCatalog()
-    wait = AsyncMock(return_value=False)
-    monkeypatch.setattr(catalog, "wait_until_ready", wait)
-    monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
+    wait = AsyncMock(side_effect=TimeoutError)
     lock = mcp_loader._mcp_source_reconcile_lock
     await lock.acquire()
     call = (mcp_loader.replace_mcp_source("connector", isolated_connector_runtime)
@@ -1307,7 +1711,8 @@ async def test_source_update_checks_startup_after_acquiring_the_source_lock(
     update = asyncio.create_task(call)
     try:
         await asyncio.sleep(0)
-        catalog.mark_loading()
+        mcp_loader.prepare_mcp_loading()
+        monkeypatch.setattr(mcp_loader._mcp_initial_connections_ready, "wait", wait)
     finally:
         lock.release()
     result = await asyncio.wait_for(update, timeout=1)

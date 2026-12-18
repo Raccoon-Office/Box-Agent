@@ -108,6 +108,7 @@ class MCPToolCatalog:
         self._loading = False
         self._refreshing_servers: set[str] = set()
         self._ready_event: asyncio.Event | None = None
+        self._first_tools_event: asyncio.Event | None = None
 
     def _has_pending_discovery(self) -> bool:
         return self._loading or bool(self._refreshing_servers)
@@ -126,10 +127,17 @@ class MCPToolCatalog:
             if not was_pending:
                 self._ensure_pending_event()
 
+    def _wake_first_searches(self) -> None:
+        if self._first_tools_event is not None:
+            self._first_tools_event.set()
+            self._first_tools_event = None
+
     def mark_ready(self) -> None:
         """Publish discovery completion and release pending catalog searches."""
         with self._lock:
             self._loading = False
+            if not self._has_pending_discovery():
+                self._wake_first_searches()
             ready_event = (
                 self._ready_event if not self._has_pending_discovery() else None
             )
@@ -146,10 +154,17 @@ class MCPToolCatalog:
             if not was_pending:
                 self._ensure_pending_event()
 
+    def is_server_refreshing(self, server_name: str) -> bool:
+        """An old generation must not be offered during its replacement."""
+        with self._lock:
+            return server_name in self._refreshing_servers
+
     def mark_server_ready(self, server_name: str) -> None:
         """Finish one hot-reload and release waiters when discovery is stable."""
         with self._lock:
             self._refreshing_servers.discard(server_name)
+            if self._entries or not self._has_pending_discovery():
+                self._wake_first_searches()
             ready_event = (
                 self._ready_event if not self._has_pending_discovery() else None
             )
@@ -166,6 +181,19 @@ class MCPToolCatalog:
     def loading(self) -> bool:
         with self._lock:
             return self._has_pending_discovery()
+
+    async def wait_for_first_tools(self, timeout: float) -> None:
+        """Unblock an empty MCP-only search on first publication or completion."""
+        with self._lock:
+            if self._entries or not self._has_pending_discovery():
+                return
+            if self._first_tools_event is None:
+                self._first_tools_event = asyncio.Event()
+            event = self._first_tools_event
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
 
     async def wait_until_ready(self, timeout: float) -> bool:
         """Wait for active discovery, returning False on a bounded timeout."""
@@ -210,6 +238,8 @@ class MCPToolCatalog:
                     remote_name=getattr(tool, "remote_name", raw_name),
                 )
             self._rebuild_conflicts()
+            if self._entries and server_name not in self._refreshing_servers:
+                self._wake_first_searches()
             return generation
 
     def remove_server(self, server_name: str) -> None:
@@ -227,6 +257,7 @@ class MCPToolCatalog:
             self._server_generations.clear()
             self._loading = False
             self._refreshing_servers.clear()
+            self._wake_first_searches()
             ready_event = self._ready_event
             self._ready_event = None
         if ready_event is not None:
