@@ -643,6 +643,40 @@ def _scratch_suffixes(command: str, name: str) -> set[str]:
     return suffixes
 
 
+# Commands that cannot create, move or retarget a path entry, so a target checked
+# before the shell starts is still the entry the command operates on.
+_STABLE_PATH_COMMANDS = frozenset({
+    "rm", "rmdir", "unlink", "mkdir", "touch", "cat", "echo", "printf", "ls",
+    "test", "[", "true", "false", "pwd", "cd", "set",
+})
+# Plain cp copies regular file contents; these options copy or create links,
+# or copy directory trees that may contain them.
+_UNSTABLE_CP_OPTION_RE = re.compile(r"^-(?:-(?:recursive|archive|link|symbolic-link|no-dereference|parents)|[^-]*[rRasdlHLP])")
+
+
+def _paths_are_stable(inspection) -> bool:
+    """Whether every path entry this command touches is fixed before it runs.
+
+    Only then may a target be resolved to the entry it names right now. Any
+    command that could create a link, move an entry or run arbitrary code
+    (ln, mv, cp -R, interpreters, substitutions, unparsed regions...) between
+    the check and the deletion keeps the conservative behaviour.
+    """
+    if inspection.ambiguous_regions or inspection.substitutions or inspection.mutating_arithmetic:
+        return False
+    for invocation in inspection.invocations:
+        if invocation.indirect or invocation.dynamic_executable_sources:
+            return False
+        name = Path(invocation.executable.replace("\\", "/")).name.lower()
+        if name == "cp":
+            if any(_UNSTABLE_CP_OPTION_RE.match(arg) for arg in invocation.arguments):
+                return False
+            continue
+        if name not in _STABLE_PATH_COMMANDS:
+            return False
+    return True
+
+
 def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) -> str | None:
     """Rewrite a target rooted at the session scratch directory to its real path.
 
@@ -683,8 +717,10 @@ def mutations(
     import glob
 
     command = expand_inline_shell_path_variables(arguments.get("command", ""))
-    scratch_dir = (environment or {}).get(SKILL_SCRATCH_ENV)
     inspection = inspect_shell_command(command)
+    # Resolving a scratch target to a concrete entry is only sound when nothing in
+    # the command can change what that path points at before the deletion runs.
+    scratch_dir = (environment or {}).get(SKILL_SCRATCH_ENV) if _paths_are_stable(inspection) else None
     cwd = root
     directories = {root}
     result = []
