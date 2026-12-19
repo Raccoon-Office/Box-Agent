@@ -99,7 +99,14 @@ async def invoke_tool_once(
             return tool._invalid_schema_result()
         if issues:
             return tool._invalid_arguments_result(issues)
-        denied, allowed_deletions = await guard.acheck(tool.name, arguments, approved_permission_request)
+        reference_environment = getattr(tool, "chat_reference_environment", None)
+        environment = reference_environment() if callable(reference_environment) else None
+        # Only pass the keyword when there is a scratch path, so guards that do not
+        # know about it keep working unchanged.
+        denied, allowed_deletions = await guard.acheck(
+            tool.name, arguments, approved_permission_request,
+            **({"environment": environment} if environment else {}),
+        )
         if denied is not None:
             if approval_turn_id() and denied.permission_request:
                 denied.permission_request = _BoundPermission(denied.permission_request, tool, arguments)

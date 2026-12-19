@@ -545,8 +545,8 @@ _OPAQUE_SHELL_TOKEN_RE = re.compile(r"\$\$|\$\{RANDOM\}|\$RANDOM\b")
 _LEADING_SHELL_VAR_RE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?=/|$)")
 # What may follow a complete assignment value.
 _ASSIGNMENT_END = r"(?=[\s;&|)]|$)"
-# `NAME=$(mktemp ...)` or `` NAME=`mktemp ...` ``, optionally double-quoted, with no
-# nested substitution and nothing appended after the substitution.
+# `NAME=$(mktemp ...)` (only recognised so a leading run of assignments can continue
+# past it; mktemp bindings are never trusted as proof that a path is new).
 _FRESH_VALUE_RE = re.compile(
     r'(?:"\$\(\s*mktemp\b[^()`;&|\n]*\)"|\$\(\s*mktemp\b[^()`;&|\n]*\)'
     r'|"`mktemp\b[^`()\n]*`"|`mktemp\b[^`()\n]*`)' + _ASSIGNMENT_END
@@ -609,7 +609,7 @@ def _unconditional_assignments(command: str) -> set[int]:
 
 
 def _variable_provenance(command: str, name: str) -> str:
-    """Return "fresh", "scratch" or "other" for every binding of ``name`` in ``command``.
+    """Return "scratch" or "other" for every binding of ``name`` in ``command`` ("unbound" if none).
 
     Any use of the bare name other than a recognised assignment (``read NAME``,
     ``for NAME in``, ``export NAME``, ``unset NAME``, ``printf -v NAME``...) or any
@@ -623,9 +623,6 @@ def _variable_provenance(command: str, name: str) -> str:
             kinds.add("other")
             continue
         value = rest[1:]
-        if _FRESH_VALUE_RE.match(value):
-            kinds.add("fresh")
-            continue
         scratch = _SCRATCH_VALUE_RE.match(value)
         if scratch and _safe_temp_suffix(scratch.group(2)):
             kinds.add("scratch")
@@ -636,26 +633,48 @@ def _variable_provenance(command: str, name: str) -> str:
     return next(iter(kinds)) if len(kinds) == 1 else "other"
 
 
-def _temp_target_kind(target: str, command: str) -> str | None:
-    """Classify a delete/move target rooted at a proven temp or scratch variable."""
-    if _SINGLE_QUOTED_DOLLAR_RE.search(command):
+def _scratch_suffixes(command: str, name: str) -> set[str]:
+    """Path suffixes below $BOX_AGENT_SCRATCH_DIR of every binding of ``name``."""
+    suffixes = set()
+    for match in re.finditer(rf"(?<![\w$\{{]){re.escape(name)}=", command):
+        scratch = _SCRATCH_VALUE_RE.match(command, match.end())
+        if scratch:
+            suffixes.add(scratch.group(2))
+    return suffixes
+
+
+def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) -> str | None:
+    """Rewrite a target rooted at the session scratch directory to its real path.
+
+    Only the runtime-provided scratch path is used, and only when this command
+    never rebinds it. A variable qualifies when its one binding is an
+    unconditional leading ``NAME=$BOX_AGENT_SCRATCH_DIR[/suffix]``. Pid/random
+    tokens become ``*`` so every existing match is checked. The rewritten path
+    goes through the normal per-path check, which resolves symlinks and keeps
+    the operation; anything that cannot be proven returns ``None``.
+    """
+    if not scratch_dir or not os.path.isabs(scratch_dir) or _SINGLE_QUOTED_DOLLAR_RE.search(command):
         return None
     leading = _LEADING_SHELL_VAR_RE.match(target)
     if not leading or not _safe_temp_suffix(target[leading.end():]):
         return None
+    if _variable_provenance(command, SKILL_SCRATCH_ENV) != "unbound":
+        return None
     name = leading.group(1) or leading.group(2)
-    if name == SKILL_SCRATCH_ENV:
-        # Only the runtime-provided value is trusted; any rebinding in the command is not.
-        return "scratch" if _variable_provenance(command, name) == "unbound" else None
-    kind = _variable_provenance(command, name)
-    if kind == "fresh":
-        return "fresh"
-    if kind == "scratch" and _variable_provenance(command, SKILL_SCRATCH_ENV) == "unbound":
-        return "scratch"
-    return None
+    suffix = ""
+    if name != SKILL_SCRATCH_ENV:
+        suffixes = _scratch_suffixes(command, name)
+        if _variable_provenance(command, name) != "scratch" or len(suffixes) != 1:
+            return None
+        suffix = next(iter(suffixes))
+    resolved = scratch_dir.rstrip("/\\") + suffix + target[leading.end():]
+    return _OPAQUE_SHELL_TOKEN_RE.sub("*", resolved)
 
 
-def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=False) -> list[Mutation]:
+def mutations(
+    tool_name: str, arguments: dict, root: Path, *, python_runtime=False,
+    environment: dict[str, str] | None = None,
+) -> list[Mutation]:
     if tool_name == "execute_code":
         return _python_mutations(arguments.get("code", ""), root)
     if tool_name != "bash":
@@ -664,6 +683,7 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
     import glob
 
     command = expand_inline_shell_path_variables(arguments.get("command", ""))
+    scratch_dir = (environment or {}).get(SKILL_SCRATCH_ENV)
     inspection = inspect_shell_command(command)
     cwd = root
     directories = {root}
@@ -702,19 +722,9 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
                 for directory in directories:
                     result.extend(_python_mutations(args[index + 1], directory))
         for target, operation in targets:
-            kind = _temp_target_kind(target, command)
-            if kind == "fresh":
-                # A path this command just created with mktemp holds no chat files. If
-                # mktemp failed the variable is empty and "$T/x" becomes "/x": check that.
-                tail = target[_LEADING_SHELL_VAR_RE.match(target).end():].lstrip("/")
-                if tail:
-                    result.append(Mutation(Path("/" + tail).absolute(), operation))
-                continue
-            if kind == "scratch":
-                # Session scratch always lives under <workspace>/.box-agent-scratch; only
-                # chat links into scratch can be affected, never ordinary workspace files.
-                result.append(Mutation((root / SKILL_SCRATCH_DIR_NAME).absolute(), "delete"))
-                continue
+            # A target under the session scratch directory is rewritten to its real
+            # path and then checked like any other path; nothing is exempted.
+            target = _resolve_scratch_target(target, command, scratch_dir) or target
             if any(char in target for char in "$`{}"):
                 result.append(Mutation(root, "unresolved"))
                 continue
@@ -1031,14 +1041,16 @@ class ChatReferences:
                 self.retain_text(message.content)
                 self._seen_assistant_messages.add(id(message))
 
-    def check(self, name: str, arguments: dict, approval: dict | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
+    def check(self, name: str, arguments: dict, approval: dict | None = None, *,
+              environment: dict[str, str] | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
         self._prepare_check()
-        return self._check_mutations(name, arguments, approval)
+        return self._check_mutations(name, arguments, approval, environment)
 
-    def _check_mutations(self, name: str, arguments: dict, approval: dict | None) -> tuple[ToolResult | None, frozenset[Path]]:
+    def _check_mutations(self, name: str, arguments: dict, approval: dict | None,
+                         environment: dict[str, str] | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
         impacted = []
         try:
-            changes = list(dict.fromkeys(mutations(name, arguments, self.root)))
+            changes = list(dict.fromkeys(mutations(name, arguments, self.root, environment=environment)))
             for change in changes:
                 refs = self.paths.copy() if change.operation == "unresolved" else self.affected(change.path)
                 if refs:
@@ -1089,11 +1101,12 @@ class ChatReferences:
             return None, frozenset(paths)
         return ToolResult(success=False, error="CHAT_REFERENCE_DELETE_CONFIRMATION_REQUIRED", permission_request=request), frozenset()
 
-    async def acheck(self, name: str, arguments: dict, approval: dict | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
+    async def acheck(self, name: str, arguments: dict, approval: dict | None = None, *,
+                     environment: dict[str, str] | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
         """Keep cleanup scans off the event loop and serialize guard state."""
         async with self._check_lock:
             await run_session_write(self.log, self._prepare_check)
-            task = asyncio.create_task(asyncio.to_thread(self._check_mutations, name, arguments, approval))
+            task = asyncio.create_task(asyncio.to_thread(self._check_mutations, name, arguments, approval, environment))
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
@@ -1150,8 +1163,10 @@ def chat_mutation_error(path: Path, operation="write", workspace: str | Path | N
     return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: No part of this tool call ran. Submit unrelated work in a separate call. Keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
 
 
-def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=False, retention_workspace: str | Path | None = None) -> ToolResult | None:
-    for mutation in dict.fromkeys(mutations("bash", {"command": command}, workspace, python_runtime=python_runtime)):
+def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=False, retention_workspace: str | Path | None = None,
+                             environment: dict[str, str] | None = None) -> ToolResult | None:
+    for mutation in dict.fromkeys(mutations("bash", {"command": command}, workspace, python_runtime=python_runtime,
+                                            environment=environment)):
         if denied := chat_mutation_error(mutation.path, mutation.operation, retention_workspace or workspace):
             return denied
     return None

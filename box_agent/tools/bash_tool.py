@@ -1255,6 +1255,16 @@ class BashTool(Tool):
     def _has_safety_approval(self, command: str, risk: str) -> bool:
         return _safety_approval_key(command, risk) in self._approved_safety_commands
 
+    def chat_reference_environment(self) -> dict[str, str] | None:
+        """The session scratch path the command will see, for chat-reference checks.
+
+        Only a scratch directory this session owns is reported; an ambient
+        BOX_AGENT_SCRATCH_DIR from the parent environment is never trusted.
+        """
+        if self._skill_scratch_dir is None:
+            return None
+        return {SKILL_SCRATCH_ENV: os.path.abspath(str(self._skill_scratch_dir.path))}
+
     def _command_environment(self) -> dict[str, str] | None:
         """Use the same session scratch path for preflight and process creation."""
         if self._skill_scratch_dir is None:
@@ -1870,7 +1880,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     exit_code=1,
                 )
 
-            denied = await asyncio.to_thread(bash_chat_mutation_error, command, Path(self.workspace_dir or "."))
+            denied = await asyncio.to_thread(
+                bash_chat_mutation_error, command, Path(self.workspace_dir or "."),
+                environment=self.chat_reference_environment(),
+            )
             if denied is not None:
                 error = denied.error
                 return BashOutputResult(
