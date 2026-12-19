@@ -196,6 +196,18 @@ async def test_only_ten_ranked_experiences_are_saved_without_a_reserve_list(tmp_
         await runtime.aclose()
 
 
+def rewrite(path, text):
+    """Write a later revision that the catalog can tell apart on every OS.
+
+    The catalog notices changes by size and mtime, and NTFS advances mtime
+    only every ~15.6 ms, so a quick same-size rewrite would look unchanged.
+    """
+    before = path.stat().st_mtime_ns if path.exists() else None
+    path.write_text(text)
+    if path.stat().st_mtime_ns == before:
+        os.utime(path, ns=(before + 1_000_000, before + 1_000_000))
+
+
 async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_path, monkeypatch):
     loader = loader_at(tmp_path / "catalog")
     origin = loader.get_skill("demo").skill_path
@@ -260,11 +272,11 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         monkeypatch.undo()
 
         # Only a declared version change retires the previous Skill's records.
-        origin.write_text(source_text + "New method.\n")
+        rewrite(origin, source_text + "New method.\n")
         edited = await reader.execute("demo")
         assert "New method." in edited.content and "ALICE_ONLY" in edited.content
         assert edited.raw_output["skill_reference"]["base_revision"] == version
-        origin.write_text(source_text.replace("1.0.0", "2.0.0") + "New method.\n")
+        rewrite(origin, source_text.replace("1.0.0", "2.0.0") + "New method.\n")
         upgraded = await reader.execute("demo")
         assert upgraded.raw_output["skill_reference"]["base_revision"] == "2.0.0"
         assert "New method." in upgraded.content
@@ -272,7 +284,7 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         assert not experience.records.load("demo")["facts"]
         assert not experience.records.load("demo")["observations"]
         assert not experience.documents.path(loader.get_skill("demo"), version).exists()
-        origin.write_text(source_text)
+        rewrite(origin, source_text)
         assert "ALICE_ONLY" not in (await reader.execute("demo")).content
         assert not (await reader.execute("demo", offset=meta["next_offset"], revision=meta["revision"])).success
         fresh = await reader.execute("demo")
@@ -340,15 +352,11 @@ async def test_desktop_version_of_the_owning_package_controls_nested_skill(tmp_p
     manifest = root / "_manifest.json"
 
     def publish(version, other):
-        manifest.write_text(json.dumps({
+        rewrite(manifest, json.dumps({
             "desktopManaged": True, "skills": [{"name": "demo", "path": "snapshot/office/child/SKILL.md"}],
             "packages": [{"directory": "snapshot/other", "install": {"versionId": other}},
                          {"directory": "snapshot/office", "install": {"versionId": version}}],
         }))
-        # The catalog notices changes by size and mtime. NTFS advances mtime only
-        # every ~15.6 ms, so a same-size rewrite must look like a later install.
-        publish.mtime = max(getattr(publish, "mtime", 0) + 1_000_000_000, manifest.stat().st_mtime_ns)
-        os.utime(manifest, ns=(publish.mtime, publish.mtime))
 
     publish("v1", "other")
     loader, app = SkillLoader(sources=[(root, "builtin")]), create_runtime()
