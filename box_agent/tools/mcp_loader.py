@@ -4569,7 +4569,8 @@ async def _plan_mcp_source_update(
         # hot handshakes, unless an earlier queued change would replace them.
         live = _mcp_server_definitions.get(name)
         queued = pending.get(name, live)
-        if live is not None and not live.binds_standard_apps:
+        # Explicit restores must recheck the outcome under the per-server lock.
+        if connector_ids is None and live is not None and not live.binds_standard_apps:
             if target is None and queued is None and any(
                 r.removed_source is live for r in _mcp_retiring_connections.values()
             ):

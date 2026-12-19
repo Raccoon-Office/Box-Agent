@@ -781,6 +781,52 @@ async def test_scoped_source_rejects_invalid_connector_filter(isolated_connector
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_ok,retry_ok", [(True, True), (False, True), (False, False)])
+async def test_overlapping_scoped_connector_restore_waits_and_retries_only_on_failure(
+    monkeypatch, isolated_connector_runtime, first_ok, retry_ok,
+):
+    import asyncio
+
+    isolated_connector_runtime["mcpServers"]["law"].pop("credentialRef")
+    started, release, sibling = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def connect(connection):
+        if connection.name == "law":
+            sibling.set()
+            return True
+        attempts.append(connection.name)
+        if len(attempts) == 1:
+            started.set()
+            await release.wait()
+            return first_ok
+        return retry_ok
+
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect)
+
+    def restore(ids):
+        return asyncio.create_task(mcp_loader.replace_mcp_source("connector", isolated_connector_runtime, ids))
+
+    tasks = [restore(["qixin"])]
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        tasks.append(restore(["qixin", "pkulaw"]))
+        await asyncio.wait_for(sibling.wait(), 2)
+        # A separate update can complete while the duplicate waits on oauth.
+        assert (await asyncio.wait_for(restore(["pkulaw"]), 2))["success"]
+        assert not tasks[1].done()
+        assert attempts == ["oauth"]
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), 3)
+    first, second = results
+    assert first["success"] is first_ok
+    assert second["success"] is retry_ok
+    assert attempts == ["oauth"] * (1 if first_ok else 2)
+    assert mcp_loader._mcp_status["oauth"].state == ("connected" if retry_ok else "failed")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("slow_action", ["connect", "disconnect"])
 async def test_slow_source_change_does_not_hold_other_connector_switches_or_file_updates(
     monkeypatch, tmp_path, isolated_connector_runtime, slow_action,
