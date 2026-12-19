@@ -1403,7 +1403,10 @@ async def test_slow_user_mcp_does_not_delay_connector_or_system_restore(
             await asyncio.wait_for(asyncio.shield(cold), 2)
         else:
             await asyncio.wait_for(started.wait(), 2)
-        _write(system, {"internal": {"url": "https://internal.test/mcp"}})
+        # Connector restore can read all sources concurrently. Publish a complete file.
+        pending = system.with_suffix(".tmp")
+        _write(pending, {"internal": {"url": "https://internal.test/mcp"}})
+        pending.replace(system)
         assert (await asyncio.wait_for(asyncio.shield(restore), 2))["success"]
         assert (await asyncio.wait_for(mcp_loader.reconcile_mcp_sources("system"), 2))["success"]
         assert mcp_loader.is_mcp_loading()

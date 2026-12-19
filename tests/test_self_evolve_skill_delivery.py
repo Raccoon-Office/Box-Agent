@@ -595,7 +595,7 @@ async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(t
     from tests.test_self_evolve_qa_switches import open_session, seed_experience
 
     loader, app = loader_at(tmp_path / "skills"), create_runtime()
-    loader.validation_timeout_seconds = 0.1
+    normal_timeout = loader.validation_timeout_seconds
     marker = loader.get_skill("demo").skill_path.parent / ".skill-installation.json"
     if stage == "marker":
         marker.write_text(json.dumps({"source": "hub", "versionId": "release-a"}))
@@ -617,6 +617,8 @@ async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(t
 
     try:
         assert "PUBLISHED" in (await tool.execute("demo")).content
+        # Only the injected stall should use the short validation budget.
+        loader.validation_timeout_seconds = 0.1
         monkeypatch.setattr(Path, "read_text", stall)
         if stage in ("read", "marker"):
             operation = tool.execute("demo")
@@ -642,6 +644,7 @@ async def test_stalled_experience_copy_falls_back_to_native_skill_and_recovers(t
             assert again.success and "PUBLISHED" not in again.content and len(reads) == 1
             path.write_text(original(path).replace("PUBLISHED", "CURRENT"))
         finally:
+            loader.validation_timeout_seconds = normal_timeout
             release.set()
             await task
         assert await asyncio.to_thread(finished.wait, 1)
