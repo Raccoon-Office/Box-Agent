@@ -1973,7 +1973,8 @@ async def _run_agent_loop_impl(
                 await run_session_write(session_log, checkpoint_messages, step + 1)
 
             # A historical preview cannot back a later exact read receipt.
-            if resource_ledger is not None and resource_ledger.source_ids:
+            if (context_engine is not None and getattr(projection, "tool_history_projected", False)
+                    and resource_ledger is not None):
                 resource_ledger.reconcile(provider_request_messages)
             acknowledge_search = getattr(tool_exposure_manager, "acknowledge_search_results", None)
             if acknowledge_search is not None:
@@ -2141,8 +2142,9 @@ async def _run_agent_loop_impl(
                 request_local_input_tokens = _fallback_context_estimate(
                     provider_request_messages, budget_tools_by_name, llm=llm,
                 )
+                folded = getattr(projection, "folded_messages", 0) if context_engine is not None else 0
                 request_usage_snapshot = capture_request_usage(
-                    provider_request_messages, len(messages), tool_list, llm,
+                    provider_request_messages, len(messages) - folded, tool_list, llm,
                     local_input_tokens=request_local_input_tokens,
                 )
                 on_dispatch = getattr(projection, "on_dispatch", None) if context_engine is not None else None

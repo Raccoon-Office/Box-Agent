@@ -501,32 +501,39 @@ _COMPLETED_TOOL_BATCH_CHARS = 192_000
 
 
 def project_completed_tools(
-    messages: list[Message], successful: set[int], log_path: PurePath | None,
+    messages: list[Message], successful: dict[int, str], log_path: PurePath | None, llm: Any,
 ) -> list[Message]:
     """Batch old tool traffic at user boundaries, leaving the open prefix stable.
 
     Recompute from the ordered surface so reopening a session makes the same
     cuts. Never edit the durable messages or split a parallel tool batch.
     """
-    if not successful or not isinstance(log_path, PurePath):
+    if not successful or not isinstance(log_path, PurePath) or _counting_identity(llm) is None:
+        return messages
+    # Rewriting an already-cached prefix saved tokens but increased misses.
+    # Only project results from other routes, even after reopening a session.
+    cold = {route for route in set(successful.values()) if not _matches_usage_route(llm, route)}
+    if not cold:
         return messages
     from ..tool_result_storage import generate_preview, is_persisted_output
 
     pending: list[int] = []
-    selected: set[int] = set()
+    selected: list[int] = []
     chars = 0
     try:
         for group in tool_message_groups(messages):
             index = group.start
             call = messages[index]
             if call.is_user_request and chars >= _COMPLETED_TOOL_BATCH_CHARS:
-                selected.update(pending)
+                selected.extend(pending)
                 pending.clear()
                 chars = 0
             if len(group) != 2 or not call.tool_calls or len(call.tool_calls) != 1:
                 continue
             result = messages[index + 1]
-            if (call._surface_seq is None or result._surface_seq not in successful or result.name not in {"read_file", "bash", "write_file"}
+            if (call._surface_seq is None or result._surface_seq is None
+                    or successful.get(result._surface_seq) not in cold
+                    or result.name not in {"read_file", "bash", "write_file"}
                     or result.name != call.tool_calls[0].function.name
                     or not isinstance(result.content, str) or result.image_followup or result._image_ids
                     or is_persisted_output(result.content)):
@@ -540,7 +547,7 @@ def project_completed_tools(
 
     projected = []
     start = 0
-    for index in sorted(selected):
+    for index in selected:
         call, result = messages[index:index + 2]
         locator = f"Session Log {log_path}, seq {call._surface_seq}–{result._surface_seq}"
         projected.extend(messages[start:index])
@@ -549,9 +556,11 @@ def project_completed_tools(
         # remove reasoning_content from a tool call retained on the wire.
         if (not call.content and result.name in {"read_file", "write_file"}
                 and _message_chars(call) > 4096):
+            path = call.tool_calls[0].function.arguments.get("path")
+            target = json.dumps(path, ensure_ascii=False) if isinstance(path, str) and len(path) <= 512 else "file"
             projected.append(Message(
                 role="user", source="runtime", runtime_kind="compaction_notice",
-                content=f"[Earlier {result.name} succeeded. Details omitted; consult {locator} if needed. "
+                content=f"[Earlier {result.name} succeeded for {target}. Details omitted; consult {locator} if needed. "
                         "Do not repeat a write to recover its result.]",
             ))
         elif result.name in {"read_file", "bash"} and len(result.content) > 4096:

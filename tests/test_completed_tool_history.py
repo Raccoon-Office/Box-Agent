@@ -1,10 +1,13 @@
 """Completed tool history is a request view. Session Log remains authoritative."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from box_agent.context_input import DefaultContextEngine
+from box_agent.kernel.context_engine import capture_request_usage
 from box_agent.kernel.tool_messages import validate_tool_history
-from box_agent.schema import FunctionCall, Message, ToolCall
+from box_agent.schema import FunctionCall, Message, TokenUsage, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.engine.contracts import PreparedTools
 
@@ -18,8 +21,12 @@ def batch(i, name="read_file"):
     ]
 
 
-def project(log, messages):
-    engine = DefaultContextEngine()
+def model(name):
+    return SimpleNamespace(provider="openai", model=name, api_base="https://example.invalid")
+
+
+def project(log, messages, name="glm"):
+    engine = DefaultContextEngine(llm=model(name))
     engine.configure_run(session_store=log)
     tools = PreparedTools((), {"read_file": object()}, {}, {})
     return engine.prepare_request(messages, prepared_tools=tools, token_limit=784000).messages
@@ -31,7 +38,12 @@ def test_completed_tool_history(tmp_path):
     previous = []
     for i in range(10):
         history.append(Message(role="user", content=f"round {i}: do not send; net=191.63"))
-        history.extend(batch(i))
+        pair = batch(i)
+        pair[0].usage = TokenUsage(prompt_tokens=5000, total_tokens=5010)
+        pair[0].usage._request_snapshot = capture_request_usage(
+            history, len(history), [], model("deepseek"), local_input_tokens=5000,
+        )
+        history.extend(pair)
         view = project(log, history)
         validate_tool_history(view)
         assert view[-2:] == history[-2:]
@@ -46,4 +58,5 @@ def test_completed_tool_history(tmp_path):
         log.flush()
     assert sum(len(m.content) for m in view if m.role == "tool") < 300000
     assert all(len(m.content) > 50000 for m in history if m.role == "tool")
+    assert project(log, history, "deepseek") == history
     log.close()

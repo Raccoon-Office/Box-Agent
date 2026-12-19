@@ -87,6 +87,8 @@ class PreparedContext:
     history_updates: tuple[Message, ...] = ()
     on_dispatch: Callable[[], Callable[[], None] | None] | None = None
     history_edits: tuple[tuple[int, Message], ...] = ()
+    folded_messages: int = 0
+    tool_history_projected: bool = False
 
 
 class ModelInputGuard(ABC):
@@ -152,27 +154,34 @@ class DefaultContextEngine:
         self._pending_followup_blocks: list[dict[str, Any]] = []
         self._input_adoptions: set[str] = set()
         self._input_settled: set[str] = set()
-        self._completed_results: set[int] = set()
+        self._completed_results: dict[int, str] = {}
         self._session_store = None
 
     def configure_run(self, *, skill_engine: Any = None, session_store: Any = None) -> None:
         self._session_store = session_store
         self._input_adoptions = set()
         self._input_settled = set()
-        self._completed_results = set()
-        pending: set[int] = set()
+        self._completed_results = {}
+        pending: dict[int, str] = {}
+        route = None
         open_turn = None
         for event in getattr(session_store, "events", ()):
             data = event.get("data", {})
             if event["type"] == "turn/start":
                 open_turn = data.get("turn")
+                route = None
                 pending.clear()
+            elif event["type"] == "assistant/message" and not data.get("surfaceDerived"):
+                self._input_settled.update(self._input_adoptions)
+                usage = data.get("contextUsage")
+                route = usage.get("route") if isinstance(usage, dict) else None
             elif event["type"] == "tool/result":
                 result = data.get("result") or {}
                 if (open_turn is not None and data.get("turn") == open_turn
                         and isinstance(result, dict) and result.get("success") is True and not result.get("error")
-                        and not result.get("server_name") and not data.get("error")):
-                    pending.add(event["seq"])
+                        and not result.get("server_name") and not data.get("error")
+                        and isinstance(route, str) and route):
+                    pending[event["seq"]] = route
             elif event["type"] == "turn/end":
                 reason = data.get("reason")
                 if data.get("turn") == open_turn and isinstance(reason, dict) and reason.get("kind") == "completed":
@@ -181,8 +190,6 @@ class DefaultContextEngine:
                 open_turn = None
             elif event["type"] == "input/adopted":
                 self._input_adoptions.add(event["data"]["id"])
-            elif event["type"] == "assistant/message" and not event["data"].get("surfaceDerived"):
-                self._input_settled.update(self._input_adoptions)
         if self.image_context is None:
             from .image_context import ImageContext
             self.image_context = ImageContext(session_store)
@@ -570,10 +577,13 @@ class DefaultContextEngine:
                 reserve_tokens=self._transient_reserve_tokens,
                 **({"memory_update": memory_updates[0]} if memory_updates else {}),
             )
+        original_context = context_messages
         if "read_file" in prepared_tools.targets or "query_jsonl" in prepared_tools.targets:
             context_messages = project_completed_tools(
-                context_messages, self._completed_results, getattr(self._session_store, "path", None),
+                context_messages, self._completed_results, getattr(self._session_store, "path", None), self.llm,
             )
+        folded_messages = len(original_context) - len(context_messages)
+        tool_history_projected = original_context is not context_messages
         if memory_updates:
             update = memory_updates[0]
             # 使用实际进入请求的版本，特别是预算裁剪后的桌面快照。
@@ -798,7 +808,8 @@ class DefaultContextEngine:
             required_reference_tokens, input_manifest, materialized_skill_messages,
             total_input_tokens=total_input_tokens,
             history_updates=history_updates,
-            history_edits=history_edits,
+            history_edits=history_edits, folded_messages=folded_messages,
+            tool_history_projected=tool_history_projected,
         )
         if self._input_guard is not None:
             projection = run_on_session_loop(self._input_guard.prepare_context, projection)
