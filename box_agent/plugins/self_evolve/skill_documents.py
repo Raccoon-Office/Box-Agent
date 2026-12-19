@@ -17,6 +17,7 @@ from threading import BoundedSemaphore, Lock, Thread
 from time import monotonic
 from urllib.parse import unquote
 
+from box_agent.skill_dependencies import SkillDependencyError
 from box_agent.skill_state import SkillReferenceSnapshot
 from box_agent.tools.skill_catalog_tool import ListSkillsTool
 from box_agent.tools.skill_loader import source_identity
@@ -295,16 +296,11 @@ class SkillDocuments:
         return changed
 
 
-class UserSkillLoader:
-    """Delegate access policy and resource paths to the source catalog. Only the body is user-local."""
+class OptionalSkillReader:
+    """Bound optional filesystem reads without occupying a session worker."""
 
-    def __init__(self, source, documents, settings):
-        self.source, self.documents, self.settings = source, documents, settings
-        self._views = {}
+    def __init__(self):
         self._reading = Lock()
-
-    def __getattr__(self, name):
-        return getattr(self.source, name)
 
     def _start_read(self, operation, timeout):
         """Allow one read per loader. Only the caller can publish a timely result."""
@@ -335,7 +331,7 @@ class UserSkillLoader:
             return None
         return result
 
-    async def _read(self, operation, timeout):
+    async def read_optional(self, operation, timeout):
         result = self._start_read(operation, timeout)
         if result is None:
             return None
@@ -343,6 +339,18 @@ class UserSkillLoader:
             return await asyncio.wait_for(asyncio.wrap_future(result), timeout)
         except (asyncio.TimeoutError, OSError):
             return None
+
+
+class UserSkillLoader(OptionalSkillReader):
+    """Delegate access policy and resource paths to the source catalog. Only the body is user-local."""
+
+    def __init__(self, source, documents, settings):
+        super().__init__()
+        self.source, self.documents, self.settings = source, documents, settings
+        self._views = {}
+
+    def __getattr__(self, name):
+        return getattr(self.source, name)
 
     def _document(self, skill, use_experience, *, validated=False, sampled=None):
         generation = None
@@ -388,7 +396,7 @@ class UserSkillLoader:
         # when a refresh stalls, including after a withdrawal.
         views = self._views = {}
         if self.settings().use_experience:
-            views.update(await self._read(self._load_views, self.source.validation_timeout_seconds) or {})
+            views.update(await self.read_optional(self._load_views, self.source.validation_timeout_seconds) or {})
 
     def get_skill(self, name, *, include_disabled=False):
         original = self.source.get_skill(name, include_disabled=include_disabled)
@@ -458,16 +466,34 @@ class UserSkillLoader:
         deadline = monotonic() + (self.source.validation_timeout_seconds if timeout is None else timeout)
         started = wall_clock_ns()
         native = await self.source.avalidate_references(names, **kwargs)
-        sampled = (started, wall_clock_ns())
         settings = self.settings()
+        # A same-size rewrite can keep the file timestamp. Native validation
+        # marks the catalog for reload on a digest mismatch. Use the remaining
+        # budget for one fresh validation, never a cached or mixed revision.
+        remaining = deadline - monotonic()
+        if ((settings.learn or settings.use_experience) and not native.timed_out and remaining > 0
+                and any(isinstance(ref, SkillDependencyError) and ref.code == "SKILL_SOURCE_CHANGED"
+                        for ref in native.references.values())):
+            started = wall_clock_ns()
+            native = await self.source.avalidate_references(
+                names, **{**kwargs, "timeout": remaining, "allow_stale": False},
+            )
+        sampled = (started, wall_clock_ns())
         if (not (settings.learn or settings.use_experience) or native.catalog is None
                 or not any(isinstance(ref, SkillReferenceSnapshot) for ref in native.references.values())):
             return native
         views, projected = self._views, None
         if not native.timed_out:
-            projected = await self._read(lambda: self._project(native, settings.use_experience, sampled),
-                                         deadline - monotonic())
+            projected = await self.read_optional(
+                lambda: self._project(native, settings.use_experience, sampled), deadline - monotonic(),
+            )
         return self._finish(native, views, projected)
+
+
+def session_skill_tools(tools):
+    # The host may reuse its tools across sessions. Make session-owned copies
+    # before the first turn pins their identities in the model's tool catalog.
+    return [copy(tool) if isinstance(tool, (GetSkillTool, ListSkillsTool)) else tool for tool in tools]
 
 
 async def bind_documents(resources, documents, settings, *, agent=None) -> UserSkillLoader | None:
@@ -479,19 +505,9 @@ async def bind_documents(resources, documents, settings, *, agent=None) -> UserS
     loader = UserSkillLoader(source, documents, settings)
     await loader.refresh()
 
-    def bind_tool(tool):
+    for tool in resources.tools:
         if isinstance(tool, (GetSkillTool, ListSkillsTool)):
-            tool = copy(tool)
             tool.skill_loader = loader
-        return tool
-
-    if agent is None:
-        resources.tools = [bind_tool(tool) for tool in resources.tools]
-    else:
-        # The host's tools and loader may be shared by unrelated ACP sessions.
-        for name, tool in agent.tools.items():
-            if isinstance(tool, (GetSkillTool, ListSkillsTool)):
-                agent.tools[name] = bind_tool(tool)
     resources.skill_loader = resources.state["skill_loader"] = loader
     if native_runtime is not None:
         runtime = copy(native_runtime)

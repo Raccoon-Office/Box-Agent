@@ -23,7 +23,7 @@ from .extractor import FactExtractor, UtilityModel
 from .log_reader import InvalidSource, LogReader
 from .models import PROMPT_VERSION, EvidenceRejected, Scope, digest, wall_clock_ns
 from .qa_context import error_windows
-from .skill_documents import SkillDocuments, bind_documents
+from .skill_documents import OptionalSkillReader, SkillDocuments, bind_documents, session_skill_tools
 from .store import ExperienceStore
 
 _log = logging.getLogger(__name__)
@@ -31,6 +31,7 @@ _DISABLED = SelfEvolveConfig()
 
 
 EXPERT_FOLDER_CHARS = 16
+_EXPERT_PROBE_TIMEOUT = 0.1
 
 
 def expert_directory(directory: Path, roots) -> Path:
@@ -70,6 +71,7 @@ class ExperienceRuntime:
         self.documents = SkillDocuments(self.directory / "skill-documents")
         self.store = self.records = self.model = None
         self.source_loader = self.skill_loader = None
+        self._expert_reader = None
         self._manager = manager if manager is not None else LearningManager()
         # A standalone Python session disposes its private plugin host on close,
         # even though the application's event loop can keep running.
@@ -112,16 +114,18 @@ class ExperienceRuntime:
         resources = self.resources
         runtime = resources.state.get("skill_runtime")
         self.source_loader = runtime.loader if runtime is not None else resources.skill_loader
-        # A package may shadow a builtin with the same name. Keep its whole
-        # learning queue, including delayed work, in the same scope as its copies.
-        if isinstance(self.source_loader, SkillLoader) and (roots := self.source_loader.expert_skill_directories):
-            self.directory = expert_directory(self.directory, roots)
-            self.documents = SkillDocuments(self.directory / "skill-documents")
+        if self.source_loader is not None:
+            resources.tools = session_skill_tools(resources.tools)
+        # Resolve the package's storage only when a turn actually opts in.
+        if isinstance(self.source_loader, SkillLoader) and self.source_loader.expert_skill_directories:
+            self._expert_reader = OptionalSkillReader()
         # ACP can override either default on the very first prompt, including
         # opting out of a configured learning session before it touches storage.
         if not self.enabled() or self.context.options.profile == "acp":
             return
         try:
+            if not await self._resolve_directory():
+                return
             if self.qa_settings().learn:
                 if self.context.host.session_log is None:
                     await self._create_log()
@@ -130,6 +134,24 @@ class ExperienceRuntime:
             self.skill_loader = await bind_documents(resources, self.documents, self.qa_settings)
         except Exception as error:
             self.diagnose("prepare", error)
+
+    async def _resolve_directory(self) -> bool:
+        if self._expert_reader is None:
+            return True
+        directory = await self._expert_reader.read_optional(
+            partial(expert_directory, self.directory, self.source_loader.expert_skill_directories),
+            min(_EXPERT_PROBE_TIMEOUT, self.source_loader.validation_timeout_seconds),
+        )
+        if directory is None:
+            # Never use the ordinary session's records while the package scope
+            # is uncertain. A later opted-in turn can retry.
+            self._qa_config = _DISABLED
+            self.diagnose("expert_directory", TimeoutError())
+            return False
+        self.directory = directory
+        self.documents = SkillDocuments(directory / "skill-documents")
+        self._expert_reader = None
+        return True
 
     async def _create_log(self) -> SessionLog:
         log = await run_session_io(SessionLog.create, self.directory / "sessions",
@@ -166,6 +188,8 @@ class ExperienceRuntime:
 
     async def _open_storage(self, llm) -> bool:
         if self.store is None:
+            if not await self._resolve_directory():
+                return False
             try:
                 self._submissions = await run_session_io(
                     ExperienceStore, self.directory / "local-learning.sqlite3", self.scope, busy_timeout=0.1,
@@ -188,6 +212,8 @@ class ExperienceRuntime:
             self._stop_learning()
         try:
             if self.enabled() and self.source_loader is not None and self.skill_loader is None:
+                if not await self._resolve_directory():
+                    return
                 self.skill_loader = await bind_documents(
                     self.resources, self.documents, self.qa_settings, agent=agent,
                 )

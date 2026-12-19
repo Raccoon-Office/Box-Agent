@@ -342,7 +342,34 @@ async def test_missing_version_keeps_reading_and_learning_on_the_last_known_vers
         await app.aclose()
 
 
-async def test_desktop_version_of_the_owning_package_controls_nested_skill(tmp_path):
+async def test_same_stamp_skill_upgrade_refreshes_before_using_experience(tmp_path):
+    from tests.test_self_evolve_qa_switches import open_session, seed_experience
+
+    app, loader = create_runtime(), loader_at(tmp_path / "skills")
+    source = loader.get_skill("demo").skill_path
+    text = source.read_text().replace("name: demo", "name: demo\nversion: 1.0.0")
+    source.write_text(text)
+    loader.discover_skills()
+    try:
+        session, rt = await open_session(app, config_at(tmp_path, learn=False), loader, LearningProvider())
+        copy = seed_experience(rt, loader.get_skill("demo"))
+        tool = session.agent.tools["get_skill"]
+        first = await tool.execute("demo")
+        assert "PUBLISHED" in first.content
+        before = source.stat()
+        source.write_text(text.replace("1.0.0", "2.0.0"))
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        result = await tool.execute("demo")
+        assert result.success, result.error
+        assert result.raw_output["skill_reference"]["base_revision"] == "2.0.0"
+        assert "PUBLISHED" not in result.content and not copy.exists()
+        assert not (await tool.execute("demo", revision=first.raw_output["skill_reference"]["revision"])).success
+    finally:
+        await app.aclose()
+
+
+@pytest.mark.parametrize("same_mtime", [False, True])
+async def test_desktop_version_of_the_owning_package_controls_nested_skill(tmp_path, same_mtime):
     from tests.test_self_evolve_qa_switches import open_session, seed_experience
 
     root = tmp_path / "skills"
@@ -368,7 +395,11 @@ async def test_desktop_version_of_the_owning_package_controls_nested_skill(tmp_p
         publish("v1", "other-v2")
         same = await tool.execute("demo")
         assert "PUBLISHED" in same.content and same.raw_output["skill_reference"]["base_revision"] == "v1"
+        before = manifest.stat()
         publish("v2", "other-v2")
+        if same_mtime:
+            os.utime(manifest, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert manifest.stat().st_size == before.st_size
         changed = await tool.execute("demo")
         assert "PUBLISHED" not in changed.content and changed.raw_output["skill_reference"]["base_revision"] == "v2"
         assert not copy.exists()
