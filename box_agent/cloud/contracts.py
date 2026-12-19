@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.resources import files
 from typing import Any
@@ -75,6 +75,11 @@ class Batch:
     events: list[Json]
     attempt: int
     queue_ms: int = 0
+    reconcile_operation: str | None = None
+    # Private transport fence observed under the existing PG writer lock.
+    output_floor: int = field(default=0, compare=False)
+    expires: float = field(default=0, compare=False)
+    base_seq: int = field(default=0, compare=False)
 
     def request(self) -> Json:
         return checked("run_request", dict(
@@ -93,7 +98,6 @@ def parse_event(raw: str) -> Json:
     required = {
         "user.message": ["text"], "user.supplement": ["text", "runId"],
         "timer.triggered": ["scheduleId", "scheduledAt"],
-        "delivery.updated": ["outputEventId", "status"],
         "run.cancel": ["runId"],
     }.get(kind, [])
     if kind == "run.cancel" and "operationId" in payload:
@@ -104,7 +108,5 @@ def parse_event(raw: str) -> Json:
             raise ValueError("missing turn sequence")
     if any(not isinstance(payload.get(k), str) or not payload[k].strip() for k in required):
         raise ValueError("missing inbox payload")
-    if kind == "delivery.updated" and payload["status"] not in ("sent", "delivered", "read", "failed"):
-        raise ValueError("invalid delivery receipt")
     encode(event).encode()
     return event

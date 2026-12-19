@@ -78,6 +78,18 @@ def test_build_cache_fingerprint_tracks_prompt_tools_skills_and_mcp() -> None:
     assert fingerprint["preloaded_skill_names"] == ["beautiful-html-templates", "pptx"]
 
 
+def test_normalized_schema_hash_matches_the_wire_fingerprint_with_nested_values() -> None:
+    tool = DemoTool("remote", server_name="server", parameters={
+        "properties": {"x": {"enum": (1, "中文", True, None)}, "y": {"nested": {42: "answer"}}},
+    })
+    tools = [DemoTool("local"), tool]
+    for label in ("a", "b"):
+        tool._parameters["title"] = label
+        result = build_cache_fingerprint(messages=[], tools=tools)
+        assert result["tool_schema_hash"] == sha256_fingerprint([t.to_schema() for t in tools])
+        assert result["mcp_tool_schema_hash"] == sha256_fingerprint([tool.to_schema()])
+
+
 def test_mcp_schema_hash_changes_only_for_mcp_schema_changes() -> None:
     base = [
         DemoTool("echo", description="v1"),

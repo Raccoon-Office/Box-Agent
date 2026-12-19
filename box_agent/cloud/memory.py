@@ -6,11 +6,26 @@ import logging
 from typing import Any
 
 from ..desktop_memory.backend import model_json
+from ..desktop_memory.tools import DesktopMemoryTool
 from ..desktop_memory.transport import MemoryProxyError
 from ..desktop_memory.visibility import CoreRead, CoreVisibilityGuard
 from ..memory import MemsenseMemoryBackend, MemoryEditError
 from .contracts import Json
 from .delegation import SessionExecutor
+
+
+class AssistantMemorySearch(DesktopMemoryTool):
+    """The assistant has access to memory, never to the original chat transcript."""
+
+    @property
+    def description(self) -> str:
+        return "搜索已授权的记忆条目。证据不足时请向用户澄清。"
+
+    @property
+    def parameters(self) -> Json:
+        schema = super().parameters
+        schema["properties"]["mode"] = {"type": "string", "enum": ["general"], "default": "general"}
+        return schema
 
 
 class ServiceMemory:
@@ -21,7 +36,6 @@ class ServiceMemory:
         self.executor = executor
         self.records: dict[str, Json] = {}
         self.requests: dict[str, str] = {}
-        self.general_searched = False
         self.model_input_guard = CoreVisibilityGuard(self._visible)
 
     @staticmethod
@@ -80,8 +94,4 @@ class ServiceMemory:
         return await self._mutate(path, old_text=old_text, new_text=new_text)
 
     async def search_memory(self, query: str, limit: int = 6, mode: str = "general") -> Any:
-        if mode == "original" and not self.general_searched:
-            raise MemoryProxyError("GENERAL_SEARCH_REQUIRED")
-        result = await self.executor.call("memory.search", {"query": query, "mode": mode, "limit": limit})
-        self.general_searched = True
-        return result
+        return await self.executor.call("memory.search", {"query": query, "mode": mode, "limit": limit})

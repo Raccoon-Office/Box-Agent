@@ -122,7 +122,7 @@ async def test_denied_cancel_keeps_turn_live_and_wrong_device_receipt_is_not_bou
 
 
 @pytest.mark.asyncio
-async def test_approval_binding_and_targeted_cancel_suppress_late_wakes(db, batch):
+async def test_accepted_cancel_blocks_new_approvals_but_keeps_a_racing_completion(db, batch):
     calls = []
 
     def callback(op):
@@ -145,7 +145,11 @@ async def test_approval_binding_and_targeted_cancel_suppress_late_wakes(db, batc
         await ex.approve(dict(a, requestId="stale", reply=reply))
     assert (await ex.approve(dict(a, requestId="r", reply=reply)))["applied"]
     await ex.call("session.cancel", a)
-    assert not ex.store.observe(batch, "session.completed", dict(a, seq=2))
+    assert not ex.store.observe(batch, "session.updated", dict(a, status="waiting_approval", approval=approval, seq=2))
+    with pytest.raises(BackendError, match="approval_expired"):
+        await ex.approve(dict(a, requestId="r", reply=reply))
+    assert ex.store.observe(batch, "session.completed", dict(a, seq=3))
+    assert ex.store.child(batch.lease, a["operationId"])["status"] == "completed"
     assert ex.store.observe(batch, "session.completed", dict(b, seq=3))
     assert not ex.store.observe(batch, "session.updated", dict(b, seq=1))
     assert not ex.store.observe(batch, "session.completed", dict(b, seq=4, turnId="wrong"))

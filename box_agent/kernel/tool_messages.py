@@ -54,6 +54,16 @@ class ToolMessageCommitter:
             self.session_log.flush()
             self._parallel_calls_pending = False
 
+    def may_have_fresh_results(self) -> bool:
+        """Prove an empty tool batch from a bounded tail, otherwise check on the worker."""
+        # A user injection or local assistant reply does not close a tool batch.
+        for message in reversed(self.messages[-8:]):
+            if message.role == "tool":
+                return True
+            if message.is_model_response:
+                return False
+        return len(self.messages) > 8
+
     def apply_fresh_budget(
         self, storage: ToolResultStorePort, *, tools: dict[str, Tool], session_id: str, step: int,
     ) -> ToolResultBudgetOutcomePort:

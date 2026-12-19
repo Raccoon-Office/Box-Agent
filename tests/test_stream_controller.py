@@ -13,6 +13,26 @@ from box_agent.schema import StreamEvent
 
 
 @pytest.mark.asyncio
+async def test_slow_consumer_does_not_spend_next_provider_read_deadline(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(stream_controller, "perf_counter", lambda: now)
+
+    async def provider():
+        yield StreamEvent(type="text", delta="first")
+        await asyncio.sleep(.001)
+        yield StreamEvent(type="text", delta="second")
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    async with aclosing(stream_controller.stream_with_activity(
+        provider(), stale_seconds=10, activity_interval_seconds=1,
+    )) as stream:
+        assert (await anext(stream)).delta == "first"
+        now += 20  # Slow output consumer, no read in flight.
+        assert (await anext(stream)).delta == "second"
+        assert (await anext(stream)).finish_reason == "stop"
+
+
+@pytest.mark.asyncio
 async def test_model_wait_deadline_does_not_wait_for_a_longer_activity_interval():
     closed = asyncio.Event()
 

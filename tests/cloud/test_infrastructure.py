@@ -124,10 +124,12 @@ async def test_postgres_redis_replay_fencing_and_output_retries(infrastructure, 
         source = EventSource(client, db, shards=2)
         root = source.root(source.shard(scope.key))
         for n in [0, 1, 2, 3, 4, 0]:
+            if n == 2:
+                await client.xadd(f"{root}:in:{scope.key}", {"packet": b"\xff", "route": "{}"})
             await source.enqueue_packet(dict(route(scope, n, payerKey="p"), eventId=str(n)), prompt(scope, n))
         await client.xadd(f"{root}:in:{scope.key}", {"event": json.dumps(message(scope, 91))})
-        assert await source.receive() == 7
-        assert await client.xlen(root + ":rejected") == 1
+        assert await source.receive() == 8
+        assert await client.xlen(root + ":rejected") == 2
         assert await source.receive() == 0
         with ThreadPoolExecutor(max_workers=16) as pool:
             leases = list(pool.map(lambda i: db.claim(str(i), 20), range(32)))
@@ -311,15 +313,12 @@ def test_postgres_resume_consumes_result_and_records_delivery_atomically(infrast
     assert store.list(resumed.lease)[0]["unreported"]
     db.finish(resumed, "completed", {"text": "done"})
     assert not store.list(resumed.lease)[0]["unreported"]
-    output = db.unsent(10)[-1]
-    db.delivery(resumed.lease, dict(outputEventId=output["eventId"], status="read"))
-    assert db.reported(resumed.lease) == [dict(data, outputEventId=output["eventId"], status="read",
-                                              runId=resumed.run_id, channel=None)]
+    assert db.unsent(10)[-1]["event"]["type"] == "completed"
     db.release(resumed.lease)
     assert db.claim("empty", 30) is None
 
 
-def _measure(db, scope, count, workers, barrier=None):
+def _measure(db, scope, count, workers, barrier=None, *, flushes=2):
     from box_agent.cloud.database import Tx
 
     state = threading.local()
@@ -329,6 +328,8 @@ def _measure(db, scope, count, workers, barrier=None):
         if not getattr(state, "measure", False):
             return execute(tx, sql, *params)
         state.count += 1
+        if not sql.lstrip().upper().startswith("SELECT"):
+            state.mutations += 1
         begin = time.perf_counter()
         try:
             return execute(tx, sql, *params)
@@ -336,7 +337,7 @@ def _measure(db, scope, count, workers, barrier=None):
             state.query_seconds += time.perf_counter() - begin
 
     def run(index):
-        state.measure, state.count, state.query_seconds = True, 0, 0.0
+        state.measure, state.count, state.query_seconds, state.mutations = True, 0, 0.0, 0
         phases = Counter()
         begin = time.perf_counter()
         last = begin
@@ -358,6 +359,9 @@ def _measure(db, scope, count, workers, barrier=None):
         mark("open")
         log.append("turn/start", {"turn": 1})
         log.flush()
+        for step in range(1, flushes - 1):
+            log.append("request/context", {"turn": 1, "step": step, "model": "mock"})
+            log.flush()
         mark("log")
         if os.getenv("BOX_CLOUD_BENCH_BATCH") == "1":
             db.emit_many(batch, [("text", {"delta": "x" * 100}) for _ in range(5)])
@@ -377,6 +381,7 @@ def _measure(db, scope, count, workers, barrier=None):
         phases["total"] = (last - begin) * 1000
         phases["sql_ms"] = state.query_seconds * 1000
         phases["queries"] = state.count
+        phases["mutations"] = state.mutations
         return phases
 
     with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(max_workers=workers) as pool:
@@ -389,12 +394,31 @@ def _measure(db, scope, count, workers, barrier=None):
         return rows, started, time.perf_counter(), time.process_time() - cpu
 
 
-def _measure_replica(dsn, scope, count, workers, barrier):
-    db = Database(dsn, pool_size=int(os.getenv("BOX_CLOUD_BENCH_POOL", "3")))
+def test_high_sequence_output_precedes_new_conversations(infrastructure, scope):
+    db, _ = infrastructure
+    db.accept(scope, [("1", message(scope, 1))])
+    batch = db.start(db.claim("old", 30), 8)
+    db.emit_many(batch, [("text", {"delta": "progress"}) for _ in range(70)])
+    db.mark_sent(db.unsent(69))
+    for i in range(4):
+        new = replace(scope, session_id=f"new-{i}")
+        db.accept(new, [("1", message(new, i))])
+        peer = db.start(db.claim("next", 30), 8)
+        db.emit(peer, "text", {"delta": "new"})
+    assert [row["sequence"] for row in db.unsent(5)] == [70, 1, 1, 1, 1]
+
+
+def _measure_replica(dsn, scope, count, workers, barrier, mongo_db=None, flushes=2):
+    from box_agent.cloud.mongo_log import MongoLog
+
+    backend = MongoLog(os.environ["BOX_CLOUD_TEST_MONGO_URI"], mongo_db) if mongo_db else None
+    db = Database(dsn, pool_size=int(os.getenv("BOX_CLOUD_BENCH_POOL", "3")), mongo=backend)
     try:
-        return _measure(db, scope, count, workers, barrier)
+        return _measure(db, scope, count, workers, barrier, flushes=flushes)
     finally:
         db.close()
+        if backend:
+            backend.close()
 
 
 @pytest.mark.skipif(not os.getenv("BOX_CLOUD_BENCH"), reason="set BOX_CLOUD_BENCH to measure transactional path")

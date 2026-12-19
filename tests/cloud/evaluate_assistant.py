@@ -351,7 +351,7 @@ def experiment(args):
         probe = port()
         env = dict(os.environ, BOX_CLOUD_PORT=str(probe), BOX_CLOUD_BIND="127.0.0.1",
                    BOX_CLOUD_PREFIX="lab", BOX_CLOUD_SHARDS="1", BOX_CLOUD_DRAIN_SECONDS="3",
-                   BOX_CLOUD_DATABASE_URL=pg.get_uri(), BOX_CLOUD_REDIS_URL=redis_url,
+                   BOX_CLOUD_DATABASE_URL=pg.get_uri(), BOX_CLOUD_REDIS_URL=redis_url, BOX_CLOUD_LOG_BACKEND="sql",
                    BOX_CLOUD_BACKEND_URL=origin, BOX_CLOUD_SERVICE_TOKEN=token, BOX_CLOUD_MODEL_URL=model_url,
                    BOX_CLOUD_MODEL=args.model or "fixture", BOX_CLOUD_MODEL_KEY="synthetic",
                    BOX_CLOUD_MODEL_AUTH="2c" if args.test_profile else "key",

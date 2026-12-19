@@ -4,10 +4,54 @@ import httpx
 import pytest
 
 from box_agent.cloud.backend import BackendError
-from box_agent.cloud.context import AssistantContextBuilder
+from box_agent.cloud.context import AssistantContextBuilder, ContextClient, RunContext
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.profile import assistant_tools
+from box_agent.llm import llm_wrapper
 from tests.cloud.fake_backend import FakeBackend
+
+
+@pytest.mark.asyncio
+async def test_local_token_budget_reuses_exact_text_only_until_provider_request(monkeypatch):
+    calls = []
+    original = llm_wrapper.estimate_text_tokens
+
+    def counted(text):
+        calls.append(len(text))
+        return original(text)
+
+    async def stop():
+        return True
+
+    monkeypatch.setattr(llm_wrapper, "estimate_text_tokens", counted)
+    client = object.__new__(llm_wrapper.LLMClient)
+    first = ContextClient(client, RunContext(), refresh=stop)
+    other = ContextClient(client, RunContext())
+    text = "说明🙂" * 120
+    for value in (text, text, text + "a", text):
+        assert first.estimate_text_tokens(value) == original(value)
+    assert calls == [360, 361]
+    assert other.estimate_text_tokens(text) == original(text)
+    with pytest.raises(BackendError, match="run_cancelled"):
+        await anext(first.generate_stream(messages=[]))
+    assert first.estimate_text_tokens(text) == original(text)
+    assert calls == [360, 361, 360, 360]
+    for _ in range(2):
+        first.estimate_text_tokens("a" * 65537)
+    assert calls[-2:] == [65537, 65537]
+
+
+def test_custom_counter_retains_its_per_call_behavior():
+    class Custom:
+        calls = 0
+
+        def estimate_text_tokens(self, text):
+            self.calls += 1
+            return self.calls
+
+    wrapped = ContextClient(Custom(), RunContext())
+    assert [wrapped.estimate_text_tokens("x" * 500) for _ in range(2)] == [1, 2]
+    assert not hasattr(ContextClient(object(), RunContext()), "estimate_text_tokens")
 
 
 def api_with(db, replies, calls):

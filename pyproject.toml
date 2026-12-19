@@ -55,6 +55,7 @@ Changelog = "https://github.com/Raccoon-Office/Box-Agent/releases"
 
 [project.optional-dependencies]
 cloud = [
+    "pymongo>=4.10,<5",
     "redis>=5.0,<8",
     "psycopg[binary,pool]>=3.2,<4",
 ]

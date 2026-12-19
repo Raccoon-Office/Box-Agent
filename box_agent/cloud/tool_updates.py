@@ -20,6 +20,8 @@ def tool_update(event: ToolCallStart | ToolCallResult, executor: SessionExecutor
     if name in TOOLS and raw.get("status") == "waiting":
         # Publish only at durable turn/end, in the same transaction as the answer binding.
         return None
+    if name == "artifact_get":
+        payload["receipt"] = {k: raw[k] for k in ("name", "action", "reference", "expiresAt")}
     if name in ("session_start", "session_send") and executor.devices:
         snapshot = executor.devices.state_for_target(raw)
         if snapshot:
@@ -27,7 +29,8 @@ def tool_update(event: ToolCallStart | ToolCallResult, executor: SessionExecutor
             payload["receipt"]["status"] = "accepted"
             payload["deviceState"] = device_state(executor.batch.lease.scope.session_id, snapshot, False,
                                                   executor.devices.log.current_revision())
-    if name in ("create_scheduled_task", "schedule_update", "schedule_cancel") and raw.get("draftId"):
+    if name in ("create_scheduled_task", "schedule_update", "schedule_cancel",
+                "schedule_pause", "schedule_resume") and raw.get("draftId"):
         receipt = {"draftId": raw["draftId"]}
         if isinstance(raw.get("draft"), dict):
             receipt["kind"] = "officev3_schedule_draft"

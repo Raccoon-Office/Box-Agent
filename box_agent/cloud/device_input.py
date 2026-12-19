@@ -62,6 +62,7 @@ def question_for_event(tx: Tx, batch: Batch) -> tuple[Json, str] | None:
     child = json.loads(row["body"])
     request = child["progress"].get("inputRequest")
     if (child["status"] != "waiting_input" or turn_identity(child) != turn_identity(data)
+            or child["progress"].get("_inputRespond") is not True
             or not request or request != data.get("inputRequest") or "rawOutput" not in request):
         return None
     principal = dispatch_payer(tx, batch)

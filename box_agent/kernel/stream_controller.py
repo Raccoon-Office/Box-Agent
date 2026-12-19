@@ -6,6 +6,7 @@ import asyncio
 import math
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from time import perf_counter
 
 from ..schema import StreamEvent
@@ -71,6 +72,42 @@ def resolve_provider_stale_seconds(
     return default_stale_seconds
 
 
+class _ReadClock:
+    """Measure provider silence independently of local consumer backpressure."""
+
+    def __init__(self) -> None:
+        self.started = perf_counter()
+        self.paused_at: float | None = None
+
+    def elapsed(self) -> float:
+        return (perf_counter() if self.paused_at is None else self.paused_at) - self.started
+
+    def read(self, iterator: AsyncIterator[StreamEvent]) -> asyncio.Task[StreamEvent]:
+        # Only the outstanding read inherits this clock, never the consumer.
+        token = _read_clock.set(self)
+        try:
+            return asyncio.create_task(iterator.__anext__())
+        finally:
+            _read_clock.reset(token)
+
+
+_read_clock: ContextVar[_ReadClock | None] = ContextVar("provider_read_clock", default=None)
+
+
+async def wait_for_stream_capacity(ready: asyncio.Event) -> None:
+    """Exclude an adapter's local wait from staleness, keeping cancellation live."""
+    clock = _read_clock.get()
+    if clock is None:
+        await ready.wait()
+        return
+    paused = clock.paused_at = perf_counter()
+    try:
+        await ready.wait()
+    finally:
+        clock.started += perf_counter() - paused
+        clock.paused_at = None
+
+
 async def stream_with_activity(
     stream: AsyncIterator[StreamEvent],
     *,
@@ -84,23 +121,24 @@ async def stream_with_activity(
     iterator = stream.__aiter__()
     next_chunk: asyncio.Task[StreamEvent] | None = None
     cancel_wait: asyncio.Future[None] | None = None
-    last_provider_chunk = perf_counter()
     try:
         if wait_cancelled is not None:
             cancel_wait = asyncio.ensure_future(wait_cancelled())
-        next_chunk = asyncio.create_task(iterator.__anext__())
+        clock = _ReadClock()
+        next_chunk = clock.read(iterator)
         while True:
+            # A read parked just before its deadline must not busy-poll.
+            timeout = stale_seconds if clock.paused_at is not None else max(0.0, stale_seconds - clock.elapsed())
             await asyncio.wait(
                 {next_chunk} if cancel_wait is None else {next_chunk, cancel_wait},
-                timeout=min(activity_interval_seconds,
-                            max(0.0, stale_seconds - (perf_counter() - last_provider_chunk))),
+                timeout=min(activity_interval_seconds, timeout),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_wait is not None and cancel_wait.done():
                 cancel_wait.result()
                 return
             if not next_chunk.done():
-                stale_seconds_elapsed = perf_counter() - last_provider_chunk
+                stale_seconds_elapsed = clock.elapsed()
                 if stale_seconds_elapsed >= stale_seconds:
                     yield StreamEvent(
                         type="finish",
@@ -125,9 +163,10 @@ async def stream_with_activity(
                 chunk = next_chunk.result()
             except StopAsyncIteration:
                 return
-            last_provider_chunk = perf_counter()
             yield chunk
-            next_chunk = asyncio.create_task(iterator.__anext__())
+            # No provider read was outstanding while the consumer handled this chunk.
+            clock = _ReadClock()
+            next_chunk = clock.read(iterator)
     finally:
         async def drain_provider(read: asyncio.Task | None) -> None:
             try:

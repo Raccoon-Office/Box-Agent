@@ -62,7 +62,8 @@ class CompletionChecks:
 
     @staticmethod
     def _pending_state(tools: Mapping, context: CompletionContext) -> dict | None:
-        if context.session_log is not None:
+        has_event = getattr(context.session_log, "has_event_type", None)
+        if not callable(has_event) or has_event("completion.paused") or has_event("completion.closed"):
             for event in reversed(getattr(context.session_log, "events", ())):
                 if event["type"] == "completion.closed":
                     return None

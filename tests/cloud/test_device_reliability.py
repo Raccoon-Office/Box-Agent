@@ -7,7 +7,7 @@ import pytest
 
 from box_agent.cloud.application import AssistantApplication
 from box_agent.cloud.backend import BackendError
-from box_agent.cloud.database import SessionStore
+from box_agent.cloud.database import LostLease, SessionStore
 from box_agent.cloud.delegation import DelegationStore
 from box_agent.cloud.rpc import RedisACPConnection
 from box_agent.cloud.worker import Worker
@@ -129,8 +129,12 @@ def test_read_without_a_full_committed_response_leaves_child_ready_for_callback(
     assert store.observe(batch, "session.updated", result)
 
 
-async def test_full_tool_response_is_consumed_only_after_the_model_sees_it(db, enqueue):
+@pytest.mark.parametrize("takeover", [False, True])
+async def test_full_tool_response_is_consumed_only_after_the_model_sees_it(db, enqueue, monkeypatch, takeover):
+    calls = []
+
     def serve(op):
+        calls.append(op["method"])
         if op["method"] == "device.list":
             return directory()
         if op["method"] == "session.start":
@@ -148,7 +152,22 @@ async def test_full_tool_response_is_consumed_only_after_the_model_sees_it(db, e
         tool("session_get_turn", deviceName="办公电脑", sessionId="child", turnId="t"), "report ready",
     ]
     try:
+        if takeover:
+            def lose_lease(*args, **kwargs):
+                raise LostLease("after turn/end, before business settlement")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(db, "finish", lose_lease)
+                assert await worker.once()
+            with db.tx() as tx:
+                pending = tx.one("SELECT consumed,read_seq FROM agent_delegations")
+                assert pending["consumed"] == 0 and pending["read_seq"] == 1
+            worker.runtime.cache.evict(all_logs=True)
+            worker = Worker(AssistantApplication(api, host(db, model)))
+            prior_calls = list(calls)
         assert await worker.once()
+        if takeover:
+            assert calls == prior_calls and len(model.requests) == 4
         assert any("report ready" in (m.content or "") for m in model.requests[-1][0] if m.role == "tool")
         with db.tx() as tx:
             row = tx.one("SELECT operation,consumed FROM agent_delegations")

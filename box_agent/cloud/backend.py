@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .contracts import Batch, Json, checked, digest, encode
+from .remote_io import before_retry, tool_io
 
 if TYPE_CHECKING:
     from .database import Database
@@ -55,12 +56,15 @@ class BackendClient:
         ))
         attempts = 2 if method in READS else 1
         for attempt in range(attempts):
+            if attempt:
+                await before_retry(method)
             await asyncio.to_thread(self.db.check, lease)
             try:
-                response = await self.http.post(
-                    "/internal/assistant/v1/operations", content=encode(body).encode(),
-                    headers={"Content-Type": "application/json"},
-                )
+                with tool_io(method):
+                    response = await self.http.post(
+                        "/internal/assistant/v1/operations", content=encode(body).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
                 if response.status_code in (401, 403):
                     raise BackendError("permission_denied")
                 if response.status_code == 409:

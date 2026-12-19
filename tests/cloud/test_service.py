@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import time
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -106,12 +107,21 @@ async def test_worker_process_failover_and_followup(tmp_path, device_status):
     peer = Scope("org", "u", "ws", "peer")
     workers = []
 
+    # Run this same crash test against a real log replica set when supplied.
+    mongo_uri = os.getenv("BOX_CLOUD_TEST_MONGO_URI")
+    log_db = "cloud_service_test_" + uuid4().hex
+
     async def spawn():
         probe = local_port()
-        env = dict(os.environ, BOX_CLOUD_PORT=str(probe), BOX_CLOUD_CONCURRENCY="2", BOX_CLOUD_LEASE_SECONDS="4",
+        concurrency = "4" if device_status == "completed" else "2"
+        env = dict(os.environ, BOX_CLOUD_PORT=str(probe), BOX_CLOUD_CONCURRENCY=concurrency, BOX_CLOUD_LEASE_SECONDS="4",
                    BOX_CLOUD_SHARDS="1", BOX_CLOUD_DATABASE_URL=pg.get_uri(), BOX_CLOUD_REDIS_URL=url,
                    BOX_CLOUD_BACKEND_URL=base, BOX_CLOUD_SERVICE_TOKEN="test", BOX_CLOUD_MODEL_URL=base + "/v1",
                    BOX_CLOUD_MODEL="mock", BOX_CLOUD_MODEL_KEY="local-test", BOX_CLOUD_DRAIN_SECONDS="3")
+        env["BOX_CLOUD_LOG_BACKEND"] = "mongo" if mongo_uri else "sql"
+        env["BOX_CLOUD_OUTPUT_ACK"] = "on"
+        if mongo_uri:
+            env.update(BOX_CLOUD_MONGO_URI=mongo_uri, BOX_CLOUD_MONGO_DATABASE=log_db)
         process = await asyncio.create_subprocess_exec(sys.executable, "-m", "box_agent.cloud",
                                                        env=env, stdout=asyncio.subprocess.PIPE)
         workers.append(process)
@@ -144,6 +154,10 @@ async def test_worker_process_failover_and_followup(tmp_path, device_status):
                 for cursor, row in rows:
                     assert set(row) == {"route", "packet"}
                     route, packet = json.loads(row["route"]), json.loads(row["packet"])
+                    if "sequence" in route:
+                        assert await transport.confirm_output(route)
+                    else:
+                        assert packet["method"] == "session/update" and "id" not in packet
                     if route["scope"] == peer.wire():
                         # The same process must finish another conversation even
                         # while our first tool is waiting for a reverse RPC.
@@ -157,6 +171,8 @@ async def test_worker_process_failover_and_followup(tmp_path, device_status):
                         assert route["runId"] and route["ownerEpoch"] > 0 and route["deadlineAtMs"] > 0
                         reverse_id = packet["id"]
                         params = packet["params"]
+                        assert await transport.check_authority(scope, route["runId"], route["ownerEpoch"],
+                                                               params["operationId"])
                         assert params["operation"] == "list" and params["version"] == 1
                         assert params["sessionId"] == scope.session_id and params["operationId"] and "args" in params
                         await send("peer", "a different session", peer)
@@ -206,3 +222,8 @@ async def test_worker_process_failover_and_followup(tmp_path, device_status):
         db.close()
         server.shutdown()
         pg.cleanup()
+        if mongo_uri:
+            from pymongo import MongoClient
+
+            with MongoClient(mongo_uri, timeoutMS=5000) as cleanup:
+                cleanup.drop_database(log_db)

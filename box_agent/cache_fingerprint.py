@@ -36,16 +36,19 @@ def _json_safe(value: Any) -> Any:
 def stable_json(value: Any) -> str:
     """Return deterministic JSON for hashing request metadata."""
 
-    return json.dumps(
-        _json_safe(value),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    return _normalized_json(_json_safe(value))
+
+
+def _normalized_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _normalized_hash(value: Any) -> str:
+    return "sha256:" + hashlib.sha256(_normalized_json(value).encode("utf-8")).hexdigest()
 
 
 def sha256_fingerprint(value: Any) -> str:
-    return "sha256:" + hashlib.sha256(stable_json(value).encode("utf-8")).hexdigest()
+    return _normalized_hash(_json_safe(value))
 
 
 def _strings(value: Any) -> list[str]:
@@ -117,11 +120,12 @@ def build_cache_fingerprint(
         "system_prompt_hash": sha256_fingerprint(system_messages),
         "system_prompt_chars": system_chars,
         "system_message_count": len(system_messages),
-        "tool_schema_hash": sha256_fingerprint(tool_schemas),
+        # _tool_schema already normalizes nested definitions, including MCP tools.
+        "tool_schema_hash": _normalized_hash(tool_schemas),
         "tool_names_hash": sha256_fingerprint(tool_names),
         "tool_count": len(tool_names),
         "tool_names": tool_names,
-        "mcp_tool_schema_hash": sha256_fingerprint(mcp_tool_schemas),
+        "mcp_tool_schema_hash": _normalized_hash(mcp_tool_schemas),
         "mcp_tool_names_hash": sha256_fingerprint(mcp_tool_names),
         "mcp_tool_count": len(mcp_tool_names),
         "mcp_tool_names": mcp_tool_names,

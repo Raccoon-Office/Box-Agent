@@ -19,6 +19,7 @@ from box_agent.schema import FunctionCall, ToolCall
 from tests.cloud.conftest import directory
 from tests.cloud.fake_backend import FakeBackend
 from test_acp_relay import packets, route, send
+from test_ask_user import ask, cards
 from test_runtime import Model, discover, host
 
 
@@ -233,6 +234,44 @@ async def test_child_approval_releases_worker_and_applies_only_a_current_offered
         callback(db, scope, 12, start, 3 if choice != "stale" else 4, "succeeded")
         assert await worker.once()
         assert len(model.requests) == 4
+    finally:
+        worker.runtime.cache.evict(all_logs=True)
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_background_question_reports_only_the_triggering_device_result(db, scope, monkeypatch):
+    api = SupportingServices(db)
+    model = Model()
+    worker = Worker(AssistantApplication(api, host(db, model)))
+    try:
+        start = await delegate(db, scope, worker, model)
+        model.responses = [ask(), "重复汇报"]
+        run = worker.runtime.run
+
+        async def read_other_result(executor):
+            result = await run(executor)
+            # The same run read another result without reporting it.
+            with db.tx() as tx:
+                tx.execute("INSERT INTO agent_delegations(sid,operation,rid,body,version,reader,read_seq,updated) "
+                           "VALUES(?,?,?,?,?,?,?,?)", scope.key, "other", "old", "{}", 2,
+                           executor.batch.run_id, 2, tx.now())
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker.runtime, "run", read_other_result)
+            callback(db, scope, 4, start, 1, "succeeded", summary="ready")
+            assert await worker.once()
+        [question] = [card for card in cards(db) if card.get("status") == "waiting"]
+        assert len(model.requests) == 4
+        callback(db, scope, 5, start, 1, "succeeded")
+        assert await worker.once()
+        assert len(model.requests) == 4
+        assert [card for card in cards(db) if card.get("status") == "waiting"] == [question]
+        assert any(p.get("id") == "device/5" and "result" in p for p in packets(db))
+        with db.tx() as tx:
+            rows = tx.execute("SELECT operation,consumed FROM agent_delegations WHERE sid=?", scope.key)
+            assert {r["operation"]: r["consumed"] for r in rows} == {start["params"]["operationId"]: 1, "other": 0}
     finally:
         worker.runtime.cache.evict(all_logs=True)
         await api.close()

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from ..context_input import DefaultContextEngine, ModelInputGuard, PreparedContext
 from ..kernel.context_engine import _budget_content_json, _budget_image_tokens, request_input_tokens
+from ..kernel.context_types import empty_request_callback
 from ..memory import MemoryHistory, SessionMemoryHistory, external_memory_block, is_memory_history_message, project_memory_system
 from ..schema import Message
 from .transport import MemoryProxyError
@@ -134,6 +135,14 @@ class CoreVisibilityGuard(ModelInputGuard):
         visible = tuple(read for read in self._reads.values() if read.model_content in exact)
         if projection.blocked_reason:
             return projection
+        if not visible:
+            # Revocation above still applies. Keep both callbacks callable for
+            # direct hosts without wrapping an empty delivery in a log write.
+            return replace(
+                projection,
+                on_committed=projection.on_committed if projection.on_committed is not None else empty_request_callback,
+                on_response=projection.on_response if projection.on_response is not None else empty_request_callback,
+            )
         committed = False
 
         def on_committed() -> None:

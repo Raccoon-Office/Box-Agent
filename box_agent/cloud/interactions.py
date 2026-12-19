@@ -135,10 +135,12 @@ def claim_answer(tx: Tx, sid: str, event: Json) -> bool:
 
 
 def release_unread_answer(tx: Tx, batch: Batch) -> None:
+    from .input_receipts import input_facts
+
     event = batch.events[0]
     if event["type"] != "user.message" or "decision" not in event["payload"]:
         return
     sid, eid = batch.lease.key, event["eventId"]
-    tx.execute("UPDATE agent_questions SET answer=NULL WHERE sid=? AND request_id=? AND answer=? "
-               "AND NOT EXISTS (SELECT 1 FROM agent_session_events WHERE sid=? AND input_id=?)",
-               sid, event["payload"]["decision"]["request_id"], eid, sid, eid)
+    if input_facts(tx, sid, eid) is None:
+        tx.execute("UPDATE agent_questions SET answer=NULL WHERE sid=? AND request_id=? AND answer=?",
+                   sid, event["payload"]["decision"]["request_id"], eid)
