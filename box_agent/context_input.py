@@ -16,6 +16,7 @@ from typing import Any, Callable
 from .kernel.context_engine import (
     ContextTokenCalibration,
     context_text_counter,
+    project_completed_tools,
     request_input_tokens, skill_reference_budget_chars,
 )
 from .kernel.context_types import ContextCompactionState, InitialContextTransition, project_ordered_history
@@ -151,14 +152,34 @@ class DefaultContextEngine:
         self._pending_followup_blocks: list[dict[str, Any]] = []
         self._input_adoptions: set[str] = set()
         self._input_settled: set[str] = set()
+        self._completed_results: set[int] = set()
         self._session_store = None
 
     def configure_run(self, *, skill_engine: Any = None, session_store: Any = None) -> None:
         self._session_store = session_store
         self._input_adoptions = set()
         self._input_settled = set()
+        self._completed_results = set()
+        pending: set[int] = set()
+        open_turn = None
         for event in getattr(session_store, "events", ()):
-            if event["type"] == "input/adopted":
+            data = event.get("data", {})
+            if event["type"] == "turn/start":
+                open_turn = data.get("turn")
+                pending.clear()
+            elif event["type"] == "tool/result":
+                result = data.get("result") or {}
+                if (open_turn is not None and data.get("turn") == open_turn
+                        and isinstance(result, dict) and result.get("success") is True and not result.get("error")
+                        and not result.get("server_name") and not data.get("error")):
+                    pending.add(event["seq"])
+            elif event["type"] == "turn/end":
+                reason = data.get("reason")
+                if data.get("turn") == open_turn and isinstance(reason, dict) and reason.get("kind") == "completed":
+                    self._completed_results.update(pending)
+                pending.clear()
+                open_turn = None
+            elif event["type"] == "input/adopted":
                 self._input_adoptions.add(event["data"]["id"])
             elif event["type"] == "assistant/message" and not event["data"].get("surfaceDerived"):
                 self._input_settled.update(self._input_adoptions)
@@ -548,6 +569,10 @@ class DefaultContextEngine:
                 tail=request_tail,
                 reserve_tokens=self._transient_reserve_tokens,
                 **({"memory_update": memory_updates[0]} if memory_updates else {}),
+            )
+        if "read_file" in prepared_tools.targets or "query_jsonl" in prepared_tools.targets:
+            context_messages = project_completed_tools(
+                context_messages, self._completed_results, getattr(self._session_store, "path", None),
             )
         if memory_updates:
             update = memory_updates[0]

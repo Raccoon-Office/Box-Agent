@@ -1972,6 +1972,9 @@ async def _run_agent_loop_impl(
                     and session_log is not None and session_turn is not None):
                 await run_session_write(session_log, checkpoint_messages, step + 1)
 
+            # A historical preview cannot back a later exact read receipt.
+            if resource_ledger is not None and resource_ledger.source_ids:
+                resource_ledger.reconcile(provider_request_messages)
             acknowledge_search = getattr(tool_exposure_manager, "acknowledge_search_results", None)
             if acknowledge_search is not None:
                 acknowledge_search(provider_request_messages)
