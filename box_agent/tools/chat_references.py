@@ -17,6 +17,7 @@ import hashlib
 from heapq import merge
 from html import unescape as _html_unescape
 from html.parser import HTMLParser
+import glob
 import json
 import logging
 import os
@@ -677,13 +678,16 @@ def _paths_are_stable(inspection) -> bool:
     return True
 
 
-def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) -> str | None:
-    """Rewrite a target rooted at the session scratch directory to its real path.
+def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) -> list[str] | None:
+    """Rewrite a target rooted at the session scratch directory to real paths.
 
     Only the runtime-provided scratch path is used, and only when this command
     never rebinds it. A variable qualifies when its one binding is an
-    unconditional leading ``NAME=$BOX_AGENT_SCRATCH_DIR[/suffix]``. Pid/random
-    tokens become ``*`` so every existing match is checked. The rewritten path
+    unconditional leading ``NAME=$BOX_AGENT_SCRATCH_DIR[/suffix]``. The scratch
+    root is always a literal path (it may contain ``[``/``*``); only the tail
+    below it is a pattern. Both readings of the tail are returned: the literal
+    path and every existing entry it matches as a glob (pid/random tokens match
+    anything), so quoting lost by the parser cannot hide a target. Each path then
     goes through the normal per-path check, which resolves symlinks and keeps
     the operation; anything that cannot be proven returns ``None``.
     """
@@ -701,8 +705,13 @@ def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) 
         if _variable_provenance(command, name) != "scratch" or len(suffixes) != 1:
             return None
         suffix = next(iter(suffixes))
-    resolved = scratch_dir.rstrip("/\\") + suffix + target[leading.end():]
-    return _OPAQUE_SHELL_TOKEN_RE.sub("*", resolved)
+    root = scratch_dir.rstrip("/\\")
+    tail = suffix + target[leading.end():]
+    pattern = _OPAQUE_SHELL_TOKEN_RE.sub("*", tail)
+    paths = [root + tail]
+    if pattern != tail or glob.has_magic(pattern):
+        paths.extend(glob.glob(glob.escape(root) + pattern))
+    return paths
 
 
 def mutations(
@@ -760,7 +769,10 @@ def mutations(
         for target, operation in targets:
             # A target under the session scratch directory is rewritten to its real
             # path and then checked like any other path; nothing is exempted.
-            target = _resolve_scratch_target(target, command, scratch_dir) or target
+            resolved = _resolve_scratch_target(target, command, scratch_dir)
+            if resolved is not None:
+                result.extend(Mutation(Path(path).absolute(), operation) for path in resolved)
+                continue
             if any(char in target for char in "$`{}"):
                 result.append(Mutation(root, "unresolved"))
                 continue
