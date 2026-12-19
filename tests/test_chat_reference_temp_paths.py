@@ -136,3 +136,19 @@ def test_scratch_resolution_needs_a_command_that_cannot_retarget_paths(command, 
     from box_agent.tools.chat_references import _paths_are_stable
     from box_agent.tools.shell_inspection import inspect_shell_command
     assert _paths_are_stable(inspect_shell_command(command)) is stable
+
+
+@pytest.mark.parametrize("workspace_name", ["ws[1]", "ws*", "ws?"])
+def test_glob_characters_in_the_workspace_path_do_not_hide_targets(tmp_path, workspace_name):
+    """The scratch root is literal; only the tail is a pattern."""
+    workspace = tmp_path / workspace_name
+    workspace.mkdir()
+    guard, env, scratch = _setup(workspace, ".box-agent-scratch/session/todo-test-1/report.html")
+    (scratch / "todo-test-1" / "tmp.py").write_text("x")
+    (scratch / "other.tmp").write_text("x")
+    for command in ('T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; rm -rf "$T"', 'rm -rf "$BOX_AGENT_SCRATCH_DIR"/todo-*'):
+        denied, _ = guard.check("bash", {"command": command}, environment=env)
+        assert denied is not None and "report.html" in denied.error, command
+    for command in ('rm "$BOX_AGENT_SCRATCH_DIR/todo-test-1/tmp.py"', 'rm -f "$BOX_AGENT_SCRATCH_DIR"/*.tmp'):
+        allowed, _ = guard.check("bash", {"command": command}, environment=env)
+        assert allowed is None, (command, allowed.error)
