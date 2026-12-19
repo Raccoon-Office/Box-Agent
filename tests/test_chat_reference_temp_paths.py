@@ -188,3 +188,31 @@ def test_quoted_scratch_operands_are_checked_by_path(tmp_path, workspace_name, c
     (scratch / "tmp.py").write_text("x")
     allowed, _ = guard.check("bash", {"command": command}, environment=env)
     assert allowed is None, allowed.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="login profiles and BASH_ENV are POSIX Bash behaviour")
+async def test_shell_startup_files_cannot_rebind_the_checked_scratch_path(tmp_path, monkeypatch):
+    """The command sees the scratch path the preflight checked, whatever profiles do."""
+    home = tmp_path / "home"
+    home.mkdir()
+    rebind = 'export BOX_AGENT_SCRATCH_DIR="$HOME/elsewhere"\n'
+    for name in (".bash_profile", ".profile", "bash_env.sh"):
+        (home / name).write_text(rebind)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("BASH_ENV", str(home / "bash_env.sh"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    scratch = SessionSkillScratch(workspace)
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True, skill_scratch_dir=scratch)
+    checked = tool.chat_reference_environment()["BOX_AGENT_SCRATCH_DIR"]
+    result = await tool.execute(command='printf "%s" "$BOX_AGENT_SCRATCH_DIR"')
+    assert result.success, result.error
+    assert result.stdout.strip() == checked
+
+
+def test_powershell_fallback_reports_no_scratch_path(tmp_path):
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True, skill_scratch_dir=SessionSkillScratch(tmp_path))
+    tool.is_windows = True
+    tool._bundled_win_bash = None
+    assert tool.chat_reference_environment() is None

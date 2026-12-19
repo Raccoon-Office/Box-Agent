@@ -1255,23 +1255,49 @@ class BashTool(Tool):
     def _has_safety_approval(self, command: str, risk: str) -> bool:
         return _safety_approval_key(command, risk) in self._approved_safety_commands
 
+    def _scratch_path_value(self) -> str | None:
+        if self._skill_scratch_dir is None:
+            return None
+        return os.path.abspath(str(self._skill_scratch_dir.path))
+
+    def _runs_bash(self) -> bool:
+        return not self.is_windows or self._bundled_win_bash is not None
+
     def chat_reference_environment(self) -> dict[str, str] | None:
         """The session scratch path the command will see, for chat-reference checks.
 
         Only a scratch directory this session owns is reported; an ambient
-        BOX_AGENT_SCRATCH_DIR from the parent environment is never trusted.
+        BOX_AGENT_SCRATCH_DIR from the parent environment is never trusted. It is
+        reported only for Bash, where ``_pin_scratch_binding`` re-exports the
+        same value after login profiles and BASH_ENV have run; PowerShell does
+        not read ``$BOX_AGENT_SCRATCH_DIR`` as this variable, so nothing is
+        reported there and scratch targets stay conservative.
         """
-        if self._skill_scratch_dir is None:
+        value = self._scratch_path_value()
+        if value is None or not self._runs_bash():
             return None
-        return {SKILL_SCRATCH_ENV: os.path.abspath(str(self._skill_scratch_dir.path))}
+        return {SKILL_SCRATCH_ENV: value}
+
+    def _pin_scratch_binding(self, command: str) -> str:
+        """Re-export the checked scratch path as the command's first statement.
+
+        Login profiles (``bash -l``) and BASH_ENV run before ``-c`` and could
+        rebind the variable; this keeps execution on the path the chat-reference
+        preflight used.
+        """
+        value = self._scratch_path_value()
+        if value is None:
+            return command
+        return f"{SKILL_SCRATCH_ENV}={shlex.quote(value)}; export {SKILL_SCRATCH_ENV}\n{command}"
 
     def _command_environment(self) -> dict[str, str] | None:
         """Use the same session scratch path for preflight and process creation."""
-        if self._skill_scratch_dir is None:
+        value = self._scratch_path_value()
+        if value is None:
             return self._subprocess_env
         return {
             **(os.environ if self._subprocess_env is None else self._subprocess_env),
-            SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
+            SKILL_SCRATCH_ENV: value,
         }
 
     async def _create_subprocess(
@@ -1331,7 +1357,7 @@ class BashTool(Tool):
                     redact_diagnostic_text(command)[:500], self.workspace_dir, merge_stderr,
                     redact_diagnostic_text(spawn_env.get("PATH", ""))[:200],
                 )
-                guarded_command = f"set -o pipefail\n{command}"
+                guarded_command = f"set -o pipefail\n{self._pin_scratch_binding(command)}"
                 # MSYS can parse an apostrophe in argv[0] as a quote and
                 # swallow -c. Keep the real executable separate from argv.
                 return await create_owned_windows_subprocess(
@@ -1362,6 +1388,7 @@ class BashTool(Tool):
             if self._use_login_shell:
                 args.append("-l")
                 command = self._restore_skill_path_after_login(command)
+            command = self._pin_scratch_binding(command)
             if Path(self._login_shell).name.lower() in _PIPEFAIL_SHELLS:
                 command = f"set -o pipefail\n{command}"
             args.extend(["-c", command])
