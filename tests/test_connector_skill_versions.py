@@ -28,6 +28,7 @@ async def test_connector_name_reads_current_revision_when_a_regular_skill_shares
     rows = (await listing.invoke({"query": "meeting-guide"})).raw_output["skills"]
     personal, package = [row["skill_name"] for row in rows]
     assert (personal, package) == ("meeting-guide", "connector:tencent-meeting:meeting-guide")
+    assert loader.list_skills() == [personal, package]
     assert "PACKAGE_V1" in (await reader.invoke({"skill_name": package})).content
     receipt.write_text(json.dumps({"connectorId": "tencent-meeting", "entries": [
         {"scope": "connector", "directory": folder, "revision": revision}

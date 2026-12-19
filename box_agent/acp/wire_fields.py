@@ -36,7 +36,7 @@ _FIELDS = {
         "raccoon_thinking_level deep_think execution_profile host_client_info host_capabilities "
         "permission_mode filesystem_policy officev3_permissions_override artifact_mode workspace_layout "
         "env_context session_continuation history_edit input_context selection_context database_context "
-        "change_checkpoint selected_skill_names selected_connector_ids connector_discovery "
+        "change_checkpoint selected_skill_names selected_connector_ids connector_discovery self_evolve "
         "connector_statuses connector_status_unavailable connector_continuation component_continuation "
         "user_decision billing_resume memory_preload_receipt browser_host_binding goal_objective "
         "ui_language session_title image_attachment_paths plan_approval plan_approval_decision "
@@ -44,6 +44,7 @@ _FIELDS = {
         "incomplete_source_run_id writing_skill change_tracking source_client_platform idle_session_resume "
         "force_plan_start require_plan_approval follow_up_suggestions auto_approve_plan skip_plan_approval"
     ),
+    "request.selfEvolve": "use_experience",
     "request.hostClientInfo": "os_version device_id",
     "request.hostCapabilities": (
         "skillhub_install skillhub_search connector_discovery connector_recommendation connector_search "
@@ -80,12 +81,14 @@ _FIELDS = {
     "request.memory": "tenant_id user_id",
     "response": (
         "history_revision_id expert_package_download raccoon_thinking connector_discovery session_replay "
-        "history_import history_import_control desktop_memory expert_context"
+        "history_import history_import_control desktop_memory expert_context self_evolve"
     ),
     "response.raccoonThinking": "protocol_version",
     "response.historyImportControl": "protocol_version",
     "response.historyImport": "protocol_version",
     "response.sessionReplay": "protocol_version",
+    "response.selfEvolve": "protocol_version",
+    "response.selfEvolve.defaults": "use_experience",
     "response.desktopMemory": "protocol_version attempt_log_v1",
     "response.capabilities": (
         "session_continuation_versions history_revision_versions managed_mcp_config_versions "

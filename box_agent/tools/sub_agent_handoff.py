@@ -82,7 +82,7 @@ class SubAgentHandoff:
             if isinstance(summary, str) and any(item["id"] == item_id for item in self.work_items):
                 self.completed.setdefault(item_id, summary)
             return
-        if event.tool_name in {"write_file", "append_file", "edit_file"} and event.raw_output.get("file_changes_version") == 2:
+        if event.tool_name in {"write_file", "append_file", "edit_file", "apply_patch"} and event.raw_output.get("file_changes_version") == 2:
             changes = event.raw_output.get("file_changes")
             if not isinstance(changes, list):
                 return

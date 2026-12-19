@@ -1,0 +1,49 @@
+name: Skill self-evolve platform compatibility
+
+# tests.yml covers Linux. File locks and path lengths differ on Windows and macOS.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'box_agent/plugins/self_evolve/**'
+      - 'tests/test_self_evolve_*.py'
+      - '.github/workflows/self-evolve-platform.yml'
+  pull_request:
+    paths:
+      - 'box_agent/plugins/self_evolve/**'
+      - 'box_agent/memory.py'
+      - 'box_agent/session_log.py'
+      - 'box_agent/skill_state.py'
+      - 'box_agent/tools/skill_loader.py'
+      - 'box_agent/tools/skill_tool.py'
+      - 'tests/test_self_evolve_*.py'
+      - '.github/workflows/self-evolve-platform.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  self-evolve:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev --python 3.12
+
+      - name: Test Skill self-evolve on native operating system
+        shell: bash
+        run: uv run --no-sync pytest tests/test_self_evolve_*.py -n 4 --dist loadfile -q --tb=short

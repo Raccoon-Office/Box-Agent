@@ -970,7 +970,8 @@ async def test_search_files_emits_heartbeat_and_stops_worker_on_cancel(tmp_path,
     )
 
     await asyncio.sleep(0.03)
-    assert not queue.empty()
+    heartbeat = await asyncio.wait_for(queue.get(), timeout=1)
+    assert heartbeat.activity == {"code": "searchScanning", "name": str(tmp_path)}
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1401,6 +1402,165 @@ async def test_edit_tool():
         print("✅ EditTool test passed")
     finally:
         Path(temp_path).unlink()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"replace_all": False}])
+async def test_edit_ambiguous_match_requires_context_without_writing(tmp_path, options):
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"header: old\r\nfooter: old\r\n")
+    tool = EditTool(str(tmp_path))
+    args = dict(path=path.name, old_str="old", new_str="new")
+    result = await tool.invoke({**args, **options})
+    assert not result.success
+    assert "2 non-overlapping matches" in result.error
+    assert "surrounding text" in result.error and "replace_all=true" in result.error
+    assert path.read_bytes() == b"header: old\r\nfooter: old\r\n"
+    retry = await tool.invoke(dict(path=path.name, old_str="footer: old", new_str="footer: new"))
+    assert retry.success and retry.raw_output["replacements"] == 1
+    assert path.read_bytes() == b"header: old\r\nfooter: new\r\n"
+
+
+@pytest.mark.asyncio
+async def test_edit_replace_all_is_explicit_and_reports_actual_bytes(tmp_path):
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"one\r\nold\r\ntwo\nold\r\n")
+    tool = EditTool(str(tmp_path))
+    assert tool.parameters["properties"]["replace_all"]["default"] is False
+    assert "replace_all" not in tool.parameters["required"]
+    args = dict(path=path.name, old_str="old\n", new_str="new\n")
+    assert not (await tool.invoke({**args, "replace_all": "false"})).success
+    result = await tool.invoke({**args, "replace_all": True})
+    assert result.success and "Replacements: 2" in result.content
+    assert result.raw_output["replacements"] == 2
+    assert result.raw_output["remaining_matches"] == 0
+    assert result.raw_output["write_verified"] is True
+    assert "remaining_matches=0" in result.content and "write_verified=true" in result.content
+    assert path.read_bytes() == b"one\r\nnew\r\ntwo\nnew\r\n"
+    assert result.raw_output["file_changes"][0]["after_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source, old, new, expected, remaining", [
+    ("a a", "a", "aa", "aa aa", 4),
+    ("aab", "ab", "b", "ab", 1),
+    ("old\r\nold\r\n", "old\n", "new\nold\n", "new\r\nold\r\nnew\r\nold\r\n", 2),
+])
+async def test_edit_receipt_counts_matches_in_verified_output(tmp_path, source, old, new, expected, remaining):
+    path = tmp_path / "page.txt"
+    path.write_bytes(source.encode())
+    result = await EditTool(str(tmp_path)).invoke(
+        dict(path=path.name, old_str=old, new_str=new, replace_all=True)
+    )
+    assert result.success and result.raw_output["write_verified"] is True
+    assert result.raw_output["remaining_matches"] == remaining
+    assert f"remaining_matches={remaining}" in result.content
+    assert path.read_bytes() == expected.encode()
+
+
+@pytest.mark.asyncio
+async def test_edit_receipt_does_not_verify_a_concurrent_overwrite(tmp_path, monkeypatch):
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"old")
+    write = Path.write_bytes
+
+    def overwrite(target, data):
+        size = write(target, data)
+        if target == path:
+            write(target, b"user change")
+        return size
+
+    monkeypatch.setattr(Path, "write_bytes", overwrite)
+    result = await EditTool(str(tmp_path)).invoke(dict(path=path.name, old_str="old", new_str="new"))
+    assert result.raw_output["write_verified"] is False
+    assert result.raw_output["remaining_matches"] is None
+    assert "file_changes" not in result.raw_output
+    assert "write_verified=false" in result.content and "Read the file" in result.content
+    assert path.read_bytes() == b"user change"
+
+
+@pytest.mark.asyncio
+async def test_unchanged_edit_reports_zero_replacements_without_a_verified_write(tmp_path):
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"old old")
+    result = await EditTool(str(tmp_path)).invoke(
+        dict(path=path.name, old_str="old", new_str="old", replace_all=True)
+    )
+    assert result.success
+    assert result.raw_output == {"replacements": 0, "remaining_matches": 2, "write_verified": False}
+    assert "No write" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old, all_matches, hint", [
+    ("", False, "/old_str: must contain at least 1"), ("", True, "/old_str: must contain at least 1"),
+    ("missing", True, "read_file"), ("aa", False, "overlapping"),
+])
+async def test_edit_invalid_match_preserves_file(tmp_path, old, all_matches, hint):
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"aaa")
+    result = await EditTool(str(tmp_path)).invoke(
+        dict(path=path.name, old_str=old, new_str="x", replace_all=all_matches)
+    )
+    assert not result.success and hint in result.error
+    assert path.read_bytes() == b"aaa"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_args", [{}, {"byte_offset": 0}])
+@pytest.mark.parametrize("tool_name", ["edit_file", "apply_patch"])
+async def test_workspace_edits_preserve_unrelated_changes_since_read(tmp_path, read_args, tool_name):
+    tools = []
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(enable_bash=False, enable_skills=False, enable_mcp=False),
+    )
+    add_workspace_tools(tools, config, tmp_path, allow_full_access=False, output=lambda *_: None)
+    reader = next(tool for tool in tools if tool.name == "read_file")
+    editor = next(tool for tool in tools if tool.name == tool_name)
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"old\nname\n")
+    assert (await reader.invoke(dict(path=path.name, **read_args))).success
+    path.write_bytes(b"old\nuser\n")
+    if tool_name == "edit_file":
+        args = dict(path=path.name, old_str="old", new_str="new")
+    else:
+        args = {"patch": "*** Begin Patch\n*** Update File: page.txt\n@@\n-old\n+new\n*** End Patch"}
+    result = await editor.invoke(args)
+    assert result.success and result.raw_output["write_verified"] is True
+    assert path.read_bytes() == b"new\nuser\n"
+
+
+@pytest.mark.asyncio
+async def test_edit_requires_replace_all_when_another_match_appears_after_read(tmp_path):
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"old\n")
+    reader = ReadTool(str(tmp_path))
+    editor = EditTool(str(tmp_path))
+    assert (await reader.invoke({"path": path.name})).success
+    path.write_bytes(b"old\nold\n")
+    args = dict(path=path.name, old_str="old", new_str="new")
+    denied = await editor.invoke(args)
+    assert not denied.success and "replace_all" in denied.error
+    assert path.read_bytes() == b"old\nold\n"
+    result = await editor.invoke(dict(args, replace_all=True))
+    assert result.success and result.raw_output["replacements"] == 2
+    assert path.read_bytes() == b"new\nnew\n"
+
+
+@pytest.mark.asyncio
+async def test_edit_rechecks_target_after_checkpoint(tmp_path, monkeypatch):
+    path = tmp_path / "page.txt"
+    path.write_bytes(b"old")
+
+    async def change_during_capture(target, original):
+        target.write_bytes(b"user change")
+
+    monkeypatch.setattr("box_agent.tools.file_tools.acapture_before_bytes", change_during_capture)
+    result = await EditTool(str(tmp_path)).invoke(dict(path=path.name, old_str="old", new_str="new"))
+    assert not result.success and "File changed" in result.error
+    assert path.read_bytes() == b"user change"
 
 
 @pytest.mark.asyncio

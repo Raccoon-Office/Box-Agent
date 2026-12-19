@@ -2213,7 +2213,10 @@ async def _run_agent_loop_impl(
                         yield MessageInjection(
                             InjectionKind.STREAM_RECOVERY, recovery_text,
                         ).apply(messages)
-                        yield ProgressEvent(step=step + 1, content="模型输出异常重复，正在重新生成（1/1）。")
+                        yield ProgressEvent(
+                            step=step + 1, content="模型输出异常重复，正在重新生成（1/1）。",
+                            activity={"code": "retryRepeatedOutput"},
+                        )
                         elapsed = perf_counter() - step_start
                         total = perf_counter() - run_start
                         if hook_mgr.hooks:
@@ -2325,7 +2328,10 @@ async def _run_agent_loop_impl(
                     yield MessageInjection(
                         InjectionKind.REQUEST_RECOVERY, recovery_text,
                     ).apply(messages)
-                    yield ProgressEvent(step=step + 1, content="本批图片超过请求大小限制，正在调整查看批次。")
+                    yield ProgressEvent(
+                        step=step + 1, content="本批图片超过请求大小限制，正在调整查看批次。",
+                        activity={"code": "resizeImageBatch"},
+                    )
                     elapsed, total = perf_counter() - step_start, perf_counter() - run_start
                     if hook_mgr.hooks:
                         await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
@@ -2352,7 +2358,10 @@ async def _run_agent_loop_impl(
                         retry_count = (retry_manifest.get("requestSize") or {}).get("image_count")
                         if not projection.blocked_reason and type(retry_count) is int and retry_count <= limit:
                             retried_image_count = True
-                            yield ProgressEvent(step=step + 1, content="图片数量超过模型上限，正在减少图片后继续。")
+                            yield ProgressEvent(
+                                step=step + 1, content="图片数量超过模型上限，正在减少图片后继续。",
+                                activity={"code": "reduceImageCount"},
+                            )
                             continue
                 if error_details["category"] == "context_length":
                     error_code = "CONTEXT_INPUT_BUDGET_EXCEEDED"
@@ -2463,6 +2472,7 @@ async def _run_agent_loop_impl(
                         ).apply(messages)
                         yield ProgressEvent(
                             step=step + 1, content="模型连接中断，正在自动恢复（1/1）。",
+                            activity={"code": "recoverConnection"},
                         )
                         _log.warning(
                             "stream_interruption/recovery attempt=1/1 session_id=%s error=%s",

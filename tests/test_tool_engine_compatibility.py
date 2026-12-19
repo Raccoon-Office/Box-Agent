@@ -70,7 +70,7 @@ _ALWAYS_WORKSPACE = {
     "publish_artifact", "read_video",
 }
 _FILES = {
-    "read_file", "query_jsonl", "validate_table", "search_files", "write_file", "append_file", "edit_file",
+    "read_file", "query_jsonl", "validate_table", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
     "read_email", "extract_email_attachment",
 }
 _BASH = {"bash", "bash_output", "bash_kill"}
@@ -409,6 +409,46 @@ def _assert_schema_contract(tools, profile):
         "and use todo_write",
     )
     # Preserve the old fixture and enumerate the Skill Engine's public additions.
+    expected["apply_patch"] = {
+        "aliases": [],
+        "schema": {
+            "name": "apply_patch",
+            "description": (
+                "Use one patch to update multiple regions in one or more existing workspace text files. "
+                "Match complete original lines. Partial lines fail even if unique. "
+                "write_verified=true means the written bytes were verified."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "patch": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 24_000,
+                        "description": (
+                            "Start with *** Begin Patch and end with *** End Patch. "
+                            "Use *** Update File: path for each file and @@ for each hunk. "
+                            "Prefix every content line with a space (context), - (remove) or + (add). "
+                            "Copy removal and context lines in full, including indentation and unchanged text.\n\n"
+                            "*** Begin Patch\n"
+                            "*** Update File: orders.md\n"
+                            "@@\n"
+                            " ## 订单 42\n"
+                            "-| 状态 | 待办 | 张三 |\n"
+                            "+| 状态 | 完成 | 张三 |\n"
+                            "*** Update File: summary.md\n"
+                            "@@\n"
+                            "-待办订单：2\n"
+                            "+待办订单：1\n"
+                            "*** End Patch"
+                        ),
+                    },
+                },
+                "required": ["patch"],
+                "additionalProperties": False,
+            },
+        },
+    }
     expected["list_skills"] = deepcopy(_LIST_SKILLS_SCHEMA)
     expected["publish_artifact"] = deepcopy(_PUBLISH_ARTIFACT_SCHEMA)
     expected["ensure_cua_ready"] = deepcopy(_ENSURE_CUA_READY_SCHEMA)
@@ -512,9 +552,11 @@ def _assert_schema_contract(tools, profile):
             }
         if tool.name == "edit_file":
             entry["schema"]["description"] = (
-                "Replace non-empty old_str exactly once. Include context to make it unique, "
-                "or set replace_all=true only when all occurrences should change. "
-                "You must read the file first before editing. Preserve exact indentation from the source."
+                "Read first. Replace a non-empty, exact substring (old_str) within or across lines. "
+                "Preserve whitespace. Include context for a unique match or set replace_all=true to "
+                "change every occurrence. Trust write_verified=true for the exact edit and remaining "
+                "old_str count. Do not repeat these checks with shell commands or rereads. "
+                "Verify other requirements separately."
             )
             properties = entry["schema"]["input_schema"]["properties"]
             properties["old_str"].update({
@@ -708,6 +750,11 @@ def _assert_schema_contract(tools, profile):
                 target = target[key]
             assert target[field] == change["before"], (tool.name, change["path"])
             target[field] = change["after"]
+        if tool.name == "sub_agent":
+            scope = entry["schema"]["input_schema"]["properties"]["write_scope"]
+            scope["description"] = scope["description"].replace(
+                "edit_file, and append_file", "edit_file, apply_patch, and append_file",
+            )
         assert list(tool.aliases) == entry["aliases"], tool.name
         assert _normalized_schema(tool.to_schema(), profile) == entry["schema"], tool.name
         schema = entry["schema"]

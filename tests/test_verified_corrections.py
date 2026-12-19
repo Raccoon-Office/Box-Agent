@@ -305,7 +305,8 @@ def test_npm_run_retains_script_identity(manager):
         arguments={"command": "npm run export -- --mode supported"}, success=True) is not None
 
 
-def test_script_edit_then_unchanged_rerun_can_verify_repair(manager, tmp_path, monkeypatch):
+@pytest.mark.parametrize("editor", ["edit_file", "apply_patch"])
+def test_script_edit_then_unchanged_rerun_can_verify_repair(manager, tmp_path, monkeypatch, editor):
     from itertools import count
     ticks = count()
     origin = datetime.now(timezone.utc)
@@ -324,8 +325,10 @@ def test_script_edit_then_unchanged_rerun_can_verify_repair(manager, tmp_path, m
         arguments={"path": str(tmp_path / "unrelated.py")}, success=True, workspace=str(tmp_path))
     assert curator.observe_result(scope="one", subject=subject, call_id="no-fix", arguments=args,
         success=True, workspace=str(tmp_path)) is None
-    curator.observe_result(scope="one", subject=CorrectionSubject("tool", "edit_file"), call_id="repair",
-        arguments={"path": str(tmp_path / "export.py")}, success=True, workspace=str(tmp_path))
+    repair_args = {"path": str(tmp_path / "export.py")} if editor == "edit_file" else {"patch": "..."}
+    curator.observe_result(scope="one", subject=CorrectionSubject("tool", editor), call_id="repair",
+        arguments=repair_args, success=True, workspace=str(tmp_path),
+        content=f"Updated: {tmp_path / 'data.txt'}\nUpdated: {tmp_path / 'export.py'}")
     assert curator.observe_result(scope="one", subject=subject, call_id="validated", arguments=args,
         success=True, workspace=str(tmp_path)) is not None
 

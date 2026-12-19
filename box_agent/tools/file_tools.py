@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -612,6 +613,7 @@ class SearchFilesTool(EventEmittingTool):
                         queue.put_nowait(
                             ProgressEvent(
                                 step=0,
+                                activity={"code": "searchScanning", "name": str(search_path)},
                                 content=(
                                     f"search_files is still scanning {search_path}; "
                                     "the search remains cancellable."
@@ -1680,6 +1682,42 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             return ToolResult(success=False, content="", error=str(e))
 
 
+def _edit_destination(path: Path) -> Path:
+    """Use the existing entry's spelling for Edit/Patch, including parent directories."""
+    if sys.platform != "darwin":
+        return path.resolve() if os.name == "nt" else path
+
+    # On macOS resolve() follows symlinks but preserves the caller's case.
+    # Ask the filesystem for the actual name, without reading any file data.
+    import fcntl
+
+    if not path.is_file():
+        return path
+    fd = os.open(path, os.O_EVTONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        name = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+        actual = Path(os.fsdecode(name))
+        if actual != path and not actual.samefile(path):
+            raise OSError("File changed while resolving its name. Retry the edit.")
+        return actual
+    finally:
+        os.close(fd)
+
+
+def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedEdit:
+    original: bytes
+    encoded: bytes
+    before_sha256: str
+    stamp: tuple[int, ...]
+    replacements: int
+    remaining: int
+
+
 def _decode_text(data: bytes, *, final: bool = True, encoding: str = "auto") -> tuple[str, str]:
     """Prefer UTF-8. Only infer GBK from reversible Chinese text."""
     utf = "utf-8-sig" if data.startswith(codecs.BOM_UTF8) else "utf-8"
@@ -1736,6 +1774,13 @@ class EditTool(FileChangeReceiptMixin, Tool):
 
     aliases = ("edit",)
 
+    def _direct_file_target(self, arguments: dict) -> Path:
+        target = super()._direct_file_target(arguments)
+        try:
+            return _edit_destination(target)
+        except OSError as exc:
+            raise ToolInvocationRejected("EDIT_PATH_ERROR", str(exc)) from exc
+
     def __init__(
         self,
         workspace_dir: str = ".",
@@ -1767,9 +1812,11 @@ class EditTool(FileChangeReceiptMixin, Tool):
     @property
     def description(self) -> str:
         return (
-            "Replace non-empty old_str exactly once. Include context to make it unique, "
-            "or set replace_all=true only when all occurrences should change. "
-            "You must read the file first before editing. Preserve exact indentation from the source."
+            "Read first. Replace a non-empty, exact substring (old_str) within or across lines. "
+            "Preserve whitespace. Include context for a unique match or set replace_all=true to "
+            "change every occurrence. Trust write_verified=true for the exact edit and remaining "
+            "old_str count. Do not repeat these checks with shell commands or rereads. "
+            "Verify other requirements separately."
         )
 
     @property
@@ -1808,6 +1855,9 @@ class EditTool(FileChangeReceiptMixin, Tool):
     ) -> ToolResult:
         """Execute edit file."""
         try:
+            if not isinstance(replace_all, bool):
+                return ToolResult(success=False, error="replace_all must be a boolean.")
+
             # Resolve relative paths from the session cwd.
             file_path = _resolve_from_active_root(
                 path,
@@ -1865,14 +1915,14 @@ class EditTool(FileChangeReceiptMixin, Tool):
 
             from .attachment_versions import attachment_baseline
             source_version = await run_session_io(attachment_baseline, self, file_path)
+            target = file_path.resolve()
             prepared = await run_session_io(
-                self._prepare_edit, file_path, old_str, new_str, replace_all, encoding,
+                self._prepare_edit, target, old_str, new_str, replace_all, encoding,
             )
             if isinstance(prepared, ToolResult):
                 return prepared
-            original, encoded = prepared
-            await acapture_before_bytes(file_path, original)
-            return await run_session_io(self._commit_edit, file_path, original, encoded, source_version)
+            await acapture_before_bytes(target, prepared.original)
+            return await run_session_io(self._commit_edit, file_path, target, prepared, source_version)
         except ToolInvocationRejected:
             raise
         except Exception as e:
@@ -1881,8 +1931,13 @@ class EditTool(FileChangeReceiptMixin, Tool):
     @staticmethod
     def _prepare_edit(
         file_path: Path, old_str: str, new_str: str, replace_all: bool, encoding: str,
-    ) -> ToolResult | tuple[bytes, bytes]:
-        original = file_path.read_bytes()
+    ) -> ToolResult | _PreparedEdit:
+        if not file_path.is_file():
+            return ToolResult(success=False, error="Cannot edit a non-regular file.")
+        with file_path.open("rb") as stream:
+            stamp = _file_stamp(os.fstat(stream.fileno()))
+            original = stream.read()
+        before = hashlib.sha256(original).hexdigest()
         if b"\x00" in original:
             return ToolResult(success=False, error="Cannot edit binary or NUL-containing text.")
         try:
@@ -1897,32 +1952,44 @@ class EditTool(FileChangeReceiptMixin, Tool):
         if bypass_error:
             return ToolResult(success=False, content="", error=bypass_error)
 
-        first = content.find(old_str)
-        if first < 0:
+        count = content.count(old_str)
+        if not count:
             return ToolResult(
                 success=False,
                 content="",
-                error=f"Text not found in file: {old_str}",
+                error=f"Text not found in file: {file_path}. No changes made. "
+                      "Use read_file and copy the exact text, including whitespace. "
+                      "For an inline edit, old_str can be a unique substring.",
             )
 
-        if replace_all is not True and content.find(old_str, first + 1) >= 0:
-            matches = 1 + content.count(old_str, first + 1)
+        if not replace_all and (count > 1 or content.find(old_str) != content.rfind(old_str)):
+            matches = f"{count} non-overlapping matches" if count > 1 else "at least 2 overlapping matches"
             return ToolResult(
                 success=False,
-                error=f"old_str matches at least {matches} locations. Include more context "
-                "or set replace_all=true to replace all non-overlapping matches.",
+                error=f"Found {matches} for old_str in {file_path}. No changes made. "
+                      "Include surrounding text in old_str and new_str to select one match, "
+                      "or set replace_all=true to replace all non-overlapping matches.",
             )
         if old_str == new_str:
-            return ToolResult(success=True, content=f"Successfully edited {file_path}")
+            return ToolResult(
+                success=True,
+                content=f"No write to {file_path}. Replacements: 0. remaining_matches={count}, write_verified=false.",
+                raw_output={"replacements": 0, "remaining_matches": count, "write_verified": False},
+            )
 
         byte_limit = max(len(original), MAX_WRITE_FILE_BYTES)
         if replace_all is True and len(new_str) > len(old_str):
-            growth = content.count(old_str) * (len(new_str) - len(old_str))
+            growth = count * (len(new_str) - len(old_str))
             if len(content) + growth > byte_limit:
                 return ToolResult(success=False, error="Replacement exceeds the file write size limit.")
         new_content = _replace_preserving_newlines(
             text, old_str, new_str, -1 if replace_all is True else 1,
         )
+        normalized = _lf(new_content)
+        if "\r" in text and "\n" in text and normalized != content.replace(old_str, new_str, count):
+            return ToolResult(
+                success=False, error="Change would merge line endings. Include adjacent lines. No changes made.",
+            )
         try:
             encoded = new_content.encode(encoding)
         except UnicodeEncodeError:
@@ -1931,20 +1998,21 @@ class EditTool(FileChangeReceiptMixin, Tool):
             )
         if replace_all is True and len(encoded) > byte_limit:
             return ToolResult(success=False, error="Replacement exceeds the file write size limit.")
-        return original, encoded
+        # A replacement can introduce old_str again, including across a boundary.
+        remaining = normalized.count(old_str)
+        return _PreparedEdit(original, encoded, before, stamp, count, remaining)
 
     def _commit_edit(
-        self, file_path: Path, original: bytes, encoded: bytes,
+        self, file_path: Path, target: Path, edit: _PreparedEdit,
         source_version: tuple[int, int, str] | None,
     ) -> ToolResult:
         from .attachment_versions import check_pinned_version, guard_unrestricted_tool, record_unrestricted_write
 
-        before = hashlib.sha256(original).hexdigest()
-        if file_hash(file_path) != before:
-            return ToolResult(success=False, error="File changed while editing. Read it again before retrying.")
+        stale = "File changed while editing. No changes made. Read it again with read_file before retrying."
+        if file_path.resolve() != target or file_hash(target) != edit.before_sha256:
+            return ToolResult(success=False, error=stale)
         check_tool_cancellation()
-        backup_file(file_path)
-
+        backup_file(target)
         if self._perm:
             decision = self._perm.check("filesystem.write", {"path": str(file_path)}, tool_name=self.name)
             if not decision.allowed:
@@ -1953,20 +2021,38 @@ class EditTool(FileChangeReceiptMixin, Tool):
             return ToolResult(success=False, error=error)
         if error := check_pinned_version(file_path, source_version):
             return ToolResult(success=False, error=error)
+        if file_path.resolve() != target or _file_stamp(target.stat()) != edit.stamp:
+            return ToolResult(success=False, error=stale)
         check_tool_cancellation()
-        file_path.write_bytes(encoded)
-        digest = hashlib.sha256(encoded).hexdigest()
+        target.write_bytes(edit.encoded)
+        digest = hashlib.sha256(edit.encoded).hexdigest()
         record_unrestricted_write(self, file_path, digest)
         if self._perm:
             self._perm.record_attachment_write(file_path, digest)
 
-        return file_change_result(
+        count = edit.replacements
+        result = file_change_result(
             ToolResult(
                 success=True,
-                content=f"Successfully edited {file_path}",
-                raw_output={"type": "artifact", "path": str(file_path)},
+                raw_output={"type": "artifact", "path": str(file_path), "replacements": count},
             ),
-            self.workspace_dir.resolve(), file_path, before,
-            digest,
-            verify_current=True,
+            self.workspace_dir.resolve(), target, edit.before_sha256,
+            digest, verify_current=True,
         )
+        # A verified receipt already checks the bytes on disk against the expected edit.
+        raw = result.raw_output
+        if not raw.get("file_changes"):
+            raw.update(write_verified=False, remaining_matches=None)
+            result.content = (
+                f"Wrote {file_path}. Replacements: {count}. write_verified=false. "
+                "Current contents unconfirmed. Read the file before relying on this edit or retrying."
+            )
+            return result
+
+        raw.update(write_verified=True, remaining_matches=edit.remaining)
+        result.content = (
+            f"Successfully edited {file_path}. Replacements: {count}. "
+            f"remaining_matches={edit.remaining} (old_str), write_verified=true. "
+            "On-disk bytes match the exact replacement, including all untouched content."
+        )
+        return result

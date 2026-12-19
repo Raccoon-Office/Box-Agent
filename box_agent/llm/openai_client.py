@@ -748,6 +748,7 @@ class OpenAIClient(LLMClientBase):
             api_key=api_key,
             base_url=api_base,
             timeout=timeout,
+            **({"max_retries": 0} if self.retry_config.single_attempt else {}),
             # Redirects may forward login metadata and the request body outside
             # the private service boundary, even when Authorization is stripped.
             http_client=(
@@ -957,6 +958,8 @@ class OpenAIClient(LLMClientBase):
                 )
                 response = await _await_if_needed(raw_response.parse())
             except AttributeError:
+                if self.retry_config.single_attempt:
+                    raise
                 # Test doubles and older SDK-compatible clients may not expose
                 # ``with_raw_response``. Keep the request log and fall back to the
                 # existing behavior, but request-id metadata will be unavailable.
@@ -967,6 +970,8 @@ class OpenAIClient(LLMClientBase):
 
             # Return full response to access usage info
             return response
+        if self.retry_config.single_attempt:
+            return await _once()
         return await self._call_with_token_limit_fallback(
             lambda: self._call_with_hosted_auth_retry(_once), params,
         )

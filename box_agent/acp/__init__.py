@@ -90,7 +90,9 @@ from box_agent.payload_privacy import (
 from box_agent.session_context import AgentIdentity, HostBindings, SessionOptions
 from box_agent.input_policy import InputPolicy, normalize_input_policy, record_input_reply
 from box_agent.session_prompts import GENERAL_DIRECTORY_ORGANIZATION_PROMPT
-from box_agent.session_assembly import create_application_runtime
+from box_agent.session_assembly import (
+    create_application_runtime, self_evolve_defaults, self_evolve_overrides, self_evolve_turn,
+)
 from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
 from box_agent.tools.base import bind_tool_cancellation
@@ -389,7 +391,7 @@ class _ActionHintNormalizingLLM:
     """Normalize action_hint protocol drift before core/history see content."""
 
     def __init__(self, wrapped: Any):
-        self._wrapped = wrapped
+        self._wrapped = self.__wrapped__ = wrapped
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._wrapped, name)
@@ -432,7 +434,7 @@ class _FollowUpSuggestionsExtractingLLM:
     """Strip model-authored suggestion metadata before core/history see it."""
 
     def __init__(self, wrapped: Any):
-        self._wrapped = wrapped
+        self._wrapped = self.__wrapped__ = wrapped
         self._extractor = FollowUpSuggestionsStreamExtractor()
 
     def __getattr__(self, name: str) -> Any:
@@ -1628,6 +1630,14 @@ class BoxACPAgent:
         from box_agent.session_import_jobs import HistoryImportJobs
         self._history_imports = HistoryImportJobs(self._notify_history_import_progress)
         self._plugin_runtime = create_application_runtime()
+        try:
+            self._experience_defaults = self_evolve_defaults(config)
+        except ValueError:
+            # A legacy or invalid optional namespace must not prevent ACP startup.
+            log.warn("self_evolve/config_unavailable", message="Ignoring invalid plugins.self_evolve settings")
+            self._experience_defaults = None
+            plugins = {name: value for name, value in config.plugins.items() if name != "self_evolve"}
+            config = config.model_copy(update={"plugins": plugins})
         self._config = config
         self._llm = llm
         self._default_llm_binding: dict[str, Any] | None = None
@@ -2156,6 +2166,8 @@ class BoxACPAgent:
                 "protocol_version": 1, "ping": 1, "retry_cleanup": 1, "cleanup_status": 1,
             },
         }
+        if self._experience_defaults is not None:
+            response_meta["self_evolve"] = {"protocol_version": 1, "defaults": self._experience_defaults}
         if skills is not None:
             # Pydantic alias: _meta ↔ field_meta
             response_meta["skills"] = skills
@@ -4088,6 +4100,11 @@ class BoxACPAgent:
                 kind = "device_delegation_continuation"
                 continuation_response = meta.get("user_decision")
             provenance = {"kind": kind, "deviceDelegation": device_origin}
+        try:
+            experience_options = (self_evolve_overrides(meta.get("self_evolve", {}))
+                                  if self._experience_defaults is not None else {})
+        except ValueError as exc:
+            raise RequestError(-32602, str(exc), {"code": "INVALID_SELF_EVOLVE"}) from exc
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
         if session_id in self._waking_prompts:
@@ -4344,9 +4361,10 @@ class BoxACPAgent:
                                 return await self._prompt_for_device_expert(
                                     params, session_id, state, turn_id, prepared_input,
                                 )
-                            return await self._prompt_for_session(
-                                params, session_id, state, turn_id, context, prepared_input,
-                            )
+                            async with self_evolve_turn(state, **experience_options):
+                                return await self._prompt_for_session(
+                                    params, session_id, state, turn_id, context, prepared_input,
+                                )
                         except Exception:
                             if state._retired_after_cancel:
                                 # A revoked runtime may reach a closed log while
@@ -7625,12 +7643,14 @@ class BoxACPAgent:
                                 },
                             ))
 
-                        case ProgressEvent(step=s, content=text):
+                        case ProgressEvent(step=s, content=text, activity=activity):
                             payload = {
                                 "type": "agent_progress",
                                 "step": s,
                                 "content": text,
                             }
+                            if activity:
+                                payload["activity"] = activity
                             log.debug("progress", session_id=session_id, step=s, content=text)
                             await _send_progress(
                                 update_tool_call(f"agent-progress-{s}", raw_output=payload),
@@ -8075,10 +8095,12 @@ class BoxACPAgent:
                                 case ErrorEvent(message=msg):
                                     progress["event"] = "error"
                                     progress["message"] = msg
-                                case ProgressEvent(step=s, content=content):
+                                case ProgressEvent(step=s, content=content, activity=activity):
                                     progress["event"] = "agent_progress"
                                     progress["step"] = s
                                     progress["content"] = content
+                                    if activity:
+                                        progress["activity"] = activity
                                 case LLMOutputEvent(
                                     step=s,
                                     content=content,

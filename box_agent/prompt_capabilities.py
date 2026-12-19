@@ -96,6 +96,18 @@ def render_skill_routing(tools: Collection[str] | None) -> str:
     )
 
 
+def render_apply_patch_guidance(tools: Collection[str] | None) -> str:
+    """Only advertise batch edits when this agent has the tool."""
+    if not tools or "apply_patch" not in tools:
+        return ""
+    # Format, preflight and rollback details live in the tool schema and its errors.
+    return "\n".join([
+        "## 批量修改文本",
+        "同一文件中不相邻的多处修改，或多个文件的关联修改，优先用一次 `apply_patch` 完成。"
+        "即使只改一个词，也要保留完整的原文行。",
+    ])
+
+
 def render_image_generation_policy(tools: Collection[str] | None) -> str:
     """Shared service selection, inherited without a parent's tool inventory."""
     if tools is not None and not (
@@ -326,6 +338,7 @@ __all__ = [
     "SKILL_ROUTING_PLACEHOLDER",
     "PLANNING_TOOLS_PLACEHOLDER",
     "render_code_search_tools",
+    "render_apply_patch_guidance",
     "render_image_generation_policy",
     "render_planning_tools",
     "render_skill_routing",

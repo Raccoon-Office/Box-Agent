@@ -228,8 +228,8 @@ class AgentSession:
         options = options or SessionOptions()
         if state:
             options = replace(options, state={**options.state, **state})
-        context = SessionContext(config, options, host or HostBindings())
         owns_runtime = runtime is None
+        context = SessionContext(config, options, host or HostBindings(), owns_plugin_runtime=owns_runtime)
         runtime = runtime if runtime is not None else PluginRuntime()
         opening = runtime.begin_open()
         plugins = None
