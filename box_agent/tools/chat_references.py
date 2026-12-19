@@ -726,9 +726,15 @@ def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) 
         # entry they name cannot be enumerated reliably (case-insensitive
         # volumes, Unicode normalisation). Check the directory holding that
         # component instead: every possible target lives inside it.
+        # Only as the last component: rm/rmdir/unlink act on that entry itself
+        # and never follow it, while a component after it (or a trailing "/")
+        # could pass through a symlink to somewhere outside the checked tree.
         parts = tail.split("/")
-        dynamic = next(i for i, part in enumerate(parts) if _OPAQUE_SHELL_TOKEN_RE.search(part))
-        return [root + "/".join(parts[:dynamic])]
+        if _OPAQUE_SHELL_TOKEN_RE.search(parts[-1]) is None or any(
+            _OPAQUE_SHELL_TOKEN_RE.search(part) for part in parts[:-1]
+        ):
+            return None
+        return [root + "/".join(parts[:-1])]
     return [root + tail]
 
 

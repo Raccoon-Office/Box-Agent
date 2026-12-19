@@ -246,7 +246,6 @@ def test_identity_check_catches_aliases_path_comparison_misses(tmp_path):
 @pytest.mark.parametrize("command", [
     'T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; rm -rf "$T"',
     'rm -rf "$BOX_AGENT_SCRATCH_DIR/TODO-TEST-$RANDOM"',
-    'rm -rf "$BOX_AGENT_SCRATCH_DIR/Todo-Test-${RANDOM}/report.html"',
 ])
 def test_pid_and_random_targets_check_the_whole_containing_directory(tmp_path, command):
     """The dynamic entry is never enumerated, so letter case or normalisation cannot hide it."""
@@ -259,3 +258,21 @@ def test_pid_targets_are_allowed_when_their_directory_holds_no_references(tmp_pa
     guard, env, scratch = _setup(tmp_path, "todo.py", ".box-agent-scratch/session/kept/report.html")
     allowed, _ = guard.check("bash", {"command": 'rm -rf "$BOX_AGENT_SCRATCH_DIR/tmp/run-$$"'}, environment=env)
     assert allowed is None, allowed.error
+
+
+@pytest.mark.parametrize("command", [
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR/run-$$/x"',                  # path continues after the token
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR/run-$$/"',                   # trailing slash follows a symlink
+    'T="$BOX_AGENT_SCRATCH_DIR/run-$$"; rm -rf "$T/x"',
+])
+def test_pid_token_followed_by_more_path_stays_conservative(tmp_path, command):
+    """An entry named by the token may be a symlink out of the checked directory."""
+    guard, env, scratch = _setup(tmp_path, "todo.py")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    try:
+        (scratch / f"run-{os.getpid()}").symlink_to(tmp_path, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+    denied, _ = guard.check("bash", {"command": command}, environment=env)
+    assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error, command
