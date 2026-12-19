@@ -328,6 +328,7 @@ class _SourceEntry:
     # None means no valid manifest has been observed. An empty tuple is a valid allowlist.
     manifest_entries: tuple[object, ...] | None = None
     package_versions: dict[Path, str] = field(default_factory=dict)
+    package_manifest: str | None = None
     manifest_retry_at: float | None = None
     unavailable_skills: Dict[str, Dict[str, object]] = field(default_factory=dict)
     # 专家技能固定真实根目录，发现和刷新时都不能通过链接读取目录外正文。
@@ -547,7 +548,10 @@ class SkillLoader:
         queued = perf_counter()
         with self._reload_lock:
             self._record_time("lock_wait", queued)
-            self.maybe_reload()
+            # Keep the extra package check in batched validation, off the
+            # synchronous catalog lookup path. A reload already reads manifests.
+            if not self.maybe_reload() and any(self._package_manifest_changed(entry) for entry in self._sources):
+                self.discover_skills()
             previous = getattr(self._validation_local, "in_transaction", False)
             self._validation_local.in_transaction = True
             try:
@@ -929,6 +933,7 @@ class SkillLoader:
             entry.manifest_paths = original.manifest_paths
             entry.manifest_entries = original.manifest_entries
             entry.package_versions = original.package_versions
+            entry.package_manifest = original.package_manifest
         loader.discover_skills()
         return loader
 
@@ -1517,12 +1522,17 @@ class SkillLoader:
                 raise
             if not S_ISREG(mode):
                 raise ValueError("expected a regular file")
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_text = manifest_path.read_text(encoding="utf-8")
+            # Remember the last observed text even if parsing fails. Keep the
+            # last valid versions until the contents actually change again.
+            if entry.package_versions:
+                entry.package_manifest = manifest_text
+            data = json.loads(manifest_text)
             raw_skills = data.get("skills") if isinstance(data, dict) else None
             if not isinstance(raw_skills, list):
                 raise ValueError("missing 'skills' list")
         except (OSError, ValueError, RecursionError) as exc:
-            if isinstance(exc, OSError):
+            if isinstance(exc, (OSError, UnicodeError)):
                 # Read access can recover without changing the file signature.
                 entry.manifest_retry_at = perf_counter() + _MANIFEST_IO_RETRY_SECONDS
             _warn(
@@ -1537,6 +1547,7 @@ class SkillLoader:
                 if isinstance(pkg, dict) and isinstance(pkg.get("directory"), str)
                 and isinstance(pkg.get("install"), dict) and isinstance(pkg["install"].get("versionId"), str)
             }
+            entry.package_manifest = manifest_text if entry.package_versions else None
             if data.get("desktopManaged") is True:
                 # Old desktop catalogs may still advertise the retired direct-MCP guide.
                 raw_skills = [item for item in raw_skills
@@ -1726,6 +1737,18 @@ class SkillLoader:
             return self._maybe_reload()
         finally:
             self._reload_lock.release()
+
+    @staticmethod
+    def _package_manifest_changed(entry: _SourceEntry) -> bool:
+        # An installed package can change version without touching any SKILL.md.
+        # A same-size manifest rewrite may also retain the old filesystem stamp.
+        if entry.package_manifest is None or entry.manifest_retry_at is not None:
+            return False
+        manifest = entry.directory / MANIFEST_FILENAME
+        try:
+            return not manifest.is_file() or manifest.read_text(encoding="utf-8") != entry.package_manifest
+        except (OSError, UnicodeError):
+            return True  # _load_manifest retains the last valid policy on read errors.
 
     def _maybe_reload(self) -> bool:
         changed = self._force_reload

@@ -8,7 +8,6 @@ from functools import partial
 import logging
 import sqlite3
 from pathlib import Path
-from time import time_ns
 import weakref
 
 from box_agent.image_store import SessionImageStore
@@ -22,13 +21,18 @@ from .config import SelfEvolveConfig
 from .consolidator import ObservationConsolidator
 from .extractor import FactExtractor, UtilityModel
 from .log_reader import InvalidSource, LogReader
-from .models import PROMPT_VERSION, EvidenceRejected, Scope, digest
+from .models import PROMPT_VERSION, EvidenceRejected, Scope, digest, wall_clock_ns
 from .qa_context import error_windows
-from .skill_documents import SkillDocuments, bind_documents
+from .skill_documents import SkillDocuments, bind_documents, session_skill_tools
 from .store import ExperienceStore
 
 _log = logging.getLogger(__name__)
 _DISABLED = SelfEvolveConfig()
+
+
+def expert_directory(directory: Path, roots) -> Path:
+    """Every version must select the same journal without probing the filesystem."""
+    return directory / "experts" / digest([str(root) for root in roots])
 
 
 class ExperienceRuntime:
@@ -99,10 +103,10 @@ class ExperienceRuntime:
         resources = self.resources
         runtime = resources.state.get("skill_runtime")
         self.source_loader = runtime.loader if runtime is not None else resources.skill_loader
-        # A package may shadow a builtin with the same name. Keep its whole
-        # learning queue, including delayed work, in the same scope as its copies.
+        if self.source_loader is not None:
+            resources.tools = session_skill_tools(resources.tools)
         if isinstance(self.source_loader, SkillLoader) and (roots := self.source_loader.expert_skill_directories):
-            self.directory = self.directory / "experts" / digest([str(root) for root in roots])
+            self.directory = expert_directory(self.directory, roots)
             self.documents = SkillDocuments(self.directory / "skill-documents")
         # ACP can override either default on the very first prompt, including
         # opting out of a configured learning session before it touches storage.
@@ -339,12 +343,12 @@ class LearningQueue:
         if live and isinstance(loader, SkillLoader):
             # Remember when the catalog was read: by the time the Skill lock is
             # held, a foreground read may already have confirmed a newer version.
-            started = time_ns()
+            started = wall_clock_ns()
             validation = await loader.avalidate_references((), allow_stale=False)
             if validation.timed_out or validation.catalog is None:
                 return 0
             loader = validation.catalog
-            sampled = (started, time_ns())
+            sampled = (started, wall_clock_ns())
         changed = await run_session_io(self.documents.sync, loader, self.records, self.store, skills, live, sampled)
         if changed:
             self.emit("self_evolve.skills_updated", files=changed)

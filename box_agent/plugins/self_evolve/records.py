@@ -9,12 +9,11 @@ from pathlib import Path
 import re
 from struct import Struct
 from tempfile import NamedTemporaryFile
-from time import time_ns
 from urllib.parse import quote
 
 from .attribution import UNVERSIONED, SkillVersion, fact_owner
-from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps
-from .store import lock_file
+from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps, wall_clock_ns
+from .store import lock_file, unlock_file
 
 MAX_ITEMS = 10
 MAX_ITEM_CHARS = 100
@@ -27,7 +26,53 @@ def file_key(name: str) -> str:
     return "~" + digest(name)
 
 
+# Without the Windows long-path opt-in a full path (directories included) must
+# stay below MAX_PATH (260, terminator included); directories below 248.
+WINDOWS_MAX_PATH = 260
+_WINDOWS_FILENAME_EXCED_RANGE = 206
+
+
+def _windows_io_path(absolute: str) -> str:
+    """Use extended paths for private I/O without changing the on-disk layout."""
+    if absolute.startswith(("\\\\?\\", "\\\\.\\")):
+        return absolute
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
+
+
+def storage_path(directory: Path) -> Path:
+    if os.name == "nt":
+        return Path(_windows_io_path(os.path.abspath(directory)))
+    return directory
+
+
+class PathTooLong(OSError):
+    """Reported as ``self_evolve.degraded`` with ``reason="path_too_long"``."""
+
+    code = "path_too_long"
+
+
+def path_error(path: Path, error: OSError, *, windows: bool = os.name == "nt") -> OSError:
+    """Name the Windows path-length failure that otherwise reads as a missing file."""
+    if isinstance(error, PathTooLong) or not windows:
+        return error
+    length = len(os.fspath(Path(path).absolute()))
+    # Long paths surface as ERROR_FILENAME_EXCED_RANGE or as a missing directory.
+    if (getattr(error, "winerror", None) == _WINDOWS_FILENAME_EXCED_RANGE
+            or isinstance(error, FileNotFoundError) and length >= WINDOWS_MAX_PATH - 12):
+        return PathTooLong(error.errno, f"Windows path too long ({length} characters)", os.fspath(path))
+    return error
+
+
 def atomic_write(path: Path, data: bytes) -> None:
+    try:
+        _atomic_write(path, data)
+    except OSError as error:
+        raise path_error(path, error) from error
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = None
     try:
@@ -179,7 +224,7 @@ def _drop_other_versions(document: dict, revision: str, copies: set[Path]) -> bo
 
 class LocalRecords:
     def __init__(self, directory: Path):
-        self.directory = directory
+        self.directory = storage_path(directory)
 
     def path(self, skill: str | None) -> Path:
         if skill is None:
@@ -198,10 +243,18 @@ class LocalRecords:
         # serialize the local file changes, never wait on that model request.
         path = record_path.with_suffix(".lock")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
         try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+        except OSError as error:
+            raise path_error(path, error) from error
+        try:
+            # Wait as long as another process holds the Skill, on every OS:
+            # giving up would silently skip a save, sync or withdrawal.
             lock_file(fd, blocking=True)
-            yield fd
+            try:
+                yield fd
+            finally:
+                unlock_file(fd)
         finally:
             os.close(fd)
 
@@ -265,7 +318,7 @@ class LocalRecords:
                 copies.clear()
                 doc.pop("last_qa_id", None)
                 doc.pop("market_origins", None)
-                reset = time_ns()
+                reset = wall_clock_ns()
                 doc.update(facts={}, observations={}, reset_at=reset // 1_000_000, generation_started_ns=reset,
                            base_generation=doc.get("base_generation", 0) + 1)
             doc["base_revision"] = revision

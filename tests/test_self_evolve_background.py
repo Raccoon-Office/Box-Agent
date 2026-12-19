@@ -29,6 +29,40 @@ async def chat(session, **settings):
     assert [event.stop_reason for event in events if isinstance(event, DoneEvent)] == [StopReason.END_TURN]
 
 
+async def test_expert_session_never_probes_storage_to_choose_a_directory(tmp_path, monkeypatch):
+    from box_agent.plugins.self_evolve.models import digest
+
+    expert = loader_at(tmp_path / "package").get_skill("demo").skill_path.parent
+    loader = SkillLoader(sources=[]).with_expert_skill_sources(["demo"], skill_directories=[expert])
+    app, llm = create_runtime(), LearningProvider()
+    key = digest([str(root) for root in loader.expert_skill_directories])
+    original = Path.is_dir
+    probes = []
+
+    def check(path):
+        if path.name == key and path.parent.name == "experts":
+            probes.append(path)
+        return original(path)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "is_dir", check)
+            session, rt = await open_session(app, config_at(tmp_path, enabled=False), loader, llm)
+            tool = session.agent.tools["get_skill"]
+            await chat(session, learn=False, use_experience=False)
+            assert not probes and rt.store is None
+            assert rt.directory.name == key and not rt.directory.exists()
+        llm.requests.clear()
+        await chat(session, learn=True, use_experience=True)
+        await asyncio.wait_for(rt.drain(), 3)
+        assert session.agent.tools["get_skill"] is tool
+        assert not (rt.directory.parent.parent / "local-learning.sqlite3").exists()
+        assert rt.store.jobs()[0]["state"] == "completed"
+        assert llm.learning == ["experience_extract", "experience_consolidate"]
+    finally:
+        await app.aclose()
+
+
 @pytest.mark.parametrize("version", ["1.0.0", "2.0.0"])
 async def test_expert_package_cannot_replace_builtin_experience(tmp_path, version):
     builtin, package = tmp_path / "builtin", tmp_path / "package"
@@ -327,6 +361,12 @@ async def test_interrupted_learning_is_not_sent_again_on_restart(tmp_path, monke
     finally:
         await asyncio.wait_for(app.aclose(), 2)
     assert cancelled.is_set()
+    # The cancelled worker records the failure after the shutdown grace period;
+    # a FULL-sync SQLite commit on Windows can take longer than that.
+    for _ in range(300):
+        if runtime.store.jobs()[0]["state"] != "running":
+            break
+        await asyncio.sleep(0.01)
     assert runtime.store.jobs()[0]["state"] == "failed"
 
     app = create_runtime()

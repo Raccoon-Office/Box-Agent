@@ -4,13 +4,38 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sys
+import time
 from dataclasses import asdict, dataclass
 from typing import Any, TypedDict
 
 EXTRACTOR_VERSION = "tool-error-window-v3"
 PROMPT_VERSION = "self-evolve-tool-errors-v8"
 VIEW_VERSION = "tool-error-window-evidence-v2"
+
+
+def _windows_precise_clock():
+    import ctypes
+
+    query = ctypes.windll.kernel32.GetSystemTimePreciseAsFileTime
+    epoch = 116444736000000000  # 1601-01-01 to 1970-01-01, in 100 ns units.
+
+    def wall_clock_ns() -> int:
+        ticks = ctypes.c_uint64()
+        query(ctypes.byref(ticks))
+        return (ticks.value - epoch) * 100
+
+    return wall_clock_ns
+
+
+# Version reads are ordered against resets and confirmations by wall-clock
+# stamps shared across processes. Before 3.13, time.time_ns() on Windows only
+# advances every ~15.6 ms, so a reset and the next read tie and the read is
+# discarded as stale.
+wall_clock_ns = (_windows_precise_clock() if os.name == "nt" and sys.version_info < (3, 13)
+                 else time.time_ns)
 
 
 class ConsolidationInput(TypedDict):

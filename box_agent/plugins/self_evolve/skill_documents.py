@@ -13,18 +13,19 @@ from pathlib import Path
 import re
 from stat import S_ISREG
 from threading import BoundedSemaphore, Lock, Thread
-from time import monotonic, time_ns
+from time import monotonic
 
+from box_agent.skill_dependencies import SkillDependencyError
 from box_agent.skill_state import SkillReferenceSnapshot
 from box_agent.tools.skill_catalog_tool import ListSkillsTool
 from box_agent.tools.skill_loader import source_identity
 from box_agent.tools.skill_tool import GetSkillTool
 
 from .attribution import UNVERSIONED, SkillVersion
-from .models import valid_text
+from .models import valid_text, wall_clock_ns
 from .records import (
     MAX_ITEMS, MAX_ITEM_CHARS, LocalRecords, atomic_write, file_key, ranked_observations,
-    recorded_version, version_folder,
+    recorded_version, storage_path, version_folder,
 )
 
 BEGIN = "<!-- box-agent:self-evolve:begin -->"
@@ -134,7 +135,7 @@ def _published_experience(body: str) -> str:
 
 class SkillDocuments:
     def __init__(self, root: Path):
-        self.root = root
+        self.root = storage_path(root)
         self.records = LocalRecords(root.parent / "records")
 
     def path(self, skill, version: str) -> Path:
@@ -387,25 +388,43 @@ class UserSkillLoader:
         return self._finish(validation, views, projected)
 
     def validate_references(self, names):
-        started = time_ns()
+        started = wall_clock_ns()
         native = self.source.validate_references(names)
-        return self._with_documents(native, (started, time_ns()))
+        return self._with_documents(native, (started, wall_clock_ns()))
 
     async def avalidate_references(self, names, **kwargs):
         timeout = kwargs.get("timeout")
         deadline = monotonic() + (self.source.validation_timeout_seconds if timeout is None else timeout)
-        started = time_ns()
+        started = wall_clock_ns()
         native = await self.source.avalidate_references(names, **kwargs)
-        sampled = (started, time_ns())
         settings = self.settings()
+        # A same-size rewrite can keep the file timestamp. Native validation
+        # marks the catalog for reload on a digest mismatch. Use the remaining
+        # budget for one fresh validation, never a cached or mixed revision.
+        remaining = deadline - monotonic()
+        if ((settings.learn or settings.use_experience) and not native.timed_out and remaining > 0
+                and any(isinstance(ref, SkillDependencyError) and ref.code == "SKILL_SOURCE_CHANGED"
+                        for ref in native.references.values())):
+            started = wall_clock_ns()
+            native = await self.source.avalidate_references(
+                names, **{**kwargs, "timeout": remaining, "allow_stale": False},
+            )
+        sampled = (started, wall_clock_ns())
         if (not (settings.learn or settings.use_experience) or native.catalog is None
                 or not any(isinstance(ref, SkillReferenceSnapshot) for ref in native.references.values())):
             return native
         views, projected = self._views, None
         if not native.timed_out:
-            projected = await self._read(lambda: self._project(native, settings.use_experience, sampled),
-                                         deadline - monotonic())
+            projected = await self._read(
+                lambda: self._project(native, settings.use_experience, sampled), deadline - monotonic(),
+            )
         return self._finish(native, views, projected)
+
+
+def session_skill_tools(tools):
+    # The host may reuse its tools across sessions. Make session-owned copies
+    # before the first turn pins their identities in the model's tool catalog.
+    return [copy(tool) if isinstance(tool, (GetSkillTool, ListSkillsTool)) else tool for tool in tools]
 
 
 async def bind_documents(resources, documents, settings, *, agent=None) -> UserSkillLoader | None:
@@ -417,19 +436,9 @@ async def bind_documents(resources, documents, settings, *, agent=None) -> UserS
     loader = UserSkillLoader(source, documents, settings)
     await loader.refresh()
 
-    def bind_tool(tool):
+    for tool in resources.tools:
         if isinstance(tool, (GetSkillTool, ListSkillsTool)):
-            tool = copy(tool)
             tool.skill_loader = loader
-        return tool
-
-    if agent is None:
-        resources.tools = [bind_tool(tool) for tool in resources.tools]
-    else:
-        # The host's tools and loader may be shared by unrelated ACP sessions.
-        for name, tool in agent.tools.items():
-            if isinstance(tool, (GetSkillTool, ListSkillsTool)):
-                agent.tools[name] = bind_tool(tool)
     resources.skill_loader = resources.state["skill_loader"] = loader
     if native_runtime is not None:
         runtime = copy(native_runtime)
