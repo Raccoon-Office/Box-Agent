@@ -597,6 +597,8 @@ async def _run_process(
         environment["BOX_AGENT_PROVIDER_STALE_SECONDS"] = str(config.timeout_budget["provider_stale_seconds"])
     trace_dir = _trace_directory(attempt_dir, environment)
     environment["BOX_AGENT_SESSION_TRACE_DIR"] = str(trace_dir)
+    # Offline cache and quality checks compare the actual message and tool lists.
+    environment.setdefault("BOX_AGENT_SESSION_TRACE_FULL_REQUESTS", "1")
     try:
         process_recorder.write("process.starting", command=command, cwd=str(config.repo_root))
         process = await asyncio.create_subprocess_exec(

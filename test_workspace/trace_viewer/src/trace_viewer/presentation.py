@@ -138,8 +138,8 @@ def _agent_fields(event: str, payload: dict[str, Any]) -> list[dict[str, str]]:
         fields = [
             _field("模型", data.get("model")),
             _field("提供方", data.get("provider")),
-            _field("消息数", len(messages)),
-            _field("可用工具数", len(tools)),
+            _field("消息数", data.get("message_count", len(messages))),
+            _field("可用工具数", data.get("tool_count", len(tools))),
         ]
     elif event == "llm.response":
         tool_calls = data.get("tool_calls") if isinstance(data.get("tool_calls"), list) else []

@@ -5,6 +5,7 @@ This module provides a unified interface for different LLM providers
 """
 
 import logging
+import os
 from collections.abc import AsyncIterator, Iterable
 from copy import copy
 from time import perf_counter
@@ -17,6 +18,7 @@ from ..retry import RetryConfig
 from ..schema import LLMProvider, LLMResponse, Message, StreamEvent
 from ..session_trace import emit_session_trace
 from .base import LLMClientBase, closing_llm_stream
+from .debug_logging import full_payload_logging_enabled
 from .reasoning import ReasoningEffort, parse_reasoning_effort, parse_raccoon_thinking_level
 from .think_tag_splitter import split_inline_think, unwrap_think_tags
 from .token_estimator import estimate_text_tokens
@@ -82,6 +84,12 @@ def _trace_llm_request(
     streaming: bool,
     call_kind: str,
 ) -> None:
+    details: dict[str, Any] = {"message_count": len(messages), "tool_count": len(tools or [])}
+    if os.environ.get("BOX_AGENT_SESSION_TRACE_FULL_REQUESTS") == "1" or full_payload_logging_enabled():
+        details = {
+            "messages": [_trace_request_message(message) for message in messages],
+            "tools": tools or [],
+        }
     emit_session_trace(
         "llm.request",
         turn_id=turn_id,
@@ -89,8 +97,7 @@ def _trace_llm_request(
         data={
             "provider": provider,
             "model": model,
-            "messages": [_trace_request_message(message) for message in messages],
-            "tools": tools or [],
+            **details,
             "thinking_enabled": thinking_enabled,
             "request_session_id": session_id,
             "title": title,

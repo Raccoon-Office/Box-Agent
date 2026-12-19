@@ -97,3 +97,10 @@ def test_json_display_decodes_literal_unicode_escape_sequences():
     assert "给我生成" in shown
     assert "😀" in shown
     assert r"\u7ed9" not in shown
+
+
+def test_compact_and_full_request_counts():
+    for data in ({"message_count": 2, "tool_count": 1}, {"messages": [{}, {}], "tools": [{}]}):
+        record = {"source": "agent", "index": 1, "payload": {"event": "llm.request", "data": data}}
+        fields = present_record(record)["view"]["fields"]
+        assert {field["label"]: field["value"] for field in fields} == {"消息数": "2", "可用工具数": "1"}

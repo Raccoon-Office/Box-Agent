@@ -150,6 +150,7 @@ async def run_task(workspace, **kwargs):
 async def test_cli_retains_turn_llm_and_tool_payloads_for_every_backend(
     cli_trace_setup, monkeypatch, interactive, backend,
 ):
+    monkeypatch.setenv("BOX_AGENT_LOG_FULL_PAYLOAD", "1")
     workspace, trace_dir = cli_trace_setup
     config = cli.Config.from_yaml(None)
     config.agent.memory_backend_type = backend

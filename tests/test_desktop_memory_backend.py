@@ -1859,6 +1859,7 @@ async def test_desktop_acp_trace_preserves_input_output_and_errors(tmp_path, mon
 
 @pytest.mark.parametrize("job_available", ["refresh", "handoff"])
 async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp_path, monkeypatch, host, job_available):
+    monkeypatch.setenv("BOX_AGENT_LOG_FULL_PAYLOAD", "1")
     from copy import deepcopy
 
     from box_agent.acp import BoxACPAgent
