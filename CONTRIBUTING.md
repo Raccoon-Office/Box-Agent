@@ -112,6 +112,7 @@ entries.
 - `box_agent/core.py` is a changeable but low-churn kernel owned by the core team. Product and capability modules must use `Agent.run_events()` or the explicit shared APIs; they must not import the Core implementation directly.
 - Agent-loop invariants, event semantics, scheduling, cancellation, tool-call closure, and security enforcement points belong to the stable kernel/contracts. Core changes require a core-maintainer review.
 - Reusable tools, skills, providers, and storage belong in the capability layer unless they require a new host-neutral kernel contract. Put stateful domain workflows in a self-contained Skill or plugin; do not add a second durable state source beside Session Log.
+- Check the [analytics event catalog](box_agent/plugins/analytics/README.md#事件表) before adding telemetry. Reuse `process.analytics` and `Tracker.track` at the point where the outcome is known. Avoid duplicate queues or events in CLI, ACP and desktop adapters.
 - CLI code should handle terminal interaction, rendering, slash commands, and local prompts. It should not fork core behavior that ACP also needs.
 - ACP code should translate shared events into ACP protocol updates and host extension methods. Keep stdout protocol-clean; diagnostics belong on stderr or structured logs.
 - Provider-specific wire behavior belongs in `box_agent/llm/`; do not spread provider assumptions into tools, skills, CLI, or ACP.

@@ -100,6 +100,7 @@ merge SHA；先记录 PR 和已有实现提交，合并后再核对补充。
 - `box_agent/core.py` 是可修改但低频变化、由核心团队维护的内核。产品层与能力层必须使用 `Agent.run_events()` 或明确的共享 API，不能直接导入 Core 实现。
 - Agent 循环不变量、事件语义、调度、取消、工具调用闭合和安全执行点属于稳定内核/契约；Core 改动需要核心维护者评审。
 - 可复用的工具、Skills、Provider 和存储默认属于能力层，除非确实需要新增与宿主无关的内核契约。有状态的领域工作流应放在自包含的 Skill 或插件中；不得在 Session Log 之外新增第二个持久状态源。
+- 增加埋点前先查[埋点事件表](box_agent/plugins/analytics/README.md#事件表)，复用 `process.analytics` 和 `Tracker.track`。同一事件只在业务结果确定处触发一次，不要在 CLI、ACP 或桌面端另建队列或重复发送。
 - CLI 代码负责终端交互、渲染、slash commands 和本地提示，不应复制 ACP 也需要的核心行为。
 - ACP 代码负责把共享事件翻译成 ACP protocol updates 和 host extension methods。stdout 必须保持协议纯净；诊断信息应走 stderr 或结构化日志。
 - Provider 特定的 wire 行为属于 `box_agent/llm/`，不要把 provider 假设散落到 tools、skills、CLI 或 ACP。

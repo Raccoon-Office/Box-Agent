@@ -195,6 +195,15 @@ def _read_disabled_skill_names(settings_path: Optional[Path]) -> Set[str]:
     }
 
 
+def source_identity(path: Path) -> tuple[int, ...] | None:
+    """Identify the file behind a catalog read without reopening its contents."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 @dataclass
 class Skill:
     """Skill data structure.
@@ -214,6 +223,11 @@ class Skill:
     name: str
     description: str
     content: str
+    # Before path expansion, from the same read as instruction_digest.
+    _source_markdown: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    version: str | None = field(default=None, kw_only=True)
+    _market_marker: Path | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _source_identity: tuple[int, ...] | None = field(default=None, repr=False, compare=False, kw_only=True)
     source: SkillSource = "builtin"
     owner_id: Optional[str] = None
     disabled: bool = False
@@ -313,6 +327,7 @@ class _SourceEntry:
     # Keep the last valid entries to recheck availability during an I/O fault.
     # None means no valid manifest has been observed. An empty tuple is a valid allowlist.
     manifest_entries: tuple[object, ...] | None = None
+    package_versions: dict[Path, str] = field(default_factory=dict)
     manifest_retry_at: float | None = None
     unavailable_skills: Dict[str, Dict[str, object]] = field(default_factory=dict)
     # 专家技能固定真实根目录，发现和刷新时都不能通过链接读取目录外正文。
@@ -428,6 +443,16 @@ class SkillLoader:
         # run. Reset at the start of each discovery so callers can react to a
         # single pass without seeing stale data from earlier reloads.
         self.parse_errors: List[Tuple[Path, str]] = []
+
+    def detached_copy(self) -> "SkillLoader":
+        """Share the published catalog without carrying validation tasks or cached exceptions."""
+        projection = getattr(self, "_standard_plugin_skills", None)
+        options = {"standard_plugin_skills": projection} if projection else {}
+        loader = SkillLoader(sources=[], skill_settings_path=self._skill_settings_path, **options)
+        loader._market_skill_bindings = self._market_skill_bindings
+        loader._dependency_market_skill_bindings = self._dependency_market_skill_bindings
+        loader._catalog = self._catalog
+        return loader
 
     # Keep the existing catalog API; discovery publishes all fields together.
     @property
@@ -722,6 +747,11 @@ class SkillLoader:
     def skills_dir(self) -> Path:
         return self._sources[0].directory if self._sources else Path("./skills")
 
+    @property
+    def expert_skill_directories(self) -> tuple[Path, ...]:
+        """Ordered package roots registered by the host, independent of file contents."""
+        return tuple(entry.directory for entry in self._sources if entry.source == "expert")
+
     def get_bound_expert_resource(self, name: str, relative_path: str) -> Optional[Path]:
         """返回当前选中且明确绑定的专家技能资源；每次使用时复核目录边界。"""
         self.maybe_reload()
@@ -898,6 +928,7 @@ class SkillLoader:
             entry.manifest_names = original.manifest_names
             entry.manifest_paths = original.manifest_paths
             entry.manifest_entries = original.manifest_entries
+            entry.package_versions = original.package_versions
         loader.discover_skills()
         return loader
 
@@ -972,6 +1003,7 @@ class SkillLoader:
             return None if activation else self._broken_placeholder(skill_path, source, reason)
 
         try:
+            identity = source_identity(skill_path) if source == "user" else None
             raw_content = self.read_skill_bytes(skill_path)
             # Lab appends this exact suffix only to declared entries, including legacy
             # packages with custom skill roots. Check before normalizing newlines.
@@ -1035,6 +1067,7 @@ class SkillLoader:
 
             raw_metadata = frontmatter.get("metadata")
             metadata = raw_metadata if isinstance(raw_metadata, dict) else None
+            version = frontmatter.get("version", (metadata or {}).get("version"))
             capabilities = self._parse_skill_name_list(
                 frontmatter.get(
                     "capabilities",
@@ -1062,6 +1095,9 @@ class SkillLoader:
             return Skill(
                 name=frontmatter["name"],
                 description=frontmatter["description"],
+                _source_markdown=content,
+                _source_identity=identity,
+                version=str(version).strip() if type(version) in (str, int, float) else None,
                 content=processed_content,
                 instruction_digest=self._instruction_digest(raw_content),
                 # Resolve package links in discovery, never on the catalog rendering path.
@@ -1285,6 +1321,14 @@ class SkillLoader:
 
                 if skill.broken and skill_file in entry.bound_skill_paths:
                     skill.name = entry.bound_skill_paths[skill_file]
+                # Optional installation metadata must never be opened under the
+                # shared catalog lock. Standard plugin projections are not market installs.
+                if entry.source == "user" and entry.directory != getattr(self, "_standard_plugin_skills", None):
+                    skill._market_marker = skill_file.parent / ".skill-installation.json"
+                if entry.package_versions:
+                    # A desktop package can include several nested Skills.
+                    skill.version = next((entry.package_versions[p] for p in skill_file.parents
+                                          if p in entry.package_versions), skill.version)
                 bound_package_skill = (
                     entry.source == "expert"
                     and entry.containment_root is not None
@@ -1486,6 +1530,13 @@ class SkillLoader:
                 "Using the last valid manifest if available."
             )
         else:
+            packages = data.get("packages")
+            entry.package_versions = {
+                entry.directory / pkg["directory"]: pkg["install"]["versionId"]
+                for pkg in (packages if isinstance(packages, list) else [])
+                if isinstance(pkg, dict) and isinstance(pkg.get("directory"), str)
+                and isinstance(pkg.get("install"), dict) and isinstance(pkg["install"].get("versionId"), str)
+            }
             if data.get("desktopManaged") is True:
                 # Old desktop catalogs may still advertise the retired direct-MCP guide.
                 raw_skills = [item for item in raw_skills

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +49,9 @@ from .session_prompts import (
 from .user_paths import state_path
 
 if TYPE_CHECKING:
+    from .agent import AgentRunOptions
+    from .agent_session import AgentSession
+    from .api import RunRequest
     from .plugins.builtins import SessionResources
     from .session_context import AgentIdentity
 
@@ -977,6 +981,55 @@ def create_application_runtime():
     """Create the application scope without exposing plugin internals to adapters."""
     from .plugins.runtime import PluginRuntime
     return PluginRuntime()
+
+
+def self_evolve_defaults(config: Config) -> dict[str, bool]:
+    """Expose only the two user preferences to hosts, never local storage settings."""
+    from .plugins.self_evolve.config import SelfEvolveConfig
+
+    settings = SelfEvolveConfig.model_validate(config.plugins.get("self_evolve", {}))
+    return {"learn": settings.learn, "use_experience": settings.use_experience}
+
+
+def self_evolve_overrides(raw: object) -> dict[str, bool]:
+    """Accept only the public turn switches. Other metadata cannot change local policy."""
+    if not isinstance(raw, dict):
+        raise ValueError("self_evolve must be an object")
+    overrides = {}
+    for name in ("learn", "use_experience"):
+        if name in raw:
+            if not isinstance(raw[name], bool):
+                raise ValueError(f"self_evolve.{name} must be a boolean")
+            overrides[name] = raw[name]
+    return overrides
+
+
+def user_submission_scope(session: AgentSession, request: RunRequest,
+                          options: AgentRunOptions | None) -> AbstractAsyncContextManager[None]:
+    """Prepare CLI and SDK user inputs before validating their selected Skills."""
+    if request.user_message is None and request.user_input is None:
+        # An outer host (ACP) owns the prompt, including its continuations.
+        return nullcontext()
+    switches = self_evolve_overrides(request.metadata.get("self_evolve", {}))
+    return self_evolve_turn(session, **switches, llm=getattr(options, "llm", None), start_runner=True)
+
+
+def self_evolve_turn(session: AgentSession, *, learn: bool | None = None, use_experience: bool | None = None,
+                     llm=None, start_runner: bool = False) -> AbstractAsyncContextManager[None]:
+    """Apply host overrides before Skill selection, without mutating shared Config."""
+    plugins = getattr(session, "plugin_session", None)
+    if plugins is None:
+        return nullcontext()
+
+    from .plugins.self_evolve.bindings import qa_scope
+    from .plugins.self_evolve.config import SelfEvolveConfig
+    from .plugins.self_evolve.runtime import ExperienceRuntime
+
+    runtime = plugins.activation.registry.get(ExperienceRuntime)
+    if runtime is None:
+        return nullcontext()
+    settings = SelfEvolveConfig.for_session(runtime.context, learn=learn, use_experience=use_experience)
+    return qa_scope(session, runtime, settings, llm=llm, start_runner=start_runner)
 
 
 def build_session_permission_policy(config, workspace, permission_mode, filesystem_policy):
