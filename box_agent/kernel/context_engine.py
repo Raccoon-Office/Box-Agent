@@ -9,6 +9,7 @@ import logging
 import math
 import re
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import Any, Callable, Final
 from uuid import uuid4
@@ -27,7 +28,9 @@ from ..schema.schema import RequestUsageSnapshot, TokenUsage
 from ..session_log import SessionLog, run_session_write
 from ..tools.base import Tool, ToolResult
 from ..tools.engine.contracts import ToolDefinitionView
-from .context_types import CompactedHistoryProjector, CompactionOutcome, CompactionPlan, RequestInputMeasurement
+from .context_types import (
+    CompactedHistoryProjector, CompactionInput, CompactionOutcome, CompactionPlan, RequestInputMeasurement,
+)
 from .tool_messages import InvalidToolHistory, tool_message_groups
 
 
@@ -1320,7 +1323,10 @@ async def _fit_fallback(
     prior_ranges = [pair for m in original if m.compaction_node is not None for pair in m.omitted_ranges or ()]
     had_notice = any(m.source == "runtime" and m.runtime_kind == "compaction_notice" for m in original)
     # Values count how many visible archive entries that anchor has shed.
-    kept = dict.fromkeys([primary] if previous is None else [previous, primary], 0)
+    # A prior summary often contains the only remaining copy of the goal.
+    # Preserve it even when two newer user turns follow it.
+    first = next((i for i in reversed(anchors) if not _is_real_user_message(original[i])), anchors[0])
+    kept = dict.fromkeys(sorted({first, previous or primary, primary}), 0)
 
     def rebuild():
         cut = chosen[0].start if chosen else len(original)
@@ -1359,6 +1365,11 @@ async def _fit_fallback(
         dropped_rounds += 1
         history, tokens, cut = rebuild()
 
+    if tokens > target and previous is not None and previous != first:
+        del kept[previous]
+        dropped_users += 1
+        history, tokens, cut = rebuild()
+
     for index in kept.copy():
         if tokens <= target:
             break
@@ -1373,14 +1384,84 @@ async def _fit_fallback(
                 history, tokens, cut = rebuild()
                 if tokens <= target:
                     break
-        if index == previous and tokens > target:
+        if index != primary and tokens > target:
             del kept[index]
             dropped_users += int(_is_real_user_message(anchor))
             history, tokens, cut = rebuild()
 
+    # If whole earlier requests did not fit, use the remaining space for
+    # excerpts. Keep the original archive for subsequent compactions.
+    if first not in kept and primary >= cut and tokens < target and not history[1].summary_body:
+        texts = _collect_earlier_user_texts(original, cut, session_log)
+        if texts:
+            # Bound work independently of the session length. Include the
+            # initial task even when it is outside the recent window.
+            selected = texts if len(texts) <= 12 else [texts[0], *texts[-11:]]
+            allowance = min(2_000, (target - tokens) // len(selected))
+            while allowance >= 128:
+                excerpts = [_bound_text_middle(text, allowance, label="earlier request") for text in selected]
+                content = "\n\n".join([_FALLBACK_HEAD_TEXT, *excerpts])
+                head = history[1].model_copy(update={"content": content, "earlier_user_messages": texts})
+                candidate = [history[0], head, *history[2:]]
+                cost = _calibrated_context_estimate(candidate, budget_tools, llm=llm, calibration=calibration)
+                if cost <= target:
+                    history, tokens = candidate, cost
+                    break
+                allowance //= 2
+
     degradation = ({"droppedRounds": dropped_rounds, "droppedEarlierUsers": dropped_users,
                     "droppedSkillBodies": 0, "droppedRuntimeState": []} if dropped_rounds or dropped_users else None)
     return history, tokens, degradation, cut
+
+
+async def recover_compaction(inputs: CompactionInput, failed: CompactionOutcome) -> CompactionOutcome:
+    """Make one local cut from the original history, never a failed candidate."""
+    messages = list(inputs.history)
+    if not messages or messages[0].role != "system" or not any(map(_is_anchor, messages[1:])):
+        return failed
+    target = max(1, inputs.token_limit - max(0, inputs.request_headroom_tokens or 0))
+    budget_tools = inputs.tools if inputs.estimate_tools is None else inputs.estimate_tools
+    hint = _session_log_hint(inputs.session_log, inputs.tools)
+    try:
+        history, tokens, degradation, cut = await _fit_fallback(
+            messages, llm=inputs.llm, target=target, budget_tools=budget_tools,
+            calibration=inputs.calibration, session_log=inputs.session_log, log_hint=hint,
+        )
+    except InvalidToolHistory:
+        return failed
+    except Exception as exc:
+        _log.warning("local history selection failed: %s", type(exc).__name__)
+        tokens = inputs.token_limit + 1
+    if tokens > inputs.token_limit:
+        # Last resort: keep user instructions and prior progress without relying
+        # on summary services, tool projections, or a partially built candidate.
+        cut = len(messages)
+        texts = _collect_earlier_user_texts(messages, cut, inputs.session_log)
+        if not texts:
+            return failed
+        body = next((m.summary_body for m in reversed(messages) if m.summary_body), "")
+        for limit in (target * 2, target, target // 2, target // 4, target // 8):
+            latest = _bound_text_middle(texts[-1], limit, label="latest request")
+            prior = _bound_text_middle(body or (texts[0] if len(texts) > 1 else ""), limit // 2, label="earlier")
+            head = Message(role="user", source="runtime", compaction_node="fallback_head",
+                           earlier_user_messages=texts, content="\n\n".join(filter(None, (
+                               _FALLBACK_HEAD_TEXT, prior, latest,
+                               "Recover missing constraints before acting. Do not repeat unconfirmed operations.", hint,
+                           ))))
+            history = [messages[0], head]
+            tokens = _calibrated_context_estimate(history, budget_tools, llm=inputs.llm, calibration=inputs.calibration)
+            if tokens <= inputs.token_limit:
+                break
+        else:
+            return failed
+        degradation = {"droppedRounds": sum(m.is_model_response for m in messages),
+                       "droppedEarlierUsers": len(texts) - 1, "droppedSkillBodies": 0, "droppedRuntimeState": []}
+    plan, history = _compaction_plan(messages, inputs.durable_history, cut, history)
+    return replace(
+        failed, messages=history, estimated_after=tokens, mode="fallback", still_over_limit=False,
+        summary_path="deterministic", provider_error=None, error_code=None, plan=plan, degradation=degradation,
+        protected_messages=len(messages) - cut,
+    )
 
 
 async def _maybe_summarize(

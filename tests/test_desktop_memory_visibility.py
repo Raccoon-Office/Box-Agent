@@ -497,7 +497,10 @@ async def test_failed_core_reads_leave_only_the_ordinary_context_limit(user_char
                 yield StreamEvent(type="text", delta="<summary>preserve the user request</summary>")
             else:
                 self.normal_calls += 1
-                assert any(message.role == "user" and ("x" * user_chars) in str(message.content) for message in messages)
+                if user_chars == 62_000:
+                    assert any("latest request content omitted" in str(m.content) for m in messages)
+                else:
+                    assert any(m.role == "user" and ("x" * user_chars) in str(m.content) for m in messages)
                 if self.normal_calls > 1:
                     assert messages[-1].role == "tool" and messages[-1].content == "{}"
                 if self.normal_calls <= 2:
@@ -519,14 +522,13 @@ async def test_failed_core_reads_leave_only_the_ordinary_context_limit(user_char
     done = next(event for event in events if isinstance(event, DoneEvent))
     assert not any(event[1] for event in activations)
     if user_chars == 62_000:
-        assert provider.summary_calls == provider.normal_calls == 0
-        assert len(compactions) == 1 and compactions[0].mode == "blocked"
-        assert not results and [error.error_code for error in errors] == ["CONTEXT_INPUT_BUDGET_EXCEEDED"]
-        assert done.stop_reason == StopReason.ERROR
+        assert provider.summary_calls == 0
+        assert len(compactions) == 1 and compactions[0].mode == "fallback"
     else:
-        assert not errors and not compactions and provider.normal_calls == 3
-        assert len(results) == 2 and all(result.success for result in results)
-        assert done.stop_reason == StopReason.END_TURN
+        assert not compactions
+    assert not errors and provider.normal_calls == 3
+    assert len(results) == 2 and all(result.success for result in results)
+    assert done.stop_reason == StopReason.END_TURN
 
 
 async def test_blocked_model_input_never_grants_visibility(bound):
