@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from stat import S_ISREG
 from threading import BoundedSemaphore, Lock, Thread
-from time import monotonic, time_ns
+from time import monotonic
 from urllib.parse import unquote
 
 from box_agent.skill_state import SkillReferenceSnapshot
@@ -23,7 +23,7 @@ from box_agent.tools.skill_loader import source_identity
 from box_agent.tools.skill_tool import GetSkillTool
 
 from .attribution import UNVERSIONED, SkillVersion
-from .models import valid_text
+from .models import valid_text, wall_clock_ns
 from .records import (
     HASHED_VERSION_CHARS, MAX_ITEMS, MAX_ITEM_CHARS, VERSION_FOLDER_CHARS, LocalRecords, atomic_write,
     file_key, ranked_observations, recorded_version, version_folder,
@@ -449,16 +449,16 @@ class UserSkillLoader:
         return self._finish(validation, views, projected)
 
     def validate_references(self, names):
-        started = time_ns()
+        started = wall_clock_ns()
         native = self.source.validate_references(names)
-        return self._with_documents(native, (started, time_ns()))
+        return self._with_documents(native, (started, wall_clock_ns()))
 
     async def avalidate_references(self, names, **kwargs):
         timeout = kwargs.get("timeout")
         deadline = monotonic() + (self.source.validation_timeout_seconds if timeout is None else timeout)
-        started = time_ns()
+        started = wall_clock_ns()
         native = await self.source.avalidate_references(names, **kwargs)
-        sampled = (started, time_ns())
+        sampled = (started, wall_clock_ns())
         settings = self.settings()
         if (not (settings.learn or settings.use_experience) or native.catalog is None
                 or not any(isinstance(ref, SkillReferenceSnapshot) for ref in native.references.values())):

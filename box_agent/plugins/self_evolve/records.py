@@ -9,11 +9,10 @@ from pathlib import Path
 import re
 from struct import Struct
 from tempfile import NamedTemporaryFile
-from time import time_ns
 from urllib.parse import quote
 
 from .attribution import UNVERSIONED, SkillVersion, fact_owner
-from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps
+from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps, wall_clock_ns
 from .store import lock_file, unlock_file
 
 MAX_ITEMS = 10
@@ -312,7 +311,7 @@ class LocalRecords:
                 copies.clear()
                 doc.pop("last_qa_id", None)
                 doc.pop("market_origins", None)
-                reset = time_ns()
+                reset = wall_clock_ns()
                 doc.update(facts={}, observations={}, reset_at=reset // 1_000_000, generation_started_ns=reset,
                            base_generation=doc.get("base_generation", 0) + 1)
             doc["base_revision"] = revision

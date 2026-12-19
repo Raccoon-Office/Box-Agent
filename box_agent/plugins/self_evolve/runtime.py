@@ -8,7 +8,6 @@ from functools import partial
 import logging
 import sqlite3
 from pathlib import Path
-from time import time_ns
 import weakref
 
 from box_agent.image_store import SessionImageStore
@@ -22,7 +21,7 @@ from .config import SelfEvolveConfig
 from .consolidator import ObservationConsolidator
 from .extractor import FactExtractor, UtilityModel
 from .log_reader import InvalidSource, LogReader
-from .models import PROMPT_VERSION, EvidenceRejected, Scope, digest
+from .models import PROMPT_VERSION, EvidenceRejected, Scope, digest, wall_clock_ns
 from .qa_context import error_windows
 from .skill_documents import SkillDocuments, bind_documents
 from .store import ExperienceStore
@@ -353,12 +352,12 @@ class LearningQueue:
         if live and isinstance(loader, SkillLoader):
             # Remember when the catalog was read: by the time the Skill lock is
             # held, a foreground read may already have confirmed a newer version.
-            started = time_ns()
+            started = wall_clock_ns()
             validation = await loader.avalidate_references((), allow_stale=False)
             if validation.timed_out or validation.catalog is None:
                 return 0
             loader = validation.catalog
-            sampled = (started, time_ns())
+            sampled = (started, wall_clock_ns())
         changed = await run_session_io(self.documents.sync, loader, self.records, self.store, skills, live, sampled)
         if changed:
             self.emit("self_evolve.skills_updated", files=changed)

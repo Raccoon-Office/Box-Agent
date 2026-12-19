@@ -197,3 +197,15 @@ def test_existing_full_digest_expert_folder_is_kept(tmp_path):
     legacy = tmp_path / "experts" / digest([str(root) for root in roots])
     legacy.mkdir(parents=True)
     assert expert_directory(tmp_path, roots) == legacy
+
+
+def test_wall_clock_orders_events_a_few_milliseconds_apart():
+    # Windows time.time_ns() before Python 3.13 ticks every ~15.6 ms, which
+    # made a version reset and the next catalog read share a stamp.
+    from box_agent.plugins.self_evolve.models import wall_clock_ns
+
+    first = wall_clock_ns()
+    time.sleep(0.002)
+    second = wall_clock_ns()
+    assert second > first
+    assert abs(first - time.time_ns()) < 1_000_000_000
