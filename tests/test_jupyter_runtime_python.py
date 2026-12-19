@@ -778,8 +778,45 @@ async def test_import_probe_runs_once_and_is_cached_until_packages_change(tmp_pa
     assert modes == ["spec", "import"]
     assert not (tmp_path / "sandbox" / jupyter_tool._SANDBOX_IMPORT_PROBE_STAMP).exists()
 
-    # A module that disappears is reported by the cheap lookup alone.
+    # A missing module does not hide a broken one: one repair pass needs both.
     (pkgs / "bench_mod_a.py").unlink()
     modes.clear()
-    assert await env._missing_required_packages(subprocess_env) == ["a-pkg"]
-    assert modes == ["spec"]
+    assert sorted(await env._missing_required_packages(subprocess_env)) == ["a-pkg", "b-pkg"]
+    assert modes == ["spec", "import"]
+
+
+@pytest.mark.asyncio
+async def test_import_probe_cache_tracks_transitive_dependencies_and_installs(tmp_path, monkeypatch):
+    """A dependency outside _REQUIRED_MODULES can break a required import; the cache must notice."""
+    _clear_python_runtime_env(monkeypatch)
+    pkgs = tmp_path / "pkgs"
+    (pkgs / "dep_pkg-1.0.dist-info").mkdir(parents=True)
+    (pkgs / "dep_pkg-1.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: dep-pkg\nVersion: 1.0\n")
+    (pkgs / "dep_mod.py").write_text("OK = 1\n")
+    (pkgs / "bench_top.py").write_text("import dep_mod\n")
+    monkeypatch.setattr(SandboxEnvironment, "_REQUIRED_MODULES", {"bench_top": "top-pkg"})
+    env = SandboxEnvironment(base_dir=tmp_path / "sandbox", runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable})
+    subprocess_env = {**jupyter_tool.os.environ, "PYTHONPATH": str(pkgs)}
+    stamp = tmp_path / "sandbox" / jupyter_tool._SANDBOX_IMPORT_PROBE_STAMP
+
+    assert await env._missing_required_packages(subprocess_env) == []
+    assert stamp.exists()
+
+    # Upgrading the dependency (new dist-info) breaks the required module's import.
+    (pkgs / "dep_pkg-1.0.dist-info").rename(pkgs / "dep_pkg-2.0.dist-info")
+    (pkgs / "dep_pkg-2.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: dep-pkg\nVersion: 2.0\n")
+    (pkgs / "dep_mod.py").write_text("raise ImportError('incompatible upgrade')\n")
+    assert await env._missing_required_packages(subprocess_env) == ["top-pkg"]
+    assert not stamp.exists()
+
+    # Any install through the sandbox drops a cached success before it runs.
+    (pkgs / "dep_mod.py").write_text("OK = 2\n")
+    assert await env._missing_required_packages(subprocess_env) == []
+    assert stamp.exists()
+
+    async def fake_install(packages):
+        return True, "ok"
+
+    monkeypatch.setattr(env, "_install_packages", fake_install)
+    assert await env.install_packages(["anything"]) == (True, "ok")
+    assert not stamp.exists()
