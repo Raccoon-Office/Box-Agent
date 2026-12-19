@@ -8,7 +8,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +16,7 @@ import pytest
 from box_agent.plugins.self_evolve import store
 from box_agent.plugins.self_evolve.models import digest
 from box_agent.plugins.self_evolve.records import (
-    WINDOWS_MAX_PATH, LocalRecords, PathTooLong, path_error, version_folder,
+    WINDOWS_MAX_PATH, LocalRecords, PathTooLong, atomic_write, path_error,
 )
 from box_agent.plugins.self_evolve.runtime import expert_directory
 from box_agent.plugins.self_evolve.skill_documents import SkillDocuments, _origin
@@ -117,57 +117,45 @@ def test_save_waits_for_a_lock_held_longer_than_ten_seconds_by_another_process(t
     assert records.load("demo")["skill"] == "demo"
 
 
-def test_version_folders_stay_short():
-    assert version_folder("1.0") == "v-1.0"
-    assert version_folder("2024.12.01-rc.1") == "v-2024.12.01-rc.1"
-    for version in ("0f8fad5b-d9cb-469f-a165-70867728950e", "版本" * 30):
-        folder = version_folder(version)
-        assert folder.startswith("h-") and len(folder) == 18
+@pytest.mark.parametrize("version", ["1.0", "0f8fad5b-d9cb-469f-a165-70867728950e", "版本" * 30])
+def test_copy_keeps_the_original_location_across_downgrades(tmp_path, version):
+    from urllib.parse import quote
+
+    docs = SkillDocuments(tmp_path / "skill-documents")
+    skill = SimpleNamespace(name="demo", skill_path=tmp_path / "demo" / "SKILL.md")
+    encoded = "v-" + quote(version, safe="")
+    folder = encoded if len(encoded) <= 255 else "h-" + digest(version)
+    previous = docs.root / "demo" / _origin(skill) / folder / "SKILL.md"
+    current = docs.path(skill, version)
+    atomic_write(current, b"published")
+    assert previous.read_bytes() == b"published"
+    # The previous publisher withdraws the advice in place. Reopening must
+    # not find another, stale copy even before a fresh sync.
+    atomic_write(previous, b"without advice")
+    reopened = SkillDocuments(docs.root)
+    assert reopened.path(skill, version).read_bytes() == b"without advice"
+    assert reopened._copies("demo") == {previous}
 
 
-def test_expert_copy_path_fits_windows_max_path():
-    # A long Windows profile, a non-default identity, an expert and a hub versionId.
-    memory = PureWindowsPath(r"C:\Users\firstname.lastname\.box-agent\memory")
-    base = memory / "identities" / ("0" * 64) / "self_evolve" / "experts" / ("0" * 16)
-    skill = SimpleNamespace(name="document-analysis-pro", skill_path=Path("/x/SKILL.md"))
-    relative = SkillDocuments(Path("skill-documents")).path(skill, "0f8fad5b-d9cb-469f-a165-70867728950e")
-    full = base.joinpath(*relative.parts)
-    pending = full.parent / ".pending-a1b2c3d4"
-    assert len(str(full)) < WINDOWS_MAX_PATH and len(str(pending)) < WINDOWS_MAX_PATH
-
-
-def test_legacy_copies_move_into_the_short_layout(tmp_path):
-    documents = SkillDocuments(tmp_path / "skill-documents")
-    skill = SimpleNamespace(name="demo", skill_path=tmp_path / "src" / "demo" / "SKILL.md")
-    origin = _origin(skill)
-    folder = documents.root / "demo"
-    long_version = "0f8fad5b-d9cb-469f-a165-70867728950e"
-    legacy = {
-        folder / origin / "v-1" / "SKILL.md": documents.path(skill, "1"),
-        folder / origin / ("v-" + long_version) / "SKILL.md": documents.path(skill, long_version),
-        folder / ("a" * 64) / ("h-" + "b" * 64) / "SKILL.md": folder / ("a" * 16) / ("h-" + "b" * 16) / "SKILL.md",
-    }
-    for path in legacy:
-        path.parent.mkdir(parents=True)
-        path.write_text(path.parent.name)
-    with documents.records.locked(documents.records.path("demo")):
-        copies = documents._copies("demo")
-    assert copies == set(legacy.values())
-    for old, new in legacy.items():
-        assert not old.exists() and new.read_text() == old.parent.name
-    assert not (folder / origin).exists() and not (folder / ("a" * 64)).exists()
-
-
-def test_existing_short_copy_wins_over_its_legacy_duplicate(tmp_path):
-    documents = SkillDocuments(tmp_path / "skill-documents")
-    skill = SimpleNamespace(name="demo", skill_path=tmp_path / "SKILL.md")
-    current = documents.path(skill, "1")
-    old = documents.root / "demo" / _origin(skill) / "v-1" / "SKILL.md"
-    for path, text in ((current, "new"), (old, "old")):
-        path.parent.mkdir(parents=True)
-        path.write_text(text)
-    assert documents._copies("demo") == {current}
-    assert current.read_text() == "new" and not old.exists()
+def test_long_expert_path_can_publish_replace_and_remove(tmp_path):
+    base = tmp_path / ("profile-" + "x" * 55) / "identities" / ("0" * 64) / "self_evolve"
+    directory = expert_directory(base, [tmp_path / "expert"])
+    docs = SkillDocuments(directory / "skill-documents")
+    skill = SimpleNamespace(name="document-analysis-pro", skill_path=tmp_path / "src" / "SKILL.md")
+    path = docs.path(skill, "0f8fad5b-d9cb-469f-a165-70867728950e")
+    assert len(str(path)) > WINDOWS_MAX_PATH
+    if os.name == "nt":
+        assert str(path).startswith("\\\\?\\")
+    records = docs.records
+    assert records.save({"skill": skill.name, "facts": {}, "observations": {}})
+    assert records.load(skill.name)["skill"] == skill.name
+    with records.locked(records.path(skill.name)):
+        atomic_write(path, b"published")
+        assert docs._copies(skill.name) == {path}
+        atomic_write(path, b"withdrawn")
+        assert path.read_bytes() == b"withdrawn"
+        path.unlink()
+        assert not docs._copies(skill.name)
 
 
 def test_unrelated_folders_are_left_alone(tmp_path):
@@ -176,6 +164,15 @@ def test_unrelated_folders_are_left_alone(tmp_path):
     stray.parent.mkdir(parents=True)
     stray.write_text("x")
     assert documents._copies("demo") == set() and stray.exists()
+
+
+def test_windows_storage_preserves_drive_unc_and_device_prefixes():
+    from box_agent.plugins.self_evolve.records import _windows_io_path
+
+    assert _windows_io_path(r"C:\user\memory") == r"\\?\C:\user\memory"
+    assert _windows_io_path(r"\\host\share\memory") == r"\\?\UNC\host\share\memory"
+    for path in (r"\\?\C:\user\memory", r"\\?\UNC\host\share\memory", r"\\.\C:\memory"):
+        assert _windows_io_path(path) == path
 
 
 def test_windows_long_path_failure_is_named():
@@ -190,13 +187,17 @@ def test_windows_long_path_failure_is_named():
     assert isinstance(path_error(Path("C:/x"), ranged, windows=True), PathTooLong)
 
 
-def test_existing_full_digest_expert_folder_is_kept(tmp_path):
+def test_expert_uses_one_record_store_across_downgrades(tmp_path):
     roots = [tmp_path / "expert"]
-    short = expert_directory(tmp_path, roots)
-    assert len(short.name) == 16 and short.parent == tmp_path / "experts"
-    legacy = tmp_path / "experts" / digest([str(root) for root in roots])
-    legacy.mkdir(parents=True)
-    assert expert_directory(tmp_path, roots) == legacy
+    previous = tmp_path / "experts" / digest([str(root) for root in roots])
+    current = LocalRecords(expert_directory(tmp_path, roots) / "records")
+    assert current.save({"skill": "demo", "facts": {}, "observations": {}, "last_qa_id": "before"})
+    older = LocalRecords(previous / "records")
+    assert older.load("demo")["last_qa_id"] == "before"
+    assert older.save({**older.load("demo"), "last_qa_id": "during"})
+    reopened = LocalRecords(expert_directory(tmp_path, roots) / "records")
+    assert reopened.load("demo")["last_qa_id"] == "during"
+    assert list(previous.parent.iterdir()) == [previous]
 
 
 def test_wall_clock_orders_events_a_few_milliseconds_apart():

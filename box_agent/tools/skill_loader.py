@@ -1523,12 +1523,16 @@ class SkillLoader:
             if not S_ISREG(mode):
                 raise ValueError("expected a regular file")
             manifest_text = manifest_path.read_text(encoding="utf-8")
+            # Remember the last observed text even if parsing fails. Keep the
+            # last valid versions until the contents actually change again.
+            if entry.package_versions:
+                entry.package_manifest = manifest_text
             data = json.loads(manifest_text)
             raw_skills = data.get("skills") if isinstance(data, dict) else None
             if not isinstance(raw_skills, list):
                 raise ValueError("missing 'skills' list")
         except (OSError, ValueError, RecursionError) as exc:
-            if isinstance(exc, OSError):
+            if isinstance(exc, (OSError, UnicodeError)):
                 # Read access can recover without changing the file signature.
                 entry.manifest_retry_at = perf_counter() + _MANIFEST_IO_RETRY_SECONDS
             _warn(

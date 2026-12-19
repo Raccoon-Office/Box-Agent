@@ -29,48 +29,37 @@ async def chat(session, **settings):
     assert [event.stop_reason for event in events if isinstance(event, DoneEvent)] == [StopReason.END_TURN]
 
 
-async def test_expert_storage_probe_is_lazy_bounded_and_retried(tmp_path, monkeypatch):
-    from box_agent.plugins.self_evolve import runtime as experience
+async def test_expert_session_never_probes_storage_to_choose_a_directory(tmp_path, monkeypatch):
     from box_agent.plugins.self_evolve.models import digest
 
     expert = loader_at(tmp_path / "package").get_skill("demo").skill_path.parent
     loader = SkillLoader(sources=[]).with_expert_skill_sources(["demo"], skill_directories=[expert])
-    app = create_runtime()
-    started, release, finished = Event(), Event(), Event()
-    original = experience.expert_directory
+    app, llm = create_runtime(), LearningProvider()
+    key = digest([str(root) for root in loader.expert_skill_directories])
+    original = Path.is_dir
+    probes = []
 
-    def stalled(*args):
-        started.set()
-        release.wait(5)
-        try:
-            return original(*args)
-        finally:
-            finished.set()
+    def check(path):
+        if path.name == key and path.parent.name == "experts":
+            probes.append(path)
+        return original(path)
 
-    monkeypatch.setattr(experience, "expert_directory", stalled)
-    llm = LearningProvider()
     try:
-        session, rt = await open_session(app, config_at(tmp_path, enabled=False), loader, llm)
-        assert not started.is_set()
-        ordinary = rt.directory
-        legacy = ordinary / "experts" / digest([str(root) for root in loader.expert_skill_directories])
-        legacy.mkdir(parents=True)
-        turn = asyncio.create_task(chat(session, learn=True, use_experience=True))
-        assert await asyncio.to_thread(started.wait, 2)
-        await asyncio.wait_for(turn, 2)
-        assert not finished.is_set() and not llm.learning
-        assert rt.store is None and not (ordinary / "local-learning.sqlite3").exists()
-
-        release.set()
-        assert await asyncio.to_thread(finished.wait, 2)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "is_dir", check)
+            session, rt = await open_session(app, config_at(tmp_path, enabled=False), loader, llm)
+            tool = session.agent.tools["get_skill"]
+            await chat(session, learn=False, use_experience=False)
+            assert not probes and rt.store is None
+            assert rt.directory.name == key and not rt.directory.exists()
         llm.requests.clear()
         await chat(session, learn=True, use_experience=True)
         await asyncio.wait_for(rt.drain(), 3)
-        assert rt.directory == legacy
+        assert session.agent.tools["get_skill"] is tool
+        assert not (rt.directory.parent.parent / "local-learning.sqlite3").exists()
         assert rt.store.jobs()[0]["state"] == "completed"
         assert llm.learning == ["experience_extract", "experience_consolidate"]
     finally:
-        release.set()
         await app.aclose()
 
 

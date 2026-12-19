@@ -368,6 +368,34 @@ async def test_same_stamp_skill_upgrade_refreshes_before_using_experience(tmp_pa
         await app.aclose()
 
 
+def test_unchanged_broken_desktop_manifest_is_only_parsed_once(tmp_path, monkeypatch):
+    manifest = tmp_path / "_manifest.json"
+    data = json.dumps({"skills": [], "packages": [{"directory": "demo", "install": {"versionId": "v1"}}]})
+    manifest.write_text(data)
+    stamp = manifest.stat().st_mtime_ns
+    loader = SkillLoader(sources=[(tmp_path, "builtin")])
+    loader.discover_skills()
+    reloads = []
+    original = loader.discover_skills
+
+    def discover():
+        reloads.append(True)
+        return original()
+
+    monkeypatch.setattr(loader, "discover_skills", discover)
+    manifest.write_text("!" + data[1:])
+    os.utime(manifest, ns=(stamp, stamp))
+    for _ in range(3):
+        with loader.source_transaction():
+            assert loader._sources[0].package_versions[tmp_path / "demo"] == "v1"
+    assert len(reloads) == 1
+    manifest.write_text(data.replace("v1", "v2"))
+    os.utime(manifest, ns=(stamp, stamp))
+    with loader.source_transaction():
+        assert loader._sources[0].package_versions[tmp_path / "demo"] == "v2"
+    assert len(reloads) == 2
+
+
 @pytest.mark.parametrize("same_mtime", [False, True])
 async def test_desktop_version_of_the_owning_package_controls_nested_skill(tmp_path, same_mtime):
     from tests.test_self_evolve_qa_switches import open_session, seed_experience

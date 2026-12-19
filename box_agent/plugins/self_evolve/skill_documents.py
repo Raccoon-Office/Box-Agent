@@ -9,13 +9,11 @@ from copy import copy
 from dataclasses import replace
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
 from stat import S_ISREG
 from threading import BoundedSemaphore, Lock, Thread
 from time import monotonic
-from urllib.parse import unquote
 
 from box_agent.skill_dependencies import SkillDependencyError
 from box_agent.skill_state import SkillReferenceSnapshot
@@ -26,8 +24,8 @@ from box_agent.tools.skill_tool import GetSkillTool
 from .attribution import UNVERSIONED, SkillVersion
 from .models import valid_text, wall_clock_ns
 from .records import (
-    HASHED_VERSION_CHARS, MAX_ITEMS, MAX_ITEM_CHARS, VERSION_FOLDER_CHARS, LocalRecords, atomic_write,
-    file_key, ranked_observations, recorded_version, version_folder,
+    MAX_ITEMS, MAX_ITEM_CHARS, LocalRecords, atomic_write, file_key, ranked_observations,
+    recorded_version, storage_path, version_folder,
 )
 
 BEGIN = "<!-- box-agent:self-evolve:begin -->"
@@ -98,38 +96,7 @@ def skill_version(skill, *, read_marker=True, sampled=None) -> str | None:
 
 
 def _origin(skill) -> str:
-    # The full digest identifies an installation in the records (market_origins).
     return sha256(str(skill.skill_path.absolute()).encode()).hexdigest()
-
-
-# Folder names stay short so copies fit within the Windows MAX_PATH.
-ORIGIN_FOLDER_CHARS = 16
-_ORIGIN_FOLDER = re.compile(r"[0-9a-f]{%d}" % ORIGIN_FOLDER_CHARS)
-_VERSION_FOLDER = re.compile(r"v-[\w.%%~-]{1,%d}|h-[0-9a-f]{%d}"
-                             % (VERSION_FOLDER_CHARS - 2, HASHED_VERSION_CHARS))
-# Copies published before the folders were shortened.
-_LEGACY_ORIGIN_FOLDER = re.compile(r"[0-9a-f]{64}")
-_LEGACY_VERSION_FOLDER = re.compile(r"v-[\w.%~-]+|h-[0-9a-f]{64}")
-
-
-def origin_folder(origin: str) -> str:
-    return origin[:ORIGIN_FOLDER_CHARS]
-
-
-def _current_folders(origin: str, version: str) -> tuple[str, str] | None:
-    """Map a legacy copy's folders to the current layout, or None if not ours."""
-    if _ORIGIN_FOLDER.fullmatch(origin) or _LEGACY_ORIGIN_FOLDER.fullmatch(origin):
-        origin = origin_folder(origin)
-    else:
-        return None
-    if _VERSION_FOLDER.fullmatch(version):
-        return origin, version
-    if not _LEGACY_VERSION_FOLDER.fullmatch(version):
-        return None
-    if version.startswith("h-"):
-        # Legacy hashed folders held the full digest of an over-long version.
-        return origin, "h-" + version[2:2 + HASHED_VERSION_CHARS]
-    return origin, version_folder(unquote(version[2:]))
 
 
 def _experience_block(items: Iterable[str]) -> str:
@@ -168,50 +135,21 @@ def _published_experience(body: str) -> str:
 
 class SkillDocuments:
     def __init__(self, root: Path):
-        self.root = root
+        self.root = storage_path(root)
         self.records = LocalRecords(root.parent / "records")
 
     def path(self, skill, version: str) -> Path:
-        return (self.root / file_key(skill.name) / origin_folder(_origin(skill))
-                / version_folder(version) / "SKILL.md")
+        return self.root / file_key(skill.name) / _origin(skill) / version_folder(version) / "SKILL.md"
 
     def _copies(self, key: str) -> set[Path]:
-        """Called under the Skill lock. Moves legacy copies into the current layout."""
         folder = self.root / key
         if folder.is_symlink():
             return set()
-        copies = set()
         # Only the generated origin/version pair belongs to this publisher.
-        for path in folder.glob("*/*/SKILL.md"):
-            if path.parent.is_symlink() or path.parent.parent.is_symlink():
-                continue
-            names = _current_folders(path.parent.parent.name, path.parent.name)
-            if names is None:
-                continue
-            target = folder / names[0] / names[1] / "SKILL.md"
-            if target != path:
-                target = self._migrate(path, target)
-            if target is not None:
-                copies.add(target)
-        return copies
-
-    @staticmethod
-    def _migrate(legacy: Path, target: Path) -> Path | None:
-        # A copy is derived from the JSON records, so a failed move only drops
-        # it: never leave withdrawn advice where a reader could still find it.
-        try:
-            if not target.exists():
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                os.replace(legacy, target)
-        except OSError:
-            pass
-        legacy.unlink(missing_ok=True)
-        for directory in (legacy.parent, legacy.parent.parent):
-            try:
-                directory.rmdir()
-            except OSError:
-                break
-        return target if target.is_file() else None
+        return {p for p in folder.glob("*/*/SKILL.md")
+                if re.fullmatch(r"[0-9a-f]{64}", p.parent.parent.name)
+                and re.fullmatch(r"v-[\w.%~-]+|(?:h-)?[0-9a-f]{64}", p.parent.name)
+                and not p.parent.is_symlink() and not p.parent.parent.is_symlink()}
 
     def select_version(self, skill, version, *, learn, sampled=None, market=False):
         key = file_key(skill.name)
@@ -296,11 +234,16 @@ class SkillDocuments:
         return changed
 
 
-class OptionalSkillReader:
-    """Bound optional filesystem reads without occupying a session worker."""
+class UserSkillLoader:
+    """Delegate access policy and resource paths to the source catalog. Only the body is user-local."""
 
-    def __init__(self):
+    def __init__(self, source, documents, settings):
+        self.source, self.documents, self.settings = source, documents, settings
+        self._views = {}
         self._reading = Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.source, name)
 
     def _start_read(self, operation, timeout):
         """Allow one read per loader. Only the caller can publish a timely result."""
@@ -331,7 +274,7 @@ class OptionalSkillReader:
             return None
         return result
 
-    async def read_optional(self, operation, timeout):
+    async def _read(self, operation, timeout):
         result = self._start_read(operation, timeout)
         if result is None:
             return None
@@ -339,18 +282,6 @@ class OptionalSkillReader:
             return await asyncio.wait_for(asyncio.wrap_future(result), timeout)
         except (asyncio.TimeoutError, OSError):
             return None
-
-
-class UserSkillLoader(OptionalSkillReader):
-    """Delegate access policy and resource paths to the source catalog. Only the body is user-local."""
-
-    def __init__(self, source, documents, settings):
-        super().__init__()
-        self.source, self.documents, self.settings = source, documents, settings
-        self._views = {}
-
-    def __getattr__(self, name):
-        return getattr(self.source, name)
 
     def _document(self, skill, use_experience, *, validated=False, sampled=None):
         generation = None
@@ -396,7 +327,7 @@ class UserSkillLoader(OptionalSkillReader):
         # when a refresh stalls, including after a withdrawal.
         views = self._views = {}
         if self.settings().use_experience:
-            views.update(await self.read_optional(self._load_views, self.source.validation_timeout_seconds) or {})
+            views.update(await self._read(self._load_views, self.source.validation_timeout_seconds) or {})
 
     def get_skill(self, name, *, include_disabled=False):
         original = self.source.get_skill(name, include_disabled=include_disabled)
@@ -484,7 +415,7 @@ class UserSkillLoader(OptionalSkillReader):
             return native
         views, projected = self._views, None
         if not native.timed_out:
-            projected = await self.read_optional(
+            projected = await self._read(
                 lambda: self._project(native, settings.use_experience, sampled), deadline - monotonic(),
             )
         return self._finish(native, views, projected)

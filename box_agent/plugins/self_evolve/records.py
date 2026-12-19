@@ -32,6 +32,21 @@ WINDOWS_MAX_PATH = 260
 _WINDOWS_FILENAME_EXCED_RANGE = 206
 
 
+def _windows_io_path(absolute: str) -> str:
+    """Use extended paths for private I/O without changing the on-disk layout."""
+    if absolute.startswith(("\\\\?\\", "\\\\.\\")):
+        return absolute
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
+
+
+def storage_path(directory: Path) -> Path:
+    if os.name == "nt":
+        return Path(_windows_io_path(os.path.abspath(directory)))
+    return directory
+
+
 class PathTooLong(OSError):
     """Reported as ``self_evolve.degraded`` with ``reason="path_too_long"``."""
 
@@ -184,17 +199,9 @@ def apply_operations(document: dict, operations: list[dict]) -> bool:
     return changed
 
 
-# A 36-character hub versionId is hashed too: it alone would cost 20 characters.
-VERSION_FOLDER_CHARS = 24
-HASHED_VERSION_CHARS = 16
-
-
 def version_folder(version: str) -> str:
-    """Readable for short versions; a digest prefix keeps long ones within MAX_PATH."""
     encoded = "v-" + quote(version, safe="")
-    if len(encoded) <= VERSION_FOLDER_CHARS:
-        return encoded
-    return "h-" + digest(version)[:HASHED_VERSION_CHARS]
+    return encoded if len(encoded) <= 255 else "h-" + digest(version)
 
 
 def _drop_other_versions(document: dict, revision: str, copies: set[Path]) -> bool:
@@ -217,7 +224,7 @@ def _drop_other_versions(document: dict, revision: str, copies: set[Path]) -> bo
 
 class LocalRecords:
     def __init__(self, directory: Path):
-        self.directory = directory
+        self.directory = storage_path(directory)
 
     def path(self, skill: str | None) -> Path:
         if skill is None:
