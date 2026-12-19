@@ -152,3 +152,34 @@ def test_glob_characters_in_the_workspace_path_do_not_hide_targets(tmp_path, wor
     for command in ('rm "$BOX_AGENT_SCRATCH_DIR/todo-test-1/tmp.py"', 'rm -f "$BOX_AGENT_SCRATCH_DIR"/*.tmp'):
         allowed, _ = guard.check("bash", {"command": command}, environment=env)
         assert allowed is None, (command, allowed.error)
+
+
+@pytest.mark.parametrize("workspace_name", ["ws with space", "ws*", "ws[1]"])
+@pytest.mark.parametrize("command", [
+    'rm -rf $BOX_AGENT_SCRATCH_DIR/tmp.py',                       # unquoted: split and globbed
+    'rm -rf ${BOX_AGENT_SCRATCH_DIR}/tmp.py',
+    'T="$BOX_AGENT_SCRATCH_DIR/run"; rm -rf $T',
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR"/tmp.py" "x',                 # quote reopened after the tail
+])
+def test_unquoted_scratch_operands_stay_conservative(tmp_path, workspace_name, command):
+    workspace = tmp_path / workspace_name
+    workspace.mkdir()
+    guard, env, scratch = _setup(workspace, "todo.py")
+    (scratch / "tmp.py").write_text("x")
+    denied, _ = guard.check("bash", {"command": command}, environment=env)
+    assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error
+
+
+@pytest.mark.parametrize("workspace_name", ["ws with space", "ws*", "ws[1]"])
+@pytest.mark.parametrize("command", [
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR/tmp.py"',
+    'rm -f "$BOX_AGENT_SCRATCH_DIR"/*.py',
+    'T="$BOX_AGENT_SCRATCH_DIR/run-$$"; rm -rf "$T"',
+])
+def test_quoted_scratch_operands_are_checked_by_path(tmp_path, workspace_name, command):
+    workspace = tmp_path / workspace_name
+    workspace.mkdir()
+    guard, env, scratch = _setup(workspace, "todo.py")
+    (scratch / "tmp.py").write_text("x")
+    allowed, _ = guard.check("bash", {"command": command}, environment=env)
+    assert allowed is None, allowed.error

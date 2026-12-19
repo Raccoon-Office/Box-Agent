@@ -678,6 +678,17 @@ def _paths_are_stable(inspection) -> bool:
     return True
 
 
+# The operand as written: the leading variable must sit inside double quotes, so
+# its value is neither word-split nor pathname-expanded. An unquoted tail may
+# only add plain name and glob characters (checked under both readings).
+_QUOTED_VAR_OPERAND_RE = re.compile(r'^"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)[^"`\\]*"[A-Za-z0-9_./*?\-]*$')
+
+
+def _operand_is_quoted(target: str, operands: list[tuple[str, str | None]]) -> bool:
+    raw = [written for value, written in operands if value == target]
+    return bool(raw) and all(written is not None and _QUOTED_VAR_OPERAND_RE.match(written) for written in raw)
+
+
 def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) -> list[str] | None:
     """Rewrite a target rooted at the session scratch directory to real paths.
 
@@ -736,6 +747,8 @@ def mutations(
     for invocation in inspection.invocations:
         name = Path(invocation.executable.replace("\\", "/")).name.lower()
         args = list(invocation.arguments)
+        written = list(invocation.raw_words[invocation.executable_index + 1:]) if invocation.raw_words else []
+        operands = list(zip(args, written + [None] * (len(args) - len(written))))
         if name in {"cd", "set-location"} and args:
             cwd = (cwd / args[-1]).resolve()
             directories.add(cwd)
@@ -769,7 +782,10 @@ def mutations(
         for target, operation in targets:
             # A target under the session scratch directory is rewritten to its real
             # path and then checked like any other path; nothing is exempted.
-            resolved = _resolve_scratch_target(target, command, scratch_dir)
+            # Unquoted expansions are word-split and globbed by the shell; only a
+            # double-quoted variable operand is resolved to concrete paths.
+            resolved = (_resolve_scratch_target(target, command, scratch_dir)
+                        if _operand_is_quoted(target, operands) else None)
             if resolved is not None:
                 result.extend(Mutation(Path(path).absolute(), operation) for path in resolved)
                 continue
