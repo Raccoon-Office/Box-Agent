@@ -21,6 +21,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import fnmatch
 import re
 from stat import S_ISREG
 from typing import Any
@@ -63,6 +64,22 @@ _HTML_BASE = re.compile(r'''<base\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^
 _DELETE = re.compile(r"(?:删除|删掉|移除|清空|清理|\bdelete\b|\bremove\b|\berase\b)", re.I)
 _NEGATED_DELETE = re.compile(r"(?:不要|不能|不得|禁止|别|保留|避免|不再|勿|防止|\bnot\b|\bnever\b|\bkeep\b|\bprevent\b)", re.I)
 _CONDITIONAL = re.compile(r"(?:如果|假如|若|例如|举例|假设|是否|能否|为什么|如何|怎么|告诉|说明|解释|分析|\bif\b|\bexample\b|\bwhether\b|\bhow\b|\bexplain\b|\bdescribe\b)", re.I)
+
+_DELETE_GLOB_RE = re.compile(r"(?<![\w/\\])(\*[\w*?\-]*\.[A-Za-z0-9]{1,10})(?![\w.])")
+_DELETE_EXTENSION_RE = re.compile(
+    r"(?:(?:所有|全部|全体|每个|每一个|一切|\ball\b|\bevery\b|\beach\b)[^。，,；;]{0,12}?"
+    r"(?<![\w/\\])\.([A-Za-z0-9]{1,10})(?![\w.])"
+    r"|(?<![\w/\\])\.([A-Za-z0-9]{1,10})\s*(?:文件|files?\b))",
+    re.I,
+)
+
+
+def _delete_patterns(clause: str) -> set[str]:
+    """File-name patterns a delete request names, such as ``*.log`` or "所有 .tmp 文件"."""
+    patterns = {glob.lower() for glob in _DELETE_GLOB_RE.findall(clause)}
+    for match in _DELETE_EXTENSION_RE.finditer(clause):
+        patterns.add(f"*.{(match.group(1) or match.group(2)).lower()}")
+    return patterns
 
 
 def _css_links(text: str) -> list[str]:
@@ -890,6 +907,9 @@ class ChatReferences:
                 for candidate in candidates:
                     if len(candidate) > 2 and re.search(r"(?<![A-Za-z0-9_./\\-])" + re.escape(candidate) + r"(?![A-Za-z0-9_./\\-])", clause):
                         return True
+                # "删掉所有 .log 文件" / "delete all *.tmp files" names the files by pattern.
+                if any(fnmatch.fnmatchcase(path.name.lower(), pattern) for pattern in _delete_patterns(clause)):
+                    return True
         return False
 
     def _prepare_check(self) -> None:
