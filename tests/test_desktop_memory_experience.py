@@ -340,7 +340,8 @@ async def test_producer_consumes_the_exact_native_prompt_without_tools_or_main_h
     runtime.close()
 
 
-async def test_background_experience_keeps_inherited_trace_and_exact_model_payloads(tmp_path):
+async def test_background_experience_keeps_inherited_trace_and_exact_model_payloads(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_LOG_FULL_PAYLOAD", "1")
     from box_agent.llm.llm_wrapper import LLMClient
     from box_agent.schema import LLMProvider
     from box_agent.session_trace import (

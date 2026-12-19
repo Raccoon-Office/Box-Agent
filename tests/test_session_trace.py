@@ -450,11 +450,20 @@ async def test_incomplete_stream_keeps_filtered_partial_output_at_default_log_le
 
 
 @pytest.mark.asyncio
-async def test_llm_wrapper_records_request_response_tokens_and_ttfb(tmp_path):
+@pytest.mark.parametrize("full", [None, "BOX_AGENT_LOG_FULL_PAYLOAD", "BOX_AGENT_SESSION_TRACE_FULL_REQUESTS"])
+async def test_llm_wrapper_records_request_response_tokens_and_ttfb(tmp_path, monkeypatch, full):
+    monkeypatch.delenv("BOX_AGENT_LLM_DEBUG_FULL_PAYLOAD", raising=False)
+    monkeypatch.delenv("BOX_AGENT_LOG_FULL_PAYLOAD", raising=False)
+    monkeypatch.delenv("BOX_AGENT_SESSION_TRACE_FULL_REQUESTS", raising=False)
+    if full:
+        monkeypatch.setenv(full, "1")
+    history = "past content " * 10000
+
     class FakeUnderlying:
         retry_callback = None
 
         async def generate_stream(self, messages, tools=None, **kwargs):
+            assert messages[1].content == history
             yield StreamEvent(type="text", delta="hello")
             yield StreamEvent(
                 type="finish",
@@ -481,7 +490,7 @@ async def test_llm_wrapper_records_request_response_tokens_and_ttfb(tmp_path):
         events = [
             event
             async for event in client.generate_stream(
-                [Message(role="user", content="full input")],
+                [Message(role="user", content="full input"), Message(role="assistant", content=history)],
                 [EchoTool()],
                 session_id="office-session-1",
                 turn_id="turn-1",
@@ -494,8 +503,15 @@ async def test_llm_wrapper_records_request_response_tokens_and_ttfb(tmp_path):
     records = _records(writer)
     request, response = records
     assert request["event"] == "llm.request"
-    assert request["data"]["messages"][0]["content"] == "full input"
-    assert request["data"]["tools"][0]["name"] == "echo"
+    if full:
+        assert request["data"]["messages"][0]["content"] == "full input"
+        assert request["data"]["messages"][1]["content"] == history
+        assert request["data"]["tools"][0]["name"] == "echo"
+    else:
+        assert "messages" not in request["data"] and "tools" not in request["data"]
+        assert request["data"]["message_count"] == 2
+        assert request["data"]["tool_count"] == 1
+        assert len(json.dumps(request)) < 1024
     assert response["event"] == "llm.response"
     assert response["llm_call_id"] == request["llm_call_id"]
     assert response["data"]["content"] == "hello"
@@ -512,7 +528,8 @@ async def test_llm_wrapper_records_request_response_tokens_and_ttfb(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_llm_wrapper_redacts_request_only_image_payload_from_trace(tmp_path):
+async def test_llm_wrapper_redacts_request_only_image_payload_from_trace(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_LOG_FULL_PAYLOAD", "1")
     class FakeUnderlying:
         retry_callback = None
 

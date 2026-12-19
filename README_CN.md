@@ -311,7 +311,9 @@ box-agent install-node      # 安装技能脚本使用的托管 Node.js 运行�
 
 ### Agent Trace 诊断
 
-运行 `box-agent trace-viewer` 可打开随包发布的离线开发者诊断页。打开 `~/.box-agent/log/sessions/` 可先查看按时间从新到旧排列的全部 trace 总览，再选择一次运行查看单轮指标、LLM/工具 Waterfall、原始事件，以及从 system prompt、user、assistant/tool 到 final response 的完整纵向链路；也可以直接打开单个 `.jsonl` 文件。
+运行 `box-agent trace-viewer` 可打开随包发布的离线开发者诊断页。打开 `~/.box-agent/log/sessions/` 可先查看按时间从新到旧排列的全部 trace 总览，再选择一次运行查看单轮指标、LLM/工具 Waterfall、原始事件，以及本轮用户输入、模型回复和工具调用；也可以直接打开单个 `.jsonl` 文件。
+
+默认情况下，`llm.request` 只记录消息数、工具数和请求元数据。要查看系统提示和历史消息，可在启动前设置 `BOX_AGENT_SESSION_TRACE_FULL_REQUESTS=1`。离线 ACP 评测默认开启此选项。全局调试开关 `BOX_AGENT_LOG_FULL_PAYLOAD=1` 也会记录完整请求。完整记录可能包含敏感内容并显著增加磁盘占用。
 
 ACP 和 CLI 都会自动创建 session trace。每次 CLI 启动写入独立的
 `cli-<唯一标识>.jsonl`；交互模式的各次用户输入使用不同的 turn ID。
