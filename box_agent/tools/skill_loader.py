@@ -1393,14 +1393,19 @@ class SkillLoader:
                     # directory is itself named "connector-...".
                     location = skill_file.absolute()
                     root = entry.directory.absolute()
+                    package_path = skill_file
                     for parent in (root, root.parent / "skill-versions"):
                         if location.is_relative_to(parent):
-                            directory = location.relative_to(parent).parts[0]
+                            package_path = location.relative_to(parent)
+                            directory = package_path.parts[0]
                             if directory.startswith("connector-"):
                                 skill.owner_id = directory.removeprefix("connector-")
+                                # Skip the connector directory and, for immutable installs, the revision.
+                                depth = 1 if parent == root else 2
+                                package_path = Path(*package_path.parts[depth:])
                             break
                     selector = connector_skill_selector(skill.owner_id, skill.name)
-                    connector_names.setdefault(selector, {})[skill_file] = skill
+                    connector_names.setdefault(selector, {})[package_path] = skill
                     # A disabled copy remains addressable for diagnostics, but
                     # cannot hide another connector's enabled plain-name entry.
                     if (current and current.source == "connector" and current.owner_id != skill.owner_id
@@ -1423,10 +1428,10 @@ class SkillLoader:
 
         # Qualified names remain stable when a package publishes a new immutable version.
         for name, files in connector_names.items():
-            for path, skill in files.items():
+            for package_path, skill in files.items():
                 selector = name
                 if len(files) > 1 or selector in all_skills:
-                    selector += "#" + sha256(str(path).encode()).hexdigest()[:16]
+                    selector += "#" + sha256(package_path.as_posix().encode()).hexdigest()[:16]
                 qualified = replace(skill, name=selector, declared_skill=skill)
                 all_skills[selector] = qualified
                 if is_enabled(skill):
