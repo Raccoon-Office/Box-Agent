@@ -37,7 +37,7 @@ from ..artifact_publication import (
 from ..session_log import SessionLogDurabilityError, run_session_write
 from .base import ToolResult
 from .shell_inspection import inspect_shell_command
-from .skill_scratch import SKILL_SCRATCH_DIR_NAME, protect_scratch_reference, release_scratch_reference
+from .skill_scratch import SKILL_SCRATCH_DIR_NAME, SKILL_SCRATCH_ENV, protect_scratch_reference, release_scratch_reference
 
 
 _CURRENT: ContextVar[tuple["ChatReferences", frozenset[Path]] | None] = ContextVar(
@@ -539,6 +539,33 @@ def _javascript_mutations(code: str, root: Path) -> list[Mutation]:
     return result
 
 
+# Shell tokens that only vary a name component (pid, random number); they cannot
+# turn a path into a parent directory, so treat them as literal characters.
+_OPAQUE_SHELL_TOKEN_RE = re.compile(r"\$\$|\$\{RANDOM\}|\$RANDOM\b")
+_LEADING_SHELL_VAR_RE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?=/|$)")
+
+
+def _command_temp_variables(command: str) -> dict[str, str]:
+    """Classify variables assigned in this command as fresh mktemp paths or scratch paths.
+
+    A name qualifies only when every assignment to it in the command does, so a
+    later reassignment to an arbitrary value keeps the conservative behaviour.
+    """
+    from .permissions import _SHELL_PATH_ASSIGNMENT_RE
+
+    kinds: dict[str, set[str]] = {}
+    for match in _SHELL_PATH_ASSIGNMENT_RE.finditer(command):
+        value = next((v for v in match.groups()[1:] if v is not None), "").strip()
+        if value.startswith(("$(mktemp", "`mktemp")):
+            kind = "fresh"
+        elif re.match(rf"^\$(?:\{{{SKILL_SCRATCH_ENV}\}}|{SKILL_SCRATCH_ENV}\b)(?:/|$)", value) and ".." not in value:
+            kind = "scratch"
+        else:
+            kind = "other"
+        kinds.setdefault(match.group(1), set()).add(kind)
+    return {name: next(iter(k)) for name, k in kinds.items() if len(k) == 1 and "other" not in k}
+
+
 def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=False) -> list[Mutation]:
     if tool_name == "execute_code":
         return _python_mutations(arguments.get("code", ""), root)
@@ -552,6 +579,7 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
     cwd = root
     directories = {root}
     result = []
+    temp_vars = _command_temp_variables(command)
     for invocation in inspection.invocations:
         name = Path(invocation.executable.replace("\\", "/")).name.lower()
         args = list(invocation.arguments)
@@ -586,6 +614,19 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
                 for directory in directories:
                     result.extend(_python_mutations(args[index + 1], directory))
         for target, operation in targets:
+            target = _OPAQUE_SHELL_TOKEN_RE.sub("0", target)
+            # `..` can climb out of a temp/scratch directory, so it keeps the old behaviour.
+            leading = None if ".." in Path(target).parts else _LEADING_SHELL_VAR_RE.match(target)
+            if leading and temp_vars.get(leading.group(1) or leading.group(2)) == "fresh":
+                continue  # A path this command just created with mktemp holds no chat files.
+            if leading and (
+                (leading.group(1) or leading.group(2)) == SKILL_SCRATCH_ENV
+                or temp_vars.get(leading.group(1) or leading.group(2)) == "scratch"
+            ):
+                # Session scratch always lives under <workspace>/.box-agent-scratch; only
+                # chat links into scratch can be affected, never ordinary workspace files.
+                result.append(Mutation((root / SKILL_SCRATCH_DIR_NAME).absolute(), "delete"))
+                continue
             if any(char in target for char in "$`{}"):
                 result.append(Mutation(root, "unresolved"))
                 continue
