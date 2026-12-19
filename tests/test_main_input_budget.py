@@ -395,16 +395,23 @@ async def test_larger_run_budget_is_clamped_to_model_before_compacting_and_sendi
     assert not [event for event in events if isinstance(event, ErrorEvent)]
 
 
+class LargeSchemaTool(Tool):
+    name = "large_tool"
+    parameters = {"type": "object", "properties": {}}
+
+    def __init__(self, size: int) -> None:
+        self._size = size
+
+    @property
+    def description(self) -> str:
+        return "schema " * self._size
+
+    async def execute(self):
+        pytest.fail("Budget validation must not execute tools")
+
+
 @pytest.mark.asyncio
-async def test_new_tool_schema_after_usage_is_compacted_then_blocked_locally():
-    class LargeTool(Tool):
-        name = "large_tool"
-        description = "schema " * 25_000
-        parameters = {"type": "object", "properties": {}}
-
-        async def execute(self):
-            pytest.fail("Budget validation must not execute tools")
-
+async def test_new_tool_schema_exceeding_main_budget_stops_before_summary():
     messages = [
         Message(role="system", content="system"),
         Message(role="user", content="before tool activation"),
@@ -414,15 +421,34 @@ async def test_new_tool_schema_after_usage_is_compacted_then_blocked_locally():
     ]
     async with wire_llm() as (llm, requests):
         events = [event async for event in run_agent_loop(
-            llm=llm, messages=messages, tools={"large_tool": LargeTool()},
+            llm=llm, messages=messages, tools={"large_tool": LargeSchemaTool(25_000)},
             token_limit=17_100, max_steps=1,
         )]
-    assert any(isinstance(event, SummarizationEvent) and event.mode == "blocked" for event in events)
-    assert any(isinstance(event, ErrorEvent) for event in events)
-    assert len(requests) == 1  # Only the independent summary fits without the schema.
-    assert requests[0]["messages"][-1]["content"].startswith(_SUMMARY_REQUEST)
-    assert not requests[0].get("tools")
+    assert requests == []
+    assert not any(isinstance(event, SummarizationEvent) for event in events)
+    error = next(event for event in events if isinstance(event, ErrorEvent))
+    assert error.error_code == "CONTEXT_INPUT_BUDGET_EXCEEDED"
+    assert messages[-1].content == "continue"
+
+
+@pytest.mark.asyncio
+async def test_schema_that_only_exceeds_summary_budget_still_allows_independent_summary():
+    messages = [
+        Message(role="system", content="system"),
+        Message(role="user", content="old request"),
+        Message(role="assistant", content="龘 " * 20_000),
+        Message(role="user", content="continue"),
+    ]
+    async with wire_llm() as (llm, requests), wire_llm(context_window=6_000) as (summary, summaries):
+        events = [event async for event in run_agent_loop(
+            llm=llm, summary_llm=summary, messages=messages, tools={"large_tool": LargeSchemaTool(4_000)},
+            token_limit=17_100, max_steps=1,
+        )]
+    assert not any(isinstance(event, ErrorEvent) for event in events)
     assert any(isinstance(event, SummarizationEvent) and event.summary_path == "independent" for event in events)
+    assert len(summaries) == 1 and not summaries[0].get("tools")
+    assert summaries[0]["messages"][-1]["content"].startswith(_SUMMARY_REQUEST)
+    assert len(requests) == 1 and requests[0]["tools"][0]["function"]["name"] == "large_tool"
 
 
 @pytest.mark.parametrize("binding,client_window,expected", [

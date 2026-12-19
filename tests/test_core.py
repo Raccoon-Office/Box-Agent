@@ -6811,17 +6811,11 @@ async def test_create_summary_passes_thinking_disabled_and_no_tools():
     assert sent[-1].role == "user"
     instruction = sent[-1].content
     assert "within 8192 tokens" in instruction
-    assert "list all user messages that are not tool results" in instruction
+    assert "at most 2000 tokens" in instruction
     assert "<summary>...</summary>" in instruction
-    assert "characters" not in instruction
-    assert "<analysis>" in instruction
-    example = instruction.split("<example>", 1)[1].split("</example>", 1)[0]
-    assert "<analysis>" not in example
-    assert example.strip().startswith("<summary>")
-    assert example.strip().endswith("</summary>")
-    assert "1. Primary Request and Intent:" in example
-    assert "6. All User Messages:" in example
-    assert "9. Optional Next Step:" in example
+    assert "Do not call tools" in instruction
+    assert "All User Messages" not in instruction
+    assert "Do not reproduce the conversation" in instruction
 
 
 @pytest.mark.asyncio

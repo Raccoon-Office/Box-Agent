@@ -233,11 +233,15 @@ async def test_context_budget_rejection_stops_kernel_before_provider(runtime):
     from box_agent.events import DoneEvent, ErrorEvent, StopReason
     from box_agent.runtime import run_agent_loop
 
+    calls = []
+
     class Provider:
         async def generate(self, *args, **kwargs):
+            calls.append(kwargs.get("call_kind"))
             raise AssertionError("Blocked context must not reach the provider")
 
         async def generate_stream(self, *args, **kwargs):
+            calls.append(kwargs.get("call_kind"))
             raise AssertionError("Blocked context must not reach the provider")
             yield
 
@@ -245,7 +249,10 @@ async def test_context_budget_rejection_stops_kernel_before_provider(runtime):
     events = [event async for event in run_agent_loop(
         llm=Provider(), messages=[Message(role="system", content="BASE " * 6000), Message(role="user", content="task")],
         tools={}, skill_engine=runtime, token_limit=1024, max_steps=1)]
-    assert any(isinstance(event, ErrorEvent) and "budget" in event.message for event in events)
+    assert calls == []
+    error = next(event for event in events if isinstance(event, ErrorEvent))
+    assert error.error_code == "CONTEXT_INPUT_BUDGET_EXCEEDED"
+    assert "budget" in error.message
     assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.ERROR for event in events)
     assert runtime.read_facts == ()
 
