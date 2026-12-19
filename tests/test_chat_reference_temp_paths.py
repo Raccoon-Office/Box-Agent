@@ -1,99 +1,113 @@
-"""Cleaning up a temp copy or a scratch file must not be read as deleting a chat file.
+"""Scratch cleanup is checked against the real session scratch path, not exempted.
 
-Regression for benchmark runs where `rm -rf "$TMP"` (TMP from mktemp) and
-`rm "$BOX_AGENT_SCRATCH_DIR/test_utils.py"` were refused with
-CHAT_REFERENCE_PROTECTED for the workspace's todo.py / utils.py.
+Regression for benchmark runs where `rm "$BOX_AGENT_SCRATCH_DIR/test_utils.py"` and
+`T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$" ... rm -rf "$T"` were refused with
+CHAT_REFERENCE_PROTECTED for the workspace's todo.py / utils.py: the variable could
+not be resolved, so every chat file was protected.
 """
 
+import os
 from pathlib import Path
 
 import pytest
 
-from box_agent.tools.chat_references import ChatReferences, mutations
+from box_agent.tools.base import ToolInvocationContext
+from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.chat_references import ChatReferences
+from box_agent.tools.engine.execution import invoke_tool_once
+from box_agent.tools.skill_scratch import SessionSkillScratch
 
 
-def _guard(tmp_path: Path, *names: str) -> ChatReferences:
+def _setup(tmp_path: Path, *names: str) -> tuple[ChatReferences, dict[str, str], Path]:
+    scratch = tmp_path / ".box-agent-scratch" / "session"
+    scratch.mkdir(parents=True)
     guard = ChatReferences(tmp_path)
     for name in names:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("keep")
         guard.retain(path)
-    return guard
+    return guard, {"BOX_AGENT_SCRATCH_DIR": str(scratch)}, scratch
 
 
 @pytest.mark.parametrize("command", [
-    'TMP=$(mktemp -d)\ncp todo.py "$TMP/todo.py"\ncd "$TMP"\npython3 todo.py list\nrm -rf "$TMP"',
-    'TMP="$(mktemp -d "$PWD/.box-agent-scratch/todo-test.XXXXXX")"; cd "$TMP"; rm -rf "$TMP"',
-    'T=`mktemp`; echo x > "$T"; rm -f "$T"',
-    'set -e; T=$(mktemp -d) && cd "$T" && rm -rf "$T"',
-    'A=$(mktemp -d); B="$BOX_AGENT_SCRATCH_DIR/x-$$"\nrm -rf "$A" "$B"',
     'rm "$BOX_AGENT_SCRATCH_DIR/test_utils.py"',
     'rm -f "${BOX_AGENT_SCRATCH_DIR}/out.json"',
     'T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; mkdir -p "$T"; cp todo.py "$T"/; cd "$T"; rm -rf "$T"',
+    'set -e; T="$BOX_AGENT_SCRATCH_DIR/run"\nrm -rf "$T"',
 ])
-def test_temp_and_scratch_cleanup_does_not_touch_workspace_chat_files(tmp_path, command):
-    guard = _guard(tmp_path, "todo.py", "utils.py")
-    denied, _ = guard.check("bash", {"command": command})
+def test_scratch_cleanup_does_not_touch_workspace_chat_files(tmp_path, command):
+    guard, env, _ = _setup(tmp_path, "todo.py", "utils.py")
+    denied, _ = guard.check("bash", {"command": command}, environment=env)
     assert denied is None, denied.error
 
 
 @pytest.mark.parametrize("command", [
-    'rm -rf "$X"',                                          # unknown variable
-    'TMP=$(mktemp -d); TMP=.; rm -rf "$TMP"',               # reassigned to the workspace
-    'rm "$BOX_AGENT_SCRATCH_DIR/../../todo.py"',            # climbs out of scratch
-    'TMP=$(mktemp -d "$PWD/x.XXXX"); rm "$TMP/../todo.py"',  # climbs out of a fresh dir
-    'T="$BOX_AGENT_SCRATCH_DIR/../.."; rm -rf "$T"',
+    'rm -rf "$X"',                                                       # unknown variable
     'rm todo.py',
-    # Review regressions: provenance must cover the whole value and every binding.
-    'T=$(mktemp -d ./tmp.XXXXXX)/..; rm "$T/todo.py"',           # traversal appended to mktemp
-    'T=$(mktemp -d) && T=. && rm "$T/todo.py"',                   # reassigned after &&
-    'T=$(mktemp -d) || T=.; rm "$T/todo.py"',
-    'T=$(mktemp -d); read T; rm "$T/todo.py"',                    # rebound without `=`
-    'T=$(mktemp -d); rm "$T/$X"',                                  # unknown suffix
-    'BOX_AGENT_SCRATCH_DIR=.; rm "$BOX_AGENT_SCRATCH_DIR/todo.py"',  # scratch overridden
+    'rm "$BOX_AGENT_SCRATCH_DIR/../todo.py"',                            # climbs out of scratch
+    'T="$BOX_AGENT_SCRATCH_DIR/../.."; rm -rf "$T"',
+    'rm "$BOX_AGENT_SCRATCH_DIR/$X"',                                    # unknown suffix
+    'BOX_AGENT_SCRATCH_DIR=.; rm "$BOX_AGENT_SCRATCH_DIR/todo.py"',      # scratch rebound
     'export BOX_AGENT_SCRATCH_DIR=.; rm "$BOX_AGENT_SCRATCH_DIR/todo.py"',
     'T="$BOX_AGENT_SCRATCH_DIR"; BOX_AGENT_SCRATCH_DIR=.; rm "$T/todo.py"',
-    "T=$(mktemp -d); rm -rf '$T'",                                 # literal name, single-quoted
-    # The binding must be proven to have run before the use.
-    'false && T=$(mktemp -d); rm "$T/todo.py"',                    # conditional assignment
-    'cd sub; T=$(mktemp -d); rm "$T/todo.py"',                     # not in the leading run
-    'T=$(mktemp -d) rm "$T/todo.py"',                              # prefix assignment: $T expands first
-    'if true; then T=$(mktemp -d); fi; rm "$T/todo.py"',
-    'A=$(mktemp -d) && T=$(mktemp -d); rm "$T/todo.py"',           # after &&
-    '( T=$(mktemp -d) ); rm "$T/todo.py"',                         # subshell binding
-    'f() { T=$(mktemp -d); }; rm "$T/todo.py"',
-    'false && T="$BOX_AGENT_SCRATCH_DIR/x"; rm "$T/todo.py"',
+    'false && T="$BOX_AGENT_SCRATCH_DIR/x"; rm "$T/todo.py"',            # conditional binding
+    'T="$BOX_AGENT_SCRATCH_DIR/x" rm "$T/todo.py"',                      # prefix assignment
+    'T="$BOX_AGENT_SCRATCH_DIR/a"; T="$BOX_AGENT_SCRATCH_DIR/b"; rm "$T"',  # ambiguous binding
+    "rm '$BOX_AGENT_SCRATCH_DIR/x'",                                     # literal name in cwd
+    # mktemp text is not proof that a new path was created.
+    'TMP=$(mktemp -d); cp todo.py "$TMP/"; rm -rf "$TMP"',
+    'T=$(mktemp -d) && rm "$T/todo.py"',
 ])
-def test_unsafe_or_unknown_targets_still_protect_chat_files(tmp_path, command):
-    guard = _guard(tmp_path, "todo.py")
-    denied, _ = guard.check("bash", {"command": command})
+def test_unprovable_targets_still_protect_chat_files(tmp_path, command):
+    guard, env, _ = _setup(tmp_path, "todo.py")
+    denied, _ = guard.check("bash", {"command": command}, environment=env)
     assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error
 
 
-def test_scratch_cleanup_still_protects_chat_links_inside_scratch(tmp_path):
-    guard = _guard(tmp_path, ".box-agent-scratch/abc/report.html")
-    denied, _ = guard.check("bash", {"command": 'rm -rf "$BOX_AGENT_SCRATCH_DIR"'})
-    assert denied is not None and "report.html" in denied.error
-
-
-def test_mutation_targets_for_scratch_and_fresh_temp_paths(tmp_path):
-    scratch = (tmp_path / ".box-agent-scratch").absolute()
-    assert mutations("bash", {"command": 'rm "$BOX_AGENT_SCRATCH_DIR/a.py"'}, tmp_path)[0].path == scratch
-    assert mutations("bash", {"command": 'D=$(mktemp -d); rm -rf "$D"'}, tmp_path) == []
-
-
-@pytest.mark.parametrize("name", ["report-$$.txt", "report-$RANDOM.txt"])
-def test_literal_dollar_file_names_stay_protected(tmp_path, name):
-    guard = _guard(tmp_path, name)
-    denied, _ = guard.check("bash", {"command": f"rm '{name}'"})
+def test_without_a_session_scratch_path_scratch_targets_stay_conservative(tmp_path):
+    guard, _, _ = _setup(tmp_path, "todo.py")
+    denied, _ = guard.check("bash", {"command": 'rm "$BOX_AGENT_SCRATCH_DIR/x.py"'})
     assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error
 
 
-def test_failed_mktemp_leaves_an_empty_variable_and_is_checked_as_such(tmp_path):
-    """If mktemp fails, "$T/x" is "/x": a chat file there must still be protected."""
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
+def test_symlink_inside_scratch_to_a_chat_file_is_protected(tmp_path):
+    guard, env, scratch = _setup(tmp_path, "todo.py")
+    try:
+        (scratch / "link.py").symlink_to(tmp_path / "todo.py")
+        (scratch / "linkdir").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not permitted")
+    for command in ('rm "$BOX_AGENT_SCRATCH_DIR/linkdir/todo.py"', 'mv "$BOX_AGENT_SCRATCH_DIR/linkdir" elsewhere'):
+        denied, _ = guard.check("bash", {"command": command}, environment=env)
+        assert denied is not None and "todo.py" in denied.error, command
+
+
+def test_a_referenced_scratch_preview_does_not_block_unrelated_scratch_cleanup(tmp_path):
+    guard, env, scratch = _setup(tmp_path, ".box-agent-scratch/session/report.html")
+    (scratch / "tmp.py").write_text("x")
+    allowed, _ = guard.check("bash", {"command": 'rm "$BOX_AGENT_SCRATCH_DIR/tmp.py"'}, environment=env)
+    assert allowed is None, allowed.error
+    for command in ('rm "$BOX_AGENT_SCRATCH_DIR/report.html"', 'rm -rf "$BOX_AGENT_SCRATCH_DIR"'):
+        denied, _ = guard.check("bash", {"command": command}, environment=env)
+        assert denied is not None and "report.html" in denied.error, command
+
+
+@pytest.mark.asyncio
+async def test_bash_tool_passes_its_own_scratch_path_to_the_guard(tmp_path):
     guard = ChatReferences(tmp_path)
-    outside = Path("/") / "box-agent-chat-ref-probe.txt"
-    guard.paths.add(outside.absolute())
-    denied, _ = guard.check("bash", {"command": f'T=$(mktemp -d); rm "$T/{outside.name}"'})
-    assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error
+    (tmp_path / "todo.py").write_text("keep")
+    guard.retain(tmp_path / "todo.py")
+    scratch = SessionSkillScratch(tmp_path)
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True, skill_scratch_dir=scratch)
+    tool.bypass_dangerous_command_approval = True  # isolate the chat-reference layer
+    assert tool.chat_reference_environment() == {"BOX_AGENT_SCRATCH_DIR": os.path.abspath(str(scratch.path))}
+    command = 'mkdir -p "$BOX_AGENT_SCRATCH_DIR" && echo x > "$BOX_AGENT_SCRATCH_DIR/t.txt" && rm "$BOX_AGENT_SCRATCH_DIR/t.txt"'
+    result = await invoke_tool_once(tool, {"command": command}, ToolInvocationContext(chat_references=guard))
+    assert result.success, result.error
+    assert (tmp_path / "todo.py").read_text() == "keep"
+
+
+def test_bash_tool_without_session_scratch_reports_no_environment(tmp_path):
+    assert BashTool(workspace_dir=str(tmp_path), non_interactive=True).chat_reference_environment() is None
