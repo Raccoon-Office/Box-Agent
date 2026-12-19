@@ -19,13 +19,22 @@ def _supplements(tx: Tx, sid: str, rid: str) -> list[Json]:
     return [json.loads(row["body"]) for row in rows]
 
 
+def input_facts(tx: Tx, sid: str, iid: str) -> Json | None:
+    """Read business receipts only for migrated sessions, never the obsolete log."""
+    row = tx.one("SELECT i.input_id,i.kind,i.fingerprint FROM agent_mongo_sessions m "
+                 "LEFT JOIN agent_input_receipts i ON i.sid=m.sid AND i.input_id=? WHERE m.sid=?", iid, sid)
+    if row is not None:
+        return dict(row) if row["input_id"] is not None else None
+    row = tx.one("SELECT body FROM agent_session_events WHERE sid=? AND input_id=? LIMIT 1", sid, iid)
+    return json.loads(row["body"])["record"]["data"]["input_facts"] if row else None
+
+
 def _committed(tx: Tx, sid: str, data: Json) -> bool | None:
     """None means not recorded. False means this ID committed with a different input."""
     iid = data["injectionId"]
-    row = tx.one("SELECT body FROM agent_session_events WHERE sid=? AND input_id=? LIMIT 1", sid, iid)
-    if row is None:
+    facts = input_facts(tx, sid, iid)
+    if facts is None:
         return None
-    facts = json.loads(row["body"])["record"]["data"]["input_facts"]
     return (facts.get("kind") == "user_supplement"
             and facts.get("fingerprint") == prompt_input(data["prompt"], {}, iid).fingerprint())
 

@@ -300,6 +300,8 @@ class ScheduleTool(Tool):
     @property
     def description(self) -> str:
         return {"list": "查询用户的定时计划及版本。", "cancel": "提交取消指定计划的草稿，等待用户确认。",
+                "pause": "提交暂停运行指定计划的草稿，保留计划设置，等待用户确认。",
+                "resume": "提交恢复已暂停计划的草稿，等待用户确认。",
                 "update": "提交完整的修改计划草稿，保留原计划中未修改的设置，等待用户确认。"}[self.action]
 
     @property

@@ -460,6 +460,7 @@ class SessionLog:
         self._staged: list[tuple[str, dict[str, Any], Future]] = []
         self.undispatched_header_seq: int | None = None
         self._durable_event_count = len(events)
+        self._resume_input_start: int | None = None
         self._surface: list[tuple[int, Message]] = []
         self._surface_without_legacy_wakes: list[tuple[int, Message]] | None = None
         self._surface_cursor: int | None = None if events else 0
@@ -1876,12 +1877,44 @@ class SessionLog:
         )
         return closers
 
+    @asynccontextmanager
+    async def batch_resume_with_input(self) -> AsyncIterator[None]:
+        """Let an exclusive sink-backed opener commit a clean boundary with its next input."""
+        if (self._commit_events is None or self._resume_input_start is not None
+                or not self._events or self._events[-1]["type"] != "turn/end"
+                or self._events[-1]["data"].get("reason", {}).get("kind") != "completed"):
+            yield
+            return
+        start = self._durable_event_count
+        self._resume_input_start = start
+        cancelled = False
+        try:
+            yield
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            self._resume_input_start = None
+            # Opening or validating the input can fail before its normal flush.
+            # Never retry a failed sink or commit a partially assembled input.
+            if (not self.failed and self._durable_event_count == start and len(self._events) == start + 1
+                    and self._events[start]["type"] == "session/end-seed"):
+                try:
+                    await run_session_write(self, self.flush)
+                except Exception:
+                    self._failed = True
+                    if not cancelled:
+                        raise
+                    # A failed cleanup cannot turn a cancelled owner into a failed run.
+                    _log.warning("Session resume boundary flush failed during cancellation")
+
     def prepare_resume(self) -> list[dict[str, Any]]:
-        """Close a crash-open lifecycle and durably delimit the loaded prefix."""
+        """Close a crash-open lifecycle and delimit the loaded prefix."""
 
         appended = self.repair_interrupted_turn()
         appended.append(self.append("session/end-seed", {}))
-        self.flush()
+        if len(appended) > 1 or self._resume_input_start != appended[-1]["seq"]:
+            self.flush()
         return appended
 
     def prepare_resume_projection(self, projection: SessionProjection) -> SessionProjection:

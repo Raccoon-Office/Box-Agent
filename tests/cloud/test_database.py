@@ -75,16 +75,16 @@ def test_database_compaction_and_replay_without_file(db, batch):
     reader.close()
 
 
-def test_other_tenant_can_run_concurrently_and_receipts_do_not_regress(db, batch, enqueue, scope):
+def test_other_tenant_can_run_concurrently_without_sharing_outputs(db, batch, enqueue, scope):
     other = replace(scope, tenant_id="another")
     enqueue(target=other)
     lease = db.claim("b", 30)
     assert lease.scope == other
-    event = db.emit(batch, "text", {})
-    for status in ("delivered", "read", "sent"):
-        db.delivery(batch.lease, dict(outputEventId=event["eventId"], status=status))
-    assert db.reported(batch.lease)[0]["status"] == "read"
-    assert db.reported(lease) == []
+    first = db.emit(batch, "text", {"delta": "one"})
+    second = db.emit(db.start(lease, 1), "text", {"delta": "two"})
+    assert first["sequence"] == second["sequence"] == 1
+    assert first["scope"] == scope.wire() and second["scope"] == other.wire()
+    assert first["eventId"] != second["eventId"]
 
 
 def test_invalid_output_rolls_back_whole_batch_and_both_sequences(db, batch):
@@ -146,3 +146,48 @@ def test_old_suspended_batch_never_reopens_over_later_history(db, batch, enqueue
     db.finish(current, "completed", {})
     db.release(current.lease)
     assert not db.resume(batch.lease.scope, batch.run_id)
+
+
+@pytest.mark.parametrize("concurrent_main_stop", [False, True])
+def test_blocked_run_allows_only_targeted_child_stop_and_keeps_original_position(db, scope, concurrent_main_stop):
+    from test_acp_relay import send
+    from test_control_recovery import bind_child
+    from test_input_reliability import cancel
+
+    send(db, scope, 1)
+    original = db.start(db.claim("old", 30), 8)
+    bind_child(db, original)
+    for _ in range(3):
+        db.record_failure(original)
+    db.release(original.lease)
+    send(db, scope, 2)
+    assert db.reserve("no-prompts", 30) is None
+    cancel(db, scope, 3, "T1", operationId="op")
+    stop = db.start(db.claim("targeted", 30), 8)
+    assert len(stop.events) == 1 and stop.events[0]["type"] == "run.cancel"
+    assert stop.events[0]["payload"]["operationId"] == "op"
+    assert stop.run_id != original.run_id
+    if concurrent_main_stop:
+        cancel(db, scope, 4, "T1")
+    db.finish(stop, "status", {"state": "not_active"})
+    db.release(stop.lease)
+    if not concurrent_main_stop:
+        assert db.reserve("still-blocked", 30) is None
+        assert db.resume(scope, original.run_id)
+    resumed = db.start(db.claim("resume", 30), 8)
+    assert resumed.run_id == original.run_id and resumed.events == original.events
+    assert bool(db.controls(resumed)) == concurrent_main_stop
+
+
+def test_receiver_never_gets_an_undisclosed_shorter_dispatch_deadline(db, batch):
+    from box_agent.cloud.database import DISPATCH_SECONDS
+
+    args = batch.lease.scope, batch.run_id, batch.lease.epoch, "action"
+    db.renew(batch.lease, DISPATCH_SECONDS / 2)
+    assert db.dispatch_remaining(*args) == 0
+    db.renew(batch.lease, 30)
+    assert db.dispatch_remaining(*args) == DISPATCH_SECONDS
+    db.renew(batch.lease, .01)
+    with db.tx() as tx:
+        row = tx.one("SELECT expires,until_at FROM agent_sessions JOIN agent_dispatch_grants USING(sid)")
+        assert row["expires"] >= row["until_at"]

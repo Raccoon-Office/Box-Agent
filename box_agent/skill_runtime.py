@@ -212,6 +212,9 @@ class SkillRuntime:
     def defer_materialized_acknowledgement(self, messages: list[Any]) -> None:
         self._pending_materialized_messages = list(messages)
 
+    def has_pending_materialized(self) -> bool:
+        return bool(self._pending_materialized_messages)
+
     def acknowledge_pending_materialized(self) -> None:
         if self._pending_materialized_messages:
             messages = self._pending_materialized_messages
