@@ -3,6 +3,7 @@
 import asyncio
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from threading import Event
 
@@ -344,6 +345,10 @@ async def test_desktop_version_of_the_owning_package_controls_nested_skill(tmp_p
             "packages": [{"directory": "snapshot/other", "install": {"versionId": other}},
                          {"directory": "snapshot/office", "install": {"versionId": version}}],
         }))
+        # The catalog notices changes by size and mtime. NTFS advances mtime only
+        # every ~15.6 ms, so a same-size rewrite must look like a later install.
+        publish.mtime = max(getattr(publish, "mtime", 0) + 1_000_000_000, manifest.stat().st_mtime_ns)
+        os.utime(manifest, ns=(publish.mtime, publish.mtime))
 
     publish("v1", "other")
     loader, app = SkillLoader(sources=[(root, "builtin")]), create_runtime()

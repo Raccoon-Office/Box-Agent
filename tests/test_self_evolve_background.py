@@ -327,6 +327,12 @@ async def test_interrupted_learning_is_not_sent_again_on_restart(tmp_path, monke
     finally:
         await asyncio.wait_for(app.aclose(), 2)
     assert cancelled.is_set()
+    # The cancelled worker records the failure after the shutdown grace period;
+    # a FULL-sync SQLite commit on Windows can take longer than that.
+    for _ in range(300):
+        if runtime.store.jobs()[0]["state"] != "running":
+            break
+        await asyncio.sleep(0.01)
     assert runtime.store.jobs()[0]["state"] == "failed"
 
     app = create_runtime()
