@@ -216,3 +216,28 @@ def test_powershell_fallback_reports_no_scratch_path(tmp_path):
     tool.is_windows = True
     tool._bundled_win_bash = None
     assert tool.chat_reference_environment() is None
+
+
+def test_a_differently_cased_alias_of_a_referenced_directory_is_protected(tmp_path):
+    """On case-insensitive volumes "Dir" and "dir" are one directory."""
+    guard, env, scratch = _setup(tmp_path, ".box-agent-scratch/session/dir/report.html")
+    (scratch / "other.tmp").write_text("x")
+    alias = scratch / "DIR"
+    if not alias.exists() or alias.samefile(scratch / "dir") is False:
+        pytest.skip("case-sensitive filesystem")
+    for command in ('rm -rf "$BOX_AGENT_SCRATCH_DIR/DIR"', 'rm "$BOX_AGENT_SCRATCH_DIR/DIR/REPORT.HTML"'):
+        denied, _ = guard.check("bash", {"command": command}, environment=env)
+        assert denied is not None and "report.html" in denied.error, command
+    allowed, _ = guard.check("bash", {"command": 'rm "$BOX_AGENT_SCRATCH_DIR/other.tmp"'}, environment=env)
+    assert allowed is None, allowed.error
+
+
+def test_identity_check_catches_aliases_path_comparison_misses(tmp_path):
+    """Filesystem-independent: a symlinked alias of a referenced directory's parent."""
+    guard, env, scratch = _setup(tmp_path, ".box-agent-scratch/session/dir/report.html")
+    try:
+        (tmp_path / "alias").symlink_to(scratch / "dir", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted")
+    # The lexical alias path is outside scratch; only identity links it to the reference.
+    assert [ref.name for ref in guard.affected(tmp_path / "alias")] == ["report.html"]

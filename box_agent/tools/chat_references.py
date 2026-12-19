@@ -1052,6 +1052,28 @@ class ChatReferences:
             closure.add(parent)
         return closure
 
+    def _affected_by_identity(self, path: Path, known: set[Path]) -> set[Path]:
+        """References that are, or live under, the same filesystem object as ``path``.
+
+        Path comparison misses aliases such as a different letter case on a
+        case-insensitive volume, so compare device and inode of the target with
+        each reference and its ancestors. Only adds protection.
+        """
+        try:
+            target = path.stat()
+        except OSError:
+            return set()
+        found = set()
+        for ref in self.paths - known:
+            for candidate in (ref, *ref.parents):
+                try:
+                    if os.path.samestat(candidate.stat(), target):
+                        found.add(ref)
+                        break
+                except OSError:
+                    continue
+        return found
+
     def affected(self, path: Path) -> set[Path]:
         lexical = Path(os.path.abspath(path))
         path = path.resolve()
@@ -1064,6 +1086,7 @@ class ChatReferences:
                 for ref in self.paths:
                     if ref.is_file() and ref.samefile(path):
                         result.add(ref)
+        result |= self._affected_by_identity(path, result)
         if not path.name:
             return result
         return result
