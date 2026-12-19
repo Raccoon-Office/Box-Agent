@@ -42,6 +42,8 @@ def batch(db, enqueue):
 def directory():
     return {"devices": [
         {"deviceId": device, "deviceName": name, "online": online, "autoStartOnDispatch": not online,
-         "capabilities": ["session.execute", "session.history"], "authorization": {"execute": True}}
+         "deviceVersion": "mock-1", "authorization": {"execute": True},
+         "capabilities": ["session.execute", "session.history", "session.start.title", "session.artifacts",
+                          "input.respond"]}
         for device, name, online in (("managed-01", "云沙盒", False), ("d1", "办公电脑", True))
     ]}

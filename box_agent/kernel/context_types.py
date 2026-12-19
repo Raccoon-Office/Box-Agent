@@ -19,6 +19,19 @@ if TYPE_CHECKING:
 CompactedHistoryProjector = Callable[..., list[Message] | Awaitable[list[Message]]]
 
 
+@dataclass(frozen=True, slots=True)
+class RequestCommit:
+    """Keep the callback callable for hosts. Check for work only at dispatch."""
+    commit: Callable[[], None]
+    pending: Callable[[], bool]
+
+    def __call__(self) -> None:
+        self.commit()
+
+
+empty_request_callback = RequestCommit(lambda: None, lambda: False)
+
+
 def project_ordered_history(
     messages: list[Message], project: Callable[[list[Message]], list[Message]],
 ) -> list[Message]:

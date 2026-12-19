@@ -48,9 +48,11 @@ async def accept_device_event(runtime: AgentRuntime, executor: SessionExecutor) 
     allowed = (not isinstance(request, dict) or "rawOutput" not in request
                or await asyncio.to_thread(valid_payer))
     child = await asyncio.to_thread(executor.store.child, lease, operation) if allowed else None
+    supports_answer = child and child["progress"].get("_inputRespond") is True
     pending = None
     if allowed and not child and not data.get("statusOnly"):
         pending = await asyncio.to_thread(executor.store.unresolved_dispatch, lease, operation)
+        supports_answer = pending and "input.respond" in pending[1].get("_deviceFeatures", [])
         if pending and pending[2] is not None:
             method, params, receipt = pending
             await asyncio.to_thread(executor.store.resolve, batch, operation, method, params, receipt)
@@ -65,6 +67,10 @@ async def accept_device_event(runtime: AgentRuntime, executor: SessionExecutor) 
     progress = None
     reply = error(rpc, -32602, "Unknown or invalid device event")
     if child and turn_identity(child) == turn_identity(data):
+        if isinstance(request, dict) and "rawOutput" in request and not supports_answer:
+            # A task with no negotiated answer path can show its question,
+            # but must not create a card the user cannot submit.
+            data = {**data, "inputRequest": {"question": request.get("question")}}
         store, log = await runtime.cache.borrow(batch)
         broker = executor.bind_devices(log)
         try:

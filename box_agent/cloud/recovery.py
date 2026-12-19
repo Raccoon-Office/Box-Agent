@@ -29,6 +29,11 @@ def can_resume(tx: Tx, sid: str, rid: str, log_size: int) -> bool:
                  "AND state IN ('suspended','blocked')", sid, rid)
     if not run or run["suspend_seq"] is None:
         return False
+    marker = tx.one("SELECT m.generation,m.replacing_size,r.generation AS original,r.device_only "
+                    "FROM agent_mongo_sessions m LEFT JOIN agent_suspended_logs r ON m.sid=r.sid AND r.rid=? "
+                    "WHERE m.sid=?", rid, sid)
+    if marker and (marker["replacing_size"] is not None or marker["original"] != marker["generation"]):
+        return False
     if log_size == run["suspend_seq"]:
         return True
     # Allow only unstarted system triggers to pick up later context. A device
@@ -40,6 +45,8 @@ def can_resume(tx: Tx, sid: str, rid: str, log_size: int) -> bool:
     event = json.loads(source["body"]) if source else {}
     if not event.get("acp", {}).get("background") or event["type"] not in ("timer.triggered", "session.updated"):
         return False
+    if marker:
+        return bool(marker["device_only"])
     rows = tx.execute("SELECT body FROM agent_session_events WHERE sid=? AND seq>=? AND seq<?",
                       sid, run["base_seq"], run["suspend_seq"]).fetchall()
     return (len(rows) == run["suspend_seq"] - run["base_seq"]

@@ -60,7 +60,6 @@
         "session.waiting",
         "timer.triggered",
         "run.cancel",
-        "delivery.updated",
         "memory.revoked"
       ]
     },
@@ -101,13 +100,6 @@
     {
       "if": {"properties": {"type": {"const": "run.cancel"}}},
       "then": {"properties": {"payload": {"anyOf": [{"required": ["runId"]}, {"required": ["operationId"]}]}}}
-    },
-    {
-      "if": {"properties": {"type": {"const": "delivery.updated"}}},
-      "then": {"properties": {"payload": {
-        "required": ["outputEventId", "status"],
-        "properties": {"status": {"enum": ["sent", "delivered", "read", "failed"]}}
-      }}}
     }
   ],
   "additionalProperties": false

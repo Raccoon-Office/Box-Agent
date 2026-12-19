@@ -1,7 +1,5 @@
 """Recovery across ACP admission, the durable outbox and a replacement writer."""
 
-from types import SimpleNamespace
-
 import httpx
 import pytest
 
@@ -9,12 +7,10 @@ from box_agent.cloud.application import AssistantApplication
 from box_agent.cloud.database import LostLease, SessionStore
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.worker import Worker
-from box_agent.events import ContentEvent, StepStart
 from box_agent.schema import Message, StreamEvent
 from test_acp_relay import packets, send
 from test_reverse_acp import SupportingServices, callback, delegate
 from test_runtime import Model, backend_for, discover, host
-from test_worker import Gate, setup
 
 
 def start_timer(db, scope):
@@ -35,55 +31,43 @@ def append_user_message(db, lease, body):
         log.close()
 
 
-@pytest.mark.parametrize("boundary", ["tool", "input"])
-@pytest.mark.parametrize("prefix", ["", "完成", "完成了"])
-def test_restored_answer_resumes_only_final_message_after_drafts(db, scope, boundary, prefix):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["tool", "input", "none"])
+@pytest.mark.parametrize("draft", ["", "完成", "完成了"])
+async def test_sql_takeover_never_resumes_or_regenerates_a_draft(db, scope, boundary, draft):
     send(db, scope, 1)
     batch = db.start(db.claim("original", 30), 8)
-    db.emit(batch, "text", {"delta": "checking"})
+    if draft:
+        db.emit_many(batch, [("text", {"delta": c}) for c in draft])
     if boundary == "tool":
         tool = {"tool": "session_get_turn", "toolCallId": "lookup"}
         db.emit(batch, "tool.start", tool)
         db.emit(batch, "tool.end", {**tool, "success": True})
-    else:
+    elif boundary == "input":
         db.emit(batch, "input", {"injectionId": "hint", "text": "also check the date"})
-    if prefix:
-        db.emit_many(batch, [("text", {"delta": c}) for c in prefix])
     db.mark_sent(db.unsent(100))
     db.renew(batch.lease, -1)
-    replacement = db.start(db.claim("next", 30), 8)
-    db.finish(replacement, "completed", {"text": "完成了", "restored": True})
-    *updates, terminal = packets(db)
-    assert terminal["id"] == "web/1"
-    assert terminal["result"]["stopReason"] == "end_turn"
-    assert [u["params"]["update"]["content"]["text"] for u in updates] == (
-        ["完成了"[len(prefix):]] if prefix != "完成了" else []
-    )
-
-
-@pytest.mark.asyncio
-async def test_multiple_generations_within_one_run_use_current_step_for_recovery(db, scope):
-    async def stream():
-        for n in (1, 2):
-            yield SimpleNamespace(payload=StepStart(n, 10))
-            yield SimpleNamespace(payload=ContentEvent("同"))
-
-    send(db, scope, 1)
-    batch = db.start(db.claim("first", 30), 8)
-    worker = setup(db, Gate())
+    api, model = backend_for(db, []), Model()
+    model.responses = ["完成了"]
+    worker = Worker(AssistantApplication(api, host(db, model)))
     try:
-        await worker.runtime._stream(batch, SimpleNamespace(events=stream), None, {})
+        assert await worker.once()
+        *updates, terminal = packets(db)
+        assert terminal["id"] == "web/1"
+        if draft:
+            assert terminal["error"]["code"] == -32603
+            assert not updates and not model.requests
+        else:
+            assert terminal["result"]["stopReason"] == "end_turn"
+            assert len(model.requests) == 1
+            assert [u["params"]["update"]["content"]["text"] for u in updates] == ["完成了"]
     finally:
-        await worker.application.api.close()
-    db.renew(batch.lease, -1)
-    batch = db.start(db.claim("next", 30), 8)
-    db.finish(batch, "completed", {"text": "同同答复", "restored": True})
-    chunks = [p["params"]["update"]["content"]["text"] for p in packets(db)[:-1]]
-    assert chunks == ["同", "同", "同答复"]
+        worker.runtime.cache.evict(all_logs=True)
+        await api.close()
 
 
 @pytest.mark.asyncio
-async def test_replacement_replays_logged_final_message_without_repeating_tool_or_model(db, scope, monkeypatch):
+async def test_replacement_does_not_append_a_tail_even_with_logged_final_answer(db, scope, monkeypatch):
     class Draft(Model):
         async def generate_stream(self, **kwargs):
             if not self.requests:
@@ -113,7 +97,8 @@ async def test_replacement_replays_logged_final_message_without_repeating_tool_o
         assert await Worker(AssistantApplication(api, replacement)).once()
         chunks = [p["params"]["update"]["content"]["text"] for p in packets(db)
                   if p.get("params", {}).get("update", {}).get("sessionUpdate") == "agent_message_chunk"]
-        assert chunks == ["checking...", "Fi", "nal answer"]
+        assert chunks == ["checking...", "Fi"]
+        assert packets(db)[-1]["error"]["code"] == -32603
         assert packets(db)[-1]["id"] == "web/1"
         assert len(model.requests) == 2
         assert sum(op["method"] == "device.list" for op in calls) == 1
@@ -219,13 +204,3 @@ def test_background_run_with_history_or_a_dispatch_cannot_replay_over_later_chat
     db.finish(chat, "completed", {})
     db.release(chat.lease)
     assert not db.resume(scope, timer.run_id)
-
-
-def test_failed_delivery_overrides_sent_without_downgrading_delivery_or_read(db, batch):
-    output = db.emit(batch, "text", {"delta": "test"})
-    for status, expected in [
-        ("sent", "sent"), ("failed", "failed"), ("sent", "failed"),
-        ("delivered", "delivered"), ("failed", "delivered"), ("read", "read"), ("failed", "read"),
-    ]:
-        db.delivery(batch.lease, {"outputEventId": output["eventId"], "status": status})
-        assert db.reported(batch.lease)[0]["status"] == expected

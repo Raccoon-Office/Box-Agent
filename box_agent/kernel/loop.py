@@ -76,7 +76,7 @@ from .context_engine import (
 )
 from .context_types import (
     CompactionInput, CompactionOutcome, ContextCompactionState, InitialContextTransition,
-    RequestInputMeasurement, project_ordered_history,
+    RequestCommit, RequestInputMeasurement, project_ordered_history,
 )
 from .ports import KernelServices
 from .tool_messages import ToolMessageCommitter, session_log_messages
@@ -1489,7 +1489,9 @@ async def _run_agent_loop_impl(
         return event
 
     async def publish_compaction(result: CompactionOutcome):
-        snapshot = list(messages) if memory_extractor and result.messages is not None else None
+        if result.messages is None:
+            return None
+        snapshot = list(messages) if memory_extractor else None
         event = await run_session_write(session_log, commit_compaction, result)
         if snapshot is not None and event is not None:
             asyncio.create_task(memory_extractor.maybe_extract(snapshot, "pre_summarize", turn_id=memory_turn_id))
@@ -1610,11 +1612,14 @@ async def _run_agent_loop_impl(
             ).apply(messages)
 
         # ── Fresh tool-result aggregate budget (Layer 1) ───
-        budget_outcome = await run_session_write(
-            session_log, tool_messages.apply_fresh_budget, result_storage,
-            tools=tools, session_id=session_id, step=step + 1,
-        )
-        if budget_outcome.persisted_count:
+        # A custom store can enforce additional policy even on plain text.
+        budget_outcome = None
+        if type(result_storage) is not ToolResultStorage or tool_messages.may_have_fresh_results():
+            budget_outcome = await run_session_write(
+                session_log, tool_messages.apply_fresh_budget, result_storage,
+                tools=tools, session_id=session_id, step=step + 1,
+            )
+        if budget_outcome is not None and budget_outcome.persisted_count:
             _log.info(
                 "tool_result_budget persisted=%d fresh=%d before=%d after=%d limit=%d",
                 budget_outcome.persisted_count,
@@ -2102,7 +2107,9 @@ async def _run_agent_loop_impl(
             if cancelled():
                 yield await cancellation_done_event()
                 return
-            if callable(on_request_committed):
+            if callable(on_request_committed) and (
+                type(on_request_committed) is not RequestCommit or on_request_committed.pending()
+            ):
                 await run_session_write(session_log, on_request_committed)
             if initial_context_transition is not None:
                 initial_context_transition.commit()

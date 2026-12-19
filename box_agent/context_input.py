@@ -18,7 +18,7 @@ from .kernel.context_engine import (
     context_text_counter,
     request_input_tokens, skill_reference_budget_chars,
 )
-from .kernel.context_types import ContextCompactionState, InitialContextTransition, project_ordered_history
+from .kernel.context_types import ContextCompactionState, InitialContextTransition, RequestCommit, project_ordered_history
 from .schema import Message
 from .session_log import run_on_session_loop, run_session_write
 from .llm.capabilities import bound_context_token_limit
@@ -157,11 +157,15 @@ class DefaultContextEngine:
         self._session_store = session_store
         self._input_adoptions = set()
         self._input_settled = set()
-        for event in getattr(session_store, "events", ()):
-            if event["type"] == "input/adopted":
-                self._input_adoptions.add(event["data"]["id"])
-            elif event["type"] == "assistant/message" and not event["data"].get("surfaceDerived"):
-                self._input_settled.update(self._input_adoptions)
+        # SessionLog.events materializes a detached copy of the entire history.
+        # Only adopted inputs can contribute to either recovery set.
+        has_event = getattr(session_store, "has_event_type", None)
+        if not callable(has_event) or has_event("input/adopted"):
+            for event in getattr(session_store, "events", ()):
+                if event["type"] == "input/adopted":
+                    self._input_adoptions.add(event["data"]["id"])
+                elif event["type"] == "assistant/message" and not event["data"].get("surfaceDerived"):
+                    self._input_settled.update(self._input_adoptions)
         if self.image_context is None:
             from .image_context import ImageContext
             self.image_context = ImageContext(session_store)
@@ -614,7 +618,15 @@ class DefaultContextEngine:
                         previous_on_committed()
                     acknowledge()
 
-                on_committed = commit_materialized
+                from .skill_runtime import SkillRuntime
+
+                runtime = self.references.runtime
+                if (previous_on_committed is None and type(runtime) is SkillRuntime
+                        and getattr(acknowledge, "__func__", None) is SkillRuntime.acknowledge_pending_materialized):
+                    # An input may be materialized after projection. Check at dispatch.
+                    on_committed = RequestCommit(acknowledge, runtime.has_pending_materialized)
+                else:
+                    on_committed = commit_materialized
         reference_tokens = self.token_calibration.provider_tokens(self.llm, self._request_reference_tokens)
         actual_input_tokens = base_input_tokens + reference_tokens
         if getattr(self.references.runtime if self.references else None, "append_only_context", False):

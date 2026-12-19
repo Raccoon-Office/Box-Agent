@@ -24,6 +24,14 @@ def _turn(value: Any) -> str:
     return turn
 
 
+def _target_turn(meta: Json, route: Json, *, prompt: bool = False) -> str:
+    """A control can use the private route or ACP metadata, never conflicting targets."""
+    turn = _turn(meta.get("turnId", meta.get("turn_id", None if prompt else route.get("turnId"))))
+    if meta.get("turn_id", turn) != turn or route.get("turnId", turn) != turn:
+        raise ValueError("conflicting turn identifiers")
+    return turn
+
+
 def _input(params: Json, route: Json, eid: str, inject: bool) -> Json:
     """Local file preparation must never run against a service worker's disk."""
     blocks = params.get("prompt")
@@ -146,7 +154,7 @@ def decode(route: Json, raw: str) -> Json:
             if route.get("source") != "system" or request or params.get("sessionId") != scope.session_id:
                 raise ValueError("invalid system event")
             internal = parse_event(encode({**event, "type": params["type"], "payload": params["payload"]}))
-            if internal["type"] not in ("timer.triggered", "delivery.updated", "memory.revoked"):
+            if internal["type"] not in ("timer.triggered", "memory.revoked"):
                 raise ValueError("invalid system event type")
             internal["acp"] = background
             return internal
@@ -162,9 +170,10 @@ def decode(route: Json, raw: str) -> Json:
         if method == "session/resume":
             return reply(response(request, {}))
         if method == "session/prompt":
-            turn = _turn(meta.get("turnId", meta.get("turn_id")))
-            if route.get("turnId", turn) != turn or "historyEdit" in meta or "history_edit" in meta:
-                raise ValueError("invalid turn")
+            turn = _target_turn(meta, route, prompt=True)
+            for fields in (meta, params, route):
+                if {"historyEdit", "history_edit", "deviceDelegation", "device_delegation"}.intersection(fields):
+                    raise ValueError("unsupported assistant input")
             data = _input(params, route, eid, False)
             answer = read_answer(meta)
             if answer is not None:
@@ -181,7 +190,7 @@ def decode(route: Json, raw: str) -> Json:
                 raise ValueError("decisions require their own session/prompt")
             if method == "session/cancel" and request:
                 raise ValueError("cancel must be a notification")
-            data = {"turnId": _turn(route["turnId"])}
+            data = {"turnId": _target_turn(meta, route)}
             if method == "session/cancel" and "operationId" in params:
                 data["operationId"] = _id(params["operationId"])
             if method != "session/cancel":
@@ -222,7 +231,6 @@ def project(batch: Batch, kind: str, data: Json) -> list[Json]:
     first = batch.events[0]["acp"]
     background = first.get("background")
     turn = batch.run_id if background else first["turnId"]
-    reason = prompt_stop_reason("cancelled" if kind == "cancelled" else data.get("stopReason", "end_turn"))
     if kind == "interrupted" and data.get("state") == "needs_recovery":
         # The relay must see recovery notices even when no user-visible turn was opened.
         return [{"jsonrpc": "2.0", "method": "_session/event", "params": {
@@ -236,17 +244,30 @@ def project(batch: Batch, kind: str, data: Json) -> list[Json]:
             interactions.append(_update(sid, turn, start_tool_call(call, card["tool"],
                                                                   kind="other", status="in_progress")))
         interactions.append(_update(sid, turn, update_tool_call(call, status="completed", raw_output=card["receipt"])))
-    if background:
-        if kind not in ("completed", "waiting") or not (data.get("text", "").strip() or interactions):
+    if kind in ("completed", "waiting", "cancelled"):
+        # Match the sandbox prompt result. ACP has no waiting_for_user stop reason.
+        status = "waiting_for_user" if kind == "waiting" else kind
+        last = data.get("stopReason", "end_turn") if kind == "completed" else status
+        reason = prompt_stop_reason(last)
+        outcome = dict(ok=True, lastStopReason=last, runStatus=status, completed=kind == "completed", paused=False)
+        if not background:
+            return interactions + [response(e["acp"], {"stopReason": reason, "_meta": {
+                "turnId": e["acp"]["turnId"], "primaryTurnId": turn, **outcome,
+            }}) for e in batch.events]
+        if kind == "cancelled" or not (data.get("text", "").strip() or interactions):
             return []
+        # The relay projects an autonomous turn from the notification's outer metadata.
+        idle = session_state(sid, turn, "idle", stopReason=reason)
+        idle["_meta"].update(outcome)
         return [
             {"jsonrpc": "2.0", "method": "_session/state_update",
              "params": session_state(sid, turn, "running")},
             *([_update(sid, turn, message_chunk(data["text"]))] if data.get("text") else []),
             *interactions,
-            {"jsonrpc": "2.0", "method": "_session/state_update",
-             "params": session_state(sid, turn, "idle", stopReason=reason)},
+            {"jsonrpc": "2.0", "method": "_session/state_update", "params": idle},
         ]
+    if background:
+        return []
     if kind == "text":
         return [_update(sid, turn, message_chunk(data["delta"]))]
     if kind == "input":
@@ -271,8 +292,4 @@ def project(batch: Batch, kind: str, data: Json) -> list[Json]:
         return [error(first, -32602, "Device answer not accepted")]
     if kind == "error":
         return [error(e["acp"], -32603, "Assistant execution failed") for e in batch.events]
-    if kind not in ("completed", "waiting", "cancelled"):
-        return []
-    return interactions + [response(e["acp"], {"stopReason": reason, "_meta": {
-        "turnId": e["acp"]["turnId"], "primaryTurnId": turn,
-    }}) for e in batch.events]
+    return []
