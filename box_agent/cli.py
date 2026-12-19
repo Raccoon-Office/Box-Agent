@@ -1252,6 +1252,17 @@ Examples:
         action="store_true",
         help="Disable Jupyter sandbox mode (sandbox is enabled by default)",
     )
+    parser.add_argument(
+        "--permission-mode",
+        choices=("default", "full_access"),
+        default="default",
+        help=(
+            "Session permission mode, matching ACP _meta.permission_mode. "
+            "full_access removes the workspace boundary and skips the dangerous-command "
+            "approval (so --task can delete files); hard product blocks and deletion "
+            "backups still apply."
+        ),
+    )
 
     parser.add_argument(
         "--session-id", "--resume", dest="session_id", default=None,
@@ -2116,6 +2127,7 @@ async def run_agent(
     session_id: str | None = None,
     learn: bool | None = None,
     use_experience: bool | None = None,
+    permission_mode: str = "default",
 ) -> int:
     """Run Agent in interactive or non-interactive mode.
 
@@ -2332,7 +2344,8 @@ async def run_agent(
         # The CLI owns connectivity and UI; Session plugins prepare capabilities.
         config = with_self_evolve_options(config, learn=learn, use_experience=use_experience)
         non_interactive = task is not None
-        allow_full_access = config.tools.allow_full_access
+        full_access_mode = permission_mode == "full_access"
+        allow_full_access = full_access_mode or config.tools.allow_full_access
         cli_env_context = build_cli_env_context()
         logical_session_id = (session_id or "").strip() or f"cli-{uuid4().hex}"
         legacy_goal_file = not bool((session_id or "").strip())
@@ -2350,6 +2363,8 @@ async def run_agent(
                 auto_resolve_decisions=non_interactive,
                 session_mode="code_agent" if code_workspace else None,
                 shell_python_path=resolve_cli_shell_python(),
+                **(dict(allow_full_access=True, permission_mode="full_access")
+                   if full_access_mode else {}),
             ),
             host=HostBindings(
                 llm_client=llm_client, session_log=session_log,
@@ -2371,8 +2386,10 @@ async def run_agent(
             grant_store = agent_session.grant_store
             if not allow_full_access:
                 print(f"{Colors.YELLOW}🔒 Safety mode: tools restricted to workspace ({workspace_dir}){Colors.RESET}")
-            if non_interactive:
-                print(f"{Colors.YELLOW}🔒 Non-interactive mode: commands requiring safety approval will be rejected{Colors.RESET}")
+            if full_access_mode:
+                print(f"{Colors.YELLOW}⚠️  Full access mode: dangerous-command approval is skipped (deletions are still backed up){Colors.RESET}")
+            elif non_interactive:
+                print(f"{Colors.YELLOW}🔒 Non-interactive mode: commands requiring safety approval will be rejected (use --permission-mode full_access to allow them){Colors.RESET}")
             if skill_loader:
                 print(f"{Colors.GREEN}✅ {len(skill_loader.loaded_skills)} skills available (injected per-turn via keyword filter){Colors.RESET}")
             if sandbox_mode:
@@ -2404,6 +2421,12 @@ async def run_agent(
             if grant_store is not None and not non_interactive:
                 from box_agent.cli_permissions import CLIPermissionNegotiator
                 agent.set_permission_negotiator(CLIPermissionNegotiator(grant_store))
+            elif non_interactive and full_access_mode:
+                # Nobody can answer a prompt in --task. full_access stands in for the
+                # confirmation, but only for deleting chat-referenced files the user's
+                # own request explicitly asked to delete; everything else stays denied.
+                from box_agent.cli_permissions import FullAccessTaskNegotiator
+                agent.set_permission_negotiator(FullAccessTaskNegotiator())
 
             # Wire memory extractor
             if memory_extractor:
@@ -3146,6 +3169,7 @@ def main() -> int:
                 session_id=getattr(args, "session_id", None),
                 learn=getattr(args, "learn", None),
                 use_experience=getattr(args, "use_experience", None),
+                permission_mode=getattr(args, "permission_mode", "default"),
                 sandbox_mode=not args.no_sandbox,
                 verify_api=not args.no_verify_api,
                 json_summary=args.json,
