@@ -10,11 +10,13 @@ from datetime import date
 from pathlib import Path
 import inspect
 import logging
+import os
 from time import perf_counter
 from typing import Any, Callable
 
 from .kernel.context_engine import (
     ContextTokenCalibration,
+    completed_tool_routes,
     context_text_counter,
     project_completed_tools,
     request_input_tokens, skill_reference_budget_chars,
@@ -161,35 +163,15 @@ class DefaultContextEngine:
         self._session_store = session_store
         self._input_adoptions = set()
         self._input_settled = set()
-        self._completed_results = {}
-        pending: dict[int, str] = {}
-        route = None
-        open_turn = None
-        for event in getattr(session_store, "events", ()):
-            data = event.get("data", {})
-            if event["type"] == "turn/start":
-                open_turn = data.get("turn")
-                route = None
-                pending.clear()
-            elif event["type"] == "assistant/message" and not data.get("surfaceDerived"):
-                self._input_settled.update(self._input_adoptions)
-                usage = data.get("contextUsage")
-                route = usage.get("route") if isinstance(usage, dict) else None
-            elif event["type"] == "tool/result":
-                result = data.get("result") or {}
-                if (open_turn is not None and data.get("turn") == open_turn
-                        and isinstance(result, dict) and result.get("success") is True and not result.get("error")
-                        and not result.get("server_name") and not data.get("error")
-                        and isinstance(route, str) and route):
-                    pending[event["seq"]] = route
-            elif event["type"] == "turn/end":
-                reason = data.get("reason")
-                if data.get("turn") == open_turn and isinstance(reason, dict) and reason.get("kind") == "completed":
-                    self._completed_results.update(pending)
-                pending.clear()
-                open_turn = None
-            elif event["type"] == "input/adopted":
+        events = getattr(session_store, "events", ())
+        self._completed_results = (
+            completed_tool_routes(events) if os.environ.get("BOX_AGENT_COMPACT_COMPLETED_TOOLS") == "1" else {}
+        )
+        for event in events:
+            if event["type"] == "input/adopted":
                 self._input_adoptions.add(event["data"]["id"])
+            elif event["type"] == "assistant/message" and not event["data"].get("surfaceDerived"):
+                self._input_settled.update(self._input_adoptions)
         if self.image_context is None:
             from .image_context import ImageContext
             self.image_context = ImageContext(session_store)
@@ -578,7 +560,7 @@ class DefaultContextEngine:
                 **({"memory_update": memory_updates[0]} if memory_updates else {}),
             )
         original_context = context_messages
-        if "read_file" in prepared_tools.targets or "query_jsonl" in prepared_tools.targets:
+        if self._completed_results and ("read_file" in prepared_tools.targets or "query_jsonl" in prepared_tools.targets):
             context_messages = project_completed_tools(
                 context_messages, self._completed_results, getattr(self._session_store, "path", None), self.llm,
             )

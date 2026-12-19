@@ -32,7 +32,8 @@ def project(log, messages, name="glm"):
     return engine.prepare_request(messages, prepared_tools=tools, token_limit=784000).messages
 
 
-def test_completed_tool_history(tmp_path):
+def test_completed_tool_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_COMPACT_COMPLETED_TOOLS", "1")
     log = SessionLog.create(tmp_path, session_id="ten", cwd=tmp_path)
     history = [Message(role="system", content="system")]
     previous = []
@@ -63,6 +64,9 @@ def test_completed_tool_history(tmp_path):
     assert project(log, history, "deepseek") == history
     assert sum(m.runtime_kind == "compaction_notice" for m in view) == 8
     assert all(f"verified {i}" in [m.content for m in view] for i in range(9))
+    with monkeypatch.context() as defaults:
+        defaults.delenv("BOX_AGENT_COMPACT_COMPLETED_TOOLS")
+        assert project(log, history) == history
     next_input = Message(role="user", content="continue")
     expected = project(log, [*history, next_input])
     log.close()
@@ -81,7 +85,8 @@ def test_completed_tool_history(tmp_path):
 
 
 @pytest.mark.parametrize("reason", ["completed", "aborted", "error"])
-def test_preview_preserves_failures_external_actions_and_exact_history(tmp_path, reason):
+def test_preview_preserves_failures_external_actions_and_exact_history(tmp_path, reason, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_COMPACT_COMPLETED_TOOLS", "1")
     log = SessionLog.create(tmp_path, session_id="actions", cwd=tmp_path)
     history = [Message(role="system", content="system"), Message(role="user", content="no retries")]
     results = {}

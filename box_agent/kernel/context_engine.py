@@ -500,6 +500,37 @@ def _truncate_summary_source(
 _COMPLETED_TOOL_BATCH_CHARS = 192_000
 
 
+def completed_tool_routes(events: tuple[dict[str, Any], ...]) -> dict[int, str]:
+    """Index only acknowledged local successes from normally closed turns."""
+    completed: dict[int, str] = {}
+    pending: dict[int, str] = {}
+    route = None
+    turn = None
+    for event in events:
+        kind, data = event["type"], event["data"]
+        if kind == "turn/start":
+            turn = data.get("turn")
+            route = None
+            pending.clear()
+        elif turn is None or data.get("turn") != turn:
+            continue
+        elif kind == "assistant/message":
+            usage = data.get("contextUsage")
+            route = usage.get("route") if isinstance(usage, dict) else None
+        elif kind == "tool/result":
+            result = data.get("result")
+            if (isinstance(route, str) and route and isinstance(result, dict)
+                    and result.get("success") is True and not result.get("error")
+                    and not result.get("server_name") and not data.get("error")):
+                pending[event["seq"]] = route
+        elif kind == "turn/end":
+            reason = data.get("reason")
+            if isinstance(reason, dict) and reason.get("kind") == "completed":
+                completed.update(pending)
+            turn = None
+    return completed
+
+
 def project_completed_tools(
     messages: list[Message], successful: dict[int, str], log_path: PurePath | None, llm: Any,
 ) -> list[Message]:
@@ -545,7 +576,7 @@ def project_completed_tools(
     if not selected:
         return messages
 
-    projected = []
+    projected: list[Message] = []
     start = 0
     for index in selected:
         call, result = messages[index:index + 2]
@@ -556,14 +587,15 @@ def project_completed_tools(
         # remove reasoning_content from a tool call retained on the wire.
         if (not call.content and result.name in {"read_file", "write_file"}
                 and _message_chars(call) > 4096):
-            path = call.tool_calls[0].function.arguments.get("path")
+            path = call.tool_calls[0].function.arguments.get("path") if call.tool_calls else None
             target = json.dumps(path, ensure_ascii=False) if isinstance(path, str) and len(path) <= 512 else "file"
             projected.append(Message(
                 role="user", source="runtime", runtime_kind="compaction_notice",
                 content=f"[Earlier {result.name} succeeded for {target}. Details omitted; consult {locator} if needed. "
                         "Do not repeat a write to recover its result.]",
             ))
-        elif result.name in {"read_file", "bash"} and len(result.content) > 4096:
+        elif (result.name in {"read_file", "bash"} and isinstance(result.content, str)
+              and len(result.content) > 4096):
             preview, _ = generate_preview(result.content)
             projected.extend((call, result.model_copy(update={
                 "content": f"[Historical preview. Full output: {locator}]\n{preview}",
