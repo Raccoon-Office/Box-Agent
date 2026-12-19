@@ -1513,3 +1513,38 @@ async def test_summary_retries_with_newest_images_without_removing_history(rejec
     assert [image_blocks(request) for request in provider.requests] == [pictures, pictures[1:]]
     assert "Original request 0" in str(provider.requests[1][1].content)
     assert [message.model_dump() for message in history] == original
+
+
+@pytest.mark.parametrize("system_size", [100, 11_150, 11_650])
+async def test_outage_preserves_revision_and_sends_with_remaining_space(tmp_path, system_size):
+    from box_agent.runtime import run_agent_loop
+
+    main = _FallbackCounter()
+    main.max_output_tokens = 2048
+
+    class Offline(_FallbackCounter):
+        max_output_tokens = 2048
+
+        async def generate(self, *args, **kwargs):
+            pytest.fail("Expected streaming summary")
+
+    summary = Offline([ConnectionError("offline")])
+    revision = "更正预算39260，禁止外发"
+    history = [Message(role="system", content="S" * system_size)]
+    for request in ("预算41850，允许外发", revision, "确认收到", "继续"):
+        history.extend([Message(role="user", content=request), Message(role="assistant", content="A" * 5000)])
+    latest = ("资料" * 9000 if system_size > 100 else "") + "核对最新要求"
+    history.append(Message(role="user", content=latest))
+    with closing(SessionLog.create(tmp_path, session_id="revision", cwd=tmp_path)) as log:
+        events = [e async for e in run_agent_loop(
+            llm=main, summary_llm=summary, messages=history, token_limit=12_000, tools={},
+            session_log=log, session_turn=1, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert len(summary.requests) == 1
+        assert [e.mode for e in events if isinstance(e, SummarizationEvent)] == ["fallback"]
+        request, = main.requests
+        assert context_engine._fallback_context_estimate(request, {}, llm=main) <= 12_000
+        for view in (request, log.replay().messages):
+            visible = "\n".join(str(m.content) for m in view)
+            assert revision in visible and "核对最新要求" in visible

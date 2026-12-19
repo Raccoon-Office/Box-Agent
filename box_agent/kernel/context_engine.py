@@ -1326,7 +1326,7 @@ async def _fit_fallback(
     # A prior summary often contains the only remaining copy of the goal.
     # Preserve it even when two newer user turns follow it.
     first = next((i for i in reversed(anchors) if not _is_real_user_message(original[i])), anchors[0])
-    kept = dict.fromkeys(sorted({first, previous or primary, primary}), 0)
+    kept = dict.fromkeys([first, *(i for i in anchors[-12:] if i > first)], 0)
 
     def rebuild():
         cut = chosen[0].start if chosen else len(original)
@@ -1365,12 +1365,13 @@ async def _fit_fallback(
         dropped_rounds += 1
         history, tokens, cut = rebuild()
 
-    if tokens > target and previous is not None and previous != first:
-        del kept[previous]
-        dropped_users += 1
-        history, tokens, cut = rebuild()
+    # Shed bulky history before short corrections. For equal priority,
+    # discard older instructions first, never the current request.
+    def drop_order(index: int) -> tuple[bool, int]:
+        message = original[index]
+        return (not (_is_real_user_message(message) and len(str(message.content)) > 2_000), index)
 
-    for index in kept.copy():
+    for index in sorted(kept, key=drop_order):
         if tokens <= target:
             break
         anchor = original[index]
@@ -1391,7 +1392,8 @@ async def _fit_fallback(
 
     # If whole earlier requests did not fit, use the remaining space for
     # excerpts. Keep the original archive for subsequent compactions.
-    if first not in kept and primary >= cut and tokens < target and not history[1].summary_body:
+    if (first not in kept and primary >= cut and tokens < target
+            and not history[1].earlier_user_messages and not history[1].summary_body):
         texts = _collect_earlier_user_texts(original, cut, session_log)
         if texts:
             # Bound work independently of the session length. Include the
@@ -1440,20 +1442,33 @@ async def recover_compaction(inputs: CompactionInput, failed: CompactionOutcome)
         if not texts:
             return failed
         body = next((m.summary_body for m in reversed(messages) if m.summary_body), "")
-        for limit in (target * 2, target, target // 2, target // 4, target // 8):
-            latest = _bound_text_middle(texts[-1], limit, label="latest request")
-            prior = _bound_text_middle(body or (texts[0] if len(texts) > 1 else ""), limit // 2, label="earlier")
+        # Price the complete request, including the fixed system and tool
+        # overhead. Shrink to a minimal latest instruction if necessary.
+        remaining = inputs.token_limit - _calibrated_context_estimate(
+            messages[:1], budget_tools, llm=inputs.llm, calibration=inputs.calibration,
+        )
+        limit = max(1, remaining * 2)
+        while True:
+            # A log locator alone may exceed the available space. Keep the
+            # end of the request even when the omission marker won't fit.
+            latest = (_bound_text_middle(texts[-1], limit, label="latest request")
+                      if limit >= 128 else texts[-1][-limit:])
+            prior = [_bound_text_middle(text, limit // 4, label="earlier")
+                     for text in texts[-12:-1] if limit >= 512 or len(text) <= limit // 4]
+            parts = [_FALLBACK_HEAD_TEXT, _bound_text_middle(body, limit // 2, label="summary"),
+                     *prior, latest, "Recover missing constraints before acting. Do not repeat unconfirmed operations.",
+                     hint if limit >= 512 else ""]
+            if limit < 64:
+                parts = ["Incomplete history. Verify before acting.", latest]
             head = Message(role="user", source="runtime", compaction_node="fallback_head",
-                           earlier_user_messages=texts, content="\n\n".join(filter(None, (
-                               _FALLBACK_HEAD_TEXT, prior, latest,
-                               "Recover missing constraints before acting. Do not repeat unconfirmed operations.", hint,
-                           ))))
+                           earlier_user_messages=texts, content="\n\n".join(filter(None, parts)))
             history = [messages[0], head]
             tokens = _calibrated_context_estimate(history, budget_tools, llm=inputs.llm, calibration=inputs.calibration)
             if tokens <= inputs.token_limit:
                 break
-        else:
-            return failed
+            if limit == 1:
+                return failed
+            limit = max(1, limit // 2)
         degradation = {"droppedRounds": sum(m.is_model_response for m in messages),
                        "droppedEarlierUsers": len(texts) - 1, "droppedSkillBodies": 0, "droppedRuntimeState": []}
     plan, history = _compaction_plan(messages, inputs.durable_history, cut, history)
