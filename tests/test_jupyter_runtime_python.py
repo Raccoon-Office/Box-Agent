@@ -740,3 +740,46 @@ async def test_execute_does_not_append_allowlist_notice_on_other_install_failure
     assert not result.success
     assert "PACKAGE_NOT_ALLOWED" not in result.error
     assert "-m pip install --target" not in result.error
+
+
+@pytest.mark.asyncio
+async def test_import_probe_runs_once_and_is_cached_until_packages_change(tmp_path, monkeypatch):
+    """All required modules are probed in one process, and a matching fingerprint skips imports."""
+    _clear_python_runtime_env(monkeypatch)
+    pkgs = tmp_path / "pkgs"
+    pkgs.mkdir()
+    (pkgs / "bench_mod_a.py").write_text("A = 1\n")
+    (pkgs / "bench_mod_b.py").write_text("B = 1\n")
+    monkeypatch.setenv("PYTHONPATH", str(pkgs))
+    monkeypatch.setattr(SandboxEnvironment, "_REQUIRED_MODULES", {"bench_mod_a": "a-pkg", "bench_mod_b": "b-pkg"})
+    env = SandboxEnvironment(base_dir=tmp_path / "sandbox", runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable})
+    modes = []
+    original = env._run_import_probe
+
+    async def spy(probe_env, mode):
+        modes.append(mode)
+        return await original(probe_env, mode)
+
+    monkeypatch.setattr(env, "_run_import_probe", spy)
+    subprocess_env = {**jupyter_tool.os.environ, "PYTHONPATH": str(pkgs)}
+
+    assert await env._missing_required_packages(subprocess_env) == []
+    assert modes == ["spec", "import"]
+    assert (tmp_path / "sandbox" / jupyter_tool._SANDBOX_IMPORT_PROBE_STAMP).exists()
+
+    modes.clear()
+    assert await env._missing_required_packages(subprocess_env) == []
+    assert modes == ["spec"]  # cached: no imports
+
+    # A changed package invalidates the cache and a broken import is reported.
+    (pkgs / "bench_mod_b.py").write_text("raise ImportError('broken upgrade')\n")
+    modes.clear()
+    assert await env._missing_required_packages(subprocess_env) == ["b-pkg"]
+    assert modes == ["spec", "import"]
+    assert not (tmp_path / "sandbox" / jupyter_tool._SANDBOX_IMPORT_PROBE_STAMP).exists()
+
+    # A module that disappears is reported by the cheap lookup alone.
+    (pkgs / "bench_mod_a.py").unlink()
+    modes.clear()
+    assert await env._missing_required_packages(subprocess_env) == ["a-pkg"]
+    assert modes == ["spec"]

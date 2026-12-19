@@ -60,6 +60,40 @@ _KERNEL_STOP_TIMEOUT_SECONDS = 5.0
 # short network retries below; this outer timeout covers resolver/build hangs.
 _SANDBOX_PROBE_TIMEOUT_SECONDS = 30
 _SANDBOX_INSTALL_TIMEOUT_SECONDS = 120
+# One process imports every required module. A cold first import (fresh venv,
+# .pyc compilation, OS binary scanning) can take far longer than a warm one.
+_SANDBOX_IMPORT_PROBE_TIMEOUT_SECONDS = 120
+# Records the package fingerprint of the last fully successful import probe.
+_SANDBOX_IMPORT_PROBE_STAMP = ".import-probe-ok"
+
+# Runs inside the sandbox interpreter. "spec" mode only locates modules and
+# fingerprints their files (cheap); "import" mode also imports each module.
+_SANDBOX_IMPORT_PROBE_SCRIPT = r"""
+import hashlib, importlib, importlib.util, json, os, sys
+modules = json.loads(sys.argv[1])
+missing, fingerprint = [], [sys.version, sys.executable]
+for name in modules:
+    try:
+        spec = importlib.util.find_spec(name)
+    except Exception:
+        spec = None
+    if spec is None:
+        missing.append(name)
+        continue
+    origin = spec.origin or ""
+    try:
+        stat = os.stat(origin)
+        fingerprint.append(f"{name}:{origin}:{stat.st_mtime_ns}:{stat.st_size}")
+    except OSError:
+        fingerprint.append(f"{name}:{origin}")
+if sys.argv[2] == "import" and not missing:
+    for name in modules:
+        try:
+            importlib.import_module(name)
+        except BaseException:
+            missing.append(name)
+print(json.dumps({"missing": missing, "digest": hashlib.sha256("\n".join(fingerprint).encode()).hexdigest()}))
+"""
 
 # Default packages installed in the sandbox venv on first startup
 SANDBOX_DEFAULT_PACKAGES = [
@@ -808,7 +842,7 @@ class SandboxEnvironment:
             f"sys.path.append({extra}); "
         )
 
-    async def _missing_required_packages(self, env: dict[str, str] | None) -> list[str]:
+    async def _missing_required_packages_one_by_one(self, env: dict[str, str] | None) -> list[str]:
         missing = []
         for module_name, pip_name in self._REQUIRED_MODULES.items():
             proc = await _create_sandbox_process(
@@ -820,11 +854,72 @@ class SandboxEnvironment:
             await _communicate_sandbox_process(
                 proc,
                 operation=f"Sandbox import probe for {module_name}",
-                timeout=_SANDBOX_PROBE_TIMEOUT_SECONDS,
+                timeout=_SANDBOX_IMPORT_PROBE_TIMEOUT_SECONDS,
             )
             if proc.returncode != 0:
                 missing.append(pip_name)
         return missing
+
+    async def _run_import_probe(self, env: dict[str, str] | None, mode: str) -> tuple[list[str], str]:
+        modules = list(self._REQUIRED_MODULES)
+        proc = await _create_sandbox_process(
+            str(self.python_path), "-c", self._runtime_packages_setup() + _SANDBOX_IMPORT_PROBE_SCRIPT,
+            json.dumps(modules), mode,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout, _ = await _communicate_sandbox_process(
+            proc,
+            operation=("Sandbox import probe" if mode == "import" else "Sandbox package lookup"),
+            timeout=(_SANDBOX_IMPORT_PROBE_TIMEOUT_SECONDS if mode == "import" else _SANDBOX_PROBE_TIMEOUT_SECONDS),
+        )
+        try:
+            lines = stdout.decode(errors="replace").strip().splitlines()
+            result = json.loads(lines[-1])
+            return [str(name) for name in result["missing"]], str(result["digest"])
+        except (IndexError, KeyError, TypeError, ValueError):
+            # The interpreter could not even report; treat every module as missing.
+            return modules, ""
+
+    async def _missing_required_packages(self, env: dict[str, str] | None) -> list[str]:
+        """Return pip names of required modules the sandbox interpreter cannot import.
+
+        A cheap lookup fingerprints the installed module files first. When it matches
+        the last fully successful import probe, the per-module imports are skipped;
+        installing, upgrading or removing any required package changes the fingerprint.
+        """
+        stamp = self.base_dir / _SANDBOX_IMPORT_PROBE_STAMP
+        missing, digest = await self._run_import_probe(env, "spec")
+        if not digest:
+            # The interpreter could not run the probe script; keep the per-module probes.
+            return await self._missing_required_packages_one_by_one(env)
+        if not missing:
+            try:
+                if stamp.read_text(encoding="utf-8").strip() == digest:
+                    return []
+            except OSError:
+                pass
+        if not missing:
+            missing, digest = await self._run_import_probe(env, "import")
+            if not digest:
+                # The combined probe died without reporting (e.g. a native crash in
+                # one module); fall back to isolating each import in its own process.
+                return await self._missing_required_packages_one_by_one(env)
+        if not missing and digest:
+            try:
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                tmp = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
+                tmp.write_text(digest, encoding="utf-8")
+                os.replace(tmp, stamp)
+            except OSError:
+                pass  # The cache is an optimisation; a read-only base dir just re-probes.
+        else:
+            try:
+                stamp.unlink()
+            except OSError:
+                pass
+        return [self._REQUIRED_MODULES.get(name, name) for name in missing]
 
     async def _ensure_pip_available(
         self,
