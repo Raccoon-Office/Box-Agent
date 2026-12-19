@@ -146,10 +146,10 @@ def test_glob_characters_in_the_workspace_path_do_not_hide_targets(tmp_path, wor
     guard, env, scratch = _setup(workspace, ".box-agent-scratch/session/todo-test-1/report.html")
     (scratch / "todo-test-1" / "tmp.py").write_text("x")
     (scratch / "other.tmp").write_text("x")
-    for command in ('T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; rm -rf "$T"', 'rm -rf "$BOX_AGENT_SCRATCH_DIR"/todo-*'):
+    for command in ('T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; rm -rf "$T"', 'rm -rf "$BOX_AGENT_SCRATCH_DIR/todo-test-1"'):
         denied, _ = guard.check("bash", {"command": command}, environment=env)
         assert denied is not None and "report.html" in denied.error, command
-    for command in ('rm "$BOX_AGENT_SCRATCH_DIR/todo-test-1/tmp.py"', 'rm -f "$BOX_AGENT_SCRATCH_DIR"/*.tmp'):
+    for command in ('rm "$BOX_AGENT_SCRATCH_DIR/todo-test-1/tmp.py"', 'rm -f "$BOX_AGENT_SCRATCH_DIR/other.tmp"'):
         allowed, _ = guard.check("bash", {"command": command}, environment=env)
         assert allowed is None, (command, allowed.error)
 
@@ -160,6 +160,11 @@ def test_glob_characters_in_the_workspace_path_do_not_hide_targets(tmp_path, wor
     'rm -rf ${BOX_AGENT_SCRATCH_DIR}/tmp.py',
     'T="$BOX_AGENT_SCRATCH_DIR/run"; rm -rf $T',
     'rm -rf "$BOX_AGENT_SCRATCH_DIR"/tmp.py" "x',                 # quote reopened after the tail
+    # Real globs: the shell may match deeper (globstar) or differently than Python.
+    'rm -f "$BOX_AGENT_SCRATCH_DIR"/*.py',
+    'shopt -s globstar; rm -f "$BOX_AGENT_SCRATCH_DIR"/**/*.html',
+    'rm -f "$BOX_AGENT_SCRATCH_DIR"/tmp.p?',
+    'rm -f "$BOX_AGENT_SCRATCH_DIR"/tmp.[p]y',
 ])
 def test_unquoted_scratch_operands_stay_conservative(tmp_path, workspace_name, command):
     workspace = tmp_path / workspace_name
@@ -173,7 +178,7 @@ def test_unquoted_scratch_operands_stay_conservative(tmp_path, workspace_name, c
 @pytest.mark.parametrize("workspace_name", ["ws with space", "ws*", "ws[1]"])
 @pytest.mark.parametrize("command", [
     'rm -rf "$BOX_AGENT_SCRATCH_DIR/tmp.py"',
-    'rm -f "$BOX_AGENT_SCRATCH_DIR"/*.py',
+    'rm -f "$BOX_AGENT_SCRATCH_DIR"/tmp.py',
     'T="$BOX_AGENT_SCRATCH_DIR/run-$$"; rm -rf "$T"',
 ])
 def test_quoted_scratch_operands_are_checked_by_path(tmp_path, workspace_name, command):
