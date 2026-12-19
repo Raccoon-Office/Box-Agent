@@ -31,6 +31,20 @@ _log = logging.getLogger(__name__)
 _DISABLED = SelfEvolveConfig()
 
 
+EXPERT_FOLDER_CHARS = 16
+
+
+def expert_directory(directory: Path, roots) -> Path:
+    """A short folder keeps copies within the Windows MAX_PATH.
+
+    An existing full-digest folder keeps its journal, records and copies: other
+    sessions of the same expert may hold it open, so it is never renamed.
+    """
+    key = digest([str(root) for root in roots])
+    legacy = directory / "experts" / key
+    return legacy if legacy.is_dir() else directory / "experts" / key[:EXPERT_FOLDER_CHARS]
+
+
 class ExperienceRuntime:
     def __init__(self, context, *, resources=None, manager=None, conditions=None, project_id=None, tracker=None):
         self.tracker = tracker
@@ -102,7 +116,7 @@ class ExperienceRuntime:
         # A package may shadow a builtin with the same name. Keep its whole
         # learning queue, including delayed work, in the same scope as its copies.
         if isinstance(self.source_loader, SkillLoader) and (roots := self.source_loader.expert_skill_directories):
-            self.directory = self.directory / "experts" / digest([str(root) for root in roots])
+            self.directory = expert_directory(self.directory, roots)
             self.documents = SkillDocuments(self.directory / "skill-documents")
         # ACP can override either default on the very first prompt, including
         # opting out of a configured learning session before it touches storage.

@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from .attribution import UNVERSIONED, SkillVersion, fact_owner
 from .models import EXTRACTOR_VERSION, EvidenceRejected, digest, fact_evidence_steps
-from .store import lock_file
+from .store import lock_file, unlock_file
 
 MAX_ITEMS = 10
 MAX_ITEM_CHARS = 100
@@ -27,7 +27,38 @@ def file_key(name: str) -> str:
     return "~" + digest(name)
 
 
+# Without the Windows long-path opt-in a full path (directories included) must
+# stay below MAX_PATH (260, terminator included); directories below 248.
+WINDOWS_MAX_PATH = 260
+_WINDOWS_FILENAME_EXCED_RANGE = 206
+
+
+class PathTooLong(OSError):
+    """Reported as ``self_evolve.degraded`` with ``reason="path_too_long"``."""
+
+    code = "path_too_long"
+
+
+def path_error(path: Path, error: OSError, *, windows: bool = os.name == "nt") -> OSError:
+    """Name the Windows path-length failure that otherwise reads as a missing file."""
+    if isinstance(error, PathTooLong) or not windows:
+        return error
+    length = len(os.fspath(Path(path).absolute()))
+    # Long paths surface as ERROR_FILENAME_EXCED_RANGE or as a missing directory.
+    if (getattr(error, "winerror", None) == _WINDOWS_FILENAME_EXCED_RANGE
+            or isinstance(error, FileNotFoundError) and length >= WINDOWS_MAX_PATH - 12):
+        return PathTooLong(error.errno, f"Windows path too long ({length} characters)", os.fspath(path))
+    return error
+
+
 def atomic_write(path: Path, data: bytes) -> None:
+    try:
+        _atomic_write(path, data)
+    except OSError as error:
+        raise path_error(path, error) from error
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = None
     try:
@@ -154,9 +185,17 @@ def apply_operations(document: dict, operations: list[dict]) -> bool:
     return changed
 
 
+# A 36-character hub versionId is hashed too: it alone would cost 20 characters.
+VERSION_FOLDER_CHARS = 24
+HASHED_VERSION_CHARS = 16
+
+
 def version_folder(version: str) -> str:
+    """Readable for short versions; a digest prefix keeps long ones within MAX_PATH."""
     encoded = "v-" + quote(version, safe="")
-    return encoded if len(encoded) <= 255 else "h-" + digest(version)
+    if len(encoded) <= VERSION_FOLDER_CHARS:
+        return encoded
+    return "h-" + digest(version)[:HASHED_VERSION_CHARS]
 
 
 def _drop_other_versions(document: dict, revision: str, copies: set[Path]) -> bool:
@@ -198,10 +237,18 @@ class LocalRecords:
         # serialize the local file changes, never wait on that model request.
         path = record_path.with_suffix(".lock")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
         try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+        except OSError as error:
+            raise path_error(path, error) from error
+        try:
+            # Wait as long as another process holds the Skill, on every OS:
+            # giving up would silently skip a save, sync or withdrawal.
             lock_file(fd, blocking=True)
-            yield fd
+            try:
+                yield fd
+            finally:
+                unlock_file(fd)
         finally:
             os.close(fd)
 

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager, contextmanager
 from copy import copy
 from pathlib import Path
@@ -13,13 +15,53 @@ from pathlib import Path
 from .models import canonical
 
 
+_LOCK_POLL_SECONDS = 0.05
+# msvcrt reports a region held by another process as EACCES (or EDEADLOCK).
+_WINDOWS_BUSY = {errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK), errno.EDEADLK}
+
+
+def _windows_lock(fd: int, blocking: bool, msvcrt, sleep=time.sleep) -> None:
+    """Lock byte zero, waiting without limit when ``blocking`` like ``flock``.
+
+    ``LK_LOCK`` gives up after ten one-second retries, so a caller that relies
+    on blocking semantics would silently skip its work under contention.
+    ``msvcrt.locking`` locks from the current file position: always use byte 0,
+    because the lock file stores data after it.
+    """
+    while True:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as error:
+            if not blocking or error.errno not in _WINDOWS_BUSY:
+                raise
+        sleep(_LOCK_POLL_SECONDS)
+
+
+def _windows_unlock(fd: int, msvcrt) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 def lock_file(fd: int, *, blocking: bool) -> None:
+    """Exclusive inter-process lock. ``blocking`` waits indefinitely on every OS."""
     if os.name == "nt":
         import msvcrt
-        msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+        _windows_lock(fd, blocking, msvcrt)
     else:
         import fcntl
         fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+
+
+def unlock_file(fd: int) -> None:
+    """Release explicitly. Windows does not promise to drop a region lock at close."""
+    if os.name == "nt":
+        import msvcrt
+        _windows_unlock(fd, msvcrt)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 class ExperienceStore:
@@ -63,16 +105,22 @@ class ExperienceStore:
     async def user_lock(self, name: str = "learning"):
         # All projects/processes of this user share this file and journal.
         fd = os.open(str(self.path) + "." + name + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
         try:
             while True:
                 try:
                     lock_file(fd, blocking=False)
+                    locked = True
                     break
                 except (BlockingIOError, PermissionError):
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(_LOCK_POLL_SECONDS)
             yield
         finally:
-            os.close(fd)
+            try:
+                if locked:
+                    unlock_file(fd)
+            finally:
+                os.close(fd)
 
     def watch(self, path: Path) -> None:
         with self.db() as db:

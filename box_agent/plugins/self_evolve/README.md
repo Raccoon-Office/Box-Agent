@@ -97,15 +97,15 @@ SDK 优先使用宿主提供的 Session Log，开启学习且宿主省略日志�
 
 ## 文件与同步
 
-显式配置 `state_dir` 时，插件使用其下的身份子目录。默认使用 `agent.memory_dir` 对应该身份的 `self_evolve/` 子目录。有独立 Skill 包的专家会话在此基础上进入 `experts/<包目录列表摘要>/`。专用 CLI 的 `--json` 摘要中 `experience_dir` 给出实际路径。
+显式配置 `state_dir` 时，插件使用其下的身份子目录。默认使用 `agent.memory_dir` 对应该身份的 `self_evolve/` 子目录。有独立 Skill 包的专家会话在此基础上进入 `experts/<包目录列表摘要前 16 位>/`；已存在的完整摘要目录继续沿用，不会被改名。专用 CLI 的 `--json` 摘要中 `experience_dir` 给出实际路径。
 
 | 相对路径 | 内容 |
 | --- | --- |
 | `records/skills/<skill>.json` | 当前版本号、已确认的市场安装位置摘要、版本确认时间、最近的重置时间、该版本的事实、经验修订和支撑事实编号。 |
-| `records/skills/<skill>.lock` | 现有的跨进程锁也保存同版副本的最近确认时间及发布时的版本代次。本地 Skill 读取同版副本无需打开经验 JSON。市场 Skill 还需记录安装位置摘要。 |
+| `records/skills/<skill>.lock` | 第 0 字节是跨进程锁（各平台都无限等待；Windows 轮询 `LK_NBLCK`，释放前显式解锁）。现有的跨进程锁也保存同版副本的最近确认时间及发布时的版本代次。本地 Skill 读取同版副本无需打开经验 JSON。市场 Skill 还需记录安装位置摘要。 |
 | `records/unassigned.json` | 没有 Skill 归属的 Fact 和 Observation。 |
 | `local-learning.sqlite3` | 队列、来源游标、学习状态、纠正和停用记录。 |
-| `skill-documents/<skill>/<来源目录标识>/v-<版本号>/SKILL.md` | 已发布过经验的用户文档。编码后的目录名超过 255 字节时改用 `h-<摘要>`，记录和回执保留完整版本号。脚本、资源、元数据及权限仍使用当前加载器选中的原始来源。 |
+| `skill-documents/<skill>/<来源目录标识前 16 位>/v-<版本号>/SKILL.md` | 已发布过经验的用户文档。编码后的目录名超过 24 个字符（如 36 位 versionId）时改用 `h-<16 位摘要>`，让 Windows 未开长路径时整条路径仍低于 260 字符；记录和回执保留完整版本号。旧版的 64 位来源目录和长版本目录在持 Skill 锁时迁到新布局。写入因路径过长失败时，`self_evolve.degraded` 事件的 `reason` 为 `path_too_long`。脚本、资源、元数据及权限仍使用当前加载器选中的原始来源。 |
 
 发布和读取都复用原生加载器校验过的正文，用户副本只提供经验区块。经验模块不会再次打开插件安装路径。普通分页的 `revision` 只用于确认展示的文本是否一致，不参与经验清空。
 
