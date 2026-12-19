@@ -577,31 +577,26 @@ async def test_forced_compaction_headroom_does_not_replace_the_final_request_bud
         messages=[Message(role="system", content="BASE"), Message(role="user", content="x" * user_chars)],
     )]
     compactions = [event for event in events if isinstance(event, SummarizationEvent)]
-    assert compactions[0].summary_path == "shared"
+    assert compactions[0].summary_path == ("deterministic" if user_chars == 59_800 else "shared")
     assert compactions[0].estimated_after > 30_000 - REQUEST_INPUT_HEADROOM_TOKENS
     assert set(preparations) == {30_000}
     errors = [event for event in events if isinstance(event, ErrorEvent)]
     done = next(event for event in events if isinstance(event, DoneEvent))
-    if user_chars == 59_800:
-        assert len(compactions) == 1
-        assert compactions[0].estimated_after > 30_000
-        assert preparations == [30_000]
-    else:
-        assert compactions[0].estimated_after <= 30_000
-        assert len(preparations) >= 2
-    if overlay_chars or user_chars == 59_800:
-        assert 1 <= len(compactions) <= MAX_CONTEXT_COMPACTION_ATTEMPTS
-        assert errors and errors[0].error_code == "CONTEXT_INPUT_BUDGET_EXCEEDED"
-        assert not provider.normal_requests
-        assert done.stop_reason == StopReason.ERROR
+    assert compactions[0].estimated_after <= 30_000
+    assert len(preparations) >= 2
+    assert not errors and len(provider.normal_requests) == 1
+    assert done.stop_reason == StopReason.END_TURN
+    request = provider.normal_requests[0]
+    assert next(m for m in request if m.compaction_node).earlier_user_messages == ["x" * user_chars]
+    if overlay_chars:
+        assert 1 < len(compactions) <= MAX_CONTEXT_COMPACTION_ATTEMPTS
+        assert compactions[-1].mode == "fallback"
+        assert any(m.content == "z" * overlay_chars for m in request)
+        assert compactions[-1].estimated_after + overlay_chars // 2 <= 30_000
     else:
         assert len(compactions) == 1
         assert preparations == [30_000, 30_000]
-        assert not errors and len(provider.normal_requests) == 1
-        assert next(m for m in provider.normal_requests[0] if _is_summary_marker(m)).earlier_user_messages == [
-            "x" * user_chars,
-        ]
-        assert done.stop_reason == StopReason.END_TURN
+        assert any("x" * user_chars in m.content for m in request)
 
 
 @pytest.mark.parametrize("summary_cap", [8_192, 50_000])
