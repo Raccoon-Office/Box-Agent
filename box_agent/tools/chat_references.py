@@ -539,31 +539,77 @@ def _javascript_mutations(code: str, root: Path) -> list[Mutation]:
     return result
 
 
-# Shell tokens that only vary a name component (pid, random number); they cannot
-# turn a path into a parent directory, so treat them as literal characters.
+# Shell tokens that only vary a name component (pid, random number). They are
+# accepted only after a proven temp/scratch variable, never as a bare target.
 _OPAQUE_SHELL_TOKEN_RE = re.compile(r"\$\$|\$\{RANDOM\}|\$RANDOM\b")
 _LEADING_SHELL_VAR_RE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?=/|$)")
+# What may follow a complete assignment value.
+_ASSIGNMENT_END = r"(?=[\s;&|)]|$)"
+# `NAME=$(mktemp ...)` or `` NAME=`mktemp ...` ``, optionally double-quoted, with no
+# nested substitution and nothing appended after the substitution.
+_FRESH_VALUE_RE = re.compile(
+    r'(?:"\$\(\s*mktemp\b[^()`;&|\n]*\)"|\$\(\s*mktemp\b[^()`;&|\n]*\)'
+    r'|"`mktemp\b[^`()\n]*`"|`mktemp\b[^`()\n]*`)' + _ASSIGNMENT_END
+)
+# `NAME=$BOX_AGENT_SCRATCH_DIR[/suffix]`, optionally double-quoted.
+_SCRATCH_VALUE_RE = re.compile(
+    r'("?)\$(?:\{' + SKILL_SCRATCH_ENV + r'\}|' + SKILL_SCRATCH_ENV + r'\b)((?:/[^\s"\'`;&|()<>]*)?)\1' + _ASSIGNMENT_END
+)
+# A single-quoted region containing `$` means a target may be a literal name such
+# as '$TMP'; the quoting is gone by the time targets are inspected.
+_SINGLE_QUOTED_DOLLAR_RE = re.compile(r"'[^'\n]*\$[^'\n]*'")
 
 
-def _command_temp_variables(command: str) -> dict[str, str]:
-    """Classify variables assigned in this command as fresh mktemp paths or scratch paths.
+def _safe_temp_suffix(suffix: str) -> bool:
+    """A path tail below a temp/scratch directory that cannot climb out of it."""
+    suffix = _OPAQUE_SHELL_TOKEN_RE.sub("0", suffix)
+    return ".." not in Path(suffix).parts and not any(char in suffix for char in "$`{}")
 
-    A name qualifies only when every assignment to it in the command does, so a
-    later reassignment to an arbitrary value keeps the conservative behaviour.
+
+def _variable_provenance(command: str, name: str) -> str:
+    """Return "fresh", "scratch" or "other" for every binding of ``name`` in ``command``.
+
+    Any use of the bare name other than a recognised assignment (``read NAME``,
+    ``for NAME in``, ``export NAME``, ``unset NAME``, ``printf -v NAME``...) or any
+    assignment whose complete value is not a recognised form makes it "other".
     """
-    from .permissions import _SHELL_PATH_ASSIGNMENT_RE
+    kinds = set()
+    for match in re.finditer(rf"(?<![\w$\{{]){re.escape(name)}(?!\w)", command):
+        rest = command[match.end():]
+        if not rest.startswith("="):
+            kinds.add("other")
+            continue
+        value = rest[1:]
+        if _FRESH_VALUE_RE.match(value):
+            kinds.add("fresh")
+            continue
+        scratch = _SCRATCH_VALUE_RE.match(value)
+        if scratch and _safe_temp_suffix(scratch.group(2)):
+            kinds.add("scratch")
+            continue
+        kinds.add("other")
+    if not kinds:
+        return "unbound"
+    return next(iter(kinds)) if len(kinds) == 1 else "other"
 
-    kinds: dict[str, set[str]] = {}
-    for match in _SHELL_PATH_ASSIGNMENT_RE.finditer(command):
-        value = next((v for v in match.groups()[1:] if v is not None), "").strip()
-        if value.startswith(("$(mktemp", "`mktemp")):
-            kind = "fresh"
-        elif re.match(rf"^\$(?:\{{{SKILL_SCRATCH_ENV}\}}|{SKILL_SCRATCH_ENV}\b)(?:/|$)", value) and ".." not in value:
-            kind = "scratch"
-        else:
-            kind = "other"
-        kinds.setdefault(match.group(1), set()).add(kind)
-    return {name: next(iter(k)) for name, k in kinds.items() if len(k) == 1 and "other" not in k}
+
+def _temp_target_kind(target: str, command: str) -> str | None:
+    """Classify a delete/move target rooted at a proven temp or scratch variable."""
+    if _SINGLE_QUOTED_DOLLAR_RE.search(command):
+        return None
+    leading = _LEADING_SHELL_VAR_RE.match(target)
+    if not leading or not _safe_temp_suffix(target[leading.end():]):
+        return None
+    name = leading.group(1) or leading.group(2)
+    if name == SKILL_SCRATCH_ENV:
+        # Only the runtime-provided value is trusted; any rebinding in the command is not.
+        return "scratch" if _variable_provenance(command, name) == "unbound" else None
+    kind = _variable_provenance(command, name)
+    if kind == "fresh":
+        return "fresh"
+    if kind == "scratch" and _variable_provenance(command, SKILL_SCRATCH_ENV) == "unbound":
+        return "scratch"
+    return None
 
 
 def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=False) -> list[Mutation]:
@@ -579,7 +625,6 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
     cwd = root
     directories = {root}
     result = []
-    temp_vars = _command_temp_variables(command)
     for invocation in inspection.invocations:
         name = Path(invocation.executable.replace("\\", "/")).name.lower()
         args = list(invocation.arguments)
@@ -614,15 +659,10 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
                 for directory in directories:
                     result.extend(_python_mutations(args[index + 1], directory))
         for target, operation in targets:
-            target = _OPAQUE_SHELL_TOKEN_RE.sub("0", target)
-            # `..` can climb out of a temp/scratch directory, so it keeps the old behaviour.
-            leading = None if ".." in Path(target).parts else _LEADING_SHELL_VAR_RE.match(target)
-            if leading and temp_vars.get(leading.group(1) or leading.group(2)) == "fresh":
+            kind = _temp_target_kind(target, command)
+            if kind == "fresh":
                 continue  # A path this command just created with mktemp holds no chat files.
-            if leading and (
-                (leading.group(1) or leading.group(2)) == SKILL_SCRATCH_ENV
-                or temp_vars.get(leading.group(1) or leading.group(2)) == "scratch"
-            ):
+            if kind == "scratch":
                 # Session scratch always lives under <workspace>/.box-agent-scratch; only
                 # chat links into scratch can be affected, never ordinary workspace files.
                 result.append(Mutation((root / SKILL_SCRATCH_DIR_NAME).absolute(), "delete"))
