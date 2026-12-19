@@ -78,3 +78,23 @@ async def test_full_access_task_deletes_logs_the_user_asked_for_and_keeps_the_re
     assert second.success, second.error
     assert not any(tmp_path.rglob("*.log"))
     assert (tmp_path / "keep.txt").exists()
+
+
+def test_glob_authority_keeps_the_literal_prefix(tmp_path):
+    """"Delete report-*.log" authorizes report-1.log only, never other.log."""
+    for name in ("report-1.log", "other.log"):
+        (tmp_path / name).write_text("x")
+    guard = ChatReferences(tmp_path, [Message(role="user", content="Delete report-*.log")])
+    for name in ("report-1.log", "other.log"):
+        guard.retain(tmp_path / name)
+    asked, _ = guard.check("bash", {"command": "rm report-1.log"})
+    assert asked is not None and asked.error == "CHAT_REFERENCE_DELETE_CONFIRMATION_REQUIRED"
+    denied, _ = guard.check("bash", {"command": "rm other.log"})
+    assert denied is not None and denied.error.startswith("CHAT_REFERENCE_PROTECTED")
+
+
+@pytest.mark.parametrize("request_text", ["删除 logs/*.log", "删掉 report-.log 文件", "把 a.log.bak 删掉"])
+def test_unsupported_or_partial_patterns_fail_closed(tmp_path, request_text):
+    guard = _listed_logs(tmp_path, request_text)
+    denied, _ = guard.check("bash", {"command": "rm -- a.log"})
+    assert denied is not None and denied.error.startswith("CHAT_REFERENCE_PROTECTED")
