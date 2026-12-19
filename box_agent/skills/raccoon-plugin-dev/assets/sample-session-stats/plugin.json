@@ -1,0 +1,37 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "sample-session-stats",
+  "version": "1.0.0",
+  "description": "在会话标题栏查看模型、缓存命中率和平均输出速度，可从输入框选择技能了解计算方式。",
+  "extensions": {
+    "com.raccoon": {
+      "displayName": "会话指标示例",
+      "conversationHeader": {
+        "icon": "Gauge",
+        "title": "会话指标",
+        "content": "当前模型  {{model}}\u2028缓存命中率  {{cacheHitRate}}\u2028平均输出  {{tokensPerSecond}}\u2028最近一轮 · 含工具耗时",
+        "locales": {
+          "zh-TW": {
+            "title": "對話指標",
+            "content": "目前模型  {{model}}\u2028快取命中率  {{cacheHitRate}}\u2028平均輸出  {{tokensPerSecond}}\u2028最近一輪 · 含工具耗時"
+          },
+          "en": {
+            "title": "Session metrics",
+            "content": "Current model  {{model}}\u2028Cache hit rate  {{cacheHitRate}}\u2028Avg. output  {{tokensPerSecond}}\u2028Last turn · includes tool time"
+          },
+          "ja": {
+            "title": "会話の指標",
+            "content": "現在のモデル  {{model}}\u2028キャッシュ命中率  {{cacheHitRate}}\u2028平均出力  {{tokensPerSecond}}\u2028直近の応答 · ツール実行時間を含む"
+          }
+        }
+      },
+      "slots": [
+        {
+          "type": "composer_toggle",
+          "skill": "sample-session-stats",
+          "title": "说明会话指标"
+        }
+      ]
+    }
+  }
+}

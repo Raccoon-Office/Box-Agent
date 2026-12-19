@@ -1,4 +1,4 @@
-"""Read-only locations published by the native host for its current principal."""
+"""Read the Agent installation registry or a legacy host-selected projection."""
 from __future__ import annotations
 
 import asyncio
@@ -84,14 +84,38 @@ def standard_plugin_root_candidate() -> Path | None:
         return None
     root = Path(raw)
     home = Path(os.environ.get(PROFILE_ENV, "").strip())
-    if (not home.is_absolute() or root.parent != home / "standard-plugins"
-            or not re.fullmatch("[0-9a-f]{64}", root.name)):
+    if not home.is_absolute():
         return None
-    return root
+    if root == home / "plugins":
+        return root
+    if root.parent == home / "standard-plugins" and re.fullmatch("[0-9a-f]{64}", root.name):
+        return root
+    return None
+
+
+_catalog_reader = PluginFileReader(limit=2, timeout=5)
+
+
+async def live_plugin_catalog() -> dict:
+    """Read only enabled entries from the host-selected local registry."""
+    home = configured_box_agent_home()
+    if home is None or standard_plugin_root_candidate() != home / "plugins":
+        raise ValueError("CAPABILITY_UNAVAILABLE")
+    from box_agent.plugins.management import catalog
+
+    result = await _catalog_reader.submit(lambda: catalog(home, enabled_only=True))
+    return {"items": await asyncio.wait_for(asyncio.wrap_future(result), _catalog_reader.timeout)}
+
+
+def standard_plugin_path(root: Path, name: Literal["skills", "mcp.json"]) -> Path:
+    """Map the two resources without touching disk during ACP initialization."""
+    if root.name == "plugins":
+        return root / ("packages" if name == "skills" else "installed.json")
+    return root / name
 
 
 def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None:
-    """Return only an explicit physical profile/standard-plugins/<principal> resource.
+    """Return only a resource in the selected physical profile.
 
     A missing leaf is a supported empty projection. Never create the root, pick
     a principal from disk, or follow a link (including a Windows junction).
@@ -100,13 +124,20 @@ def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None
     if root is None:
         return None
     try:
-        if root.parent.parent != configured_box_agent_home():
+        managed = root.name == "plugins"
+        if (root.parent if managed else root.parent.parent) != configured_box_agent_home():
             return None
         for directory in (*reversed(root.parents), root):
-            info = directory.lstat()
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                # Advertise the registry on first launch, before any install.
+                if managed and directory == root:
+                    return standard_plugin_path(root, name)
+                return None
             if not stat.S_ISDIR(info.st_mode) or _is_link(info):
                 return None
-        path = root / name
+        path = standard_plugin_path(root, name)
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -117,10 +148,80 @@ def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None
         return None
 
 
+def enabled_installations(root: Path, *, strict_mcp: bool = False, servers: set[str] | None = None) -> list[dict]:
+    """Read one registry snapshot for both loaders, never walking package data."""
+    index = root / "installed.json"
+    if standard_plugin_resource("mcp.json") != index:
+        raise OSError("Standard plugin registry is unavailable")
+    try:
+        index.lstat()
+    except FileNotFoundError:
+        return []
+    from box_agent.plugins.installed import list_installed
+
+    try:
+        result = []
+        for row in list_installed(root.parent):
+            if row.get("source") != "extension" or not row["enabled"]:
+                continue
+            if row["state"] == "enabled":
+                result.append(row)
+            elif strict_mcp and any(servers is None or name.casefold() in servers
+                                    for name in row["plan"]["mcpServers"]):
+                # An unreadable active package is not evidence of withdrawal.
+                raise OSError("Active plugin is unavailable")
+        return result
+    except (ValueError, RecursionError) as error:
+        raise OSError("Standard plugin registry is invalid") from error
+
+
+def desktop_skill_paths(directory: Path) -> dict[Path, str]:
+    """Reserve the exact skill locations owned by native desktop components."""
+    from box_agent.plugins.desktop_components import SKILLS
+
+    return {
+        directory / component / "root" / "skills" / name / "SKILL.md": name
+        for component, names in SKILLS.items() for name in names
+    }
+
+
+def enabled_desktop_skills(directory: Path) -> list[Path]:
+    """Read built-in methods without activating or inspecting any extension."""
+    from box_agent.plugins.installed import list_builtins
+
+    try:
+        rows = list_builtins(directory.parent.parent)
+    except (OSError, ValueError, RuntimeError):
+        return []
+    allowed = desktop_skill_paths(directory)
+    files = []
+    for row in rows:
+        if row["state"] != "enabled":
+            continue
+        for skill in row["plan"]["skills"]:
+            path = directory / row["id"] / "root" / skill["path"] / "SKILL.md"
+            if allowed.get(path) != skill["name"]:
+                continue
+            try:
+                _check_skill_path(directory, path)
+            except OSError:
+                continue
+            files.append(path)
+    return files
+
+
 def projected_skill_files(directory: Path) -> list[Path]:
     """Discover regular SKILL.md files without descending through links or junctions."""
     if directory != standard_plugin_resource("skills"):
         return []
+    if directory.name == "packages":
+        # Only the declared skill entries are public. A package may also contain
+        # templates, nested examples, disabled versions and private data files.
+        return [
+            directory / row["id"] / "root" / skill["path"] / "SKILL.md"
+            for row in enabled_installations(directory.parent)
+            for skill in row["plan"]["skills"]
+        ]
     pending = [directory]
     files = []
     while pending:
@@ -139,10 +240,16 @@ def projected_skill_files(directory: Path) -> list[Path]:
     return files
 
 
-def check_projected_skill_file(directory: Path, path: Path) -> None:
+def check_projected_skill_file(directory: Path, path: Path, *, discovering: bool = False) -> None:
     """Recheck the selected root and components immediately before reading a body."""
     if standard_plugin_resource("skills") != directory:
         raise OSError("Standard plugin skill source is unavailable")
+    if directory.name == "packages" and not discovering and path not in projected_skill_files(directory):
+        raise OSError("Standard plugin skill is no longer enabled")
+    _check_skill_path(directory, path)
+
+
+def _check_skill_path(directory: Path, path: Path) -> None:
     current = directory
     for part in path.relative_to(directory).parts:
         current /= part
