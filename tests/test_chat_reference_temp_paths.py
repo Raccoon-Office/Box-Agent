@@ -241,3 +241,21 @@ def test_identity_check_catches_aliases_path_comparison_misses(tmp_path):
         pytest.skip("symlinks not permitted")
     # The lexical alias path is outside scratch; only identity links it to the reference.
     assert [ref.name for ref in guard.affected(tmp_path / "alias")] == ["report.html"]
+
+
+@pytest.mark.parametrize("command", [
+    'T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; rm -rf "$T"',
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR/TODO-TEST-$RANDOM"',
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR/Todo-Test-${RANDOM}/report.html"',
+])
+def test_pid_and_random_targets_check_the_whole_containing_directory(tmp_path, command):
+    """The dynamic entry is never enumerated, so letter case or normalisation cannot hide it."""
+    guard, env, scratch = _setup(tmp_path, ".box-agent-scratch/session/Todo-Test-1/report.html")
+    denied, _ = guard.check("bash", {"command": command}, environment=env)
+    assert denied is not None and "report.html" in denied.error, command
+
+
+def test_pid_targets_are_allowed_when_their_directory_holds_no_references(tmp_path):
+    guard, env, scratch = _setup(tmp_path, "todo.py", ".box-agent-scratch/session/kept/report.html")
+    allowed, _ = guard.check("bash", {"command": 'rm -rf "$BOX_AGENT_SCRATCH_DIR/tmp/run-$$"'}, environment=env)
+    assert allowed is None, allowed.error

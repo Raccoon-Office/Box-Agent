@@ -696,8 +696,8 @@ def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) 
     never rebinds it. A variable qualifies when its one binding is an
     unconditional leading ``NAME=$BOX_AGENT_SCRATCH_DIR[/suffix]``. The scratch
     root is always a literal path (it may contain ``[``/``*``). A tail with a
-    real glob is not resolved; pid/random tokens are enumerated within their own
-    path component, alongside the literal path. Each path then
+    real glob is not resolved; a pid/random token is covered by checking the
+    whole directory that holds its path component. Each path then
     goes through the normal per-path check, which resolves symlinks and keeps
     the operation; anything that cannot be proven returns ``None``.
     """
@@ -721,13 +721,15 @@ def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) 
         # The shell may expand a real glob differently (globstar, extglob,
         # nullglob...), so the checked set could miss what it deletes.
         return None
-    paths = [root + tail]
-    pattern = _OPAQUE_SHELL_TOKEN_RE.sub("*", tail)
-    if pattern != tail:
-        # $$ / $RANDOM inside double quotes only become digits in one path
-        # component; enumerate every existing entry they could name.
-        paths.extend(glob.glob(glob.escape(root) + pattern))
-    return paths
+    if _OPAQUE_SHELL_TOKEN_RE.search(tail):
+        # $$ / $RANDOM only become digits inside one path component, but the
+        # entry they name cannot be enumerated reliably (case-insensitive
+        # volumes, Unicode normalisation). Check the directory holding that
+        # component instead: every possible target lives inside it.
+        parts = tail.split("/")
+        dynamic = next(i for i, part in enumerate(parts) if _OPAQUE_SHELL_TOKEN_RE.search(part))
+        return [root + "/".join(parts[:dynamic])]
+    return [root + tail]
 
 
 def mutations(
