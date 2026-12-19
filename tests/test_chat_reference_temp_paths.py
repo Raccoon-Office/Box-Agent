@@ -276,3 +276,41 @@ def test_pid_token_followed_by_more_path_stays_conservative(tmp_path, command):
         pass
     denied, _ = guard.check("bash", {"command": command}, environment=env)
     assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error, command
+
+
+def _protect_directory(guard: ChatReferences, directory: Path) -> None:
+    guard.paths.add(directory.resolve())
+
+
+@pytest.mark.parametrize("command", [
+    'rm "$BOX_AGENT_SCRATCH_DIR/ASSETS/logo.png"',
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR/Assets/fonts"',
+])
+def test_files_inside_a_protected_directory_alias_are_protected(tmp_path, command):
+    """A declared resource bundle protects its whole tree, whatever case the target uses."""
+    guard, env, scratch = _setup(tmp_path, "todo.py")
+    assets = scratch / "assets"
+    (assets / "fonts").mkdir(parents=True)
+    (assets / "logo.png").write_text("x")
+    if not (scratch / "ASSETS").exists():
+        pytest.skip("case-sensitive filesystem")
+    _protect_directory(guard, assets)
+    (scratch / "other.tmp").write_text("x")
+    denied, _ = guard.check("bash", {"command": command}, environment=env)
+    assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error, command
+    allowed, _ = guard.check("bash", {"command": 'rm "$BOX_AGENT_SCRATCH_DIR/other.tmp"'}, environment=env)
+    assert allowed is None, allowed.error
+
+
+def test_identity_check_finds_targets_inside_a_protected_directory(tmp_path):
+    """Filesystem-independent: reach the protected directory through a symlinked parent."""
+    guard, env, scratch = _setup(tmp_path, "todo.py")
+    assets = scratch / "assets"
+    assets.mkdir()
+    (assets / "logo.png").write_text("x")
+    try:
+        (tmp_path / "alias").symlink_to(assets, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted")
+    _protect_directory(guard, assets)
+    assert guard._affected_by_identity(tmp_path / "alias" / "logo.png", set()) == {assets.resolve()}

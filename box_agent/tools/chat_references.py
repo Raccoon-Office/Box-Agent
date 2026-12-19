@@ -1061,25 +1061,45 @@ class ChatReferences:
         return closure
 
     def _affected_by_identity(self, path: Path, known: set[Path]) -> set[Path]:
-        """References that are, or live under, the same filesystem object as ``path``.
+        """References that are, live under, or contain the filesystem object ``path``.
 
         Path comparison misses aliases such as a different letter case on a
         case-insensitive volume, so compare device and inode of the target with
         each reference and its ancestors. Only adds protection.
         """
+        found = set()
         try:
             target = path.stat()
         except OSError:
-            return set()
-        found = set()
-        for ref in self.paths - known:
-            for candidate in (ref, *ref.parents):
+            target = None
+        if target is not None:
+            # The target is (or contains) a reference.
+            for ref in self.paths - known:
+                for candidate in (ref, *ref.parents):
+                    try:
+                        if os.path.samestat(candidate.stat(), target):
+                            found.add(ref)
+                            break
+                    except OSError:
+                        continue
+        # The target sits inside a protected directory (a declared resource
+        # bundle), compared through every existing ancestor of the target.
+        directories = []
+        for ref in self.paths - known - found:
+            try:
+                if ref.is_dir():
+                    directories.append((ref, ref.stat()))
+            except OSError:
+                continue
+        if directories:
+            for ancestor in (path, *path.parents):
                 try:
-                    if os.path.samestat(candidate.stat(), target):
-                        found.add(ref)
-                        break
+                    identity = ancestor.stat()
                 except OSError:
                     continue
+                for ref, ref_identity in directories:
+                    if os.path.samestat(identity, ref_identity):
+                        found.add(ref)
         return found
 
     def affected(self, path: Path) -> set[Path]:
