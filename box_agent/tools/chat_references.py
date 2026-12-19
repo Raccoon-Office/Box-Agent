@@ -566,6 +566,48 @@ def _safe_temp_suffix(suffix: str) -> bool:
     return ".." not in Path(suffix).parts and not any(char in suffix for char in "$`{}")
 
 
+_PREFIX_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_PREFIX_SET_E_RE = re.compile(r"set\s+(?:-[A-Za-z]*e[A-Za-z]*|-o\s+errexit)(?:\s+[^;\n&|]*)?")
+
+
+def _unconditional_assignments(command: str) -> set[int]:
+    """Offsets of temp/scratch assignments that always run before anything else.
+
+    Only the leading run of ``NAME=value`` statements (optionally after ``set -e``)
+    joined by ``;`` or newlines counts. A binding after ``&&``/``||``, inside a
+    group, branch or loop, or used as a command prefix (``T=... rm "$T"``, where
+    ``$T`` expands before the assignment) is not proven to have taken effect.
+    """
+    offsets: set[int] = set()
+    position = 0
+    while True:
+        while position < len(command) and command[position] in " \t\n;":
+            position += 1
+        set_e = _PREFIX_SET_E_RE.match(command, position)
+        if set_e:
+            position = set_e.end()
+            continue
+        assignment = _PREFIX_ASSIGNMENT_RE.match(command, position)
+        if not assignment:
+            return offsets
+        value_start = assignment.end()
+        value = _FRESH_VALUE_RE.match(command, value_start) or _SCRATCH_VALUE_RE.match(command, value_start)
+        if not value:
+            return offsets
+        end = value.end()
+        tail = command[end:]
+        stripped = tail.lstrip(" \t")
+        offsets.add(position)
+        if not stripped or stripped[0] in ";\n":
+            position = end
+            continue
+        # `&&` / `||` end the unconditional run; anything else (a command after a
+        # space) means this was a prefix assignment, which does not count.
+        if not stripped.startswith(("&&", "||")):
+            offsets.discard(position)
+        return offsets
+
+
 def _variable_provenance(command: str, name: str) -> str:
     """Return "fresh", "scratch" or "other" for every binding of ``name`` in ``command``.
 
@@ -574,9 +616,10 @@ def _variable_provenance(command: str, name: str) -> str:
     assignment whose complete value is not a recognised form makes it "other".
     """
     kinds = set()
+    unconditional = _unconditional_assignments(command)
     for match in re.finditer(rf"(?<![\w$\{{]){re.escape(name)}(?!\w)", command):
         rest = command[match.end():]
-        if not rest.startswith("="):
+        if not rest.startswith("=") or match.start() not in unconditional:
             kinds.add("other")
             continue
         value = rest[1:]
@@ -661,7 +704,12 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
         for target, operation in targets:
             kind = _temp_target_kind(target, command)
             if kind == "fresh":
-                continue  # A path this command just created with mktemp holds no chat files.
+                # A path this command just created with mktemp holds no chat files. If
+                # mktemp failed the variable is empty and "$T/x" becomes "/x": check that.
+                tail = target[_LEADING_SHELL_VAR_RE.match(target).end():].lstrip("/")
+                if tail:
+                    result.append(Mutation(Path("/" + tail).absolute(), operation))
+                continue
             if kind == "scratch":
                 # Session scratch always lives under <workspace>/.box-agent-scratch; only
                 # chat links into scratch can be affected, never ordinary workspace files.
