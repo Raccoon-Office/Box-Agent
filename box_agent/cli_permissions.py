@@ -148,3 +148,15 @@ async def _prompt_choice() -> str:
         return await loop.run_in_executor(None, _read_with_echo)
     except (EOFError, KeyboardInterrupt):
         return ""
+
+
+class FullAccessTaskNegotiator:
+    """Non-interactive (``--task``) negotiator for ``--permission-mode full_access``.
+
+    Grants only the chat-reference deletion confirmation, which the guard issues
+    solely when the current user request explicitly names the files (or their
+    pattern) to delete. Every other permission request is refused, as before.
+    """
+
+    async def negotiate(self, permission_request: dict) -> bool:
+        return isinstance(permission_request.get("chat_reference_delete"), dict)
