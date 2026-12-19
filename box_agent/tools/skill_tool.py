@@ -99,12 +99,14 @@ class GetSkillTool(Tool):
         name = skill_name.strip()
         if self.allowed_skill_names is not None and name not in self.allowed_skill_names:
             return ToolResult(success=False, error="Skill is outside this task's assigned scope.")
-        if is_skill_blocked(name, self.blocked_skill_names, self.explicitly_allowed_skill_names):
+        if refresh:
+            self.skill_loader.maybe_reload()
+        declared = (catalog or self.skill_loader).get_skill(name, include_disabled=True)
+        policy_name = (declared.declared_skill or declared).name if declared else name
+        if is_skill_blocked(policy_name, self.blocked_skill_names, self.explicitly_allowed_skill_names):
             return ToolResult(success=False, error=(
                 f"Skill '{name}' is disabled by the active execution profile unless the user explicitly requests it. "
                 "Continue with bounded direct work and do not retry loading this Skill."))
-        if refresh:
-            self.skill_loader.maybe_reload()
         loader = catalog or self.skill_loader
         requirement = self.component_requirement(name, catalog=loader)
         if requirement is not None:
@@ -117,6 +119,7 @@ class GetSkillTool(Tool):
             if self.allowed_skill_names is not None and any(skill.name not in self.allowed_skill_names for skill in dependencies):
                 return ToolResult(success=False, error="Required Skill is outside this task's assigned scope.")
             for skill in dependencies:
+                # Session grants use the exact selector, even when two Skills share a declared name.
                 if self.skill_access_filter is not None and not self.skill_access_filter(skill):
                     return ToolResult(success=False, error=(
                         f"Skill '{skill.name}' is not enabled for this conversation. "

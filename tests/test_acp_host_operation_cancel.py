@@ -12,7 +12,7 @@ from tests.test_acp import DummyConn, DummyLLM
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["runtime", "search", "install"])
+@pytest.mark.parametrize("kind", ["runtime", "search", "install", "connector"])
 @pytest.mark.parametrize("capable", [False, True])
 async def test_cancelled_host_request_notifies_exact_operation_only_when_supported(tmp_path, monkeypatch, kind, capable):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
@@ -41,11 +41,15 @@ async def test_cancelled_host_request_notifies_exact_operation_only_when_support
     host = BoxACPAgent(conn, Config(llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(workspace_dir=str(tmp_path)), tools=ToolsConfig(enable_sub_agent=False)), DummyLLM(), [], "system")
     capabilities = {"runtime_environment": 1, "skillhub_search": 1, "skillhub_install": 1}
+    if kind == "connector":
+        capabilities.update(connector_discovery=1, connector_recommendation=1, connector_search=1)
     if capable:
         capabilities["host_operation_cancellation"] = 1
     session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"host_capabilities": capabilities})))
     tools = host._sessions[session.sessionId].agent.tools
-    if kind == "runtime":
+    if kind == "connector":
+        request = tools["search_connectors"].discovery.market_search(["flomo"])
+    elif kind == "runtime":
         request = tools["local_environment"]._requester({"capability": "python", "action": "ensure"})
     elif kind == "search":
         request = tools["search_skillhub"]._searcher({"query": "fixture", "gapType": "missing_tool_or_runtime"})

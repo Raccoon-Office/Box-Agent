@@ -38,6 +38,7 @@ V2_CAPABILITY_HINTS = {
 V2_DISCOVERABLE_LOCAL_NAMES = DISCOVERABLE_LOCAL_NAMES | frozenset(V2_CAPABILITY_HINTS) | {
     "create_scheduled_task", "read_video",
     "read_email", "extract_email_attachment",
+    "search_connectors", "suggest_connectors",
 }
 
 # These audited method hints change schema visibility only. They never register

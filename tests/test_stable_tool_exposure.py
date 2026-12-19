@@ -45,6 +45,48 @@ def make():
 
 
 @pytest.mark.asyncio
+async def test_deferred_tools_remain_scoped_without_purposes_in_request_schema():
+    catalog, manager, search, engine = make()
+    remote = Remote()
+    catalog.replace_server("crm", [remote])
+    for name in ("memory_read", "memory_search", "memory_write"):
+        tool = BrowserTool()
+        tool.name, tool.description = name, f"Purpose of {name}"
+        engine._tools[name] = tool
+    engine._tools["memory_read"]._model_exposure_direct = True
+    allowed = {"value": True}
+    visible = lambda name: name != "memory_write" and (name != "memory_search" or allowed["value"])
+    before = engine.prepare_tools(is_tool_visible=visible)
+    description = next(tool.description for tool in before.definitions if tool.name == "tool_search")
+    assert "memory_search: Purpose of memory_search" not in description
+    assert "memory_read:" not in description and "memory_write:" not in description
+    assert "remote_lookup:" not in description
+    result = await search.execute(tool_names=["memory_search"])
+    assert [item["name"] for item in json.loads(result.content)["activated"]] == ["memory_search"]
+    allowed["value"] = False
+    after = engine.prepare_tools(is_tool_visible=visible)
+    assert [tool.to_schema() for tool in before.definitions] == [tool.to_schema() for tool in after.definitions]
+    denied = await search.execute(tool_names=["memory_search"])
+    assert not json.loads(denied.content)["activated"]
+
+
+@pytest.mark.asyncio
+async def test_deferred_tools_remain_exactly_searchable_without_directory():
+    _, _, search, engine = make()
+    for name in ("memory_search", "memory_write"):
+        tool = BrowserTool()
+        tool.name, tool.description = name, "purpose " * 100
+        engine._tools[name] = tool
+    engine.prepare_tools(is_tool_visible=lambda name: name != BrowserTool.name)
+    assert "memory_search:" not in search.description
+    assert "memory_write:" not in search.description
+    result = await search.execute(tool_names=["memory_write"])
+    found = json.loads(result.content)["activated"]
+    assert len(found) == 1 and found[0]["name"] == "memory_write"
+    assert found[0]["description"] == "purpose " * 100
+
+
+@pytest.mark.asyncio
 async def test_conditional_browser_not_direct_and_visibility_applies_to_search_and_ref():
     _, _, search, engine = make()
     allowed = {"value": False}

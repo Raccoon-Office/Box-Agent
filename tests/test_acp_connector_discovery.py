@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from html import escape
 from types import SimpleNamespace
 
 import pytest
@@ -35,10 +36,12 @@ def config(tmp_path, interface=2):
     ), tools=ToolsConfig(enable_sub_agent=False, allow_full_access=True))
 
 
-async def create(host, tmp_path, name="session", *, enabled=True, catalog=None, resume=None):
+async def create(host, tmp_path, name="session", *, enabled=True, catalog=None, resume=None, recommendations=False):
     meta = {"selectedConnectorIds": []}
     if enabled:
         meta["hostCapabilities"] = {"connectorDiscovery": 1}
+        if recommendations:
+            meta["hostCapabilities"]["connectorRecommendation"] = 1
         meta["connectorDiscovery"] = snapshot() if catalog is None else catalog
     params = acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta))
     if resume:
@@ -163,8 +166,8 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
         content = user_content("第一轮")
         assert "<connector-status>" in content
         assert "mubu 幕布: unauthorized" in content.splitlines()
-        assert "dida 滴答清单: connected" in content.splitlines()
-        assert "off 已关闭: connected" in content.splitlines()
+        assert "dida 滴答清单: not-selected" in content.splitlines()
+        assert "off 已关闭: disabled" in content.splitlines()
         assert "pending 正在连接: connecting" in content
         assert "seko Seko 画布: disconnected" in content.splitlines()
         assert "仅市场可见" not in content
@@ -185,7 +188,7 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
         await prompt(host, session.sessionId, "选中滴答", metadata={
             "connector_discovery": catalog, "selected_connector_ids": ["dida"],
         })
-        assert "dida 滴答清单: connected" in user_content("选中滴答").splitlines()
+        assert "dida 滴答清单: connected — 管理会议、录制和纪要。" in user_content("选中滴答").splitlines()
         assert "pending 正在连接" not in user_content("选中滴答")
         assert discovery.permitted("dida")
 
@@ -198,6 +201,40 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
         assert "seko" not in cleared
 
         assert not discovery.permitted("dida")
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_named_service_reports_one_effective_state_per_turn(tmp_path, monkeypatch):
+    llm = CaptureLLM()
+    host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")
+    item = entry("panpan", name="判判", description="查询<作业>及测评" * 10, kind="mcp",
+                 skills=[], configured=True, enabled=True, status="connected", execution_ready=True)
+    catalog = snapshot([item])
+    try:
+        session = await create(host, tmp_path, catalog=catalog, recommendations=True)
+        live = set()
+        monkeypatch.setattr(acp_module, "_connected_connector_ids", lambda ids: frozenset(live.intersection(ids)))
+        for selected, running, question, expected in [
+            ([], True, "用判判查作业编号 123", "not-selected"),
+            (["panpan"], False, "查班级作业", "error"),
+            (["panpan"], True, "班级作业有哪些？", "connected — " + escape(item["description"][:60])),
+            ([], True, "继续", "not-selected"),
+        ]:
+            live.clear()
+            if running:
+                live.add("panpan")
+            await prompt(host, session.sessionId, question, metadata={
+                "connector_discovery": catalog, "selected_connector_ids": selected,
+            })
+            messages = llm.requests[-1]["messages"]
+            system = messages[0]["content"]
+            assert "prefer its connector over general-purpose tools" in system
+            assert "Discover search_connectors and suggest_connectors" in system
+            current = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            assert question in current
+            assert current.endswith(f"<connector-status>\npanpan 判判: {expected}\n</connector-status>")
     finally:
         await host.aclose()
 
@@ -368,6 +405,74 @@ class DiscoveryFlowLLM(CaptureLLM):
             yield StreamEvent(type="finish", finish_reason="stop")
 
 
+class RecommendationLLM(DoneLLM):
+    async def generate_stream(self, messages, tools=None, **kwargs):
+        if messages[-1].role == "user" and "找会议连接器" not in messages[-1].content:
+            yield StreamEvent(type="text", delta="会话仍可回复。")
+            yield StreamEvent(type="finish", finish_reason="stop")
+            return
+        schemas = [tool if isinstance(tool, dict) else tool.to_openai_schema() for tool in tools]
+        assert not {"search_connectors", "suggest_connectors"} & {
+            schema["function"]["name"] for schema in schemas
+        }
+        if messages[-1].role == "user":
+            name, arguments = "tool_search", {"tool_names": ["search_connectors", "suggest_connectors"]}
+        else:
+            payload = json.loads(messages[-1].content)
+            schema_result = next(message for message in reversed(messages)
+                                 if message.role == "tool" and message.name == "tool_search")
+            refs = {item["name"]: item["tool_ref"] for item in json.loads(schema_result.content)["activated"]}
+            target = "search_connectors" if "activated" in payload else "suggest_connectors"
+            target_args = {"queries": ["会议"]} if target == "search_connectors" else {
+                "search_id": payload["search_id"], "connector_ids": ["tmeet", "other-meeting"],
+            }
+            name, arguments = "call_tool", {
+                "tool_ref": refs[target], "arguments_json": json.dumps(target_args),
+            }
+        yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
+            id=name, type="function", function=FunctionCall(name=name, arguments=arguments),
+        )])
+
+@pytest.mark.asyncio
+async def test_connector_recommendation_ends_only_the_request_and_accepts_a_fresh_prompt(tmp_path):
+    llm, conn = RecommendationLLM(), DummyConn()
+    host = BoxACPAgent(conn, config(tmp_path), llm, [], "system")
+    catalog = snapshot([
+        entry(configured=True, enabled=True, status="unauthorized"),
+        entry("other-meeting", name="其他会议"),
+    ])
+    try:
+        first = await create(host, tmp_path, catalog=catalog, recommendations=True)
+        pending = await prompt(host, first.sessionId, "找会议连接器", metadata={"connector_discovery": catalog})
+        assert pending.field_meta["runStatus"] == "waiting_for_user"
+        receipts = [
+            output
+            for notification in conn.updates
+            if isinstance(output := notification.model_dump(by_alias=True)["update"].get("rawOutput"), dict)
+            and output.get("type") == "connector_action_required"
+        ]
+        assert receipts[0]["candidates"] == [
+            {"connector_id": "tmeet", "action": "reauthorize"},
+            {"connector_id": "other-meeting", "action": "connect"},
+        ]
+
+        other = await create(host, tmp_path, "other", recommendations=True)
+        reply = await prompt(host, other.sessionId, "独立会话", metadata={"connector_discovery": catalog})
+        assert reply.field_meta["runStatus"] == "completed"
+        resumed = await prompt(host, first.sessionId, "已跳过，请继续", metadata={
+            "connector_discovery": catalog,
+            "connector_continuation": {
+                "request_id": "choice",
+                "skip_connector_ids": ["tmeet", "other-meeting"],
+            },
+        })
+        assert resumed.field_meta["runStatus"] == "completed"
+        discovery = host._sessions[first.sessionId].agent.connector_discovery
+        assert not discovery.search(["会议"])
+    finally:
+        await host.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("connector_id,action,task_text", [
     ("tmeet", "connect", "整理腾讯会议纪要"),
@@ -388,8 +493,12 @@ async def test_real_acp_waits_at_receipt_and_uses_fresh_selection_on_resume(
         "owner": "connector", "connectorId": connector_id,
         "name": server, "state": "connected" if live else "disconnected",
     }])
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
     llm, conn = DiscoveryFlowLLM(connector_id), DummyConn()
-    host = BoxACPAgent(conn, config(tmp_path), llm, [], "system")
+    loader = SkillLoader(sources=[])
+    host = BoxACPAgent(conn, config(tmp_path), llm, [GetSkillTool(loader)], "system", skill_loader=loader)
     initial_entry = entry(connector_id, kind="mcp", skills=[])
     if action == "select":
         initial_entry.update(configured=True, enabled=True, status="connected", execution_ready=True)
@@ -414,12 +523,22 @@ async def test_real_acp_waits_at_receipt_and_uses_fresh_selection_on_resume(
         assert receipts[0]["action"] == action and receipts[0]["wait_for_user"] is True
         live.add(connector_id)
         ready = snapshot([entry(connector_id, kind="mcp", skills=[], configured=True, enabled=True,
-                                status="connected", execution_ready=True)], revision=2)
+                                status="connected", execution_ready=True),
+                          entry("other-meeting", name="其他会议")], revision=2)
         final = await prompt(host, session.sessionId, "连接器已就绪，请继续未完成工作", metadata={
             "connector_discovery": ready, "selected_connector_ids": [connector_id],
+            **({"connector_continuation": {"request_id": "partial", "skip_connector_ids": ["other-meeting"]}}
+               if connector_id == "tmeet" else {}),
         })
+        agent = host._sessions[session.sessionId].agent
+        assert agent.tools.get("get_skill").allow_component_setup
+        if connector_id == "tmeet":
+            assert not any(row["id"] == "other-meeting" for row in agent.connector_discovery.search(["会议"]))
         assert final.field_meta["runStatus"] == "completed"
         assert tool.calls == 1 and llm.step == 5
+        completed = [notification.model_dump(by_alias=True)["update"] for notification in conn.updates]
+        assert any(update.get("status") == "completed" and update.get("_meta", {}).get("server_name") == server
+                   for update in completed)
         final_request = llm.requests[-1]
         user_text = [message["content"] for message in final_request["messages"] if message["role"] == "user"]
         assert sum(task_text in str(content) for content in user_text) == 1
@@ -577,7 +696,13 @@ async def test_acp_declining_one_connector_still_waits_for_the_next_connector(tm
 
 
 @pytest.mark.asyncio
-async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revoked_on_next_turn(tmp_path):
+@pytest.mark.parametrize("recommendations,collision", [
+    (False, None), (False, "tmeet-skill"),
+    (True, None), (True, "tmeet-skill"), (True, "connector:tmeet:tmeet-skill"),
+])
+async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revoked_on_next_turn(
+    tmp_path, recommendations, collision,
+):
     from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -587,25 +712,41 @@ async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revok
         "---\nname: tmeet-skill\ndescription: unique rare method\n---\nVerified CLI method body.\n",
         encoding="utf-8",
     )
-    loader = SkillLoader(sources=[(folder.parent.parent, "connector")])
+    sources = [(folder.parent.parent, "connector")]
+    method = "tmeet-skill"
+    if collision:
+        personal = tmp_path / "personal" / method
+        personal.mkdir(parents=True)
+        personal.joinpath("SKILL.md").write_text(
+            f"---\nname: {collision}\ndescription: Personal notes\n---\nPrivate notes.\n", encoding="utf-8",
+        )
+        sources.insert(0, (personal.parent, "user"))
+        if collision == method:
+            method = "connector:tmeet:tmeet-skill"
+    loader = SkillLoader(sources=sources)
     loader.discover_skills()
     ready = snapshot([entry(configured=True, enabled=True, status="connected", execution_ready=True)])
     host = BoxACPAgent(DummyConn(), config(tmp_path), CaptureLLM(), [GetSkillTool(loader)],
                        f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
     try:
-        session = await create(host, tmp_path, catalog=ready)
+        session = await create(host, tmp_path, catalog=ready, recommendations=recommendations)
         state = host._sessions[session.sessionId]
         assert not state.connector_skill_grants
-        assert not (await state.agent.tools["get_skill"].execute(skill_name="tmeet-skill")).success
+        assert not (await state.agent.tools["get_skill"].execute(skill_name=method)).success
         await prompt(host, session.sessionId, "继续", metadata={
             "connector_discovery": ready, "selected_connector_ids": ["tmeet"],
         })
         state.connector_skill_grants.clear()  # A discovered method need not match the selector's query.
-        result = await state.agent.tools["get_skill"].execute(skill_name="tmeet-skill")
+        if recommendations:
+            found = await state.agent.tools["search_connectors"].execute(["tmeet"])
+            candidate, = json.loads(found.content)["connector_candidates"]
+            method, = candidate["skills"]
+            assert method.startswith("connector:tmeet:tmeet-skill") and method != collision
+        result = await state.agent.tools["get_skill"].execute(skill_name=method)
         assert result.success and "Verified CLI method body" in result.content
         await prompt(host, session.sessionId, "继续", metadata={
             "connector_discovery": ready, "selected_connector_ids": [],
         })
-        assert not (await state.agent.tools["get_skill"].execute(skill_name="tmeet-skill")).success
+        assert not (await state.agent.tools["get_skill"].execute(skill_name=method)).success
     finally:
         await host.aclose()

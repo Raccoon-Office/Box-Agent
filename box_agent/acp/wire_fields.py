@@ -47,7 +47,8 @@ _FIELDS = {
     "request.selfEvolve": "use_experience",
     "request.hostClientInfo": "os_version device_id",
     "request.hostCapabilities": (
-        "skillhub_install skillhub_search connector_discovery runtime_environment managed_mcp_config execution_result_partial"
+        "skillhub_install skillhub_search connector_discovery connector_recommendation connector_search "
+        "runtime_environment managed_mcp_config execution_result_partial"
     ),
     "request.filesystemPolicy": "session_workspace_root allowed_directories filesystem_scope",
     "request.workspaceLayout": (
@@ -76,7 +77,7 @@ _FIELDS = {
     "request.connectorDiscovery": "schema_version catalog_revision state_revision",
     "request.connectorDiscovery.entries": "auth_mode reason_code execution_ready",
     "request.componentContinuation": "request_id tool_call_id component_id skip_component_id",
-    "request.connectorContinuation": "request_id tool_call_id connector_id skip_connector_id",
+    "request.connectorContinuation": "request_id tool_call_id connector_id skip_connector_id skip_connector_ids",
     "request.memory": "tenant_id user_id",
     "response": (
         "history_revision_id expert_package_download raccoon_thinking connector_discovery session_replay "

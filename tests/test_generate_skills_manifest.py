@@ -27,6 +27,7 @@ EXPECTED_BUILTIN_SKILLS = {
        ("sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl")},
     "code-engineering": "code-engineering/SKILL.md",
     "research-synthesis": "research-synthesis/SKILL.md",
+    "recommend-connectors": "recommend-connectors/SKILL.md",
     "roadmap": "roadmap/SKILL.md",
     "scheduled-task": "scheduled-task/SKILL.md",
     "xlsx": "document-skills/xlsx/SKILL.md",

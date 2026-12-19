@@ -110,7 +110,6 @@ async def revise_agent_history(
     )
     from .session_log import run_session_write
     from .session_projection import SessionProjection
-    from .skill_runtime import SkillRuntime
 
     log = agent.session_log
     if log is None:
@@ -124,8 +123,7 @@ async def revise_agent_history(
     except InvalidToolHistory as exc:
         raise ValueError("HISTORY_TOOL_PAIR_INVALID") from exc
     # Validate references before changing the durable or live session.
-    candidate = SkillRuntime(agent.skill_runtime.loader, session_log=log)
-    await candidate.arestore_records(projection.skills)
+    await agent.skill_runtime.validate_history_restore(projection.skills)
 
     def commit_revision():
         if cancelled is not None and cancelled():

@@ -369,7 +369,7 @@ def _fingerprint(
             "owner": source.owner,
             "sourcePath": str(source.path),
             "configId": config_id,
-            "config": config,
+            "config": {key: value for key, value in config.items() if key != "_connectorName"},
         },
         ensure_ascii=False,
         sort_keys=True,

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from ..execution_profile import is_skill_blocked
 from .base import Tool, ToolResult
 from .schema_validation import validate_tool_arguments
-from .skill_loader import Skill, SkillLoader
+from .skill_loader import Skill, SkillLoader, catalog_skills
 
 
 class ListSkillsTool(Tool):
@@ -67,6 +67,7 @@ class ListSkillsTool(Tool):
         return self.allowed_skill_names is None or name in self.allowed_skill_names
 
     def _metadata(self, skill: Skill) -> dict[str, object]:
+        declared = skill.declared_skill or skill
         reason = None
         # include_disabled controls diagnostic visibility, never availability.
         if self.skill_loader.get_skill(skill.name) is None:
@@ -76,11 +77,12 @@ class ListSkillsTool(Tool):
         elif self.skill_access_filter is not None and not self.skill_access_filter(skill):
             reason = "Skill is not enabled for this conversation."
         elif is_skill_blocked(
-            skill.name, self.blocked_skill_names, self.explicitly_allowed_skill_names
+            declared.name, self.blocked_skill_names, self.explicitly_allowed_skill_names
         ):
             reason = "Skill is blocked by the execution profile unless explicitly selected."
         return {
-            **skill.to_metadata_dict(),
+            **declared.to_metadata_dict(),
+            "skill_name": skill.name,
             "available": reason is None,
             "unavailable_reason": reason,
         }
@@ -97,12 +99,9 @@ class ListSkillsTool(Tool):
         query = query.strip()
         skills = [
             skill for skill in self.skill_loader.search_skills(include_disabled=True)
-            if self.skill_filter is None or self.skill_filter(skill)
+            if self.skill_filter is None or self.skill_filter(skill.declared_skill or skill)
         ]
-        catalog = {
-            skill.name: self._metadata(skill)
-            for skill in skills if self._in_scope(skill.name)
-        }
+        catalog = {skill.name: self._metadata(skill) for skill in catalog_skills(skills, self._in_scope)}
         for diagnostic in self.skill_loader.unavailable_skills_metadata():
             name = str(diagnostic["name"])
             if self._in_scope(name) and (

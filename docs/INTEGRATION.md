@@ -121,51 +121,80 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 
 这是可选的版本 1 扩展，只在新建的工具接口 v2 会话中协商启用：
 
-1. `initialize` 返回 `_meta.connector_discovery = {"versions": [1]}`。
-2. 宿主在 `session/new._meta.host_capabilities.connector_discovery` 传整数 `1`，
-   并在 `_meta.connector_discovery` 提供下述快照。
-3. 启用后的会话返回 `_meta.capabilities.connector_discovery_versions = [1]`。
+1. `initialize` 返回 `_meta.connectorDiscovery = {"versions": [1]}`。
+2. 宿主在 `session/new._meta.hostCapabilities.connectorDiscovery` 传整数 `1`，
+   并在 `_meta.connectorDiscovery` 提供下述快照。
+3. 启用后的会话返回 `_meta.capabilities.connectorDiscoveryVersions = [1]`。
    宿主以此回执决定后续 `session/prompt` 是否发送新快照。
+
+支持多候选卡片的宿主可同时声明 `hostCapabilities.connectorRecommendation = 1`。
+支持市场搜索的宿主还可声明 `hostCapabilities.connectorSearch = 1`，处理 `session/connector_search` 请求。
+新模式的 `search_connectors` 和 `suggest_connectors` 是延迟本地工具，首轮不提供其完整 schema。
+新模式系统指引以任务实际需要的能力判断：现有能力能满足要求就直接使用；
+缺少必要外部能力时主动搜索并推荐连接器（MCP），不必等用户点名要求推荐。
+不能仅因存在通用工具就认定需求已被覆盖，也不为已能完成的任务增加不必要的连接步骤。
+这是模型行为指引，不是强制路由；原有旧模式提示和工具执行协议不变。
+模型先用 `tool_search({tool_names: ["search_connectors", "suggest_connectors"]})`
+取得 `input_schema` 和 `tool_ref`，下一模型步再通过
+`call_tool({tool_ref, arguments_json})` 调用，不能直接调用延迟工具名。
+开启后，`tool_search` 查可执行工具，`search_connectors({queries})` 查宿主连接器目录，
+返回 `search_id` 和最多 10 个候选。模型可用 `suggest_connectors({search_id, connector_ids})`
+提交本轮最近一次搜索中的 1～3 个候选。工具通过 `tool_call_update.rawOutput` 发出
+`connector_action_required` 回执并结束当前轮次。多候选时回执增加 `candidates` 数组，
+每项包含 `connector_id` 和 `action`。用户可选中一项或多项，宿主负责连接、授权及就绪检查。
+`suggest_connectors` 同时用于新连接器准备和已配置连接器恢复，不按是否曾授权拆工具。
+候选的当前 `action` 区分连接、启用、重新授权、重试、选择、等待或复查。`action: null` 表示可直接使用。
+市场查询不会扩大本轮授权。已选 CLI 在实时搜索中就绪，但本轮快照尚未允许执行或缺少新技能时，
+返回 `recheck` 供宿主复查。等待宿主在新一轮提供有效快照后才能使用新能力。
+已就绪 CLI 的搜索结果最多列出三个技能，使用可直接传给 `get_skill` 的限定名，
+例如 `connector:tmeet:tmeet-skill`。若限定名已被占用，应使用搜索返回的完整名称（含后缀）。
+同一连接器内的同名技能用包内相对路径生成后缀，安装目录和版本号不参与计算。
+ACP 恢复会话或编辑历史时只恢复当前可用的技能，跳过无法匹配的引用，不按原名猜测替代技能。
+市场技能和连接器随包技能独立控制。禁用同名市场技能不会禁用有明确归属（`owner_id`）的连接器技能。
+宿主仍需满足连接器的选中和授权条件，技能自身的 `disable: true` 对限定名同样生效。
+工具只提交卡片，不执行连接或授权，不能将一般权限不足、网络错误或缺少工具一律解释为授权失效。
+跳过整张卡时，宿主可在原有续跑元数据中附带 `skipConnectorIds`，排除该卡全部候选。
+未声明这项能力的宿主继续使用 `tool_search(connector=…)` 的单候选回执。
 
 会话模式以可忽略的 `connectors/discovery-contract` 事件保存在 Session Log；
 完整连接器清单只保存在运行时。已有会话、工具接口 v1、旧宿主和 utility 会话
 保持 legacy 行为，不因后续提供元数据自动升级。新模式会话恢复时需要宿主重新提供
 能力声明和快照；旧宿主重绑时使用 legacy 行为，保留已存的模式供受支持宿主恢复。
-`session/new` 可同时传新快照与旧 `connector_statuses`，以支持工具接口 v1 回退。
+`session/new` 可同时传新快照与旧 `connectorStatuses`，以支持工具接口 v1 回退。
 新模式从本轮内存快照取出输入框可见的连接器（已配置或当前会话已选中），
-把 ID、名称和宿主条目的原始 `status` 随用户消息写入 `<connector-status>`。
-宿主快照包含 `seko` 时也写入它的状态，包括未配置、未授权或未选中的情况。
+把 ID、名称和根据本轮快照计算的有效状态随用户消息写入 `<connector-status>`。
+仅当宿主不支持推荐卡时，快照中的 `seko` 即使未配置且未选中，也会写入状态。
 首个快照和后续变化才追加到对话，最新快照覆盖之前的状态。
 连接状态不代表当前会话已选中或可执行，执行仍需通过实时工具权限检查。
 
 用户在任务暂停时选择暂不连接或使用，宿主验证原任务的可信回执后，在同一会话发送一次继续请求。
-`session/prompt._meta.connector_continuation` 带有稳定 `request_id` 和 `skip_connector_id`。
+`session/prompt._meta.connectorContinuation` 带有稳定 `requestId` 和 `skipConnectorId`。
 续跑回合仅排除该连接器，不再为它返回连接准备回执。其他连接器仍可被搜索；
 明确查询尚未就绪的其他连接器时，照常返回连接准备回执并等待用户选择。
-跳过视频安装的 `component_continuation` 仍仅发现已就绪的连接器。
+跳过视频安装的 `componentContinuation` 仍仅发现已就绪的连接器。
 任务可以使用现有工具或直接回答，可先完成独立部分并说明剩余限制。
 下一条普通消息按该回合的连接器选择和实时状态处理。
 
 ```json
 {
-  "selected_connector_ids": [],
-  "connector_discovery": {
-    "schema_version": 1,
-    "catalog_revision": "manifest-content-revision",
-    "state_revision": 1,
+  "selectedConnectorIds": [],
+  "connectorDiscovery": {
+    "schemaVersion": 1,
+    "catalogRevision": "manifest-content-revision",
+    "stateRevision": 1,
     "available": true,
     "entries": [{
       "id": "tmeet",
       "name": "腾讯会议",
       "description": "管理会议、录制和纪要。",
       "kind": "cli",
-      "auth_mode": "oauth",
+      "authMode": "oauth",
       "skills": ["tmeet"],
       "keywords": ["meeting", "minutes", "会議"],
       "configured": false,
       "enabled": false,
       "status": "disconnected",
-      "execution_ready": false
+      "executionReady": false
     }]
   }
 }
@@ -173,11 +202,11 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 
 宿主 manifest 是能力简介和可选关键词的单一来源。快照最多 256 项；ID 匹配
 `^[a-z0-9][a-z0-9_-]{0,63}$` 且不可重复；name 最多 128 字符，description
-1024，auth_mode 32，catalog_revision 128，reason_code 64。
+1024，authMode 32，catalogRevision 128，reasonCode 64。
 skills 最多 16 项、每项 128 字符；keywords 最多 16 项、每项 64 字符。
 所有长度按 Unicode 字符计，禁止控制换行；未知字段（包括凭据、地址和 schema）拒绝。
-state_revision 是非负 JavaScript 安全整数，同一绑定内不可回退，同 revision 内容不可变化；
-选择变化只通过 `selected_connector_ids` 表达。快照缺失、无效、版本倒退或
+stateRevision 是非负 JavaScript 安全整数，同一绑定内不可回退，同 revision 内容不可变化；
+选择变化只通过 `selectedConnectorIds` 表达。快照缺失、无效、版本倒退或
 `available: false` 时，若会话已有宿主状态快照，本轮追加 `status: unavailable`
 并声明之前的状态失效；没有历史快照时继续省略状态块。重复不可用状态不重复追加，
 有效状态恢复后重新追加快照。状态文本构造异常同样以不可用状态降级。
@@ -185,7 +214,7 @@ state_revision 是非负 JavaScript 安全整数，同一绑定内不可回退�
 
 原生 status 保留 `disconnected`、`configuring`、`authorizing`、`connecting`、
 `connected`、`unauthorized`、`error`、`cancelling`、`disconnecting`、`disabled` 和 `unknown`。
-建议的 reason_code 包括 `STATUS_UNAVAILABLE`、`SKILL_UNAVAILABLE`、`AUTH_REQUIRED`、
+建议的 reasonCode 包括 `STATUS_UNAVAILABLE`、`SKILL_UNAVAILABLE`、`AUTH_REQUIRED`、
 `CONNECTION_FAILED`、`EXECUTION_UNAVAILABLE`、`UNSUPPORTED_*`，不放底层错误或凭据。
 模型通过 `tool_search(query/queries)` 还能看到最多 3 个相关候选，候选用途最多
 160 字符；候选、状态、action、CLI 方法名与附加 notice 的实际 JSON 文本总计最多
@@ -220,9 +249,9 @@ server_name、tool_names、混合查询和不唯一的名称不会生成设置�
 就绪后在原会话继续，暂缓时不发送继续消息。旧版回执可缺省此字段，沿用回合完成后的恢复入口。
 当视频制作、短视频或分镜故事创作未指定服务或本地方案时，提示词建议先发现 SEKO；明确指定的方案优先。
 
-发现不授予权限。`selected_connector_ids` 是选择状态的唯一来源；执行还要求当前
-快照 configured/enabled/connected/execution_ready，并保留实际 MCP runtime 与工具
-门禁检查。CLI 的 execution_ready 必须由宿主核验驱动/文件/owner/技能启用，
+发现不授予权限。`selectedConnectorIds` 是选择状态的唯一来源。执行还要求当前
+快照 configured/enabled/connected/executionReady，并保留实际 MCP runtime 与工具
+门禁检查。CLI 的 executionReady 必须由宿主核验驱动/文件/owner/技能启用，
 Agent 只允许加载真实 Skill loader 中属于该已选连接器且与快照 skills 名称一致的
 启用方法；不会伪造 MCP schema 或仅凭已加载的历史技能恢复授权。
 自定义 MCP 和 computer use 沿用原有独立发现、开关和权限流程。

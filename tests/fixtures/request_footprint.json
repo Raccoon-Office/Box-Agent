@@ -3,12 +3,12 @@
  "unit": "utf8_bytes_compact_json",
  "scenarios": {
   "acp_general_chat": {
-   "system_bytes": 26373,
-   "system_sha256": "911120deb78e961d",
-   "tools_bytes": 28447,
+   "system_bytes": 26714,
+   "system_sha256": "f2d6a06ac1da7968",
+   "tools_bytes": 28836,
    "tool_count": 16,
    "messages_bytes": 218,
-   "request_bytes": 55278,
+   "request_bytes": 56008,
    "tools": {
     "apply_patch": {
      "bytes": 937,
@@ -95,10 +95,10 @@
      "sha256": "1f80656aa84b8bc2"
     },
     "tool_search": {
-     "bytes": 1707,
-     "description_bytes": 118,
+     "bytes": 2096,
+     "description_bytes": 507,
      "parameters_bytes": 1505,
-     "sha256": "d135c92a7e2fca7c"
+     "sha256": "261853a9a9586af5"
     },
     "write_file": {
      "bytes": 1619,
@@ -109,12 +109,12 @@
    }
   },
   "acp_code_agent_chat": {
-   "system_bytes": 30810,
-   "system_sha256": "6b55348102e67275",
-   "tools_bytes": 30372,
+   "system_bytes": 31151,
+   "system_sha256": "8f10af15792db1e3",
+   "tools_bytes": 30761,
    "tool_count": 18,
    "messages_bytes": 218,
-   "request_bytes": 61703,
+   "request_bytes": 62433,
    "tools": {
     "apply_patch": {
      "bytes": 937,
@@ -213,10 +213,10 @@
      "sha256": "1f80656aa84b8bc2"
     },
     "tool_search": {
-     "bytes": 1707,
-     "description_bytes": 118,
+     "bytes": 2096,
+     "description_bytes": 507,
      "parameters_bytes": 1505,
-     "sha256": "d135c92a7e2fca7c"
+     "sha256": "261853a9a9586af5"
     },
     "write_file": {
      "bytes": 1619,
@@ -227,12 +227,12 @@
    }
   },
   "acp_data_analysis_chat": {
-   "system_bytes": 34127,
-   "system_sha256": "b485cbffc8529bcb",
-   "tools_bytes": 28447,
+   "system_bytes": 34468,
+   "system_sha256": "b06751837a807cba",
+   "tools_bytes": 28836,
    "tool_count": 16,
    "messages_bytes": 218,
-   "request_bytes": 63582,
+   "request_bytes": 64312,
    "tools": {
     "apply_patch": {
      "bytes": 937,
@@ -319,10 +319,10 @@
      "sha256": "1f80656aa84b8bc2"
     },
     "tool_search": {
-     "bytes": 1707,
-     "description_bytes": 118,
+     "bytes": 2096,
+     "description_bytes": 507,
      "parameters_bytes": 1505,
-     "sha256": "d135c92a7e2fca7c"
+     "sha256": "261853a9a9586af5"
     },
     "write_file": {
      "bytes": 1619,
@@ -333,12 +333,12 @@
    }
   },
   "acp_general_csv": {
-   "system_bytes": 26373,
-   "system_sha256": "911120deb78e961d",
-   "tools_bytes": 28447,
+   "system_bytes": 26714,
+   "system_sha256": "f2d6a06ac1da7968",
+   "tools_bytes": 28836,
    "tool_count": 16,
    "messages_bytes": 7953,
-   "request_bytes": 63013,
+   "request_bytes": 63743,
    "tools": {
     "apply_patch": {
      "bytes": 937,
@@ -425,10 +425,10 @@
      "sha256": "1f80656aa84b8bc2"
     },
     "tool_search": {
-     "bytes": 1707,
-     "description_bytes": 118,
+     "bytes": 2096,
+     "description_bytes": 507,
      "parameters_bytes": 1505,
-     "sha256": "d135c92a7e2fca7c"
+     "sha256": "261853a9a9586af5"
     },
     "write_file": {
      "bytes": 1619,

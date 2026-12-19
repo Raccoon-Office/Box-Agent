@@ -1,6 +1,8 @@
 """Host catalog discovery stays separate from execution and model context."""
 
+import asyncio
 import json
+from unittest.mock import AsyncMock
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,10 +10,11 @@ from types import SimpleNamespace
 import pytest
 
 from box_agent.acp import _connector_skill_is_available
-from box_agent.schema import Message
+from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.connector_discovery import (
-    ConnectorDiscovery, PROMPT, RESULT_BUDGET, bind_discovery_mode, parse_snapshot,
+    ConnectorDiscovery, PROMPT, RECOMMENDATION_PROMPT, RESULT_BUDGET, SearchConnectorsTool, SuggestConnectorsTool,
+    bind_discovery_mode, parse_snapshot,
 )
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
@@ -28,6 +31,311 @@ def entry(connector_id="tmeet", **changes):
 def snapshot(entries=None, *, revision=1, available=True):
     return {"schema_version": 1, "catalog_revision": "catalog-v1", "state_revision": revision,
             "available": available, "entries": [entry()] if entries is None else entries}
+
+
+@pytest.mark.asyncio
+async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_path):
+    from box_agent.agent import Agent
+    from box_agent.skill_runtime import SkillRuntime
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    class Model:
+        model = "offline-connectors"
+        max_output_tokens = 512
+
+        def __init__(self):
+            self.requests = []
+            self.first_system_prompt = None
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if self.first_system_prompt is None:
+                self.first_system_prompt = "\n".join(m.content for m in messages if m.role == "system")
+            self.requests.append([tool.to_schema() for tool in tools or ()])
+            step = len(self.requests)
+            assert step <= 4, "The connector card must end this turn."
+            if step == 1:
+                name, arguments = "get_skill", {"skill_name": "recommend-connectors"}
+            elif step == 2:
+                name, arguments = "tool_search", {"tool_names": ["search_connectors", "suggest_connectors"]}
+            else:
+                loaded = next(m for m in messages if m.role == "tool" and m.tool_call_id == "step-2")
+                definitions = {item["name"]: item for item in json.loads(loaded.content)["activated"]}
+                target = "search_connectors" if step == 3 else "suggest_connectors"
+                if step == 3:
+                    params = {"queries": ["会议"]}
+                else:
+                    searched = next(m for m in messages if m.role == "tool" and m.tool_call_id == "step-3")
+                    candidates = json.loads(searched.content)
+                    params = {"search_id": candidates["search_id"],
+                              "connector_ids": [candidates["connector_candidates"][0]["id"]]}
+                name, arguments = "call_tool", {
+                    "tool_ref": definitions[target]["tool_ref"],
+                    "arguments_json": json.dumps(params, ensure_ascii=False),
+                }
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
+                id=f"step-{step}", type="function", function=FunctionCall(name=name, arguments=arguments),
+            )])
+
+    discovery = ConnectorDiscovery(set, recommendation_supported=True)
+    discovery.update(snapshot())
+    model = Model()
+    skill_path = Path(__file__).resolve().parents[1] / "box_agent/skills/recommend-connectors"
+    loader = SkillLoader(sources=[(skill_path, "builtin")])
+    loader.discover_skills()
+    skill = loader.get_skill("recommend-connectors")
+    assert skill is not None and not skill.user_visible and not skill.allow_override
+    agent = Agent(llm_client=model, system_prompt="BASE", tools=[GetSkillTool(loader)],
+                  skill_runtime=SkillRuntime(loader), workspace_dir=str(tmp_path),
+                  connector_discovery=discovery, deferred_mcp_loading_enabled=False,
+                  tool_interface_version=2, max_steps=5)
+    agent.add_user_message("想约个线上会议")
+    events = [event async for event in agent.run_events()]
+    assert len(model.requests) == 4
+    # Check the model actually receives the new routing policy, not just a changed constant.
+    assert RECOMMENDATION_PROMPT in model.first_system_prompt
+    assert "Do not suggest switching to a different source" in model.first_system_prompt
+    assert "configured database" in model.first_system_prompt
+    assert "when requested or when the task needs an external service" in model.first_system_prompt
+    assert "questions about capabilities or connectors do not warrant a recommendation" in model.first_system_prompt
+    assert "Respect the user's chosen tools or Skills" in model.first_system_prompt
+    assert "Prefer built-in tools when sufficient" in model.first_system_prompt
+    assert "search SEKO Canvas first for video or storyboard generation" in model.first_system_prompt
+    assert "even if disconnected or unauthorized" in model.first_system_prompt
+    assert "For connect or reauthorize, call suggest_connectors" in model.first_system_prompt
+    assert "Only after an explicit skip with no selection, suggest fewer connectors" in model.first_system_prompt
+    assert "A timeout leaves recommendation preferences unchanged" in model.first_system_prompt
+    assert "pause or resume suggestions" in model.first_system_prompt
+    assert "Discover search_connectors and suggest_connectors" in model.first_system_prompt
+    assert "tool_search(connector=<id>)" in model.first_system_prompt
+    guidance = next(m.content for m in agent.messages if m.role == "tool" and m.tool_call_id == "step-1")
+    assert "Preserve the user's requested source" in guidance
+    assert "ask for clarification or access" in guidance
+    assert "tasks that require external services" in guidance
+    assert "first explicit skip with no selection" in guidance
+    assert "On timeout, continue without changing or announcing" in guidance
+    assert all(request == model.requests[0] for request in model.requests)
+    definitions = {schema["name"]: schema for schema in model.requests[0]}
+    assert "search_connectors" not in definitions and "suggest_connectors" not in definitions
+    description = definitions["tool_search"]["description"]
+    assert "search_connectors:" not in description
+    assert "suggest_connectors:" not in description
+    assert "tool_names" in description and "arguments_json" in description
+    receipts = [event.raw_output for event in events
+                if isinstance(getattr(event, "raw_output", None), dict)
+                and event.raw_output.get("type") == "connector_action_required"]
+    assert receipts and receipts[-1]["wait_for_user"] is True
+    assert receipts[-1]["connector_id"] == "tmeet"
+    assert discovery.recommendation_submitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected,configured,status,action", [
+    (False, False, "disconnected", "connect"),
+    (True, False, "disconnected", "connect"),
+    (False, True, "unauthorized", "reauthorize"),
+])
+async def test_seko_status_visibility_does_not_limit_recommendations(selected, configured, status, action):
+    discovery = ConnectorDiscovery(lambda: {"seko"} if selected else set(), recommendation_supported=True)
+    discovery.update(snapshot([entry("seko", name="SEKO 画布", kind="mcp", skills=[],
+                                     configured=configured, status=status)]))
+    expected = (("seko", "SEKO 画布", status),) if selected or configured else ()
+    assert discovery.prompt_statuses(frozenset) == expected
+
+    result = await SearchConnectorsTool(discovery, frozenset).execute(["SEKO"])
+    search = json.loads(result.content)
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(search["search_id"], ["seko"])
+    assert card.success and card.raw_output["action"] == action and card.raw_output["wait_for_user"]
+
+
+@pytest.mark.asyncio
+async def test_live_search_recovers_local_binding_and_offers_new_second_candidate():
+    expired = entry("flomo", name="flomo", configured=True, status="unauthorized")
+    new = entry("mubu", name="幕布")
+    market = AsyncMock(return_value={"snapshot": snapshot([new])})
+    discovery = ConnectorDiscovery(set, market_search=market)
+    discovery.update(snapshot([expired]))
+    found = await SearchConnectorsTool(discovery, frozenset).execute(["flomo", "幕布"])
+    result = json.loads(found.content)
+    assert [(x["id"], x["action"]) for x in result["connector_candidates"]] == [
+        ("flomo", "reauthorize"), ("mubu", "connect"),
+    ]
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(result["search_id"], ["flomo", "mubu"])
+    assert card.raw_output["candidates"][1] == {"connector_id": "mubu", "action": "connect"}
+    assert "mubu" not in discovery.entries and not discovery.permitted("mubu")
+    market.assert_awaited_once_with(["flomo", "幕布"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [OSError("offline"), {"status": "unavailable"}, {"snapshot": {"invalid": True}},
+                                   {"snapshot": snapshot([])}])
+async def test_live_search_falls_back_to_snapshot_on_failure_or_empty(reply):
+    market = AsyncMock(side_effect=reply) if isinstance(reply, Exception) else AsyncMock(return_value=reply)
+    discovery = ConnectorDiscovery(set, market_search=market)
+    discovery.update(snapshot([entry("flomo", name="flomo", configured=True, status="unauthorized")]))
+    result = await SearchConnectorsTool(discovery, frozenset).execute(["flomo"])
+    assert json.loads(result.content)["connector_candidates"][0]["action"] == "reauthorize"
+
+
+@pytest.mark.asyncio
+async def test_first_turn_can_search_a_ready_host_after_an_unavailable_initial_snapshot():
+    discovery = ConnectorDiscovery(set, market_search=AsyncMock(return_value={"snapshot": snapshot([entry("mubu")])}))
+    discovery.update(None)
+    found = await SearchConnectorsTool(discovery, frozenset).execute(["幕布"])
+    result = json.loads(found.content)
+    assert result["connector_candidates"][0]["action"] == "connect"
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(result["search_id"], ["mubu"])
+    assert card.raw_output["action"] == "connect"
+    assert not discovery.available and not discovery.permitted("mubu")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [
+    None, snapshot([]), snapshot([entry()]),
+    snapshot([entry(configured=True, enabled=True, status="connected", execution_ready=True, skills=["old"])]),
+])
+async def test_market_ready_cli_cannot_grant_access_until_the_host_rechecks(initial):
+    ready = entry(configured=True, enabled=True, status="connected", execution_ready=True)
+    refreshed = snapshot([ready], revision=2)
+    market = AsyncMock(return_value={"snapshot": refreshed})
+    discovery = ConnectorDiscovery(lambda: {"tmeet"}, recommendation_supported=True, market_search=market)
+    discovery.update(initial)
+    search = SearchConnectorsTool(discovery, frozenset)
+    result = json.loads((await search.execute(["tmeet"])).content)
+    candidate, = result["connector_candidates"]
+    assert candidate["action"] == "recheck" and "skills" not in candidate
+    skill = SimpleNamespace(source="connector", owner_id="tmeet", name="tmeet-skill")
+    assert not _connector_skill_is_available(skill, {"tmeet"}, discovery)
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(result["search_id"], ["tmeet"])
+    assert card.success and card.raw_output["action"] == "recheck"
+    discovery.update(initial, ready_only=True)
+    assert not json.loads((await search.execute(["tmeet"])).content)["connector_candidates"]
+    discovery.update(refreshed)
+    candidate, = json.loads((await search.execute(["tmeet"])).content)["connector_candidates"]
+    assert candidate["action"] is None and candidate["skills"] == ["connector:tmeet:tmeet-skill"]
+    assert _connector_skill_is_available(skill, {"tmeet"}, discovery)
+
+
+@pytest.mark.asyncio
+async def test_ready_only_uses_newer_status_and_empty_market_is_a_valid_result():
+    previous = entry("flomo", name="flomo", configured=True, enabled=True, execution_ready=True, status="connected")
+    market = AsyncMock(return_value={"snapshot": snapshot([{**previous, "status": "unauthorized", "execution_ready": False}])})
+    discovery = ConnectorDiscovery(lambda: {"flomo"}, market_search=market)
+    discovery.update(snapshot([previous]), ready_only=True)
+    search = SearchConnectorsTool(discovery, lambda: frozenset({"flomo"}))
+    assert json.loads((await search.execute(["flomo"])).content)["connector_candidates"] == []
+    discovery.update(None)
+    market.return_value = {"snapshot": snapshot([])}
+    assert json.loads((await search.execute(["unknown"])).content)["connector_candidates"] == []
+
+
+@pytest.mark.asyncio
+async def test_market_timeout_returns_local_result_while_host_cleans_up(monkeypatch):
+    monkeypatch.setattr("box_agent.tools.connector_discovery.MARKET_SEARCH_TIMEOUT", 0.02)
+    cleanup = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow(queries):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await cleanup.wait()
+            finished.set()
+
+    discovery = ConnectorDiscovery(set, market_search=slow)
+    discovery.update(snapshot([entry("flomo", name="flomo")]))
+    try:
+        result = await asyncio.wait_for(SearchConnectorsTool(discovery, frozenset).execute(["flomo"]), 1)
+        assert json.loads(result.content)["connector_candidates"][0]["id"] == "flomo"
+    finally:
+        cleanup.set()
+        await asyncio.wait_for(finished.wait(), 1)
+
+
+@pytest.mark.asyncio
+async def test_live_search_does_not_reoffer_blocked_items_or_overwrite_a_new_turn():
+    market = AsyncMock(return_value={"snapshot": snapshot([]), "excluded_ids": ["flomo"]})
+    discovery = ConnectorDiscovery(set, market_search=market)
+    discovery.update(snapshot([entry("flomo", name="flomo")]))
+    tool = SearchConnectorsTool(discovery, frozenset)
+    assert not json.loads((await tool.execute(["flomo"])).content)["connector_candidates"]
+    pending = asyncio.Event()
+    async def delayed(queries):
+        await pending.wait()
+        return {"snapshot": snapshot([entry("mubu", name="幕布")])}
+    discovery.market_search = delayed
+    old = asyncio.create_task(tool.execute(["幕布"]))
+    await asyncio.sleep(0)
+    discovery.update(snapshot([], revision=2))
+    pending.set()
+    assert not (await old).success
+    assert discovery.recommendation_search is None
+
+
+@pytest.mark.asyncio
+async def test_search_returns_ten_candidates_and_cards_can_use_lower_ranked_matches():
+    entries = [entry(f"meeting-{i:02}", name=f"会议 {i}") for i in range(12)]
+    discovery, legacy_search, _, _ = search_fixture(entries)
+    legacy_result = await legacy_search.execute(query="会议")
+    assert len(json.loads(legacy_result.content)["connector_candidates"]) == 3
+
+    search = SearchConnectorsTool(discovery, frozenset)
+    suggest = SuggestConnectorsTool(discovery, frozenset)
+    result = await search.execute(["会议"])
+    assert not search.ends_turn_after_success(result)
+    payload = json.loads(result.content)
+    ids = [candidate["id"] for candidate in payload["connector_candidates"]]
+    assert ids == [f"meeting-{i:02}" for i in range(10)]
+
+    search_id = payload["search_id"]
+    assert not (await suggest.execute(search_id, ids[:4])).success
+    assert not (await suggest.execute(search_id, ["meeting-10"])).success
+    card = await suggest.execute(search_id, ids[3:6])
+    assert card.success
+    assert [choice["connector_id"] for choice in card.raw_output["candidates"]] == ids[3:6]
+
+
+@pytest.mark.asyncio
+async def test_suggest_connectors_requires_current_search_and_rejects_unlisted_ids():
+    discovery = ConnectorDiscovery(set)
+    catalog = snapshot([entry(), entry("other-meeting", name="其他会议")])
+    discovery.update(catalog)
+    search, suggest = SearchConnectorsTool(discovery, frozenset), SuggestConnectorsTool(discovery, frozenset)
+    first = await search.execute(["会议"])
+    latest = await search.execute(["会议"])
+    assert first.raw_output is None
+    assert not search.ends_turn_after_success(first)
+    stale_id = json.loads(first.content)["search_id"]
+    search_id = json.loads(latest.content)["search_id"]
+    assert not (await suggest.execute(stale_id, ["tmeet"])).success
+    assert not (await suggest.execute(search_id, ["unlisted"])).success
+    assert not (await suggest.execute(search_id, ["tmeet", "tmeet"])).success
+    receipt = await suggest.execute(search_id, ["tmeet"])
+    assert receipt.success and suggest.ends_turn_after_success(receipt)
+    assert receipt.raw_output["connector_id"] == "tmeet"
+    assert not (await suggest.execute(search_id, ["tmeet"])).success
+    discovery.update(catalog)
+    assert not (await suggest.execute(search_id, ["tmeet"])).success
+
+
+@pytest.mark.asyncio
+async def test_skipped_card_can_be_recommended_with_new_search_on_later_user_turn():
+    discovery = ConnectorDiscovery(set, recommendation_supported=True)
+    catalog = snapshot()
+    discovery.update(catalog)
+    search, suggest = SearchConnectorsTool(discovery, frozenset), SuggestConnectorsTool(discovery, frozenset)
+    first = json.loads((await search.execute(["会议"])).content)
+    assert (await suggest.execute(first["search_id"], ["tmeet"])).success
+    discovery.update(catalog, skipped_connector_ids=frozenset({"tmeet"}))
+    skipped = json.loads((await search.execute(["会议"])).content)
+    assert skipped["connector_candidates"] == []
+    # A fresh user prompt carries no skip continuation metadata.
+    discovery.update(catalog)
+    assert not (await suggest.execute(first["search_id"], ["tmeet"])).success
+    latest = json.loads((await search.execute(["会议"])).content)
+    assert latest["search_id"] != first["search_id"]
+    card = await suggest.execute(latest["search_id"], ["tmeet"])
+    assert card.success and card.raw_output["wait_for_user"] is True
 
 
 def search_fixture(entries=None, *, selected=None, live=None, catalog=None):
@@ -69,7 +377,7 @@ def test_discovery_snapshot_is_detached_and_revision_failures_invalidate_readine
     assert discovery.permitted("tmeet")
     for bad in [snapshot(revision=0), snapshot(revision=1), {"schema_version": 1}]:
         discovery.update(bad)
-        assert not discovery.available and not discovery.prompt_statuses()
+        assert not discovery.available and not discovery.prompt_statuses(frozenset)
         assert not discovery.permitted("tmeet")
     discovery.update({**snapshot([entry(configured=True, enabled=True, status="connected",
                                        execution_ready=True)]), "state_revision": 2})
@@ -291,6 +599,7 @@ CATALOG_FIXTURE = Path(__file__).parent / "fixtures" / "connector_discovery_cata
 
 
 @pytest.mark.parametrize("query,expected", [
+    ("查乐享知识库", {"lexiang"}),
     ("整理腾讯会议的会议纪要", {"tmeet"}),
     ("查找会议录制", {"tmeet"}),
     ("meeting minutes", {"tmeet"}),
