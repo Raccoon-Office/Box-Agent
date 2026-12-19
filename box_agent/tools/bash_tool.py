@@ -1288,7 +1288,17 @@ class BashTool(Tool):
         value = self._scratch_path_value()
         if value is None:
             return command
-        return f"{SKILL_SCRATCH_ENV}={shlex.quote(value)}; export {SKILL_SCRATCH_ENV}\n{command}"
+        quoted = shlex.quote(value)
+        # Run the command only if the binding really holds the checked value.
+        # A readonly variable from a profile makes the assignment fail without
+        # stopping a non-errexit shell, and Bash then abandons the rest of that
+        # line, so the check sits on its own line.
+        return (
+            f"{SKILL_SCRATCH_ENV}={quoted}; export {SKILL_SCRATCH_ENV}\n"
+            f'if [ "${{{SKILL_SCRATCH_ENV}-}}" != {quoted} ]; then '
+            f"echo 'Box-Agent: could not bind {SKILL_SCRATCH_ENV} to the session scratch "
+            f"directory; command not run.' >&2; exit 97; fi\n{command}"
+        )
 
     def _command_environment(self) -> dict[str, str] | None:
         """Use the same session scratch path for preflight and process creation."""

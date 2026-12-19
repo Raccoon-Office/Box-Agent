@@ -314,3 +314,28 @@ def test_identity_check_finds_targets_inside_a_protected_directory(tmp_path):
         pytest.skip("symlinks not permitted")
     _protect_directory(guard, assets)
     assert guard._affected_by_identity(tmp_path / "alias" / "logo.png", set()) == {assets.resolve()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="login profiles are POSIX Bash behaviour")
+@pytest.mark.parametrize("profile", [
+    'BOX_AGENT_SCRATCH_DIR="$HOME/elsewhere"; readonly BOX_AGENT_SCRATCH_DIR\n',
+    'declare -rx BOX_AGENT_SCRATCH_DIR="$HOME/elsewhere"\n',
+])
+async def test_a_readonly_scratch_binding_stops_the_command(tmp_path, monkeypatch, profile):
+    """If the checked scratch path cannot be bound, the command body never runs."""
+    home = tmp_path / "home"
+    home.mkdir()
+    for name in (".bash_profile", ".profile", "bash_env.sh"):
+        (home / name).write_text(profile)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("BASH_ENV", str(home / "bash_env.sh"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    marker = tmp_path / "ran"
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True,
+                    skill_scratch_dir=SessionSkillScratch(workspace))
+    result = await tool.execute(command=f'touch "{marker}"')
+    assert not result.success
+    assert not marker.exists()
+    assert "could not bind BOX_AGENT_SCRATCH_DIR" in (result.error or "") + (result.stdout or "")
