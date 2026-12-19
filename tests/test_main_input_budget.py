@@ -227,11 +227,14 @@ async def test_provider_usage_guides_next_request_and_charges_changed_tools(chan
         tools={"read_data": ReadTool()}, token_limit=17_100, max_steps=2,
     )]
 
+    assert len(provider.main_requests) == 2
     if change_schema:
-        assert len(provider.main_requests) == 1
-        assert any(isinstance(event, ErrorEvent) for event in events)
+        summary, = (event for event in events if isinstance(event, SummarizationEvent))
+        assert summary.mode == "fallback" and summary.estimated_after <= 17_100
+        assert "请整理工作计划和待办" in provider.main_requests[-1][-1].content
+        assert not any(isinstance(event, ErrorEvent) for event in events)
+        assert events[-1].stop_reason == StopReason.END_TURN
     else:
-        assert len(provider.main_requests) == 2
         assert any(message.role == "tool" and "工具返回的结果" in message.content
                    for message in provider.main_requests[-1])
         assert not any(isinstance(event, (SummarizationEvent, ErrorEvent)) for event in events)
