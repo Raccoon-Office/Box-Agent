@@ -120,7 +120,8 @@ async def test_numbered_first_line_can_be_edited_without_losing_bom(tmp_path, ed
     path = tmp_path / "bom.txt"
     path.write_bytes("first\r\nlast".encode("utf-8-sig"))
     read = await ReadTool(str(tmp_path)).execute(path.name, limit=1)
-    first = read.content.splitlines()[0].split("|")[1]
+    assert read.content.splitlines()[0] == f"File: {path.name}"
+    first = read.content.splitlines()[1].split("|")[1]
     assert first == "first"
     result = await editor.execute(path.name, first, "replaced")
     assert result.success
