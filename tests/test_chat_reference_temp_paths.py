@@ -29,7 +29,6 @@ def _guard(tmp_path: Path, *names: str) -> ChatReferences:
     'rm "$BOX_AGENT_SCRATCH_DIR/test_utils.py"',
     'rm -f "${BOX_AGENT_SCRATCH_DIR}/out.json"',
     'T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; mkdir -p "$T"; cp todo.py "$T"/; cd "$T"; rm -rf "$T"',
-    'rm -rf "/tmp/todo-$RANDOM"',
 ])
 def test_temp_and_scratch_cleanup_does_not_touch_workspace_chat_files(tmp_path, command):
     guard = _guard(tmp_path, "todo.py", "utils.py")
@@ -44,6 +43,16 @@ def test_temp_and_scratch_cleanup_does_not_touch_workspace_chat_files(tmp_path, 
     'TMP=$(mktemp -d "$PWD/x.XXXX"); rm "$TMP/../todo.py"',  # climbs out of a fresh dir
     'T="$BOX_AGENT_SCRATCH_DIR/../.."; rm -rf "$T"',
     'rm todo.py',
+    # Review regressions: provenance must cover the whole value and every binding.
+    'T=$(mktemp -d ./tmp.XXXXXX)/..; rm "$T/todo.py"',           # traversal appended to mktemp
+    'T=$(mktemp -d) && T=. && rm "$T/todo.py"',                   # reassigned after &&
+    'T=$(mktemp -d) || T=.; rm "$T/todo.py"',
+    'T=$(mktemp -d); read T; rm "$T/todo.py"',                    # rebound without `=`
+    'T=$(mktemp -d); rm "$T/$X"',                                  # unknown suffix
+    'BOX_AGENT_SCRATCH_DIR=.; rm "$BOX_AGENT_SCRATCH_DIR/todo.py"',  # scratch overridden
+    'export BOX_AGENT_SCRATCH_DIR=.; rm "$BOX_AGENT_SCRATCH_DIR/todo.py"',
+    'T="$BOX_AGENT_SCRATCH_DIR"; BOX_AGENT_SCRATCH_DIR=.; rm "$T/todo.py"',
+    "T=$(mktemp -d); rm -rf '$T'",                                 # literal name, single-quoted
 ])
 def test_unsafe_or_unknown_targets_still_protect_chat_files(tmp_path, command):
     guard = _guard(tmp_path, "todo.py")
@@ -61,3 +70,10 @@ def test_mutation_targets_for_scratch_and_fresh_temp_paths(tmp_path):
     scratch = (tmp_path / ".box-agent-scratch").absolute()
     assert mutations("bash", {"command": 'rm "$BOX_AGENT_SCRATCH_DIR/a.py"'}, tmp_path)[0].path == scratch
     assert mutations("bash", {"command": 'D=$(mktemp -d); rm -rf "$D"'}, tmp_path) == []
+
+
+@pytest.mark.parametrize("name", ["report-$$.txt", "report-$RANDOM.txt"])
+def test_literal_dollar_file_names_stay_protected(tmp_path, name):
+    guard = _guard(tmp_path, name)
+    denied, _ = guard.check("bash", {"command": f"rm '{name}'"})
+    assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error
