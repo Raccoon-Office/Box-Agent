@@ -34,11 +34,11 @@ flowchart LR
 
 ### 工具定义
 
-- 共用 `device_list`、`session_list`、`session_read`、`session_start`、`session_send`、`session_get_turn`、`session_wait`、`session_cancel` 和 `device_artifact_upload`。按宿主支持能力注册，取件只写授权工作空间，不能写助理 Worker 的本机目录。
-- 保留单独的只读 `session_search`。作为可选的共享扩展，仅在接入 2c 历史检索时注册。返回设备、会话与主题，可用于定位既有会话。检索结果不能代替首次派发所需的设备发现。
+- 共用 `device_list`、`session_list`、`session_read`、`session_start`、`session_send`、`session_get_turn`、`session_wait`、`session_cancel`。CloudService 设置 `allow_pickup=False`，不注册 `device_artifact_upload`。已发布的成果通过 `artifact_get` 兑换授权引用，禁止向 Worker 本机取件。
+- 保留单独的只读 `session_search`。2c 必须在服务端限定为已授权的设备执行任务索引，按权限返回设备、执行会话与主题。禁止接入助理展示历史。助理拒绝将主会话作为执行目标，`session.read` 和 `session.get_turn` 只允许读取授权执行任务。检索结果不能代替首次派发所需的设备发现。
 - `session_start` 要求 `deviceName`、单行非空白 `title`（最多 32 个字符）和非空白 `instruction`（最多 4096 字符）。可选 `artifactDelivery: "cloud"`。后者约束**输出**交付，须有 `artifact.upload` 能力，保留原交付确认规则。禁止模型传 `target`、工作空间、超时、开机标志或操作号。
 - **输入**附件沿用已授权引用。把原型的可选 `artifacts` 放入共享定义的能力扩展，仅在宿主支持引用传递且当前有合法引用时暴露。2c 校验引用归属，旧执行端不能传递时明确报错，不静默丢附件或把路径拼进指令。未携带附件时工具结构和既有定义相同。
-- `session_send` 复用设备选择器与既有 `sessionId`。空闲会话新开一轮，运行中的会话按原规则补充，补充受理和原任务完成分开。沿用 `session_wait(targets, timeoutMs)` 的多会话等待和快照语义，保留原 `targets` 数组中各项的设备、会话、轮次。助理使用即时查询或事件唤醒，不循环等待。`session_cancel` 沿用设备、会话和轮次，操作号由宿主解析。
+- `session_send` 复用设备选择器与既有 `sessionId`。空闲时开启新轮，运行时补充。`session_wait(targets, timeoutMs)` 保留设备、会话和轮次，默认 30000 毫秒，0 表示立即查询，最多 60000 毫秒。长任务优先等待事件唤醒，避免反复查询。`session_cancel` 绑定原设备、会话和轮次，由宿主解析操作号。
 
 ## 2. 发现设备
 
@@ -76,6 +76,35 @@ flowchart LR
 - **只复用身份。** 设备来自同一作用域的已绑定任务、有效历史中成功的 `device_list` 回执，以及 2c 已提供的结构化设备信息。快照的 `knownDevices` 最多展示 24 个名称。模型看不到底层 ID。用户文字、搜索命中、压缩摘要都不能作为新委派的设备凭据。没有新增独立设备表，也不要求 2c 每轮下发完整目录。
 - **宿主核验。** 历史设备只保留 ID 与名称的对应关系。实际下发时，宿主复用设备授权预检，经 `_device/request` 核对设备身份、能力、在线状态和权限。如果同名设备出现在其他分页，也要拒绝按旧名称新建。预检可以产生 `operation=list`，不占模型工具轮次。当前目录里所有可选设备都不支持产物上传时，新建工具省略可选的 `artifactDelivery`。详见[跨轮回归](../../tests/cloud/test_context_devices.py)。
 
+### CloudService 的可选设备能力
+
+2c 在可信设备目录逐项声明能力。下列字段是助理宿主的协商约定，已在本地模拟链路实现。生产启用前，2c 应核实目标执行端版本和当前授权，转发时再次校验。设备名称、历史接单或用户输入都不能授予能力。普通客户端沿用原协议。
+
+| 目录字段或能力 | CloudService 行为 |
+| --- | --- |
+| `deviceVersion` | 可选，非空、最多 128 字符，与外层 ACP 的 `version: 1` 分开。版本号不授予权限。旧目录缺少此字段时沿用原有标题传输。已提供版本时只对声明 `session.start.title` 的设备发送标题。版本无效时拒绝派发 |
+| `session.start.title` | 已提供版本的设备仅在声明该能力时才收到 `args.title`。其他已知版本的线包省略标题，原任务指令与本地标题保留。失败后禁止改参重派 |
+| `session.artifacts` | 只允许传入本轮已授权的不透明附件引用，缺少能力时整个派发失败。输出上传仍使用原有的 `artifact.upload`，两者独立 |
+| `input.respond` | 原操作登记时记录协商结果，换实例后仍按原任务判断。无能力证据只转达问题摘要，不生成可操作的答复卡，不改发新任务。2c 在答复生效时复核设备版本、原卡、付款方和执行权 |
+| `device.operation.get` | 2c 支持在 ACP 回执和可信执行事件都缺失时按原操作号核对委派。旧端仅沿原 ACP 回执与设备事件收敛 |
+| `session.pause`、`session.resume` | 独立协商，均要求已绑定的执行子轮。先复核在线与执行授权，任一缺失均拒绝。暂停或恢复失败不能转为取消 |
+| `artifact.get` | 仅取回本人当前作用域、已完成子轮所发布的成果引用。每次重新核对设备授权并由 2c 授权兑换，不触发上传 |
+
+**任务控制。** 模型工具 `session_pause` 和 `session_resume` 使用原 `deviceName`、`sessionId`、`turnId`。CloudService 核对已受理子轮，沿 `_device/request` 发送原 `deviceId`、本次 `operationId` 以及 `args.{sessionId,turnId,parentOperationId}`。恢复还须带上暂停回执的 `checkpointId`。执行端以原操作号幂等处理，明确拒绝返回 `applied=false`。成功回执必须回显设备、子轮和两个操作号。
+
+| 操作 | 成功回执的额外字段 | 约束 |
+| --- | --- | --- |
+| `session.pause` | `applied=true`、`status=paused`、`quiescent=true`、非空 `checkpointId` | 执行端停止发起新动作并持久化恢复位置后才能确认。普通 running 进度不能解除暂停 |
+| `session.resume` | `applied=true`、`status=running`、`resumedFromCheckpoint=true`、相同 `checkpointId` | 从原位置继续，不重复已完成写入。已完成、已取消或取消中的任务不会被迟到回执重新打开 |
+
+未确认的控制保留原操作，不重派。CloudService 复核原回执，连续失败按 2、10、60、300 秒退避，随后每 50 至 70 分钟随机回查。每页先查到期最早的 32 项。真实暂停与恢复仍须执行端实现并验证。
+
+**回执缺失。** 后台先核对原 ACP 回包，仅对已声明 `device.operation.get` 的未决 `session.start` 和 `session.send` 追加 HTTP `operation.get`。查询的 `params` 只有原 `operationId`。2c 必须复查调用方、scope、原 Run、操作归属和当前授权。响应沿用请求的外层查询标识，在 `result` 中返回 `state=recorded`、原 `operationId`、`method`、`runId` 和原受理回执 `result`。仅在设备、子会话、子轮及关联均有效时补齐绑定。未知、缺失或矛盾证据保留待核对，不能用可见聊天历史推断接单。
+
+**成果访问。** 先从原执行轮的 `result.artifactRefs` 选定 `artifactId`。模型工具 `artifact_get` 接收原设备名、子会话、轮次、成果 ID 和 `action=preview|download`。服务通过既有 HTTP `artifact.get` 请求发送 `deviceId`、`sessionId`、`turnId`、`parentOperationId`、`artifactId` 和 `action`。2c 回显绑定并提供 `reference` 和带时区的 `expiresAt`。引用仅可含字母、数字、下划线及连字符，最多 512 个字符，有效期不超过 15 分钟。它是 2c 内部定位符，不能充当下载凭据。客户端收到的工具回执只含 `name`、`action`、`reference`、`expiresAt`。模型只看到授权结果和文件名、动作。2c 必须在每次预览或下载时重新鉴权，撤权立即拒绝旧引用。尚未绑定的独立任务、无清单的本地文件和未接入的 MCP 成果无法通过此接口获取。
+
+[设备能力与失败回归](../../tests/cloud/test_device_capabilities.py) · [模拟终端验收](../../tests/cloud/test_mock_client.py)
+
 ### 提供给模型的 session_start 说明（中文）
 
 > 为新任务提供简短的独立会话标题。用户要求立即启动时，让执行端查找所需文件和细节。上下文已有唯一设备名就直接使用，缺少目标时用 device_list 查找。用户说“这台电脑”时选 isCurrent 标记的设备。多个设备符合要求且用户未指定时先询问。设备须支持 session.execute，授权由宿主处理。在线设备可直接委派。离线设备仅在 autoStartOnDispatch 为 true 时可以委派，平台会自动启动，直接发送一次即可。拿到 accepted 只表示接单，完成结果稍后送达。已有任务的追加要求使用 session_send。
@@ -103,7 +132,7 @@ sequenceDiagram
     T-->>A: 可委派设备目录
     A->>T: session_start，设备名、会话标题和指令
     T->>T: 解析设备、预检授权、记录操作号
-    T->>B: _device/request · session.start，稳定设备 ID、操作号、args.title 和 args.instruction
+    T->>B: _device/request · session.start，设备 ID、操作号、args.instruction，兼容时带 args.title
     B->>B: 重验授权、去重、检查实时在线状态
     opt 需要启动
         B->>C: 确保用户运行时及网关就绪
@@ -208,7 +237,7 @@ CloudService 校验委派归属、付款绑定、进度序号和卡片字段。�
 
 ### 代码依据与交付顺序
 
-核对范围为 Box-Agent `feat/cloud-service` 工作树（基线 `2ccb47c7`）及 2c `origin/stage-261217-cloud-agent@22c5ca09d`。代码索引基线 `1298dc22` 尚未覆盖新模块，以下按实际源码核对。
+早期对照使用 Box-Agent `2ccb47c7` 和 2c `22c5ca09d`。本版按 [CloudService 工具装配](../../box_agent/cloud/profile.py) 和 [2c 接入任务](CLOUD_SERVICE_2C_CN.md)核对。真实设备与生产授权仍需联合验证。
 
 1. **2c 先提供设备目录及受理路径**。复用 `internal/biz/sub_agent_device.go` 的 `List` 和 `internal/pkg/acp/relay_devices.go` 的目录投影。为受管设备合并云端可达性。复用 `internal/setup/cloud_agent.go` 的启动入口、`EnsureBoxUserRuntime`、网关就绪检查和 `relay_gateway.go` 的 `NewSessionCallback` 真实绑定。助理 ACP 接入按可信 scope 鉴权，不能把主助理 ID 冒充已绑定的云会话。现有 `AgentCallExtension` 对设备目录有专门处理，仍需接入无前端连接的委派及回执路径。
 2. **Box-Agent 共享注册与接入**。[既有设备回归](../../tests/test_device_delegation.py)与[共享工具测试](../../tests/cloud/test_shared_capabilities.py)覆盖定义、授权、回执、停止和超时核对。同步更新 [cloud 契约](../../box_agent/cloud/contracts)、[委派测试](../../tests/cloud/test_delegation.py)与[运行时测试](../../tests/cloud/test_runtime.py)。原型尚未上线，先排空旧实验事件。若有存量，旧回执能确定 ID 时按原绑定读取，无法确认时保留待核对，禁止按显示名猜测或重派。

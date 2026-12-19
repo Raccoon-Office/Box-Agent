@@ -6,6 +6,16 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-20 — Cloud assistant storage and output
+
+[CloudService](../design/CLOUD_SERVICE_CN.md) uses a dedicated MongoDB
+execution log. 2c owns user-visible history. PostgreSQL retains input,
+ownership and reliable output records. Live text goes directly to Redis
+without a reliable sequence. A replacement never replays a partial stream.
+Before routing traffic, deploy a [compatible 2c consumer](../design/CLOUD_SERVICE_2C_CN.md)
+and drain old writers. Rollback requires a reader compatible with the
+active MongoDB log generation. Keep pending operations and reliable envelopes.
+
 ## 2026-12-16 — Cloud assistant
 
 `feat/cloud-service` starts from 2ccb47c7. [Phase B](../design/CLOUD_SERVICE_CN.md)

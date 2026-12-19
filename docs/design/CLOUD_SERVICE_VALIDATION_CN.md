@@ -1,6 +1,8 @@
 # 个人助理的模型与委派实测
 
-2026-12-17 · [本期方案](CLOUD_SERVICE_CN.md) · [接入与容量实验](CLOUD_SERVICE_OPERATIONS_CN.md)
+2026-12-17 · [本期方案](CLOUD_SERVICE_CN.md) · [接入说明](CLOUD_SERVICE_OPERATIONS_CN.md) · [当前版本对照](CLOUD_SERVICE_ACCEPTANCE_CN.md#当前版本对照)
+
+> 历史模型评测使用模拟的 2c 和设备服务。下列结果未覆盖当前 MongoDB 日志、无序号实时正文及生产 2c 整链。
 
 ## 新建任务与澄清需求分开验收
 
