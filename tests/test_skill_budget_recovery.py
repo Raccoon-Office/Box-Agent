@@ -304,7 +304,7 @@ async def test_loop_compacts_once_and_reuses_restored_skill_text(runtime, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("summary_available", [True, False])
-async def test_selected_skill_is_delivered_only_after_successful_summary_service(runtime, summary_available):
+async def test_selected_skill_is_delivered_after_summary_or_local_recovery(runtime, summary_available):
     runtime.loader.get_skill("demo").skill_path.write_text(
         "---\nname: demo\ndescription: example\n---\nEXACT_METHOD_BODY\n" + "method line\n" * 2500)
     runtime.select(["demo"])
@@ -314,14 +314,11 @@ async def test_selected_skill_is_delivered_only_after_successful_summary_service
         skill_engine=runtime, token_limit=24000, max_steps=1)]
     assert provider.summary_calls == 1
     compactions = [event for event in events if isinstance(event, SummarizationEvent)]
-    if not summary_available:
-        error, = [event for event in events if isinstance(event, ErrorEvent)]
-        assert "summary channel unavailable" in error.message
-        assert events[-1].stop_reason == StopReason.ERROR
-        assert not compactions and not provider.requests and not runtime.turn_deliveries
-        return
     assert len(provider.requests) == len(compactions) == 1
-    assert compactions[0].mode == "summary"
+    assert compactions[0].mode == ("summary" if summary_available else "fallback")
+    assert events[-1].stop_reason == StopReason.END_TURN
+    if not summary_available:
+        assert "summary channel unavailable" in compactions[0].error
     assert "EXACT_METHOD_BODY" in str(provider.requests[0])
     assert _fallback_context_estimate(provider.requests[0], {}) + 1024 <= 24000
     assert runtime.turn_deliveries["demo"]["complete"]
@@ -425,7 +422,11 @@ async def test_loop_cancellation_before_request_commit_never_delivers(
             if isinstance(event, StepStart) and cancel_at == "step_event":
                 cancelled = True
         assert provider.summary_calls == (0 if cancel_at in {"step_hook", "step_event"} else 1)
-        assert len([event for event in events if isinstance(event, SummarizationEvent)]) == provider.summary_calls
+        published = [event for event in events if isinstance(event, SummarizationEvent)]
+        assert len(published) == (0 if cancel_at == "summary_return" else provider.summary_calls)
+        if cancel_at == "summary_return":
+            assert all(e.get("surfaceOp") in (None, "append") for e in log.events)
+            assert next(e for e in log.events if e["type"] == "compaction/end")["data"]["stage"] == "cancelled"
         log.flush()
         records = [json.loads(line) for line in log.path.read_text().splitlines()]
         assert {

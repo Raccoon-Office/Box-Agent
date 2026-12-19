@@ -80,7 +80,7 @@ async def test_kernel_rejects_a_cut_when_the_durable_surface_changes_during_summ
         assert log.events[-1]["type"] == "compaction/end" and log.events[-1]["data"]["stage"] == "commit"
 
 
-async def test_rapid_refill_closes_the_attempt_before_a_summary_or_surface_change(tmp_path):
+async def test_rapid_refill_commits_local_fallback_without_a_summary_call(tmp_path):
     from box_agent.context_input import DefaultContextEngine
     from box_agent.kernel.context_types import ContextCompactionState
 
@@ -93,11 +93,39 @@ async def test_rapid_refill_closes_the_attempt_before_a_summary_or_surface_chang
             llm=Provider(on_summary=lambda: pytest.fail("unexpected summary call")), messages=messages,
             tools={}, context_engine=context, session_log=log, session_turn=1, token_limit=64_000, max_steps=1,
         )]
-        assert events[-1].stop_reason == StopReason.ERROR
+        assert events[-1].stop_reason == StopReason.END_TURN
         start, end = [e for e in log.events if e["type"].startswith("compaction/")]
         assert (start["type"], end["type"]) == ("compaction/start", "compaction/end")
-        assert end["data"]["stage"] == "thrashing" and end["data"]["error"]
-        assert [m.model_dump() for m in log.replay().messages] == original
+        assert end["data"]["mode"] == "fallback"
+        assert [m.model_dump() for m in log.replay(through_seq=start["seq"]).messages] == original
+        assert log.replay().messages == messages[1:]
+        assert any(m.content == "latest" for m in messages)
+
+
+@pytest.mark.parametrize("break_local", [False, True])
+async def test_compactor_exception_keeps_early_constraints_and_latest_task(tmp_path, monkeypatch, break_local):
+    from box_agent.kernel import context_engine
+    from box_agent.kernel.compact_engine import DefaultCompactEngine
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(DefaultCompactEngine, "compact_if_needed", broken)
+    if break_local:
+        monkeypatch.setattr(context_engine, "_fit_fallback", broken)
+    messages = history()
+    messages[1].content = "NO EXPORT"
+    messages.insert(-1, Message(role="user", content="intermediate"))
+    messages.insert(-1, Message(role="assistant", content="ACK"))
+    with closing(SessionLog.create(tmp_path, session_id="broken", cwd=tmp_path)) as log:
+        events = [e async for e in run(log, messages, Provider())]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        start, end = [e for e in log.events if e["type"].startswith("compaction/")]
+        assert start["type"] == "compaction/start" and end["data"]["mode"] == "fallback"
+        sent = log.replay(through_seq=end["seq"]).messages
+        assert any("NO EXPORT" in m.content for m in sent)
+        assert any("latest" in m.content for m in sent)
+        assert log.replay().messages == messages[1:]
 
 
 @pytest.mark.parametrize("same_route", [True, False])
