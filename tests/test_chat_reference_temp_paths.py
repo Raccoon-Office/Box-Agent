@@ -58,6 +58,12 @@ def test_scratch_cleanup_does_not_touch_workspace_chat_files(tmp_path, command):
     # mktemp text is not proof that a new path was created.
     'TMP=$(mktemp -d); cp todo.py "$TMP/"; rm -rf "$TMP"',
     'T=$(mktemp -d) && rm "$T/todo.py"',
+    # The command itself could retarget the path between the check and the delete.
+    'ln -sfn "$PWD" "$BOX_AGENT_SCRATCH_DIR/d"; rm "$BOX_AGENT_SCRATCH_DIR/d/todo.py"',
+    'mv "$BOX_AGENT_SCRATCH_DIR/x" "$BOX_AGENT_SCRATCH_DIR/d"; rm "$BOX_AGENT_SCRATCH_DIR/d/todo.py"',
+    'cp -R . "$BOX_AGENT_SCRATCH_DIR/d"; rm -rf "$BOX_AGENT_SCRATCH_DIR/d/todo.py"',
+    'python3 -c "pass"; rm "$BOX_AGENT_SCRATCH_DIR/d/todo.py"',
+    'X=$(pwd); rm "$BOX_AGENT_SCRATCH_DIR/d/todo.py"',
 ])
 def test_unprovable_targets_still_protect_chat_files(tmp_path, command):
     guard, env, _ = _setup(tmp_path, "todo.py")
@@ -111,3 +117,22 @@ async def test_bash_tool_passes_its_own_scratch_path_to_the_guard(tmp_path):
 
 def test_bash_tool_without_session_scratch_reports_no_environment(tmp_path):
     assert BashTool(workspace_dir=str(tmp_path), non_interactive=True).chat_reference_environment() is None
+
+
+@pytest.mark.parametrize("command,stable", [
+    ('rm "$BOX_AGENT_SCRATCH_DIR/a"', True),
+    ('mkdir -p "$T"; cp todo.py "$T"/; cd "$T"; rm -rf "$T"', True),
+    ('cp -f a b', True),
+    ('ln -s a b', False),
+    ('mv a b', False),
+    ('cp -R a b', False),
+    ('cp -a a b', False),
+    ('cp --recursive a b', False),
+    ('python3 x.py', False),
+    ('echo $(pwd)', False),
+    ('eval "rm x"', False),
+])
+def test_scratch_resolution_needs_a_command_that_cannot_retarget_paths(command, stable):
+    from box_agent.tools.chat_references import _paths_are_stable
+    from box_agent.tools.shell_inspection import inspect_shell_command
+    assert _paths_are_stable(inspect_shell_command(command)) is stable
