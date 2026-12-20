@@ -1349,7 +1349,10 @@ def extract_rm_targets(command: str, cwd: str | None = None) -> list[Path]:
     current_dir = Path(cwd or Path.cwd())
     for invocation in inspect_shell_command(command).invocations:
         if _normalized_executable(invocation.executable) in {"cd", "set-location"} and invocation.arguments:
-            path = Path(invocation.arguments[-1]).expanduser()
+            try:
+                path = Path(invocation.arguments[-1]).expanduser()
+            except RuntimeError:  # "~user" without a resolvable home
+                path = Path(invocation.arguments[-1])
             current_dir = path if path.is_absolute() else current_dir / path
             continue
         if _normalized_executable(invocation.executable) not in DELETE_COMMAND_REASONS:
@@ -1368,9 +1371,17 @@ def extract_rm_targets(command: str, cwd: str | None = None) -> list[Path]:
                 path = current_dir / path
             # Inspection strips quotes, so keep a literal candidate as well:
             # a quoted filename such as "QA [1].png" is not a shell glob.
-            matches = [path, *glob.glob(str(path))] if glob.has_magic(str(path)) else [path]
+            try:
+                matches = [path, *glob.glob(str(path))] if glob.has_magic(str(path)) else [path]
+            except (OSError, RuntimeError, ValueError):
+                matches = [path]
             for match in matches:
-                resolved = Path(match).resolve()
+                # Best effort: a candidate that cannot be resolved (symlink
+                # loop, bad name, unreadable parent) only loses its backup.
+                try:
+                    resolved = Path(match).resolve()
+                except (OSError, RuntimeError, ValueError):
+                    continue
                 if resolved not in seen:
                     seen.add(resolved)
                     targets.append(resolved)

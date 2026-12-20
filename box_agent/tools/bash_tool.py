@@ -1249,17 +1249,31 @@ class BashTool(Tool):
             self._approved_safety_commands.add(_safety_approval_key(command, risk))
 
     def _backup_rm_targets(self, command: str) -> None:
+        """Best-effort backup of an approved delete; never stops the command.
+
+        Any failure (parsing the command, resolving or checking a candidate,
+        copying it) skips only that backup and is logged. Approval and
+        permission decisions for the command itself are made elsewhere.
+        """
         from .permissions import FILESYSTEM_WRITE
 
-        for target in extract_rm_targets(command, self.workspace_dir):
-            if self._perm is not None:
-                if not self._perm.check(capability=FILESYSTEM_WRITE, resource={"path": str(target)},
-                                        tool_name="bash").allowed:
+        try:
+            targets = extract_rm_targets(command, self.workspace_dir)
+        except Exception:
+            log.warning("bash/backup_targets_unavailable", exc_info=True)
+            return
+        for target in targets:
+            try:
+                if self._perm is not None:
+                    if not self._perm.check(capability=FILESYSTEM_WRITE, resource={"path": str(target)},
+                                            tool_name="bash").allowed:
+                        continue
+                elif not self.allow_full_access and validate_path_in_workspace(
+                        target, Path(self.workspace_dir or ".")):
                     continue
-            elif not self.allow_full_access and validate_path_in_workspace(
-                    target, Path(self.workspace_dir or ".")):
-                continue
-            backup_file(target)
+                backup_file(target)
+            except Exception:
+                log.warning("bash/backup_target_skipped path=%s", target, exc_info=True)
 
     def _command_environment(self) -> dict[str, str] | None:
         """Use the same session scratch path for preflight and process creation."""
