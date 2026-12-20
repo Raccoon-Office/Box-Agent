@@ -233,13 +233,14 @@ class TableCompletionGate:
                     f"{path}: parsing did not reach EOF; full validation is unverified.",
                     False,
                 )
-            elif not receipt.valid and (self.purpose != "diagnosis" or self.source_modes.get(path) in {"edit_target", "replace_target"}):
+            elif not receipt.valid and self.source_modes.get(path) in {"edit_target", "replace_target"}:
+                # Only a table this run wrote must end valid. Invalid records in
+                # an original input are findings to report, never a failed task.
                 return CompletionIssue(
                     "TABLE_VALIDATION_FAILED",
-                    f"{path}: EOF={receipt.complete}, original_records={receipt.records}, "
-                    f"invalid_records={receipt.invalid_records}, field_errors={receipt.error_count}. "
-                    "Preserve and report the validation diagnostics; this input cannot be certified valid.",
-                    False,
+                    f"{path}: the written table still has invalid records: "
+                    f"records={receipt.records}, invalid_records={receipt.invalid_records}, "
+                    f"field_errors={receipt.error_count}. Fix them and validate again, or explain them in the reply.",
                 )
         if missing:
             return CompletionIssue(
@@ -249,54 +250,6 @@ class TableCompletionGate:
                 "task's bounds/scale. No filtering or deduplication before validation. Inputs: "
                 + json.dumps(missing, ensure_ascii=False),
             )
-        return None
-
-    async def check_invocation(self, tool_name: str, arguments: dict) -> CompletionIssue | None:
-        """Require original-input evidence before general-purpose execution.
-
-        Readers and discovery stay available for learning the field contract.
-        This does not attempt to infer data flow from arbitrary code or MCP schemas.
-        File operations use their declared original-input preparation, not the
-        final-state completion check (which would prevent edits and moves).
-        """
-        if tool_name not in {"execute_code", "bash", "sub_agent"}:
-            return None
-        for path, expected in self.sources.items():
-            mode = self.source_modes.get(path, "input")
-            if mode == "delete_target" or (mode == "replace_target" and path in self.contracts):
-                continue
-            receipt = self.original_receipts.get(path)
-            if receipt is None or not receipt.complete:
-                issue = CompletionIssue(
-                    "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION",
-                    f"{path}: use read_file to inspect the header/sample and validate_table "
-                    "to scan every original record with the complete field contract first "
-                    "(call it through call_tool with the tool_ref from its runtime tool description, "
-                    "or find it with tool_search). "
-                    "Then retry execution; validating after calculations cannot satisfy this order.",
-                )
-            elif not receipt.valid and self.purpose != "diagnosis" and mode != "edit_target":
-                issue = CompletionIssue(
-                    "TABLE_VALIDATION_FAILED",
-                    f"{path}: original input has invalid records; preserve and report diagnostics "
-                    "instead of calculating from invalid data.", False,
-                )
-            elif mode in {"edit_target", "move_target"}:
-                # Their final bytes/location are verified at completion. The
-                # original scan is sufficient to begin the declared operation.
-                continue
-            else:
-                denial = await self.pin(path)
-                if denial is None and receipt.source_sha256 == expected:
-                    continue
-                issue = CompletionIssue(
-                    "TABLE_SOURCE_UNVERIFIED",
-                    f"{path}: {denial.error if denial else 'validated source hash does not match'}", False,
-                )
-            await self.context.arecord("table.execution_blocked", {
-                "tool": tool_name, "path": str(path), "code": issue.code,
-            })
-            return issue
         return None
 
 
@@ -314,15 +267,16 @@ class ValidateTableTool(ReadTool):
     def description(self) -> str:
         return (
             "Validate EVERY original CSV/TSV record to EOF before filtering or deduplication. "
-            "For explicitly supplied table inputs, original validation is required before Python, "
-            "Shell or sub-agent execution. Inspect headers/samples with read_file first. "
+            "For explicitly supplied table inputs, validate the original before computing from it; "
+            "Python, Shell and sub-agent execution are never blocked by validation state. "
+            "Inspect headers/samples with read_file first. "
             "Completion also verifies final input state. Provide fields for ALL columns using the task's rules: "
             "text/integer/decimal/date(YYYY-MM-DD)/boolean(true,false)/enum. Required by default; "
             "use nullable=true only when allowed. Decimal is finite and supports minimum/maximum "
             "as strings and scale. Do not invent bounds or source precision from output formatting. "
             "For inferred rules, first use dry_run=true to inspect the full original without "
             "binding a contract; correct mistaken draft rules, then rescan with dry_run=false "
-            "before computation. A draft never satisfies the execution/completion gate. "
+            "before computation. A draft never satisfies the completion check. "
             "Enum requires explicit values. A non-draft schema is locked after a scan, "
             "including failures. Default profile='declared_fields' uses the task's actual rules; "
             "column names never select domain rules. Explicit profile='transaction_v1' for matching "
@@ -342,8 +296,8 @@ class ValidateTableTool(ReadTool):
             "and destination_path naming a different, absent destination. That destination is locked. "
             "Then use an authorized writer to move the file without changing its bytes. Completion "
             "requires the original path to be absent, the destination to be readable without changed "
-            "symlinks, its full hash to match the original scan, and all original data checks to pass "
-            "for the declared purpose. Copying, changing content or skipping validation does not suffice. "
+            "symlinks, its full hash to match the original scan, and the original data to be fully scanned. "
+            "Copying, changing content or skipping validation does not suffice. "
             "Deletion/replacement preparation calls return operation_ready, not data-validation evidence; "
             "completion checks the actual final file state. Roles never authorize a write. "
             "Returns hashes, full row and "
@@ -351,8 +305,10 @@ class ValidateTableTool(ReadTool):
             "scan only when the task is to inspect/report data errors; otherwise use 'computation' "
             "(initial default). Purpose is locked for the run; omitted later calls inherit it. "
             "For scan calls, success/validation_complete mean the scan finished; data_valid reports data quality "
-            "separately. A complete diagnosis may finish with data_valid=false; computation still "
-            "requires valid input. Both require every input/field, EOF and hashes matching the validated version. "
+            "separately. Invalid input records never stop the task: compute anyway, and say in the reply "
+            "which records were invalid and whether you kept, excluded or corrected them. Never edit an "
+            "input just to make validation pass. Completion needs every input scanned to EOF with hashes "
+            "matching the validated version. "
             "Report all required findings and deliver/read back requested diagnostic artifacts. "
             "This validates source data, not the correctness of output calculations."
         )
@@ -381,7 +337,7 @@ class ValidateTableTool(ReadTool):
                 },
                 "purpose": {
                     "type": "string", "enum": ["diagnosis", "computation"],
-                    "description": "Task purpose, fixed before the first scan. Omit to inherit; initially computation. Diagnosis only inspects/reports data errors, not calculations requiring valid input.",
+                    "description": "Task purpose, fixed before the first scan. Omit to inherit; initially computation. Diagnosis only inspects/reports data errors. Either purpose may proceed with invalid input records once they are reported.",
                 },
                 "fields": {
                     "type": "object", "minProperties": 1,

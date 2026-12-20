@@ -240,8 +240,9 @@ async def test_unregistered_pending_card_cannot_be_reported_as_successful_handof
             return public_result("awaiting_confirmation")
         monkeypatch.setattr(backend.session, "call_tool", call_tool)
         reply = await host.prompt(session_id, [{"type": "text", "text": "Create this task"}])
-        assert reply.field_meta["ok"] is False
-        assert reply.field_meta["errorCode"] == "COMPLETION_GATE_UNSATISFIED"
+        # The unconfirmed card is never reported as a verified handoff.
+        assert reply.field_meta["completionUnverified"]
+        assert "errorCode" not in reply.field_meta
         assert model.saw_entry_check and len(model.requests) <= 4
 
 

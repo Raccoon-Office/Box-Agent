@@ -2529,13 +2529,10 @@ async def _run_agent_loop_impl(
                     # No "Error:" prefix, no red banner; persisted to history.
                     messages.append(Message(role="assistant", content=msg, tool_calls=None))
                     if completion_checks.gates or completion_checks.failures:
-                        msg += "\nCompletion was not verified: the model refused before the capability checks completed."
+                        note = "Completion not verified: the model refused before the capability checks completed."
                         if hook_mgr.hooks:
-                            await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
-                            await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                        yield ErrorEvent(message=msg, is_fatal=True, error_code="COMPLETION_GATE_UNSATISFIED")
-                        yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-                        return
+                            await hook_mgr.fire_error(message=note, is_fatal=False, exception=None)
+                        yield ErrorEvent(message=note, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED")
                     if hook_mgr.hooks:
                         await hook_mgr.fire_done(stop_reason=StopReason.END_TURN, final_content=msg)
                     yield ContentEvent(content=msg)
@@ -3197,24 +3194,26 @@ async def _run_agent_loop_impl(
                 message = "Completion blocked: " + "\n".join(
                     f"{issue.code}: {issue.message}" for issue in completion_issues
                 )
-                elapsed = perf_counter() - step_start
-                total = perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(
-                        step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
-                    )
-                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                 if (completion_checks.repairs < 2 and has_next_step
                         and all(issue.repairable for issue in completion_issues)):
+                    elapsed = perf_counter() - step_start
+                    total = perf_counter() - run_start
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_step_end(
+                            step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
+                        )
+                    yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                     completion_checks.repairs += 1
                     yield MessageInjection(InjectionKind.TASK_CONTINUATION, message).apply(messages)
                     continue
+                # An unmet check never replaces or fails an answer the model
+                # already gave: report it beside the reply and end the turn.
+                message = message.replace("Completion blocked: ", "Completion not verified: ", 1)
+                _log.warning("completion/unsatisfied session_id=%s issues=%s", session_id,
+                             [issue.code for issue in completion_issues])
                 if hook_mgr.hooks:
-                    await hook_mgr.fire_error(message=message, is_fatal=True, exception=None)
-                    await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=message)
-                yield ErrorEvent(message=message, is_fatal=True, error_code="COMPLETION_GATE_UNSATISFIED")
-                yield DoneEvent(stop_reason=StopReason.ERROR, final_content=message)
-                return
+                    await hook_mgr.fire_error(message=message, is_fatal=False, exception=None)
+                yield ErrorEvent(message=message, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED")
 
             elapsed = perf_counter() - step_start
             total = perf_counter() - run_start
