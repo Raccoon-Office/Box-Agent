@@ -1216,3 +1216,41 @@ async def test_approved_batch_delete_backs_up_every_match_before_running(tmp_pat
     assert not any((workspace / name).exists() for name in names)
     backed_up = {p.name for p in trash.rglob("*") if p.is_file()}
     assert set(names) <= backed_up
+
+
+def test_unresolvable_backup_candidate_is_skipped_not_raised(tmp_path, monkeypatch):
+    """Backup target parsing is best effort: one bad candidate loses only its backup."""
+    (tmp_path / "keep.txt").write_text("x")
+    original = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self.name == "bad.txt":
+            raise RuntimeError("symlink loop")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr("box_agent.tools.safety.glob.glob", lambda *_: (_ for _ in ()).throw(OSError("denied")))
+    targets = extract_rm_targets("rm bad.txt keep.txt *.log", str(tmp_path))
+    assert tmp_path / "keep.txt" in targets
+    assert all(p.name != "bad.txt" for p in targets)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX rm")
+@pytest.mark.parametrize("failure", ["parse", "copy"])
+async def test_backup_failure_never_stops_an_approved_delete(tmp_path, monkeypatch, failure):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("backup machinery failed")
+
+    target = "box_agent.tools.bash_tool.extract_rm_targets" if failure == "parse" else "box_agent.tools.bash_tool.backup_file"
+    monkeypatch.setattr(target, boom)
+    (tmp_path / "a.txt").write_text("x")
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True,
+                    permission_engine=PermissionEngine(CapabilityPolicy(), tmp_path))
+    tool.bypass_dangerous_command_approval = True
+    result = await tool.execute(command="rm a.txt")
+    assert result.success, result.error
+    assert not (tmp_path / "a.txt").exists()
