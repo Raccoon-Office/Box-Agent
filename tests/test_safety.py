@@ -1256,3 +1256,54 @@ def test_powershell_literal_path_stays_literal(tmp_path, monkeypatch):
         (tmp_path / name).write_text("x")
     names = {p.name for p in extract_rm_targets("Remove-Item -LiteralPath 'report[1].txt'", str(tmp_path))}
     assert names == {"report[1].txt"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+@pytest.mark.parametrize(("pattern", "names"), [
+    ("FY{2026}-*.txt", ["FY{2026}-a.txt", "FY{2026}-b.txt"]),
+    ("budget$.txt*", ["budget$.txt", "budget$.txt.bak"]),
+    ("'report[1]'-*.txt", ["report[1]-a.txt", "report[1]-b.txt"]),
+])
+def test_literal_braces_dollars_and_quoted_brackets_still_expand_their_wildcards(tmp_path, pattern, names):
+    for name in names + ["report1-a.txt", "unrelated.txt"]:
+        (tmp_path / name).write_text("x")
+    found = {p.name for p in extract_rm_targets(f"rm {pattern}", str(tmp_path)) if p.exists()}
+    assert found == set(names)
+
+
+@pytest.mark.parametrize("word", ["$HOME/x", "${dir}/x", "$(pwd)/x", "`pwd`/x", "{a,b}.txt", "f{1..3}.txt", '"$x"'])
+def test_real_runtime_expansions_are_recognised(word):
+    from box_agent.tools.safety import _expands_at_runtime
+
+    assert _expands_at_runtime(word)
+
+
+@pytest.mark.parametrize("word", ["FY{2026}-*.txt", "budget$.txt*", "'$HOME'", "\\$HOME", "{}", "a$", "x{y}z"])
+def test_literal_braces_and_dollars_are_not_runtime_expansions(word):
+    from box_agent.tools.safety import _expands_at_runtime
+
+    assert not _expands_at_runtime(word)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+@pytest.mark.parametrize("pattern", ["FY{2026}-*.txt", "budget$.txt*"])
+async def test_approved_batch_delete_backs_up_every_match_before_running(tmp_path, monkeypatch, pattern):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
+
+    trash = tmp_path / "trash"
+    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", trash)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    names = ["FY{2026}-a.txt", "FY{2026}-b.txt"] if "FY" in pattern else ["budget$.txt", "budget$.txt.bak"]
+    for name in names:
+        (workspace / name).write_text(name)
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True,
+                    permission_engine=PermissionEngine(CapabilityPolicy(), workspace))
+    tool.bypass_dangerous_command_approval = True
+    result = await tool.execute(command=f"rm {pattern}")
+    assert result.success, result.error
+    assert not any((workspace / name).exists() for name in names)
+    backed_up = {p.name for p in trash.rglob("*") if p.is_file()}
+    assert set(names) <= backed_up

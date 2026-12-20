@@ -1308,16 +1308,56 @@ def backup_file(file_path: Path) -> Path | None:
         return None
 
 
-def _expands_at_runtime(written: str) -> bool:
-    """Whether a shell word, as written with its quotes, contains an expansion.
+def _shell_word_chars(written: str) -> list[tuple[str, bool]]:
+    """Split a POSIX shell word into ``(char, quoted)`` pairs, dropping quote marks.
 
-    ``$`` and backticks expand outside single quotes; ``{`` (brace expansion)
-    only outside any quotes. A backslash escapes the next character outside
-    single quotes. ``'FY{2026}.txt'`` and ``'budget$.txt'`` are literal names.
+    A backslash outside single quotes escapes the next character (inside
+    double quotes only before ``$ ` " \\``, as in Bash).
+    """
+    chars: list[tuple[str, bool]] = []
+    quote = None
+    index = 0
+    while index < len(written):
+        char = written[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                chars.append((char, True))
+        elif char == "\\" and index + 1 < len(written):
+            following = written[index + 1]
+            if quote == '"' and following not in '$`"\\':
+                chars.append((char, True))
+            else:
+                chars.append((following, True))
+                index += 1
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            else:
+                chars.append((char, True))
+        elif char in "'\"":
+            quote = char
+        else:
+            chars.append((char, False))
+        index += 1
+    return chars
+
+
+_PARAMETER_START = set("{(@*#?$!-_") | set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+def _expands_at_runtime(written: str) -> bool:
+    """Whether a shell word, as written with its quotes, has a runtime expansion.
+
+    Only real expansions count: ``$name``/``${...}``/``$(...)`` and backticks
+    outside single quotes, and brace expansion (an unquoted ``{...}`` holding a
+    top-level ``,`` or ``..``). ``FY{2026}-*.txt`` and ``budget$.txt`` are
+    literal text with a wildcard, exactly as Bash treats them.
     """
     quote = None
     escaped = False
-    for char in written:
+    for index, char in enumerate(written):
         if escaped:
             escaped = False
         elif quote == "'":
@@ -1325,38 +1365,59 @@ def _expands_at_runtime(written: str) -> bool:
                 quote = None
         elif char == "\\":
             escaped = True
-        elif char in "$`":
+        elif char == "`":
             return True
+        elif char == "$":
+            if index + 1 < len(written) and written[index + 1] in _PARAMETER_START:
+                return True
         elif quote == '"':
             if char == '"':
                 quote = None
+        elif char in "'\"":
+            quote = char
+        elif char == "{" and _is_brace_expansion(written, index):
+            return True
+    return False
+
+
+def _is_brace_expansion(written: str, start: int) -> bool:
+    """Whether the unquoted ``{`` at ``start`` opens a Bash brace expansion."""
+    depth = 0
+    quote = None
+    escaped = False
+    for index in range(start, len(written)):
+        char = written[index]
+        if escaped:
+            escaped = False
+        elif quote:
+            if char == quote:
+                quote = None
+        elif char == "\\":
+            escaped = True
         elif char in "'\"":
             quote = char
         elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return False
+        elif depth == 1 and (char == "," or written.startswith("..", index)):
             return True
     return False
 
 
-def _globs_at_runtime(written: str) -> bool:
-    """Whether a shell word, as written, has an unquoted, unescaped ``*``, ``?`` or ``[``."""
-    quote = None
-    escaped = False
-    for char in written:
-        if escaped:
-            escaped = False
-        elif quote == "'":
-            if char == "'":
-                quote = None
-        elif char == "\\":
-            escaped = True
-        elif quote == '"':
-            if char == '"':
-                quote = None
-        elif char in "'\"":
-            quote = char
-        elif char in "*?[":
-            return True
-    return False
+def _literal_glob(written: str) -> tuple[str, bool]:
+    """The word as a ``glob`` pattern: quoted characters escaped, unquoted wildcards kept."""
+    parts: list[str] = []
+    wildcard = False
+    for char, quoted in _shell_word_chars(written):
+        if quoted or char not in "*?[":
+            parts.append(glob.escape(char))
+        else:
+            parts.append(char)
+            wildcard = True
+    return "".join(parts), wildcard
 
 
 def _commands_run_in_powershell() -> bool:
@@ -1421,18 +1482,25 @@ def direct_deletion_targets(
             continue
         path = directory / token if directory is not None else Path(token)
         if skip_dynamic and (
-            _expands_at_runtime(raw) if raw is not None and raw != token
-            else any(char in token for char in "$`{}")
+            _expands_at_runtime(raw) if raw is not None
+            else any(char in token for char in "$`")
         ) and not os.path.lexists(path):
             # A real expansion cannot be resolved here. A name the shell would
             # take literally (quoted, or a file that exists under that name) is
             # still a target: backing it up or recording it is always safe.
             continue
         yield path
-        # A quoted or escaped bracket names a literal file; only a pattern the
-        # shell would really expand adds the files it matches.
-        pattern = _globs_at_runtime(raw) if raw is not None and raw != token else glob.has_magic(token)
-        if not literal and pattern and glob.has_magic(str(path)):
+        if literal:
+            continue
+        if raw is not None:
+            # Bash: quoted or escaped characters (even within one word, as in
+            # 'report[1]'-*.txt) stay literal; only unquoted wildcards match.
+            pattern, wildcard = _literal_glob(raw)
+            if wildcard:
+                base = glob.escape(str(directory)) if directory is not None else ""
+                yield from map(Path, glob.glob(os.path.join(base, pattern) if base else pattern))
+        elif glob.has_magic(str(path)):
+            # PowerShell -Path expands wildcards even when quoted.
             yield from map(Path, glob.glob(str(path)))
 
 
