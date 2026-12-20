@@ -85,6 +85,8 @@ class AgentSession:
     last_error_code: int | str | None = None
     last_error_category: str | None = None
     last_error_details: dict[str, Any] | None = None
+    # Completion checks left unmet this turn; reported beside a successful reply.
+    completion_unverified: str | None = None
     mcp_fallback_tools: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

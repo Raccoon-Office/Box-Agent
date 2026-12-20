@@ -497,8 +497,10 @@ async def test_handoff_preserves_paused_table_checks_for_local_resume(
             assert response.field_meta["ok"] is True
             assert resumed_checks[-1]["passed"] is True
         else:
-            assert response.field_meta["ok"] is False
-            assert response.field_meta["errorCode"] == "COMPLETION_GATE_UNSATISFIED"
+            # The reply stands; the unmet check is reported beside it.
+            assert response.field_meta["ok"] is True
+            assert "TABLE_VALIDATION_MISSING" in response.field_meta["completionUnverified"]
+            assert "errorCode" not in response.field_meta
             assert any(
                 issue["code"] == "TABLE_VALIDATION_MISSING"
                 and str(path) in json.loads(issue["message"].rsplit("Inputs: ", 1)[-1])

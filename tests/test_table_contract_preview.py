@@ -33,7 +33,7 @@ async def test_failed_draft_can_be_corrected_then_committed_over_unchanged_origi
     assert not preview.raw_output["contract_bound"]
     assert not gate.contracts and not gate.original_receipts and gate.purpose is None
     assert (await gate.check()).code == "TABLE_VALIDATION_MISSING"
-    assert (await gate.check_invocation("execute_code", {})).code == "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION"
+    assert not hasattr(gate, "check_invocation")  # validation state never blocks execution
     corrected = copy.deepcopy(fields)
     corrected["gdpPercap"].pop("scale")
     committed = await tool.invoke({"path": str(source), "fields": corrected}, context=context)
@@ -64,7 +64,8 @@ async def test_draft_cannot_replace_or_relax_a_committed_invalid_contract(tmp_pa
     preview = await tool.invoke({"path": str(source), "fields": fields, "dry_run": True}, context=context)
     assert not preview.success and "TABLE_CONTRACT" in preview.error
     assert gate.snapshot() == before
-    assert (await gate.check()).code == "TABLE_VALIDATION_FAILED"
+    # The committed scan's findings stand; invalid input is reported, not a failed task.
+    assert gate.receipts[source].invalid_records == 2 and await gate.check() is None
 
 
 @pytest.mark.asyncio

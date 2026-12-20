@@ -4788,6 +4788,9 @@ class BoxACPAgent:
             pending_suggestions.cancel()
         state.follow_up_suggestions_task = None
         state.wrap_up_requested = False
+        # Per request: a turn cancelled during preparation must not report the
+        # previous turn's unmet checks.
+        state.completion_unverified = None
         policy_reply = prepared_input["policy"].get("local_reply")
         prompt_images = _prompt_image_blocks(params.prompt) if policy_reply is None else []
         user_text = "\n".join(
@@ -5821,6 +5824,8 @@ class BoxACPAgent:
                 "noProgressTurns": autopilot.no_progress_turns,
                 "lastStopReason": stop_reason,
             }
+        if state.completion_unverified:
+            response_meta["completionUnverified"] = state.completion_unverified
         if failed and state.last_error_code is not None:
             response_meta["errorCode"] = state.last_error_code
         if failed and state.last_error_category:
@@ -7038,6 +7043,7 @@ class BoxACPAgent:
         state.last_error_code = None
         state.last_error_category = None
         state.last_error_details = None
+        state.completion_unverified = None
 
         # Clear prompt-level grants at the start of each prompt
         if clear_prompt_grants and state.grant_store:
@@ -7901,6 +7907,11 @@ class BoxACPAgent:
                             web_search_payload = {**payload, "type": "web_search"}
                             log.debug("web_search/payload", session_id=session_id, tool_call_id=tid, payload=web_search_payload)
                             await self._send(session_id, turn_id, update_tool_call(tid, raw_output=web_search_payload))
+
+                        case ErrorEvent(message=msg, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED"):
+                            # The reply stands; hosts learn which checks went unmet.
+                            log.info("completion/unverified", session_id=session_id, message=msg)
+                            state.completion_unverified = msg
 
                         case ErrorEvent(
                             message=msg,

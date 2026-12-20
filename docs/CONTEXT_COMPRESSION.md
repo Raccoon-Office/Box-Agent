@@ -125,10 +125,22 @@ discovering invalid data.
 Receipts contain source/contract hashes, logical record counts, per-field counts
 and at most 20 error samples. Session Log events `table.inputs`, `table.validation`
 and `completion.check` retain audit evidence. Model claims and public result JSON
-cannot credit a gate. Missing receipts allow at most two repair prompts;
-incomplete scans, changed inputs, failed checks or exhausted repair attempts end
-with `COMPLETION_GATE_UNSATISFIED`. Scanned field contracts cannot be relaxed,
-and later turns must revalidate.
+cannot credit a gate. Missing receipts and an invalid table this run wrote allow
+at most two repair prompts. Validation state never blocks `bash`,
+`execute_code` or `sub_agent`. An unmet check never replaces the model's reply.
+Table data/evidence issues (missing, incomplete or failed validation, changed or
+unreadable input) are *advisory*: the turn ends normally, the loop yields a
+non-fatal `ErrorEvent` with `COMPLETION_GATE_UNSATISFIED` beside the reply, and
+ACP reports it as `_meta.completionUnverified` while `ok` stays true. Any other
+unmet check means an operation is undone (a pending table move/deletion, a
+declared table edit/replacement never written (`TABLE_CHANGE_NOT_WRITTEN`), a
+`write_file` draft never finalized, an MCP App card awaiting confirmation): the
+turn ends with `StopReason.ERROR` and the reply as its final content, and ACP
+returns `ok=false` with `errorCode=COMPLETION_GATE_UNSATISFIED`, also when
+advisory issues are present. Every declared table is checked, so an advisory on
+one table never hides undone work on another. A provider refusal follows the same rule.
+`completionUnverified` is scoped to the request that produced it. Scanned field
+contracts cannot be relaxed, and later turns must revalidate.
 
 Interactive user questions and plan-approval pauses retain pending checks.
 `completion.paused` stores capability-owned inputs, hashes, locked contracts,
@@ -141,12 +153,13 @@ success, failure or cancellation closes the pending task with `completion.closed
 so an unrelated later task starts fresh. Only Session Log provides durable state.
 
 Declare `purpose` before the first scan: `diagnosis` only inspects/reports errors;
-`computation` requires valid inputs and is the initial default. Omitted later
-calls inherit the run's locked purpose. The `table.purpose` event records this
-decision; it cannot be changed after discovering invalid data. Both purposes
-still require every original input/field, EOF and hashes matching the validated version. Diagnosis
-must truthfully report findings and deliver/read back requested artifacts;
-computation additionally requires every input to be valid.
+`computation` is the initial default. Omitted later calls inherit the run's
+locked purpose. The `table.purpose` event records this decision; it cannot be
+changed after discovering invalid data. Both purposes require every original
+input/field, EOF and hashes matching the validated version. Invalid records in
+an original input never fail the task under either purpose: the model computes
+anyway and states in its reply which records were invalid and whether it kept,
+excluded or corrected them. It must not edit an input to make validation pass.
 
 For user-requested in-place edits/appends, declare `source_mode="edit_target"`
 on that file's first validation call, before writing. The default `input` role
@@ -170,8 +183,11 @@ whole-file replacement without processing old records; after writing, call
 the validator again to fully validate the new file. These preparation calls
 return `operation_ready=true`, `validation_complete=null`, `data_valid=null`,
 and record `table.file_operation`, not data-scan evidence. They retain the old
-hash but never certify the old data or authorize the actual write. Missing
-deletion or final validation blocks completion. Other inputs remain mandatory,
+hash but never certify the old data or authorize the actual write. A deletion
+not performed, or an edit/replacement that never produced a new version (the
+file is unchanged, missing or no longer a regular file:
+`TABLE_CHANGE_NOT_WRITTEN`), leaves the turn incomplete. A new version written
+but not re-validated is only advisory (`TABLE_EDIT_VALIDATION_MISSING`). Other inputs remain mandatory,
 and roles/contracts cannot be switched after declaration. These roles must
 match user instructions, not be used to skip validation of calculation inputs.
 
@@ -184,8 +200,8 @@ including after Session Log restore.
 Unlike deletion preparation, this call still scans every original field and
 record to EOF. After the authorized move, completion requires the original
 path to be absent and the destination to be readable, without replaced symlinks,
-with the full SHA-256 matching the original receipt. The existing computation
-or diagnosis validity rule still applies. Copying without removing the source,
+with the full SHA-256 matching the original receipt. Invalid records in the
+moved original are reported, not a failure. Copying without removing the source,
 changing bytes, missing scans, or missing validation of other inputs blocks
 completion. The original receipt and destination survive an interactive pause
 and Session Log restore. This declaration neither moves a file nor changes
@@ -195,8 +211,8 @@ completed move. A rename that also changes data is not covered by this role.
 For scan calls, tool `success` and `validation_complete` mean the validation ran completely.
 `data_valid` independently reports data quality, or `null` for an incomplete
 scan. A completed diagnosis can return `success=true, validation_complete=true,
-data_valid=false` and finish normally; the same invalid data still blocks a
-computation task. Legacy `valid` keeps its original meaning. Consumers must not
+data_valid=false` and finish normally; a computation over the same data also
+finishes and reports the invalid records. Legacy `valid` keeps its original meaning. Consumers must not
 use tool success as a substitute for data validity. Task termination,
 `completion.check`, and `table.validation` retain their separate outcomes.
 Purpose must match the user's task; this declaration neither infers user intent

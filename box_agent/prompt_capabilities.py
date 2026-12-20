@@ -223,10 +223,9 @@ def _render_tabular_processing(tools: Collection[str] | None) -> str:
     validation = (
         # Parameter, role and file-operation details live only in the
         # validate_table schema; the system prompt states when it is required.
-        "\n- CSV/TSV 完成门禁：本轮明确提供的原始 CSV/TSV 输入，在用 Python、Shell 或子任务处理前，"
-        "必须先调用 `validate_table` 按任务规则全量校验，不能先算后补；校验前只查看表头和有界样例、读取 Skill 和发现工具。"
-        "purpose 与 source_mode 按工具说明声明。计算任务要求数据合格；只检查并报告错误的诊断任务完成全量校验后，"
-        "须如实报告错误并交付要求的产物。"
+        "\n- CSV/TSV 校验：本轮明确提供的原始 CSV/TSV 输入，先调用 `validate_table` 按任务规则全量校验，再用 Python、Shell 或子任务计算。"
+        "purpose 与 source_mode 按工具说明声明。发现坏数据不影响继续：照常计算，并在回复中说明哪些记录有问题、"
+        "是保留、剔除还是更正；不要为了通过校验修改输入文件。诊断任务须如实报告错误并交付要求的产物。"
         if _has(tools, "validate_table") else ""
     )
     if _has(tools, "execute_code"):
