@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from anyio import fail_after
+
 from .base import ParallelToolWindow, ToolResult, bind_parallel_tool_window
 
 BACKGROUND = "com.raccoon/backgroundDelegation"
@@ -83,7 +85,7 @@ class TurnJobs:
         async def bounded():
             try:
                 with bind_parallel_tool_window(window):
-                    async with asyncio.timeout_at(deadline):
+                    with fail_after(max(0, deadline - loop.time())):
                         return await run(window)
             except TimeoutError:
                 result = window.timeout_result(True) if window.timeout_result else ToolResult(success=False)
