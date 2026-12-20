@@ -41,9 +41,10 @@ def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
     return (
         "## Execution Result\n\n"
         "- When this turn creates or modifies files for the user, call "
-        f"`{EXECUTION_RESULT_TOOL_NAME}` once after verification and before your final "
-        "reply, reporting only observed changes and checks. Do not call it for a turn that only "
-        "answers questions and changes no files."
+        f"`{EXECUTION_RESULT_TOOL_NAME}` once after verification, in the same response as your "
+        "final reply: write the reply text and make this call together. The turn ends when it is "
+        "accepted; if it is rejected, fix the report and send it again. Report only observed "
+        "changes and checks. Do not call it for a turn that only answers questions and changes no files."
     )
 
 
@@ -226,7 +227,8 @@ class ReportExecutionResultTool(Tool):
     def description(self) -> str:
         return (
             "After the work and verification are finished, report the machine-readable result "
-            "to the host: only observed changes, checks, limitations, and questions. completed "
+            "to the host in the same response as your final reply text; the turn ends once it is "
+            "accepted. Report only observed changes, checks, limitations, and questions. completed "
             "requires nonempty changes, passed checks, and criteria_evaluations with observed "
             "evidence; checks alone do not replace criteria_evaluations. partial: the requested "
             "deliverables exist and are usable but some quality checks still fail after repair; "

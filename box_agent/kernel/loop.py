@@ -3030,6 +3030,56 @@ async def _run_agent_loop_impl(
         provider_stale_retries = 0
         provider_stale_recoveries = 0
 
+        # ── Receipt delivered with the final reply ─────────
+        # When the reply text and the execution receipt arrive in one response,
+        # run the receipt and, once accepted, end the turn on that reply
+        # instead of asking the model again just to repeat it.
+        receipt_calls = (
+            prepared_tools.canonicalize_calls(response.tool_calls)
+            if response.tool_calls and response.content.strip() else []
+        )
+        if (
+            len(receipt_calls) == 1
+            and receipt_calls[0].function.name == EXECUTION_RESULT_TOOL_NAME
+            and EXECUTION_RESULT_TOOL_NAME in tools
+            and not step_budget_exhausted
+            and not plan_approval_gate_enabled
+        ):
+            if not await run_checkpoint():
+                _cleanup_incomplete_messages(messages)
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_done(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
+                yield DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
+                return
+            receipt_summary: ToolStepSummary | None = None
+            async with aclosing(tool_engine.execute_calls(
+                prepared_tools, response.tool_calls,
+                ToolStepControl(step=step + 1, pending_followup_tokens=pending_transient_followup_tokens),
+            )) as records:
+                async for record in records:
+                    if isinstance(record, ToolStepSummary):
+                        receipt_summary = record
+                    else:
+                        yield record
+            if receipt_summary is None:
+                raise RuntimeError("Tool engine ended without a step summary")
+            visible_tool_call_total += receipt_summary.visible_calls
+            if receipt_summary.repair_guidance:
+                yield MessageInjection(
+                    InjectionKind.TOOL_FEEDBACK, receipt_summary.repair_guidance,
+                ).apply(messages)
+            if EXECUTION_RESULT_TOOL_NAME in receipt_summary.successful_tools and not cancelled():
+                # Accepted: the reply already streamed is the final answer.
+                response = response.model_copy(update={"tool_calls": None})
+            else:
+                # Rejected (or cancelled): the model sees the reason and retries.
+                elapsed = perf_counter() - step_start
+                total = perf_counter() - run_start
+                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                continue
+
         # ── No tool calls → done (or continue if injected) ──
         if not response.tool_calls:
             if (
