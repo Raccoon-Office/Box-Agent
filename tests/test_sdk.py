@@ -385,7 +385,7 @@ async def test_sdk_session_without_session_log_reads_back_its_own_tool_results(t
     assert "their result" not in (results["read-theirs"].content or "")
 
 
-def test_session_results_binding_cannot_be_redirected(tmp_path, monkeypatch):
+def test_session_results_binding_only_adds_read_access_for_bound_runs(tmp_path, monkeypatch):
     from box_agent.tools.permissions import CapabilityPolicy, FILESYSTEM_READ, FILESYSTEM_WRITE, PermissionEngine
 
     profile = tmp_path / "profile"
@@ -394,10 +394,11 @@ def test_session_results_binding_cannot_be_redirected(tmp_path, monkeypatch):
     results = lambda sid: str(profile / "sessions" / sid / "tool-results" / "r.txt")  # noqa: E731
     assert not scoped.check(FILESYSTEM_READ, {"path": results("a")}, "read_file").allowed
     scoped.bind_session_results("a")
-    scoped.bind_session_results("b")  # first binding wins
-    assert scoped.check(FILESYSTEM_READ, {"path": results("a")}, "read_file").allowed
-    assert not scoped.check(FILESYSTEM_WRITE, {"path": results("a")}, "write_file").allowed
-    assert not scoped.check(FILESYSTEM_READ, {"path": results("b")}, "read_file").allowed
+    scoped.bind_session_results("child")  # a sub-agent run sharing these tools
+    for sid in ("a", "child"):
+        assert scoped.check(FILESYSTEM_READ, {"path": results(sid)}, "read_file").allowed
+        assert not scoped.check(FILESYSTEM_WRITE, {"path": results(sid)}, "write_file").allowed
+    assert not scoped.check(FILESYSTEM_READ, {"path": results("other")}, "read_file").allowed
 
 
 

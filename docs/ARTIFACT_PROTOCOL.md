@@ -84,7 +84,9 @@ The guarantees are now separate:
   the files its wildcards match in the shell that actually runs it, is copied
   to `~/.box-agent/trash/<timestamp>/`. Backups still run under `full_access`.
   Targets computed only at runtime (variables, command substitution) may not be
-  backed up.
+  backed up. Backups are best effort: only regular files are copied, and a
+  failed copy does not stop the approved delete, so a delete is not guaranteed
+  to be reversible.
 - **Turn-scoped refusals**: when the user refuses a delete, that refusal is kept
   for the rest of the turn, so the same deletion is not retried in that turn.
 

@@ -286,7 +286,7 @@ class PermissionEngine:
         self._workspace_dir = workspace_dir.resolve()
         self._session_scratch: Path | None = None
         self._sessions_dir: Path | None = None
-        self._session_results: Path | None = None
+        self._session_results: tuple[Path, ...] = ()
         self._scratch_roots: tuple[Path, ...] = ()
         self._grant_store = grant_store
         if policy.session_workspace_root:
@@ -476,11 +476,9 @@ class PermissionEngine:
             canonical = storage
         engine._session_scratch = canonical / path.parent.name / path.name
         # ToolResultStorage uses the logical ID, not SessionLog's hashed directory.
-        engine._session_results = None
-        if session_id and self._sessions_dir is not None:
-            from ..tool_result_storage import _safe_path_segment
-
-            engine._session_results = self._sessions_dir / _safe_path_segment(session_id, "local") / "tool-results"
+        engine._session_results = ()
+        if session_id:
+            engine.bind_session_results(session_id)
         for base in (storage, canonical):
             root = base if path.name == "scratch" else base / path.parent.name
             if root not in engine._scratch_roots:
@@ -488,18 +486,20 @@ class PermissionEngine:
         return engine
 
     def bind_session_results(self, session_id: str) -> None:
-        """Let this session read its own persisted tool results.
+        """Let runs using these tools read back the results they persisted.
 
-        Sessions without a Session Log only learn their result-storage ID when
-        a run starts. The first binding wins; a different ID never replaces it,
-        so one engine cannot be pointed at another session's results.
+        Called with the exact result-storage ID of each run that uses this
+        engine: the session's own run, and any sub-agent run that shares its
+        tools under a child ID. Bindings only add read access to those runs'
+        directories; results of sessions that never ran here stay refused.
         """
-        if (self._session_scratch is None or self._sessions_dir is None
-                or self._session_results is not None or not session_id):
+        if self._session_scratch is None or self._sessions_dir is None or not session_id:
             return
         from ..tool_result_storage import _safe_path_segment
 
-        self._session_results = self._sessions_dir / _safe_path_segment(session_id, "local") / "tool-results"
+        results = self._sessions_dir / _safe_path_segment(session_id, "local") / "tool-results"
+        if results not in self._session_results:
+            self._session_results += (results,)
 
     def with_attachment_grants(self, grants: GrantStore) -> PermissionEngine:
         """Use candidate grants for input validation without changing live tools."""
@@ -558,7 +558,7 @@ class PermissionEngine:
         if scratch is not None:
             if resolved.is_relative_to(scratch):
                 return PermissionDecision(allowed=True)
-            if operation == "read" and resolved.parent == self._session_results:
+            if operation == "read" and resolved.parent in self._session_results:
                 return PermissionDecision(allowed=True)
             if any(candidate.is_relative_to(root) for candidate in (resolved, path.absolute())
                    for root in self._scratch_roots):
