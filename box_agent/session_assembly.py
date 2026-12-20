@@ -347,10 +347,15 @@ async def prepare_tools(resources: SessionResources) -> None:
             "loading" if resources.mcp_task is not None and not resources.mcp_task.done()
             else "ready"
         )),
-        **(dict(
-            process_owner_id=options.process_owner_id,
-            bypass_dangerous_command_approval=options.permission_mode == "full_access",
-        ) if options.profile == "acp" else {}),
+        # full_access means the same thing for every entry point (ACP _meta,
+        # CLI --permission-mode): skip the dangerous-command approval prompt.
+        **(dict(bypass_dangerous_command_approval=True)
+           if options.permission_mode == "full_access"
+           and (options.profile == "acp"
+                or _accepts_keyword(workspace_tools_factory, "bypass_dangerous_command_approval"))
+           else {}),
+        **(dict(process_owner_id=options.process_owner_id)
+           if options.profile == "acp" else {}),
     )
     if grant_store is not None:
         # Version protection is independent of filesystem permission mode.
@@ -369,7 +374,8 @@ async def prepare_tools(resources: SessionResources) -> None:
     if options.profile in {"acp", "cli"} or allow_full_access:
         # Older ACP hosts omit the mode. Their GUI capabilities use the standard tier.
         mode = (options.permission_mode if options.profile == "acp"
-                else "full_access" if allow_full_access else "default")
+                else "full_access" if allow_full_access or options.permission_mode == "full_access"
+                else "default")
         prepare_repl(
             resources, permission_mode=mode,
             cua_service=get_cua_service() if config.tools.enable_mcp else None,
