@@ -74,9 +74,13 @@ profile 随字段契约锁定，后续省略则继承；发现坏数据后不能
 每次扫描记录源哈希、契约哈希、逻辑记录数、逐字段检查/缺失/错误计数与最多 20 个异常
 样例。Session Log 的 `table.inputs`、`table.validation`、`completion.check` 提供审计证据；
 模型回复和公开工具 JSON 不授予完成资格。缺少证据、或本轮写出的表格仍有坏数据时，最多要求补验两次。
-校验状态从不拦截 `bash`、`execute_code`、`sub_agent`。扫描不完整、源文件变化、校验器异常或补验耗尽时，
-本轮照常结束，模型的回答原样保留：执行循环在回答旁附一条非致命的 `COMPLETION_GATE_UNSATISFIED`
-`ErrorEvent`，ACP 在 `_meta.completionUnverified` 中报告该信息，`ok` 仍为 true。
+校验状态从不拦截 `bash`、`execute_code`、`sub_agent`。完成检查未通过时，模型的回答一律原样保留。
+表格数据/证据类问题（缺少校验、扫描不完整、写出的表格仍有坏数据、输入被改动或无法读取）只作提示：
+本轮照常结束，执行循环在回答旁附一条非致命的 `COMPLETION_GATE_UNSATISFIED` `ErrorEvent`，
+ACP 在 `_meta.completionUnverified` 中报告，`ok` 仍为 true。其他未通过的检查表示操作没做完
+（表格移动/删除未完成、`write_file` 草稿未提交、MCP App 卡片待确认）：本轮以 `StopReason.ERROR`
+结束，最终内容仍是模型回答，ACP 返回 `ok=false` 与 `errorCode=COMPLETION_GATE_UNSATISFIED`，
+与提示类问题同时出现时也如此。模型拒答分支遵循同一规则。`completionUnverified` 只属于产生它的那次请求。
 首次扫描后字段契约不能放宽；新一轮必须重新校验，不复用历史声明。
 
 用户提问和计划审批的交互暂停会保留待完成门禁。`completion.paused` 把能力自有的输入、

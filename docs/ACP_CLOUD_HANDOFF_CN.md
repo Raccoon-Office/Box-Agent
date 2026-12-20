@@ -8,7 +8,7 @@ Box-Agent 在正常 user 消息写入 Session Log 前展开固定交接指令，
 
 切云生成轮通过现有 RunOptions 将模型工具调用额度设为 0；即使模型输出工具调用，执行入口也会拒绝，包括计划修改与普通业务工具。该限制只作用于本轮，不修改会话工具配置；后续本地任务沿用原额度及审批规则。
 
-切云摘要不代表原任务已完成。本轮同时设置通用运行选项 `completion_checks_enabled=False`，不创建、恢复、扩展或关闭能力提供的完成校验，也不改写原任务在 Session Log 和内存中保存的暂停检查点。因此，等待表格校验的任务仍可生成摘要；摘要成功、JSON 无效、取消或模型失败均保留原检查点。后续本地任务（包括 session/load 后）恢复默认校验，未校验的原表格仍会阻止任务完成，执行 validate_table 后才可正常完成。
+切云摘要不代表原任务已完成。本轮同时设置通用运行选项 `completion_checks_enabled=False`，不创建、恢复、扩展或关闭能力提供的完成校验，也不改写原任务在 Session Log 和内存中保存的暂停检查点。因此，等待表格校验的任务仍可生成摘要；摘要成功、JSON 无效、取消或模型失败均保留原检查点。后续本地任务（包括 session/load 后）恢复默认校验：未校验的原表格不会阻止任务完成，但会在 `_meta.completionUnverified` 中提示，执行 validate_table 后提示消失；表格移动/删除等未完成的操作仍使任务以未完成结束。
 
 `AgentRunOptions` 与共享 `run_agent_loop` 的 `completion_checks_enabled` 默认为 `True`，现有调用方无需修改。该选项由可信宿主按轮次设置，不是模型参数或新的客户端元数据；禁用时不改变 Session Log 格式，也不修改普通零工具额度轮次的校验规则。
 

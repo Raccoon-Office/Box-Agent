@@ -37,6 +37,10 @@ class CompletionIssue:
     code: str
     message: str
     repairable: bool = True
+    # Advisory issues concern evidence about data (e.g. table validation) and
+    # are reported beside a successful reply. Any other unmet issue means an
+    # operation is not done, and the turn reports it as incomplete.
+    advisory: bool = False
 
 
 class CompletionCheck(Protocol):

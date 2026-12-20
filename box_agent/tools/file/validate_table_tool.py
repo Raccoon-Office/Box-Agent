@@ -215,8 +215,9 @@ class TableCompletionGate:
                     return CompletionIssue(
                         "TABLE_EDIT_VALIDATION_MISSING",
                         f"{path}: edited version needs validate_table with the locked field contract before completion.",
+                        advisory=True,
                     )
-                return CompletionIssue("TABLE_SOURCE_UNVERIFIED", f"{path}: {denial.error}", False)
+                return CompletionIssue("TABLE_SOURCE_UNVERIFIED", f"{path}: {denial.error}", False, advisory=True)
             if receipt is None:
                 missing.append(str(path))
             elif ("output_fields" in self.contracts.get(path, {})
@@ -224,14 +225,16 @@ class TableCompletionGate:
                 return CompletionIssue(
                     "TABLE_EDIT_VALIDATION_MISSING",
                     f"{path}: the declared final schema still requires a complete final scan.",
+                    advisory=True,
                 )
             elif receipt.source_sha256 != expected:
-                return CompletionIssue("TABLE_SOURCE_CHANGED", str(path), False)
+                return CompletionIssue("TABLE_SOURCE_CHANGED", str(path), False, advisory=True)
             elif not receipt.complete:
                 return CompletionIssue(
                     "TABLE_VALIDATION_INCOMPLETE",
                     f"{path}: parsing did not reach EOF; full validation is unverified.",
                     False,
+                    advisory=True,
                 )
             elif not receipt.valid and self.source_modes.get(path) in {"edit_target", "replace_target"}:
                 # Only a table this run wrote must end valid. Invalid records in
@@ -241,6 +244,7 @@ class TableCompletionGate:
                     f"{path}: the written table still has invalid records: "
                     f"records={receipt.records}, invalid_records={receipt.invalid_records}, "
                     f"field_errors={receipt.error_count}. Fix them and validate again, or explain them in the reply.",
+                    advisory=True,
                 )
         if missing:
             return CompletionIssue(
@@ -249,6 +253,7 @@ class TableCompletionGate:
                 "including required IDs, status enums, booleans, dates, and finite amounts with the "
                 "task's bounds/scale. No filtering or deduplication before validation. Inputs: "
                 + json.dumps(missing, ensure_ascii=False),
+                advisory=True,
             )
         return None
 

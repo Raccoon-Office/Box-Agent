@@ -13,17 +13,31 @@ from box_agent.tools.file.validate_table_tool import ValidateTableTool, _input_p
 from tests.test_table_validation import FIELDS, row, windows_table_stat, write_table
 
 
-def gate_unmet(events):
-    """Whether the turn ended with an unmet completion check.
+def gate_outcome(events):
+    """How the turn ended with respect to completion checks.
 
-    An unmet check is reported beside the answer as a non-fatal error; it never
-    fails the turn or replaces the model's reply.
+    "met": no unmet check. "advisory": only data-evidence checks are unmet; they
+    are reported beside a completed turn. "incomplete": an operation is undone;
+    the turn reports an error but keeps the model's reply as its final content.
     """
     done = next(e for e in events if isinstance(e, DoneEvent))
-    assert done.stop_reason != StopReason.ERROR
     gate_errors = [e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED"]
-    assert not any(e.is_fatal for e in gate_errors)
-    return bool(gate_errors)
+    if not gate_errors:
+        assert done.stop_reason != StopReason.ERROR
+        return "met"
+    if any(e.is_fatal for e in gate_errors):
+        assert done.stop_reason == StopReason.ERROR
+        assert done.final_content and "Completion" not in done.final_content
+        return "incomplete"
+    assert done.stop_reason != StopReason.ERROR
+    return "advisory"
+
+
+def gate_unmet(events):
+    """Whether only advisory checks went unmet (asserts nothing is left undone)."""
+    outcome = gate_outcome(events)
+    assert outcome != "incomplete"
+    return outcome == "advisory"
 
 
 async def setup_gate(tmp_path, name="input.csv", rows=None):
@@ -601,7 +615,8 @@ async def test_reopened_session_retains_planned_file_operations_and_final_schema
             else "Applied the change, continue."
         )
         resumed = [event async for event in resumed_agent.run_events()]
-        assert gate_unmet(resumed) is bool(retarget)
+        # A move to a retargeted destination is not verifiably done.
+        assert gate_outcome(resumed) == ("incomplete" if retarget else "met")
     finally:
         log.close()
 
@@ -639,7 +654,9 @@ async def test_declared_file_deletion_completes_only_when_the_file_is_actually_g
         deletion = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == bash.name)
         assert deletion.success
         assert [request["requested_scope"] for request in approvals] == ["dangerous_command"]
-    assert gate_unmet(events) is not (declared and remove)
+    # A declared deletion that did not happen is undone work; an undeclared one
+    # only lacks validation evidence for the (now absent) input.
+    assert gate_outcome(events) == ("met" if declared and remove else "incomplete" if declared else "advisory")
     assert path.exists() is not remove
     if declared:
         result = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == tool.name)
@@ -1250,3 +1267,60 @@ async def test_invalid_input_never_blocks_execution_or_replaces_the_answer(tmp_p
     assert done.stop_reason == StopReason.END_TURN and done.final_content == answer
     assert not gate_unmet(events)
     assert not any(isinstance(e, ErrorEvent) for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_table_issue", [False, True])
+async def test_undone_write_reports_incomplete_but_keeps_the_answer(tmp_path, with_table_issue):
+    """A chunked write never finalized is undone work: the turn reports an error,
+    even beside an advisory table issue, yet the model's reply is not replaced."""
+    from box_agent.tools.file_tools import WriteTool
+
+    writer = WriteTool(str(tmp_path))
+    tools = {writer.name: writer}
+    prompt = "Write index.html"
+    if with_table_issue:
+        tool, _, path = await setup_gate(tmp_path, rows=[row(1)])
+        tools[tool.name] = tool
+        prompt += f" and summarize {path}"  # never validated: advisory TABLE_VALIDATION_MISSING
+    answer = "I wrote the first part of index.html."
+    responses = [scripted_call(writer.name, {"path": "index.html", "content": "<main>part 1",
+                                             "chunk_index": 0, "final": False}, "chunk")]
+    responses += [LLMResponse(content=answer, finish_reason="stop")] * 4
+    events = [event async for event in run_agent_loop(
+        llm=ScriptedLLM(responses), messages=[Message(role="user", content=prompt)],
+        tools=tools, workspace_dir=str(tmp_path), max_steps=6,
+    )]
+    assert gate_outcome(events) == "incomplete"
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.final_content == answer
+    error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+    assert "WRITE_FILE_UNCOMMITTED" in error.message
+    assert ("TABLE_VALIDATION_MISSING" in error.message) is with_table_issue
+
+
+@pytest.mark.asyncio
+async def test_refusal_reports_incomplete_only_for_undone_work(tmp_path, monkeypatch):
+    """The refusal text always stands; an undone write still marks the turn incomplete."""
+    import box_agent.llm.error_messages as errors
+    from box_agent.tools.file_tools import WriteTool
+    monkeypatch.setattr(errors, "structured_llm_error", lambda *a, **k: {"category": "content_filter", "message": "Refused"})
+
+    writer = WriteTool(str(tmp_path))
+
+    class LLM(ScriptedLLM):
+        async def generate_stream(self, *args, **kwargs):
+            response = next(self.responses, None)
+            if response is None:
+                raise RuntimeError("refused")
+            async for event in ScriptedLLM([response]).generate_stream():
+                yield event
+
+    events = [e async for e in run_agent_loop(
+        llm=LLM([scripted_call(writer.name, {"path": "index.html", "content": "<main>part 1",
+                                             "chunk_index": 0, "final": False}, "chunk")]),
+        messages=[Message(role="user", content="Write index.html")],
+        tools={writer.name: writer}, workspace_dir=str(tmp_path), max_steps=3,
+    )]
+    assert gate_outcome(events) == "incomplete"
+    assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "Refused"

@@ -127,12 +127,18 @@ and at most 20 error samples. Session Log events `table.inputs`, `table.validati
 and `completion.check` retain audit evidence. Model claims and public result JSON
 cannot credit a gate. Missing receipts and an invalid table this run wrote allow
 at most two repair prompts. Validation state never blocks `bash`,
-`execute_code` or `sub_agent`. When a check is still unmet (incomplete scan,
-changed input, exhausted repairs) the turn ends normally with the model's reply
-intact: the loop yields a non-fatal `ErrorEvent` with `COMPLETION_GATE_UNSATISFIED`
-beside it, and ACP reports the message as `_meta.completionUnverified` while
-`ok` stays true. Scanned field contracts cannot be relaxed, and later turns must
-revalidate.
+`execute_code` or `sub_agent`. An unmet check never replaces the model's reply.
+Table data/evidence issues (missing, incomplete or failed validation, changed or
+unreadable input) are *advisory*: the turn ends normally, the loop yields a
+non-fatal `ErrorEvent` with `COMPLETION_GATE_UNSATISFIED` beside the reply, and
+ACP reports it as `_meta.completionUnverified` while `ok` stays true. Any other
+unmet check means an operation is undone (a pending table move/deletion, a
+`write_file` draft never finalized, an MCP App card awaiting confirmation): the
+turn ends with `StopReason.ERROR` and the reply as its final content, and ACP
+returns `ok=false` with `errorCode=COMPLETION_GATE_UNSATISFIED`, also when
+advisory issues are present. A provider refusal follows the same rule.
+`completionUnverified` is scoped to the request that produced it. Scanned field
+contracts cannot be relaxed, and later turns must revalidate.
 
 Interactive user questions and plan-approval pauses retain pending checks.
 `completion.paused` stores capability-owned inputs, hashes, locked contracts,

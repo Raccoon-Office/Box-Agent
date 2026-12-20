@@ -4788,6 +4788,9 @@ class BoxACPAgent:
             pending_suggestions.cancel()
         state.follow_up_suggestions_task = None
         state.wrap_up_requested = False
+        # Per request: a turn cancelled during preparation must not report the
+        # previous turn's unmet checks.
+        state.completion_unverified = None
         policy_reply = prepared_input["policy"].get("local_reply")
         prompt_images = _prompt_image_blocks(params.prompt) if policy_reply is None else []
         user_text = "\n".join(
