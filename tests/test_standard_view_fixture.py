@@ -87,6 +87,13 @@ def publish_card(
         path = home / "config/user-mcp.json"
         monkeypatch.setenv("BOX_AGENT_USER_MCP_CONFIG_PATH", str(path))
         monkeypatch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(primary))
+        # The product gives a legacy cloud inspection 0.5 s. A loaded CI worker can
+        # exceed that for a healthy package, which drops the card binding by
+        # timing alone; tests that need a failed inspection inject it directly.
+        from box_agent.tools import mcp_sources
+        from box_agent.tools.standard_plugin_projection import PluginFileReader
+
+        monkeypatch.setattr(mcp_sources, "_legacy_cloud_io", PluginFileReader(limit=2, timeout=30.0))
     definition = {"command": "python", "args": ["-I", "-S", str(root / "view_server.py")],
                   "x-raccoon-standard-plugin": activation, "x-raccoon-standard-package": package}
     path.parent.mkdir(parents=True, exist_ok=True)
