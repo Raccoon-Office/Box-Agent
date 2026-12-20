@@ -6,6 +6,20 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-20 — Local plugin progress and per-card reads
+
+- The [local plugin contract](../integration/mcp-apps.md#本机插件的子任务进度与卡片资源)
+  extends [App panels](#standard-plugin-app-panels). A model call to an opted-in local
+  standard plugin can offer a short, one-way child progress tool. The parent must
+  request a specific current-turn channel in `sub_agent.required_tools`. Children
+  still cannot invoke arbitrary MCP tools. Delivery is best effort.
+- An optional `com.raccoon/viewResources` list narrows additional resource reads
+  to the originating saved card. Omitting it preserves existing resource behavior.
+  This adds no new desktop method, mandatory setting or log migration.
+- Verify with `tests/test_plugin_progress.py` and `tests/test_acp_mcp_apps.py`.
+  Ship the Agent runtime for these guarantees. On rollback, use coordinator-only
+  updates and opaque addresses. Old runtimes cannot enforce the per-card list.
+
 ## 2026-12-17 — Local standard plugin header Apps
 
 - The [header contract](../integration/mcp-apps.md#本机标准插件的会话标题栏)
@@ -579,6 +593,7 @@ decision, read those entries together.
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
+| Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
 | Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |

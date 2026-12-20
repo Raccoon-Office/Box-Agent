@@ -41,11 +41,13 @@ from ..schema import Message
 from ..skill_dependencies import SkillDependencyError
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
 from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult, current_tool_run_control
+from .background_delegation import JOB_FIELDS, current_jobs, unavailable
 from .file.read_tool import MAX_READ_LINES, ReadTool
 from .file_change_receipts import FileWriteInvocationContext
 from .schema_validation import ToolArgumentIssue
 from .jupyter_tool import JupyterSandboxTool, SandboxStatusTool
 from .process_cleanup import await_cleanup, start_cleanup
+from .plugin_progress import ProgressReporter
 from .skill_catalog_tool import ListSkillsTool
 from .skill_tool import GetSkillTool
 from .sub_agent_capabilities import (
@@ -126,18 +128,15 @@ class _WriteScopedTool(Tool):
     def __init__(self, tool: Tool, workspace_dir: str | None, scopes: tuple[str, ...]):
         self._tool = tool
         self.uses_invocation_context = tool.name == "apply_patch"
+        self._workspace, self._roots = self.resolve_scope(tool, workspace_dir, scopes)
+
+    @staticmethod
+    def resolve_scope(tool, workspace_dir, scopes):
         tool_root = getattr(tool, "relative_root_dir", None) or getattr(
             tool, "workspace_dir", None
         )
-        self._workspace = Path(tool_root or workspace_dir or ".").expanduser().resolve()
-        self._roots = tuple(
-            (
-                Path(scope).expanduser()
-                if Path(scope).expanduser().is_absolute()
-                else self._workspace / scope
-            ).resolve()
-            for scope in scopes
-        )
+        base = Path(tool_root or workspace_dir or ".").expanduser().resolve()
+        return base, tuple((base / Path(scope).expanduser()).resolve() for scope in scopes)
 
     @property
     def name(self) -> str:
@@ -262,14 +261,139 @@ class SubAgentTool(EventEmittingTool):
     supports_parallel_handoff = True
     supports_delegated_budget = True
 
+    @property
+    def turn_scoped_schema(self) -> bool:
+        return current_jobs() is not None
+
+    def has_uncollected_jobs(self) -> bool:
+        jobs = current_jobs()
+        return bool(jobs and jobs.pending)
+
+    @staticmethod
+    def manages_existing_job(arguments):
+        fields = set(arguments) - {"task"}
+        return current_jobs() is not None and fields in (
+            {"wait_for"}, {"cancel_job"}, {"read_result"}, {"read_result", "offset"},
+        )
+
     async def _invoke_validated(self, arguments, *, context):
         from .delegated_budget import bind_budgets, current_budgets
 
         budgets = (context.child_budgets if context is not None else ()) or current_budgets()
+        jobs = current_jobs()
+        if jobs is not None:
+            fields = set(arguments) & JOB_FIELDS.keys()
+            selected = jobs.auto.keys() & set(arguments.get("required_tools") or ())
+            if selected and any(jobs.owns(name) for name in selected):
+                return unavailable("Already dispatched. Collect the existing job with wait_for.")
+            if "progress_channel" in arguments:
+                if (fields - {"background"} or arguments.get("background") or
+                        jobs.channels.intersection(arguments.get("required_tools") or ())):
+                    return unavailable("Use progress_channel alone for foreground lifecycle tracking.")
+            elif fields - {"background"} or arguments.get("background") or (
+                len(selected) == 1 and "background" not in arguments
+                and not {"resume_from", "work_items"}.intersection(arguments)
+            ):
+                with bind_budgets(budgets):
+                    return await self._background(jobs, arguments, context, automatic=(
+                        len(selected) == 1 and "background" not in arguments and fields <= {"seconds"}
+                    ))
+            if arguments.get("background") is False:
+                arguments = {k: v for k, v in arguments.items() if k != "background"}
+            if jobs.pending and arguments.get("write_scope") and jobs.conflicts(
+                self._roots(arguments["write_scope"], arguments.get("required_tools"))
+            ):
+                return unavailable("Write scope overlaps an active job. Wait before dispatch.")
         if context is not None and context.parallel_window is not None:
             arguments = {**arguments, "_parallel_window": context.parallel_window}
         with bind_budgets(budgets):
+            if jobs and "progress_channel" in arguments:
+                return await self._track_foreground(jobs, arguments, context)
             return await super()._invoke_validated(arguments, context=context)
+
+    async def _track_foreground(self, jobs, arguments, context):
+        """Track the invocation without granting the child a tool or changing its prompt."""
+        from .plugin_progress import resolve_reporter
+
+        args = dict(arguments)
+        channel = args.pop("progress_channel")
+        reporter = resolve_reporter(channel, self._resolve_child_tools())
+        if not reporter or channel not in jobs.auto or jobs.owns(channel):
+            return unavailable("Choose an unused, current tracking channel.")
+        await reporter.notify("started")
+        state = "failed"
+        try:
+            result = await super()._invoke_validated(args, context=context)
+            if (result.raw_output or {}).get("stop_reason") == StopReason.CANCELLED.value:
+                state = "cancelled"
+            elif result.success:
+                state = "returned"
+            return result
+        except asyncio.CancelledError:
+            state = "cancelled"
+            raise
+        finally:
+            await reporter.notify(state)
+
+    def _roots(self, scopes, required_tools=()):
+        if not scopes:
+            return ()
+        # Resolve relative paths exactly as the granted file tools will.
+        tools = self._resolve_child_tools()
+        writers = [tool for name, tool in tools.items() if name in PATH_SCOPED_WRITE_TOOLS
+                   and (not required_tools or name in required_tools)]
+        return tuple(dict.fromkeys(
+            root for tool in writers or [None]
+            for root in _WriteScopedTool.resolve_scope(tool, self._workspace_dir, scopes)[1]
+        ))
+
+    async def _background(self, jobs, arguments, context, *, automatic=False):
+        from .plugin_progress import resolve_reporter
+
+        args = dict(arguments)
+        fields = set(args) - {"task"}
+        if fields == {"wait_for"}:
+            return await jobs.wait(args["wait_for"])
+        if fields == {"cancel_job"}:
+            return await jobs.cancel(args["cancel_job"])
+        if "read_result" in fields and fields <= {"read_result", "offset"}:
+            return jobs.read(args["read_result"], args.get("offset", 0))
+        if (args.pop("background", automatic) is not True or fields & {"resume_from", "work_items",
+                                                                  "wait_for", "read_result", "offset", "cancel_job"}):
+            return unavailable("Choose one operation. For collection pass task='wait' and wait_for only.")
+        seconds = args.pop("seconds", None)
+        tools = self._resolve_child_tools()
+        spec = self._parse_delegation(args, tools)
+        if isinstance(spec, CapabilityFailure):
+            return self._failure_result(spec)
+        channels = jobs.channels.intersection(spec.required_tools)
+        if len(channels) != 1:
+            return unavailable("Use exactly one current background-capable progress channel.")
+        channel = next(iter(channels))
+        reporter = resolve_reporter(channel, tools)
+        safe = DEFAULT_READ_TOOL_NAMES | SKILL_READ_TOOL_NAMES | PATH_SCOPED_WRITE_TOOLS | {channel}
+        seconds = seconds or jobs.auto.get(channel, 240)
+        if (not reporter or spec.strategy != "general_loop" or set(spec.required_tools) - safe
+                or self.invocation_may_require_user_input(args)):
+            if automatic:
+                return await self._invoke_validated({**args, "background": False}, context=context)
+            return unavailable("Background work requires read or scoped file tools. Use foreground for other tools.")
+        if context and context.parallel_window:
+            seconds = min(seconds, context.parallel_window.seconds_remaining())
+            if seconds <= 0:
+                return unavailable("No time remaining for a new job.")
+        title = spec.title or spec.task[:48]
+        roots = self._roots(spec.constraints.write_scope or (), spec.required_tools)
+        parent_id = context.parent_tool_call_id if context else ""
+
+        async def run(window):
+            result = await self.execute(**args, _parallel_window=window, _parent_tool_call_id=parent_id)
+            if not result.success and (result.raw_output or {}).get("type") != "sub_agent_delegation":
+                # Admission failure before the child loop could notify its reporter.
+                await reporter.notify("failed")
+            return result
+
+        return jobs.start(title, channel, roots, seconds, run)
 
     accepts_child_prompt_projection = True
 
@@ -598,6 +722,11 @@ class SubAgentTool(EventEmittingTool):
                     },
                     "additionalProperties": False,
                 },
+                **(JOB_FIELDS if (jobs := current_jobs()) is not None else {}),
+                **({"progress_channel": {
+                    "type": "string", "description": "Foreground lifecycle only. Use an assigned channel here "
+                    "instead of adding it to fixed required_tools. No child permissions added.",
+                }} if jobs and jobs.auto else {}),
                 "work_items": WORK_ITEMS_SCHEMA,
                 "resume_from": {
                     "type": "string",
@@ -670,6 +799,16 @@ class SubAgentTool(EventEmittingTool):
 
         if guidance := render_apply_patch_guidance(bundle.resolved_tool_names):
             system_parts.append(guidance)
+
+        for tool in bundle.tools.values():
+            if isinstance(tool, ProgressReporter):
+                system_parts.append(
+                    "## Assigned progress channel\n"
+                    f"Before returning, call `{tool.name}` with one short factual `message` when you have "
+                    "a verified checkpoint, even on a short task. Do not send secrets, raw inputs, private "
+                    "reasoning or invented updates. If there is no safe update or delivery fails, continue. "
+                    "Return your full answer to the parent."
+                )
 
         user_content = f"## Delegated task\n{spec.task}"
         if checkpoint_context:
@@ -985,6 +1124,7 @@ class SubAgentTool(EventEmittingTool):
         title: str,
         session_log: SessionLog | None = None,
         tool_exposure_manager: Any | None = None,
+        reporter: ProgressReporter | None = None,
         token_limit: int | None = None,
         handoff: SubAgentHandoff | None = None,
         parallel_window: ParallelToolWindow | None = None,
@@ -1005,12 +1145,24 @@ class SubAgentTool(EventEmittingTool):
         step_open = False
         current_step: int | None = None
         turn_open = session_log is not None
+        jobs = current_jobs()
+        managed = bool(jobs and reporter and reporter.name in jobs.channels)
+        child_options = {}
+        if managed and "read_file" in child_tools:
+            from ..tool_result_storage import ToolResultStorage
+            from ..user_paths import state_path
+
+            child_options["tool_result_storage"] = ToolResultStorage(
+                state_path("sessions"), default_result_limit=8000, aggregate_budget=48000,
+            )
+        reminded = False
         events = run_agent_loop(
+            **child_options,
             llm=llm,
             messages=messages,
             tools=child_tools,
             tool_exposure_manager=tool_exposure_manager,
-            thinking_enabled=self._thinking_enabled,
+            thinking_enabled=self._thinking_enabled and not (reporter and reporter.fast),
             max_steps=max_steps,
             max_tool_calls=max_tool_calls,
             tool_limits=self._tool_limits,
@@ -1095,7 +1247,31 @@ class SubAgentTool(EventEmittingTool):
                 turn_open = False
 
         try:
+            if reporter:
+                await reporter.notify("started")
+            activity = ""
             async for event in events:
+                if managed and isinstance(event, StepStart) and not reminded and (
+                    event.step - 1 >= max_steps * .7 or (max_tool_calls and tool_calls >= max_tool_calls * .7)
+                    or (parallel_window and parallel_window.seconds_remaining() <= parallel_window.timeout_seconds * .3)
+                ):
+                    from ..injections import InjectionKind, MessageInjection
+                    MessageInjection(InjectionKind.BUDGET,
+                                     "70% of a delegated budget is used. Check acceptance criteria now. "
+                                     "Save verified work and report gaps. Avoid further optional searches.").apply(messages)
+                    reminded = True
+                if reporter and reporter.activity:
+                    state = ""
+                    if isinstance(event, StepStart):
+                        state = "model"
+                    elif isinstance(event, ToolCallStart):
+                        state = "tool"
+                    elif (isinstance(event, LLMOutputEvent) and event.finish_reason in ("length", "max_tokens")
+                          and event.thinking and not event.content.strip() and not event.tool_calls):
+                        state = "retrying"
+                    if state and activity != state:
+                        await reporter.notify(state)
+                        activity = state
                 if (
                     parallel_window is not None and wrapup_result is not None
                     and isinstance(event, (StepStart, ToolCallStart))
@@ -1736,6 +1912,12 @@ class SubAgentTool(EventEmittingTool):
         if scope_failure is not None:
             return self._failure_result(scope_failure, parsed)
         child_tools = self._apply_write_scopes(self._scope_skill_tools(resolved), parsed)
+        reporters = tuple(t for t in child_tools.values() if isinstance(t, ProgressReporter))
+        if len(reporters) > 1:
+            return self._failure_result(CapabilityFailure(
+                code="INVALID_DELEGATION_SPEC", message="Choose one progress channel per child.",
+                retryable=True, invalid_fields=("required_tools",),
+            ), parsed)
         checkpoint_context = ""
         if items:
             child_tools[CHECKPOINT_TOOL] = SubAgentCheckpointTool(handoff)
@@ -1773,7 +1955,8 @@ class SubAgentTool(EventEmittingTool):
         child_exposure = None
         if parent_exposure is not None and parent_exposure.stable_prefix:
             child_exposure = parent_exposure.for_inherited_tools(
-                child_tools, child_local_tools=(child_tools[CHECKPOINT_TOOL],) if items else (),
+                child_tools,
+                child_local_tools=reporters + ((child_tools[CHECKPOINT_TOOL],) if items else ()),
             )
         diagnostic = {
             "type": "sub_agent_delegation",
@@ -1887,7 +2070,7 @@ class SubAgentTool(EventEmittingTool):
         self._resource_cleanups[registration] = retry_cleanup
         token = set_browser_session_key(child_key)
         try:
-            return await self._run_general_loop(
+            result = await self._run_general_loop(
                 llm=child_llm,
                 messages=messages,
                 child_tools=child_tools,
@@ -1901,11 +2084,26 @@ class SubAgentTool(EventEmittingTool):
                 title=sub_title,
                 session_log=child_session_log,
                 tool_exposure_manager=child_exposure,
+                reporter=reporters[0] if reporters else None,
                 token_limit=token_limit,
                 handoff=handoff,
                 parallel_window=_parallel_window,
                 wrapup_result=wrapup_result,
             )
+            if reporters:
+                state = "returned" if result.success else "failed"
+                if (result.raw_output or {}).get("stop_reason") == StopReason.CANCELLED.value:
+                    state = "cancelled"
+                await reporters[0].notify(state)
+            return result
+        except asyncio.CancelledError:
+            if reporters:
+                await reporters[0].notify("cancelled")
+            raise
+        except Exception:
+            if reporters:
+                await reporters[0].notify("failed")
+            raise
         finally:
             reset_browser_session_key(token)
             if child_sandbox is not None:

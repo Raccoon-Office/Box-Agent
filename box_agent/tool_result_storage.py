@@ -374,6 +374,27 @@ class ToolResultStorage:
         except OSError:
             return None
 
+    def preview_log(self, text: str, call_id: str, *, session_id: str,
+                    preview_chars: int = PREVIEW_SIZE_CHARS) -> str:
+        saved = self._persist_content(text, call_id, session_id=session_id)
+        if saved is None:
+            return text
+        if preview_chars < PREVIEW_SIZE_CHARS:
+            preview, more = generate_preview(text, preview_chars)
+            saved = replace(saved, preview=preview, has_more=more)
+        diagnostics = []
+        for line in text.splitlines():
+            if re.search(r"\b(error|failed|warning|exception|traceback)\b|错误|失败|警告", line, re.I):
+                excerpt = line[:180]
+                if excerpt not in saved.preview and excerpt not in diagnostics:
+                    diagnostics.append(excerpt)
+                    if len(diagnostics) == 5:
+                        break
+        if diagnostics:
+            saved = replace(saved, preview=saved.preview + "\n" + "\n".join(diagnostics))
+        return build_persisted_output(saved, preview_label="Partial log (head, tail, diagnostics). "
+                                      "Read exact ranges from the saved output before relying on omitted data")
+
     def prepare_delivery(
         self,
         *,

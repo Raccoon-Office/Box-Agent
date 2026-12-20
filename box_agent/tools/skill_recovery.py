@@ -28,6 +28,7 @@ class SkillRecoveryGate:
         self.work_attempted = False
         self.result_reported = False
         self.recovering: set[str] = set()
+        self._gaps: dict[str, tuple[int, int]] = {}
         self.missing()
 
     @classmethod
@@ -53,6 +54,7 @@ class SkillRecoveryGate:
         messages = (self.context.resume_scope if isinstance(self.context.resume_scope, list)
                     else self.context.messages)
         missing = {}
+        self._gaps.clear()
         for record in self.references.runtime.read_facts:
             expected = {line for start, end in record.delivered_ranges for line in range(start, end)}
             if record.delivered_complete:
@@ -66,6 +68,11 @@ class SkillRecoveryGate:
                                      source=record.source, path=record.path)
             if not expected <= covered:
                 missing[record.name] = record
+                start = min(expected - covered)
+                stop = start + 1
+                while stop in expected and stop not in covered:
+                    stop += 1
+                self._gaps[record.name] = (start, stop - start)
                 if record.delivered_complete:
                     self.recovering.add(record.name)
             else:
@@ -90,8 +97,9 @@ class SkillRecoveryGate:
                 required.update(record.name for record in runtime.read_facts)
         return required
 
-    def _pending(self):
-        required = self._required()
+    def _pending(self, required=None):
+        if required is None:
+            required = self._required()
         return {name: record for name, record in self.missing().items()
                 if name in required or self.deferred.get(name, {}).get("identity") != self._identity(record)}
 
@@ -114,15 +122,21 @@ class SkillRecoveryGate:
         ))
 
     def _issue(self):
-        pending = self._pending()
+        required = self._required()
+        pending = self._pending(required)
         if not pending:
             return None
         names = ", ".join(sorted(pending))
+        pages = []
+        for name in sorted(pending, key=lambda key: (key not in required, key)):
+            offset, limit = self._gaps[name]
+            pages.append(f"{name}: offset={offset}, limit={limit}, revision={pending[name].revision}")
         return CompletionIssue(
             "SKILL_RECOVERY_REQUIRED",
             f"Previously read Skill instructions are missing from the current context: {names}. "
-            "Before executing or completing work, call get_skill for each relevant method, all in the same response, "
-            "and follow any next_offset with the returned revision. "
+            "Before executing or completing work, call get_skill for the missing ranges only, "
+            "group relevant methods in the same response, required ones first. First missing range per method: "
+            f"{'; '.join(pages)}. Follow next_offset for remaining missing text only. "
             "Do not reconstruct a method or its deliverables from the summary. For an unrelated method only, "
             "call get_skill with skill_name and not_needed_reason explaining why this turn does not use it. "
             "After rereading, check all required outputs, including audit receipts and sidecar files.",

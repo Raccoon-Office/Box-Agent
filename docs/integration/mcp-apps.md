@@ -61,6 +61,69 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 - 需配套更新客户端与 Agent。更新前支持静态标题栏的客户端可继续显示文本。
   不支持此协议时客户端不得直接启动服务。同类新插件只需实现上述声明和服务。
 
+## 本机插件的子任务进度与卡片资源
+
+两个扩展均按需启用。普通工具、云端投影、其他 MCP 服务和未声明扩展的本机插件沿用原行为。
+无需改动桌面协议、全局工具清单或 `sub_agent` 参数。
+
+### 显式分配单向进度通道
+
+1. 本机标准插件的 stdio 工具在自身描述中设置 `_meta["com.raccoon/progress"] = true`。
+   主模型调用该工具且具有会话和轮次标识时，Agent 在调用的同名元数据中传入
+   `{"version":1,"scope":"<64 位小写十六进制值>"}`。该值由本次插件绑定和会话共同决定，
+   可用于隔离持久数据。不要根据它推断真实账号或路径。App 页面发起的工具调用不接收这项能力。
+2. 工具成功返回时，在结果的同名元数据中列出可用的进度工具名，每次最多 32 个。
+   每个名字必须完整匹配 `report_progress_[0-9a-f]{16}`。插件自行生成随机值、管理分派与撤销。
+   主模型还需要在可读工具结果中拿到目标成员对应的名字。例子如下。
+
+   ```json
+   {
+     "content": [{"type": "text", "text": "Use report_progress_0123456789abcdef for this task."}],
+     "_meta": {"com.raccoon/progress": ["report_progress_0123456789abcdef"]}
+   }
+   ```
+
+3. 主 Agent 在 `sub_agent.required_tools` 中显式选择一个名字，同时列出执行任务需要的常规工具。
+   只对收到该通道的子任务提示上报已核实的进展。子任务只能向所选通道发送 `{"message":"一条简短进度"}`，长度为 1 至 320 字符。
+   不授予任何插件工具、额外文件读写、进程或网络能力。只匹配当前会话、轮次、父级可见工具和连接代次。
+   一次调用只能选择一个进度通道。多个不同服务声明同名通道时拒绝分派。
+   每个工具最多记住 256 个绑定。跨轮次继续时，先由原插件重新返回仍有效的通道。
+4. Agent 向原服务发送 `notifications/com.raccoon/progress` 通知。参数为
+   `{"scope":"…","channel":"report_progress_0123456789abcdef","state":"progress","message":"已核对来源"}`。
+   `started`、`returned`、`failed`、`cancelled` 由执行器报告，消息为空。只有 `progress`
+   携带成员显式提交的消息。不要发送原始请求、凭据、内部思考或未经核实的结果。
+   `returned` 表示成员已返回，验收仍由调用方完成。通知没有业务回执，单次发送限时 250 毫秒。
+   失败不重试，不改变子任务执行结果。插件需忽略未知、重复或已失效的通道，不能靠进度通知触发业务操作。
+
+旧 Agent 不会发送上述元数据。插件应继续允许主 Agent 记录进度，并省略需要直接上报的通道。
+禁止根据客户端版本号猜测通道是否可用。
+
+### 可选的执行状态、取消与展示面板
+
+- 对上述本机工具，在描述的 `_meta` 里设置 `com.raccoon/progressActivity: true` 可接收
+  `model`、`tool`、`retrying` 状态，消息为空，不发送思考内容、工具名称或参数。
+  `com.raccoon/progressEffort: "fast"` 只关闭显式选用该通道的一般子任务的扩展思考。
+  主会话与未选该通道的任务沿用自己的设置。子任务仅思考就耗尽输出时，下一次重试会要求先给行动或短答。
+- 工具结果的 `_meta["com.raccoon/turnProgress"]` 可额外返回一个 `turn_progress_` 加 16 位小写十六进制的随机通道。
+  主任务取消时原服务收到 `turn_cancelled`，此通道不能被模型选为工具。
+  插件应按会话验证并在跨轮更新后废弃旧通道。进程被强制关闭或断连时不保证送达。
+- 主任务需要展示活动时，同一个本机工具的描述和返回结果均须声明 `_meta["com.raccoon/turnActivity"] = true`，
+  并在结果中提供上述 turnProgress 通道。仅在本轮向该服务当前订阅的通道发送
+  `turn_model`、`turn_tool`、`turn_retrying`，不含文本或工具参数。连续相同状态间隔至少 20 秒，
+  没有新事件时不发送心跳。返回 false 停止订阅活动，不影响取消通知。
+- 仅展示状态的本机标准插件侧栏可在工具描述中声明 `_meta["com.raccoon/displayOnly"] = true`。
+  该卡片不要求额外发起或停止跟进。已有跟进和需要用户操作的卡片照常处理，结果内容不能开启此选项。
+
+### 限定单张卡片可以读取的资源
+
+本机标准插件可在某次工具结果的 `_meta["com.raccoon/viewResources"]` 中放入额外资源 URI 数组。
+例如 `["example://view/<随机地址>"]`。原 UI 入口沿用已保存的声明，其他地址必须和本次结果中的一项
+完全一致，且通过原有服务、连接和会话校验。空数组或类型不符会拒绝所有额外资源。
+同服务的其他卡片不能借用本次结果的地址。未提供此字段时保留原有行为。
+
+这项限制只适用于 ACP 卡片的资源读取。旧 Agent 不检查额外资源清单。插件仍需生成独立、难猜的地址，
+只向对应的卡片返回，只读资源中不应包含写入凭据。该机制不会替代本机文件权限或构成独立的系统沙箱。
+
 ## 消息标识与完整快照
 
 可信 MCP 工具执行捕获成功后，ACP `tool_call_update._meta.mcpApp` 为：
@@ -413,3 +476,53 @@ uv run --no-sync python tests/fixtures/mcp_apps_agent.py --state-dir /tmp/mcp-ap
 直接回归为 `tests/test_mcp_apps.py`、`tests/test_acp_mcp_apps.py`。
 源码测试和离线 fixture 只证明对应源码及协议链路；不证明正式 runtime 已构建、
 安装或发布。客户端原生验收、正式打包与部署状态应分别记录。
+
+### Turn-scoped background delegation
+
+A local server supporting direct progress can opt in when the host advertises
+`background: true` on the progress request. Return boolean `com.raccoon/backgroundDelegation`
+in result metadata with registered progress channels. This extends the next
+turn-local sub_agent definition. Each background call needs one of those
+channels, explicit tools, and disjoint write scopes. Only general read or
+path-scoped file jobs without interactive prompts are eligible. Foreground
+calls and servers that do not negotiate support keep the existing contract.
+
+Start with `background=true`, optional `seconds` (default 240), and a task budget.
+Use task wait with wait_for any, all, or a job ID for once-only collection.
+Use task read with read_result and offset for longer results, or task cancel
+with cancel_job. At most four jobs run concurrently and 48 can start per
+turn. Ending the owning turn cancels outstanding jobs and discards handles.
+No remote job IDs or persistent worker processes are created.
+
+Resolve required user choices before launching jobs. If a turn-ending
+interactive tool is requested with outstanding results, the host returns
+instructions to collect or cancel first. The question is not submitted or
+automatically answered by this guard. With no outstanding results normal
+interactive behavior applies.
+
+### Per-assignment dispatch policy
+
+A local standard tool with progress and background delegation can additionally
+advertise `com.raccoon/autoDispatch: true`. Only when the host sends
+`autoDispatch: true` in the progress request may its response metadata map
+`com.raccoon/autoDispatch` to a dictionary of offered progress names and default
+durations (integer seconds, 1–900). A response alone never starts work.
+
+A new general delegation explicitly selecting one such channel in required_tools
+returns a job receipt for eligible reads and disjoint scoped writes, even when
+the caller omits background. Existing permission, scope, concurrency, and deadline
+checks apply. Interactive and other ineligible calls remain synchronous.
+An explicit background=false keeps synchronous behavior. Collect with wait_for=any
+and review each completed result before waiting again. The worker reports
+background_started on these negotiated channels. For a fixed foreground tool
+list, supply progress_channel separately to observe invocation start and outcome
+without granting a reporter to the child. Unselected calls retain their contract.
+
+### 可选的协作检查
+
+支持后台委派的本机标准插件可在工具描述和返回的 _meta 中同时指定
+`com.raccoon/batchChecks: true`。只有本轮实际提供有效进度通道时才启用。
+同一轮模型回复中仅包含多个独立路径的内置文件读取时，复用已有并发调度器、
+逐项权限检查和原顺序结果。混合写入、需交互的调用不因此改变调度。
+成功的长命令输出及检索正文在进入历史前保留可回读的摘要，原文保存失败时保留原内容。
+不改写此前已发送的消息。该选项随主回合结束失效，不继承到子回合。

@@ -98,7 +98,9 @@ async def invoke_tool_once(
             isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False)
         )):
             return ToolResult(success=False, error="DELEGATED_BUDGET_UNSUPPORTED: sub_agent must honor invocation context budgets")
-        if any(ledger.used >= ledger.limit for ledger in context.child_budgets):
+        management = getattr(tool, "manages_existing_job", None)
+        if (any(ledger.used >= ledger.limit for ledger in context.child_budgets)
+                and not (callable(management) and management(arguments) is True)):
             return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: no child execution quota remains")
     if ledgers or check_denials:
         try:

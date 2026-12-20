@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
-from typing import TypeVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from .plugin_progress import TurnActivity
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,6 +17,7 @@ class ModelToolContext:
     max_output_tokens: int
     session_id: str = ""
     turn_id: str = ""
+    activity: TurnActivity | None = field(default=None, repr=False, compare=False)
 
 
 _CURRENT_MODEL_TOOL_CONTEXT: ContextVar[ModelToolContext | None] = ContextVar(
@@ -40,6 +44,7 @@ def set_model_tool_context(
     max_output_tokens: object,
     session_id: str = "",
     turn_id: str = "",
+    activity: TurnActivity | None = None,
 ) -> Token[ModelToolContext | None]:
     normalized_model = model.strip() if isinstance(model, str) else ""
     normalized_max_tokens = (
@@ -55,6 +60,7 @@ def set_model_tool_context(
             max_output_tokens=normalized_max_tokens,
             session_id=session_id.strip(),
             turn_id=turn_id.strip(),
+            activity=activity,
         )
         if normalized_model and normalized_max_tokens
         else None
@@ -76,6 +82,7 @@ class _ScopedModelToolIterator(AsyncIterator[_EventT]):
         session_id: str = "",
         llm: object | None = None,
         turn_id: str = "",
+        activity: TurnActivity | None = None,
     ) -> None:
         self._events = events.__aiter__()
         self._model = model
@@ -83,6 +90,7 @@ class _ScopedModelToolIterator(AsyncIterator[_EventT]):
         self._session_id = session_id
         self._llm = llm
         self._turn_id = turn_id
+        self._activity = activity
 
     def __aiter__(self) -> "_ScopedModelToolIterator[_EventT]":
         return self
@@ -94,14 +102,26 @@ class _ScopedModelToolIterator(AsyncIterator[_EventT]):
             max_output_tokens=self._max_output_tokens,
             session_id=self._session_id,
             turn_id=self._turn_id,
+            activity=self._activity,
         )
         try:
-            return await self._events.__anext__()
+            event = await self._events.__anext__()
+            if self._activity and self._activity.subscribed:
+                await self._activity.observe(event)
+            return event
+        except BaseException:
+            await self._close_jobs()
+            raise
         finally:
             reset_model_tool_context(token)
             _CURRENT_TOOL_LLM.reset(llm_token)
 
+    async def _close_jobs(self) -> None:
+        if self._activity and self._activity.jobs:
+            await self._activity.jobs.close()
+
     async def aclose(self) -> None:
+        await self._close_jobs()
         close = getattr(self._events, "aclose", None)
         if callable(close):
             await close()
@@ -115,6 +135,7 @@ def scoped_model_tool_context(
     session_id: str = "",
     llm: object | None = None,
     turn_id: str = "",
+    activity: TurnActivity | None = None,
 ) -> AsyncIterator[_EventT]:
     return _ScopedModelToolIterator(
         events,
@@ -123,6 +144,7 @@ def scoped_model_tool_context(
         session_id=session_id,
         llm=llm,
         turn_id=turn_id,
+        activity=activity,
     )
 
 

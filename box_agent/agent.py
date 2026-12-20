@@ -1658,6 +1658,8 @@ class Agent:
 
         events = run_agent_loop(**run_arguments)
         writes_cleaned = False
+        turn_cancelled = False
+        waiting_for_user = False
         try:
             if session_turn is not None:
                 def start_turn():
@@ -1703,6 +1705,8 @@ class Agent:
                 if isinstance(event, TokenUsageEvent):
                     self.api_total_tokens = event.total_tokens
                 if isinstance(event, DoneEvent):
+                    turn_cancelled = event.stop_reason is StopReason.CANCELLED
+                    waiting_for_user = event.stop_reason is StopReason.WAITING_FOR_USER
                     write_tool = self.tools.get("write_file")
                     cleanup = getattr(write_tool, "cleanup_pending_writes", None)
                     if callable(cleanup):
@@ -1714,6 +1718,9 @@ class Agent:
                                 discarded,
                             )
                 yield event
+        except asyncio.CancelledError:
+            turn_cancelled = True
+            raise
         except SessionLogReplayError:
             # The compact replacement is durable, but this Agent's in-memory
             # surface is no longer trustworthy.  Do not let the interruption
@@ -1722,6 +1729,13 @@ class Agent:
             self._session_surface_replay_failed = True
             raise
         finally:
+            if turn_cancelled and not waiting_for_user:
+                from .tools.plugin_progress import cancel_turn_progress
+
+                try:
+                    await cancel_turn_progress(effective_options.session_id, effective_options.turn_id)
+                except Exception:
+                    _log.debug("Optional panel cancellation unavailable", exc_info=True)
             if self.active_tool_run_context is tool_run_context:
                 self.active_tool_run_context = None
             try:

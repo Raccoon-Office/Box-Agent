@@ -33,11 +33,12 @@ from .convergence import (
 from ...schema import Message, ToolCall
 from ...session_log import SessionLogDurabilityError, run_session_io, run_session_write
 from ...session_trace import emit_session_trace
+from ..background_delegation import batch_checks_enabled, current_jobs
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..bash_tool import BashTool
-from ..file_tools import WriteTool
+from ..file_tools import ReadTool, WriteTool
 from ..image_generation_tool import GenerateImageTool
 from ..browser_result_adapter import (
     _prepare_browser_snapshot_output, _prepare_browser_screenshot_output,
@@ -324,6 +325,15 @@ class DefaultToolEngine:
             call.rejection = path_error
         elif control.allowed_names is not None and call.name not in control.allowed_names:
             call.rejection = control.blocked_reason
+        elif (getattr(call.target, "ends_turn_on_success", False)
+              and (jobs := current_jobs()) is not None and jobs.pending):
+            # A user reply starts a new turn. Never strand a worker or its result
+            # on the far side of that boundary. No question has been sent yet.
+            call.rejection = (
+                "Question not sent. It would end the current turn and discard outstanding jobs. "
+                "Collect with sub_agent(task='wait', wait_for='all') or cancel unneeded jobs. "
+                "Verify and record results, then ask the same question before proceeding."
+            )
         elif call.name == "web_search":
             call.allowed, call.rejection = self._search.reserve(call.arguments, search, self._budget)
         else:
@@ -777,11 +787,22 @@ class DefaultToolEngine:
         allow_hosted_image_approval = hosted_image_tool is not None
         can_parallelize = not turn_boundary or allow_hosted_image_approval
         search_batch = self._options.web_search_concurrency > 1 and all(call.name == "web_search" for call in unique)
+        # Only a homogeneous set of built-in reads can opt into the existing
+        # scheduler. Keep hooks, permissions, result order and per-call limits.
+        read_batch = (
+            2 <= len(unique) <= self._options.max_parallel_tools and batch_checks_enabled()
+            and all(type(call.target) is ReadTool and call.name == "read_file" and not call.routed
+                    and isinstance(call.arguments.get("path"), str)
+                    and not call.resolution_error and not _model_history_placeholder_argument(call.name, call.arguments)
+                    for call in unique)
+            and len({call.arguments["path"] for call in unique}) == len(unique)
+        )
         serial, parallel = [], []
         for call in unique:
             call.parallel = can_parallelize and not _model_history_placeholder_argument(call.name, call.arguments) and (
                 call.target is not None and (
-                    (call.name == "web_search" and search_batch) or getattr(call.target, "parallel_safe", False)
+                    read_batch or (call.name == "web_search" and search_batch)
+                    or getattr(call.target, "parallel_safe", False)
                 )
             )
             (parallel if call.parallel else serial).append(call)

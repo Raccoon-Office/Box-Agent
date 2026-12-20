@@ -261,6 +261,7 @@ from ..tools.base import (
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
+from ..tools.background_delegation import batch_checks_enabled
 from ..turn_policy import (
     text_is_short_non_task_reply,
     text_requests_plan_start,
@@ -1028,6 +1029,9 @@ async def _run_agent_loop_impl(
     # curl scraping dozens of times. Disabled (None) for the top-level agent to
     # preserve existing behavior.
     no_progress_steps = 0
+    single_tool_streak = 0
+    batching_suggested = False
+    batch_reminders = 0
     completion_checks = await CompletionChecks.create(
         tools,
         CompletionContext(tuple(messages), cancelled, session_log, turn_id, resume_scope=messages,
@@ -1062,6 +1066,7 @@ async def _run_agent_loop_impl(
     # after exhausting the retries do we surface a user-visible error.
     truncated_tool_call_retries = 0
     pending_output_boost: int | None = None
+    retry_without_thinking = False
     oversized_tool_argument_retries = 0
     provider_stale_retries = 0
     provider_stale_recoveries = 0
@@ -1236,6 +1241,7 @@ async def _run_agent_loop_impl(
     plan_start_emitted = False
     forced_plan_guidance_injected = False
     forced_plan_retry_injected = False
+    collection_reminder_sent = False
     plan_approval_approved = _plan_approval_is_approved(plan_approval)
     plan_approval_gate_completed = False
     plan_approval_request_id = "plan-" + hashlib.sha1(
@@ -2125,7 +2131,7 @@ async def _run_agent_loop_impl(
                 stream_kwargs = {
                     "messages": provider_request_messages,
                     "tools": tool_list,
-                    "thinking_enabled": thinking_enabled,
+                    "thinking_enabled": thinking_enabled and not retry_without_thinking,
                     "session_id": session_id,
                     "turn_id": turn_id,
                     "title": title,
@@ -2807,6 +2813,7 @@ async def _run_agent_loop_impl(
             yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
             return
 
+        retry_without_thinking = False
         # A truncated response or a batch with unusable IDs cannot be executed.
         # Keep any visible text and use the same bounded regeneration path.
         if response.finish_reason in ("length", "max_tokens") or invalid_tool_ids:
@@ -2948,6 +2955,16 @@ async def _run_agent_loop_impl(
                 boost = requested_max * (truncated_tool_call_retries + 1)
                 boost_cap = max(truncated_tool_call_boost_cap, requested_max)
                 boosted = min(boost, boost_cap)
+                retry_without_thinking = bool(
+                    call_kind == "subagent_step" and response.thinking and not stream_dropped
+                    and not invalid_tool_ids and not has_tool_attempt
+                )
+                if retry_without_thinking:
+                    yield MessageInjection(
+                        InjectionKind.TASK_CONTINUATION,
+                        "Your previous output limit was exhausted before any answer or action. "
+                        "Take one concrete tool action now or give a concise result using available evidence.",
+                    ).apply(messages)
                 if not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
                     if accepts_request_output_tokens(llm, allow_kwargs=False):
                         pending_output_boost = boosted
@@ -3104,6 +3121,8 @@ async def _run_agent_loop_impl(
 
         # ── No tool calls → done (or continue if injected) ──
         if not response.tool_calls:
+            pending = getattr(tools.get("sub_agent"), "has_uncollected_jobs", None)
+            reminder = None
             if (
                 force_plan_for_turn
                 and not step_budget_exhausted
@@ -3111,12 +3130,22 @@ async def _run_agent_loop_impl(
                 and not forced_plan_retry_injected
             ):
                 forced_plan_retry_injected = True
-                yield MessageInjection(
+                reminder = MessageInjection(
                     InjectionKind.PLAN, _FORCED_PLAN_RETRY_GUIDANCE + (
                         " Invoke plan_write through call_tool using its delivered tool_ref."
                         if getattr(tool_exposure_manager, "stable_prefix", False) else ""
                     ),
-                ).apply(messages)
+                )
+            elif (not step_budget_exhausted and not collection_reminder_sent
+                  and callable(pending) and pending() is True):
+                collection_reminder_sent = True
+                reminder = MessageInjection(
+                    InjectionKind.BUDGET,
+                    "Background results are outstanding. Before finishing, use sub_agent(task='wait', "
+                    "wait_for='any') to collect and verify results, or cancel unneeded jobs.",
+                )
+            if reminder is not None:
+                yield reminder.apply(messages)
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 if hook_mgr.hooks:
@@ -3455,6 +3484,33 @@ async def _run_agent_loop_impl(
                 final_content=_PLAN_APPROVAL_DONE_CONTENT,
             )
             return
+
+        # Ordinary turns get one hint. Opted-in runs get at most two reminders. Never
+        # reorder a batch, infer command safety, or replay a side effect.
+        if not batching_suggested or (batch_reminders < 2 and batch_checks_enabled()):
+            single = len(execution_tool_calls) == 1 and execution_tool_calls[0].function.name in {
+                "read_file", "search_files", "search_content", "web_search", "bash", "execute_code",
+            }
+            single_tool_streak = single_tool_streak + 1 if single else 0
+            if batching_suggested and single_tool_streak >= 12 and not completed_turn_ending_tool:
+                batch_reminders += 1
+                single_tool_streak = 0
+                yield MessageInjection(
+                    InjectionKind.TOOL_FEEDBACK,
+                    "Group independent checks now. Issue separate bounded read_file calls together in one "
+                    "response. For repeated measurements use one permitted read-only script over all inputs "
+                    "and return only exceptions and totals. Keep dependent operations and writes separate. "
+                    "Never bypass tool or permission requirements.",
+                ).apply(messages)
+            elif not batching_suggested and single_tool_streak >= 5 and not completed_turn_ending_tool:
+                batching_suggested = True
+                yield MessageInjection(
+                    InjectionKind.TOOL_FEEDBACK,
+                    "For independent reads, searches and checks, issue multiple tool calls in one response. "
+                    "Use bounded ranges and reuse verified outputs. Keep dependent actions and writes ordered. "
+                    "Respect argument maxLength. Split long code at safe boundaries before sending it. "
+                    "On errors correct the cause before retrying. Never repeat uncertain writes.",
+                ).apply(messages)
 
         if tool_summary.search_guidance:
             yield MessageInjection(
