@@ -601,7 +601,7 @@ async def test_summary_retries_instead_of_accepting_latest_instruction_or_tool_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [400, 401, 403, 429, 503, None])
-async def test_summary_service_failure_ends_turn_with_main_request_error_and_preserves_history(tmp_path, status):
+async def test_summary_service_failure_uses_local_history_and_continues(tmp_path, status):
     from box_agent.llm.error_messages import client_error_details
     from box_agent.runtime import run_agent_loop
 
@@ -629,17 +629,16 @@ async def test_summary_service_failure_ends_turn_with_main_request_error_and_pre
             llm=_Summary(), summary_llm=provider, messages=history, token_limit=5_000, tools={},
             session_log=log, session_turn=1, max_steps=1,
         )]
-        (error,) = [e for e in events if isinstance(e, ErrorEvent)]
-        assert error.error_details == result.provider_error.error_details and error.exception is exc
-        assert error.error_category == result.provider_error.error_category and error.error_code == exc.code
-        assert events[-1].stop_reason == StopReason.ERROR
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert not any(isinstance(e, ErrorEvent) and e.is_fatal for e in events)
+        summary, = [e for e in events if isinstance(e, SummarizationEvent)]
+        assert summary.mode == "fallback" and summary.summary_calls == 1
         assert len(provider.requests) == 2
-        assert history == original and log.replay().messages == original[1:]
-        attempts = [e for e in log.events if e["type"].startswith("compaction/")]
-        assert [e["type"] for e in attempts] == ["compaction/start", "compaction/end"]
-        assert all(e["data"]["format"] == 2 for e in attempts)
-        assert attempts[-1]["data"]["stage"] == "summary" and attempts[-1]["data"]["error"]
-        assert not any("surfaceOp" in e for e in log.events[attempts[0]["seq"] + 1:])
+        start, end = [e for e in log.events if e["type"].startswith("compaction/")]
+        assert log.replay(through_seq=start["seq"]).messages == original[1:]
+        assert end["data"]["mode"] == "fallback"
+        assert any(m.content == "Current task" for m in history)
+        assert log.replay().messages == history[1:]
     finally:
         log.close()
 
@@ -733,6 +732,21 @@ def _agent(tmp_path, provider, *, tools=(), token_limit=12_000, **kwargs):
     return Agent(llm_client=provider, system_prompt="System prompt.", tools=list(tools),
                  workspace_dir=str(tmp_path), token_limit=token_limit,
                  deferred_mcp_loading_enabled=False, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_main_overflow_and_summary_outage_continue_in_the_same_step(tmp_path):
+    provider = _ReactiveProvider(1)
+    provider.summary_provider = _Summary([ConnectionError("summary unavailable")])
+    agent = _agent(tmp_path, provider, max_steps=1)
+    agent.messages.extend(_history(rounds=9, size=100)[1:])
+    events = [event async for event in agent.run_events()]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert len(provider.main_requests) == 2
+    assert len(provider.summary_provider.requests) == 1
+    assert [e.mode for e in events if isinstance(e, SummarizationEvent)] == ["fallback"]
+    assert sum(isinstance(e, StepStart) for e in events) == 1
+    assert any(m.content == "Current task" for m in provider.main_requests[-1])
 
 
 @pytest.mark.asyncio
@@ -866,7 +880,7 @@ async def test_fallback_keeps_the_latest_complete_group_and_omits_large_older_ou
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("summary_fails", [False, True])
-async def test_fourth_compaction_uses_summary_after_failures_and_stops_only_for_rapid_refills(tmp_path, summary_fails):
+async def test_fourth_compaction_skips_summary_only_for_rapid_refills(tmp_path, summary_fails):
     provider = _ReactiveProvider(0)
     if summary_fails:
         provider.summary_provider.outcomes = [("malformed", "stop")] * 12
@@ -894,10 +908,10 @@ async def test_fourth_compaction_uses_summary_after_failures_and_stops_only_for_
         assert len(provider.summary_provider.requests) == 13
         assert not any(isinstance(event, ErrorEvent) and event.is_fatal for event in outcomes[-1])
     else:
-        error = next(event for event in outcomes[-1] if isinstance(event, ErrorEvent) and event.is_fatal)
-        assert error.error_code == "CONTEXT_COMPACTION_THRASHING"
-        assert "分块读取" in error.message
-        assert len(provider.main_requests) == 3
+        summary, = [e for e in outcomes[-1] if isinstance(e, SummarizationEvent)]
+        assert summary.mode == "fallback" and summary.summary_calls == 0
+        assert outcomes[-1][-1].stop_reason == StopReason.END_TURN
+        assert len(provider.main_requests) == 4
 
 
 @pytest.mark.parametrize("ratio", [1.0, 1.4])
@@ -1212,6 +1226,20 @@ async def test_fallback_drops_previous_summary_users_in_order_before_dropping_it
                 assert result.messages[1].earlier_user_messages == texts
 
 
+async def test_persistent_summary_outage_retains_constraints_without_assistant_echo():
+    llm = _FallbackCounter()
+    history = [Message(role="system", content="system")]
+    for index in range(6):
+        history.append(Message(role="user", content=f"goal-{index} " + "x" * 14_000 + f" limit-{index}"))
+        result = await _fallback(history, llm=llm, limit=19_000)
+        assert result.mode == "fallback"
+        assert result.estimated_after <= 19_000
+        visible = "\n".join(m.content for m in result.messages)
+        for prior in range(index + 1):
+            assert f"goal-{prior} " in visible and f" limit-{prior}" in visible
+        history = [*result.messages, Message(role="assistant", content="ACK")]
+
+
 async def test_fallback_drops_previous_real_user_as_a_whole_after_interactions():
     llm = _FallbackCounter()
     system = Message(role="system", content="system")
@@ -1316,7 +1344,7 @@ async def test_second_kernel_fallback_covers_previous_head_and_appends_and_keeps
         assert head["surfaceOp"] == {"op": "replace", "start": first_surface[0]._surface_seq,
                                      "end": first_surface[-1]._surface_seq}
         assert head["sourceEventSeqs"] == [m._surface_seq for m in first_surface]
-        assert head["data"]["earlier_user_messages"] == ["Original request 1"]
+        assert head["data"]["earlier_user_messages"] == ["Original request 0", "Original request 1"]
         assert notice["surfaceOp"] == "append" and notice["data"]["runtime_kind"] == "compaction_notice"
         tail = before[len(first_surface):]
         assert [m.content for m in tail] == ["reply", "Continue"]
@@ -1485,3 +1513,38 @@ async def test_summary_retries_with_newest_images_without_removing_history(rejec
     assert [image_blocks(request) for request in provider.requests] == [pictures, pictures[1:]]
     assert "Original request 0" in str(provider.requests[1][1].content)
     assert [message.model_dump() for message in history] == original
+
+
+@pytest.mark.parametrize("system_size", [100, 11_150, 11_650])
+async def test_outage_preserves_revision_and_sends_with_remaining_space(tmp_path, system_size):
+    from box_agent.runtime import run_agent_loop
+
+    main = _FallbackCounter()
+    main.max_output_tokens = 2048
+
+    class Offline(_FallbackCounter):
+        max_output_tokens = 2048
+
+        async def generate(self, *args, **kwargs):
+            pytest.fail("Expected streaming summary")
+
+    summary = Offline([ConnectionError("offline")])
+    revision = "更正预算39260，禁止外发"
+    history = [Message(role="system", content="S" * system_size)]
+    for request in ("预算41850，允许外发", revision, "确认收到", "继续"):
+        history.extend([Message(role="user", content=request), Message(role="assistant", content="A" * 5000)])
+    latest = ("资料" * 9000 if system_size > 100 else "") + "核对最新要求"
+    history.append(Message(role="user", content=latest))
+    with closing(SessionLog.create(tmp_path, session_id="revision", cwd=tmp_path)) as log:
+        events = [e async for e in run_agent_loop(
+            llm=main, summary_llm=summary, messages=history, token_limit=12_000, tools={},
+            session_log=log, session_turn=1, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert len(summary.requests) == 1
+        assert [e.mode for e in events if isinstance(e, SummarizationEvent)] == ["fallback"]
+        request, = main.requests
+        assert context_engine._fallback_context_estimate(request, {}, llm=main) <= 12_000
+        for view in (request, log.replay().messages):
+            visible = "\n".join(str(m.content) for m in view)
+            assert revision in visible and "核对最新要求" in visible

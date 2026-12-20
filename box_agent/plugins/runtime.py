@@ -103,12 +103,13 @@ class PluginRuntime:
     def __init__(self, *, plugins: Iterable[PluginDescriptor] = (),
                  bindings: Iterable[CapabilityBinding] = (),
                  include_bundled_plugins: bool = True) -> None:
-        from .catalog import bundled_plugin_descriptors
+        from .catalog import bundled_plugin_bindings, bundled_plugin_descriptors
 
         bundled = bundled_plugin_descriptors() if include_bundled_plugins else ()
+        bundled_bindings = bundled_plugin_bindings() if include_bundled_plugins else ()
         descriptors = builtin_plugin_descriptors() + bundled + tuple(plugins)
         self.host = PluginHost(descriptors, schema=CapabilitySchema(
-            SESSION_CAPABILITY_SCHEMA.bindings + tuple(bindings),
+            SESSION_CAPABILITY_SCHEMA.bindings + bundled_bindings + tuple(bindings),
         ))
         self._sessions: dict[str, PluginSession] = {}
         self._opening_keys: set[str] = set()

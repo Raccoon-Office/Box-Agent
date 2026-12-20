@@ -174,8 +174,19 @@ async def test_native_same_name_writes_have_distinct_connected_versions(tmp_path
         for content in ['a', 'b', 'c']
     ])
     receipts = [changes(result)[0] for result in results]
-    assert {r['after_sha256'] for r in receipts} == {digest(s) for s in [b'a', b'b', b'c']}
-    assert sorted(str(r['before_sha256']) for r in receipts) == sorted([str(None), digest(b'a'), digest(b'b')])
+    afters = [r['after_sha256'] for r in receipts]
+    assert sorted(afters) == sorted(digest(s) for s in [b'a', b'b', b'c'])
+    # The destination lock serializes the writes but does not promise FIFO, so
+    # check the receipts form one chain in whatever order the writes committed:
+    # starting from "no file", each before is the previous write's after.
+    by_before = {r['before_sha256']: r['after_sha256'] for r in receipts}
+    assert len(by_before) == 3, receipts
+    chain, version = [], None
+    while version in by_before:
+        version = by_before[version]
+        chain.append(version)
+    assert sorted(chain) == sorted(afters), receipts
+    assert digest((tmp_path / 'same.txt').read_bytes()) == chain[-1]
 
 
 @pytest.mark.asyncio

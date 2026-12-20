@@ -36,6 +36,7 @@ from ..events import (
 from ..llm.model_routing import resolve_model_client
 from ..llm.capabilities import bound_context_token_limit
 from ..context_resources import CONTEXT_RESOURCE_RAW_KEY
+from ..prompt_capabilities import render_apply_patch_guidance
 from ..schema import Message
 from ..skill_dependencies import SkillDependencyError
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
@@ -124,6 +125,7 @@ class _WriteScopedTool(Tool):
 
     def __init__(self, tool: Tool, workspace_dir: str | None, scopes: tuple[str, ...]):
         self._tool = tool
+        self.uses_invocation_context = tool.name == "apply_patch"
         tool_root = getattr(tool, "relative_root_dir", None) or getattr(
             tool, "workspace_dir", None
         )
@@ -154,6 +156,19 @@ class _WriteScopedTool(Tool):
         return self._tool.parameters
 
     async def execute(self, **kwargs: Any) -> ToolResult:
+        return await self._invoke_validated(kwargs, context=None)
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        kwargs = arguments
+        if self.name == "apply_patch":
+            return await self._tool.invoke(
+                kwargs, context=FileWriteInvocationContext(
+                    validate_write_target=self._write_scope_error,
+                    interruption_receipt=context.interruption_receipt if context else None,
+                ),
+            )
         if self.name == "publish_artifact":
             context = (FileWriteInvocationContext(validate_write_target=self._write_scope_error)
                        if kwargs.get("action") in {"begin", "commit", "abort"} else None)
@@ -563,7 +578,7 @@ class SubAgentTool(EventEmittingTool):
                     "type": "array",
                     "description": (
                         "Exact session-cwd-relative output paths/directories for write_file, "
-                        "edit_file, and append_file; required for these tools. Parallel children "
+                        "edit_file, apply_patch, and append_file; required for these tools. Parallel children "
                         "need disjoint scopes. These tools are added when required_tools is "
                         "omitted; parent permissions still apply."
                     ),
@@ -652,6 +667,9 @@ class SubAgentTool(EventEmittingTool):
                 "safety, workspace, permission, and output boundaries.\n\n"
                 f"{parent_prompt}"
             )
+
+        if guidance := render_apply_patch_guidance(bundle.resolved_tool_names):
+            system_parts.append(guidance)
 
         user_content = f"## Delegated task\n{spec.task}"
         if checkpoint_context:
@@ -900,7 +918,7 @@ class SubAgentTool(EventEmittingTool):
             return tools
         scoped: dict[str, Tool] = {}
         for name, tool in tools.items():
-            if name in PATH_SCOPED_WRITE_TOOLS or name == "publish_artifact":
+            if (scopes and name in PATH_SCOPED_WRITE_TOOLS) or name == "publish_artifact":
                 scoped[name] = _WriteScopedTool(tool, self._workspace_dir, scopes or ())
             else:
                 scoped[name] = tool
@@ -1686,7 +1704,10 @@ class SubAgentTool(EventEmittingTool):
             _parallel_window.on_wrapup = lambda: self._put_sub_event(
                 queue, parent_tool_call_id=parent_tool_call_id, task_preview=task_preview,
                 sub_agent_id=sub_agent_id, title=sub_title,
-                event=ProgressEvent(step=0, content="Sub-agent is wrapping up and preserving completed work."),
+                event=ProgressEvent(
+                    step=0, content="Sub-agent is wrapping up and preserving completed work.",
+                    activity={"code": "subAgentWrappingUp"},
+                ),
             )
 
         skill_loader = self._resolve_skill_loader()

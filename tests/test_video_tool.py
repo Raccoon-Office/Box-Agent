@@ -346,7 +346,9 @@ async def test_read_video_emits_progress_and_honors_cancellation_before_io(tmp_p
     queue = asyncio.Queue()
     await tool.invoke({"path": "clip.mp4", "instruction": "Read"},
                       context=ToolInvocationContext(event_queue=queue, parent_tool_call_id="video"))
-    assert queue.qsize() >= 3
+    assert [queue.get_nowait().activity["code"] for _ in range(3)] == [
+        "videoMetadata", "videoFrames", "videoAnalysis",
+    ]
     with bind_tool_cancellation(lambda: True):
         # Use the real process runner; it must reject before spawning anything.
         with pytest.raises(Exception, match="TOOL_EXECUTION_CANCELLED"):

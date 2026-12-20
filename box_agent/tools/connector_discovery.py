@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from html import escape
 from typing import Any
+from uuid import uuid4
+
+from .base import Tool, ToolResult
+from .skill_loader import SkillLoader, connector_skill_selector
 
 
 VERSION = 1
 RESULT_BUDGET = 2400
+MARKET_SEARCH_TIMEOUT = 3.0
 PROMPT = (
     "Host <connector-status> is for connector tasks/status questions. Latest replaces older; "
     "unavailable invalidates. Status is not selection or access; use fresh tool results. "
@@ -22,6 +28,33 @@ PROMPT = (
     "Use tool_search(connector=<exact ID>) alone for unready connectors. "
     "The setup receipt pauses the task for the user's choice. "
     "Only users may connect, authorize or select; no setup via other tools."
+)
+RECOMMENDATION_PROMPT = (
+    "Respect the user's intended data source (e.g., a built-in knowledge base, configured database, "
+    "or user-provided file). Do not suggest switching to a different source just because the original "
+    "is unavailable or returns no results. "
+    "Use the latest host <connector-status>. For missing connectors, setup, recovery or missed cards, "
+    "read recommend-connectors with get_skill if available, even if the short Skill catalog omits it. "
+    "Discover search_connectors and suggest_connectors with tool_search(tool_names=...) and invoke "
+    "them via call_tool. Search by service or capability. If no candidates are returned, retry once "
+    "with alternate terms, preserving any requested source. Use a ready match directly. For setup, submit one card "
+    "with the latest search_id and up to three exact candidate IDs for the same step. For an "
+    "uninstalled cloud connector (action=connect), the client downloads it after the user's choice. "
+    "Use another source only if it meets the user's requirements. "
+    "Recommend connectors when requested or when the task needs an external service. "
+    "Mere mentions, comparisons, or questions about capabilities or connectors do not warrant a recommendation. "
+    "Respect the user's chosen tools or Skills. Prefer built-in tools when sufficient "
+    "(e.g., drafting PPTs or documents). "
+    "Unless the user chooses another route, search SEKO Canvas first for video or storyboard generation, "
+    "even if disconnected or unauthorized. For connect or reauthorize, call suggest_connectors "
+    "to show the card. A text reply alone is insufficient. "
+    "Offer alternatives only if SEKO cannot fulfill the request. Load HyperFrames only on the chosen local route. "
+    "After a skip or timeout, do not repeat that card in the automatic continuation. "
+    "Only after an explicit skip with no selection, suggest fewer connectors in this chat, especially for the same task. "
+    "A timeout leaves recommendation preferences unchanged. "
+    "A new task may still need an external service. Honor requests to pause or resume suggestions. "
+    "If the user later asks to see a missed card again, search afresh and submit a new card; "
+    "do not reuse an old search_id or treat the earlier skip as a permanent refusal."
 )
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TRANSITIONAL = {"configuring", "authorizing", "connecting", "cancelling", "disconnecting"}
@@ -128,14 +161,22 @@ def _terms(text: str) -> set[str]:
 class ConnectorDiscovery:
     """Per-session catalog and receipts, refreshed only from trusted host metadata."""
 
-    def __init__(self, selected: Callable[[], set[str]], *, host_supported: bool = True):
+    def __init__(self, selected: Callable[[], set[str]], *, host_supported: bool = True,
+                 recommendation_supported: bool = False,
+                 market_search: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None):
         self._selected = selected
         self.host_supported = host_supported
+        self.recommendation_supported = recommendation_supported
+        self.market_search = market_search
+        self.recommendation_search: tuple[str, dict[str, dict[str, Any]]] | None = None
+        self.search_generation = 0
+        self.recommendation_submitted = False
         self.available = False
         self.state_revision = 0
         self.catalog_revision = ""
         self.entries: dict[str, dict[str, Any]] = {}
         self.skipped_connector_id: str | None = None
+        self.skipped_connector_ids: frozenset[str] = frozenset()
         self.ready_only = False
         self._snapshot: dict[str, Any] | None = None
         self._visible: set[str] = set()
@@ -143,8 +184,14 @@ class ConnectorDiscovery:
         self._result_calls: dict[str, set[str]] = {}
 
     def update(self, value: Any, *, skipped_connector_id: str | None = None,
-               ready_only: bool = False) -> None:
+               skipped_connector_ids: frozenset[str] = frozenset(), ready_only: bool = False) -> None:
+        self.search_generation += 1
+        self.recommendation_search = None
+        self.recommendation_submitted = False
         self.skipped_connector_id = skipped_connector_id
+        self.skipped_connector_ids = skipped_connector_ids | (
+            frozenset({skipped_connector_id}) if skipped_connector_id else frozenset()
+        )
         self.ready_only = ready_only
         if value is None or not self.host_supported:
             self.available = False
@@ -165,29 +212,45 @@ class ConnectorDiscovery:
         self.catalog_revision = snapshot["catalog_revision"]
         self.entries = {entry["id"]: entry for entry in snapshot["entries"]}
 
-    def prompt_statuses(self) -> tuple[tuple[str, str, str], ...]:
-        """Expose the chat picker's connectors and SEKO from this turn's host snapshot."""
+    def prompt_statuses(self, live_ids: Callable[[], frozenset[str]]) -> tuple[tuple[str, str, str], ...]:
+        """Render one effective state per visible connector, with a short purpose only when usable."""
         if not self.available:
             return ()
         selected = self._selected()
+        live_mcp_ids = None
         rows = []
         for entry in self.entries.values():
             connector_id = entry["id"]
-            if connector_id != "seko" and not entry["configured"] and connector_id not in selected:
+            if connector_id in self.skipped_connector_ids:
+                continue
+            legacy_seko = connector_id == "seko" and not self.recommendation_supported
+            if not legacy_seko and not entry["configured"] and connector_id not in selected:
                 continue
             name = escape(" ".join(entry["name"].splitlines()), quote=False)
-            rows.append((connector_id, name, entry["status"]))
+            if live_mcp_ids is None and entry["kind"] == "mcp" and self.permitted(connector_id):
+                live_mcp_ids = live_ids()
+            action = self.action(entry, live_mcp_ids or frozenset())
+            state = {
+                None: "connected", "connect": "disconnected", "enable": "disabled",
+                "reauthorize": "unauthorized", "select": "not-selected", "retry": "error",
+                "recheck": "unknown", "wait": entry["status"],
+            }[action]
+            if action is None:
+                purpose = " ".join(entry["description"].split())[:60].rstrip()
+                if purpose:
+                    state += " — " + escape(purpose, quote=False)
+            rows.append((connector_id, name, state))
         return tuple(rows)
 
     def permitted(self, connector_id: str) -> bool:
         entry = self.entries.get(connector_id)
-        return bool(self.available and entry and connector_id != self.skipped_connector_id
+        return bool(self.available and entry and connector_id not in self.skipped_connector_ids
                     and connector_id in self._selected()
                     and entry["configured"] and entry["enabled"] and entry["execution_ready"]
                     and entry["status"] == "connected")
 
-    def action(self, entry: dict[str, Any], live_mcp_ids: frozenset[str]) -> str | None:
-        if (not self.available or entry["status"] == "unknown"
+    def action(self, entry: dict[str, Any], live_mcp_ids: frozenset[str], *, fresh: bool = False) -> str | None:
+        if ((not self.available and not fresh) or entry["status"] == "unknown"
                 or entry.get("reason_code", "").upper().startswith("UNSUPPORTED")):
             return "recheck"
         if entry["status"] in _TRANSITIONAL:
@@ -202,6 +265,13 @@ class ConnectorDiscovery:
             return "retry"
         if entry["id"] not in self._selected():
             return "select"
+        if fresh and entry["kind"] == "cli":
+            # A market result can outlive initialization or a package change. Only
+            # the host's turn snapshot can grant access to the listed methods.
+            current = self.entries.get(entry["id"])
+            if (not self.permitted(entry["id"]) or not current or current["kind"] != "cli"
+                    or not set(entry["skills"]).issubset(current["skills"])):
+                return "recheck"
         if entry["kind"] == "mcp" and entry["id"] not in live_mcp_ids:
             return "retry"
         return None
@@ -213,11 +283,13 @@ class ConnectorDiscovery:
         matches = [entry for entry in self.entries.values() if reference and reference in _normalize(entry["name"])]
         return matches[0] if len(matches) == 1 else None
 
-    def search(self, queries: list[str], live_mcp_ids: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+    def search(
+        self, queries: list[str], live_mcp_ids: frozenset[str] = frozenset(), *, limit: int = 3,
+    ) -> list[dict[str, Any]]:
         terms = set().union(*(_terms(query) for query in queries[:12])) if queries else set()
         ranked = []
         for entry in self.entries.values():
-            if entry["id"] == self.skipped_connector_id or (
+            if entry["id"] in self.skipped_connector_ids or (
                 self.ready_only and self.action(entry, live_mcp_ids) is not None
             ):
                 continue
@@ -226,7 +298,53 @@ class ConnectorDiscovery:
             score = sum(weight * len(terms & _terms(text)) for text, weight in fields)
             if score:
                 ranked.append((score, entry["id"], entry))
-        return [entry for _, _, entry in sorted(ranked, key=lambda item: (-item[0], item[1]))[:3]]
+        return [entry for _, _, entry in sorted(ranked, key=lambda item: (-item[0], item[1]))[:limit]]
+
+    async def recommendation_matches(
+        self, queries: list[str], live_ids: frozenset[str],
+    ) -> list[dict[str, Any]] | None:
+        local = self.search(queries, live_ids, limit=len(self.entries)) if self.available else []
+        fallback = local[:10] if self.available else None
+        if self.market_search is None:
+            return fallback
+        request = asyncio.ensure_future(self.market_search(queries))
+        try:
+            done, _ = await asyncio.wait({request}, timeout=MARKET_SEARCH_TIMEOUT)
+            if not done:
+                return fallback
+            response = request.result()
+            snapshot = parse_snapshot(response["snapshot"])
+            excluded = response.get("excluded_ids", [])
+            if (not snapshot["available"] or len(snapshot["entries"]) > 30 or not isinstance(excluded, list)
+                    or len(excluded) > 256 or any(not isinstance(i, str) or not _ID.fullmatch(i) for i in excluded)):
+                return fallback
+        except Exception:
+            return fallback
+        finally:
+            if not request.done():
+                # The reverse RPC may need to notify the desktop after our deadline.
+                request.cancel()
+                request.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        blocked = set(self.skipped_connector_ids).union(excluded)
+        if self.ready_only:
+            blocked.update(e["id"] for e in snapshot["entries"] if self.action(e, live_ids, fresh=True) is not None)
+        remote = {e["id"]: e for e in snapshot["entries"] if e["id"] not in blocked}
+        local = [e for e in local if e["id"] not in blocked]
+        if not remote:
+            return local[:10]
+        terms = {_normalize(q.strip()) for q in queries}
+        configured = {e["id"]: remote.get(e["id"], e) for e in local if e["configured"]}
+        merged = {**configured, **remote}
+
+        def exact(e: dict[str, Any]) -> bool:
+            return _normalize(e["id"]) in terms or _normalize(e["name"]) in terms
+
+        # Reserve space for configured matches even if the market fills its result page.
+        exact_ids = [i for i, e in merged.items() if exact(e)]
+        reserved = list(dict.fromkeys([*exact_ids, *configured]))[:10]
+        chosen = set((reserved + [i for i in remote if i not in reserved])[:10])
+        order = dict.fromkeys([*exact_ids, *remote, *configured])
+        return [merged[i] for i in order if i in chosen]
 
     def _description(self, entry: dict[str, Any]) -> dict[str, Any]:
         description = {"id": entry["id"], "name": entry["name"], "kind": entry["kind"],
@@ -241,7 +359,7 @@ class ConnectorDiscovery:
         if not self.host_supported:
             return None
         resolved = self.resolve(connector) if connector else None
-        skipped = resolved is not None and resolved["id"] == self.skipped_connector_id
+        skipped = resolved is not None and resolved["id"] in self.skipped_connector_ids
         if skipped or (
             self.ready_only and connector
             and (resolved is None or self.action(resolved, live_mcp_ids) is not None)
@@ -326,3 +444,153 @@ class ConnectorDiscovery:
                 visible.update(self._descriptions(message.content)
                                & self._result_calls.get(message.tool_call_id, set()))
         self._visible = visible
+
+
+class SearchConnectorsTool(Tool):
+    name = "search_connectors"
+    description = (
+        "Search the desktop connector directory by capability or exact platform name. "
+        "Use this read-only directory first for a requested service or external system's data "
+        "or actions when no matching connector is ready. Preserve the requested source. "
+        "Also use to connect, enable, reauthorize, "
+        "retry, or select a known connector. Includes previously configured or authorized "
+        "connectors; current status and action determine what is needed. Returns up to ten "
+        "candidate IDs and actions. This read-only search does not show a card or change connections. "
+        "If action is null, use the ready capability directly. Otherwise pass the latest search_id "
+        "and exact IDs to suggest_connectors."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "queries": {"type": "array", "minItems": 1, "maxItems": 3,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        },
+        "required": ["queries"],
+        "additionalProperties": False,
+    }
+
+    def __init__(self, discovery: ConnectorDiscovery, live_ids: Callable[[], frozenset[str]],
+                 skill_loader: SkillLoader | None = None):
+        self.discovery = discovery
+        self.live_ids = live_ids
+        self.skill_loader = skill_loader
+
+    def _cli_skills(self, entry: dict[str, Any]) -> list[str]:
+        owner = entry["id"]
+        names = entry["skills"][:3]
+        if self.skill_loader is None:
+            return [connector_skill_selector(owner, name) for name in names]
+        # Look up the actual selector, including a suffix if a personal Skill
+        # already occupies the qualified name. Never fall back to a bare name.
+        selectors = {
+            skill.declared_skill.name: skill.name
+            for skill in self.skill_loader.loaded_skills.values()
+            if skill.source == "connector" and skill.owner_id == owner and skill.declared_skill is not None
+        }
+        return [selectors[name] for name in names if name in selectors]
+
+    async def execute(self, queries: list[str]) -> ToolResult:
+        discovery = self.discovery
+        discovery.search_generation += 1
+        generation = discovery.search_generation
+        discovery.recommendation_search = None
+        if not discovery.available and discovery.market_search is None:
+            return ToolResult(success=False, error="The desktop connector directory is unavailable.")
+        if not isinstance(queries, list) or not 1 <= len(queries) <= 3 or any(
+            not isinstance(q, str) or not q.strip() or len(q) > 128 for q in queries
+        ):
+            return ToolResult(success=False, error="Supply one to three short connector queries.")
+        live_ids = self.live_ids()
+        matches = await discovery.recommendation_matches(queries, live_ids)
+        if generation != discovery.search_generation:
+            return ToolResult(success=False, error="A newer connector search or turn superseded this request.")
+        if matches is None:
+            return ToolResult(success=False, error="The desktop connector directory is unavailable.")
+        candidates = []
+        for entry in matches:
+            action = discovery.action(entry, live_ids, fresh=True)
+            candidate = {
+                **discovery._description(entry),
+                "status": "ready" if action is None else entry["status"],
+                "action": action,
+            }
+            if action is None and entry["kind"] == "cli" and entry["skills"]:
+                candidate["skills"] = self._cli_skills(entry)
+            candidates.append(candidate)
+        search_id = uuid4().hex
+        discovery.recommendation_search = (search_id, {entry["id"]: entry for entry in matches})
+        return ToolResult(success=True, content=_json({
+            "search_id": search_id,
+            "connector_candidates": candidates,
+        }))
+
+
+class SuggestConnectorsTool(Tool):
+    name = "suggest_connectors"
+    description = (
+        "Show one desktop card to connect, enable, reauthorize, retry, or select connectors, "
+        "including previously authorized ones. "
+        "Use for one named connector or up to three alternatives for the same task step. "
+        "Pass the latest search_connectors search_id and exact candidate IDs in connector_ids; "
+        "combine all candidates in one call. The user can connect or select one or more of them. "
+        "The desktop handles the required action based on current state after user interaction. "
+        "Follow the returned action; do not infer reauthorization from permission denial, network "
+        "errors, or missing tools alone. This tool does not connect or authorize anything itself. "
+        "Submit at most one successful card per turn; do not call in parallel or batch with actions "
+        "that depend on the user's choice. Success submits structured card data and ends this turn; "
+        "it does not confirm connection or authorization. The desktop handles the card and countdown; "
+        "do not wait or poll. In the automatic continuation after a skip, timeout, or cancellation, "
+        "do not repeat candidates in text or submit the same card again. If the user later asks to "
+        "show a missed card again, run search_connectors afresh and use its new search_id and IDs; "
+        "use already-ready capabilities directly."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "search_id": {"type": "string"},
+            "connector_ids": {"type": "array", "minItems": 1, "maxItems": 3,
+                              "uniqueItems": True, "items": {"type": "string"}},
+        },
+        "required": ["search_id", "connector_ids"],
+        "additionalProperties": False,
+    }
+    may_require_user_input = True
+
+    def __init__(self, discovery: ConnectorDiscovery, live_ids: Callable[[], frozenset[str]]):
+        self.discovery = discovery
+        self.live_ids = live_ids
+
+    def ends_turn_after_success(self, result: ToolResult) -> bool:
+        receipt = result.raw_output
+        return isinstance(receipt, dict) and receipt.get("wait_for_user") is True
+
+    async def execute(self, search_id: str, connector_ids: list[str]) -> ToolResult:
+        discovery = self.discovery
+        search = discovery.recommendation_search
+        if (not discovery.available and search is None) or discovery.recommendation_submitted:
+            return ToolResult(success=False, error="A new connector card is unavailable in this turn.")
+        if (
+            search is None or search_id != search[0]
+            or not isinstance(connector_ids, list) or not 1 <= len(connector_ids) <= 3
+            or any(not isinstance(cid, str) or cid not in search[1] for cid in connector_ids)
+            or len(set(connector_ids)) != len(connector_ids)
+        ):
+            return ToolResult(success=False, error="Use exact IDs from the latest connector search in this turn.")
+        live_ids = self.live_ids()
+        choices = []
+        for cid in connector_ids:
+            action = discovery.action(search[1][cid], live_ids, fresh=True)
+            if action is None:
+                return ToolResult(success=False, error=f"{cid} is ready. Use tool_search for its business tools.")
+            choices.append({"connector_id": cid, "action": action})
+        discovery.recommendation_submitted = True
+        receipt = {
+            "type": "connector_action_required",
+            "version": VERSION,
+            **choices[0],
+            "state_revision": discovery.state_revision,
+            "wait_for_user": True,
+        }
+        if len(choices) > 1:
+            receipt["candidates"] = choices
+        return ToolResult(success=True, content="Waiting for the user's connector choice.", raw_output=receipt)

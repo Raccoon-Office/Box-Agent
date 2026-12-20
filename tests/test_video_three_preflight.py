@@ -51,7 +51,11 @@ def run(root, output, *, action='render', success=True):
     assert (result.returncode == 0) is success, result.stdout + result.stderr
     assert (out / 'video.mp4').exists() == (success and action == 'render')
     assert (out / 'review.json').is_file(), result.stdout + result.stderr
-    return json.loads((out / 'review.json').read_text(encoding='utf-8'))
+    report = json.loads((out / 'review.json').read_text(encoding='utf-8'))
+    assert json.loads(next(line.split(' ', 1)[1] for line in result.stdout.splitlines()
+                           if line.startswith('verification '))) == report['verification']
+    assert 'visual_motion' in report['verification']['needs_review']
+    return report
 
 
 def test_hidden_interval_between_preview_samples_stops_before_mixing(tmp_path):
@@ -59,7 +63,10 @@ def test_hidden_interval_between_preview_samples_stops_before_mixing(tmp_path):
     project(tmp_path, seek='marker.visible = frame < 4 || frame > 5;', audio=[{'file': 'missing.wav'}])
     preview = run(tmp_path, 'look', action='preview')
     assert preview['mode'] == 'preview' and not {4, 5}.intersection(preview['sampleFrames'])
+    assert preview['verification']['passed'] == ['preview_samples']
     report = run(tmp_path, 'broken', success=False)
+    assert report['verification']['failed'] == ['scene_preflight']
+    assert not report['verification']['passed']
     assert report['mode'] == 'preflight' and report['status'] == 'repair'
     assert report['stateFramesChecked'] == 24
     assert report['findings'] == [{'level': 'error', 'reason': 'hidden: marker', 'spans': [[4, 5]]}]
@@ -100,6 +107,9 @@ def test_real_draw_can_resolve_state_suspicion_and_keep_partial_visibility_warni
             render='marker.visible = true;')
     report = run(tmp_path, 'fixed')
     assert report['mode'] == 'encoded' and report['status'] == 'inspect-images'
+    assert 'warnings' in report['verification']['needs_review']
+    assert report['verification']['passed'] == ['decoded_frames', 'media_specs']
+    assert not report['verification']['failed']
     assert report['stateFramesChecked'] == 24
     assert report['framesChecked'] == 24
     assert any(f['level'] == 'warning' and 'pair' in f['reason'] and f['spans'] == [[8, 8]]
@@ -110,6 +120,7 @@ def test_error_introduced_only_during_draw_still_fails_encoded_review(tmp_path):
     project(tmp_path, seek='marker.visible = true;', render='marker.visible = frame !== 17;')
     report = run(tmp_path, 'draw', success=False)
     assert report['mode'] == 'encoded' and report['status'] == 'repair'
+    assert report['verification']['failed'] == ['encoded_checks']
     assert report['framesChecked'] == 24
     assert any(f['reason'] == 'hidden: marker' and f['spans'] == [[17, 17]] for f in report['findings'])
 
@@ -119,6 +130,7 @@ def test_custom_check_can_depend_on_data_created_by_render(tmp_path):
             check="return result.ok ? [] : ['invalid'];")
     report = run(tmp_path, 'late')
     assert report['stateFramesChecked'] == 0 and report['framesChecked'] == 24
+    assert report['verification']['passed'] == ['decoded_frames', 'media_specs']
     assert report['mode'] == 'encoded' and not report['findings']
 
 

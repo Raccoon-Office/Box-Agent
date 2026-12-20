@@ -740,6 +740,14 @@ asyncio.run(main())
         await send(8, "_device/event", {"version": 1, "sessionId": sid,
                                       "event": {**identity, "seq": 2, "status": "succeeded"}})
         assert (await receive(lambda frame: frame.get("id") == 8))["result"]["recorded"]
+        # A terminal device event schedules an autonomous wake turn on the parent
+        # session, and resuming a busy session is SESSION_BUSY by contract. The
+        # `recorded` receipt does not mean the session is idle, so wait for the
+        # wake turn's own idle update instead of racing it.
+        wake_idle = await receive(lambda frame: frame.get("method") == "_session/state_update"
+                                  and frame["params"]["sessionId"] == sid
+                                  and frame["params"]["update"]["state"] == "idle")
+        assert "error" not in wake_idle["params"]["update"], wake_idle
         await send(9, "session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
                                         "_meta": {"device": {"version": 1, "stateUpdates": 1}}})
         assert "result" in await receive(lambda frame: frame.get("id") == 9)

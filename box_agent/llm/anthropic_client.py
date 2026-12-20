@@ -165,6 +165,7 @@ class AnthropicClient(LLMClientBase):
             base_url=api_base,
             api_key=api_key,
             timeout=timeout,
+            **({"max_retries": 0} if self.retry_config.single_attempt else {}),
             http_client=(
                 async_http_client(
                     factory=anthropic.DefaultAsyncHttpxClient, follow_redirects=not private_service,
@@ -289,6 +290,8 @@ class AnthropicClient(LLMClientBase):
                 )
                 response = await _await_if_needed(raw_response.parse())
             except AttributeError:
+                if self.retry_config.single_attempt:
+                    raise
                 # Test doubles and older SDK-compatible clients may not expose
                 # ``with_raw_response``. Keep the request log and fall back to the
                 # existing behavior, but request-id metadata will be unavailable.
@@ -298,6 +301,8 @@ class AnthropicClient(LLMClientBase):
                 raise
 
             return response
+        if self.retry_config.single_attempt:
+            return await _once()
         return await self._call_with_hosted_auth_retry(_once)
 
 

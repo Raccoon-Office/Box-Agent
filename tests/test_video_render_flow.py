@@ -120,10 +120,16 @@ def test_scene_contract_and_review_reuse_without_probe_scripts(tmp_path):
     assert reviewed["contact_id"] == original["contact_id"]
     assert reviewed["audio_alignment"]["status"] == "inconclusive"  # periodic test tone
     assert reviewed["visual_review"] == "required" and reviewed["motion"][0]["moving"]
+    assert set(original["verification"]["passed"]) >= {"size", "fps", "duration", "sampled_frame_difference"}
+    assert "audio_decode" not in original["verification"]["passed"]
+    assert {"mix_alignment", "visual_motion", "audio_sync"} <= set(reviewed["verification"]["needs_review"])
+    assert "mix_alignment" not in reviewed["verification"]["passed"]
 
     # An unchanged contact must not suppress independent checks.
     wrong = run("wrong", "--check-only", "--size", "160", "90", movie="base", expected=1)
     assert "unexpected frame size" in wrong["issues"]
+    assert "size" not in wrong["verification"]["passed"]
+    assert "unexpected frame size" in wrong["verification"]["failed"]
     (tmp_path / "shot.json").write_text('{"width":640,"height":360,"duration":2,"fps":24}')
     mismatch = run("mismatch", "--check-only", movie="base", expected=1)
     assert {"unexpected frame size", "unexpected frame rate", "unexpected duration"} <= set(mismatch["issues"])

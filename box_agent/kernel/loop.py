@@ -71,6 +71,7 @@ from .context_engine import (
     accepts_request_output_tokens,
     capture_request_usage,
     context_text_counter,
+    recover_compaction,
     reported_input_tokens,
     request_input_tokens,
     request_output_room,
@@ -100,7 +101,9 @@ from .tool_messages import (
 )
 from ..logger import AgentLogger
 from ..payload_privacy import redact_diagnostic_text
-from ..session_log import SessionLogCorrupted, SessionLogReplayError, run_session_write, session_write_lock
+from ..session_log import (
+    SessionLogCorrupted, SessionLogDurabilityError, SessionLogReplayError, run_session_write, session_write_lock,
+)
 from ..session_projection import mark_submitted_tool_results
 from ..llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from ..loop_guards import (
@@ -135,8 +138,6 @@ LLM_PROVIDER_STALE_SECONDS: Final[float] = (
 MAX_PROVIDER_STALE_RECOVERIES: Final[int] = 3
 MAX_CONTEXT_COMPACTION_ATTEMPTS: Final[int] = 3
 MAX_REACTIVE_COMPACTION_ATTEMPTS: Final[int] = 2
-_COMPACTION_THRASHING_CODE = "CONTEXT_COMPACTION_THRASHING"
-_COMPACTION_THRASHING_MESSAGE = "上下文压缩后反复超限。可能是某个文件或工具输出过大，请分块读取或新开会话。"
 _PROVIDER_STALE_SECONDS_ENV: Final[str] = "BOX_AGENT_PROVIDER_STALE_SECONDS"
 
 
@@ -160,7 +161,7 @@ async def _provider_error_boundary(events, hooks):
 
 
 class _CompactionThrashing(RuntimeError):
-    """Stop before calling the compactor on its third rapid refill."""
+    """Skip remote summarization on the third rapid refill."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1273,8 +1274,11 @@ async def _run_agent_loop_impl(
         project_history = getattr(context_engine, "project_history", None)
         effective_messages = project_ordered_history(messages, project_history) if callable(project_history) else messages
 
-        def before_summary(estimated: int) -> None:
-            nonlocal compaction_started
+        estimated_before = 0
+
+        def record_start(estimated: int) -> None:
+            nonlocal compaction_started, estimated_before
+            estimated_before = estimated
             # The canonical live surface is already committed at the step
             # boundary (before prepare_request), and nothing durable is added
             # between that commit and compaction, so there is nothing new to
@@ -1286,6 +1290,9 @@ async def _run_agent_loop_impl(
                 })
                 session_log.flush()
                 compaction_started = True
+
+        def before_summary(estimated: int) -> None:
+            record_start(estimated)
             if compaction_state.refilled_rapidly and compaction_state.rapid_refills >= 2:
                 raise _CompactionThrashing(estimated)
 
@@ -1345,27 +1352,38 @@ async def _run_agent_loop_impl(
         )
         try:
             result = await compact_engine.compact_if_needed(inputs)
-        except _CompactionThrashing as exc:
-            await run_session_write(session_log, end_failed_compaction, "thrashing", _COMPACTION_THRASHING_MESSAGE)
-            _log.warning("context compaction stopped after rapid refills session=%s", session_id)
-            compaction_state.rapid_refills = 0
-            compaction_state.last_compaction_step = None
-            estimated = exc.args[0]
-            return CompactionOutcome(
-                None, estimated, estimated, mode="blocked", error=_COMPACTION_THRASHING_MESSAGE,
-                error_code=_COMPACTION_THRASHING_CODE,
-            )
-        except (Exception, asyncio.CancelledError) as exc:
-            if compaction_started:
-                await run_session_write(session_log, end_failed_compaction, "prepare", str(exc) or "Compaction cancelled")
+        except asyncio.CancelledError:
+            await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
             raise
+        except (SessionLogCorrupted, SessionLogDurabilityError, SessionLogReplayError):
+            raise
+        except Exception as exc:
+            if isinstance(exc, _CompactionThrashing):
+                compaction_state.rapid_refills = 0
+                compaction_state.last_compaction_step = None
+                reason = "Rapid context refills"
+            else:
+                reason = type(exc).__name__
+            result = CompactionOutcome(None, estimated_before, estimated_before, mode="error", error=reason)
 
-        if result.mode == "error" or result.provider_error is not None:
-            await run_session_write(session_log, end_failed_compaction, "summary", result.error or "Summary failed")
+        if result.blocked or result.mode == "error" or result.provider_error is not None:
+            if not cancelled():
+                try:
+                    recovered = await recover_compaction(inputs, result)
+                except Exception as exc:
+                    _log.warning("local compaction unavailable: %s", type(exc).__name__)
+                else:
+                    if recovered.mode == "fallback" and not compaction_started:
+                        await run_session_write(session_log, record_start, recovered.estimated_before)
+                    result = recovered
+            if result.mode != "fallback":
+                await run_session_write(session_log, end_failed_compaction, "cut", result.error or "No valid cut")
+                # Never publish a rejected candidate. The complete request projection
+                # still enforces the model limit when the original history is reused.
+                return CompactionOutcome(None, result.estimated_before, result.estimated_before,
+                                         mode="blocked" if result.blocked else "none", error=result.error)
         elif compaction_started and result.messages is None:
             await run_session_write(session_log, end_failed_compaction, "cut", result.error or "No valid compaction cut")
-        if result.provider_error is not None and not cancelled():
-            raise _ProviderFailure(result.provider_error)
         return result
 
     def commit_compaction(result: CompactionOutcome):
@@ -1463,14 +1481,14 @@ async def _run_agent_loop_impl(
         return event
 
     async def compact_context(
-        history_token_limit, *, force=False, estimate_tools=None, skip_check=False, abandon_if_cancelled=False,
+        history_token_limit, *, force=False, estimate_tools=None, skip_check=False,
         main_projection=None, rejected_request_input=None,
     ):
         result = await prepare_compaction(
             history_token_limit, force=force, estimate_tools=estimate_tools, skip_check=skip_check,
             main_projection=main_projection, rejected_request_input=rejected_request_input,
         )
-        if abandon_if_cancelled and cancelled():
+        if cancelled():
             await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
             return result, None
         return result, await publish_compaction(result)
@@ -1765,7 +1783,7 @@ async def _run_agent_loop_impl(
                 if projection.blocked_reason:
                     await run_session_write(session_log, end_failed_compaction, "projection", projection.blocked_reason)
                     error_code = result.error_code if result is not None else None
-                    msg = _COMPACTION_THRASHING_MESSAGE if error_code == _COMPACTION_THRASHING_CODE else (
+                    msg = (
                         "Could not fit this conversation into the selected model. "
                         "The previous model is still active and your message was kept."
                     )
@@ -1852,7 +1870,7 @@ async def _run_agent_loop_impl(
                     "extraInputTokens": extra_tokens, "transientInputTokens": transient_tokens,
                     "skillReferenceTokens": 0,
                 }
-                msg = _COMPACTION_THRASHING_MESSAGE if result.error_code == _COMPACTION_THRASHING_CODE else (
+                msg = (
                     "Context remains above the safe context budget after bounded compaction "
                     f"({result.estimated_after} estimated history tokens; history limit {compaction_limit}; "
                     f"total input limit {token_limit}; extra input {extra_tokens}; transient input {transient_tokens}; "
@@ -2213,7 +2231,10 @@ async def _run_agent_loop_impl(
                         yield MessageInjection(
                             InjectionKind.STREAM_RECOVERY, recovery_text,
                         ).apply(messages)
-                        yield ProgressEvent(step=step + 1, content="模型输出异常重复，正在重新生成（1/1）。")
+                        yield ProgressEvent(
+                            step=step + 1, content="模型输出异常重复，正在重新生成（1/1）。",
+                            activity={"code": "retryRepeatedOutput"},
+                        )
                         elapsed = perf_counter() - step_start
                         total = perf_counter() - run_start
                         if hook_mgr.hooks:
@@ -2325,7 +2346,10 @@ async def _run_agent_loop_impl(
                     yield MessageInjection(
                         InjectionKind.REQUEST_RECOVERY, recovery_text,
                     ).apply(messages)
-                    yield ProgressEvent(step=step + 1, content="本批图片超过请求大小限制，正在调整查看批次。")
+                    yield ProgressEvent(
+                        step=step + 1, content="本批图片超过请求大小限制，正在调整查看批次。",
+                        activity={"code": "resizeImageBatch"},
+                    )
                     elapsed, total = perf_counter() - step_start, perf_counter() - run_start
                     if hook_mgr.hooks:
                         await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
@@ -2352,7 +2376,10 @@ async def _run_agent_loop_impl(
                         retry_count = (retry_manifest.get("requestSize") or {}).get("image_count")
                         if not projection.blocked_reason and type(retry_count) is int and retry_count <= limit:
                             retried_image_count = True
-                            yield ProgressEvent(step=step + 1, content="图片数量超过模型上限，正在减少图片后继续。")
+                            yield ProgressEvent(
+                                step=step + 1, content="图片数量超过模型上限，正在减少图片后继续。",
+                                activity={"code": "reduceImageCount"},
+                            )
                             continue
                 if error_details["category"] == "context_length":
                     error_code = "CONTEXT_INPUT_BUDGET_EXCEEDED"
@@ -2406,7 +2433,7 @@ async def _run_agent_loop_impl(
                         tightened_limit = max(1, min(tightened_limit, history_token_limit))
                         result, summarization_event = await compact_context(
                             tightened_limit, force=True, estimate_tools=budget_tools_by_name,
-                            abandon_if_cancelled=True, rejected_request_input=rejected_request_input,
+                            rejected_request_input=rejected_request_input,
                             main_projection=projection if context_engine is not None else None,
                         )
                         if summarization_event is not None:
@@ -2463,6 +2490,7 @@ async def _run_agent_loop_impl(
                         ).apply(messages)
                         yield ProgressEvent(
                             step=step + 1, content="模型连接中断，正在自动恢复（1/1）。",
+                            activity={"code": "recoverConnection"},
                         )
                         _log.warning(
                             "stream_interruption/recovery attempt=1/1 session_id=%s error=%s",

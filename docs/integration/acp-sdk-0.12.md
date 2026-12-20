@@ -18,6 +18,34 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
   当界面与 Agent 不在同一机器时，本地 `file://` 不会自动成为云电脑可读文件；
   下一阶段须先准备 Agent 可读资源，再发送引用。
 
+## Skill 自进化开关
+
+支持此扩展的 Box-Agent 在 `initialize` 响应的 `_meta.selfEvolve` 中返回协议版本与当前配置的默认值。宿主可据此初始化两个独立开关。旧运行时或插件配置无效时可能缺少该字段，宿主可隐藏开关并继续正常对话。
+
+```json
+{"_meta":{"selfEvolve":{"protocolVersion":1,"defaults":{"learn":false,"useExperience":false}}}}
+```
+
+宿主保存用户偏好，在每次 `session/prompt` 请求的 `params._meta` 中传递本轮选择。下面的请求只读取已发布的 Skill 经验。
+
+```json
+{
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "acp-v1-ZGVtbw",
+    "prompt": [{"type": "text", "text": "核对表格"}],
+    "_meta": {"turnId": "t1", "selfEvolve": {"learn": false, "useExperience": true}}
+  }
+}
+```
+
+- `learn` 控制本轮结束后是否提取和更新经验。`useExperience` 控制新读取的 Skill 正文。没有匹配的用户副本时使用原文。关闭开关会保留已有数据和会话历史。
+- 省略的 `learn` 和 `useExperience` 分别继承 `plugins.self_evolve` 下的 `learn` 和 `use_experience`，再回退到 `enabled`，最终默认关闭。覆盖仅作用于这次请求，在预选 Skill 前生效。下一轮可以直接切换，已有会话和 ACP 进程均可复用。
+- 使用现有会话的 `_meta.memory.tenantId` 和 `userId` 隔离经验。宿主在创建或恢复会话时传递身份。开关对象仅接收布尔值，未知字段忽略，不能借此指定存储目录或身份。
+- `selfEvolve` 类型错误或已知开关不是 JSON 布尔值时，当前请求返回 `-32602` 和 `data.code = INVALID_SELF_EVOLVE`，可用原 `turnId` 修正后重试。
+
+学习与发布的区别、同步周期及四种开关组合见[自进化插件说明](../../box_agent/plugins/self_evolve/README.md)。
+
 ## 2A：输入事实与 Agent 职责
 
 Lab 的普通发送、历史编辑重发和 `_inject` 使用同一组 `_meta` 字段。宿主不再追加通用回答规则、选区编辑流程、截图分析指导或数据库指导语；文件和图片使用有序标准块。

@@ -69,6 +69,7 @@ async def test_large_batch_updates_wake_wait_through_partial_and_complete_result
             assert receipt["status"] == "changed"
             items = receipt["observation"]["result"]["data"]["batch"]["items"]
             assert sum(item["task"]["status"] == "succeeded" for item in items) == expected
+            assert "its operation and any resulting tasks" in receipt["guidance"]
             assert "card-only-batch" not in json.dumps(receipt)
             assert "host-only-token" not in json.dumps(receipt)
         store.observe("session", "card", "get_batch", {}, large_batch_result(("succeeded",) * 4, timestamp=2))
@@ -247,6 +248,13 @@ async def test_only_closing_last_known_view_allows_takeover_and_reopen_revokes_i
     assert not pending.done()
     store.view("session-a", "card-a", "two", False)
     assert (await asyncio.wait_for(pending, 1))["status"] == "card_closed"
+    tool = McpAppFollowupTool(lambda *_: None, lambda: [watch.id])
+    gate = await tool.create_completion_gate(module.CompletionContext((), lambda: False))
+    issue = await gate.check()
+    assert issue.code == "MCP_APP_FOLLOWUP_PENDING" and watch.id in issue.message
+    assert "wait for expected updates while open" in issue.message
+    assert "eligible read-only query when card_closed is true" in issue.message
+    assert "report unconfirmed outcomes and stop" in issue.message
     store.view("session-a", "card-a", "new", True)
     assert not store.card_closed(watch)
     store.close_session("session-a")
@@ -262,6 +270,7 @@ async def test_private_only_results_report_unavailable_without_inventing_state()
     value = await store.wait(watch)
     assert value["status"] == "observation_unavailable"
     assert value["observation"]["result"] is None
+    assert watch.status == "active"
     store.close_session("session-a")
 
 
@@ -284,6 +293,9 @@ async def test_unknown_status_and_query_errors_remain_observations_not_terminal_
     store.observe("session-a", "card-a", "get_task", {"task_id": "task-a"}, error)
     assert (await store.wait(watch))["observation"]["result"]["is_error"] is True
     assert watch.status == "active"
+    observe(store, "running")
+    resumed = await asyncio.wait_for(store.wait(watch), 1)
+    assert resumed["observation"]["result"]["data"]["status"] == "running"
     store.close_session("session-a")
 
 
@@ -442,6 +454,36 @@ async def test_card_subscription_accepts_confirmation_and_terminal_from_differen
         assert receipt["observation"]["result"]["data"] == terminal_data
         assert "hidden" not in json.dumps(receipt)
         assert watch.status == "active"  # Only the model interprets business terminal states.
+    finally:
+        store.close_session("session")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_batch_keeps_card_stop_guidance_in_large_receipt_preview():
+    from box_agent.tool_result_storage import generate_preview
+
+    store = McpAppObservations()
+    watch = store.start("session", "card")
+    try:
+        store.observe("session", "card", "get_batch", {}, card_result(items=["pending"] * 4))
+        await store.wait(watch)
+        store.observe("session", "card", "cancel", {}, card_result(id=1, status="cancelled"))
+        partial = await store.wait(watch)
+        assert partial["status"] == "context_update"
+        assert "every item on this card has a verified final outcome" in partial["guidance"]
+
+        for index in range(2, 5):
+            store.observe("session", "card", "cancel", {"id": index}, card_result(id=index, status="cancelled"))
+        store.observe("session", "card", "get_batch", {}, card_result(items=["cancelled"] * 4, details="x" * 70000))
+        receipt = await store.wait(watch)
+        assert receipt["status"] == "changed" and len(receipt["additional_observations"]) == 3
+        assert not receipt["card_closed"] and watch.status == "active"
+        preview, truncated = generate_preview(json.dumps(receipt))
+        assert truncated and receipt["guidance"] in preview
+        assert "including cancellation" in preview and "stop with watch_id" in preview
+        assert "even if the card stays open or the broader request continues" in preview
+        assert "observation and all additional_observations together" in preview
+        assert "wait or stop" not in preview and "report_execution_result" not in preview
     finally:
         store.close_session("session")
 
@@ -747,15 +789,22 @@ async def test_watch_rules_arrive_with_start_instead_of_every_request():
         return {"tool_call_id": arguments["tool_call_id"], "status": "stopped", "disposition": "final"}
 
     tool = McpAppFollowupTool(request, lambda: [])
-    for phrase in ("before calling start in that same response", "use list only if that ID is unavailable",
-                   "never subscribe to individual tool names", "NOT /data/task/status"):
+    for phrase in ("give the handoff only once", "no business task ID", "display-only card with no pending work",
+                   "stop requires tool_call_id", "Check the start result", "watch_id for wait, query or stop"):
         assert phrase in tool.description
+    assert "/task/status" not in tool.description
+    assert "/task/status" in tool.parameters["properties"]["compare_paths"]["description"]
     assert "last_observation is historical" not in tool.description
+    assert "Keep calling wait" not in tool.description
+    assert "report_execution_result" in tool.description
 
     started = json.loads((await tool.invoke({"action": "start", "tool_call_id": "card"})).content)
     assert started["guide"] == module.FOLLOWUP_WATCH_GUIDE
-    for phrase in ("expired means observation ended", "last_observation is historical",
-                   "readOnlyHint=true", "additional_observations", "age_seconds"):
+    for phrase in ("last_observation is historical", "readOnlyHint=true", "age_seconds",
+                   "unknown outcome or a failed query, wait only with evidence",
+                   "An open view alone is insufficient", "Never wait for possible future edits or retries",
+                   "While card_closed is true, do not call wait", "report unresolved outcomes as unconfirmed",
+                   "observation_unavailable means this result lacks public data. The watch remains active"):
         assert phrase in started["guide"]
 
     stopped = json.loads((await tool.invoke(

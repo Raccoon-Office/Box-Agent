@@ -136,7 +136,15 @@ class Review:
         data={'status':'repair' if bad else 'inspect-images','mode':'draft' if self.draft else 'preview' if self.preview else 'encoded',
               'framesChecked':self.total,'sampleFrames':sorted(self.selected),'fps':self.film['fps'],
               'peakFrameDelta':round(max(self.motion,default=0),3),'findings':findings,**meta}
-        (self.out/'review.json').write_text(json.dumps(data,indent=2,ensure_ascii=False),encoding='utf-8')
+        from verify import write_review
+        checks={'preview_samples' if self.preview else 'decoded_frames':self.total==expected}
+        if not self.preview and meta.get('audio'):
+            checks['audio_decode']=True
+        if bad:
+            checks['preview_checks' if self.preview else 'encoded_checks']=False
+        elif not self.preview:
+            checks['media_specs']=True
+        write_review(self.out/'review.json',data,checks,warnings=any(f['level']=='warning' for f in findings))
         print(self.out/'review.json',data['status'],flush=True)
         for item in findings[:10]:
             print(item['level'],item['reason'],item['spans'][:5])
@@ -157,7 +165,8 @@ def verify(movie,review,ffmpeg,probe,audio):
     if audio!=(a is not None) or a and (a['codec_name']!='aac' or abs(float(a['duration'])-film['duration'])>.065):
         review.issue('missing/unexpected audio or incorrect duration',0)
     if a:
-        sp.run([ffmpeg,'-v','error','-xerror','-nostdin','-i',str(movie),'-map','0:a:0','-f','null','-'],check=True)
+        sp.run([ffmpeg,'-v','error','-xerror','-abort_on','empty_output','-nostdin',
+                '-i',str(movie),'-map','0:a:0','-f','null','-'],check=True)
     # Keep only one frame in memory. All samples for delivery are from decoded H.264.
     size=(film['width'],film['height'])
     count=size[0]*size[1]*3

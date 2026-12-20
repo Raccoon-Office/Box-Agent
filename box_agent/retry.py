@@ -31,6 +31,8 @@ class RetryConfig:
         max_delay: float = 60.0,
         exponential_base: float = 2.0,
         retryable_exceptions: tuple[Type[Exception], ...] = (Exception,),
+        *,
+        single_attempt: bool = False,
     ):
         """
         Args:
@@ -40,9 +42,11 @@ class RetryConfig:
             max_delay: Maximum delay time (seconds)
             exponential_base: Exponential backoff base
             retryable_exceptions: Tuple of retryable exception types
+            single_attempt: Disable non-streaming request retries, including SDK and provider fallbacks.
         """
-        self.enabled = enabled
-        self.max_retries = max_retries
+        self.single_attempt = single_attempt
+        self.enabled = enabled and not single_attempt
+        self.max_retries = 0 if single_attempt else max_retries
         self.initial_delay = initial_delay
         self.max_delay = max_delay
         self.exponential_base = exponential_base

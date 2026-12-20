@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "box_agent_version": "1.0.8",
-  "generated_at": "2026-12-15T18:59:01Z",
+  "box_agent_version": "1.0.9",
+  "generated_at": "2026-12-17T14:51:26Z",
   "skills": [
     {
       "name": "browser-use",
@@ -102,6 +102,10 @@
     {
       "name": "sn-ppt-tools",
       "path": "presentation-suite/skills/sn-ppt-tools/SKILL.md"
+    },
+    {
+      "name": "recommend-connectors",
+      "path": "recommend-connectors/SKILL.md"
     },
     {
       "name": "research-synthesis",

@@ -101,7 +101,9 @@ async def test_recovery_keeps_completed_tools_and_persists_partial_context(tmp_p
     assert "not executed" in retry_history[-1].content
     assert "".join(event.content for event in events if isinstance(event, ContentEvent)) == "先写大纲并校验。已完成。"
     assert not any(isinstance(event, ErrorEvent) for event in events)
-    assert sum(isinstance(event, ProgressEvent) for event in events) == 1
+    assert [event.activity for event in events if isinstance(event, ProgressEvent)] == [
+        {"code": "recoverConnection"},
+    ]
     assert next(event for event in events if isinstance(event, DoneEvent)).stop_reason is StopReason.END_TURN
 
 

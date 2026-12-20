@@ -94,6 +94,107 @@ def budget():
                           max_delegated_tool_calls=None, search_files_empty_result_limit=3)
 
 
+@pytest.mark.asyncio
+async def test_inspection_follows_content_and_question_without_skipping_a_tool(tmp_path):
+    from PIL import Image
+
+    path = tmp_path / "chart.png"
+    copy = tmp_path / "copy.png"
+    Image.new("RGB", (48, 48), "red").save(path)
+    copy.write_bytes(path.read_bytes())
+
+    def inspect(index, file, question="Check the labels"):
+        return call("inspect_images", index, image_paths=[file.name], question=question, strategy="native")
+
+    llm = ScriptedLLM([inspect(1, path), inspect(2, path, "Check the scale"),
+                       inspect(3, copy), inspect(4, path), "done"])
+    tool = ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True)
+    engine, events = await run_with_engine(llm, {"inspect_images": tool}, tmp_path)
+    assert len([e for e in events if isinstance(e, ToolCallResult) and e.success]) == 4
+    assert [sum("已用相同内容" in str(m.content) for m in req) for req in llm.requests] == [0, 0, 0, 1, 1]
+    assert not engine._budget.execution_review.verified
+
+
+@pytest.mark.asyncio
+async def test_rewritten_preview_and_new_input_do_not_inherit_old_observations(tmp_path):
+    from PIL import Image
+
+    state = budget()
+    tool = ImageInspectionTool(ScriptedLLM([]), workspace_dir=str(tmp_path), native_supported=True)
+    path = tmp_path / "chart.png"
+    args = {"image_paths": [path.name], "question": "Check the chart"}
+    state.observe_generated_files({tmp_path / "report.html": (1, 1)}, workspace_dir=str(tmp_path))
+    state.record_generated_path(str(path))
+    for color in ("red", "blue", "yellow", "green"):
+        Image.new("RGB", (32, 32), color).save(path)
+        result = await tool.execute(**args)
+        assert result.success and result._inspection_keys
+        state.observe_completed_call(tool.name, args, result, workspace_dir=str(tmp_path))
+    assert not state.pending_deliverable_guidance
+    state.sync_user_messages([Message(role="user", content="Check again")])
+    state.observe_completed_call(tool.name, args, result, workspace_dir=str(tmp_path))
+    assert not state.pending_deliverable_guidance
+    for _ in range(4):
+        state.observe_completed_call(tool.name, args, result, workspace_dir=str(tmp_path))
+    assert len(state.pending_deliverable_guidance) == 1
+
+
+@pytest.mark.asyncio
+async def test_shared_references_do_not_make_different_previews_repeats(tmp_path):
+    from PIL import Image
+
+    state = budget()
+    tool = ImageInspectionTool(ScriptedLLM([]), workspace_dir=str(tmp_path), native_supported=True)
+    refs = [tmp_path / f"{color}.png" for color in ("red", "blue")]
+    for ref in refs:
+        Image.new("RGB", (32, 32), ref.stem).save(ref)
+        state.known_input_paths.add(str(ref))
+    state.observe_generated_files({tmp_path / "report.html": (1, 1)}, workspace_dir=str(tmp_path))
+    preview = tmp_path / "preview.png"
+    state.record_generated_path(str(preview))
+    args = {"image_paths": [p.name for p in [*refs, preview]], "question": "Compare with references"}
+    for color in ("yellow", "green", "purple", "orange"):
+        Image.new("RGB", (32, 32), color).save(preview)
+        result = await tool.execute(**args)
+        assert result.success and len(result._inspection_keys) == 3
+        state.observe_completed_call(tool.name, args, result, workspace_dir=str(tmp_path))
+    assert not state.pending_deliverable_guidance
+    args["overview"] = False
+    for expected_reminders in (0, 1):
+        result = await tool.execute(**args)
+        assert result.success
+        state.observe_completed_call(tool.name, args, result, workspace_dir=str(tmp_path))
+        assert len(state.pending_deliverable_guidance) == expected_reminders
+
+
+@pytest.mark.asyncio
+async def test_table_reuse_requires_valid_full_scan_same_source_and_schema(tmp_path):
+    from box_agent.tools.file.validate_table_tool import ValidateTableTool
+
+    state = budget()
+    tool = ValidateTableTool(str(tmp_path))
+    path = tmp_path / "data.csv"
+    path.write_text("units\n10\n")
+
+    async def scan(minimum="0", **options):
+        args = dict(path=str(path), fields={"units": {"type": "decimal", "minimum": minimum}}, **options)
+        result = await tool.execute(**args)
+        assert result.success
+        state.observe_completed_call(tool.name, args, result, workspace_dir=str(tmp_path))
+        return result
+
+    assert not (await scan(dry_run=True))._inspection_keys
+    assert not (await scan("11"))._inspection_keys
+    first = await scan()
+    assert first._inspection_keys and "_inspection_keys" not in first.model_dump()
+    await scan("5")
+    path.write_text("units\n20\n")
+    await scan()
+    assert not state.pending_deliverable_guidance
+    await scan()
+    assert len(state.pending_deliverable_guidance) == 1
+
+
 async def run_with_engine(llm, tools, root, input_messages=None):
     engine = DefaultToolEngine(tools=tools)
     services = replace(compose_default_kernel_services({"llm": llm, "tools": tools}), tool_engine=engine)

@@ -1086,6 +1086,55 @@ async def test_agent_rejects_deferred_mcp_name_that_conflicts_with_core_alias(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [True, False])
+@pytest.mark.parametrize("request_args", [
+    {"tool_names": ["mcp__fast__ping"]}, {"server_name": "fast"},
+    {"connector": "fast"}, {"query": "ping"},
+])
+async def test_search_activates_published_tools_while_another_server_loads(cold, request_args) -> None:
+    catalog = MCPToolCatalog()
+    if cold:
+        catalog.mark_loading()
+    else:
+        catalog.mark_server_loading("slow")
+    catalog.replace_server("fast", [FakeMCPTool("mcp__fast__ping", "fast", "ping", connector_id="fast")])
+    catalog.replace_server("private", [FakeMCPTool("private_ping", "private", "ping", connector_id="private")])
+    activated = OrderedDict()
+    search = ToolSearchTool(
+        catalog, activated, readiness_timeout=2,
+        allowed_connector_ids_provider=lambda: frozenset({"fast"}),
+        local_tools_provider=lambda: (),
+    )
+    result = await asyncio.wait_for(search.execute(**request_args), timeout=0.5)
+    assert result.success
+    assert list(activated) == ["mcp:fast/mcp__fast__ping"]
+    payload = json.loads(result.content)
+    assert payload["state"] == "partial_catalog_loading"
+    assert payload["mcp_state"] == "loading"
+    assert catalog.loading
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_unpublished_and_reloading_tools_pending() -> None:
+    catalog = MCPToolCatalog()
+    catalog.replace_server("fast", [FakeMCPTool("fast_ping", "fast")])
+    catalog.replace_server("slow", [FakeMCPTool("old_ping", "slow")])
+    catalog.mark_server_loading("slow")
+    activated = OrderedDict()
+    search = ToolSearchTool(catalog, activated, local_tools_provider=lambda: ())
+    result = await search.execute(tool_names=["fast_ping", "old_ping", "unknown_ping"])
+    assert result.success
+    assert list(activated) == ["mcp:fast/fast_ping"]
+    payload = json.loads(result.content)
+    assert payload["pending_tool_names"] == ["old_ping", "unknown_ping"]
+    assert payload["missing"] == []
+    pending = await asyncio.wait_for(search.execute(server_name="slow"), timeout=0.5)
+    assert not pending.success
+    assert json.loads(pending.content)["state"] == "catalog_loading"
+    assert list(activated) == ["mcp:fast/fast_ping"]
+
+
+@pytest.mark.asyncio
 async def test_search_waits_for_initial_catalog_discovery() -> None:
     catalog = MCPToolCatalog()
     activated = OrderedDict()
@@ -1101,6 +1150,21 @@ async def test_search_waits_for_initial_catalog_discovery() -> None:
     result = await pending
 
     assert result.success is True
+    assert list(activated) == ["mcp:crm/lookup"]
+
+
+@pytest.mark.asyncio
+async def test_empty_mcp_only_search_resumes_on_first_publication() -> None:
+    catalog = MCPToolCatalog()
+    catalog.mark_loading()
+    activated = OrderedDict()
+    search = ToolSearchTool(catalog, activated, readiness_timeout=10)
+    pending = asyncio.create_task(search.execute(query="lookup"))
+    await asyncio.sleep(0)
+    catalog.replace_server("crm", [FakeMCPTool("lookup", "crm", "Lookup")])
+    result = await asyncio.wait_for(pending, timeout=1)
+    assert result.success and catalog.loading
+    assert json.loads(result.content)["state"] == "partial_catalog_loading"
     assert list(activated) == ["mcp:crm/lookup"]
 
 

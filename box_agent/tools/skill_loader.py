@@ -49,8 +49,8 @@ SKILL_USAGE_GUIDANCE = (
     "When the user names a Skill or the task clearly matches an available Skill, read its "
     "full instructions with get_skill before planning, delegating, or authoring. A complete "
     "Skill reference already supplied in context counts as read; catalog metadata alone does not. "
-    "When several Skills cover a task and the user has not selected one, read the workflow "
-    "entry before its backend methods and let it route the task. "
+    "When several Skills match, honor the user's choice or select by the requested outcome "
+    "and the Skill descriptions. "
     "When using a Skill, follow its applicable workflow, required reference files and verification, "
     "consistent with the user request and permissions. If a required step is blocked, use an "
     "available permitted recovery or report it as incomplete; do not treat required steps as optional. "
@@ -195,6 +195,15 @@ def _read_disabled_skill_names(settings_path: Optional[Path]) -> Set[str]:
     }
 
 
+def source_identity(path: Path) -> tuple[int, ...] | None:
+    """Identify the file behind a catalog read without reopening its contents."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 @dataclass
 class Skill:
     """Skill data structure.
@@ -214,6 +223,11 @@ class Skill:
     name: str
     description: str
     content: str
+    # Before path expansion, from the same read as instruction_digest.
+    _source_markdown: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    version: str | None = field(default=None, kw_only=True)
+    _market_marker: Path | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _source_identity: tuple[int, ...] | None = field(default=None, repr=False, compare=False, kw_only=True)
     source: SkillSource = "builtin"
     owner_id: Optional[str] = None
     disabled: bool = False
@@ -228,6 +242,8 @@ class Skill:
     broken: bool = False
     broken_reason: Optional[str] = None
     instruction_digest: Optional[str] = None
+    _plugin_path: Path | None = field(default=None, repr=False, compare=False)
+    declared_skill: Optional["Skill"] = field(default=None, repr=False, compare=False)
 
     @property
     def user_visible(self) -> bool:
@@ -296,6 +312,28 @@ All files and references in this skill are relative to this directory.
         }
 
 
+def connector_skill_selector(owner_id: str | None, name: str) -> str:
+    return f"connector:{owner_id or ''}:{name}"
+
+
+def catalog_skills(skills: List[Skill], in_scope: Optional[Callable[[str], bool]] = None) -> List[Skill]:
+    """Use one selector per Skill in both the prompt and list_skills, before applying limits."""
+    paths: Dict[str, Set[Path | int]] = {}
+    for skill in skills:
+        declared = skill.declared_skill or skill
+        paths.setdefault(declared.name, set()).add(declared.skill_path or id(declared))
+    selected: Dict[Path | int, Skill] = {}
+    for skill in skills:
+        if in_scope is not None and not in_scope(skill.name):
+            continue
+        declared = skill.declared_skill or skill
+        key = declared.skill_path or id(declared)
+        ambiguous = len(paths[declared.name]) > 1
+        if key not in selected or ambiguous == bool(skill.declared_skill):
+            selected[key] = skill
+    return list(selected.values())
+
+
 @dataclass
 class _SourceEntry:
     """Internal: a single skills source directory with a label."""
@@ -312,6 +350,8 @@ class _SourceEntry:
     # Keep the last valid entries to recheck availability during an I/O fault.
     # None means no valid manifest has been observed. An empty tuple is a valid allowlist.
     manifest_entries: tuple[object, ...] | None = None
+    package_versions: dict[Path, str] = field(default_factory=dict)
+    package_manifest: str | None = None
     manifest_retry_at: float | None = None
     unavailable_skills: Dict[str, Dict[str, object]] = field(default_factory=dict)
     # 专家技能固定真实根目录，发现和刷新时都不能通过链接读取目录外正文。
@@ -428,6 +468,16 @@ class SkillLoader:
         # single pass without seeing stale data from earlier reloads.
         self.parse_errors: List[Tuple[Path, str]] = []
 
+    def detached_copy(self) -> "SkillLoader":
+        """Share the published catalog without carrying validation tasks or cached exceptions."""
+        projection = getattr(self, "_standard_plugin_skills", None)
+        options = {"standard_plugin_skills": projection} if projection else {}
+        loader = SkillLoader(sources=[], skill_settings_path=self._skill_settings_path, **options)
+        loader._market_skill_bindings = self._market_skill_bindings
+        loader._dependency_market_skill_bindings = self._dependency_market_skill_bindings
+        loader._catalog = self._catalog
+        return loader
+
     # Keep the existing catalog API; discovery publishes all fields together.
     @property
     def dependency_errors(self) -> dict[str, SkillDependencyError]:
@@ -521,7 +571,10 @@ class SkillLoader:
         queued = perf_counter()
         with self._reload_lock:
             self._record_time("lock_wait", queued)
-            self.maybe_reload()
+            # Keep the extra package check in batched validation, off the
+            # synchronous catalog lookup path. A reload already reads manifests.
+            if not self.maybe_reload() and any(self._package_manifest_changed(entry) for entry in self._sources):
+                self.discover_skills()
             previous = getattr(self._validation_local, "in_transaction", False)
             self._validation_local.in_transaction = True
             try:
@@ -721,6 +774,11 @@ class SkillLoader:
     def skills_dir(self) -> Path:
         return self._sources[0].directory if self._sources else Path("./skills")
 
+    @property
+    def expert_skill_directories(self) -> tuple[Path, ...]:
+        """Ordered package roots registered by the host, independent of file contents."""
+        return tuple(entry.directory for entry in self._sources if entry.source == "expert")
+
     def get_bound_expert_resource(self, name: str, relative_path: str) -> Optional[Path]:
         """返回当前选中且明确绑定的专家技能资源；每次使用时复核目录边界。"""
         self.maybe_reload()
@@ -897,6 +955,8 @@ class SkillLoader:
             entry.manifest_names = original.manifest_names
             entry.manifest_paths = original.manifest_paths
             entry.manifest_entries = original.manifest_entries
+            entry.package_versions = original.package_versions
+            entry.package_manifest = original.package_manifest
         loader.discover_skills()
         return loader
 
@@ -971,6 +1031,7 @@ class SkillLoader:
             return None if activation else self._broken_placeholder(skill_path, source, reason)
 
         try:
+            identity = source_identity(skill_path) if source == "user" else None
             raw_content = self.read_skill_bytes(skill_path)
             # Lab appends this exact suffix only to declared entries, including legacy
             # packages with custom skill roots. Check before normalizing newlines.
@@ -1034,6 +1095,7 @@ class SkillLoader:
 
             raw_metadata = frontmatter.get("metadata")
             metadata = raw_metadata if isinstance(raw_metadata, dict) else None
+            version = frontmatter.get("version", (metadata or {}).get("version"))
             capabilities = self._parse_skill_name_list(
                 frontmatter.get(
                     "capabilities",
@@ -1061,8 +1123,13 @@ class SkillLoader:
             return Skill(
                 name=frontmatter["name"],
                 description=frontmatter["description"],
+                _source_markdown=content,
+                _source_identity=identity,
+                version=str(version).strip() if type(version) in (str, int, float) else None,
                 content=processed_content,
                 instruction_digest=self._instruction_digest(raw_content),
+                # Resolve package links in discovery, never on the catalog rendering path.
+                _plugin_path=skill_path.resolve() if source == "plugin" else None,
                 source=source,
                 owner_id=owner_id,
                 disabled=source == "connector" and frontmatter.get("disable") is True,
@@ -1187,6 +1254,7 @@ class SkillLoader:
     def _discover_skills(self) -> List[Skill]:
         loaded: Dict[str, Skill] = {}
         all_skills: Dict[str, Skill] = {}
+        connector_names: dict[str, dict[Path, Skill]] = {}
         sources = [
             replace(entry, bound_skill_paths=dict(entry.bound_skill_paths), unavailable_skills={})
             for entry in self._sources
@@ -1199,6 +1267,11 @@ class SkillLoader:
         settings_signature = self._file_signature(self._skill_settings_path)
         disabled_skill_names = _read_disabled_skill_names(self._skill_settings_path)
         scanned = getattr(self._validation_local, "signatures", {})
+
+        def is_enabled(skill: Skill) -> bool:
+            # Only package-owned skills have a disable policy independent of market names.
+            package_owned = skill.source == "expert" or (skill.source == "connector" and bool(skill.owner_id))
+            return not skill.disabled and (package_owned or skill.name not in disabled_skill_names)
 
         # Reverse order: load lower-priority sources first, then higher-priority
         # ones overwrite by dict assignment.
@@ -1282,6 +1355,14 @@ class SkillLoader:
 
                 if skill.broken and skill_file in entry.bound_skill_paths:
                     skill.name = entry.bound_skill_paths[skill_file]
+                # Optional installation metadata must never be opened under the
+                # shared catalog lock. Standard plugin projections are not market installs.
+                if entry.source == "user" and entry.directory != getattr(self, "_standard_plugin_skills", None):
+                    skill._market_marker = skill_file.parent / ".skill-installation.json"
+                if entry.package_versions:
+                    # A desktop package can include several nested Skills.
+                    skill.version = next((entry.package_versions[p] for p in skill_file.parents
+                                          if p in entry.package_versions), skill.version)
                 bound_package_skill = (
                     entry.source == "expert"
                     and entry.containment_root is not None
@@ -1307,14 +1388,34 @@ class SkillLoader:
                     reserved_override_count += 1
                     continue
 
+                if skill.source == "connector":
+                    # Take ownership from the install root even if a nested Skill
+                    # directory is itself named "connector-...".
+                    location = skill_file.absolute()
+                    root = entry.directory.absolute()
+                    package_path = skill_file
+                    for parent in (root, root.parent / "skill-versions"):
+                        if location.is_relative_to(parent):
+                            package_path = location.relative_to(parent)
+                            directory = package_path.parts[0]
+                            if directory.startswith("connector-"):
+                                skill.owner_id = directory.removeprefix("connector-")
+                                # Skip the connector directory and, for immutable installs, the revision.
+                                depth = 1 if parent == root else 2
+                                package_path = Path(*package_path.parts[depth:])
+                            break
+                    selector = connector_skill_selector(skill.owner_id, skill.name)
+                    connector_names.setdefault(selector, {})[package_path] = skill
+                    # A disabled copy remains addressable for diagnostics, but
+                    # cannot hide another connector's enabled plain-name entry.
+                    if (current and current.source == "connector" and current.owner_id != skill.owner_id
+                            and skill.name in loaded and not is_enabled(skill)):
+                        continue
                 all_skills[skill.name] = skill
                 if bound_package_skill:
                     selected_bound_names.add(skill.name)
 
-                # 专家包来源不受普通技能的同名开关影响；不改全局配置和其他限制。
-                if skill.disabled or (
-                    skill.source != "expert" and skill.name in disabled_skill_names
-                ):
+                if not is_enabled(skill):
                     loaded.pop(skill.name, None)
                     continue
 
@@ -1324,6 +1425,17 @@ class SkillLoader:
             # backward compatibility with older tests/debug code that may read it.
             entry.signature = signature
             entry.last_mtime = max((mtime for _, mtime, _ in entry.signature), default=0) / 1_000_000_000
+
+        # Qualified names remain stable when a package publishes a new immutable version.
+        for name, files in connector_names.items():
+            for package_path, skill in files.items():
+                selector = name
+                if len(files) > 1 or selector in all_skills:
+                    selector += "#" + sha256(package_path.as_posix().encode()).hexdigest()[:16]
+                qualified = replace(skill, name=selector, declared_skill=skill)
+                all_skills[selector] = qualified
+                if is_enabled(skill):
+                    loaded[selector] = qualified
 
         if self._market_skill_bindings:
             from .skillhub_install_tool import is_installed_market_skill
@@ -1410,6 +1522,11 @@ class SkillLoader:
         """
         if entry.directory == self._standard_plugin_skills:
             return projected_skill_files(entry.directory)
+        if entry.source == "connector":
+            try:
+                return self._connector_skill_files(entry.directory)
+            except (OSError, RuntimeError):
+                return []
         if (
             entry.source == "builtin"
             and entry.manifest_names is not None
@@ -1428,6 +1545,55 @@ class SkillLoader:
         except OSError as exc:
             _warn(f"⚠️  Could not finish scanning skill source {entry.directory}: {exc}.")
         return paths
+
+    @staticmethod
+    def _connector_skill_files(root: Path) -> List[Path]:
+        """Resolve the desktop's active receipts without walking inactive version trees."""
+        files: List[Path] = []
+        managed: set[Path] = set()
+        base = root.resolve(strict=True)
+        receipts = root / ".installations"
+        if receipts.resolve() != base / ".installations":
+            return []
+        for receipt in receipts.glob("*.json"):
+            connector_id = receipt.stem
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", connector_id):
+                continue
+            directory = f"connector-{connector_id}"
+            managed.add(root / directory)
+            try:
+                if receipt.is_symlink():
+                    continue
+                record = json.loads(receipt.read_bytes())
+                if not isinstance(record, dict) or record.get("connectorId") != connector_id:
+                    continue
+                entries = [item for item in record.get("entries", [])
+                           if isinstance(item, dict) and item.get("scope") == "connector"]
+                if len(entries) != 1 or entries[0].get("directory") != directory:
+                    continue
+                revision = entries[0].get("revision")
+                if revision is None:
+                    selected = base / directory
+                elif isinstance(revision, str) and re.fullmatch(
+                    r"v-[a-zA-Z0-9._-]{1,32}-[a-f0-9]{32}(?:-[a-f0-9-]{36})?", revision
+                ):
+                    selected = base.parent / "skill-versions" / directory / revision
+                else:
+                    continue
+                if selected.resolve(strict=True) == selected:
+                    files.extend(p for p in selected.rglob("SKILL.md") if p.resolve() == p)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                # A damaged or concurrently removed receipt must not reactivate a retired copy.
+                continue
+        # Pre-receipt connector installations and manually provided connector sources.
+        for child in root.iterdir():
+            if child.name.startswith(".") or child in managed or child.resolve() != base / child.name:
+                continue
+            if child.is_dir():
+                files.extend(child.rglob("SKILL.md"))
+            elif child.name == "SKILL.md":
+                files.append(child)
+        return sorted(files)
 
     @staticmethod
     def _is_skill_file(path: Path) -> bool:
@@ -1470,12 +1636,17 @@ class SkillLoader:
                 raise
             if not S_ISREG(mode):
                 raise ValueError("expected a regular file")
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_text = manifest_path.read_text(encoding="utf-8")
+            # Remember the last observed text even if parsing fails. Keep the
+            # last valid versions until the contents actually change again.
+            if entry.package_versions:
+                entry.package_manifest = manifest_text
+            data = json.loads(manifest_text)
             raw_skills = data.get("skills") if isinstance(data, dict) else None
             if not isinstance(raw_skills, list):
                 raise ValueError("missing 'skills' list")
         except (OSError, ValueError, RecursionError) as exc:
-            if isinstance(exc, OSError):
+            if isinstance(exc, (OSError, UnicodeError)):
                 # Read access can recover without changing the file signature.
                 entry.manifest_retry_at = perf_counter() + _MANIFEST_IO_RETRY_SECONDS
             _warn(
@@ -1483,6 +1654,14 @@ class SkillLoader:
                 "Using the last valid manifest if available."
             )
         else:
+            packages = data.get("packages")
+            entry.package_versions = {
+                entry.directory / pkg["directory"]: pkg["install"]["versionId"]
+                for pkg in (packages if isinstance(packages, list) else [])
+                if isinstance(pkg, dict) and isinstance(pkg.get("directory"), str)
+                and isinstance(pkg.get("install"), dict) and isinstance(pkg["install"].get("versionId"), str)
+            }
+            entry.package_manifest = manifest_text if entry.package_versions else None
             if data.get("desktopManaged") is True:
                 # Old desktop catalogs may still advertise the retired direct-MCP guide.
                 raw_skills = [item for item in raw_skills
@@ -1673,6 +1852,18 @@ class SkillLoader:
         finally:
             self._reload_lock.release()
 
+    @staticmethod
+    def _package_manifest_changed(entry: _SourceEntry) -> bool:
+        # An installed package can change version without touching any SKILL.md.
+        # A same-size manifest rewrite may also retain the old filesystem stamp.
+        if entry.package_manifest is None or entry.manifest_retry_at is not None:
+            return False
+        manifest = entry.directory / MANIFEST_FILENAME
+        try:
+            return not manifest.is_file() or manifest.read_text(encoding="utf-8") != entry.package_manifest
+        except (OSError, UnicodeError):
+            return True  # _load_manifest retains the last valid policy on read errors.
+
     def _maybe_reload(self) -> bool:
         changed = self._force_reload
         scanned = {}
@@ -1704,8 +1895,9 @@ class SkillLoader:
         return self._skill_pool(include_disabled=include_disabled).get(name)
 
     def list_skills(self, *, include_disabled: bool = False) -> List[str]:
-        """List all loaded skill names."""
-        return list(self._skill_pool(include_disabled=include_disabled).keys())
+        """List one usable name per Skill, qualifying ambiguous connector names."""
+        pool = self._skill_pool(include_disabled=include_disabled)
+        return [skill.name for skill in catalog_skills(list(pool.values()))]
 
     async def standard_plugin_claims(self, names: list[str]) -> list[dict]:
         """Share a fresh catalog, never another request's selection or a stale vacancy."""
@@ -1778,7 +1970,7 @@ class SkillLoader:
         scored: List[Tuple[int, Skill]] = []
         for skill in skill_pool.values():
             try:
-                name_overlap = len(query_tokens & _tokenize(skill.name))
+                name_overlap = len(query_tokens & _tokenize((skill.declared_skill or skill).name))
                 if skill.broken:
                     # Diagnostics must not match unrelated query words.
                     score = name_overlap * 5
@@ -1796,7 +1988,10 @@ class SkillLoader:
                 continue
             if score > 0:
                 scored.append((score, skill))
-        scored.sort(key=lambda item: (-item[0], item[1].name))
+        scored.sort(key=lambda item: (
+            -item[0], (item[1].declared_skill or item[1]).name,
+            bool(item[1].declared_skill), item[1].name,
+        ))
         return [skill for _, skill in scored]
 
     def filter_by_query(
@@ -1838,9 +2033,11 @@ class SkillLoader:
         if not query_tokens:
             return always_skills
 
+        # Resolve collisions against the visible catalog, even if only one description matches.
+        selectors = {skill.name for skill in catalog_skills(list(skill_pool.values()))}
         primary_matches = [
             skill for skill in self.search_skills(query, include_disabled=include_disabled)
-            if skill.name in skill_pool and skill.name not in always_on
+            if skill.name in selectors and skill.name not in always_on
         ][:max_skills]
         matched: List[Skill] = []
         seen: Set[str] = set()
@@ -1885,7 +2082,7 @@ class SkillLoader:
             return ""
 
         if query is None:
-            skills_to_render = list(skill_pool.values())
+            skills_to_render = catalog_skills(list(skill_pool.values()))
         else:
             skills_to_render = self.filter_by_query(
                 query,
@@ -1896,7 +2093,7 @@ class SkillLoader:
         return self._render_skill_metadata(skills_to_render)
 
     def _render_skill_metadata(
-        self, skills_to_render: List[Skill], *, workflow_entry: Skill | None = None
+        self, skills_to_render: List[Skill], *, first_skill_guide: Skill | None = None,
     ) -> str:
         prompt_parts = [
             "## Available Skills",
@@ -1940,8 +2137,8 @@ class SkillLoader:
             status = "disabled" if self.get_skill(skill.name) is None else "broken" if skill.broken else "available"
             record = {"name": skill.name, "source": skill.source,
                       "description": skill.description, "status": status}
-            if skill is workflow_entry:
-                record["workflow_role"] = "entry"
+            if skill is skills_to_render[0] and first_skill_guide is not None:
+                record["workflow_entry"] = first_skill_guide.name
             for field in ("allowed_tools", "required_skills", "related_skills", "capabilities"):
                 if getattr(skill, field):
                     record[field] = getattr(skill, field)
@@ -2064,28 +2261,24 @@ class SkillSelector:
         rows.sort(key=lambda row: row["name"])
         return sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
-    def _video_workflow_entry(self, user_input: str, skills: List[Skill]) -> Skill | None:
-        """Prioritize only an enabled, visible desktop plugin on this turn."""
-        if self._explicitly_allowed_skill_names or os.environ.get("BOX_AGENT_VIDEO_RUNTIME_READY") != "1":
-            return None
-        entry = self._loader.get_skill("hyperframes-video")
-        if not entry or entry.source != "plugin" or entry.broken or entry not in skills:
-            return None
-        from .skill_preload import has_explicit_video_deliverable_intent, resolve_explicit_skill_invocation
-
-        if not has_explicit_video_deliverable_intent(user_input):
-            return None
-        if resolve_explicit_skill_invocation(self._loader, user_input):
-            return None
-        # Newer plugins can make their nested production guide self-contained.
-        # Routing only changes the recommendation, never loads or grants a Skill.
+    def _plugin_guide(self, entry: Skill, skills: List[Skill]) -> Skill | None:
+        """A package may point to a self-contained guide already in this catalog."""
         target = (entry.metadata or {}).get("workflow_entry")
-        if isinstance(target, str) and target in (entry.related_skills or ()) and entry.skill_path:
-            child = self._loader.get_skill(target)
-            if (child and child in skills and child.source == "plugin" and not child.broken
-                    and child.skill_path and child.skill_path.parent.parent == entry.skill_path.parent):
-                return child
-        return entry
+        if (entry.source != "plugin" or entry.broken or entry.required_skills or not entry._plugin_path
+                or self._loader.get_skill(entry.name) is not entry
+                or not isinstance(target, str) or target not in (entry.related_skills or ())):
+            return None
+        child = self._loader.get_skill(target)
+        if (not child or child.source != "plugin" or child.broken or not any(s is child for s in skills)
+                or not child.skill_path or not entry.skill_path or not child._plugin_path
+                or child.skill_path.parent.parent != entry.skill_path.parent
+                or child._plugin_path.parent.parent != entry._plugin_path.parent):
+            return None
+        from .runtime_components import plugin_skill_requirement
+
+        if any(plugin_skill_requirement(s.name, self._loader) for s in (entry, child)):
+            return None
+        return child
 
     def render_catalog(self, user_input: str, *, refresh: bool = True) -> str:
         """Render the same bounded recommendation independently of system text."""
@@ -2112,20 +2305,21 @@ class SkillSelector:
                 include_disabled=self._include_disabled,
                 skill_filter=visible,
             )
-            entry = self._video_workflow_entry(user_input, skills)
-            if entry:
-                # Keep the entry beside its plugin companions. Other methods
-                # stay discoverable and the full search order is unchanged.
-                related = entry.related_skills or ()
-                skills.sort(key=lambda s: (
-                    s is not entry,
-                    not (s.source == "plugin" and s.name in related and not s.broken
-                         and self._loader.get_skill(s.name) is not None),
-                ))
+            guide = None
+            if skills and not self._explicitly_allowed_skill_names:
+                # A package link is discovery metadata, not a preferred or selected method.
+                guide = self._plugin_guide(skills[0], skills)
+                if guide:
+                    from .skill_preload import resolve_explicit_skill_invocation
+
+                    if resolve_explicit_skill_invocation(self._loader, user_input):
+                        guide = None
             matched_names = tuple(s.name for s in skills)
             self._sticky_skill_names.update(matched_names)
             if skills:
-                skills_md = self._loader._render_skill_metadata(skills, workflow_entry=entry)
+                skills_md = self._loader._render_skill_metadata(
+                    skills, first_skill_guide=guide,
+                )
             else:
                 skills_md = ""
         self._last_matched_names = matched_names

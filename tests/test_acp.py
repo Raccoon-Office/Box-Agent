@@ -1319,13 +1319,19 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
     await SkillRuntime(loader).avalidate_references(("demo",))
     loader.validation_timeout_seconds = 0.05
     agent._sessions[first.sessionId].agent.skill_runtime.validation_timeout_seconds = 0.05
-    entered, release = threading.Event(), threading.Event()
+    # Event-ordered: the slow source operation blocks its worker until the test
+    # releases it, so every control step below must finish while
+    # ``slow_returned`` is still unset. Timeouts only guard against a hang.
+    entered, release, slow_returned = threading.Event(), threading.Event(), threading.Event()
     if slow_operation == "scan":
         original = loader._source_signature
 
         def slow(entry):
-            entered.set()
-            assert release.wait(3)
+            try:
+                entered.set()
+                assert release.wait(30)
+            finally:
+                slow_returned.set()
             return original(entry)
 
         monkeypatch.setattr(loader, "_source_signature", slow)
@@ -1334,8 +1340,11 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
 
         def slow(file):
             assert threading.current_thread() is not threading.main_thread(), "Skill read blocked the event loop"
-            entered.set()
-            assert release.wait(3)
+            try:
+                entered.set()
+                assert release.wait(30)
+            finally:
+                slow_returned.set()
             return original(file)
 
         monkeypatch.setattr(loader, "read_skill_bytes", slow)
@@ -1344,10 +1353,13 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
         sessionId=first.sessionId, prompt=[{"text": "/demo task"}],
     ))))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
-        await asyncio.wait_for(agent._send(second.sessionId, "test-turn", update_agent_message(text_block("other session"))), 0.5)
-        await asyncio.wait_for(agent.cancel(**acp_params(SimpleNamespace(sessionId=second.sessionId))), 0.5)
-        response = await asyncio.wait_for(prompt, 1)
+        assert await asyncio.to_thread(entered.wait, 10)
+        await asyncio.wait_for(agent._send(second.sessionId, "test-turn", update_agent_message(text_block("other session"))), 10)
+        assert not slow_returned.is_set()
+        await asyncio.wait_for(agent.cancel(**acp_params(SimpleNamespace(sessionId=second.sessionId))), 10)
+        assert not slow_returned.is_set()
+        response = await asyncio.wait_for(prompt, 10)
+        assert not slow_returned.is_set(), "prompt waited for the stalled Skill source check"
         assert response.stopReason == "end_turn"
         assert response.field_meta["ok"] is True, response.field_meta
         assert any("VERIFIED_METHOD" in str(message.content)
@@ -1360,7 +1372,7 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
             prompt.cancel()
         await asyncio.gather(prompt, return_exceptions=True)
         if loader._validation_task is not None:
-            await asyncio.wait_for(asyncio.shield(loader._validation_task), 2)
+            await asyncio.wait_for(asyncio.shield(loader._validation_task), 10)
 
 
 @pytest.mark.asyncio
@@ -5353,6 +5365,37 @@ async def test_acp_restored_session_binds_user_history_without_assistant_text(tm
 
 
 @pytest.mark.asyncio
+async def test_progress_activity_keeps_fallback_and_nested_metadata(acp_agent, monkeypatch):
+    from box_agent.agent import Agent
+    from box_agent.events import ProgressEvent, SubAgentEvent
+
+    activity = {"code": "videoSent", "elapsed": "1", "total": "10"}
+
+    async def run(self, **kwargs):
+        yield ProgressEvent(step=1, content="plain")
+        event = ProgressEvent(step=2, content="fallback", activity=activity)
+        yield event
+        yield SubAgentEvent(parent_tool_call_id="parent", task_preview="task", event=event)
+        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="done")
+
+    monkeypatch.setattr(Agent, "run_events", run)
+    agent, conn = acp_agent
+    session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None)))
+    response = await agent.prompt(**acp_params(SimpleNamespace(
+        sessionId=session.sessionId, prompt=[{"text": "hello"}],
+    )))
+    assert response.stopReason == "end_turn"
+    updates = [getattr(item.update, "rawOutput", None) for item in conn.updates]
+    progress = [p for p in updates if isinstance(p, dict) and p.get("type") == "agent_progress"]
+    assert progress == [
+        {"type": "agent_progress", "step": 1, "content": "plain"},
+        {"type": "agent_progress", "step": 2, "content": "fallback", "activity": activity},
+    ]
+    nested = next(p for p in updates if isinstance(p, dict) and p.get("type") == "sub_agent_progress")
+    assert nested["content"] == "fallback" and nested["activity"] == activity
+
+
+@pytest.mark.asyncio
 async def test_acp_turn_executes_tool(acp_agent):
     agent, conn = acp_agent
     # Explicit session_mode is consumed at session creation; DummyLLM's first
@@ -7986,8 +8029,10 @@ async def test_acp_get_skill_delivers_real_tool_body_without_preload_owner(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_acp_available_hyperframes_does_not_trigger_automatic_fulltext(tmp_path):
+async def test_acp_available_hyperframes_only_supplies_status_and_catalog_metadata(tmp_path, monkeypatch):
     skills_dir = tmp_path / "skills"
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(skills_dir))
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
     hyperframes_dir = skills_dir / "hyperframes-video"
     hyperframes_dir.mkdir(parents=True)
     (hyperframes_dir / "SKILL.md").write_text(
@@ -8000,7 +8045,7 @@ async def test_acp_available_hyperframes_does_not_trigger_automatic_fulltext(tmp
         "Use the bundled HyperFrames runtime and render with strict validation.\n",
         encoding="utf-8",
     )
-    skill_loader = SkillLoader(skills_dir)
+    skill_loader = SkillLoader(sources=[(skills_dir, "plugin")])
     skill_loader.discover_skills()
 
     config = Config(
@@ -8047,9 +8092,14 @@ async def test_acp_available_hyperframes_does_not_trigger_automatic_fulltext(tmp
     state = agent._sessions[session.sessionId]
     first_system_prompt = llm.calls[0][0][1]
     assert "hyperframes-video" in state.skill_selector.matched_skill_names
-    assert "## Auto-Loaded Skill Instructions" not in first_system_prompt
-    assert "# Skill: hyperframes-video" not in first_system_prompt
-    assert "# HYPERFRAMES VIDEO FULL RULES" not in first_system_prompt
+    first_request = "\n".join(str(content) for _, content in llm.calls[0])
+    assert "available=true" in first_system_prompt
+    assert '"name": "hyperframes-video"' in first_request
+    assert "workflow_role" not in first_request
+    assert "HYPERFRAMES_RUNNER_PATH" not in first_request
+    assert "## Auto-Loaded Skill Instructions" not in first_request
+    assert "# Skill: hyperframes-video" not in first_request
+    assert "# HYPERFRAMES VIDEO FULL RULES" not in first_request
     assert prompt_capture.parent_system_prompt == first_system_prompt
     assert state.preloaded_skill_names == []
     turn_usage_outputs = [

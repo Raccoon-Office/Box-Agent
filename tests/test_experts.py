@@ -734,6 +734,9 @@ async def test_expert_global_disable_exemption_does_not_leak_on_reload(tmp_path,
     assert (await tool.execute("shared")).success
     assert scoped.get_skill("shared").source == "expert"
     assert loader.get_skill("shared") is None
+    if ordinary_source == "connector":
+        assert loader.get_skill("connector::shared") is None
+        assert loader.get_skill("connector::shared", include_disabled=True) is not None
     catalog = await ListSkillsTool(scoped).execute(query="shared")
     assert '"available": true' in catalog.content
     (package / "shared/SKILL.md").unlink()

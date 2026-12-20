@@ -6,7 +6,7 @@ against the current connection; no persistent connection handle is required.
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -188,6 +188,9 @@ class McpAppsACP:
         set_mcp_apps_host_capability(True)
         self._interactions: dict[tuple[str, str], _Interaction] = {}
         self.observations = McpAppObservations()
+        # Header requests have no durable card. Reject recently reused interaction IDs
+        # without retaining results or writing frequent badge reads into chat history.
+        self._header_calls: deque[tuple[str, str]] = deque(maxlen=1024)
 
     def followup_tool(self, session_id: str) -> McpAppFollowupTool:
         async def request(params, context):
@@ -501,6 +504,14 @@ class McpAppsACP:
         try:
             if method not in {"mcp/apps/snapshot", "mcp/apps/resource", "mcp/apps/call", "mcp/apps/cancel", "mcp/apps/view"}:
                 raise _error("MCP_APP_METHOD_UNSUPPORTED")
+            if "header" in params:
+                if (not isinstance(params["header"], dict) or "toolCallId" in params
+                        or method not in {"mcp/apps/call", "mcp/apps/resource"}):
+                    raise _error("MCP_APP_INVALID_REQUEST")
+                session_id, state = self._state(params)
+                if method == "mcp/apps/resource":
+                    return await self._header_resource(session_id, state, params)
+                return await self._call(session_id, state, None, None, params)
             if method == "mcp/apps/view":
                 session_id, _ = self._state(params)
                 call_id, view_id = _string(params.get("toolCallId")), _string(params.get("viewId"), limit=128)
@@ -635,7 +646,47 @@ class McpAppsACP:
                 latest = event["data"]
         return latest
 
-    async def _call(self, session_id: str, state: Any, snapshot: dict, binding: Any, params: dict):
+    async def _header_binding(self, session_id, state, params, *, name=None):
+        from box_agent.tools.mcp_loader import current_mcp_app_binding, prepare_plugin_header
+
+        header = params["header"]
+        server, plugin, version, activation = (
+            _string(header.get(key)) for key in ("serverName", "id", "version", "activation")
+        )
+        uri = _string(header.get("resourceUri"), limit=2048)
+        if name is None and params.get("uri") != uri:
+            raise _error("APP_RESOURCE_NOT_ALLOWED")
+        bound = "binding" in header
+        fingerprint = await prepare_plugin_header(
+            server, plugin, version, activation, uri, bound=bound,
+            badge_tool=name, on_reconnect=self._on_reconnect,
+        )
+        self._assert_current(session_id, state)
+        binding = current_mcp_app_binding(server, frozenset)
+        if binding.local_standard_plugin != (plugin, version) or binding.standard_binding != fingerprint:
+            raise _error("APP_SERVER_CHANGED")
+        # The connection has a random, private identity. Keep that identity and
+        # the projection fingerprint in Box, exposing only a session-scoped lease.
+        lease = sha256(json.dumps([session_id, server, uri, fingerprint, binding.server_identity,
+                                   binding.generation]).encode()).hexdigest()
+        if bound and header["binding"] != lease:
+            raise _error("APP_BINDING_EXPIRED")
+        return server, binding, lease
+
+    async def _header_resource(self, session_id, state, params):
+        from box_agent.tools.mcp_loader import current_mcp_app_binding, read_mcp_app_resource
+
+        server, binding, lease = await self._header_binding(session_id, state, params)
+        result = await read_mcp_app_resource(
+            server, params["uri"], server_identity=binding.server_identity, generation=binding.generation,
+            allowed_connector_ids=frozenset,
+        )
+        self._assert_current(session_id, state)
+        if current_mcp_app_binding(server, frozenset) != binding:
+            raise _error("APP_BINDING_EXPIRED")
+        return {**result, "headerBinding": lease}
+
+    async def _call(self, session_id: str, state: Any, snapshot: dict | None, binding: Any, params: dict):
         from box_agent.tools.mcp_loader import resolve_mcp_app_tool
         interaction_id = _string(params.get("interactionId"))
         name = _string(params.get("name"))
@@ -643,14 +694,16 @@ class McpAppsACP:
         if not isinstance(arguments, dict):
             raise _error("MCP_APP_INVALID_REQUEST")
         arguments = _bounded_copy(arguments, MAX_ARGUMENT_BYTES)
-        # Resolve before any dispatch: includes connector authorization and the
-        # App visibility policy, independent of untrusted readOnlyHint values.
-        target = resolve_mcp_app_tool(
-            snapshot["serverName"], name, server_identity=binding.server_identity,
-            generation=binding.generation,
-            allowed_connector_ids=lambda: self._allowed_connectors(state, params), actor="app",
-        )
-        signature = sha256(json.dumps([snapshot["toolCallId"], name, arguments],
+        if snapshot is None:
+            source = _bounded_copy(params["header"], 16 * 1024)
+        else:
+            source = snapshot["toolCallId"]
+            target = resolve_mcp_app_tool(
+                snapshot["serverName"], name, server_identity=binding.server_identity,
+                generation=binding.generation,
+                allowed_connector_ids=lambda: self._allowed_connectors(state, params), actor="app",
+            )
+        signature = sha256(json.dumps([source, name, arguments],
                                      sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         key = session_id, interaction_id
         running = self._interactions.get(key)
@@ -658,7 +711,9 @@ class McpAppsACP:
             if running.signature != signature:
                 raise _error("MCP_APP_INTERACTION_CONFLICT")
             return await asyncio.shield(running.task)
-        previous = self._interaction_record(state, interaction_id)
+        if snapshot is None and key in self._header_calls:
+            raise _error("MCP_APP_INTERACTION_CONFLICT")
+        previous = self._interaction_record(state, interaction_id) if snapshot is not None else None
         if previous is not None:
             if previous.get("signature") != signature:
                 raise _error("MCP_APP_INTERACTION_CONFLICT")
@@ -668,11 +723,14 @@ class McpAppsACP:
         if self._turn_is_preparing(state):
             raise _error("MCP_APP_SESSION_BUSY")
         interaction = _Interaction(signature)
-        interaction.task = asyncio.create_task(
-            self._execute(session_id, state, snapshot, binding, interaction_id, interaction, name, target.name,
-                          arguments, lambda: self._allowed_connectors(state, params)),
-            name="mcp-app-interaction",
-        )
+        if snapshot is None:
+            self._header_calls.append(key)
+            # Register cancellation before waiting for a deferred server or a permission decision.
+            operation = self._execute_header(session_id, state, params, interaction_id, interaction, name, arguments)
+        else:
+            operation = self._execute(session_id, state, snapshot, binding, interaction_id, interaction, name,
+                                      target.name, arguments, lambda: self._allowed_connectors(state, params))
+        interaction.task = asyncio.create_task(operation, name="mcp-app-interaction")
         self._interactions[key] = interaction
 
         def retire(completed):
@@ -753,9 +811,57 @@ class McpAppsACP:
 
         return arguments, still_authorized
 
+    async def _invoke(self, session_id, state, server, binding, interaction_id, name,
+                      tool_name, arguments, allowed_connectors, revoked):
+        from box_agent.tools.mcp_loader import call_mcp_app_tool
+
+        with self._execution_scope(session_id, state):
+            arguments, still_authorized = await self._authorize(
+                state, session_id, tool_name, interaction_id, arguments, revoked,
+            )
+            # App interactions carry session policy independently of model task completion.
+            context = ToolInvocationContext(
+                parent_tool_call_id=interaction_id,
+            )
+            observation_started_at = asyncio.get_running_loop().time()
+            result = await call_mcp_app_tool(
+                server, name, arguments,
+                server_identity=binding.server_identity, generation=binding.generation,
+                allowed_connector_ids=allowed_connectors, invocation_context=context,
+                is_cancelled=lambda: revoked() or not still_authorized(),
+            )
+        return result, arguments, observation_started_at
+
+    async def _execute_header(self, session_id, state, params, interaction_id, interaction, name, arguments):
+        from box_agent.tools.mcp_loader import current_mcp_app_binding, resolve_mcp_app_tool
+
+        def revoked():
+            return (interaction.cancel_requested or self.sessions.get(session_id) is not state
+                    or getattr(state, "_closed", False) or getattr(state, "_mcp_apps_closing", False)
+                    or getattr(state, "_history_edit_in_progress", False)
+                    or getattr(state, "_history_restore_failed", False))
+
+        try:
+            if revoked():
+                raise asyncio.CancelledError
+            interaction.cancellable = True
+            server, binding, _ = await self._header_binding(session_id, state, params, name=name)
+            target = resolve_mcp_app_tool(
+                server, name, server_identity=binding.server_identity, generation=binding.generation,
+                allowed_connector_ids=frozenset, actor="app",
+            )
+            result, _, _ = await self._invoke(
+                session_id, state, server, binding, interaction_id, name, target.name, arguments, frozenset, revoked,
+            )
+            self._assert_current(session_id, state)
+            if current_mcp_app_binding(server, frozenset, completed_call=True) != binding:
+                raise _error("APP_BINDING_EXPIRED")
+            return _bounded_copy(result, MAX_SNAPSHOT_BYTES)
+        except asyncio.CancelledError as exc:
+            raise _error("MCP_APP_OUTCOME_UNKNOWN") from exc
+
     async def _execute(self, session_id, state, snapshot, binding, interaction_id, interaction: _Interaction,
                        name, tool_name, arguments, allowed_connectors):
-        from box_agent.tools.mcp_loader import call_mcp_app_tool
         record = {"version": VERSION, "toolCallId": snapshot["toolCallId"],
                   "interactionId": interaction_id, "signature": interaction.signature, "name": name, "arguments": arguments}
         session_log = state.agent.session_log
@@ -785,21 +891,10 @@ class McpAppsACP:
                 raise asyncio.CancelledError
             interaction.cancellable = True
             await run_session_write(session_log, checkpoint, "started")
-            with self._execution_scope(session_id, state):
-                arguments, still_authorized = await self._authorize(
-                    state, session_id, tool_name, interaction_id, arguments, revoked,
-                )
-                # App interactions carry session policy independently of model task completion.
-                context = ToolInvocationContext(
-                    parent_tool_call_id=interaction_id,
-                )
-                observation_started_at = asyncio.get_running_loop().time()
-                result = await call_mcp_app_tool(
-                    snapshot["serverName"], name, arguments,
-                    server_identity=binding.server_identity, generation=binding.generation,
-                    allowed_connector_ids=allowed_connectors, invocation_context=context,
-                    is_cancelled=lambda: revoked() or not still_authorized(),
-                )
+            result, arguments, observation_started_at = await self._invoke(
+                session_id, state, snapshot["serverName"], binding, interaction_id, name,
+                tool_name, arguments, allowed_connectors, revoked,
+            )
             self._assert_current(session_id, state)
             if _saved_snapshot(state, snapshot["toolCallId"]) is None:
                 raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")

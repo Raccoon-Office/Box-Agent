@@ -2,7 +2,7 @@
 
 先看 [Tool / Skill 两张组织结构与工作流程图](tool-skill-workflows.md)。图二区分目录发现、模型读取和用户明确选择，再对应到本文的详细实现。
 
-本 PR 将 Skill 统一为可发现、可按需读取的方法资料，并按职责分工：**Skill 管来源、选择与读取事实，Tool 管工具曝光、调用与权限，Context 管主 Agent 下一次模型输入中的正文位置、可见范围和预算，Kernel 管执行顺序与真实历史。** 目录名称和简介仍由 `SkillLoader.get_skills_metadata_prompt` 生成，经 CLI/ACP 现有 system 模板插入；Context 组装主请求中的读取正文和宿主资料。子任务明确委派的方法资料包仍由子任务入口组装，见第 7 节。因此当前不是所有 Skill 相关拼装都已统一到 Context。正文不再因固定名称或关键词命中而自动写入 system。
+本 PR 将 Skill 统一为可发现、可按需读取的方法资料，并按职责分工：**Skill 管来源、选择与读取事实，Tool 管工具曝光、调用与权限，Context 管主 Agent 下一次模型输入中的正文位置、可见范围和预算，Kernel 管执行顺序与真实历史。** CLI 和 ACP 通过通用检索提供候选 Skill 的名称和简介。模型按需读取正文，用户明确选择的方法也可以直接交给模型。正文在主任务中由 Context 组装，子任务明确委派的方法资料包仍由子任务入口组装，见第 7 节。
 
 本文说明当前源码的实现与兼容边界，不代表已发布或安装的运行时。测试入口列在文末；具体执行结果、目标提交和真实任务验证由本 PR 的最终验证报告分别记录。[Tool 重构文档](tool-refactor/design.md)保留其历史上下文，Skill 的当前行为以本文和源码为准。
 
@@ -38,7 +38,7 @@ Git Bash 双引号中的普通 Windows 单反斜杠路径也可绑定；双反�
 | 处理 | 放在哪里 | 这样分工的收益与代价 |
 | --- | --- | --- |
 | Skill 扫描、来源优先级、禁用和 required 校验、正文版本、选择与读取事实 | Skill Engine | 主任务和 child 共用来源规则；Context 读取前需要向 Skill 取得有效快照。若放入 Context，恢复与独立读取也会依赖模型请求。 |
-| 目录名称和简介的生成与插入 | SkillLoader 生成，CLI/ACP 现有 system 模板插入 | 保留发现入口，不等于读过正文；Context 接收包含这部分内容的完整消息并核算总量，不重新生成目录简介。 |
+| 目录名称和简介的生成与插入 | `SkillSelector` 生成候选目录，`SkillRuntime` 按需追加目录消息，兼容路径沿用 system 模板 | 保留发现入口，不等于读过正文；Context 接收包含这部分内容的完整消息并核算总量，不重新生成目录简介。 |
 | 正文进入哪个普通消息、当前真实文本覆盖、复用、整组选择与分页预算 | Context Engine 的 `SkillReferenceContext` | 每次按实际输入重新核算，压缩后不会误用“已读”状态；需要读取 Skill 快照并回报交付事实。若留在 Skill，Skill 就必须同时掌握消息和工具开销。 |
 | 工具目录、schema、曝光与调用目标、参数校验、权限和执行 | Tool Engine 与原权限入口 | 模型看到的工具与执行时解析的目标保持一致，每次执行仍检查权限；Context 接收完整工具集合。若 Context 自行删 schema 或重绑目标，会产生两套工具决定。 |
 | 已准备工具的 schema 开销、资料和临时消息的总输入开销 | Context Engine | 同一次请求统一分配资料预算；预算不足由正文分页或提示处理，不改变工具集合。 |
@@ -65,7 +65,9 @@ flowchart LR
 
 ## 2. 先发现，再读取
 
-默认路径移除了固定 Skill 全文预加载，也移除了目录中按特殊名称写死的 always-on 特例。CLI、ACP 仍通过 `SkillSelector` 匹配目录，并调用 `SkillLoader.get_skills_metadata_prompt` 生成有界的名称、简介等元数据，再插入既有 system 模板的 Skill 位置。这部分没有搬到 Context；目录字段作为发现数据处理，不是作者指令或权限。匹配结果不加入显式选择集合，问候或普通主题匹配不会交付全文。
+CLI 和 ACP 共用 `SkillSelector.render_catalog`。它调用 `SkillLoader.filter_by_query`，按名称、关键词和简介匹配，取可见的前 16 项，再补充一层可见的必需和相关 Skill。启用稳定前缀时，`SkillRuntime.catalog_message` 在候选内容变化时追加目录消息。兼容路径仍使用 system 模板。命中目录不会自动选中 Skill，也不会交付正文或授予权限。
+
+视频、文档、浏览器和路线图任务都走这条路径。多个 Skill 匹配时，尊重用户的明确选择，否则模型根据任务目标和简介判断。旧插件的 `metadata.workflow_entry` 不改变排序，目录也不标记 `workflow_role`。宿主报告视频插件状态，需要安装或修复时提供相应入口。制作步骤、渲染和验收要求随视频 Skill 按需读取。
 
 `list_skills(query="", offset=0, limit=20)` 查询完整本地目录，`limit` 上限为 50。它在完整目录中搜索后分页，不沿用自动推荐候选的 top16 截断。空查询可遍历有效目录；精确查询不可用名称时返回诊断。目录版本覆盖简介、来源、状态等元数据变化，正文变化本身不要求目录版本变化。调用方发现目录版本改变后应从第一页重新读取。
 
@@ -220,7 +222,7 @@ Agent、默认装配和 ACP 的来源回退共用 `skill_loader_from_catalog`，
 
 fast profile 的显式例外只来自用户选择，全局禁用不会因此解除。研究预算、浏览器/视频环境检查、SkillHub 安装确认沿用已有宿主策略。ACP 的正文交付事实、真实工具调用和执行用量仍分别记录：`skills_usage` 可标记 `activationSource: explicit`，而计费用 `skillInvocations.activationSource` 中的旧 `preloaded` / `get_skill` 枚举有意保留。`preloaded` 在此兼容字段中表示已交付的显式宿主资料，不表示固定全文预加载恢复；未交付成功的选择不伪报成功调用，主方法/依赖归因继续保留。
 
-Tool 默认引擎的创建、注册与释放装配是独立后续工作，不承担补齐本 PR 的 Skill 能力。`create_scheduled_task` 的 schema、确认、host bridge 与 standalone 行为不在本次变更范围。旧 `tools/skill_preload.py` 及共享 helper 中仍有离线兼容 API；它们不再进入默认自动全文路径。
+Tool 默认引擎的创建、注册与释放装配是独立后续工作，不承担补齐本 PR 的 Skill 能力。`create_scheduled_task` 的 schema、确认、host bridge 与 standalone 行为不在本次变更范围。`tools/skill_preload.py` 保留显式选择、研究搜索额度和按给定名称组装资料的离线兼容接口。按任务措辞推断预加载名单的辅助函数已移除。需要候选名单的调用方使用 `SkillLoader.filter_by_query`，需要正文时使用 `get_skill`。
 
 ## 9. 源码与验证入口
 
@@ -257,7 +259,9 @@ Tool 默认引擎的创建、注册与释放装配是独立后续工作，不承
 对已匹配的随包绑定，在首次正文解析前登记宿主确认的 `SKILL.md` 路径与 slug；目录名无需等于 slug。首次加载时正文缺失、损坏或越界，也保留绑定技能的不可用诊断，不回退到同名内置或其他包版本。
 未绑定名称继续按原有来源查找。当前专家明确绑定的包内技能可覆盖 `allow_override: false` 的同名内置版本；普通会话和未绑定包技能仍遵守内置覆盖保护。
 `roadmap` 等运行时保留名称不放行。已识别的绑定正文消失或损坏时保留不可用诊断，不静默回退到内置版本。
-专家包技能不受 `disabledSkillNames` 影响，不修改或清除全局设置；内置、用户和连接器来源仍遵守原有禁用判断。
+市场技能和连接器随包技能独立控制。升级后保留已有的 `disabledSkillNames`，继续按名称禁用内置技能、用户技能和没有 `owner_id` 的连接器技能。
+专家包技能和有 `owner_id` 的连接器技能不受这份名单影响。即使原名已被市场技能占用，也可用连接器限定名读取符合访问条件的随包技能。
+技能自身的 `disable: true` 始终生效，限定名不能绕过禁用或连接器授权。
 列表、推荐、正文读取和子任务委派继续遵守原有执行模式、任务范围及会话访问限制。
 优先级只作用于会话加载器副本，普通会话及没有包目录的旧专家保持原规则。
 团队必需分工须提供非空 `memberId`（兼容 `member_id`）和 `title`，字段缺失或无效时在解析阶段返回 `EXPERT_TEAM_INVALID_WORKSTREAM`，不丢弃该分工后继续装配。字段完整但引用未定义成员时仍返回 `EXPERT_TEAM_INVALID_MEMBER_REFERENCE`。两类错误均通过 ACP `-32602` 返回并保留已有会话；非必需的不完整分工保留原有忽略行为。

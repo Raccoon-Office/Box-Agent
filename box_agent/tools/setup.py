@@ -32,6 +32,7 @@ from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 from box_agent.tools.bash_tool import BashKillTool, BashOutputTool, BashTool
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file import JsonlQueryTool, ReadTool
+from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
 from box_agent.tools.file.email_tool import ExtractEmailAttachmentTool, ReadEmailTool
 from box_agent.tools.file.validate_table_tool import ValidateTableTool
 from box_agent.tools.file_tools import (
@@ -864,6 +865,13 @@ def _workspace_tool_registrations(
             relative_root_dir=str(relative_root),
         )
         yield "edit_file", lambda: EditTool(
+            workspace_dir=str(workspace_dir),
+            allow_full_access=allow_full_access,
+            permission_engine=permission_engine,
+            builtin_skills_dir=builtin_skills_dir,
+            relative_root_dir=str(relative_root),
+        )
+        yield "apply_patch", lambda: ApplyPatchTool(
             workspace_dir=str(workspace_dir),
             allow_full_access=allow_full_access,
             permission_engine=permission_engine,

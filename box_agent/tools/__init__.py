@@ -3,6 +3,7 @@
 from .base import Tool, ToolResult
 from .bash_tool import BashTool
 from .file import JsonlQueryTool, ReadTool
+from .file.apply_patch_tool import ApplyPatchTool
 from .file_tools import (
     AppendTool,
     EditTool,
@@ -31,6 +32,7 @@ __all__ = [
     "WriteTool",
     "AppendTool",
     "EditTool",
+    "ApplyPatchTool",
     "StagedFileWriteTool",
     "BashTool",
     "ObsidianCreateNoteTool",

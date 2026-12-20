@@ -20,6 +20,7 @@
       - [Recommended Skills for officev3](#recommended-skills-for-officev3)
     - [3.4 Adding a New Skill](#34-adding-a-new-skill)
     - [3.5 Customizing System Prompt](#35-customizing-system-prompt)
+    - [3.6 Reusing analytics](#36-reusing-analytics)
       - [What You Can Customize](#what-you-can-customize)
   - [4. Troubleshooting](#4-troubleshooting)
     - [4.1 Common Issues](#41-common-issues)
@@ -497,6 +498,14 @@ produce a stderr warning; the override is still used. `box-agent doctor` (includ
 the reported bundled file with your override and preserve your custom instructions
 while updating placeholders. To use the bundled template, remove a default-name
 override; for custom paths, also restore the corresponding default filename in config.
+
+### 3.6 Reusing analytics
+
+Check the [analytics plugin and event catalog](../box_agent/plugins/analytics/README.md) for an existing event first. Learning already emits `skill_experience_learned` after saving an active experience. Reading a Skill, publishing a copy or receiving a client notification must not emit it again.
+
+1. Declare a dependency on `process.analytics`. Get it from `context.dependencies`, call `bind` with the current settings and handle a missing tracker.
+2. Call `tracker.track` where the outcome becomes known. Startup events can omit the session ID. The plugin owns the collector protocol, queue and network calls.
+3. Document the trigger, allowed fields and deduplication scope in the catalog. Use a fake sender to test disabled reporting, network errors and repeated triggers.
 
 ## 4. Troubleshooting
 

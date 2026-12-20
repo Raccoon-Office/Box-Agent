@@ -90,7 +90,9 @@ from box_agent.payload_privacy import (
 from box_agent.session_context import AgentIdentity, HostBindings, SessionOptions
 from box_agent.input_policy import InputPolicy, normalize_input_policy, record_input_reply
 from box_agent.session_prompts import GENERAL_DIRECTORY_ORGANIZATION_PROMPT
-from box_agent.session_assembly import create_application_runtime
+from box_agent.session_assembly import (
+    create_application_runtime, self_evolve_defaults, self_evolve_overrides, self_evolve_turn,
+)
 from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
 from box_agent.tools.base import bind_tool_cancellation
@@ -306,7 +308,6 @@ from box_agent.tools.runtime import (
 )
 from box_agent.tools.skill_preload import (
     SkillPreloadAttribution,
-    strip_auto_loaded_skills,
     web_search_total_limit_for_active_skills,
 )
 from box_agent.workspace_registry import WorkspaceProfile, WorkspaceRegistry, WorkspaceRegistryError
@@ -389,7 +390,7 @@ class _ActionHintNormalizingLLM:
     """Normalize action_hint protocol drift before core/history see content."""
 
     def __init__(self, wrapped: Any):
-        self._wrapped = wrapped
+        self._wrapped = self.__wrapped__ = wrapped
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._wrapped, name)
@@ -432,7 +433,7 @@ class _FollowUpSuggestionsExtractingLLM:
     """Strip model-authored suggestion metadata before core/history see it."""
 
     def __init__(self, wrapped: Any):
-        self._wrapped = wrapped
+        self._wrapped = self.__wrapped__ = wrapped
         self._extractor = FollowUpSuggestionsStreamExtractor()
 
     def __getattr__(self, name: str) -> Any:
@@ -1463,7 +1464,9 @@ def _connector_skill_is_available(skill: Any, selected_connector_ids: set[str], 
             return False
         entry = discovery.entries[owner_id]
         if entry["kind"] == "cli":
-            return skill.name in entry["skills"] and not getattr(skill, "disabled", False)
+            # The host manifest lists the original name, without local selector qualification.
+            declared = getattr(skill, "declared_skill", None) or skill
+            return declared.name in entry["skills"] and not getattr(skill, "disabled", False)
     return getattr(skill, "owner_id", None) in _connected_connector_ids(
         selected_connector_ids
     )
@@ -1495,8 +1498,8 @@ def _connector_status_context(
     """Render connector-level state; individual MCP server health stays internal."""
     if connector_status_unavailable:
         return _UNAVAILABLE_CONNECTOR_STATUS
+    lines = ["<connector-status>"]
     if connector_statuses is not None:
-        lines = ["<connector-status>"]
         lines.extend(
             f"{connector_id} {connector_name}: {status}"
             for connector_id, connector_name, status in sorted(connector_statuses)
@@ -1507,7 +1510,6 @@ def _connector_status_context(
     statuses_by_connector = _connector_server_statuses()
     expected_by_connector = get_mcp_connector_server_names()
 
-    lines = ["<connector-status>"]
     for connector_id in sorted(selected_connector_ids):
         statuses = statuses_by_connector.get(connector_id, [])
         if not statuses:
@@ -1627,6 +1629,14 @@ class BoxACPAgent:
         from box_agent.session_import_jobs import HistoryImportJobs
         self._history_imports = HistoryImportJobs(self._notify_history_import_progress)
         self._plugin_runtime = create_application_runtime()
+        try:
+            self._experience_defaults = self_evolve_defaults(config)
+        except ValueError:
+            # A legacy or invalid optional namespace must not prevent ACP startup.
+            log.warn("self_evolve/config_unavailable", message="Ignoring invalid plugins.self_evolve settings")
+            self._experience_defaults = None
+            plugins = {name: value for name, value in config.plugins.items() if name != "self_evolve"}
+            config = config.model_copy(update={"plugins": plugins})
         self._config = config
         self._llm = llm
         self._default_llm_binding: dict[str, Any] | None = None
@@ -1908,9 +1918,6 @@ class BoxACPAgent:
         """Update all live holders of the current system prompt."""
         agent.set_system_prompt(system_prompt, preserve_child_prompt=True)
 
-    def _strip_auto_loaded_skills(self, system_prompt: str) -> str:
-        return strip_auto_loaded_skills(system_prompt)
-
     def _sync_cache_fingerprint_context(self, state: SessionState) -> None:
         sync_skill_cache_fingerprint_context(
             state.agent.cache_fingerprint_context,
@@ -2158,6 +2165,8 @@ class BoxACPAgent:
                 "protocol_version": 1, "ping": 1, "retry_cleanup": 1, "cleanup_status": 1,
             },
         }
+        if self._experience_defaults is not None:
+            response_meta["self_evolve"] = {"protocol_version": 1, "defaults": self._experience_defaults}
         if skills is not None:
             # Pydantic alias: _meta ↔ field_meta
             response_meta["skills"] = skills
@@ -2714,6 +2723,8 @@ class BoxACPAgent:
         execution_result_partial = False
         host_operation_cancellation = False
         connector_discovery_requested = False
+        connector_recommendation_requested = False
+        connector_search_enabled = False
         # Lightweight one-shot utility session (e.g. host-side title/tag
         # generation). When set, the session carries no tools, skips memory
         # recall injection, and skips auto memory-extraction — it is a pure
@@ -2780,6 +2791,12 @@ class BoxACPAgent:
                 connector_discovery_requested = (
                     type(host_capabilities.get("connector_discovery")) is int
                     and host_capabilities["connector_discovery"] == 1
+                )
+                connector_search_enabled = (type(host_capabilities.get("connector_search")) is int
+                                            and host_capabilities["connector_search"] == 1)
+                connector_recommendation_requested = (
+                    type(host_capabilities.get("connector_recommendation")) is int
+                    and host_capabilities["connector_recommendation"] == 1
                 )
                 runtime_environment_enabled = host_capabilities.get("runtime_environment") == 1
                 execution_result_partial = host_capabilities.get("execution_result_partial") == 1
@@ -3129,7 +3146,17 @@ class BoxACPAgent:
                 ),
             )
             if discovery_mode and connector_discovery_requested and not utility:
-                discovery = ConnectorDiscovery(lambda: selected_connector_ids)
+                async def search_market(queries: list[str]) -> dict[str, Any]:
+                    return await self._request_host_tool(
+                        "session/connector_search", {"sessionId": session_id, "queries": queries},
+                        cancellable=host_operation_cancellation,
+                    )
+
+                discovery = ConnectorDiscovery(
+                    lambda: selected_connector_ids,
+                    recommendation_supported=connector_recommendation_requested,
+                    market_search=search_market if connector_search_enabled else None,
+                )
                 discovery.update(meta.get("connector_discovery"))
                 return discovery
             return None
@@ -4072,6 +4099,11 @@ class BoxACPAgent:
                 kind = "device_delegation_continuation"
                 continuation_response = meta.get("user_decision")
             provenance = {"kind": kind, "deviceDelegation": device_origin}
+        try:
+            experience_options = (self_evolve_overrides(meta.get("self_evolve", {}))
+                                  if self._experience_defaults is not None else {})
+        except ValueError as exc:
+            raise RequestError(-32602, str(exc), {"code": "INVALID_SELF_EVOLVE"}) from exc
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
         if session_id in self._waking_prompts:
@@ -4328,9 +4360,10 @@ class BoxACPAgent:
                                 return await self._prompt_for_device_expert(
                                     params, session_id, state, turn_id, prepared_input,
                                 )
-                            return await self._prompt_for_session(
-                                params, session_id, state, turn_id, context, prepared_input,
-                            )
+                            async with self_evolve_turn(state, **experience_options):
+                                return await self._prompt_for_session(
+                                    params, session_id, state, turn_id, context, prepared_input,
+                                )
                         except Exception:
                             if state._retired_after_cancel:
                                 # A revoked runtime may reach a closed log while
@@ -4782,22 +4815,35 @@ class BoxACPAgent:
 
             connector_choice = prompt_meta.get("connector_continuation")
             skipped_connector_id = None
+            skipped_connector_ids = frozenset()
             if isinstance(connector_choice, dict) and _meta_string(connector_choice, "request_id"):
                 connector_id = connector_choice.get("skip_connector_id")
                 if isinstance(connector_id, str) and _CONNECTOR_ID_PATTERN.fullmatch(connector_id):
                     skipped_connector_id = connector_id
+                candidates = connector_choice.get("skip_connector_ids")
+                if isinstance(candidates, list) and len(candidates) <= 3:
+                    skipped_connector_ids = frozenset(
+                        cid for cid in candidates
+                        if isinstance(cid, str) and _CONNECTOR_ID_PATTERN.fullmatch(cid)
+                    )
             component_choice = prompt_meta.get("component_continuation")
             skip_video = (isinstance(component_choice, dict) and bool(_meta_string(component_choice, "request_id"))
                           and component_choice.get("skip_component_id") == "video-generation")
             discovery = getattr(state.agent, "connector_discovery", None)
             if discovery is not None:
-                discovery.update(prompt_meta.get("connector_discovery"),
-                                 skipped_connector_id=skipped_connector_id, ready_only=skip_video)
+                discovery.update(
+                    prompt_meta.get("connector_discovery"),
+                    skipped_connector_id=skipped_connector_id,
+                    skipped_connector_ids=skipped_connector_ids,
+                    ready_only=skip_video,
+                )
                 snapshot = prompt_meta.get("connector_discovery")
                 if state.resume_params and state.resume_params.field_meta.get("connector_discovery") != snapshot:
                     state.remember_binding_change(connector_discovery=snapshot)
             skill_tool = state.agent.tools.get("get_skill")
             if isinstance(skill_tool, GetSkillTool):
+                # A partial selection excludes only the remaining candidates. The desktop
+                # also supplies skip_connector_id when the entire card was skipped.
                 skill_tool.allow_component_setup = not (skip_video or skipped_connector_id)
                 skill_tool.skip_video_generation = skip_video
             selected_connector_ids = _connector_ids_from_meta(prompt_meta)
@@ -4860,7 +4906,8 @@ class BoxACPAgent:
                 if discovery is None or discovery.available:
                     host_connector_status = _connector_status_context(
                         state.selected_connector_ids,
-                        discovery.prompt_statuses() if discovery is not None else state.connector_statuses,
+                        discovery.prompt_statuses(lambda: _connected_connector_ids(state.selected_connector_ids))
+                        if discovery is not None else state.connector_statuses,
                         discovery is None and state.connector_status_unavailable,
                     )
             except Exception as exc:
@@ -6318,6 +6365,7 @@ class BoxACPAgent:
             if source is not None and not isinstance(source, str):
                 return {"success": False, "error": "source must be a string"}
             from box_agent.tools.mcp_loader import (
+                bind_mcp_recovery_notifications,
                 get_all_mcp_tools,
                 get_mcp_tools_for_server,
                 reconcile_mcp_sources,
@@ -6329,17 +6377,19 @@ class BoxACPAgent:
                     return {"success": False, "error": "source and config are required"}
                 connector_ids = params.get("connectorIds")
                 if connector_ids is not None:
-                    result = await replace_mcp_source(source, config, connector_ids)
+                    update = replace_mcp_source(source, config, connector_ids)
                 else:
-                    result = await replace_mcp_source(source, config)
+                    update = replace_mcp_source(source, config)
             elif source == "standard-plugin" and "serverNames" in params:
                 names = params["serverNames"]
                 if (not isinstance(names, list) or not 1 <= len(names) <= 64
                         or not all(isinstance(name, str) and name.strip() and len(name) <= 128 for name in names)):
                     return {"success": False, "error": "Invalid standard plugin serverNames"}
-                result = await reconcile_mcp_sources(source, server_names=frozenset(names))
+                update = reconcile_mcp_sources(source, server_names=frozenset(names))
             else:
-                result = await reconcile_mcp_sources(source)
+                update = reconcile_mcp_sources(source)
+            with bind_mcp_recovery_notifications(self._notify_mcp_status_changed):
+                result = await update
             if not self._config.tools.mcp.deferred_loading_enabled:
                 self._sync_mcp_registries(get_all_mcp_tools())
             injected = 0
@@ -7582,12 +7632,14 @@ class BoxACPAgent:
                                 },
                             ))
 
-                        case ProgressEvent(step=s, content=text):
+                        case ProgressEvent(step=s, content=text, activity=activity):
                             payload = {
                                 "type": "agent_progress",
                                 "step": s,
                                 "content": text,
                             }
+                            if activity:
+                                payload["activity"] = activity
                             log.debug("progress", session_id=session_id, step=s, content=text)
                             await _send_progress(
                                 update_tool_call(f"agent-progress-{s}", raw_output=payload),
@@ -7788,6 +7840,11 @@ class BoxACPAgent:
                             app_marker = self._mcp_apps.marker(state, tid)
                             if app_marker is not None:
                                 result_update.field_meta = {"mcpApp": app_marker}
+                            if server_name:
+                                result_update.field_meta = {
+                                    **(result_update.field_meta or {}),
+                                    "tool_name": tname, "server_name": server_name,
+                                }
                             if (tname == "mcp_app_followup" and ok and isinstance(raw_output, dict)
                                     and raw_output.get("type") == "mcp_app_followup"):
                                 result_update.field_meta = {
@@ -8027,10 +8084,12 @@ class BoxACPAgent:
                                 case ErrorEvent(message=msg):
                                     progress["event"] = "error"
                                     progress["message"] = msg
-                                case ProgressEvent(step=s, content=content):
+                                case ProgressEvent(step=s, content=content, activity=activity):
                                     progress["event"] = "agent_progress"
                                     progress["step"] = s
                                     progress["content"] = content
+                                    if activity:
+                                        progress["activity"] = activity
                                 case LLMOutputEvent(
                                     step=s,
                                     content=content,
@@ -8864,15 +8923,23 @@ async def run_acp_server(config: Config | None = None) -> None:
         # AgentSideConnection are ready. A cold `npx` server can take tens of
         # seconds to initialize; it must not compete with the protocol
         # handshake or make MCP connection logs look like the readiness gate.
+        from box_agent.tools.mcp_loader import bind_mcp_recovery_notifications
+
+        def server_started() -> None:
+            # The MCP task inherits this context and starts after adapter creation.
+            if server_adapter is not None:
+                server_adapter._notify_mcp_status_changed()
+
         mcp_start_gate = asyncio.Event()
-        base_tools, skill_loader, mcp_task, skill_task = await initialize_base_tools(
-            config,
-            output=_stderr_print,
-            memory_manager=memory_mgr,
-            llm=llm,
-            defer_skills=True,
-            mcp_start_gate=mcp_start_gate,
-        )
+        with bind_mcp_recovery_notifications(server_started):
+            base_tools, skill_loader, mcp_task, skill_task = await initialize_base_tools(
+                config,
+                output=_stderr_print,
+                memory_manager=memory_mgr,
+                llm=llm,
+                defer_skills=True,
+                mcp_start_gate=mcp_start_gate,
+            )
         prompt_path = Config.find_prompt_file(config.agent.system_prompt_path, "system_prompt.md")
         if prompt_path and prompt_path.exists():
             # Keep {{.CurrentDate}} unrendered: build_acp_session_prompt renders

@@ -501,33 +501,8 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
 
     lines = [f"- 视频生成（HyperFrames）状态：{', '.join(parts)}"]
     if state.available is True:
-        lines.append(
-            "  - 当视频、动画、MP4/GIF、motion graphics、短片或可渲染 HTML 动画已选用本地 HyperFrames 方案时，"
-            "尊重用户指定的工具。按目录 workflow_role=entry 读取制作指南。若入口是 `hyperframes-video-director`，"
-            "直接按该指南制作。无入口时用 `hyperframes-video`。"
-            "仅分析视频、讨论方案或制作非视频内容时无需加载。"
-            "先处理实际素材或写入工程，不预查环境和工具源码。可选渲染器仅按需探测，缺失就跳过，不安装。"
-            "临时绘制或混音脚本属于内容制作，修改软件项目时仍遵循工程规范。"
-        )
-        lines.append(
-            "  - 使用宿主 `HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH` 和 `HYPERFRAMES_FFPROBE_PATH`。"
-            "按返回的 next_chunk_index 续写长文件，不复制 [Full tool-call argument omitted from model history]。"
-            "动态镜头核对主体动作和切点衔接，整图推拉与装饰动效不能代替主体动作。"
-            "主体与环境接触时复用指南里的绘制工具，按支点处理遮挡和反馈，用 inspect_images 同看全景和接触局部。"
-            "渲染后看实际成片的抽帧或 contact sheet 做视觉验收。"
-            "只补缺项、异常或变更影响的部分。read_video 也会抽帧，有未覆盖的片段或语音任务再用。"
-        )
-        lines.append(
-            "  - 仅在选用 HyperFrames 的镜头需要 HTML 时，使用托管的 `HYPERFRAMES_RUNNER_PATH`、"
-            "`HYPERFRAMES_CLI_PATH` 和 `HYPERFRAMES_TEMPLATE_DIR`。网页转视频优先保真录制原页面的真实渲染结果，"
-            "不要重写文案、重做布局或生成相似页面。套壳空白或失真时用托管 Chromium 直接采集原 HTML 帧并用 ffmpeg 编码。"
-            "新建 HTML 用 `cp -R \"$HYPERFRAMES_TEMPLATE_DIR\"/. <project-dir>/`。只保留一个入口，根节点声明 "
-            "`data-composition-id`、`data-start`、`data-duration`、`data-width`、`data-height`，注册匹配的 "
-            "`window.__timelines[...]`，`window.hyperframesReady` 必须等待资源 load/decode。"
-            "预览用 `$BOX_AGENT_NODE \"$HYPERFRAMES_RUNNER_PATH\" ...`，inspect/render 传目录，不把 ID 当文件路径。"
-            "用 scripts/render.py 严格导出，把 StaticGuard stderr 当作失败。禁用 npx --yes，不要用 `rm -rf` 清理帧目录。"
-        )
-    elif state.setup_supported:
+        return lines
+    if state.setup_supported:
         lines.append(
             "  - 本地视频插件尚未就绪。用户明确选择本地 HyperFrames 或要求安装，且本次未跳过设置时，"
             "调用 get_skill('hyperframes-video') 取得宿主的安装/修复入口并等待用户操作。"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +33,8 @@ from .tools.setup import (
     render_system_prompt_template,
 )
 from .prompt_capabilities import (
-    render_image_generation_policy, render_web_access_policy, resolve_capability_placeholders,
+    render_apply_patch_guidance, render_image_generation_policy, render_web_access_policy,
+    resolve_capability_placeholders,
 )
 from .project_context import (
     WORKSPACE_STATEMENT_PREFIX, append_prompt_segment, build_project_workspace_mode_prompt, compose_prompt_segments,
@@ -47,6 +49,9 @@ from .session_prompts import (
 from .user_paths import state_path
 
 if TYPE_CHECKING:
+    from .agent import AgentRunOptions
+    from .agent_session import AgentSession
+    from .api import RunRequest
     from .plugins.builtins import SessionResources
     from .session_context import AgentIdentity
 
@@ -349,18 +354,24 @@ async def prepare_tools(resources: SessionResources) -> None:
             "loading" if resources.mcp_task is not None and not resources.mcp_task.done()
             else "ready"
         )),
-        **(dict(
-            process_owner_id=options.process_owner_id,
-            bypass_dangerous_command_approval=options.permission_mode == "full_access",
-        ) if options.profile == "acp" else {}),
+        # full_access means the same thing for every entry point (ACP _meta,
+        # CLI --permission-mode): skip the dangerous-command approval prompt.
+        **(dict(bypass_dangerous_command_approval=True)
+           if options.permission_mode == "full_access"
+           and (options.profile == "acp"
+                or _accepts_keyword(workspace_tools_factory, "bypass_dangerous_command_approval"))
+           else {}),
+        **(dict(process_owner_id=options.process_owner_id)
+           if options.profile == "acp" else {}),
     )
     if grant_store is not None:
         # Version protection is independent of filesystem permission mode.
-        from .tools import ReadTool, WriteTool, AppendTool, EditTool, StagedFileWriteTool
+        from .tools import ReadTool, WriteTool, AppendTool, EditTool, ApplyPatchTool, StagedFileWriteTool
         from .tools.bash_tool import BashTool
         from .tools.jupyter_tool import JupyterSandboxTool
         for tool in resources.tools:
-            if isinstance(tool, (ReadTool, WriteTool, AppendTool, EditTool, StagedFileWriteTool, BashTool, JupyterSandboxTool)):
+            if isinstance(tool, (ReadTool, WriteTool, AppendTool, EditTool, ApplyPatchTool,
+                                 StagedFileWriteTool, BashTool, JupyterSandboxTool)):
                 tool._attachment_versions = grant_store.attachment_versions
     resources.tools.extend(host.extra_tools)
     from .plugins.repl import prepare_repl
@@ -370,7 +381,8 @@ async def prepare_tools(resources: SessionResources) -> None:
     if options.profile in {"acp", "cli"} or allow_full_access:
         # Older ACP hosts omit the mode. Their GUI capabilities use the standard tier.
         mode = (options.permission_mode if options.profile == "acp"
-                else "full_access" if allow_full_access else "default")
+                else "full_access" if allow_full_access or options.permission_mode == "full_access"
+                else "default")
         prepare_repl(
             resources, permission_mode=mode,
             cua_service=get_cua_service() if config.tools.enable_mcp else None,
@@ -808,6 +820,7 @@ def _compose_session_prompt(
 
     base_prompt = append(render_web_access_policy(available_tools))
     base_prompt = append(render_image_generation_policy(available_tools))
+    base_prompt = append(render_apply_patch_guidance(available_tools), inherit=False)
 
     if workspace is not None:
         base_prompt = append(
@@ -985,6 +998,55 @@ def create_application_runtime():
     """Create the application scope without exposing plugin internals to adapters."""
     from .plugins.runtime import PluginRuntime
     return PluginRuntime()
+
+
+def self_evolve_defaults(config: Config) -> dict[str, bool]:
+    """Expose only the two user preferences to hosts, never local storage settings."""
+    from .plugins.self_evolve.config import SelfEvolveConfig
+
+    settings = SelfEvolveConfig.model_validate(config.plugins.get("self_evolve", {}))
+    return {"learn": settings.learn, "use_experience": settings.use_experience}
+
+
+def self_evolve_overrides(raw: object) -> dict[str, bool]:
+    """Accept only the public turn switches. Other metadata cannot change local policy."""
+    if not isinstance(raw, dict):
+        raise ValueError("self_evolve must be an object")
+    overrides = {}
+    for name in ("learn", "use_experience"):
+        if name in raw:
+            if not isinstance(raw[name], bool):
+                raise ValueError(f"self_evolve.{name} must be a boolean")
+            overrides[name] = raw[name]
+    return overrides
+
+
+def user_submission_scope(session: AgentSession, request: RunRequest,
+                          options: AgentRunOptions | None) -> AbstractAsyncContextManager[None]:
+    """Prepare CLI and SDK user inputs before validating their selected Skills."""
+    if request.user_message is None and request.user_input is None:
+        # An outer host (ACP) owns the prompt, including its continuations.
+        return nullcontext()
+    switches = self_evolve_overrides(request.metadata.get("self_evolve", {}))
+    return self_evolve_turn(session, **switches, llm=getattr(options, "llm", None), start_runner=True)
+
+
+def self_evolve_turn(session: AgentSession, *, learn: bool | None = None, use_experience: bool | None = None,
+                     llm=None, start_runner: bool = False) -> AbstractAsyncContextManager[None]:
+    """Apply host overrides before Skill selection, without mutating shared Config."""
+    plugins = getattr(session, "plugin_session", None)
+    if plugins is None:
+        return nullcontext()
+
+    from .plugins.self_evolve.bindings import qa_scope
+    from .plugins.self_evolve.config import SelfEvolveConfig
+    from .plugins.self_evolve.runtime import ExperienceRuntime
+
+    runtime = plugins.activation.registry.get(ExperienceRuntime)
+    if runtime is None:
+        return nullcontext()
+    settings = SelfEvolveConfig.for_session(runtime.context, learn=learn, use_experience=use_experience)
+    return qa_scope(session, runtime, settings, llm=llm, start_runner=start_runner)
 
 
 def build_session_permission_policy(config, workspace, permission_mode, filesystem_policy):

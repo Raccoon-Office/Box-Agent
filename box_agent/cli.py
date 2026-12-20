@@ -42,6 +42,7 @@ from box_agent import LLMClient, __version__
 from box_agent.agent_session import AgentSession
 from box_agent.agent_service import AgentService
 from box_agent.api import RunRequest
+from box_agent.session_assembly import self_evolve_defaults
 from box_agent.session_context import HostBindings, SessionOptions
 from box_agent.cli_renderer import render_agent_events
 from box_agent.agent_runtime import (
@@ -360,6 +361,7 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
     image_api_key = config.image_generation.api_key if show_secrets else _mask_secret(config.image_generation.api_key)
     return {
         "config_file": str(config_path),
+        "plugins": {"self_evolve": self_evolve_defaults(config)},
         "llm": {
             "provider": config.llm.provider,
             "api_base": config.llm.api_base,
@@ -478,6 +480,8 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     print(f"  goal_autopilot    : {agent['goal_autopilot_enabled']} ({agent['goal_autopilot_max_turns']} turns, no-progress {agent['goal_autopilot_no_progress_turns']})")
     print(f"  context_resources : {agent['context_resource_dedup_enabled']}")
     print(f"  enable_memory     : {agent['enable_memory']}")
+    experience = summary["plugins"]["self_evolve"]
+    print(f"  self_evolve       : learn={experience['learn']} use_experience={experience['use_experience']}")
 
     tool_limits = summary["tool_limits"]
     print(f"\n{Colors.BOLD}Tool limits{Colors.RESET}")
@@ -1137,6 +1141,23 @@ def _workspace_from_args(args: argparse.Namespace) -> Path:
     return Path.cwd()
 
 
+def add_self_evolve_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--learn", action=argparse.BooleanOptionalAction,
+                        help="Learn Skill experience from new user turns")
+    parser.add_argument("--use-experience", action=argparse.BooleanOptionalAction,
+                        help="Read published user Skill documents when available")
+
+
+def with_self_evolve_options(config: Config, *, learn: bool | None, use_experience: bool | None) -> Config:
+    """Keep command-line overrides local to this invocation."""
+    overrides = {key: value for key, value in (("learn", learn), ("use_experience", use_experience))
+                 if value is not None}
+    if not overrides:
+        return config
+    settings = {**config.plugins.get("self_evolve", {}), **overrides}
+    return config.model_copy(update={"plugins": {**config.plugins, "self_evolve": settings}})
+
+
 def parse_args() -> argparse.Namespace:
     """Parse command line arguments
 
@@ -1187,6 +1208,7 @@ Examples:
         default=None,
         help="Execute a task non-interactively and exit",
     )
+    add_self_evolve_arguments(parser)
     parser.add_argument(
         "--goal",
         type=str,
@@ -1228,6 +1250,17 @@ Examples:
         "--no-sandbox",
         action="store_true",
         help="Disable Jupyter sandbox mode (sandbox is enabled by default)",
+    )
+    parser.add_argument(
+        "--permission-mode",
+        choices=("default", "full_access"),
+        default="default",
+        help=(
+            "Session permission mode, matching ACP _meta.permission_mode. "
+            "full_access removes the workspace boundary and skips the dangerous-command "
+            "approval (so --task can delete files); hard product blocks and deletion "
+            "backups still apply."
+        ),
     )
 
     parser.add_argument(
@@ -1429,7 +1462,9 @@ def cmd_config(
                 yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False),
                 encoding="utf-8",
             )
-            Config.from_yaml(config_path)
+            updated = Config.from_yaml(config_path)
+            if yaml_parts[:2] == ["plugins", "self_evolve"]:
+                self_evolve_defaults(updated)
         except Exception as e:
             if old_text is not None:
                 config_path.write_text(old_text, encoding="utf-8")
@@ -1450,10 +1485,10 @@ def cmd_config(
 
     try:
         config = Config.from_yaml(config_path)
+        summary = _config_summary(config, config_path, show_secrets=show_secrets)
     except Exception as e:
         return _config_exit_error(f"Could not parse config: {_config_error_details(e)}", json_output)
 
-    summary = _config_summary(config, config_path, show_secrets=show_secrets)
     if get_key:
         try:
             display_parts = _normalize_display_path(get_key)
@@ -2089,6 +2124,9 @@ async def run_agent(
     goal_autopilot_enabled: bool = True,
     *,
     session_id: str | None = None,
+    learn: bool | None = None,
+    use_experience: bool | None = None,
+    permission_mode: str = "default",
 ) -> int:
     """Run Agent in interactive or non-interactive mode.
 
@@ -2103,6 +2141,8 @@ async def run_agent(
         force_plan_start: If True, require the next turn to publish a plan first
         goal_autopilot_enabled: If True, continue active goals in --task mode within configured budgets
         session_id: Optional logical session ID, supplied by keyword
+        learn: Override learning for user turns in this CLI invocation
+        use_experience: Override use of published Skill documents for this invocation
     """
     session_start = datetime.now()
     # One CLI process is one agent session → one managed BrowserContext.
@@ -2301,8 +2341,10 @@ async def run_agent(
             print(f"{Colors.DIM}Skipping startup API verification (--no-verify-api).{Colors.RESET}")
 
         # The CLI owns connectivity and UI; Session plugins prepare capabilities.
+        config = with_self_evolve_options(config, learn=learn, use_experience=use_experience)
         non_interactive = task is not None
-        allow_full_access = config.tools.allow_full_access
+        full_access_mode = permission_mode == "full_access"
+        allow_full_access = full_access_mode or config.tools.allow_full_access
         cli_env_context = build_cli_env_context()
         logical_session_id = (session_id or "").strip() or f"cli-{uuid4().hex}"
         legacy_goal_file = not bool((session_id or "").strip())
@@ -2320,6 +2362,8 @@ async def run_agent(
                 auto_resolve_decisions=non_interactive,
                 session_mode="code_agent" if code_workspace else None,
                 shell_python_path=resolve_cli_shell_python(),
+                **(dict(allow_full_access=True, permission_mode="full_access")
+                   if full_access_mode else {}),
             ),
             host=HostBindings(
                 llm_client=llm_client, session_log=session_log,
@@ -2341,8 +2385,10 @@ async def run_agent(
             grant_store = agent_session.grant_store
             if not allow_full_access:
                 print(f"{Colors.YELLOW}🔒 Safety mode: tools restricted to workspace ({workspace_dir}){Colors.RESET}")
-            if non_interactive:
-                print(f"{Colors.YELLOW}🔒 Non-interactive mode: commands requiring safety approval will be rejected{Colors.RESET}")
+            if full_access_mode:
+                print(f"{Colors.YELLOW}⚠️  Full access mode: dangerous-command approval is skipped (deletions are still backed up){Colors.RESET}")
+            elif non_interactive:
+                print(f"{Colors.YELLOW}🔒 Non-interactive mode: commands requiring safety approval will be rejected (use --permission-mode full_access to allow them){Colors.RESET}")
             if skill_loader:
                 print(f"{Colors.GREEN}✅ {len(skill_loader.loaded_skills)} skills available (injected per-turn via keyword filter){Colors.RESET}")
             if sandbox_mode:
@@ -2578,6 +2624,7 @@ async def run_agent(
                         )
                     if json_summary:
                         _json_print({
+                            "self_evolve": self_evolve_defaults(agent_session.config),
                             "ok": ok,
                             "error": error,
                             "runStatus": run_status,
@@ -3095,6 +3142,9 @@ def main() -> int:
                 task=args.task,
                 initial_goal=args.goal,
                 session_id=getattr(args, "session_id", None),
+                learn=getattr(args, "learn", None),
+                use_experience=getattr(args, "use_experience", None),
+                permission_mode=getattr(args, "permission_mode", "default"),
                 sandbox_mode=not args.no_sandbox,
                 verify_api=not args.no_verify_api,
                 json_summary=args.json,

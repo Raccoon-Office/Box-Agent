@@ -110,6 +110,25 @@ def _is_link(info) -> bool:
             or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
+def conversation_header(root: Path, plugin_id: str) -> dict:
+    """Read only the installed native manifest. Optional UI never gates package discovery."""
+    path = root / "plugin.json"
+    if (not root.is_absolute() or root.name != "root" or path.resolve(strict=True) != path
+            or _is_link(path.lstat())):
+        raise ValueError("Invalid plugin manifest")
+    manifest = _MetadataReader(None).read_json(path)
+    # The validated projection owns the version. A native package can omit it
+    # or use a non-portable version that the installer maps to a different ID.
+    if manifest.get("name") != plugin_id:
+        raise ValueError("Plugin identity changed")
+    header = manifest
+    for key in ("extensions", "com.raccoon", "conversationHeader"):
+        header = header.get(key)
+        if not isinstance(header, dict):
+            raise ValueError("Missing conversation header")
+    return header
+
+
 def _package_entries(root: Path) -> dict[str, Path]:
     # Hosts may copy the entire selected package, not just the metadata files.
     # Never follow a link/junction or open a special file (e.g. a named pipe).
@@ -244,7 +263,13 @@ def needs_cloud_version_retry(inspected_version: str, projected_version: str) ->
             and projected_version.startswith("unversioned-"))
 
 
-def _mcp_value(entries: dict[str, Path], value: object) -> None:
+def _option_operand(value: str) -> str:
+    """Inspect a whole option operand without rewriting the original argument."""
+    key, separator, operand = value.partition("=")
+    return operand if separator and re.fullmatch(r"-{0,2}\w[\w.+-]*", key) else value
+
+
+def _mcp_value(entries: dict[str, Path], value: object, *, argument: bool = False) -> None:
     """Validate literals and relocatable paths; do not consult the process environment."""
     if not isinstance(value, str) or re.search(r"[\x00-\x1f\ud800-\udfff]|%[^%]+%", value):
         raise ValueError("Invalid MCP argument/environment value")
@@ -254,8 +279,13 @@ def _mcp_value(entries: dict[str, Path], value: object) -> None:
             path = _relative(suffix)
             if "$" in suffix or (prefix == "${PLUGIN_ROOT}" and path.as_posix() not in entries):
                 raise ValueError("Invalid package path in MCP definition")
-    elif ("$" in value or slash or "\\" in value or value.startswith("~")
-          or PureWindowsPath(value).drive or value == ".."):
+        return
+    # A slash in argv can be literal (e.g. @scope/package). Still reject explicit
+    # filesystem paths and traversal, including in --option=value operands.
+    if argument and slash:
+        value = _option_operand(value)
+    if ("$" in value or "\\" in value or value.startswith(("~", "/", "./")) or PureWindowsPath(value).drive
+            or ".." in value.split("/") or (slash and (not argument or value.lower().startswith("file:")))):
         raise ValueError("MCP paths must start with ${PLUGIN_ROOT} or ${PLUGIN_DATA}")
 
 
@@ -288,22 +318,27 @@ def _validate_server(entries: dict[str, Path], name: str, definition: object, *,
         base, slash, tail = cwd.partition("/")
         if slash and base == "${PLUGIN_ROOT}" and not entries[_relative(tail).as_posix()].is_dir():
             raise ValueError("MCP working directory is not a directory")
-    for value in (*args, *env.values()):
+
+    def validate_parameter(value: object, *, argument: bool) -> None:
         if native and isinstance(value, str):
             literal, count = re.subn(r"\$\{PLUGIN_(?:ROOT|DATA)\}", "", value)
             # Apply the portable path contract to a whole option value only.
             # Other templates are opaque; never split or rewrite the actual argv/env.
             if count == 1:
-                key, _, operand = value.partition("=")
-                if (operand.startswith(("${PLUGIN_ROOT}/", "${PLUGIN_DATA}/"))
-                        and re.fullmatch(r"-{0,2}\w[\w.+-]*", key)):
+                operand = _option_operand(value)
+                if operand.startswith(("${PLUGIN_ROOT}/", "${PLUGIN_DATA}/")):
                     value = operand
             if count and (count > 1 or not value.startswith("${PLUGIN_")):
                 if (re.search(r"[$\\\x00-\x1f\ud800-\udfff]|%[^%]+%", literal)
                         or ".." in literal.split("/") or value.startswith(("/", "~")) or PureWindowsPath(value).drive):
                     raise ValueError("Invalid MCP template")
-                continue
-        _mcp_value(entries, value)
+                return
+        _mcp_value(entries, value, argument=argument)
+
+    for arg in args:
+        validate_parameter(arg, argument=True)
+    for item in env.values():
+        validate_parameter(item, argument=False)
 
 
 def _servers(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,

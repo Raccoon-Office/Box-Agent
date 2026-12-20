@@ -227,11 +227,14 @@ async def test_provider_usage_guides_next_request_and_charges_changed_tools(chan
         tools={"read_data": ReadTool()}, token_limit=17_100, max_steps=2,
     )]
 
+    assert len(provider.main_requests) == 2
     if change_schema:
-        assert len(provider.main_requests) == 1
-        assert any(isinstance(event, ErrorEvent) for event in events)
+        summary, = (event for event in events if isinstance(event, SummarizationEvent))
+        assert summary.mode == "fallback" and summary.estimated_after <= 17_100
+        assert "请整理工作计划和待办" in provider.main_requests[-1][-1].content
+        assert not any(isinstance(event, ErrorEvent) for event in events)
+        assert events[-1].stop_reason == StopReason.END_TURN
     else:
-        assert len(provider.main_requests) == 2
         assert any(message.role == "tool" and "工具返回的结果" in message.content
                    for message in provider.main_requests[-1])
         assert not any(isinstance(event, (SummarizationEvent, ErrorEvent)) for event in events)
@@ -239,8 +242,8 @@ async def test_provider_usage_guides_next_request_and_charges_changed_tools(chan
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previous_usage", [False, True])
-async def test_underestimated_unicode_user_input_is_blocked_without_provider_call(previous_usage):
-    original = "龘 " * 17_000
+async def test_underestimated_unicode_input_only_sends_bounded_excerpts(previous_usage):
+    original = "START " + "龘 " * 17_000 + " END"
     messages = [Message(role="system", content="system")]
     if previous_usage:
         messages.append(Message(role="assistant", content="old answer",
@@ -251,16 +254,17 @@ async def test_underestimated_unicode_user_input_is_blocked_without_provider_cal
             llm=llm, messages=messages, tools={},
             token_limit=derive_context_token_limit(20_000, 1_000), max_steps=1,
         )]
-    assert requests == []
-    assert any(isinstance(event, SummarizationEvent) for event in events)
-    assert any(isinstance(event, ErrorEvent) for event in events)
-    assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.ERROR for event in events)
-    if previous_usage:
-        assert messages[-2].source == "user" and messages[-2].content == original
-    else:
-        head = messages[1]
-        assert head.compaction_node == "fallback_head" and head.earlier_user_messages == [original]
-        assert original in head.model_content()
+    request, = requests
+    assert any(isinstance(event, SummarizationEvent) and event.mode == "fallback" for event in events)
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    assert events[-1].stop_reason == StopReason.END_TURN
+    head = messages[1]
+    assert head.compaction_node == "fallback_head" and head.earlier_user_messages == [original]
+    sent = request["messages"][-1]["content"]
+    assert "START " in sent and " END" in sent and "latest request content omitted" in sent
+    assert original not in sent
+    wire = [Message(role=m["role"], content=m["content"]) for m in request["messages"]]
+    assert _fallback_context_estimate(wire, {}, llm=llm) <= derive_context_token_limit(20_000, 1_000)
 
 
 @pytest.mark.parametrize("change", ["same", "removed", "duplicate", "text", "role", "image"])
@@ -417,12 +421,15 @@ async def test_new_tool_schema_after_usage_is_compacted_then_blocked_locally():
             llm=llm, messages=messages, tools={"large_tool": LargeTool()},
             token_limit=17_100, max_steps=1,
         )]
-    assert any(isinstance(event, SummarizationEvent) and event.mode == "blocked" for event in events)
-    assert any(isinstance(event, ErrorEvent) for event in events)
+    assert not any(isinstance(event, SummarizationEvent) for event in events)
+    assert any(isinstance(event, ErrorEvent) and event.error_code == "CONTEXT_INPUT_BUDGET_EXCEEDED"
+               for event in events)
+    assert events[-1].stop_reason == StopReason.ERROR
+    assert [m.content for m in messages] == ["system", "before tool activation", "old answer", "continue"]
     assert len(requests) == 1  # Only the independent summary fits without the schema.
     assert requests[0]["messages"][-1]["content"].startswith(_SUMMARY_REQUEST)
     assert not requests[0].get("tools")
-    assert any(isinstance(event, SummarizationEvent) and event.summary_path == "independent" for event in events)
+    assert requests[0]["messages"][0]["content"] == "You are a helpful AI assistant tasked with summarizing conversations."
 
 
 @pytest.mark.parametrize("binding,client_window,expected", [
@@ -476,9 +483,11 @@ async def test_async_text_counter_uses_local_bound_instead_of_bypassing_budget()
     class Provider:
         estimate_text_tokens = AsyncMock()
 
-        async def generate_stream(self, **kwargs):
-            pytest.fail("Over-budget input must stay local")
-            yield
+        async def generate_stream(self, messages, **kwargs):
+            assert _fallback_context_estimate(messages, {}, llm=self) <= 1_000
+            assert "latest request content omitted" in messages[-1].content
+            yield StreamEvent(type="text", delta="done")
+            yield StreamEvent(type="finish", finish_reason="stop")
 
     provider = Provider()
     events = [event async for event in run_agent_loop(
@@ -486,4 +495,5 @@ async def test_async_text_counter_uses_local_bound_instead_of_bypassing_budget()
         messages=[Message(role="system", content="system"), Message(role="user", content="龘" * 1_000)],
     )]
     provider.estimate_text_tokens.assert_not_called()
-    assert any(isinstance(event, ErrorEvent) and event.error_category == "context_length" for event in events)
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    assert events[-1].stop_reason == StopReason.END_TURN

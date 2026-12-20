@@ -308,6 +308,8 @@ def test_named_fields_do_not_rewrite_user_maps_or_tool_arguments():
     options = {"custom_flag": {"turnId": "opaque", "file_name": "README.md"}}
     meta = request_metadata({
         "filesystemPolicy": {"sessionWorkspaceRoot": "/home", "allowedDirectories": []},
+        "hostCapabilities": {"connectorDiscovery": 1, "connectorRecommendation": 1, "connectorSearch": 1},
+        "connectorContinuation": {"skipConnectorIds": ["first", "second"]},
         "connectorDiscovery": {"schemaVersion": 1, "entries": [{"executionReady": True}]},
         "envContext": {"cli": {"my_tool": "/bin/tool"}},
         "sessionContinuation": {"messages": [{"imageRefs": [{"mediaType": "image/png"}]}]},
@@ -316,6 +318,8 @@ def test_named_fields_do_not_rewrite_user_maps_or_tool_arguments():
     })
     assert meta == {
         "filesystem_policy": {"session_workspace_root": "/home", "allowed_directories": []},
+        "host_capabilities": {"connector_discovery": 1, "connector_recommendation": 1, "connector_search": 1},
+        "connector_continuation": {"skip_connector_ids": ["first", "second"]},
         "connector_discovery": {"schema_version": 1, "entries": [{"execution_ready": True}]},
         "env_context": {"cli": {"my_tool": "/bin/tool"}},
         "session_continuation": {"messages": [{"image_refs": [{"media_type": "image/png"}]}]},
@@ -339,6 +343,8 @@ def test_named_fields_do_not_rewrite_user_maps_or_tool_arguments():
 
 @pytest.mark.parametrize("raw", [
     {"turn_id": "obsolete"},
+    {"self_evolve": {"learn": True}},
+    {"selfEvolve": {"use_experience": True}},
     {"turnId": "same", "turn_id": "same"},
     {"historyEdit": {"target_turn_id": "old", "expectedRevisionId": "initial"}},
     {"userDecision": {"decision_kind": "choice"}},

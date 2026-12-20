@@ -381,6 +381,11 @@ class SkillRuntime:
             self._legacy_system_suffix = suffix
             self._legacy_system_suffixes = tuple(dict.fromkeys((*self._legacy_system_suffixes, suffix)))
 
+    async def validate_history_restore(self, records: list[dict[str, Any]]) -> None:
+        """Check an edit with the live session's recovery policy without changing its reads."""
+        candidate = SkillRuntime(self.loader, allow_partial_restore=self._allow_partial_restore)
+        await candidate.arestore_records(records)
+
     async def arestore_records(self, records: list[dict[str, Any]]) -> None:
         """Validate only sources in a worker; restore session facts on the caller."""
         if not self._allow_partial_restore:

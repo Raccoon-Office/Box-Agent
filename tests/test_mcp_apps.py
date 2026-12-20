@@ -175,10 +175,10 @@ def test_app_workflow_guidance_preserves_server_descriptor(monkeypatch, legacy):
     assert tool.description.startswith("Find flights\n\n")
     assert mcp_apps.MCP_APP_MODEL_GUIDANCE in tool.description
     assert "register the card" in tool.description
-    assert "before calling start in that same response" in tool.description
-    assert "use list only if that ID is unavailable" in tool.description
-    assert "Do not repeat the invitation after start returns" in tool.description
-    assert "start before inviting" not in tool.description
+    assert "before any follow-up call" in tool.description
+    assert "Without this tool" in tool.description and "read-only tools" in tool.description
+    for detail in ("tool_call_id", "watch_id", "compare_paths", "report_execution_result"):
+        assert detail not in tool.description
     assert "30-second" not in tool.description
     assert "5 seconds apart" not in tool.description
     assert "Actually wait between checks using an available tool" not in tool.description

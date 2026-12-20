@@ -6,6 +6,15 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-17 — Local standard plugin header Apps
+
+- The [header contract](../integration/mcp-apps.md#本机标准插件的会话标题栏)
+  adds a session-bound alternative to saved-card IDs for local plugins.
+  Only the desktop main process supplies the active installation and holds the
+  resulting binding. Existing cards still require their original snapshots.
+- Pair the Agent runtime and desktop updates. Rolling back the Agent disables
+  interactive headers on the new desktop. No persisted data migration is needed.
+
 ## 2026-12-17 — Main turn limits
 
 - CLI and desktop main turns no longer wrap up or stop at 300 steps or
@@ -245,6 +254,17 @@ Linux are unchanged. Rollback is a runtime revert. See the
   later Head or installed runtime passed. Rebuild, install, restart, fresh-task
   desktop validation, and real provider acceptance remain separate release
   checks; earlier runtime evidence cannot certify the main-synchronized Head.
+
+## Optional analytics for Skill learning
+
+- [Analytics](../../box_agent/plugins/analytics/README.md) requires an explicit
+  opt-in and a project key from the host environment. Learning reports the
+  source session ID once per job after saving an active Skill experience.
+  Recovery skips turns without a matching project marker. No migration is needed.
+- Delivery can drop events on overflow, failure or exit. Disable
+  `plugins.analytics.enabled` and restart to stop reporting. Check
+  `tests/test_analytics_plugin.py` and `tests/test_self_evolve_analytics.py`
+  for payload, recovery, blocked network and shutdown coverage.
 
 ## Desktop-managed builtin Skill sources (PR #269)
 

@@ -148,3 +148,4 @@ async def _prompt_choice() -> str:
         return await loop.run_in_executor(None, _read_with_echo)
     except (EOFError, KeyboardInterrupt):
         return ""
+

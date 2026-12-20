@@ -658,17 +658,27 @@ def inspect_video(path: Path, args) -> dict:
     size = [stream["width"], stream["height"]]
     audio_stream = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
     audio = audio_stream is not None
-    issues = []
-    if args.size and args.size != size:
-        issues.append("unexpected frame size")
-    if args.duration and abs(args.duration - duration) > 1 / rate:
-        issues.append("unexpected duration")
-    if args.fps and abs(args.fps - rate) > 0.01:
-        issues.append("unexpected frame rate")
-    if args.codec and args.codec != stream["codec_name"]:
-        issues.append("unexpected codec")
-    if args.silent and audio:
-        issues.append("unexpected audio track")
+    # Record only requested checks. Frame differences cannot establish visual intent.
+    issues, passed, review_needed = [], [], ["visual_motion"]
+    if audio:
+        review_needed.extend(["listening", "audio_sync"])
+
+    def check(label, matches, error):
+        if matches:
+            passed.append(label)
+        else:
+            issues.append(error)
+
+    if args.size:
+        check("size", args.size == size, "unexpected frame size")
+    if args.duration:
+        check("duration", abs(args.duration - duration) <= 1 / rate, "unexpected duration")
+    if args.fps:
+        check("fps", abs(args.fps - rate) <= 0.01, "unexpected frame rate")
+    if args.codec:
+        check("codec", args.codec == stream["codec_name"], "unexpected codec")
+    if args.silent:
+        check("no_audio_track", not audio, "unexpected audio track")
 
     frames = max(1, int(stream.get("nb_frames") or round(duration * rate)))
     windows = motion_windows(args.expect_motion, duration, rate, frames)
@@ -735,19 +745,24 @@ def inspect_video(path: Path, args) -> dict:
                 os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-v", "error", "-xerror",
                 "-abort_on", "empty_output", "-i", source, "-map", "0:a:0", "-f", "null", "-",
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
-            if decoded.returncode:
-                issues.append("could not decode required audio track")
-            elif mix or cues:
+            check("audio_decode", not decoded.returncode, "could not decode required audio track")
+            if not decoded.returncode and (mix or cues):
                 video_start = max(0., float(stream.get("start_time", 0)) - float(info["format"].get("start_time", 0)))
                 if mix:
                     alignment = audio_alignment(source, mix, duration, rate, video_start)
                     extra["audio_alignment"] = alignment
+                    if alignment["status"] == "aligned":
+                        passed.append("mix_alignment")
+                    elif alignment["status"] != "shifted":
+                        review_needed.append("mix_alignment")
                     if alignment["status"] == "shifted":
                         issues.append("exported audio offset from reference mix exceeds one frame "
                                       f"({alignment['offset_ms']:+g} ms)")
                 if cues:
                     extra["audio_cues"] = [audio_cue(source, stem, t, duration, rate, video_start)
                                            for t, stem in cues]
+                    for i, cue in enumerate(extra["audio_cues"]):
+                        (passed if cue["status"] == "matched" else review_needed).append(f"audio_cues[{i}]")
     if args.steady_region:
         # Only test a region the author declares invariant. Sample every frame
         # at three bytes per frame so a brief cast between contact frames is visible.
@@ -768,8 +783,7 @@ def inspect_video(path: Path, args) -> dict:
         peak = max(range(3, len(raw), 3), key=change)
         extra["steady_region"] = {"frames": len(raw) // 3, "frame": peak // 3,
                                   "peak_rgb_delta": round(change(peak), 2)}
-        if change(peak) > 3:
-            issues.append(f"colour shift in declared steady region at frame {peak // 3}")
+        check("steady_region", change(peak) <= 3, f"colour shift in declared steady region at frame {peak // 3}")
 
     select = "+".join(f"eq(n,{n})" for n in samples)
     # Share the contact sheet's decode. Normalize variable frame times on the probe
@@ -834,6 +848,11 @@ def inspect_video(path: Path, args) -> dict:
     with args.contact.open("xb") as output:
         output.write(png)
     extra["contact_id"] = hashlib.sha256(png).hexdigest()
+    if extra["motion"] and all(window["moving"] for window in extra["motion"]):
+        passed.append("sampled_frame_difference")
+    if extra.get("warnings"):
+        review_needed.append("warnings")
+    extra["verification"] = {"passed": passed, "failed": issues, "needs_review": review_needed}
     return {"codec": stream["codec_name"], "size": size, "fps": rate, "duration": duration, "audio": audio,
             "contact": str(args.contact), "visual_review": "required", "issues": issues, **extra}
 

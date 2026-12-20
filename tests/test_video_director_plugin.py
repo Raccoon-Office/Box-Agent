@@ -33,10 +33,13 @@ def plugin(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("query", [
+    "制作一条有旁白的科普短片", "把 PPT 转成视频", "Render an MP4",
+    "剪辑成一条产品宣传片", "导出 GIF 动图", "制作一条 motion graphic",
+    "Edit clips", "Make two short clips", "Create a GSAP timeline",
     "帮我做一段 3D 动画", "制作三维机械联动动画", "生成 3D 产品展示动画",
     "Make a 3D animation", "Render a 3D product animation", "做个 Blender 动画",
 ])
-def test_3d_animation_uses_the_regular_skill_catalog(plugin, query):
+def test_video_and_animation_use_the_regular_skill_catalog(plugin, query):
     selector = SkillSelector(plugin)
     catalog = selector.render_catalog(query, refresh=False)
     assert selector.matched_skill_names == tuple(s.name for s in plugin.filter_by_query(query))
@@ -44,6 +47,17 @@ def test_3d_animation_uses_the_regular_skill_catalog(plugin, query):
     assert "workflow_role" not in catalog
     assert plugin.get_skill(DIRECTOR).description in catalog
     assert "低成本预览" not in catalog
+
+
+@pytest.mark.parametrize("query", ["clip", "clips"])
+def test_clip_search_finds_both_skills_without_expanding_related_skills(plugin, query):
+    assert {ENTRY, DIRECTOR} <= {skill.name for skill in plugin.search_skills(query)}
+
+
+def test_director_is_discoverable_from_its_own_keywords(plugin):
+    selector = SkillSelector(plugin)
+    selector.render_catalog("把这批素材剪成一条小红书 Vlog", refresh=False)
+    assert selector.matched_skill_names == (DIRECTOR,)
 
 
 @pytest.mark.asyncio
@@ -118,8 +132,13 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
             assert slide["event"] in events
 
 
-@pytest.mark.parametrize("query", ["导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿"])
-def test_unrelated_deliverables_do_not_recommend_the_video_plugin(plugin, query):
+@pytest.mark.parametrize("query", [
+    "导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿",
+    "明天的会议时间是什么", "现在北京时间几点", "做一个项目时间轴",
+    "做一份产品发布时间轴的 PPT", "Create a project timeline",
+    "列出 Q1 和 Q2 会议时间", "用 PPT 做发布排期", "做一份 Q1 和 Q2 排期 PPT",
+])
+def test_unrelated_queries_do_not_recommend_the_video_plugin(plugin, query):
     assert not plugin.filter_by_query(query)
 
 
@@ -161,22 +180,39 @@ def test_documented_standalone_archive_collects_the_scene_without_preview_files(
         assert archive.testzip() is None
 
 
-def test_installed_workflow_routes_to_one_visible_production_guide(plugin):
-    from box_agent.tools.skill_loader import SkillSelector
+def test_legacy_video_plugin_metadata_cannot_override_the_catalog(plugin):
+    # Installed packages may still declare a preferred entry.
+    plugin.get_skill(ENTRY).metadata = {"workflow_entry": DIRECTOR}
+    query = "制作一条有旁白的科普短片"
+    for blocked in (set(), {DIRECTOR}, {ENTRY}):
+        selector = SkillSelector(plugin, blocked_skill_names=blocked)
+        catalog = selector.render_catalog(query, refresh=False)
+        assert "workflow_role" not in catalog
+        assert selector.matched_skill_names == tuple(
+            s.name for s in plugin.filter_by_query(query, skill_filter=lambda skill: skill.name not in blocked)
+        )
+        assert blocked.isdisjoint(selector.matched_skill_names)
 
-    def entry(**options):
-        selector = SkillSelector(plugin, **options)
-        catalog = selector.render_catalog("制作一条有旁白的科普短片", refresh=False)
-        rows = (json.loads(s) for s in catalog.splitlines() if s.startswith("{"))
-        return [r["name"] for r in rows if r.get("workflow_role") == "entry"]
 
-    assert entry() == [DIRECTOR]
-    assert entry(blocked_skill_names={DIRECTOR}) == [ENTRY]
-    assert not entry(blocked_skill_names={ENTRY})
-    assert not entry(explicitly_allowed_skill_names={ENTRY})
+def test_video_production_guidance_is_available_on_demand(plugin):
+    entry = plugin.get_skill(ENTRY)
     director = plugin.get_skill(DIRECTOR)
-    director.skill_path = director.skill_path.parents[2] / DIRECTOR / "SKILL.md"
-    assert entry() == [ENTRY]  # unrelated plugin with a matching name
+    assert "workflow_entry" not in (entry.metadata or {})
+    assert "HTML" in entry.description
+    assert "MP4" in director.description and "剪辑" in director.description
+    assert "next_chunk_index" in director.content
+    assert "Full tool-call argument omitted from model history" in director.content
+    assert "临时绘制" in director.content and "工程规范" in director.content
+    assert "inspect_images" in director.content and "read_video" in director.content
+    assert "HYPERFRAMES_FFPROBE_PATH" in director.content
+    refs = director.skill_path.parent / "references"
+    html = (refs / "hyperframes-render.md").read_text(encoding="utf-8")
+    for term in ("HYPERFRAMES_TEMPLATE_DIR", "HYPERFRAMES_RUNNER_PATH", "HYPERFRAMES_CLI_PATH",
+                 "StaticGuard", "data-composition-id", "data-start", "window.__timelines",
+                 "window.hyperframesReady", "scripts/render.py", "npx", "rm -rf"):
+        assert term in html
+    recording = (refs / "recording.md").read_text(encoding="utf-8")
+    assert "原页面" in recording and "HYPERFRAMES_FFMPEG_PATH" in recording
 
 
 def test_scene_archive_resolves_tracks_from_the_project_and_ignores_old_cuts(plugin, tmp_path):

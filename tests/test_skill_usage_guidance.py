@@ -27,6 +27,8 @@ async def test_required_method_use_rule_reaches_both_entrypoints_without_promoti
     metadata = loader.get_skills_metadata_prompt()
     definition = prepare_tools([tool]).definitions[0]
     for entrypoint in (metadata, definition.description):
+        assert "honor the user's choice" in entrypoint and "Skill descriptions" in entrypoint
+        assert "workflow entry" not in entrypoint
         assert "required reference files and verification" in entrypoint
         assert "consistent with the user request and permissions" in entrypoint
         assert "report it as incomplete" in entrypoint

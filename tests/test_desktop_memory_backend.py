@@ -81,6 +81,8 @@ def host(tmp_path, monkeypatch):
                        "automaticAtStart": state.automatic, "onlineAtStart": state.online, "automaticRevision": 0}
             data = {"binding": binding, "sections": state.sections,
                     "qa_event_id": str(uuid.uuid5(uuid.NAMESPACE_URL, payload["session_id"] + "/" + payload["turn_id"]))}
+            if hasattr(state, "original_search_via_mode"):
+                data["original_search_via_mode"] = state.original_search_via_mode
         elif operation == "core/read":
             content = state.files.get(payload["path"])
             data = core_record(payload["path"], content)
@@ -1857,6 +1859,7 @@ async def test_desktop_acp_trace_preserves_input_output_and_errors(tmp_path, mon
 
 @pytest.mark.parametrize("job_available", ["refresh", "handoff"])
 async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp_path, monkeypatch, host, job_available):
+    monkeypatch.setenv("BOX_AGENT_LOG_FULL_PAYLOAD", "1")
     from copy import deepcopy
 
     from box_agent.acp import BoxACPAgent
@@ -2301,6 +2304,38 @@ async def test_pinned_prefix_reaches_provider_before_late_turn_grant(tmp_path, h
         await session.aclose()
         await process.aclose()
         log.close()
+
+async def test_cloud_original_search_negotiates_mode_per_turn(host):
+    manager = backend(host)
+    try:
+        host.original_search_via_mode = True
+        await start_turn(manager)
+        with pytest.raises(MemoryProxyError, match="GENERAL_SEARCH_REQUIRED"):
+            await manager.search_memory("refund", mode="original")
+        await manager.search_memory("refund")
+        general = host.calls[-1][1]
+        assert "mode" not in general
+        # An older replica returning ordinary results cannot confirm original evidence.
+        with pytest.raises(MemoryProxyError, match="MEMORY_PROXY_INVALID_RESPONSE"):
+            await manager.search_memory("refund", mode="original")
+
+        async def original(operation, payload):
+            if operation == "search":
+                assert payload == {**general, "query": "order", "limit": 2, "mode": "original"}
+                return httpx.Response(200, json={"protocol": 2, "identity_epoch": host.bootstrap["identity_epoch"],
+                                                 "ok": True, "data": {"mode": "original", "results": [{"snippet": "ok"}]}})
+
+        host.before = original
+        assert await manager.search_memory("order", limit=2, mode="original") == [{"snippet": "ok"}]
+        host.before = None
+        del host.original_search_via_mode
+        await manager.load_context(query="refund", session_id="session-1", turn_id="turn-2")
+        await manager.search_memory("refund")
+        await manager.search_memory("order", mode="original")
+        assert host.calls[-1][0] == "search/original"
+    finally:
+        await manager.aclose()
+
 
 async def test_desktop_search_uses_general_first_and_allows_explicit_original_evidence(host):
     manager = backend(host)

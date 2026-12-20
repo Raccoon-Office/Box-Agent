@@ -391,7 +391,9 @@ Desktop memory sessions use the same trace format and log settings as other sess
 
 Session traces include these bodies at the default log level. Setting `BOX_AGENT_LOG_LEVEL=debug` enables additional diagnostic output. ACP debug logs record the size of each streamed text fragment. The session trace records the assembled reply in `llm.response`, or the text received before an interruption in `llm.error.partial_content`, so credential filtering sees the complete available text.
 
-Run `box-agent trace-viewer` to open the packaged, offline developer viewer. Open `~/.box-agent/log/sessions/` for a newest-first overview of every trace, then select one run to inspect per-turn metrics, LLM/tool waterfalls, raw events, and the complete system → user → assistant/tool → final-response chain. You can still open one `.jsonl` file directly.
+Run `box-agent trace-viewer` to open the packaged, offline developer viewer. Open `~/.box-agent/log/sessions/` for a newest-first overview of every trace, then select one run to inspect per-turn metrics, LLM/tool waterfalls, raw events, and the current turn’s user input, model responses and tool calls. You can still open one `.jsonl` file directly.
+
+By default, `llm.request` records message and tool counts plus request metadata. Set `BOX_AGENT_SESSION_TRACE_FULL_REQUESTS=1` before launch to include the system prompt, history and tool definitions. Offline ACP evaluations enable this by default. Global `BOX_AGENT_LOG_FULL_PAYLOAD=1` also enables full requests. Full traces can contain sensitive data and consume substantial disk space.
 
 Both ACP and CLI create session traces automatically. Each CLI invocation writes
 `cli-<unique-id>.jsonl`; interactive user turns have distinct turn IDs in that

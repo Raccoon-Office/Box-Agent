@@ -464,3 +464,62 @@ async def test_edit_retains_only_prefix_image_until_body_limit(tmp_path, restart
         assert new["imageId"] != original_images[1]["imageId"] and new["delivered"]
     finally:
         await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["none", "extra", "all"])
+async def test_connector_upgrade_preserves_available_skills_when_editing_history(tmp_path, missing):
+    import json
+
+    from box_agent.tools.skill_loader import SkillLoader
+
+    root = tmp_path / "skills"
+    receipt = root / ".installations" / "demo.json"
+    receipt.parent.mkdir(parents=True)
+
+    def publish(version):
+        revision = f"v-{version}-" + "a" * 32
+        package = root.parent / "skill-versions" / "connector-demo" / revision
+        package.mkdir(parents=True)
+        for folder in ("left", "right", "extra"):
+            if version == 2 and missing in ("all", folder):
+                continue
+            file = package / folder / "SKILL.md"
+            file.parent.mkdir(parents=True)
+            name = "extra" if folder == "extra" else "guide"
+            file.write_text(f"---\nname: {name}\ndescription: Guide\n---\n{folder}-v{version}", encoding="utf-8")
+        receipt.write_text(json.dumps({"connectorId": "demo", "entries": [
+            {"scope": "connector", "directory": "connector-demo", "revision": revision}
+        ]}))
+
+    publish(1)
+    loader = SkillLoader(sources=[(root, "connector")])
+    loader.discover_skills()
+    names = [name for name in loader.list_skills() if name.startswith("connector:demo:guide#")]
+    assert len(set(names)) == 2
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
+        await host.prompt(**acp_params(request(session, "keep", "t1")))
+        agent = host._sessions[session.sessionId].agent
+        runtime = agent.skill_runtime
+        runtime.loader = loader
+        owners = {name: loader.get_skill(name).skill_path.parent.name for name in names}
+        for name, folder in owners.items():
+            assert f"{folder}-v1" in runtime.read(name).content
+        assert "extra-v1" in runtime.read("connector:demo:extra").content
+        await host.prompt(**acp_params(request(session, "discard", "t2")))
+        publish(2)
+        loader.discover_skills()
+        req = request(session, "replace", "t3", edit("t2"))
+        result = await host.prompt(**acp_params(req))
+        assert result.field_meta["historyRevisionId"] == "t3"
+        assert agent.session_log.current_revision() == "t3"
+        if missing == "all":
+            assert not runtime.state.reads
+            return
+        for name, folder in owners.items():
+            assert f"{folder}-v2" in runtime.state.reads[name].prompt
+        assert ("connector:demo:extra" in runtime.state.reads) is (missing == "none")
+    finally:
+        await host.aclose()

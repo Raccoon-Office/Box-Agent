@@ -6,7 +6,6 @@ import asyncio
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from time import monotonic
 
 import pytest
 
@@ -79,25 +78,39 @@ async def test_sync_maintenance_phase_does_not_block_event_loop(
     config: AgentConfig,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    started = threading.Event()
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
     release = threading.Event()
+    decay_returned = threading.Event()
 
     def blocking_decay(self, now):
-        started.set()
-        assert release.wait(timeout=1.0)
+        # Tell the loop we are inside the phase, then block the worker until the
+        # test releases us. If the phase ran on the loop thread, the loop could
+        # not process this callback until the phase returned, which the test
+        # detects below. The timeout only guards against a hung test.
+        try:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(timeout=10.0)
+        finally:
+            decay_returned.set()
 
     monkeypatch.setattr(MemoryMaintainer, "_decay", blocking_decay)
-    release_timer = threading.Timer(0.3, release.set)
-    release_timer.start()
-    started_at = monotonic()
     task = asyncio.create_task(MemoryMaintainer(mgr, config).run_if_due())
     try:
-        assert await asyncio.to_thread(started.wait, 1.0)
-        assert monotonic() - started_at < 0.15
-        await asyncio.wait_for(task, timeout=2.0)
+        await asyncio.wait_for(entered.wait(), timeout=10.0)
+        # The loop is still serving other work while the phase is blocked.
+        loop_tick = loop.create_future()
+        loop.call_soon(loop_tick.set_result, None)
+        await asyncio.wait_for(loop_tick, timeout=10.0)
+        assert not decay_returned.is_set()
+        assert not task.done()
+        release.set()
+        await asyncio.wait_for(task, timeout=10.0)
     finally:
         release.set()
-        release_timer.cancel()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
