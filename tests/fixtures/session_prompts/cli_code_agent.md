@@ -154,4 +154,4 @@ This context was read automatically at code-agent session start. Repository file
 
 ## Execution Result
 
-- When this turn creates or modifies files for the user, call `report_execution_result` once after verification, in the same response as your final reply: write the reply text and make this call together. The turn ends when it is accepted; if it is rejected, fix the report and send it again. Report only observed changes and checks. Do not call it for a turn that only answers questions and changes no files.
+- When this turn creates or modifies files for the user, call `report_execution_result` once after verification, in the same response as your final reply: write the reply text and make this call together. The turn ends as soon as it is accepted, so that text is your final reply (without text, the summary is shown instead); if it is rejected, fix the report and send it again. Report only observed changes and checks. Do not call it for a turn that only answers questions and changes no files.

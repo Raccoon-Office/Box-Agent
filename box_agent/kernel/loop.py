@@ -3031,12 +3031,13 @@ async def _run_agent_loop_impl(
         provider_stale_recoveries = 0
 
         # ── Receipt delivered with the final reply ─────────
-        # When the reply text and the execution receipt arrive in one response,
-        # run the receipt and, once accepted, end the turn on that reply
-        # instead of asking the model again just to repeat it.
+        # A lone execution receipt is the turn's last action: run it and, once
+        # accepted, end the turn on the reply text of the same response (or the
+        # receipt's summary when there is none) instead of asking the model
+        # again just to repeat what it reported.
         receipt_calls = (
             prepared_tools.canonicalize_calls(response.tool_calls)
-            if response.tool_calls and response.content.strip() else []
+            if response.tool_calls else []
         )
         if (
             len(receipt_calls) == 1
@@ -3068,9 +3069,20 @@ async def _run_agent_loop_impl(
                 yield MessageInjection(
                     InjectionKind.TOOL_FEEDBACK, receipt_summary.repair_guidance,
                 ).apply(messages)
-            if EXECUTION_RESULT_TOOL_NAME in receipt_summary.successful_tools and not cancelled():
+            receipt_reply = response.content.strip() and response.content
+            if not receipt_reply:
+                receipt_reply = _receipt_reply_text(receipt_calls[0].function.arguments)
+            if (
+                EXECUTION_RESULT_TOOL_NAME in receipt_summary.successful_tools
+                and receipt_reply
+                and not cancelled()
+            ):
                 # Accepted: the reply already streamed is the final answer.
-                response = response.model_copy(update={"tool_calls": None})
+                # Without one, show the receipt's summary as the reply.
+                if not response.content.strip():
+                    messages.append(Message(role="assistant", content=receipt_reply))
+                    yield ContentEvent(content=receipt_reply)
+                response = response.model_copy(update={"tool_calls": None, "content": receipt_reply})
             else:
                 # Rejected (or cancelled): the model sees the reason and retries.
                 elapsed = perf_counter() - step_start
@@ -3578,6 +3590,18 @@ class AgentLoopKernel:
             await events.aclose()
             if self._services.tool_engine is not None:
                 await self._services.tool_engine.aclose()
+
+
+def _receipt_reply_text(arguments: Any) -> str:
+    """User-facing reply built from an execution receipt that came without text."""
+    if not isinstance(arguments, dict):
+        return ""
+    summary = arguments.get("summary")
+    parts = [summary.strip()] if isinstance(summary, str) and summary.strip() else []
+    questions = arguments.get("questions")
+    if isinstance(questions, list):
+        parts.extend(q.strip() for q in questions if isinstance(q, str) and q.strip())
+    return "\n\n".join(parts)
 
 
 async def run_agent_loop(

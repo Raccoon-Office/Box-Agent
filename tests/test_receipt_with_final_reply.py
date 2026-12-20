@@ -1,10 +1,10 @@
-"""The execution receipt can travel with the final reply, saving one model call."""
+"""An accepted execution receipt ends the turn, saving the model call that would repeat it."""
 from __future__ import annotations
 
 import pytest
 
 from box_agent.core import run_agent_loop
-from box_agent.events import DoneEvent, StepEnd, StepStart, StopReason, ToolCallResult
+from box_agent.events import ContentEvent, DoneEvent, StepEnd, StepStart, StopReason, ToolCallResult
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ReportExecutionResultTool
 
@@ -76,12 +76,24 @@ async def test_rejected_receipt_lets_the_model_retry(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_receipt_without_reply_text_still_asks_for_the_reply(tmp_path):
+async def test_accepted_receipt_without_text_ends_the_turn_on_its_summary(tmp_path):
+    llm = ScriptedLLM([reply_with_receipt("", NEEDS_INPUT)])
+    events = await run(llm, tmp_path)
+    assert llm.calls == 1
+    expected = "A product decision is required.\n\nWhich region should the report cover?"
+    assert [e.content for e in events if isinstance(e, ContentEvent)] == [expected]
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.stop_reason == StopReason.END_TURN and done.final_content == expected
+
+
+@pytest.mark.asyncio
+async def test_rejected_receipt_without_text_lets_the_model_retry(tmp_path):
     answer = "Which region should the report cover?"
     llm = ScriptedLLM([
-        reply_with_receipt("", NEEDS_INPUT),
+        reply_with_receipt("", INVALID),
         LLMResponse(content=answer, finish_reason="stop"),
     ])
     events = await run(llm, tmp_path)
     assert llm.calls == 2
+    assert not any(isinstance(e, ContentEvent) and not e._streaming for e in events)
     assert next(e for e in events if isinstance(e, DoneEvent)).final_content == answer
