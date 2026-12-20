@@ -449,8 +449,12 @@ async def test_cancel_running_bash_reaps_child_and_preserves_both_acp_sessions(r
         async def session_update(self, **kwargs):
             pass
 
+    # The fixture's shell command is ``python timer.py``. Put this interpreter
+    # first on PATH so the test does not depend on a system ``python`` (absent on
+    # macOS) or on the venv already being on PATH.
+    path = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
     env = os.environ | {"BOX_AGENT_DESKTOP_TEST_ROOT": str(tmp_path), "PYTHONUTF8": "1",
-                        "BOX_AGENT_DESKTOP_TEST_SHELL_EXIT": "1"}
+                        "BOX_AGENT_DESKTOP_TEST_SHELL_EXIT": "1", "PATH": path}
     async with spawn_agent_process(
         Client(), sys.executable, "-m", "tests.desktop_runtime_fixture",
         cwd=repository, env=env, transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
