@@ -1,6 +1,7 @@
 """Runtime projection failures and in-flight operations against real stdio servers."""
 import asyncio
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -25,6 +26,11 @@ async def profile(tmp_path, monkeypatch):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGINS_ENABLED", "1")
     monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGIN_ROOT", str(root))
+    # Cloud activations must name a bare command (``Path(sys.executable).name``),
+    # which resolves through PATH. Do not depend on how pytest was launched:
+    # ``.venv/bin/python -m pytest`` leaves the venv off PATH, and macOS has no
+    # system ``python``.
+    monkeypatch.setenv("PATH", os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""))
     for owner in ("SYSTEM", "CONNECTOR", "USER"):
         monkeypatch.delenv(f"BOX_AGENT_{owner}_MCP_CONFIG_PATH", raising=False)
     monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", mcp_tool_catalog.MCPToolCatalog())

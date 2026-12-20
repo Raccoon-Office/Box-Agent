@@ -1318,13 +1318,19 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
     await SkillRuntime(loader).avalidate_references(("demo",))
     loader.validation_timeout_seconds = 0.05
     agent._sessions[first.sessionId].agent.skill_runtime.validation_timeout_seconds = 0.05
-    entered, release = threading.Event(), threading.Event()
+    # Event-ordered: the slow source operation blocks its worker until the test
+    # releases it, so every control step below must finish while
+    # ``slow_returned`` is still unset. Timeouts only guard against a hang.
+    entered, release, slow_returned = threading.Event(), threading.Event(), threading.Event()
     if slow_operation == "scan":
         original = loader._source_signature
 
         def slow(entry):
-            entered.set()
-            assert release.wait(3)
+            try:
+                entered.set()
+                assert release.wait(30)
+            finally:
+                slow_returned.set()
             return original(entry)
 
         monkeypatch.setattr(loader, "_source_signature", slow)
@@ -1333,8 +1339,11 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
 
         def slow(file):
             assert threading.current_thread() is not threading.main_thread(), "Skill read blocked the event loop"
-            entered.set()
-            assert release.wait(3)
+            try:
+                entered.set()
+                assert release.wait(30)
+            finally:
+                slow_returned.set()
             return original(file)
 
         monkeypatch.setattr(loader, "read_skill_bytes", slow)
@@ -1343,10 +1352,13 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
         sessionId=first.sessionId, prompt=[{"text": "/demo task"}],
     ))))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
-        await asyncio.wait_for(agent._send(second.sessionId, "test-turn", update_agent_message(text_block("other session"))), 0.5)
-        await asyncio.wait_for(agent.cancel(**acp_params(SimpleNamespace(sessionId=second.sessionId))), 0.5)
-        response = await asyncio.wait_for(prompt, 1)
+        assert await asyncio.to_thread(entered.wait, 10)
+        await asyncio.wait_for(agent._send(second.sessionId, "test-turn", update_agent_message(text_block("other session"))), 10)
+        assert not slow_returned.is_set()
+        await asyncio.wait_for(agent.cancel(**acp_params(SimpleNamespace(sessionId=second.sessionId))), 10)
+        assert not slow_returned.is_set()
+        response = await asyncio.wait_for(prompt, 10)
+        assert not slow_returned.is_set(), "prompt waited for the stalled Skill source check"
         assert response.stopReason == "end_turn"
         assert response.field_meta["ok"] is True, response.field_meta
         assert any("VERIFIED_METHOD" in str(message.content)
@@ -1359,7 +1371,7 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
             prompt.cancel()
         await asyncio.gather(prompt, return_exceptions=True)
         if loader._validation_task is not None:
-            await asyncio.wait_for(asyncio.shield(loader._validation_task), 2)
+            await asyncio.wait_for(asyncio.shield(loader._validation_task), 10)
 
 
 @pytest.mark.asyncio
