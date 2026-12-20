@@ -133,10 +133,12 @@ unreadable input) are *advisory*: the turn ends normally, the loop yields a
 non-fatal `ErrorEvent` with `COMPLETION_GATE_UNSATISFIED` beside the reply, and
 ACP reports it as `_meta.completionUnverified` while `ok` stays true. Any other
 unmet check means an operation is undone (a pending table move/deletion, a
+declared table edit/replacement never written (`TABLE_CHANGE_NOT_WRITTEN`), a
 `write_file` draft never finalized, an MCP App card awaiting confirmation): the
 turn ends with `StopReason.ERROR` and the reply as its final content, and ACP
 returns `ok=false` with `errorCode=COMPLETION_GATE_UNSATISFIED`, also when
-advisory issues are present. A provider refusal follows the same rule.
+advisory issues are present. Every declared table is checked, so an advisory on
+one table never hides undone work on another. A provider refusal follows the same rule.
 `completionUnverified` is scoped to the request that produced it. Scanned field
 contracts cannot be relaxed, and later turns must revalidate.
 

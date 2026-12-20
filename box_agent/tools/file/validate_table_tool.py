@@ -192,60 +192,23 @@ class TableCompletionGate:
         return None
 
     async def check(self) -> CompletionIssue | None:
-        missing = []
+        """Check every declared table; undone operations outrank advisory findings.
+
+        Each table is checked, so an advisory finding on one table can never
+        hide an unfinished deletion, move or write on another.
+        """
+        missing: list[str] = []
+        advisory: CompletionIssue | None = None
         for path, expected in self.sources.items():
-            if self.source_modes.get(path) == "delete_target":
-                try:
-                    path.lstat()
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    return CompletionIssue("TABLE_SOURCE_UNVERIFIED", f"{path}: {exc}", False)
-                return CompletionIssue("TABLE_DELETE_PENDING", f"{path}: declared deletion has not completed.")
-            receipt = self.receipts.get(path)
-            if self.source_modes.get(path) == "move_target":
-                issue = await self.check_move(path, expected)
-                if issue:
-                    return issue
-                denial = None
-            else:
-                denial = await self.pin(path)
-            if denial:
-                if self.can_validate_edit(path) and (denial.error or "").startswith("TABLE_SOURCE_CHANGED:"):
-                    return CompletionIssue(
-                        "TABLE_EDIT_VALIDATION_MISSING",
-                        f"{path}: edited version needs validate_table with the locked field contract before completion.",
-                        advisory=True,
-                    )
-                return CompletionIssue("TABLE_SOURCE_UNVERIFIED", f"{path}: {denial.error}", False, advisory=True)
-            if receipt is None:
+            issue = await self._check_path(path, expected)
+            if issue == "missing":
                 missing.append(str(path))
-            elif ("output_fields" in self.contracts.get(path, {})
-                  and receipt is self.original_receipts.get(path)):
-                return CompletionIssue(
-                    "TABLE_EDIT_VALIDATION_MISSING",
-                    f"{path}: the declared final schema still requires a complete final scan.",
-                    advisory=True,
-                )
-            elif receipt.source_sha256 != expected:
-                return CompletionIssue("TABLE_SOURCE_CHANGED", str(path), False, advisory=True)
-            elif not receipt.complete:
-                return CompletionIssue(
-                    "TABLE_VALIDATION_INCOMPLETE",
-                    f"{path}: parsing did not reach EOF; full validation is unverified.",
-                    False,
-                    advisory=True,
-                )
-            elif not receipt.valid and self.source_modes.get(path) in {"edit_target", "replace_target"}:
-                # Only a table this run wrote must end valid. Invalid records in
-                # an original input are findings to report, never a failed task.
-                return CompletionIssue(
-                    "TABLE_VALIDATION_FAILED",
-                    f"{path}: the written table still has invalid records: "
-                    f"records={receipt.records}, invalid_records={receipt.invalid_records}, "
-                    f"field_errors={receipt.error_count}. Fix them and validate again, or explain them in the reply.",
-                    advisory=True,
-                )
+            elif issue is not None and not issue.advisory:
+                return issue
+            elif issue is not None and advisory is None:
+                advisory = issue
+        if advisory is not None:
+            return advisory
         if missing:
             return CompletionIssue(
                 "TABLE_VALIDATION_MISSING",
@@ -257,6 +220,69 @@ class TableCompletionGate:
             )
         return None
 
+    def _change_not_written(self, path: Path) -> CompletionIssue:
+        return CompletionIssue(
+            "TABLE_CHANGE_NOT_WRITTEN",
+            f"{path}: the declared {self.source_modes.get(path)} change has not been written; "
+            "the file still matches its original version.",
+        )
+
+    async def _check_path(self, path: Path, expected: str | None) -> CompletionIssue | str | None:
+        mode = self.source_modes.get(path)
+        if mode == "delete_target":
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                return CompletionIssue("TABLE_SOURCE_UNVERIFIED", f"{path}: {exc}", False)
+            return CompletionIssue("TABLE_DELETE_PENDING", f"{path}: declared deletion has not completed.")
+        receipt = self.receipts.get(path)
+        if mode == "move_target":
+            issue = await self.check_move(path, expected)
+            if issue:
+                return issue
+            denial = None
+        else:
+            denial = await self.pin(path)
+        if denial:
+            if self.can_validate_edit(path) and (denial.error or "").startswith("TABLE_SOURCE_CHANGED:"):
+                # Written, but the final version has not been validated yet.
+                return CompletionIssue(
+                    "TABLE_EDIT_VALIDATION_MISSING",
+                    f"{path}: edited version needs validate_table with the locked field contract before completion.",
+                    advisory=True,
+                )
+            return CompletionIssue("TABLE_SOURCE_UNVERIFIED", f"{path}: {denial.error}", False, advisory=True)
+        # From here the file still matches the version pinned for this run.
+        if mode == "replace_target" and receipt is None and path in self.contracts:
+            return self._change_not_written(path)
+        if receipt is None:
+            return "missing"
+        if ("output_fields" in self.contracts.get(path, {})
+                and receipt is self.original_receipts.get(path)):
+            # The declared final schema was never written over the original.
+            return self._change_not_written(path)
+        if receipt.source_sha256 != expected:
+            return CompletionIssue("TABLE_SOURCE_CHANGED", str(path), False, advisory=True)
+        if not receipt.complete:
+            return CompletionIssue(
+                "TABLE_VALIDATION_INCOMPLETE",
+                f"{path}: parsing did not reach EOF; full validation is unverified.",
+                False,
+                advisory=True,
+            )
+        if not receipt.valid and mode in {"edit_target", "replace_target"}:
+            # Only a table this run wrote must end valid. Invalid records in
+            # an original input are findings to report, never a failed task.
+            return CompletionIssue(
+                "TABLE_VALIDATION_FAILED",
+                f"{path}: the written table still has invalid records: "
+                f"records={receipt.records}, invalid_records={receipt.invalid_records}, "
+                f"field_errors={receipt.error_count}. Fix them and validate again, or explain them in the reply.",
+                advisory=True,
+            )
+        return None
 
 class ValidateTableTool(ReadTool):
     """A real parser produces evidence; model claims cannot credit this gate."""

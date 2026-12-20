@@ -3230,6 +3230,14 @@ async def _run_agent_loop_impl(
                     await hook_mgr.fire_error(message=message, is_fatal=incomplete, exception=None)
                 yield ErrorEvent(message=message, is_fatal=incomplete, error_code="COMPLETION_GATE_UNSATISFIED")
                 if incomplete:
+                    # Close the step like any other final step before ending.
+                    elapsed = perf_counter() - step_start
+                    total = perf_counter() - run_start
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_step_end(
+                            step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
+                        )
+                    yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                     if hook_mgr.hooks:
                         await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=response.content)
                     yield DoneEvent(stop_reason=StopReason.ERROR, final_content=response.content)

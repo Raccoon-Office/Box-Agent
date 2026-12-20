@@ -997,7 +997,8 @@ async def test_original_scan_cannot_certify_a_declared_final_schema_without_the_
     )
     assert result.success and result.raw_output["data_valid"]
     issue = await gate.check()
-    assert issue.code == "TABLE_EDIT_VALIDATION_MISSING" and issue.repairable
+    # The new schema was never written: undone work, not a missing scan.
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and issue.repairable and not issue.advisory
 
 
 @pytest.mark.asyncio
@@ -1294,6 +1295,10 @@ async def test_undone_write_reports_incomplete_but_keeps_the_answer(tmp_path, wi
     assert gate_outcome(events) == "incomplete"
     done = next(e for e in events if isinstance(e, DoneEvent))
     assert done.final_content == answer
+    # The final step is closed like any other before the turn ends.
+    from box_agent.events import StepEnd, StepStart
+    assert sum(isinstance(e, StepStart) for e in events) == sum(isinstance(e, StepEnd) for e in events)
+    assert isinstance(events[events.index(done) - 1], StepEnd)
     error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
     assert "WRITE_FILE_UNCOMMITTED" in error.message
     assert ("TABLE_VALIDATION_MISSING" in error.message) is with_table_issue
@@ -1324,3 +1329,43 @@ async def test_refusal_reports_incomplete_only_for_undone_work(tmp_path, monkeyp
     )]
     assert gate_outcome(events) == "incomplete"
     assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "Refused"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replace_target", "edit_target"])
+async def test_declared_change_never_written_is_undone_but_written_unvalidated_is_advisory(tmp_path, mode):
+    tool, gate, path = await setup_gate(tmp_path)
+    context = ToolInvocationContext(completion_gate=gate)
+    final_fields = {key: value for key, value in FIELDS.items() if key != "note"}
+    arguments = {"path": str(path), "source_mode": mode}
+    if mode == "edit_target":
+        arguments.update(fields=FIELDS, output_fields=final_fields)
+    else:
+        arguments["fields"] = final_fields
+    assert (await tool.invoke(arguments, context=context)).success
+    issue = await gate.check()
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and not issue.advisory
+    # Once the change is on disk, only the missing re-validation remains: advisory.
+    write_table(path, [row(2)])
+    issue = await gate.check()
+    assert issue.code == "TABLE_EDIT_VALIDATION_MISSING" and issue.advisory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [("a.csv", "z.csv"), ("z.csv", "a.csv")])
+async def test_advisory_on_one_table_never_hides_undone_work_on_another(tmp_path, names):
+    """Whatever the file order, an unfinished deletion outranks another table's advisory."""
+    changed_name, delete_name = names
+    tool, gate, changed = await setup_gate(tmp_path, name=changed_name)
+    doomed = tmp_path / delete_name
+    write_table(doomed, [row(5)])
+    gate.sources[doomed] = None
+    context = ToolInvocationContext(completion_gate=gate)
+    assert (await tool.invoke({"path": str(changed), "fields": FIELDS}, context=context)).success
+    assert (await tool.invoke({"path": str(doomed), "source_mode": "delete_target"}, context=context)).success
+    write_table(changed, [row(9)])  # advisory: input changed after validation
+    issue = await gate.check()
+    assert issue.code == "TABLE_DELETE_PENDING" and not issue.advisory
+    doomed.unlink()
+    issue = await gate.check()
+    assert issue.code == "TABLE_SOURCE_UNVERIFIED" and issue.advisory

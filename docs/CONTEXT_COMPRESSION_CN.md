@@ -78,9 +78,9 @@ profile 随字段契约锁定，后续省略则继承；发现坏数据后不能
 表格数据/证据类问题（缺少校验、扫描不完整、写出的表格仍有坏数据、输入被改动或无法读取）只作提示：
 本轮照常结束，执行循环在回答旁附一条非致命的 `COMPLETION_GATE_UNSATISFIED` `ErrorEvent`，
 ACP 在 `_meta.completionUnverified` 中报告，`ok` 仍为 true。其他未通过的检查表示操作没做完
-（表格移动/删除未完成、`write_file` 草稿未提交、MCP App 卡片待确认）：本轮以 `StopReason.ERROR`
+（表格移动/删除未完成、声明的表格编辑/替换没有写入 `TABLE_CHANGE_NOT_WRITTEN`、`write_file` 草稿未提交、MCP App 卡片待确认）：本轮以 `StopReason.ERROR`
 结束，最终内容仍是模型回答，ACP 返回 `ok=false` 与 `errorCode=COMPLETION_GATE_UNSATISFIED`，
-与提示类问题同时出现时也如此。模型拒答分支遵循同一规则。`completionUnverified` 只属于产生它的那次请求。
+与提示类问题同时出现时也如此；每张已声明的表都会检查，一张表的提示不会掩盖另一张表没做完的操作。模型拒答分支遵循同一规则。`completionUnverified` 只属于产生它的那次请求。
 首次扫描后字段契约不能放宽；新一轮必须重新校验，不复用历史声明。
 
 用户提问和计划审批的交互暂停会保留待完成门禁。`completion.paused` 把能力自有的输入、

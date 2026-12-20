@@ -236,6 +236,11 @@ class CliRenderer:
                     case ErrorEvent(message=msg):
                         print(f"{prefix}{Colors.DIM} ❌ {msg}{Colors.RESET}")
 
+            case ErrorEvent(message=msg, is_fatal=False):
+                # A notice beside a reply (e.g. an advisory completion check),
+                # not a failed turn.
+                print(f"\n{Colors.BRIGHT_YELLOW}⚠️  Warning:{Colors.RESET} {msg}")
+
             case ErrorEvent(message=msg):
                 print(f"\n{Colors.BRIGHT_RED}❌ Error:{Colors.RESET} {msg}")
 
