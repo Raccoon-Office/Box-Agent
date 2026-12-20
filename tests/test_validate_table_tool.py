@@ -257,7 +257,8 @@ async def test_edit_target_retains_original_errors_and_requires_a_valid_final_ve
     )
     assert original.success and not original.raw_output["data_valid"]
     issue = await gate.check()
-    assert issue.code == "TABLE_VALIDATION_FAILED" and issue.repairable
+    # Nothing written yet: the declared edit is undone, not a data notice.
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and issue.repairable and not issue.advisory
     write_table(path, [row(1)])
     issue = await gate.check()
     assert issue.code == "TABLE_EDIT_VALIDATION_MISSING" and issue.repairable
@@ -1422,3 +1423,33 @@ async def test_loop_reports_removed_target_without_new_version_as_incomplete(tmp
     assert done.final_content == answer
     error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
     assert error.is_fatal and "TABLE_CHANGE_NOT_WRITTEN" in error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["edit_target", "replace_target"])
+async def test_unwritten_change_to_a_bad_table_is_undone_but_written_bad_table_is_advisory(tmp_path, mode):
+    """Bad data still in the original bytes means the declared change never landed."""
+    tool, gate, path = await setup_gate(tmp_path, rows=[row(1), row(2, amount="-1")])
+    context = ToolInvocationContext(completion_gate=gate)
+    # Prepare (replace) or scan the original (same-schema edit), then rescan without writing.
+    assert (await tool.invoke({"path": str(path), "fields": FIELDS, "source_mode": mode}, context=context))
+    if mode == "replace_target":
+        assert (await tool.invoke({"path": str(path), "fields": FIELDS, "source_mode": mode}, context=context))
+    issue = await gate.check()
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and not issue.advisory
+    # Written, but the new version still has a bad record: only a notice.
+    write_table(path, [row(1), row(3, amount="-1")])
+    assert (await tool.invoke({"path": str(path), "source_mode": mode}, context=context))
+    issue = await gate.check()
+    assert issue.code == "TABLE_VALIDATION_FAILED" and issue.advisory
+
+
+@pytest.mark.asyncio
+async def test_replace_original_survives_checkpoint_restore(tmp_path):
+    from box_agent.tools.file.validate_table_tool import TableCompletionGate
+
+    tool, gate, path = await setup_gate(tmp_path, rows=[row(1), row(2, amount="-1")])
+    context = ToolInvocationContext(completion_gate=gate)
+    await tool.invoke({"path": str(path), "fields": FIELDS, "source_mode": "replace_target"}, context=context)
+    restored = TableCompletionGate.restore(tool, gate.context, gate.snapshot())
+    assert restored.replaced_originals == gate.replaced_originals and restored.replaced_originals

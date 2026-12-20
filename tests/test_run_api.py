@@ -417,3 +417,11 @@ def test_failed_run_reports_fatal_error_and_falls_back_to_last_notice():
     fallback.collect(ErrorEvent(message="stream broke", is_fatal=False))
     fallback.collect(DoneEvent(final_content="", stop_reason=StopReason.ERROR))
     assert fallback.result.error["message"] == "stream broke"
+
+
+def test_run_result_keeps_its_historical_positional_signature():
+    from box_agent.api import RunResult
+
+    result = RunResult("run-6", "completed", "end_turn", "done", {}, (), None, {"status": "completed"})
+    assert result.execution_result["status"] == "completed" and result.warnings == ()
+    assert RunResult("run-7", "completed", "end_turn", "done", warnings=None).warnings == ()

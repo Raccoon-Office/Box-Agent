@@ -75,6 +75,9 @@ class TableCompletionGate:
         self.sources: dict[Path, str | None] = dict.fromkeys(sorted(paths))
         self.receipts: dict[Path, TableScan] = {}
         self.original_receipts: dict[Path, TableScan] = {}
+        # Hash of the version a replace_target was declared against, so an
+        # unchanged file is known to be unwritten rather than written-but-bad.
+        self.replaced_originals: dict[Path, str] = {}
         self.source_modes: dict[Path, str] = {}
         self.validation_locks: dict[Path, asyncio.Lock] = {}
         self.contracts: dict[Path, dict] = {}
@@ -96,6 +99,7 @@ class TableCompletionGate:
             "original_is_current": [str(p) for p, value in self.receipts.items()
                                     if value is self.original_receipts.get(p)],
             "purpose": self.purpose,
+            "replaced_originals": {str(p): sha for p, sha in self.replaced_originals.items()},
         })
 
     @classmethod
@@ -111,6 +115,7 @@ class TableCompletionGate:
         for path in state["original_is_current"]:
             gate.receipts[Path(path)] = gate.original_receipts[Path(path)]
         gate.purpose = state["purpose"]
+        gate.replaced_originals = {Path(p): sha for p, sha in state.get("replaced_originals", {}).items()}
         return gate
 
     async def include_inputs(self, context: CompletionContext) -> None:
@@ -142,6 +147,8 @@ class TableCompletionGate:
         return self.source_modes.get(path) == "edit_target" and original is not None and original.complete
 
     def prepared_operation(self, path: Path) -> ToolResult:
+        if self.source_modes.get(path) == "replace_target" and self.sources.get(path):
+            self.replaced_originals.setdefault(path, self.sources[path])
         payload = {"path": str(path), "source_mode": self.source_modes[path],
                    "source_sha256": self.sources[path], "operation_ready": True,
                    "validation_complete": None, "data_valid": None}
@@ -221,6 +228,13 @@ class TableCompletionGate:
             )
         return None
 
+    def _original_hash(self, path: Path) -> str | None:
+        """The version the declared edit/replacement started from, if known."""
+        if self.source_modes.get(path) == "replace_target":
+            return self.replaced_originals.get(path)
+        original = self.original_receipts.get(path)
+        return original.source_sha256 if original is not None else None
+
     def _change_not_written(self, path: Path) -> CompletionIssue:
         return CompletionIssue(
             "TABLE_CHANGE_NOT_WRITTEN",
@@ -289,6 +303,10 @@ class TableCompletionGate:
                 advisory=True,
             )
         if not receipt.valid and mode in {"edit_target", "replace_target"}:
+            if receipt.source_sha256 == self._original_hash(path):
+                # The bad data is still the original bytes: the declared
+                # change was never written, so the operation is undone.
+                return self._change_not_written(path)
             # Only a table this run wrote must end valid. Invalid records in
             # an original input are findings to report, never a failed task.
             return CompletionIssue(

@@ -228,13 +228,14 @@ class RunResult:
     usage: Mapping[str, int] = field(default_factory=dict)
     artifacts: tuple[Mapping[str, Any], ...] = ()
     error: Mapping[str, Any] | None = None
-    # Non-fatal notices beside the reply (e.g. an advisory completion check).
-    # They never mean the run failed; ``error`` holds only run failures.
-    warnings: tuple[Mapping[str, Any], ...] = ()
     # The last ``report_execution_result`` the model submitted in this run
     # (its ``raw_output``), or None. ``status`` says how the run ended; this
     # says whether the model itself judged the task completed or blocked.
     execution_result: Mapping[str, Any] | None = None
+    # Non-fatal notices beside the reply (e.g. an advisory completion check).
+    # They never mean the run failed; ``error`` holds only run failures.
+    # Keyword-only and last, so the historical positional signature holds.
+    warnings: tuple[Mapping[str, Any], ...] = field(default=(), kw_only=True)
     termination_kind: TerminationKind = field(init=False)
 
     def __post_init__(self) -> None:
@@ -254,7 +255,7 @@ class RunResult:
         object.__setattr__(
             self,
             "warnings",
-            tuple(MappingProxyType(dict(item)) for item in self.warnings),
+            tuple(MappingProxyType(dict(item)) for item in (self.warnings or ())),
         )
         if self.execution_result is not None:
             object.__setattr__(
