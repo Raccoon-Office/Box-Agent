@@ -310,3 +310,91 @@ async def test_sdk_credential_notice_respects_utility_and_continuation_opt_out(u
     ))
     assert ('[敏感信息' in session.agent.messages[0]) is (not utility and not synthetic_continuation)
     assert session.agent.messages[0].startswith(text)
+
+
+@pytest.mark.asyncio
+async def test_sdk_session_without_session_log_reads_back_its_own_tool_results(tmp_path, monkeypatch):
+    """Persisted results stay readable for their own session, never for another."""
+    from box_agent.agent_session import AgentSession
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from box_agent.events import ToolCallResult
+    from box_agent.schema import FunctionCall, StreamEvent, ToolCall
+    from box_agent.tool_result_storage import _safe_path_segment
+    from box_agent.tools.file_tools import ReadTool
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
+
+    from pathlib import Path
+
+    monkeypatch.delenv("BOX_AGENT_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    profile = tmp_path / ".box-agent"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sessions = profile / "sessions"
+    mine = sessions / _safe_path_segment("sdk-session", "local") / "tool-results" / "call-1.txt"
+    theirs = sessions / _safe_path_segment("other-session", "local") / "tool-results" / "call-1.txt"
+    for path, text in ((mine, "my full result"), (theirs, "their result")):
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+    store = GrantStore()
+    engine = PermissionEngine(CapabilityPolicy(), workspace, grant_store=store)
+    # No Session Log: scratch lives under the profile and no session ID is known yet.
+    scoped = engine.with_session_scratch(profile / "scratch" / "abc123")
+    reader = ReadTool(str(workspace), permission_engine=scoped)
+
+    class Model:
+        calls = 0
+
+        async def generate_stream(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                    ToolCall(id="read-mine", type="function", function=FunctionCall(
+                        name="read_file", arguments={"path": str(mine)})),
+                    ToolCall(id="read-theirs", type="function", function=FunctionCall(
+                        name="read_file", arguments={"path": str(theirs)})),
+                ])
+            else:
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(workspace), max_steps=2, enable_memory_extraction=False),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False),
+    )
+    session = AgentSession.create(
+        config=config, llm_client=Model(), system_prompt="system", tools=[reader],
+        grant_store=store, permission_engine=engine,
+    )
+    assert session.agent.session_log is None
+    results = {}
+    try:
+        handle = await AgentClient(session).start(
+            RunRequest("read-run", "sdk-session", "read my result"),
+        )
+        async with handle:
+            async for envelope in handle.events():
+                if isinstance(envelope.payload, ToolCallResult):
+                    results[envelope.payload.tool_call_id] = envelope.payload
+    finally:
+        await session.aclose()
+    assert results["read-mine"].success, results["read-mine"].error
+    assert "my full result" in results["read-mine"].content
+    assert not results["read-theirs"].success
+    assert "their result" not in (results["read-theirs"].content or "")
+
+
+def test_session_results_binding_cannot_be_redirected(tmp_path, monkeypatch):
+    from box_agent.tools.permissions import CapabilityPolicy, FILESYSTEM_READ, FILESYSTEM_WRITE, PermissionEngine
+
+    profile = tmp_path / "profile"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    scoped = PermissionEngine(CapabilityPolicy(), tmp_path / "ws").with_session_scratch(profile / "scratch" / "x")
+    results = lambda sid: str(profile / "sessions" / sid / "tool-results" / "r.txt")  # noqa: E731
+    assert not scoped.check(FILESYSTEM_READ, {"path": results("a")}, "read_file").allowed
+    scoped.bind_session_results("a")
+    scoped.bind_session_results("b")  # first binding wins
+    assert scoped.check(FILESYSTEM_READ, {"path": results("a")}, "read_file").allowed
+    assert not scoped.check(FILESYSTEM_WRITE, {"path": results("a")}, "write_file").allowed
+    assert not scoped.check(FILESYSTEM_READ, {"path": results("b")}, "read_file").allowed

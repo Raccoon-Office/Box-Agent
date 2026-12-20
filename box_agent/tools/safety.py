@@ -1337,6 +1337,28 @@ def _expands_at_runtime(written: str) -> bool:
     return False
 
 
+def _globs_at_runtime(written: str) -> bool:
+    """Whether a shell word, as written, has an unquoted, unescaped ``*``, ``?`` or ``[``."""
+    quote = None
+    escaped = False
+    for char in written:
+        if escaped:
+            escaped = False
+        elif quote == "'":
+            if char == "'":
+                quote = None
+        elif char == "\\":
+            escaped = True
+        elif quote == '"':
+            if char == '"':
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char in "*?[":
+            return True
+    return False
+
+
 def direct_deletion_targets(
     invocation: ShellInvocation, directory: Path | None, *, skip_dynamic: bool = False,
 ) -> Iterable[Path]:
@@ -1393,7 +1415,10 @@ def direct_deletion_targets(
             # still a target: backing it up or recording it is always safe.
             continue
         yield path
-        if not literal and glob.has_magic(str(path)):
+        # A quoted or escaped bracket names a literal file; only a pattern the
+        # shell would really expand adds the files it matches.
+        pattern = _globs_at_runtime(raw) if raw is not None and raw != token else glob.has_magic(token)
+        if not literal and pattern and glob.has_magic(str(path)):
             yield from map(Path, glob.glob(str(path)))
 
 

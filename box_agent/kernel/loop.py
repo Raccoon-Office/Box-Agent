@@ -858,6 +858,13 @@ async def _run_agent_loop_impl(
     result_storage = tool_result_storage or ToolResultStorage(
         state_path('sessions')
     )
+    # Tools may read back the results this run persists. Sessions without a
+    # Session Log only know that storage ID now, so bind it to their engine.
+    storage_session_id = session_id or getattr(result_storage, "_default_session_id", "")
+    for engine in {id(perm): perm for tool in (tools.values() if isinstance(tools, dict) else tools)
+                   if (perm := getattr(tool, "_perm", None)) is not None}.values():
+        if bind := getattr(engine, "bind_session_results", None):
+            bind(storage_session_id)
     result_storage.set_context_token_limit(
         initial_context_transition.previous_token_limit if initial_context_transition else token_limit,
     )

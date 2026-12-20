@@ -487,6 +487,20 @@ class PermissionEngine:
                 engine._scratch_roots += (root,)
         return engine
 
+    def bind_session_results(self, session_id: str) -> None:
+        """Let this session read its own persisted tool results.
+
+        Sessions without a Session Log only learn their result-storage ID when
+        a run starts. The first binding wins; a different ID never replaces it,
+        so one engine cannot be pointed at another session's results.
+        """
+        if (self._session_scratch is None or self._sessions_dir is None
+                or self._session_results is not None or not session_id):
+            return
+        from ..tool_result_storage import _safe_path_segment
+
+        self._session_results = self._sessions_dir / _safe_path_segment(session_id, "local") / "tool-results"
+
     def with_attachment_grants(self, grants: GrantStore) -> PermissionEngine:
         """Use candidate grants for input validation without changing live tools."""
 

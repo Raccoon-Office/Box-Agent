@@ -1192,3 +1192,44 @@ async def test_approved_delete_of_quoted_literal_names_keeps_recoverable_backups
     assert not any(workspace.iterdir())
     backups = {p.name: p.read_text() for p in trash.rglob("*") if p.is_file()}
     assert backups == {"FY{2026}.txt": "content of FY{2026}.txt", "budget$.txt": "content of budget$.txt"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+@pytest.mark.parametrize(("command", "expands"), [
+    ("rm 'report[1].txt'", False),
+    ("rm report\\[1\\].txt", False),
+    ('rm "report[1].txt"', False),
+    ("rm report[1].txt", True),
+    ("rm 'report'[1].txt", True),
+])
+def test_quoted_brackets_name_a_literal_file(tmp_path, command, expands):
+    for name in ("report[1].txt", "report1.txt"):
+        (tmp_path / name).write_text("x")
+    names = sorted(p.name for p in extract_rm_targets(command, str(tmp_path)))
+    assert names == (["report1.txt", "report[1].txt"] if expands else ["report[1].txt"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+async def test_approved_delete_of_quoted_bracket_name_is_not_blocked_by_unrelated_matches(tmp_path, monkeypatch):
+    """A link matching the bracket as a pattern must not block deleting the literal file."""
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
+
+    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", tmp_path / "trash")
+    workspace, outside = tmp_path / "ws", tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (workspace / "report[1].txt").write_text("literal")
+    (outside / "target.txt").write_text("keep")
+    try:
+        (workspace / "report1.txt").symlink_to(outside / "target.txt")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True,
+                    permission_engine=PermissionEngine(CapabilityPolicy(), workspace))
+    tool.bypass_dangerous_command_approval = True
+    result = await tool.execute(command="rm 'report[1].txt'")
+    assert result.success, result.error
+    assert not (workspace / "report[1].txt").exists()
+    assert (outside / "target.txt").read_text() == "keep"
