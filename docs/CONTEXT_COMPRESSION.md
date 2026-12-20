@@ -183,8 +183,11 @@ whole-file replacement without processing old records; after writing, call
 the validator again to fully validate the new file. These preparation calls
 return `operation_ready=true`, `validation_complete=null`, `data_valid=null`,
 and record `table.file_operation`, not data-scan evidence. They retain the old
-hash but never certify the old data or authorize the actual write. Missing
-deletion or final validation blocks completion. Other inputs remain mandatory,
+hash but never certify the old data or authorize the actual write. A deletion
+not performed, or an edit/replacement that never produced a new version (the
+file is unchanged, missing or no longer a regular file:
+`TABLE_CHANGE_NOT_WRITTEN`), leaves the turn incomplete. A new version written
+but not re-validated is only advisory (`TABLE_EDIT_VALIDATION_MISSING`). Other inputs remain mandatory,
 and roles/contracts cannot be switched after declaration. These roles must
 match user instructions, not be used to skip validation of calculation inputs.
 

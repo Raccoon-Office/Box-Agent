@@ -15,7 +15,7 @@ result = await client.run(
 )
 ```
 
-`run()` 使用仅结果模式并返回 `RunResult`；执行/交付失败通过 `status="failed"` 和 `error` 返回。`start()` 返回 handle 后直接等待 `result()` 也选择此模式。内部消费者持续排空事件，不保留供稍后重放的副本。
+`run()` 使用仅结果模式并返回 `RunResult`；执行/交付失败通过 `status="failed"` 和 `error` 返回。`error` 只记录致命错误；回答旁的非致命提示（如表格校验未核验的 `COMPLETION_GATE_UNSATISFIED`）放在 `warnings` 中，不表示运行失败，因此 `status="completed"` 时 `error` 为空。失败的运行若没有致命错误事件，`error` 取最后一条提示。`start()` 返回 handle 后直接等待 `result()` 也选择此模式。内部消费者持续排空事件，不保留供稍后重放的副本。
 
 ## 流式消费
 

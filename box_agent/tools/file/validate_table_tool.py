@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import stat
 from pathlib import Path
 import re
 from threading import Event
@@ -237,6 +238,21 @@ class TableCompletionGate:
             except OSError as exc:
                 return CompletionIssue("TABLE_SOURCE_UNVERIFIED", f"{path}: {exc}", False)
             return CompletionIssue("TABLE_DELETE_PENDING", f"{path}: declared deletion has not completed.")
+        if mode in {"edit_target", "replace_target"}:
+            # The declared edit/replacement must leave a regular file behind;
+            # a missing target means the new version was never produced.
+            try:
+                regular = stat.S_ISREG(path.lstat().st_mode)
+            except FileNotFoundError:
+                regular = False
+            except OSError:
+                regular = True  # unreadable, not proven missing: advisory below
+            if not regular:
+                return CompletionIssue(
+                    "TABLE_CHANGE_NOT_WRITTEN",
+                    f"{path}: the declared {mode} target is missing or not a regular file; "
+                    "the new version has not been produced.",
+                )
         receipt = self.receipts.get(path)
         if mode == "move_target":
             issue = await self.check_move(path, expected)

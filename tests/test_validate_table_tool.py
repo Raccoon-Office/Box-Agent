@@ -1369,3 +1369,56 @@ async def test_advisory_on_one_table_never_hides_undone_work_on_another(tmp_path
     doomed.unlink()
     issue = await gate.check()
     assert issue.code == "TABLE_SOURCE_UNVERIFIED" and issue.advisory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replace_target", "edit_target"])
+@pytest.mark.parametrize("gone", ["removed", "directory"])
+async def test_missing_edit_or_replace_target_is_undone_not_advisory(tmp_path, mode, gone):
+    """Removing the old version without writing a new one is unfinished work."""
+    tool, gate, path = await setup_gate(tmp_path)
+    context = ToolInvocationContext(completion_gate=gate)
+    final_fields = {key: value for key, value in FIELDS.items() if key != "note"}
+    arguments = {"path": str(path), "source_mode": mode}
+    if mode == "edit_target":
+        arguments.update(fields=FIELDS, output_fields=final_fields)
+    else:
+        arguments["fields"] = final_fields
+    assert (await tool.invoke(arguments, context=context)).success
+    path.unlink()
+    if gone == "directory":
+        path.mkdir()
+    issue = await gate.check()
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and not issue.advisory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replace_target", "edit_target"])
+async def test_loop_reports_removed_target_without_new_version_as_incomplete(tmp_path, posix_shell, mode):
+    """Regression: the old version was removed and no new one written, yet the
+    reply claimed success; the turn must not end as completed."""
+    from box_agent.tools.bash_tool import BashTool
+
+    tool, _, path = await setup_gate(tmp_path)
+    bash = BashTool(workspace_dir=str(tmp_path))
+    final_fields = {key: value for key, value in FIELDS.items() if key != "note"}
+    arguments = {"path": str(path), "source_mode": mode}
+    if mode == "edit_target":
+        arguments.update(fields=FIELDS, output_fields=final_fields)
+    else:
+        arguments["fields"] = final_fields
+    answer = "已修改表头。"
+    responses = [
+        scripted_call(tool.name, arguments, "prepare"),
+        scripted_call(bash.name, {"command": f"mv '{path}' '{path}.old'"}, "remove"),
+    ] + [LLMResponse(content=answer, finish_reason="stop")] * 4
+    events = [event async for event in run_agent_loop(
+        llm=ScriptedLLM(responses), messages=[Message(role="user", content=f"Rename the note column in {path}")],
+        tools={tool.name: tool, bash.name: bash}, workspace_dir=str(tmp_path), max_steps=8,
+    )]
+    assert not path.exists()
+    assert gate_outcome(events) == "incomplete"
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.final_content == answer
+    error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+    assert error.is_fatal and "TABLE_CHANGE_NOT_WRITTEN" in error.message

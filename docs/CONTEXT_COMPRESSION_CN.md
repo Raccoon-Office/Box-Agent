@@ -117,7 +117,9 @@ ACP 在 `_meta.completionUnverified` 中报告，`ok` 仍为 true。其他未通
 完成时验证路径实际不存在；`replace_target` 传新版 `fields`，准备不处理旧记录的整文件
 替换，写入后再次调用校验器全量验证新版。这两类准备调用返回 `operation_ready=true`、
 `validation_complete=null`、`data_valid=null`，记录 `table.file_operation` 和原哈希，
-不宣称旧数据已校验，也不授予实际写权限。未实际删除或未复验新版仍阻止完成；其他输入
+不宣称旧数据已校验，也不授予实际写权限。未实际删除，或编辑/替换没有产出新版（文件未变、
+不存在或已不是普通文件，`TABLE_CHANGE_NOT_WRITTEN`）时本轮按未完成结束；已写出新版但未复验
+只作提示（`TABLE_EDIT_VALIDATION_MISSING`）。其他输入
 不豁免，声明后不能切换角色或放宽契约。角色须符合用户指令，不能用于绕过计算输入校验。
 
 重命名或移动时，在首次扫描和文件操作前声明 `source_mode="move_target"`、

@@ -226,6 +226,7 @@ class AgentRunHandle:
                     usage=self._collector.usage,
                     artifacts=tuple(self._collector.artifacts),
                     execution_result=self._collector.execution_result,
+                    warnings=tuple(self._collector.warnings),
                     error={"type": type(exc).__name__, "message": str(exc),
                            **({"code": exc.code} if isinstance(exc, RunDeliveryError) else {})},
                 )
@@ -245,6 +246,7 @@ class AgentRunHandle:
                     usage=self._collector.usage,
                     artifacts=tuple(self._collector.artifacts),
                     execution_result=self._collector.execution_result,
+                    warnings=tuple(self._collector.warnings),
                     error={
                         "type": "MissingTerminalEvent",
                         "message": "run ended without a DoneEvent",

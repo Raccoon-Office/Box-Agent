@@ -379,3 +379,41 @@ def test_run_result_without_report_has_no_execution_result():
     collector = RunResultCollector("run-2")
     collector.collect(DoneEvent(final_content="done", stop_reason=StopReason.END_TURN))
     assert collector.result.execution_result is None
+
+
+def test_run_result_keeps_notices_out_of_error():
+    """A non-fatal notice beside a completed reply is a warning, never the run error."""
+    import json
+
+    from box_agent.events import DoneEvent, ErrorEvent, StopReason
+    from box_agent.run_result import RunResultCollector
+
+    collector = RunResultCollector("run-3")
+    collector.collect(ErrorEvent(message="Completion not verified: TABLE_VALIDATION_MISSING",
+                                 is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED"))
+    collector.collect(DoneEvent(final_content="answer", stop_reason=StopReason.END_TURN))
+    result = collector.result
+    assert result.status.value == "completed" and result.final_content == "answer"
+    assert result.error is None
+    assert [w["error_code"] for w in result.warnings] == ["COMPLETION_GATE_UNSATISFIED"]
+    assert json.loads(json.dumps(result.to_dict()))["warnings"][0]["error_code"] == "COMPLETION_GATE_UNSATISFIED"
+
+
+def test_failed_run_reports_fatal_error_and_falls_back_to_last_notice():
+    from box_agent.events import DoneEvent, ErrorEvent, StopReason
+    from box_agent.run_result import RunResultCollector
+
+    collector = RunResultCollector("run-4")
+    collector.collect(ErrorEvent(message="notice", is_fatal=False, error_code="IMAGE_NOT_DELIVERED"))
+    collector.collect(ErrorEvent(message="Completion not verified: WRITE_FILE_UNCOMMITTED",
+                                 is_fatal=True, error_code="COMPLETION_GATE_UNSATISFIED"))
+    collector.collect(DoneEvent(final_content="answer", stop_reason=StopReason.ERROR))
+    result = collector.result
+    assert result.status.value == "failed" and result.final_content == "answer"
+    assert result.error["error_code"] == "COMPLETION_GATE_UNSATISFIED"
+    assert [w["error_code"] for w in result.warnings] == ["IMAGE_NOT_DELIVERED"]
+
+    fallback = RunResultCollector("run-5")
+    fallback.collect(ErrorEvent(message="stream broke", is_fatal=False))
+    fallback.collect(DoneEvent(final_content="", stop_reason=StopReason.ERROR))
+    assert fallback.result.error["message"] == "stream broke"
