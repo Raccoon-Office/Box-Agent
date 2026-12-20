@@ -515,3 +515,75 @@ async def test_lifecycle_only_does_not_add_child_permissions(plugin, monkeypatch
         assert run.await_count == 1
     finally:
         reset_model_tool_context(token)
+
+
+async def test_exhausted_children_can_still_be_collected_read_and_cancelled():
+    from box_agent.tools.background_delegation import TurnJobs
+    from box_agent.tools.base import ToolInvocationContext, ToolResult
+    from box_agent.tools.delegated_budget import DelegatedBudget
+    from box_agent.tools.engine.execution import invoke_tool_once
+    from box_agent.tools.plugin_progress import TurnActivity
+
+    activity = TurnActivity()
+    jobs = activity.jobs = TurnJobs()
+    child = SubAgentTool(llm=Worker(), parent_tools={})
+    context = ToolInvocationContext(child_budgets=(DelegatedBudget(limit=1, used=1),))
+
+    async def complete(window):
+        return ToolResult(success=True, content="data" * 400)
+
+    async def pending(window):
+        await asyncio.Event().wait()
+
+    token = set_model_tool_context(model="fixture", max_output_tokens=512, session_id="s",
+                                   turn_id="t", activity=activity)
+    try:
+        first = json.loads(jobs.start("done", CHANNEL, (), 60, complete).content)["job"]
+        other = json.loads(jobs.start("slow", SECOND, (), 60, pending).content)["job"]
+        for args in ({"task": "wait", "wait_for": first},
+                     {"task": "read", "read_result": first, "offset": 1200},
+                     {"task": "cancel", "cancel_job": other}):
+            result = await invoke_tool_once(child, args, context)
+            assert result.success, result.error
+        assert not jobs.pending
+        for args in ({"task": "more"}, {"task": "more", "wait_for": first, "required_tools": [CHANNEL]}):
+            assert "DELEGATED_BUDGET_EXHAUSTED" in (await invoke_tool_once(child, args, context)).error
+    finally:
+        await jobs.close()
+        reset_model_tool_context(token)
+
+
+def test_conflict_roots_follow_file_tool_workspace(tmp_path):
+    from box_agent.tools.file_tools import WriteTool
+
+    root = tmp_path / "output"
+    child = SubAgentTool(llm=Worker(), workspace_dir=str(tmp_path), parent_tools={
+        "write_file": WriteTool(workspace_dir=str(tmp_path), relative_root_dir=str(root)),
+    })
+    assert child._roots(["report.txt"]) == child._roots([str(root / "report.txt")]) == (root / "report.txt",)
+
+
+async def test_reasoning_only_child_still_increases_output_limit():
+    from box_agent.core import run_agent_loop
+    from box_agent.schema import Message
+
+    caps = []
+
+    class FixedReasoning(Worker):
+        def set_ephemeral_max_output_tokens(self, value):
+            self.next_limit = value
+
+        async def generate_stream(self, **kwargs):
+            cap = getattr(self, "next_limit", self.max_output_tokens)
+            caps.append(cap)
+            if cap < 1024:
+                yield StreamEvent(type="thinking", delta="Internal.")
+                yield StreamEvent(type="finish", finish_reason="length")
+            else:
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    async for _ in run_agent_loop(llm=FixedReasoning(), messages=[Message(role="user", content="work")],
+                                  tools={}, thinking_enabled=False, call_kind="subagent_step", max_steps=5):
+        pass
+    assert caps == [512, 1024]

@@ -128,18 +128,15 @@ class _WriteScopedTool(Tool):
     def __init__(self, tool: Tool, workspace_dir: str | None, scopes: tuple[str, ...]):
         self._tool = tool
         self.uses_invocation_context = tool.name == "apply_patch"
+        self._workspace, self._roots = self.resolve_scope(tool, workspace_dir, scopes)
+
+    @staticmethod
+    def resolve_scope(tool, workspace_dir, scopes):
         tool_root = getattr(tool, "relative_root_dir", None) or getattr(
             tool, "workspace_dir", None
         )
-        self._workspace = Path(tool_root or workspace_dir or ".").expanduser().resolve()
-        self._roots = tuple(
-            (
-                Path(scope).expanduser()
-                if Path(scope).expanduser().is_absolute()
-                else self._workspace / scope
-            ).resolve()
-            for scope in scopes
-        )
+        base = Path(tool_root or workspace_dir or ".").expanduser().resolve()
+        return base, tuple((base / Path(scope).expanduser()).resolve() for scope in scopes)
 
     @property
     def name(self) -> str:
@@ -272,6 +269,13 @@ class SubAgentTool(EventEmittingTool):
         jobs = current_jobs()
         return bool(jobs and jobs.pending)
 
+    @staticmethod
+    def manages_existing_job(arguments):
+        fields = set(arguments) - {"task"}
+        return current_jobs() is not None and fields in (
+            {"wait_for"}, {"cancel_job"}, {"read_result"}, {"read_result", "offset"},
+        )
+
     async def _invoke_validated(self, arguments, *, context):
         from .delegated_budget import bind_budgets, current_budgets
 
@@ -296,7 +300,9 @@ class SubAgentTool(EventEmittingTool):
                     ))
             if arguments.get("background") is False:
                 arguments = {k: v for k, v in arguments.items() if k != "background"}
-            if jobs.pending and arguments.get("write_scope") and jobs.conflicts(self._roots(arguments["write_scope"])):
+            if jobs.pending and arguments.get("write_scope") and jobs.conflicts(
+                self._roots(arguments["write_scope"], arguments.get("required_tools"))
+            ):
                 return unavailable("Write scope overlaps an active job. Wait before dispatch.")
         if context is not None and context.parallel_window is not None:
             arguments = {**arguments, "_parallel_window": context.parallel_window}
@@ -329,9 +335,17 @@ class SubAgentTool(EventEmittingTool):
         finally:
             await reporter.notify(state)
 
-    def _roots(self, scopes):
-        base = Path(self._workspace_dir or ".")
-        return tuple((base / Path(p).expanduser()).resolve() for p in scopes)
+    def _roots(self, scopes, required_tools=()):
+        if not scopes:
+            return ()
+        # Resolve relative paths exactly as the granted file tools will.
+        tools = self._resolve_child_tools()
+        writers = [tool for name, tool in tools.items() if name in PATH_SCOPED_WRITE_TOOLS
+                   and (not required_tools or name in required_tools)]
+        return tuple(dict.fromkeys(
+            root for tool in writers or [None]
+            for root in _WriteScopedTool.resolve_scope(tool, self._workspace_dir, scopes)[1]
+        ))
 
     async def _background(self, jobs, arguments, context, *, automatic=False):
         from .plugin_progress import resolve_reporter
@@ -369,7 +383,7 @@ class SubAgentTool(EventEmittingTool):
             if seconds <= 0:
                 return unavailable("No time remaining for a new job.")
         title = spec.title or spec.task[:48]
-        roots = self._roots(spec.constraints.write_scope or ())
+        roots = self._roots(spec.constraints.write_scope or (), spec.required_tools)
         parent_id = context.parent_tool_call_id if context else ""
 
         async def run(window):

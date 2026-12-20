@@ -2965,7 +2965,7 @@ async def _run_agent_loop_impl(
                         "Your previous output limit was exhausted before any answer or action. "
                         "Take one concrete tool action now or give a concise result using available evidence.",
                     ).apply(messages)
-                elif not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
+                if not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
                     if accepts_request_output_tokens(llm, allow_kwargs=False):
                         pending_output_boost = boosted
                     else:
@@ -2977,7 +2977,7 @@ async def _run_agent_loop_impl(
                     max_truncated_tool_call_retries,
                     stream_dropped,
                     has_broken_tool_call,
-                    None if stream_dropped or retry_without_thinking else boosted,
+                    None if stream_dropped else boosted,
                     response.usage.completion_tokens if response.usage else None,
                     provider_request_id,
                 )
