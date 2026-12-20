@@ -1308,169 +1308,15 @@ def backup_file(file_path: Path) -> Path | None:
         return None
 
 
-def _shell_word_chars(written: str) -> list[tuple[str, bool]]:
-    """Split a POSIX shell word into ``(char, quoted)`` pairs, dropping quote marks.
+def deletion_operands(invocation: ShellInvocation, directory: Path) -> list[Path]:
+    """Literal operands of one delete invocation, as written (no glob or variable expansion).
 
-    A backslash outside single quotes escapes the next character (inside
-    double quotes only before ``$ ` " \\``, as in Bash).
+    Used only to remember deletions the user refused this turn. It never
+    authorizes or blocks anything on its own and never predicts glob matches.
     """
-    chars: list[tuple[str, bool]] = []
-    quote = None
-    index = 0
-    while index < len(written):
-        char = written[index]
-        if quote == "'":
-            if char == "'":
-                quote = None
-            else:
-                chars.append((char, True))
-        elif char == "\\" and index + 1 < len(written):
-            following = written[index + 1]
-            if quote == '"' and following not in '$`"\\':
-                chars.append((char, True))
-            else:
-                chars.append((following, True))
-                index += 1
-        elif quote == '"':
-            if char == '"':
-                quote = None
-            else:
-                chars.append((char, True))
-        elif char in "'\"":
-            quote = char
-        else:
-            chars.append((char, False))
-        index += 1
-    return chars
-
-
-_PARAMETER_START = set("{(@*#?$!-_") | set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-
-
-def _expands_at_runtime(written: str) -> bool:
-    """Whether a shell word, as written with its quotes, has a runtime expansion.
-
-    Only real expansions count: ``$name``/``${...}``/``$(...)`` and backticks
-    outside single quotes, and brace expansion (an unquoted ``{...}`` holding a
-    top-level ``,`` or ``..``). ``FY{2026}-*.txt`` and ``budget$.txt`` are
-    literal text with a wildcard, exactly as Bash treats them.
-    """
-    quote = None
-    escaped = False
-    for index, char in enumerate(written):
-        if escaped:
-            escaped = False
-        elif quote == "'":
-            if char == "'":
-                quote = None
-        elif char == "\\":
-            escaped = True
-        elif char == "`":
-            return True
-        elif char == "$":
-            if index + 1 < len(written) and written[index + 1] in _PARAMETER_START:
-                return True
-        elif quote == '"':
-            if char == '"':
-                quote = None
-        elif char in "'\"":
-            quote = char
-        elif char == "{" and _is_brace_expansion(written, index):
-            return True
-    return False
-
-
-def _is_brace_expansion(written: str, start: int) -> bool:
-    """Whether the unquoted ``{`` at ``start`` opens a Bash brace expansion."""
-    depth = 0
-    quote = None
-    escaped = False
-    for index in range(start, len(written)):
-        char = written[index]
-        if escaped:
-            escaped = False
-        elif quote:
-            if char == quote:
-                quote = None
-        elif char == "\\":
-            escaped = True
-        elif char in "'\"":
-            quote = char
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return False
-        elif depth == 1 and (char == "," or written.startswith("..", index)):
-            return True
-    return False
-
-
-def _literal_glob(written: str) -> tuple[str, bool]:
-    """The word as a ``glob`` pattern: quoted characters escaped, unquoted wildcards kept."""
-    parts: list[str] = []
-    wildcard = False
-    for char, quoted in _shell_word_chars(written):
-        if quoted or char not in "*?[":
-            parts.append(glob.escape(char))
-        else:
-            parts.append(char)
-            wildcard = True
-    return "".join(parts), wildcard
-
-
-def _commands_run_in_powershell() -> bool:
-    """Bash tool commands run in PowerShell on Windows without the bundled Bash."""
-    if sys.platform != "win32":
-        return False
-    from .runtime import bundled_win_bash
-
-    return bundled_win_bash() is None
-
-
-def direct_deletion_targets(
-    invocation: ShellInvocation, directory: Path | None, *, skip_dynamic: bool = False,
-) -> Iterable[Path]:
-    """Use the same argument boundaries and wildcard rules for backups and refusals."""
-    args = invocation.arguments
-    start = invocation.executable_index + 1
-    raw_words = getattr(invocation, "raw_words", ()) or ()
-    # POSIX quoting decides literal vs. expanded words only where Bash runs the
-    # command. PowerShell's -Path expands wildcards even inside quotes, so there
-    # only -LiteralPath makes a name literal (the token rules below).
-    written: tuple[str | None, ...] = (
-        tuple(raw_words[start:])
-        if len(raw_words) - start == len(args) and not _commands_run_in_powershell()
-        else (None,) * len(args)
-    )
-    literal = any(arg.casefold() in {"-literalpath", "-pspath", "-lp"} for arg in args)
-    if "," in invocation.raw_segment:
-        name = _normalized_executable(invocation.executable)
-        powershell = name not in {"rm", "rmdir", "unlink"} or literal or any(
-            arg.casefold() == "-path" for arg in args
-        )
-        if not powershell and sys.platform == "win32" and name in {"rm", "rmdir"}:
-            # Both shells support these names, but Git Bash treats commas literally.
-            from .runtime import bundled_win_bash
-
-            powershell = bundled_win_bash() is None
-        if powershell:
-            # Only unquoted commas separate PowerShell paths. The inspected
-            # arguments have already lost the quotes around literal commas.
-            lexer = shlex.shlex(invocation.raw_segment, posix=True)
-            lexer.whitespace_split = True
-            lexer.whitespace += ","
-            lexer.commenters = ""
-            lexer.escape = "`"
-            try:
-                args = tuple(lexer)[invocation.executable_index + 1:]
-                written = (None,) * len(args)
-            except ValueError:
-                pass  # Fall back to the inspected arguments.
-
+    operands: list[Path] = []
     options_finished = False
-    for token, raw in zip(args, written):
+    for token in invocation.arguments:
         if token == "--":
             options_finished = True
             continue
@@ -1478,58 +1324,55 @@ def direct_deletion_targets(
             continue
         if not token or re.match(r"^\d*(?:>|>>|<)", token):
             continue
-        if directory is None and not Path(token).is_absolute():
+        if any(marker in token for marker in invocation.unresolved_markers):
             continue
-        path = directory / token if directory is not None else Path(token)
-        if skip_dynamic and (
-            _expands_at_runtime(raw) if raw is not None
-            else any(char in token for char in "$`")
-        ) and not os.path.lexists(path):
-            # A real expansion cannot be resolved here. A name the shell would
-            # take literally (quoted, or a file that exists under that name) is
-            # still a target: backing it up or recording it is always safe.
-            continue
-        yield path
-        if literal:
-            continue
-        if raw is not None:
-            # Bash: quoted or escaped characters (even within one word, as in
-            # 'report[1]'-*.txt) stay literal; only unquoted wildcards match.
-            pattern, wildcard = _literal_glob(raw)
-            if wildcard:
-                base = glob.escape(str(directory)) if directory is not None else ""
-                yield from map(Path, glob.glob(os.path.join(base, pattern) if base else pattern))
-        elif glob.has_magic(str(path)):
-            # PowerShell -Path expands wildcards even when quoted.
-            yield from map(Path, glob.glob(str(path)))
+        path = Path(token).expanduser()
+        operands.append(path if path.is_absolute() else directory / path)
+    return operands
 
 
 def extract_rm_targets(command: str, cwd: str | None = None) -> list[Path]:
-    """Find direct deletion targets for best-effort backup after approval."""
+    """Extract file/directory targets from an rm command (best-effort).
+
+    Parses the command to find paths that rm would delete.
+    Skips flags (arguments starting with -).
+
+    Args:
+        command: The shell command string containing rm.
+        cwd: Current working directory for resolving relative paths.
+
+    Returns:
+        List of resolved Path objects that rm would target.
+    """
     targets: list[Path] = []
     seen: set[Path] = set()
-    current_dir: Path | None = Path(cwd or Path.cwd())
+    current_dir = Path(cwd or Path.cwd())
     for invocation in inspect_shell_command(command).invocations:
         if _normalized_executable(invocation.executable) in {"cd", "set-location"} and invocation.arguments:
-            index = len(invocation.arguments) - 1
-            try:
-                path = Path(invocation.resolve_argument(index, invocation.arguments[index])).expanduser()
-            except ValueError:
-                current_dir = None
-                continue
-            if path.is_absolute():
-                current_dir = path
-            elif current_dir is not None:
-                current_dir /= path
+            path = Path(invocation.arguments[-1]).expanduser()
+            current_dir = path if path.is_absolute() else current_dir / path
             continue
         if _normalized_executable(invocation.executable) not in DELETE_COMMAND_REASONS:
             continue
-        for path in direct_deletion_targets(invocation, current_dir, skip_dynamic=True):
-            if any(marker in str(path) for marker in invocation.unresolved_markers):
+        options_finished = False
+        for token in invocation.arguments:
+            if token == "--":
+                options_finished = True
                 continue
-            resolved = path.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                targets.append(resolved)
+            if not options_finished and token.startswith("-"):
+                continue
+            if re.match(r"^\d*(?:>|>>|<)", token):
+                continue
+            path = Path(token)
+            if not path.is_absolute():
+                path = current_dir / path
+            # Inspection strips quotes, so keep a literal candidate as well:
+            # a quoted filename such as "QA [1].png" is not a shell glob.
+            matches = [path, *glob.glob(str(path))] if glob.has_magic(str(path)) else [path]
+            for match in matches:
+                resolved = Path(match).resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    targets.append(resolved)
 
     return targets

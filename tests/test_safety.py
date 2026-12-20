@@ -1,15 +1,11 @@
 """Test cases for safety utilities."""
 
-import asyncio
 import sys
-import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from box_agent.tools.safety import (
-    TRASH_DIR,
     backup_file,
     detect_dangerous_command,
     detect_invalid_runtime_executable_syntax,
@@ -922,10 +918,6 @@ class TestBackupFile:
 
 
 class TestExtractRmTargets:
-    def test_skip_dynamic_backup_targets(self, tmp_path):
-        command = 'rm known.txt "$target" "$(get_path)"; cd "$dir"; rm relative.txt'
-        assert extract_rm_targets(command, str(tmp_path)) == [tmp_path / "known.txt"]
-
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting; '$' is not literal in PowerShell")
     @pytest.mark.parametrize("command", [
         "rm 'FY{2026}.txt' 'budget$.txt'",
@@ -939,31 +931,9 @@ class TestExtractRmTargets:
             [tmp_path / "FY{2026}.txt", tmp_path / "budget$.txt"]
         )
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
-    def test_real_expansions_stay_skipped_even_when_quoting_is_mixed(self, tmp_path):
-        (tmp_path / "plain.txt").write_text("x")
-        command = 'rm plain.txt "$X" $Y "pre${Z}post" {a,b}.txt \'lit\'"$W"'
-        assert extract_rm_targets(command, str(tmp_path)) == [tmp_path / "plain.txt"]
-
-    @pytest.mark.parametrize(("command", "names"), [
-        ("Remove-Item a.txt, b.txt -Force", ["a.txt", "b.txt"]),
-        ("ri -Path 'one file.txt','two files.txt'", ["one file.txt", "two files.txt"]),
-        ('RD -LiteralPath "QA, final","slide[1].png" -Recurse', ["QA, final", "slide[1].png"]),
-        ("rm 'one,two.txt'", ["one,two.txt"]),
-        ("unlink one,two.txt", ["one,two.txt"]),
-    ])
-    def test_deletion_lists_preserve_quoted_commas(self, tmp_path, command, names):
-        (tmp_path / "slide1.png").touch()
-        assert extract_rm_targets(command, str(tmp_path)) == [tmp_path / name for name in names]
-
     def test_bash_rm_preserves_unquoted_comma(self, tmp_path, monkeypatch):
         monkeypatch.setattr("box_agent.tools.runtime.bundled_win_bash", lambda: Path("bash.exe"))
         assert extract_rm_targets("rm one,two.txt", str(tmp_path)) == [tmp_path / "one,two.txt"]
-
-    def test_literal_powershell_target_does_not_expand_brackets(self, tmp_path):
-        (tmp_path / "slide1.png").touch()
-        targets = extract_rm_targets('Remove-Item -LiteralPath "slide[1].png" -Force', str(tmp_path))
-        assert targets == [tmp_path / "slide[1].png"]
 
     def test_simple_rm(self):
         targets = extract_rm_targets("rm file.txt", "/workspace")
@@ -1194,21 +1164,6 @@ async def test_approved_delete_of_quoted_literal_names_keeps_recoverable_backups
     assert backups == {"FY{2026}.txt": "content of FY{2026}.txt", "budget$.txt": "content of budget$.txt"}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
-@pytest.mark.parametrize(("command", "expands"), [
-    ("rm 'report[1].txt'", False),
-    ("rm report\\[1\\].txt", False),
-    ('rm "report[1].txt"', False),
-    ("rm report[1].txt", True),
-    ("rm 'report'[1].txt", True),
-])
-def test_quoted_brackets_name_a_literal_file(tmp_path, command, expands):
-    for name in ("report[1].txt", "report1.txt"):
-        (tmp_path / name).write_text("x")
-    names = sorted(p.name for p in extract_rm_targets(command, str(tmp_path)))
-    assert names == (["report1.txt", "report[1].txt"] if expands else ["report[1].txt"])
-
-
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
 async def test_approved_delete_of_quoted_bracket_name_is_not_blocked_by_unrelated_matches(tmp_path, monkeypatch):
@@ -1233,56 +1188,10 @@ async def test_approved_delete_of_quoted_bracket_name_is_not_blocked_by_unrelate
     assert result.success, result.error
     assert not (workspace / "report[1].txt").exists()
     assert (outside / "target.txt").read_text() == "keep"
-
-
-@pytest.mark.parametrize("command", [
-    "Remove-Item -Path 'report*.txt'",
-    'rm "report*.txt"',
-    "del 'report[1].txt'",
-])
-def test_powershell_expands_quoted_path_wildcards_for_backup(tmp_path, monkeypatch, command):
-    """PowerShell -Path (and its rm/del aliases) expands wildcards even when quoted."""
-    monkeypatch.setattr("box_agent.tools.safety._commands_run_in_powershell", lambda: True)
-    for name in ("report1.txt", "report2.txt"):
-        (tmp_path / name).write_text("x")
-    names = {p.name for p in extract_rm_targets(command, str(tmp_path))}
-    expected = {"report1.txt"} if "[1]" in command else {"report1.txt", "report2.txt"}
-    assert expected <= names
-
-
-def test_powershell_literal_path_stays_literal(tmp_path, monkeypatch):
-    monkeypatch.setattr("box_agent.tools.safety._commands_run_in_powershell", lambda: True)
-    for name in ("report[1].txt", "report1.txt"):
-        (tmp_path / name).write_text("x")
-    names = {p.name for p in extract_rm_targets("Remove-Item -LiteralPath 'report[1].txt'", str(tmp_path))}
-    assert names == {"report[1].txt"}
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
-@pytest.mark.parametrize(("pattern", "names"), [
-    ("FY{2026}-*.txt", ["FY{2026}-a.txt", "FY{2026}-b.txt"]),
-    ("budget$.txt*", ["budget$.txt", "budget$.txt.bak"]),
-    ("'report[1]'-*.txt", ["report[1]-a.txt", "report[1]-b.txt"]),
-])
-def test_literal_braces_dollars_and_quoted_brackets_still_expand_their_wildcards(tmp_path, pattern, names):
-    for name in names + ["report1-a.txt", "unrelated.txt"]:
-        (tmp_path / name).write_text("x")
-    found = {p.name for p in extract_rm_targets(f"rm {pattern}", str(tmp_path)) if p.exists()}
-    assert found == set(names)
-
-
-@pytest.mark.parametrize("word", ["$HOME/x", "${dir}/x", "$(pwd)/x", "`pwd`/x", "{a,b}.txt", "f{1..3}.txt", '"$x"'])
-def test_real_runtime_expansions_are_recognised(word):
-    from box_agent.tools.safety import _expands_at_runtime
-
-    assert _expands_at_runtime(word)
-
-
-@pytest.mark.parametrize("word", ["FY{2026}-*.txt", "budget$.txt*", "'$HOME'", "\\$HOME", "{}", "a$", "x{y}z"])
-def test_literal_braces_and_dollars_are_not_runtime_expansions(word):
-    from box_agent.tools.safety import _expands_at_runtime
-
-    assert not _expands_at_runtime(word)
+    # Backups are best effort and stay in scope: the literal file is kept, and
+    # the out-of-scope glob match is neither copied nor a reason to refuse.
+    backed_up = [p for p in (tmp_path / "trash").rglob("*") if p.is_file()]
+    assert [p.read_text() for p in backed_up] == ["literal"]
 
 
 @pytest.mark.asyncio

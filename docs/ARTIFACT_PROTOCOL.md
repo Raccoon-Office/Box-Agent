@@ -80,13 +80,16 @@ The guarantees are now separate:
   deleted.
 - **Deletion approval**: deleting files goes through the dangerous-command
   approval. Sessions in `full_access` permission mode skip that approval.
-- **Backups**: before an approved delete, every target the command names, plus
-  the files its wildcards match in the shell that actually runs it, is copied
-  to `~/.box-agent/trash/<timestamp>/`. Backups still run under `full_access`.
-  Targets computed only at runtime (variables, command substitution) may not be
-  backed up. Backups are best effort: only regular files are copied, and a
-  failed copy does not stop the approved delete, so a delete is not guaranteed
-  to be reversible.
+- **Backups** (best effort, as before this change): before an approved shell
+  delete, the operands written in the command, plus the files a written
+  wildcard matches, are copied to `~/.box-agent/trash/<timestamp>/`. This also
+  runs under `full_access`. The list is a simple reading of the command, not
+  a prediction of shell semantics: variables, command substitution, some
+  quoting forms and PowerShell lists may be missed, a target outside the
+  allowed scope is not copied, and only regular files are copied. A missed or
+  failed backup never stops the approved delete, and the list never refuses
+  a command. Shell deletes are therefore not guaranteed to be reversible;
+  use version control (for example Git) for files that must be recoverable.
 - **Turn-scoped refusals**: when the user refuses a delete, that refusal is kept
   for the rest of the turn, so the same deletion is not retried in that turn.
 

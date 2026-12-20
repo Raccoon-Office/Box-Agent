@@ -8,7 +8,7 @@ import subprocess
 import sys
 import zipfile
 import textwrap
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -251,93 +251,6 @@ async def test_direct_deletion_approval_backup_and_refusal_share_aliases(tmp_pat
         spawn.assert_awaited_once()
     backup, = trash.rglob("report.pdf")
     assert backup.read_bytes() == path.read_bytes()
-
-
-@pytest.mark.asyncio
-async def test_powershell_batch_backup_and_refusal_use_the_same_literal_paths(tmp_path, monkeypatch):
-    names = ["QA, final.txt", "slide[1].png"]
-    for name in [*names, "slide1.png"]:
-        (tmp_path / name).write_text(name)
-    trash = tmp_path / "backup"
-    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", trash)
-    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
-    spawn = AsyncMock(side_effect=OSError("stop before launching the shell"))
-    monkeypatch.setattr(tool, "_create_subprocess", spawn)
-    args = {"command": "Remove-Item -LiteralPath 'QA, final.txt','slide[1].png' -Force"}
-    refused = DeletionDenials(tmp_path)
-    ctx = ToolInvocationContext(deletion_denials=refused)
-    with scoped_device_approval_turn("refused"):
-        first = await invoke_tool_once(tool, args, ctx)
-        assert first.permission_request["requested_scope"] == "dangerous_command"
-        refused.record("bash", args, first.permission_request)
-        assert refused.paths == {tmp_path / name for name in names}
-        for name in names:
-            blocked = await invoke_tool_once(tool, {"command": f"ri -LiteralPath '{name}'"}, ctx)
-            assert "declined" in blocked.error and not blocked.permission_request
-        assert not refused.blocks("bash", {"command": "ri slide1.png"})
-        spawn.assert_not_awaited()
-        assert not trash.exists()
-    with scoped_device_approval_turn("allowed"):
-        ctx = ToolInvocationContext()
-        request = await invoke_tool_once(tool, args, ctx)
-        await invoke_tool_once(tool, args, ctx, approved_permission_request=request.permission_request)
-        spawn.assert_awaited_once()
-    assert {p.name: p.read_text() for p in trash.rglob("*") if p.is_file()} == {n: n for n in names}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["restricted", "granted", "legacy"])
-async def test_powershell_batch_requires_all_write_grants_before_any_backup(tmp_path, monkeypatch, mode):
-    from box_agent.tools import bash_tool
-    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
-
-    work = tmp_path / "project"
-    outside = tmp_path / "outside"
-    work.mkdir()
-    outside.mkdir()
-    (work / "local.txt").write_text("local")
-    (outside / "external.txt").write_text("external")
-    trash = tmp_path / "backup"
-    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", trash)
-    backup = Mock(wraps=bash_tool.backup_file)
-    monkeypatch.setattr(bash_tool, "backup_file", backup)
-    extract = Mock(wraps=bash_tool.extract_rm_targets)
-    monkeypatch.setattr(bash_tool, "extract_rm_targets", extract)
-    engine = None
-    if mode != "legacy":
-        grants = GrantStore()
-        engine = PermissionEngine(CapabilityPolicy(session_workspace_root=str(work)), work, grant_store=grants)
-        engine._home_dir = tmp_path.resolve()
-        if mode == "granted":
-            grants.add_filesystem_dir_grant(outside, "prompt")
-    tool = BashTool(workspace_dir=str(work), allow_full_access=False, permission_engine=engine)
-    spawn = AsyncMock(side_effect=OSError("stop before launching the shell"))
-    monkeypatch.setattr(tool, "_create_subprocess", spawn)
-    args = {"command": "Remove-Item -LiteralPath 'local.txt','../outside/external.txt' -Force"}
-    ctx = ToolInvocationContext()
-    with scoped_device_approval_turn("batch"):
-        first = await invoke_tool_once(tool, args, ctx)
-        assert first.permission_request["requested_scope"] == "dangerous_command"
-        extract.assert_not_called()
-        backup.assert_not_called()
-        result = await invoke_tool_once(tool, args, ctx, approved_permission_request=first.permission_request)
-    extract.assert_called_once()
-    if mode == "granted":
-        spawn.assert_awaited_once()
-        assert {p.name: p.read_text() for p in trash.rglob("*") if p.is_file()} == {
-            "local.txt": "local", "external.txt": "external",
-        }
-    else:
-        backup.assert_not_called()
-        spawn.assert_not_awaited()
-        assert not trash.exists()
-        assert not result.success
-        if mode == "restricted":
-            assert result.permission_request["scope"] == "filesystem"
-            assert result.permission_request["operation"] == "write"
-            assert Path(result.permission_request["path"]) == outside / "external.txt"
-        else:
-            assert "workspace" in result.error
 
 
 @pytest.mark.asyncio

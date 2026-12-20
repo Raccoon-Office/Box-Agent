@@ -521,9 +521,6 @@ def _safety_approval_key(command: str, risk: str) -> str:
     return f"{_DANGEROUS_COMMAND_SCOPE}\0{risk}\0{command}"
 
 
-def _backup_rm_targets(deletion_targets: list[Path]) -> None:
-    for target in deletion_targets:
-        backup_file(target)
 
 
 def _dangerous_command_permission_request(command: str, risk: str) -> dict[str, Any]:
@@ -1250,6 +1247,19 @@ class BashTool(Tool):
         risk = permission_request.get("risk") or permission_request.get("reason")
         if isinstance(command, str) and isinstance(risk, str):
             self._approved_safety_commands.add(_safety_approval_key(command, risk))
+
+    def _backup_rm_targets(self, command: str) -> None:
+        from .permissions import FILESYSTEM_WRITE
+
+        for target in extract_rm_targets(command, self.workspace_dir):
+            if self._perm is not None:
+                if not self._perm.check(capability=FILESYSTEM_WRITE, resource={"path": str(target)},
+                                        tool_name="bash").allowed:
+                    continue
+            elif not self.allow_full_access and validate_path_in_workspace(
+                    target, Path(self.workspace_dir or ".")):
+                continue
+            backup_file(target)
 
     def _command_environment(self) -> dict[str, str] | None:
         """Use the same session scratch path for preflight and process creation."""
@@ -2085,16 +2095,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     if writing:
                         attachment_write_paths.append(target)
 
-            # The generic shell scan can miss individual PowerShell list operands.
-            # Authorize the entire backup list before copying even its first file.
-            deletion_targets = (
-                await asyncio.to_thread(extract_rm_targets, command, self.workspace_dir)
-                if danger_reason else []
-            )
-            if temporary_files or owned_cleanup_targets or deletion_targets:
+            if temporary_files or owned_cleanup_targets:
                 if self._perm:
                     from .permissions import FILESYSTEM_WRITE
-                    paths = deletion_targets + owned_cleanup_targets + [
+                    paths = owned_cleanup_targets + [
                         self.owned_file_cleanup.path(value) for value in (temporary_files or [])
                     ]
                     for path in paths:
@@ -2107,16 +2111,15 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                                 stdout="", stderr=decision.reason or "Permission denied", exit_code=1,
                                 permission_request=decision.permission_request,
                             )
-                elif not self.allow_full_access:
-                    for target in deletion_targets:
-                        error = await asyncio.to_thread(validate_path_in_workspace, target, boundary)
-                        if error:
-                            return BashOutputResult(success=False, error=error, stdout="", stderr=error, exit_code=1)
             if temporary_files:
                 reservations = self.owned_file_cleanup.reserve(temporary_files)
 
-            if deletion_targets:
-                await asyncio.to_thread(_backup_rm_targets, deletion_targets)
+            # Best-effort backup of an approved delete, as before. Predicted
+            # targets never refuse the command: shell semantics cannot be
+            # predicted completely, so approval (not this list) controls the
+            # delete. A target outside the allowed scope is simply not copied.
+            if danger_reason:
+                await asyncio.to_thread(self._backup_rm_targets, command)
 
             # Validate timeout against the configured foreground bounds.
             if timeout is None or timeout < 1:

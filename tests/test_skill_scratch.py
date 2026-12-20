@@ -221,15 +221,20 @@ async def test_external_scratch_access_belongs_to_one_session(tmp_path, monkeypa
     for tool in tools:
         if tool.name not in {"bash", "execute_code", "read_file", "write_file"}:
             continue
-        for operation in (FILESYSTEM_READ, FILESYSTEM_WRITE):
-            def check(candidate):
-                return tool._perm.check(operation, {"path": str(candidate)}, tool.name)
-            assert check(path / "chart.csv").allowed
-            assert not check(other / "data.csv").allowed
-            assert not check(path / ".." / ".." / theirs.name / "scratch" / "data.csv").allowed
-            assert not check(profile / "recovered-sessions" / "theirs" / "scratch" / "data.csv").allowed
-            assert not check(path.parent).allowed
-            assert not check(tmp_path / "unrelated").allowed
+        def check(operation, candidate):
+            return tool._perm.check(operation, {"path": str(candidate)}, tool.name)
+        assert check(FILESYSTEM_WRITE, path / "chart.csv").allowed
+        # Isolation restricts writes only.
+        for candidate in (other / "data.csv", path / ".." / ".." / theirs.name / "scratch" / "data.csv",
+                          profile / "recovered-sessions" / "theirs" / "scratch" / "data.csv", path.parent,
+                          path.parent / "session.jsonl"):
+            assert not check(FILESYSTEM_WRITE, candidate).allowed
+        # Reads are never dead ends: this session's own log, scratch and
+        # sibling files all stay readable (the agent must never be stuck).
+        for candidate in (path / "chart.csv", path.parent / "session.jsonl",
+                          path.parent / "tool-results" / "r.txt", other / "data.csv"):
+            assert check(FILESYSTEM_READ, candidate).allowed, candidate
+        assert not check(FILESYSTEM_WRITE, tmp_path / "unrelated").allowed
 
 
 def test_scratch_permissions_resolve_storage_alias_but_never_trust_link_targets(tmp_path, monkeypatch):

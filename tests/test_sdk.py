@@ -314,7 +314,7 @@ async def test_sdk_credential_notice_respects_utility_and_continuation_opt_out(u
 
 @pytest.mark.asyncio
 async def test_sdk_session_without_session_log_reads_back_its_own_tool_results(tmp_path, monkeypatch):
-    """Persisted results stay readable for their own session, never for another."""
+    """A session without a Session Log can always read back persisted results."""
     from box_agent.agent_session import AgentSession
     from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
     from box_agent.events import ToolCallResult
@@ -381,62 +381,5 @@ async def test_sdk_session_without_session_log_reads_back_its_own_tool_results(t
         await session.aclose()
     assert results["read-mine"].success, results["read-mine"].error
     assert "my full result" in results["read-mine"].content
-    assert not results["read-theirs"].success
-    assert "their result" not in (results["read-theirs"].content or "")
-
-
-def test_session_results_binding_only_adds_read_access_for_bound_runs(tmp_path, monkeypatch):
-    from box_agent.tools.permissions import CapabilityPolicy, FILESYSTEM_READ, FILESYSTEM_WRITE, PermissionEngine
-
-    profile = tmp_path / "profile"
-    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
-    scoped = PermissionEngine(CapabilityPolicy(), tmp_path / "ws").with_session_scratch(profile / "scratch" / "x")
-    results = lambda sid: str(profile / "sessions" / sid / "tool-results" / "r.txt")  # noqa: E731
-    assert not scoped.check(FILESYSTEM_READ, {"path": results("a")}, "read_file").allowed
-    scoped.bind_session_results("a")
-    scoped.bind_session_results("child")  # a sub-agent run sharing these tools
-    for sid in ("a", "child"):
-        assert scoped.check(FILESYSTEM_READ, {"path": results(sid)}, "read_file").allowed
-        assert not scoped.check(FILESYSTEM_WRITE, {"path": results(sid)}, "write_file").allowed
-    assert not scoped.check(FILESYSTEM_READ, {"path": results("other")}, "read_file").allowed
-
-
-
-@pytest.mark.asyncio
-async def test_run_binds_session_results_for_a_non_dict_tool_catalog(tmp_path, monkeypatch):
-    """A custom ToolCatalogPort iterates names; binding must reach the tools themselves."""
-    from box_agent.core import run_agent_loop
-    from box_agent.schema import Message, StreamEvent
-    from box_agent.tools.permissions import CapabilityPolicy, FILESYSTEM_READ, PermissionEngine
-
-    profile = tmp_path / "profile"
-    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
-    scoped = PermissionEngine(CapabilityPolicy(), tmp_path / "ws").with_session_scratch(profile / "scratch" / "x")
-
-    from box_agent.tools.file_tools import ReadTool
-
-    (tmp_path / "ws").mkdir()
-
-    class Catalog:
-        def __init__(self):
-            self._tools = {"read_file": ReadTool(str(tmp_path / "ws"), permission_engine=scoped)}
-        def __contains__(self, name): return name in self._tools
-        def __getitem__(self, name): return self._tools[name]
-        def __setitem__(self, name, tool): self._tools[name] = tool
-        def __delitem__(self, name): del self._tools[name]
-        def __iter__(self): return iter(self._tools)
-        def __len__(self): return len(self._tools)
-        def values(self): return self._tools.values()
-        def items(self): return self._tools.items()
-        def get(self, name): return self._tools.get(name)
-
-    class Model:
-        async def generate_stream(self, **kwargs):
-            yield StreamEvent(type="text", delta="done")
-            yield StreamEvent(type="finish", finish_reason="stop")
-
-    async for _ in run_agent_loop(llm=Model(), messages=[Message(role="user", content="hi")],
-                                  tools=Catalog(), max_steps=1, session_id="catalog-session"):
-        pass
-    result = profile / "sessions" / "catalog-session" / "tool-results" / "r.txt"
-    assert scoped.check(FILESYSTEM_READ, {"path": str(result)}, "read_file").allowed
+    # Reads are never refused by session isolation.
+    assert results["read-theirs"].success, results["read-theirs"].error

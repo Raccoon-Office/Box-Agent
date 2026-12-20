@@ -8648,8 +8648,9 @@ async def test_acp_implicit_restricted_mode_reads_persisted_tool_output(acp_perm
         other = layout.profile / "sessions" / "another-session" / "tool-results" / persisted[0].name
         other.parent.mkdir(parents=True)
         other.write_text("private", encoding="utf-8")
-        denied = await agent.tools["read_file"].execute(path=str(other))
-        assert not denied.success and "private" not in denied.content
+        # Reads are never refused by session isolation (writes still are).
+        readable = await agent.tools["read_file"].execute(path=str(other))
+        assert readable.success and "private" in readable.content, readable.error
     finally:
         await adapter.aclose()
 

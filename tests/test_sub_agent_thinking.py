@@ -72,7 +72,7 @@ async def test_standalone_subagent_accepts_explicit_thinking(tmp_path, enabled):
 
 
 @pytest.mark.asyncio
-async def test_sub_agent_reads_back_its_own_persisted_result_but_not_another_sessions(tmp_path, monkeypatch):
+async def test_sub_agent_reads_back_persisted_results(tmp_path, monkeypatch):
     """A child sharing the parent's read_file can recover its own full result."""
     import re
 
@@ -132,4 +132,4 @@ async def test_sub_agent_reads_back_its_own_persisted_result_but_not_another_ses
     assert result.success, result.error
     mine, other = llm.reads
     assert "LAST-MATCH" in mine and "denied" not in mine.lower()
-    assert "their result" not in other
+    assert "their result" in other  # reads are never refused by session isolation

@@ -49,6 +49,12 @@ of every commit.
   after seven idle days. Unlogged sessions use private temporary directories
   and attempt cleanup on close. Existing workspace directories are left alone.
   Reverting cannot restore deleted files.
+- Session isolation restricts writes only. Reads of session logs, tool results,
+  sub-agent output and other sessions' files are never refused by it, so the
+  agent can always recover its own context.
+- Shell delete backups stay best effort as before (the written operands and
+  their wildcard matches); they never refuse a command and do not guarantee
+  recovery. Use version control for files that must be recoverable.
 - See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理).
 
 ## 2026-12-16 — Deleting chat-linked test files

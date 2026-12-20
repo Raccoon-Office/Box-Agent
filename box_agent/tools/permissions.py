@@ -286,7 +286,6 @@ class PermissionEngine:
         self._workspace_dir = workspace_dir.resolve()
         self._session_scratch: Path | None = None
         self._sessions_dir: Path | None = None
-        self._session_results: tuple[Path, ...] = ()
         self._scratch_roots: tuple[Path, ...] = ()
         self._grant_store = grant_store
         if policy.session_workspace_root:
@@ -475,31 +474,11 @@ class PermissionEngine:
             log.warning("permission/scratch_root_unresolved path=%s", storage, exc_info=True)
             canonical = storage
         engine._session_scratch = canonical / path.parent.name / path.name
-        # ToolResultStorage uses the logical ID, not SessionLog's hashed directory.
-        engine._session_results = ()
-        if session_id:
-            engine.bind_session_results(session_id)
         for base in (storage, canonical):
             root = base if path.name == "scratch" else base / path.parent.name
             if root not in engine._scratch_roots:
                 engine._scratch_roots += (root,)
         return engine
-
-    def bind_session_results(self, session_id: str) -> None:
-        """Let runs using these tools read back the results they persisted.
-
-        Called with the exact result-storage ID of each run that uses this
-        engine: the session's own run, and any sub-agent run that shares its
-        tools under a child ID. Bindings only add read access to those runs'
-        directories; results of sessions that never ran here stay refused.
-        """
-        if self._session_scratch is None or self._sessions_dir is None or not session_id:
-            return
-        from ..tool_result_storage import _safe_path_segment
-
-        results = self._sessions_dir / _safe_path_segment(session_id, "local") / "tool-results"
-        if results not in self._session_results:
-            self._session_results += (results,)
 
     def with_attachment_grants(self, grants: GrantStore) -> PermissionEngine:
         """Use candidate grants for input validation without changing live tools."""
@@ -552,16 +531,19 @@ class PermissionEngine:
         ):
             return PermissionDecision(allowed=True)
 
-        # Product grants must not expose a sibling session's temporary files
-        # or follow a link from this session's scratch to an external target.
+        # Session isolation restricts writes only: product grants must not let
+        # one session modify a sibling session's files or follow a link out of
+        # its own scratch. Reads are never refused here (logs, tool results,
+        # sub-agent output): they fall through to the ordinary read rules, so
+        # the agent can always recover its own context.
         scratch = self._session_scratch
         if scratch is not None:
             if resolved.is_relative_to(scratch):
                 return PermissionDecision(allowed=True)
-            if operation == "read" and resolved.parent in self._session_results:
-                return PermissionDecision(allowed=True)
-            if any(candidate.is_relative_to(root) for candidate in (resolved, path.absolute())
-                   for root in self._scratch_roots):
+            if operation != "read" and any(
+                candidate.is_relative_to(root) for candidate in (resolved, path.absolute())
+                for root in self._scratch_roots
+            ):
                 return PermissionDecision(allowed=False, reason=f"Access denied outside this session's scratch: {path}")
 
         if tool_name == "bash" and self._is_bash_product_path(path):

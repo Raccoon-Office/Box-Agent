@@ -14,7 +14,7 @@ import re
 from urllib.parse import unquote, urlsplit
 
 from .permissions import GrantStore
-from .safety import DELETE_COMMAND_REASONS, _normalized_executable, direct_deletion_targets
+from .safety import DELETE_COMMAND_REASONS, _normalized_executable, deletion_operands
 from .shell_inspection import inspect_shell_command
 
 
@@ -347,7 +347,7 @@ def _mutations(tool_name: str, arguments: dict, root: Path) -> list[Mutation]:
             for directory in directories:
                 result.extend(
                     Mutation(path.absolute(), "delete")
-                    for path in direct_deletion_targets(invocation, directory, skip_dynamic=True)
+                    for path in deletion_operands(invocation, directory)
                 )
             continue
         targets: list[tuple[str, str]] = []
