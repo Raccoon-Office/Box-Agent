@@ -1889,10 +1889,19 @@ _MCP_SESSION_DELETE_TIMEOUT = 5.0
 _mcp_session_delete_jobs: set[asyncio.Task] = set()
 
 
-async def _delete_abandoned_session(open_client: Callable[[], Any], url: str, kwargs: dict[str, Any]) -> None:
+async def _delete_abandoned_session(
+    open_client: Callable[[], Any], url: str, kwargs: dict[str, Any], cookies: httpx.Cookies | None = None,
+) -> None:
     async def send() -> None:
         async with open_client() as client:
-            await client.delete(url, **kwargs)
+            if cookies:
+                # Session cookies set during initialize, kept with their own
+                # domain/path rules, as the original client would send them.
+                client.cookies.update(cookies)
+            response = await client.delete(url, **kwargs)
+            if response.status_code >= 400 and response.status_code not in (404, 405):
+                # 404/405: session already gone or DELETE unsupported (spec-allowed).
+                _warn(f"[mcp] session-delete:unexpected-status status={response.status_code}")
 
     try:
         await asyncio.wait_for(send(), _MCP_SESSION_DELETE_TIMEOUT)
@@ -1922,7 +1931,8 @@ class _McpV1HttpClient:
         # (timeout, 5xx, auth). Awaiting it here would hold connect() until the
         # server answers, so terminate the session in the background instead.
         # The transport closes this client next, so the job opens its own.
-        job = asyncio.create_task(_delete_abandoned_session(self._open_client, url, kwargs),
+        cookies = httpx.Cookies(self._client.cookies)
+        job = asyncio.create_task(_delete_abandoned_session(self._open_client, url, kwargs, cookies),
                                   name="mcp-session-delete")
         _mcp_session_delete_jobs.add(job)
         job.add_done_callback(_mcp_session_delete_jobs.discard)

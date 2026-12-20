@@ -219,15 +219,16 @@ async def test_blocked_mcp_cancel_notification_does_not_hold_the_call_open():
 def _session_peer(stall_method: str | None = None):
     """Streamable HTTP peer that issues a session ID and records DELETEs."""
     peer = SimpleNamespace(release=asyncio.Event(), stalled=asyncio.Event(), deleted=asyncio.Event(),
-                           delete_stall=True, delete_headers=[])
+                           delete_stall=True, delete_headers=[], delete_cookies=[], delete_status=204)
 
     async def handle(req):
         if req.method == "DELETE":
             peer.delete_headers.append(req.headers.get("mcp-session-id"))
+            peer.delete_cookies.append(req.headers.get("cookie"))
             peer.deleted.set()
             if peer.delete_stall:
                 await peer.release.wait()
-            return httpx.Response(204)
+            return httpx.Response(peer.delete_status)
         if req.method != "POST":
             return httpx.Response(405)
         msg = json.loads(req.content)
@@ -237,7 +238,7 @@ def _session_peer(stall_method: str | None = None):
         if msg["method"] == "initialize":
             result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
                       "serverInfo": {"name": "fixture", "version": "1"}}
-            return httpx.Response(200, headers={"Mcp-Session-Id": "fixture"},
+            return httpx.Response(200, headers={"Mcp-Session-Id": "fixture", "Set-Cookie": "affinity=node-7; Path=/mcp"},
                                   json={"jsonrpc": "2.0", "id": msg["id"], "result": result})
         if msg["method"] == "tools/list":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}})
@@ -1453,3 +1454,23 @@ async def test_connection_lost_before_publication_is_not_registered(
     assert mcp_loader._mcp_status[conn.name].state == "failed"
     assert not catalog.snapshot()
     await conn.disconnect()
+
+
+async def test_background_session_delete_keeps_session_cookies_and_reports_rejection(monkeypatch, capsys):
+    """The background DELETE carries cookies from initialize, like the original client."""
+    peer = _session_peer("tools/list")
+    peer.delete_stall = False
+    peer.delete_status = 401
+    monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", peer.options)
+    conn = mcp_loader.MCPServerConnection("fixture", "streamable_http", url="https://fixture.invalid/mcp",
+                                          connect_timeout=0.2)
+    try:
+        assert not await asyncio.wait_for(conn.connect(), 5)
+        await asyncio.wait_for(peer.deleted.wait(), 5)
+        await asyncio.wait_for(asyncio.gather(*mcp_loader._mcp_session_delete_jobs), 5)
+        assert peer.delete_cookies == ["affinity=node-7"]
+        line = next(l for l in capsys.readouterr().err.splitlines() if "session-delete:" in l)
+        assert line == "[mcp] session-delete:unexpected-status status=401"
+    finally:
+        peer.release.set()
+        await conn.disconnect()
