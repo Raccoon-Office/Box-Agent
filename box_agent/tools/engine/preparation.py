@@ -65,6 +65,11 @@ def prepare_tools(
             }
         direct = {name: pair for name, pair in tool_exposure._stable_direct.items()
                   if tool_exposure.is_model_tool_allowed(pair[0])}
+        # A turn-scoped capability is offered on the next request only. Never
+        # mutate the session's cached prefix or a previously issued definition.
+        for name, (target, _) in direct.items():
+            if getattr(target, "turn_scoped_schema", False):
+                direct[name] = (target, ToolDefinitionView.from_tool(target))
         valid_refs = set(tool_exposure._search_refs)
         for text in tool_exposure._bootstrap_acked:
             try:

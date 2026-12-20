@@ -311,6 +311,8 @@ _WEB_SEARCH_MODEL_PAGE_BODY_CHARS: Final[int] = 300
 def _compact_web_search_model_content(
     model_content: str,
     save_full: Callable[[str], Path | None] | None = None,
+    *,
+    passage_chars: int | None = None,
 ) -> str:
     """Shorten per-result page bodies in the model's copy of a search result.
 
@@ -327,7 +329,8 @@ def _compact_web_search_model_content(
         return model_content
     compacted: list[dict[str, Any]] = []
     trimmed = False
-    limit = _WEB_SEARCH_MODEL_PAGE_BODY_CHARS
+    excerpts = False
+    limit = min(_WEB_SEARCH_MODEL_PAGE_BODY_CHARS, passage_chars or _WEB_SEARCH_MODEL_PAGE_BODY_CHARS)
     for item in items:
         updated = dict(item)
         has_passage = any(
@@ -339,6 +342,16 @@ def _compact_web_search_model_content(
             if isinstance(value, str) and len(value) > limit:
                 updated[key] = value[:limit].rstrip() + f"…[+{len(value) - limit} chars omitted]"
                 trimmed = True
+        if passage_chars and save_full:
+            for key in _WEB_SEARCH_PASSAGE_KEYS:
+                passage = updated.get(key)
+                if (isinstance(passage, str) and passage_chars < _WEB_SEARCH_MODEL_PAGE_BODY_CHARS
+                        and key.lower() == "snippet" and passage and passage in (item.get("Summary"), item.get("summary"))):
+                    updated[key] = "[same as summary]"
+                    excerpts = trimmed = True
+                elif isinstance(passage, str) and len(passage) > passage_chars:
+                    updated[key] = passage[:passage_chars] + "…[excerpt]"
+                    excerpts = trimmed = True
         compacted.append(updated)
     if not trimmed:
         return model_content
@@ -358,6 +371,8 @@ def _compact_web_search_model_content(
             # when no page-read tool works, so keep the result whole.
             return model_content
     notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
+    if excerpts:
+        notice = "Search passages are partial. Verify figures, dates and quotations in the original. "
     if full_path is not None:
         notice += (
             f"The complete result, with every page body, is saved at {full_path}. "

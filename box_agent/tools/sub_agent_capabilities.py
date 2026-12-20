@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping
 from .. import skill_dependencies
 from ..config import ToolLimitsConfig
 from .base import Tool
+from .plugin_progress import ProgressReporter, resolve_reporter
 
 _DEFAULT_SUB_AGENT_LIMITS = ToolLimitsConfig().sub_agent
 GENERAL_LOOP_MAX_STEPS = _DEFAULT_SUB_AGENT_LIMITS.general_max_steps
@@ -145,6 +146,8 @@ def _tool_capability_metadata(name: str, tool: Tool) -> ToolCapabilityMetadata |
         # An eager MCP tool can replace a built-in; its name cannot confer local trust.
         return None
 
+    if isinstance(tool, ProgressReporter):
+        return ToolCapabilityMetadata()
     metadata = BUILTIN_TOOL_CAPABILITIES.get(name)
     if metadata is not None:
         return metadata
@@ -641,6 +644,8 @@ class CapabilityResolver:
 
         for name in sorted(candidates):
             tool = parent_tools.get(name)
+            if tool is None and name.startswith("report_progress_"):
+                tool = resolve_reporter(name, parent_tools)
             origin = "required"
             if tool is None:
                 reason = (

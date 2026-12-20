@@ -373,7 +373,8 @@ class SkillReferenceContext:
         suffixes = verified_system_suffixes(self.runtime)
         restore_diagnostics = self.runtime.restore_diagnostics
         sections = []
-        for record in sorted(self.runtime.read_facts, key=lambda item: item.order, reverse=True):
+        active = set(self.runtime.turn_deliveries) | set(self.runtime.selected_names) | set(self.runtime.restoring_names)
+        for record in sorted(self.runtime.read_facts, key=lambda item: (item.name in active, item.order), reverse=True):
             historical = candidates.pop(record.name, None)
             identity = {key: getattr(record, key) for key in ("name", "revision", "source", "path")}
             delivered = record.delivered_ranges or record.delivered_complete

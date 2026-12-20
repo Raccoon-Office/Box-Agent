@@ -124,6 +124,8 @@ from .browser_tool_names import (
     public_browser_tool_text,
 )
 from .mcp_bootstrap import is_default_hosted_search_url
+from .background_delegation import AUTO_DISPATCH, BACKGROUND
+from .plugin_progress import PROGRESS, progress_scope, register_channels
 from .mcp_apps import (
     MCP_APP_MODEL_GUIDANCE,
     MCPAppsClientSession, McpAppError, UI_MIME_TYPE, bounded_json,
@@ -1022,6 +1024,7 @@ class MCPTool(Tool):
         self.standard_plugin = None
         self.standard_binding = standard_definition.fingerprint if standard_definition else None
         self._standard_source = None
+        self.progress_channels: dict[tuple[str, str, str], int] = {}
         self.standard_aux_pane = False
         if (standard_definition and standard_definition.standard_package
                 and STANDARD_TOOL_NAME.fullmatch(self._remote_name)):
@@ -1054,7 +1057,11 @@ class MCPTool(Tool):
                 and session_lease is None and mcp_tool_allows(self, "model")):
             # Model guidance belongs to the offered description. Preserve the
             # server descriptor and all tool results used by the card/history.
-            self._description = f"{self._description}\n\n{MCP_APP_MODEL_GUIDANCE}"
+            guidance = (
+                "Display-only panel. No mcp_app_followup is needed. Return the full result in your final answer."
+                if self.standard_app_metadata.get("displayOnly") else MCP_APP_MODEL_GUIDANCE
+            )
+            self._description = f"{self._description}\n\n{guidance}"
 
     @property
     def name(self) -> str:
@@ -1085,6 +1092,9 @@ class MCPTool(Tool):
         ui = meta.get("ui") if isinstance(meta, dict) else None
         if self.standard_aux_pane:
             fields["auxPane"] = True
+            if (self._standard_source and not self._server_url and self._session_lease is None
+                    and isinstance(meta, dict) and meta.get("com.raccoon/displayOnly") is True):
+                fields["displayOnly"] = True
         if isinstance(ui, dict) and ui.get("preferredDisplayMode") == "panel":
             fields["preferredDisplayMode"] = "panel"
         return fields
@@ -1399,10 +1409,25 @@ class MCPTool(Tool):
                     }
                 call_options = {}
                 model_context = current_model_tool_context()
+                local_progress = (
+                    self._standard_source is not None and self.standard_binding is not None
+                    and not self._server_url and self._session_lease is None and not app_call
+                    and model_context and model_context.session_id and model_context.turn_id
+                    and isinstance(self._mcp_descriptor.get("_meta"), dict)
+                    and self._mcp_descriptor["_meta"].get(PROGRESS) is True
+                )
+                if local_progress:
+                    call_options["meta"] = {
+                        PROGRESS: {"version": 1, "scope": progress_scope(self.standard_binding, model_context)},
+                    }
+                    if model_context.activity is not None and self._mcp_descriptor["_meta"].get(BACKGROUND) is True:
+                        call_options["meta"][PROGRESS]["background"] = True
+                        if self._mcp_descriptor["_meta"].get(AUTO_DISPATCH) is True:
+                            call_options["meta"][PROGRESS]["autoDispatch"] = True
                 if model_context and model_context.session_id and (
                     (is_web_extract and not self._server_url) or self._session_header_enabled
                 ):
-                    call_options["meta"] = {"box_agent_session_id": model_context.session_id}
+                    call_options.setdefault("meta", {})["box_agent_session_id"] = model_context.session_id
                 if (
                     model_context and model_context.turn_id
                     and is_web_extract and not self._server_url
@@ -1490,6 +1515,8 @@ class MCPTool(Tool):
             if app_call and deadline.result is not None:
                 result = deadline.result
                 awaiting_session_reply = None
+            if local_progress and not getattr(result, "isError", False):
+                register_channels(self, model_context, getattr(result, "meta", None))
             host_only_result = mcp_app_result_is_host_only(self)
             try:
                 await acapture_mcp_app_result(self, result)

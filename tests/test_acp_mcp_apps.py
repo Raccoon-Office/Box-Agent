@@ -2673,3 +2673,27 @@ async def test_header_service_choice_is_explicit_and_limited_to_local_plugins(
         with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
             await host.ext_method("mcp/apps/resource", params)
         assert len(calls(record)) == 1
+
+
+async def test_local_result_can_restrict_reads_to_its_own_resources(tmp_path, monkeypatch, standard_flights):
+    from box_agent.acp import mcp_apps
+
+    async with environment(tmp_path, monkeypatch, standard_definition=standard_flights) as (
+        host, _, _, _, session_id, _,
+    ):
+        saved = mcp_apps._saved_snapshot
+
+        def restricted(state, call_id):
+            snapshot = saved(state, call_id)
+            snapshot["result"].setdefault("_meta", {})["com.raccoon/viewResources"] = ["flight://details/1"]
+            return snapshot
+
+        allowed = request(session_id, uri="flight://details/1")
+        other = request(session_id, uri="flight://ticket/1")
+        assert await host.ext_method("mcp/apps/resource", other)
+        monkeypatch.setattr(mcp_apps, "_saved_snapshot", restricted)
+        with pytest.raises(RequestError, match="APP_RESOURCE_NOT_ALLOWED"):
+            await host.ext_method("mcp/apps/resource", other)
+        assert await host.ext_method("mcp/apps/resource", allowed)
+        snapshot = await host.ext_method("mcp/apps/snapshot", request(session_id))
+        assert await host.ext_method("mcp/apps/resource", request(session_id, uri=snapshot["resourceUri"]))

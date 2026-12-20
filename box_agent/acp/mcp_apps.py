@@ -213,7 +213,7 @@ class McpAppsACP:
             def created():
                 return list(dict.fromkeys(
                     event["data"]["toolCallId"] for event in _snapshot_events(state)
-                    if event["seq"] >= start_sequence
+                    if event["seq"] >= start_sequence and event["data"].get("displayOnly") is not True
                 ))
             cards = await run_session_write(state.agent.session_log, created)
             handled = self.observations.handled_cards(session_id)
@@ -559,6 +559,14 @@ class McpAppsACP:
                 )
                 uri = _string(params.get("uri"), limit=2048)
                 initial_ui = uri == snapshot["resourceUri"]
+                # Optional local result allowlist. A second card on the same server
+                # must not be able to substitute another result's private resource.
+                if not initial_ui and snapshot.get("standardSource"):
+                    meta = snapshot["result"].get("_meta")
+                    if isinstance(meta, dict) and "com.raccoon/viewResources" in meta:
+                        allowed = meta["com.raccoon/viewResources"]
+                        if not isinstance(allowed, list) or uri not in allowed:
+                            raise _error("APP_RESOURCE_NOT_ALLOWED")
 
                 def allowed_connectors():
                     return self._allowed_connectors(state, params)

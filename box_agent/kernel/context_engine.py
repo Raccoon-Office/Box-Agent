@@ -174,9 +174,15 @@ _SUMMARY_REQUEST = (
 
 
 def _summary_request(max_output_tokens: int) -> str:
+    # Reserve room for exact constraints and the closing tag even if the
+    # model underestimates its output. The provider cap remains unchanged.
+    target = min(4096, max(1, max_output_tokens // 2))
     return (
         f"{_SUMMARY_REQUEST}\n\nKeep the entire output within {max_output_tokens} tokens, "
-        "including the closing </summary> tag.\n\n"
+        "including the closing </summary> tag. "
+        f"Aim for at most {target} tokens. Lead with the latest user corrections, "
+        "constraints, side effects, verification and pending work. Compress completed "
+        "steps into outcomes and source locations. Preserve mandatory user details.\n\n"
         "REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block. "
         "Tool calls will be rejected and you will fail the task."
     )
@@ -378,7 +384,9 @@ async def _create_summary(
         if truncated_at is not None:
             suffix += (
                 f"\n\nThe previous output reached its max_tokens limit of {truncated_at} and was cut off. "
-                f"Rewrite the complete summary, including </summary>, within {request_output} tokens."
+                f"Rewrite the complete summary, including </summary>, within {request_output} tokens. "
+                f"Target {max(1, min(2048, request_output // 3))} tokens now. Replace repeated diagnostics, "
+                "code and completed attempts with a single result and recovery pointer each."
             )
         instruction = Message(role="user", source="runtime", content=_summary_request(request_output) + suffix)
         if instruction_index is None:

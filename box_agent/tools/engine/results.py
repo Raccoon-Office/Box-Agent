@@ -15,6 +15,7 @@ from ...events import (
     ToolCallResult,
     WebSearchEvent,
 )
+from ...llm.token_estimator import estimate_text_tokens
 from ...schema import Message
 from ...session_trace import emit_session_trace
 from ...tool_result_storage import (
@@ -25,6 +26,7 @@ from ...tool_result_storage import (
     is_persisted_output,
 )
 from ..base import Tool, ToolResult
+from ..background_delegation import batch_checks_enabled
 from ..browser_intent import commit_browser_target
 from ..browser_result_adapter import _playwright_model_content, _trace_safe_tool_raw_output
 from ..file_result_adapter import (
@@ -118,6 +120,21 @@ def _web_search_payload_for_delivery(content: str) -> dict[str, Any] | None:
     return compact if _json_fits(compact, MAX_TOOL_RESULT_BYTES) else None
 
 
+def _large_fresh_result(request: ToolResultPipelineInput, text: str) -> bool:
+    """Budget only new retrievable text in long runs. Never rewrite sent history."""
+    if request.step < 12 or len(text) < 4000 or request.hook_text_modified:
+        return False
+    remaining = 6000
+    for previous in reversed(request.messages):
+        if previous.is_model_response:
+            break
+        if previous.role == "tool" and isinstance(previous.content, str):
+            remaining -= estimate_text_tokens(previous.content)
+            if remaining <= 0:
+                break
+    return estimate_text_tokens(text) > max(2000, remaining)
+
+
 def process_tool_result(
     pipeline_input: ToolResultPipelineInput,
 ) -> ToolResultPipelineOutcome:
@@ -186,6 +203,11 @@ def process_tool_result(
                 "The first matching tool result contains the full diagnostic and repair "
                 "guidance. Do not retry the unchanged call."
             )
+    # Persist a small, stable history entry at the first delivery. Replacing
+    # previously sent messages every step would invalidate the cached prefix.
+    bounded_checks = (result.success and not pipeline_input.hook_text_modified
+                      and batch_checks_enabled() and isinstance(model_content, str)
+                      and len(model_content) >= 3200)
     web_search_payload = None
     if result.success and pipeline_input.tool_name == "web_search":
         visible_content, model_content = _bind_web_search_citations(
@@ -195,6 +217,8 @@ def process_tool_result(
             # Client refs and the stored raw payload stay complete.
             model_content = _compact_web_search_model_content(
                 model_content,
+                passage_chars=(220 if bounded_checks else
+                               420 if _large_fresh_result(pipeline_input, model_content) else None),
                 save_full=lambda text: pipeline_input.result_storage.save_full_result(
                     text, pipeline_input.tool_call_id,
                     session_id=pipeline_input.session_id, label="full",
@@ -207,6 +231,15 @@ def process_tool_result(
             pipeline_input.arguments,
             visible_content,
             model_content,
+        )
+
+    if (pipeline_input.tool_name in {"bash", "bash_output", "execute_code"}
+            and result.success and not result.model_context and result.persistence_content is None
+            and isinstance(model_content, str) and not is_persisted_output(model_content)
+            and (bounded_checks or _large_fresh_result(pipeline_input, model_content))):
+        model_content = pipeline_input.result_storage.preview_log(
+            model_content, pipeline_input.tool_call_id, session_id=pipeline_input.session_id,
+            **({"preview_chars": 1100} if bounded_checks else {}),
         )
 
     tool_message = Message(

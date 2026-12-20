@@ -102,6 +102,8 @@ def _safe_issue(error: Any) -> ToolArgumentIssue:
         message = f"must contain at least {error.validator_value} characters"
     elif keyword == "maxLength":
         message = f"must contain at most {error.validator_value} characters"
+        if isinstance(error.instance, str):
+            message += f" (received {len(error.instance)}). Shorten the value before retrying."
     elif keyword == "minItems":
         message = f"must contain at least {error.validator_value} items"
     elif keyword == "maxItems":

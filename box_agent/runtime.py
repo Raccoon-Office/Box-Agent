@@ -23,6 +23,7 @@ from .tools.engine.execution import (
     stream_tool_permission_chain,
 )
 from .tools.engine.scheduler import ToolEngineProgress, ToolInvocationCompleted
+from .tools.plugin_progress import TurnActivity
 from .tools.model_tool_context import current_model_tool_context, scoped_model_tool_context
 
 
@@ -38,6 +39,7 @@ def run_agent_loop(**kwargs: Any) -> AsyncIterator[AgentEvent]:
     parent_context = current_model_tool_context()
     return scoped_model_tool_context(
         events,
+        activity=TurnActivity() if kwargs.get("turn_id") and not kwargs.get("call_kind") else None,
         llm=llm,
         model=getattr(llm, "model", ""),
         max_output_tokens=getattr(llm, "max_output_tokens", 0),
