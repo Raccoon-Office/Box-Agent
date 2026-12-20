@@ -1453,3 +1453,45 @@ async def test_replace_original_survives_checkpoint_restore(tmp_path):
     await tool.invoke({"path": str(path), "fields": FIELDS, "source_mode": "replace_target"}, context=context)
     restored = TableCompletionGate.restore(tool, gate.context, gate.snapshot())
     assert restored.replaced_originals == gate.replaced_originals and restored.replaced_originals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", [False, True])
+async def test_replace_of_an_unparsable_table_is_undone_until_a_new_version_exists(tmp_path, written):
+    """Regression: rescanning the original after a declared replacement must not
+    pass as done just because the scan stopped before EOF."""
+    path = tmp_path / "input.csv"
+    write_table(path, [row(1)])
+    with path.open("a") as stream:
+        stream.write('"unterminated')
+    tool = ValidateTableTool(str(tmp_path), allow_full_access=False)
+    answer = "已替换 input.csv。"
+    responses = [scripted_call(tool.name, {"path": str(path), "fields": FIELDS, "source_mode": "replace_target"}, "p")]
+    responses += [scripted_call(tool.name, {"path": str(path), "source_mode": "replace_target"}, "s")]
+    responses += [LLMResponse(content=answer, finish_reason="stop")] * 4
+
+    class WritingLLM(ScriptedLLM):
+        calls = 0
+
+        async def generate_stream(self, *args, **kwargs):
+            WritingLLM.calls += 1
+            if written and WritingLLM.calls == 2:
+                # A new version, itself unparsable to EOF, is written before the rescan.
+                path.write_text(path.read_text() + "\n2,x", encoding="utf-8")
+            async for event in super().generate_stream(*args, **kwargs):
+                yield event
+
+    events = [event async for event in run_agent_loop(
+        llm=WritingLLM(responses), messages=[Message(role="user", content=f"Replace `{path}` with a cleaned version")],
+        tools={tool.name: tool}, workspace_dir=str(tmp_path), max_steps=8,
+    )]
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.final_content == answer
+    if written:
+        assert gate_outcome(events) == "advisory"
+        error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+        assert "TABLE_CHANGE_NOT_WRITTEN" not in error.message
+    else:
+        assert gate_outcome(events) == "incomplete"
+        error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+        assert "TABLE_CHANGE_NOT_WRITTEN" in error.message

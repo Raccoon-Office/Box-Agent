@@ -293,6 +293,12 @@ class TableCompletionGate:
                 and receipt is self.original_receipts.get(path)):
             # The declared final schema was never written over the original.
             return self._change_not_written(path)
+        if (mode in {"edit_target", "replace_target"} and not (receipt.complete and receipt.valid)
+                and receipt.source_sha256 == self._original_hash(path)):
+            # An incomplete or failing scan of the original bytes: the declared
+            # change was never written, so the operation is undone. Only once
+            # a new version exists are scan and data findings advisory.
+            return self._change_not_written(path)
         if receipt.source_sha256 != expected:
             return CompletionIssue("TABLE_SOURCE_CHANGED", str(path), False, advisory=True)
         if not receipt.complete:
@@ -303,10 +309,6 @@ class TableCompletionGate:
                 advisory=True,
             )
         if not receipt.valid and mode in {"edit_target", "replace_target"}:
-            if receipt.source_sha256 == self._original_hash(path):
-                # The bad data is still the original bytes: the declared
-                # change was never written, so the operation is undone.
-                return self._change_not_written(path)
             # Only a table this run wrote must end valid. Invalid records in
             # an original input are findings to report, never a failed task.
             return CompletionIssue(

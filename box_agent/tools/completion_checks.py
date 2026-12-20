@@ -119,7 +119,9 @@ class CompletionChecks:
             except Exception as exc:
                 failures.append(CompletionIssue("COMPLETION_RESTORE_FAILED", f"{name}: {exc}", False))
         state = {"version": 1, "checks": states, "repairs": self.repairs,
-                 "failures": [vars(issue) for issue in failures]}
+                 # v1 fields only, so a rolled-back runtime can still restore it.
+                 "failures": [{"code": issue.code, "message": issue.message,
+                               "repairable": issue.repairable} for issue in failures]}
         self.context.record("completion.paused", state)
         if self.context.resume_scope is not None:
             pending = (self.context.resume_scope, deepcopy(state))
