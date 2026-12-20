@@ -136,11 +136,15 @@ async def test_initial_tools_list_5xx_does_not_wait_for_session_delete(monkeypat
         return httpx.AsyncClient(transport=httpx.MockTransport(peer), **kwargs)
 
     monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+    # This covers the tools/list 5xx path. A short connect_timeout let a loaded
+    # worker time out around initialize instead, which is a different path, so
+    # keep the connect budget out of the way. The DELETE never completes before
+    # `release`, so the wait below is only a hang guard.
     conn = mcp_loader.MCPServerConnection("fixture", "streamable_http", url="https://fixture.invalid/mcp",
-                                          connect_timeout=0.5)
+                                          connect_timeout=30)
     opening = asyncio.create_task(conn.connect())
     try:
-        done, _ = await asyncio.wait({opening}, timeout=2)
+        done, _ = await asyncio.wait({opening}, timeout=10)
         assert opening in done, "startup failure waited for a stalled DELETE"
         assert not opening.result() and "tools/list" in methods
         assert conn.session is None and not conn.tools
