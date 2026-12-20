@@ -33,8 +33,8 @@ def _setup(tmp_path: Path, *names: str) -> tuple[ChatReferences, dict[str, str],
 @pytest.mark.parametrize("command", [
     'rm "$BOX_AGENT_SCRATCH_DIR/test_utils.py"',
     'rm -f "${BOX_AGENT_SCRATCH_DIR}/out.json"',
-    'T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; mkdir -p "$T"; cp todo.py "$T"/; cd "$T"; rm -rf "$T"',
-    'set -e; T="$BOX_AGENT_SCRATCH_DIR/run"\nrm -rf "$T"',
+    'mkdir -p "$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; cp todo.py "$BOX_AGENT_SCRATCH_DIR/todo-test-$$"/; rm -rf "$BOX_AGENT_SCRATCH_DIR/todo-test-$$"',
+    'set -e\nrm -rf "$BOX_AGENT_SCRATCH_DIR/run"',
 ])
 def test_scratch_cleanup_does_not_touch_workspace_chat_files(tmp_path, command):
     guard, env, _ = _setup(tmp_path, "todo.py", "utils.py")
@@ -179,7 +179,7 @@ def test_unquoted_scratch_operands_stay_conservative(tmp_path, workspace_name, c
 @pytest.mark.parametrize("command", [
     'rm -rf "$BOX_AGENT_SCRATCH_DIR/tmp.py"',
     'rm -f "$BOX_AGENT_SCRATCH_DIR"/tmp.py',
-    'T="$BOX_AGENT_SCRATCH_DIR/run-$$"; rm -rf "$T"',
+    'rm -rf "$BOX_AGENT_SCRATCH_DIR/run-$$"',
 ])
 def test_quoted_scratch_operands_are_checked_by_path(tmp_path, workspace_name, command):
     workspace = tmp_path / workspace_name
@@ -339,3 +339,35 @@ async def test_a_readonly_scratch_binding_stops_the_command(tmp_path, monkeypatc
     assert not result.success
     assert not marker.exists()
     assert "could not bind BOX_AGENT_SCRATCH_DIR" in (result.error or "") + (result.stdout or "")
+
+
+@pytest.mark.parametrize("command", [
+    'T="$BOX_AGENT_SCRATCH_DIR/run"; rm -rf "$T"',
+    'set -e; T="$BOX_AGENT_SCRATCH_DIR/todo-test-$$"; rm -rf "$T"',
+    'T="${BOX_AGENT_SCRATCH_DIR}"; rm -f "$T/tmp.py"',
+])
+def test_derived_scratch_variables_stay_conservative(tmp_path, command):
+    """The command binds T itself; a startup file can make that binding fail."""
+    guard, env, scratch = _setup(tmp_path, "todo.py")
+    denied, _ = guard.check("bash", {"command": command}, environment=env)
+    assert denied is not None and "CHAT_REFERENCE_PROTECTED" in denied.error, command
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="login profiles are POSIX Bash behaviour")
+async def test_a_debug_trap_from_startup_files_cannot_rewrite_the_scratch_path(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    trap = "trap 'BOX_AGENT_SCRATCH_DIR=\"$HOME/elsewhere\"' DEBUG\n"
+    for name in (".bash_profile", ".profile", "bash_env.sh"):
+        (home / name).write_text(trap)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("BASH_ENV", str(home / "bash_env.sh"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True,
+                    skill_scratch_dir=SessionSkillScratch(workspace))
+    checked = tool.chat_reference_environment()["BOX_AGENT_SCRATCH_DIR"]
+    result = await tool.execute(command='printf "%s" "$BOX_AGENT_SCRATCH_DIR"')
+    assert result.success, result.error
+    assert result.stdout.strip() == checked

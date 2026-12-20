@@ -634,16 +634,6 @@ def _variable_provenance(command: str, name: str) -> str:
     return next(iter(kinds)) if len(kinds) == 1 else "other"
 
 
-def _scratch_suffixes(command: str, name: str) -> set[str]:
-    """Path suffixes below $BOX_AGENT_SCRATCH_DIR of every binding of ``name``."""
-    suffixes = set()
-    for match in re.finditer(rf"(?<![\w$\{{]){re.escape(name)}=", command):
-        scratch = _SCRATCH_VALUE_RE.match(command, match.end())
-        if scratch:
-            suffixes.add(scratch.group(2))
-    return suffixes
-
-
 # Commands that cannot create, move or retarget a path entry, so a target checked
 # before the shell starts is still the entry the command operates on.
 _STABLE_PATH_COMMANDS = frozenset({
@@ -692,9 +682,9 @@ def _operand_is_quoted(target: str, operands: list[tuple[str, str | None]]) -> b
 def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) -> list[str] | None:
     """Rewrite a target rooted at the session scratch directory to real paths.
 
-    Only the runtime-provided scratch path is used, and only when this command
-    never rebinds it. A variable qualifies when its one binding is an
-    unconditional leading ``NAME=$BOX_AGENT_SCRATCH_DIR[/suffix]``. The scratch
+    Only the runtime-provided scratch path is used, only through
+    ``$BOX_AGENT_SCRATCH_DIR`` itself (which the shell launch pins and checks),
+    and only when this command never rebinds it. The scratch
     root is always a literal path (it may contain ``[``/``*``). A tail with a
     real glob is not resolved; a pid/random token is covered by checking the
     whole directory that holds its path component. Each path then
@@ -708,15 +698,14 @@ def _resolve_scratch_target(target: str, command: str, scratch_dir: str | None) 
         return None
     if _variable_provenance(command, SKILL_SCRATCH_ENV) != "unbound":
         return None
-    name = leading.group(1) or leading.group(2)
-    suffix = ""
-    if name != SKILL_SCRATCH_ENV:
-        suffixes = _scratch_suffixes(command, name)
-        if _variable_provenance(command, name) != "scratch" or len(suffixes) != 1:
-            return None
-        suffix = next(iter(suffixes))
+    if (leading.group(1) or leading.group(2)) != SKILL_SCRATCH_ENV:
+        # A derived variable (T="$BOX_AGENT_SCRATCH_DIR/x"; rm "$T") is bound by
+        # the command itself; a startup file can make that binding fail or
+        # change its value (readonly, integer, case attributes), and nothing
+        # verifies it at run time. Only the root variable is pinned and checked.
+        return None
     root = scratch_dir.rstrip("/\\")
-    tail = suffix + target[leading.end():]
+    tail = target[leading.end():]
     if glob.has_magic(tail):
         # The shell may expand a real glob differently (globstar, extglob,
         # nullglob...), so the checked set could miss what it deletes.

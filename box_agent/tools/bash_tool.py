@@ -1293,7 +1293,10 @@ class BashTool(Tool):
         # A readonly variable from a profile makes the assignment fail without
         # stopping a non-errexit shell, and Bash then abandons the rest of that
         # line, so the check sits on its own line.
+        # A DEBUG/RETURN trap from a startup file could rewrite the variable
+        # between this check and the command, so clear those traps first.
         return (
+            "trap - DEBUG RETURN\n"
             f"{SKILL_SCRATCH_ENV}={quoted}; export {SKILL_SCRATCH_ENV}\n"
             f'if [ "${{{SKILL_SCRATCH_ENV}-}}" != {quoted} ]; then '
             f"echo 'Box-Agent: could not bind {SKILL_SCRATCH_ENV} to the session scratch "
