@@ -60,6 +60,23 @@ _KERNEL_STOP_TIMEOUT_SECONDS = 5.0
 # short network retries below; this outer timeout covers resolver/build hangs.
 _SANDBOX_PROBE_TIMEOUT_SECONDS = 30
 _SANDBOX_INSTALL_TIMEOUT_SECONDS = 120
+# One process imports every required module. A cold first import (fresh venv,
+# .pyc compilation, OS binary scanning) can take far longer than a warm one.
+_SANDBOX_IMPORT_PROBE_TIMEOUT_SECONDS = 120
+
+# Runs inside the sandbox interpreter: imports every required module in one
+# process (instead of one process per module) and reports the ones that fail.
+# A missing module does not stop the others, so one repair pass gets them all.
+_SANDBOX_IMPORT_PROBE_SCRIPT = r"""
+import importlib, json, sys
+missing = []
+for name in json.loads(sys.argv[1]):
+    try:
+        importlib.import_module(name)
+    except BaseException:
+        missing.append(name)
+print(json.dumps({"missing": missing}))
+"""
 
 # Default packages installed in the sandbox venv on first startup
 SANDBOX_DEFAULT_PACKAGES = [
@@ -808,7 +825,7 @@ class SandboxEnvironment:
             f"sys.path.append({extra}); "
         )
 
-    async def _missing_required_packages(self, env: dict[str, str] | None) -> list[str]:
+    async def _missing_required_packages_one_by_one(self, env: dict[str, str] | None) -> list[str]:
         missing = []
         for module_name, pip_name in self._REQUIRED_MODULES.items():
             proc = await _create_sandbox_process(
@@ -825,6 +842,32 @@ class SandboxEnvironment:
             if proc.returncode != 0:
                 missing.append(pip_name)
         return missing
+
+    async def _missing_required_packages(self, env: dict[str, str] | None) -> list[str]:
+        """Return pip names of required modules the sandbox interpreter cannot import.
+
+        Every startup does a real import of every required module, all in one
+        process. Nothing is cached across processes: no fingerprint can prove that
+        dependency resolution (path order, transitive files) is unchanged.
+        """
+        modules = list(self._REQUIRED_MODULES)
+        proc = await _create_sandbox_process(
+            str(self.python_path), "-c", self._runtime_packages_setup() + _SANDBOX_IMPORT_PROBE_SCRIPT,
+            json.dumps(modules),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout, _ = await _communicate_sandbox_process(
+            proc, operation="Sandbox import probe", timeout=_SANDBOX_IMPORT_PROBE_TIMEOUT_SECONDS,
+        )
+        try:
+            missing = json.loads(stdout.decode(errors="replace").strip().splitlines()[-1])["missing"]
+        except (IndexError, KeyError, TypeError, ValueError):
+            # The probe could not report (an interpreter that cannot run the script,
+            # or a native crash in one module): isolate each import in its own process.
+            return await self._missing_required_packages_one_by_one(env)
+        return [self._REQUIRED_MODULES.get(str(name), str(name)) for name in missing]
 
     async def _ensure_pip_available(
         self,

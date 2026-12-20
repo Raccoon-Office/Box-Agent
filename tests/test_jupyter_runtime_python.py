@@ -740,3 +740,37 @@ async def test_execute_does_not_append_allowlist_notice_on_other_install_failure
     assert not result.success
     assert "PACKAGE_NOT_ALLOWED" not in result.error
     assert "-m pip install --target" not in result.error
+
+
+@pytest.mark.asyncio
+async def test_import_probe_uses_one_process_and_reports_missing_and_broken_together(tmp_path, monkeypatch):
+    """All required modules are imported in one process, on every call, with no cache."""
+    _clear_python_runtime_env(monkeypatch)
+    pkgs = tmp_path / "pkgs"
+    pkgs.mkdir()
+    (pkgs / "bench_mod_a.py").write_text("A = 1\n")
+    (pkgs / "bench_mod_b.py").write_text("B = 1\n")
+    monkeypatch.setattr(
+        SandboxEnvironment, "_REQUIRED_MODULES",
+        {"bench_mod_a": "a-pkg", "bench_mod_b": "b-pkg", "bench_mod_absent": "absent-pkg"},
+    )
+    env = SandboxEnvironment(base_dir=tmp_path / "sandbox", runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable})
+    spawned = []
+    original = jupyter_tool._create_sandbox_process
+
+    async def spy(*args, **kwargs):
+        spawned.append(args)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(jupyter_tool, "_create_sandbox_process", spy)
+    subprocess_env = {**jupyter_tool.os.environ, "PYTHONPATH": str(pkgs)}
+
+    assert await env._missing_required_packages(subprocess_env) == ["absent-pkg"]
+    assert len(spawned) == 1
+
+    # A missing module does not hide a broken one, and nothing is reused from
+    # the earlier successful imports: the change is seen on the next call.
+    (pkgs / "bench_mod_b.py").write_text("raise ImportError('broken upgrade')\n")
+    assert sorted(await env._missing_required_packages(subprocess_env)) == ["absent-pkg", "b-pkg"]
+    assert len(spawned) == 2
+    assert not list((tmp_path / "sandbox").glob(".import-probe*"))
