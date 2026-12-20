@@ -75,7 +75,7 @@ async def test_ordinary_turn_carries_no_validator_schema(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_table_turn_delivers_validator_and_gate_still_orders_execution(tmp_path):
+async def test_table_turn_delivers_validator_without_blocking_execution(tmp_path):
     path = tmp_path / "input.csv"
     write_table(path, [row(1), row(2)])
     executor = Executor("execute_code")
@@ -101,11 +101,9 @@ async def test_table_turn_delivers_validator_and_gate_still_orders_execution(tmp
     ref, description = _validator_ref(first_messages)
     assert ref is not None and "Validate EVERY original CSV/TSV record" in description["description"]
     assert all("validate_table" not in tools for _, tools in llm.requests)  # tool array stays fixed
-    assert not results["early"].success
-    assert "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION" in results["early"].error
-    assert "tool_search" in results["early"].error
+    assert results["early"].success
     assert results["validate"].success and results["validate"].tool_name == "validate_table"
-    assert results["ready"].success and executor.calls == 1
+    assert results["ready"].success and executor.calls == 2
     assert next(e for e in events if isinstance(e, DoneEvent)).stop_reason.value == "end_turn"
 
 

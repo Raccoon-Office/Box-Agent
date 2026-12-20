@@ -1,4 +1,8 @@
-"""Original table validation must precede execution, including restored gates."""
+"""Table validation state never blocks execution, including restored gates.
+
+Validation is evidence for completion; Python, Shell and sub-agent execution
+stay available before, during and after it, whatever the data quality.
+"""
 import json
 
 import pytest
@@ -32,27 +36,23 @@ class Executor(Tool):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["execute_code", "bash", "sub_agent"])
-async def test_execution_has_no_side_effect_until_all_inputs_are_validated(tmp_path, name):
+async def test_execution_is_never_blocked_by_validation_state(tmp_path, name):
     validator, gate, path = await setup_gate(tmp_path)
     other = tmp_path / "other.csv"
     write_table(other, [row(3)])
     gate.sources[other] = None
     executor = Executor(name)
     context = ToolInvocationContext(capability_gates=(gate,))
-    denied = await invoke_tool_once(executor, {}, context)
-    assert not denied.success and denied._invocation_rejected and executor.calls == 0
-    assert "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION" in denied.error
+    assert (await invoke_tool_once(executor, {}, context)).success  # before any validation
     for source in (path, other):
         validated = await validator.invoke({"path": str(source), "fields": FIELDS},
                                           context=ToolInvocationContext(completion_gate=gate))
         assert validated.success
-        result = await invoke_tool_once(executor, {}, context)
-        assert result.success is (source == other)
-    assert executor.calls == 1
+        assert (await invoke_tool_once(executor, {}, context)).success
     write_table(path, [row(9)])
-    denied = await invoke_tool_once(executor, {}, context)
-    assert not denied.success and "TABLE_SOURCE_UNVERIFIED" in denied.error
-    assert executor.calls == 1
+    assert (await invoke_tool_once(executor, {}, context)).success  # changed input is a completion matter
+    assert executor.calls == 4
+    assert (await gate.check()).code == "TABLE_SOURCE_UNVERIFIED"
 
 
 @pytest.mark.asyncio
@@ -66,10 +66,10 @@ async def test_reading_and_capability_discovery_are_available_before_validation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("purpose,mode,allowed", [
-    ("computation", "input", False), ("diagnosis", "input", True),
+    ("computation", "input", True), ("diagnosis", "input", True),
     ("computation", "edit_target", True),
 ])
-async def test_invalid_originals_allow_diagnosis_or_declared_repair_only(tmp_path, purpose, mode, allowed):
+async def test_invalid_originals_never_block_execution(tmp_path, purpose, mode, allowed):
     validator, gate, path = await setup_gate(tmp_path, rows=[row(1, amount="NaN")])
     await validator.invoke({"path": str(path), "fields": FIELDS, "purpose": purpose, "source_mode": mode},
                            context=ToolInvocationContext(completion_gate=gate))
@@ -93,7 +93,7 @@ async def test_missing_or_disabled_gate_preserves_execution_and_gate_errors_fail
 
 
 @pytest.mark.asyncio
-async def test_real_engine_blocks_then_retries_after_validation(tmp_path, monkeypatch):
+async def test_real_engine_runs_execution_before_and_after_validation(tmp_path, monkeypatch):
     validator, _, path = await setup_gate(tmp_path)
     executor = Executor()
     responses = [scripted_call(executor.name, {}, "early"),
@@ -105,13 +105,13 @@ async def test_real_engine_blocks_then_retries_after_validation(tmp_path, monkey
         tools={validator.name: validator, executor.name: executor}, max_steps=5, workspace_dir=str(tmp_path),
     )]
     results = {e.tool_call_id: e for e in events if isinstance(e, ToolCallResult)}
-    assert not results["early"].success
+    assert results["early"].success
     assert results["validate"].success and results["ready"].success
-    assert executor.calls == 1
+    assert executor.calls == 2
 
 
 @pytest.mark.asyncio
-async def test_discovered_executor_cannot_bypass_gate_through_call_tool(tmp_path, monkeypatch):
+async def test_discovered_executor_runs_through_call_tool_before_validation(tmp_path, monkeypatch):
     from collections import OrderedDict
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
     from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
@@ -151,6 +151,6 @@ async def test_discovered_executor_cannot_bypass_gate_through_call_tool(tmp_path
         tools=tools, max_steps=5, workspace_dir=str(tmp_path), tool_exposure_manager=exposure,
     )]
     results = {e.tool_call_id: e for e in events if isinstance(e, ToolCallResult)}
-    assert results["2"].tool_name == "execute_code" and not results["2"].success
-    assert "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION" in results["2"].error
-    assert results["4"].success and executor.calls == 1
+    assert results["2"].tool_name == "execute_code" and results["2"].success
+    assert results["3"].tool_name == "validate_table" and results["3"].success
+    assert results["4"].success and executor.calls == 2

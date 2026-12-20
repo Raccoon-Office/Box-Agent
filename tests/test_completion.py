@@ -178,3 +178,32 @@ async def test_unrestorable_checkpoint_blocks_completion(tmp_path, failure):
         assert (await restored.check())[0].code == "COMPLETION_RESTORE_FAILED"
     finally:
         log.close()
+
+
+@pytest.mark.asyncio
+async def test_paused_checkpoint_keeps_the_v1_issue_shape(tmp_path):
+    """A rolled-back runtime (CompletionIssue without ``advisory``) must restore it."""
+    from dataclasses import dataclass
+
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.completion_checks import CompletionIssue
+
+    @dataclass
+    class V1Issue:
+        code: str
+        message: str
+        repairable: bool = True
+
+    log = SessionLog.create(tmp_path / "logs", session_id="v1", cwd=tmp_path)
+    context = CompletionContext((), lambda: False, log)
+    try:
+        checks = await CompletionChecks.create({"gated": ResumableTool()}, context)
+        checks.failures.append(CompletionIssue("COMPLETION_RESTORE_FAILED", "boom", False, advisory=True))
+        checks.suspend()
+        state = next(e for e in reversed(log.events) if e["type"] == "completion.paused")["data"]
+        assert [set(issue) for issue in state["failures"]] == [{"code", "message", "repairable"}]
+        assert V1Issue(**state["failures"][0]).code == "COMPLETION_RESTORE_FAILED"
+        restored = await CompletionChecks.create({"gated": ResumableTool()}, context)
+        assert restored.failures[0].code == "COMPLETION_RESTORE_FAILED"
+    finally:
+        log.close()

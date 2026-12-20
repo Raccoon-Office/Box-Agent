@@ -73,14 +73,14 @@ def test_table_gate_guidance_requires_registered_validator():
     assert '`validate_table`' in enabled
     # The system prompt states when validation is required; parameter and
     # file-role details live once, in the tool schema the model already gets.
-    assert '不能先算后补' in enabled
-    assert '计算任务要求数据合格' in enabled
+    assert '发现坏数据不影响继续' in enabled
+    assert '不要为了通过校验修改输入文件' in enabled
     for detail in ('validation_complete', 'data_valid', 'transaction_v1', 'operation_ready', 'output_fields'):
         assert detail not in enabled
     from box_agent.tools.file.validate_table_tool import ValidateTableTool
     description = ValidateTableTool(".").description
     for detail in ('EOF', 'validation_complete', 'data_valid', 'Purpose is locked',
-                   'computation still requires valid input', 'not the correctness of output calculations'):
+                   'Invalid input records never stop the task', 'not the correctness of output calculations'):
         assert detail in description
 
 

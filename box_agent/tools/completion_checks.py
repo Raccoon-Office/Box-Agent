@@ -37,6 +37,10 @@ class CompletionIssue:
     code: str
     message: str
     repairable: bool = True
+    # Advisory issues concern evidence about data (e.g. table validation) and
+    # are reported beside a successful reply. Any other unmet issue means an
+    # operation is not done, and the turn reports it as incomplete.
+    advisory: bool = False
 
 
 class CompletionCheck(Protocol):
@@ -115,7 +119,9 @@ class CompletionChecks:
             except Exception as exc:
                 failures.append(CompletionIssue("COMPLETION_RESTORE_FAILED", f"{name}: {exc}", False))
         state = {"version": 1, "checks": states, "repairs": self.repairs,
-                 "failures": [vars(issue) for issue in failures]}
+                 # v1 fields only, so a rolled-back runtime can still restore it.
+                 "failures": [{"code": issue.code, "message": issue.message,
+                               "repairable": issue.repairable} for issue in failures]}
         self.context.record("completion.paused", state)
         if self.context.resume_scope is not None:
             pending = (self.context.resume_scope, deepcopy(state))

@@ -2523,6 +2523,12 @@ async def run_agent(
                 def _keep_execution_result(result: Any) -> None:
                     if result.execution_result is not None:
                         reported["value"] = dict(result.execution_result)
+                    # The failure reason and notices come from the RunResult,
+                    # never from the model's reply, which is kept as is.
+                    reported["error"] = dict(result.error) if result.error else None
+                    reported.setdefault("warnings", []).extend(
+                        dict(item) for item in getattr(result, "warnings", ()) or ()
+                    )
 
                 auto_enabled = (
                     goal_autopilot_enabled
@@ -2582,7 +2588,9 @@ async def run_agent(
                         traced_turn.stop_reason = agent.last_stop_reason
                     if agent.last_stop_reason == StopReason.ERROR.value:
                         ok = False
-                        error = final_content.strip() or "Agent execution failed."
+                        run_error = reported.get("error") or {}
+                        error = (str(run_error.get("message") or "").strip()
+                                 or "Agent execution failed.")
                 except Exception as e:
                     ok = False
                     error = str(e)
@@ -2627,6 +2635,10 @@ async def run_agent(
                             "self_evolve": self_evolve_defaults(agent_session.config),
                             "ok": ok,
                             "error": error,
+                            "warnings": [
+                                {"message": item.get("message"), "errorCode": item.get("error_code")}
+                                for item in reported.get("warnings", [])
+                            ],
                             "runStatus": run_status,
                             "completed": run_status == "completed",
                             "executionResult": _execution_result_summary(execution_result),

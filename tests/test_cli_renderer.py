@@ -113,3 +113,17 @@ def test_agent_legacy_renderer_entrypoint_delegates_to_cli_renderer(capsys) -> N
 
     assert "compatibility" in capsys.readouterr().out
     assert AgentColors is Colors
+
+
+def test_non_fatal_error_renders_as_warning_and_fatal_as_error(capsys):
+    from box_agent.cli_renderer import CliRenderer
+    from box_agent.events import ErrorEvent
+
+    renderer = CliRenderer()
+    renderer.render(ErrorEvent(message="Completion not verified: TABLE_VALIDATION_MISSING", is_fatal=False,
+                               error_code="COMPLETION_GATE_UNSATISFIED"))
+    notice = capsys.readouterr().out
+    assert "Warning:" in notice and "❌" not in notice
+    renderer.render(ErrorEvent(message="boom", is_fatal=True))
+    failure = capsys.readouterr().out
+    assert "❌ Error:" in failure

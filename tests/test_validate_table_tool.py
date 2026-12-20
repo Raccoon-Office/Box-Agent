@@ -13,6 +13,33 @@ from box_agent.tools.file.validate_table_tool import ValidateTableTool, _input_p
 from tests.test_table_validation import FIELDS, row, windows_table_stat, write_table
 
 
+def gate_outcome(events):
+    """How the turn ended with respect to completion checks.
+
+    "met": no unmet check. "advisory": only data-evidence checks are unmet; they
+    are reported beside a completed turn. "incomplete": an operation is undone;
+    the turn reports an error but keeps the model's reply as its final content.
+    """
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    gate_errors = [e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED"]
+    if not gate_errors:
+        assert done.stop_reason != StopReason.ERROR
+        return "met"
+    if any(e.is_fatal for e in gate_errors):
+        assert done.stop_reason == StopReason.ERROR
+        assert done.final_content and "Completion" not in done.final_content
+        return "incomplete"
+    assert done.stop_reason != StopReason.ERROR
+    return "advisory"
+
+
+def gate_unmet(events):
+    """Whether only advisory checks went unmet (asserts nothing is left undone)."""
+    outcome = gate_outcome(events)
+    assert outcome != "incomplete"
+    return outcome == "advisory"
+
+
 async def setup_gate(tmp_path, name="input.csv", rows=None):
     path = tmp_path / name
     write_table(path, rows or [row(1), row(2)])
@@ -117,18 +144,20 @@ async def test_diagnosis_completes_with_invalid_data_but_preserves_every_field_c
 
 
 @pytest.mark.asyncio
-async def test_computation_stays_blocked_and_cannot_switch_purpose_after_invalid_data(tmp_path):
+async def test_invalid_computation_input_completes_and_purpose_stays_locked(tmp_path):
+    # Invalid input records are findings for the reply, not a failed task.
     tool, gate, path = await setup_gate(tmp_path, rows=[row(1, amount="NaN")])
     context = ToolInvocationContext(completion_gate=gate)
     result = await tool.invoke({"path": str(path), "fields": FIELDS}, context=context)
     assert result.success and result.raw_output["validation_complete"] is True
     assert result.raw_output["purpose"] == "computation" and result.raw_output["data_valid"] is False
-    assert (await gate.check()).code == "TABLE_VALIDATION_FAILED"
+    assert await gate.check() is None
     changed = await tool.invoke({"path": str(path), "fields": FIELDS, "purpose": "diagnosis"}, context=context)
     assert not changed.success and "TABLE_PURPOSE_CHANGED" in changed.error
-    result.raw_output["purpose"] = "diagnosis"
-    result.raw_output["data_valid"] = True
-    assert (await gate.check()).code == "TABLE_VALIDATION_FAILED"
+    assert gate.receipts[path].invalid_records == 1
+    # The input itself is still guarded: changing it after the scan is caught.
+    write_table(path, [row(2)])
+    assert (await gate.check()).code == "TABLE_SOURCE_UNVERIFIED"
 
 
 @pytest.mark.asyncio
@@ -168,7 +197,7 @@ async def test_diagnosis_requires_all_original_inputs_and_inherits_the_locked_pu
 
 
 @pytest.mark.asyncio
-async def test_invalid_old_or_cancelled_fields_block_completion_and_schema_relaxation(tmp_path):
+async def test_invalid_old_or_cancelled_fields_are_reported_and_schema_cannot_be_relaxed(tmp_path):
     tool, gate, path = await setup_gate(tmp_path, rows=[row(1, amount="NaN"), row(1, revision="2"), row(2, amount="-1", status="cancelled")])
     context = ToolInvocationContext(completion_gate=gate)
     result = await tool.invoke({"path": str(path), "fields": FIELDS}, context=context)
@@ -180,12 +209,12 @@ async def test_invalid_old_or_cancelled_fields_block_completion_and_schema_relax
         visible_content=result.content, visible_error=result.error,
     )
     assert '"invalid_records": 2' in history and '"NaN"' in history
-    assert (await gate.check()).code == "TABLE_VALIDATION_FAILED"
+    assert await gate.check() is None
     relaxed = copy.deepcopy(FIELDS)
     relaxed["status"]["values"] = ["paid", "cancelled", "bogus"]
     result = await tool.invoke({"path": str(path), "fields": relaxed}, context=context)
     assert not result.success and "TABLE_CONTRACT_CHANGED" in result.error
-    assert not (await gate.check()).repairable
+    assert gate.receipts[path].invalid_records == 2 and await gate.check() is None
 
 
 @pytest.mark.asyncio
@@ -227,7 +256,9 @@ async def test_edit_target_retains_original_errors_and_requires_a_valid_final_ve
         context=context,
     )
     assert original.success and not original.raw_output["data_valid"]
-    assert (await gate.check()).code == "TABLE_VALIDATION_FAILED"
+    issue = await gate.check()
+    # Nothing written yet: the declared edit is undone, not a data notice.
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and issue.repairable and not issue.advisory
     write_table(path, [row(1)])
     issue = await gate.check()
     assert issue.code == "TABLE_EDIT_VALIDATION_MISSING" and issue.repairable
@@ -344,7 +375,7 @@ async def test_cancelled_scan_cannot_credit_completion(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("purpose,invalid,completed", [
-    ("computation", False, True), ("computation", True, False), ("diagnosis", True, True),
+    ("computation", False, True), ("computation", True, True), ("diagnosis", True, True),
 ])
 async def test_session_log_separates_completed_validation_data_quality_and_completion(tmp_path, purpose, invalid, completed):
     from box_agent.session_log import SessionLog
@@ -443,8 +474,11 @@ async def test_zero_tool_allowance_keeps_completion_checks_enabled(tmp_path, mon
     events = [event async for event in agent.run_events(
         options=replace(agent.default_run_options(), max_tool_calls=0),
     )]
-    assert next(e for e in events if isinstance(e, DoneEvent)).stop_reason == StopReason.ERROR
-    assert any(isinstance(e, ErrorEvent) and "TABLE_VALIDATION_MISSING" in e.message for e in events)
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    # An unmet check is reported beside the answer; it never replaces or fails it.
+    assert done.stop_reason == StopReason.END_TURN and done.final_content == "Done"
+    assert any(isinstance(e, ErrorEvent) and not e.is_fatal and "TABLE_VALIDATION_MISSING" in e.message
+               for e in events)
 
 
 class ScriptedLLM:
@@ -507,9 +541,8 @@ async def test_agent_resumes_original_table_requirements_after_user_interaction(
             agent = agent_with(ValidateTableTool(str(tmp_path)), after)
         agent.add_user_message("好的，继续")
         resumed = [event async for event in agent.run_events()]
-        assert next(e for e in resumed if isinstance(e, DoneEvent)).stop_reason == (
-            StopReason.END_TURN if state in {"valid", "diagnosis"} else StopReason.ERROR
-        )
+        # Invalid input data is reported, not failed; missing or changed input stays unverified.
+        assert gate_unmet(resumed) is (state in {"missing", "changed"})
         if state == "invalid":
             result = next(e for e in resumed if isinstance(e, ToolCallResult))
             assert not result.success and "TABLE_PURPOSE_CHANGED" in result.error
@@ -583,11 +616,8 @@ async def test_reopened_session_retains_planned_file_operations_and_final_schema
             else "Applied the change, continue."
         )
         resumed = [event async for event in resumed_agent.run_events()]
-        assert next(e for e in resumed if isinstance(e, DoneEvent)).stop_reason == (
-            StopReason.ERROR if retarget else StopReason.END_TURN
-        )
-        if retarget:
-            assert any(isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED" for e in resumed)
+        # A move to a retargeted destination is not verifiably done.
+        assert gate_outcome(resumed) == ("incomplete" if retarget else "met")
     finally:
         log.close()
 
@@ -621,17 +651,14 @@ async def test_declared_file_deletion_completes_only_when_the_file_is_actually_g
         permission_negotiator=Approver(),
     )]
     if remove:
+        # Table validation never blocks execution; the usual approval still applies.
         deletion = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == bash.name)
-        assert deletion.success is declared
-        if declared:
-            assert [request["requested_scope"] for request in approvals] == ["dangerous_command"]
-        else:
-            assert "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION" in deletion.error
-            assert not approvals
-    assert next(e for e in events if isinstance(e, DoneEvent)).stop_reason == (
-        StopReason.END_TURN if declared and remove else StopReason.ERROR
-    )
-    assert path.exists() is not (declared and remove)
+        assert deletion.success
+        assert [request["requested_scope"] for request in approvals] == ["dangerous_command"]
+    # A declared deletion that did not happen is undone work; an undeclared one
+    # only lacks validation evidence for the (now absent) input.
+    assert gate_outcome(events) == ("met" if declared and remove else "incomplete" if declared else "advisory")
+    assert path.exists() is not remove
     if declared:
         result = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == tool.name)
         assert result.success and result.raw_output["operation_ready"]
@@ -740,10 +767,9 @@ async def test_move_retains_full_scan_and_data_validity_requirements(tmp_path, v
             assert all(field["checked"] == 2 for field in result.raw_output["fields"].values())
     path.rename(destination)
     issue = await gate.check()
-    assert (issue is None) == (validation == "diagnosis")
-    if validation == "invalid":
-        assert issue.code == "TABLE_VALIDATION_FAILED"
-    elif validation == "partial_parse":
+    # Invalid records in a moved original are reported, not a failure.
+    assert (issue is None) == (validation in {"diagnosis", "invalid"})
+    if validation == "partial_parse":
         assert issue.code == "TABLE_VALIDATION_INCOMPLETE"
 
 
@@ -881,9 +907,7 @@ async def test_schema_edit_and_replacement_require_the_predeclared_final_contrac
         llm=ScriptedLLM(responses), messages=[Message(role="user", content=f"{mode} {path}, rename old_col to new_col")],
         tools={tool.name: tool, writer.name: writer}, workspace_dir=str(tmp_path), max_steps=8,
     )]
-    assert next(e for e in events if isinstance(e, DoneEvent)).stop_reason == (
-        StopReason.END_TURN if verify_final else StopReason.ERROR
-    )
+    assert gate_unmet(events) is not verify_final
     assert path.read_text() == final
     results = [e for e in events if isinstance(e, ToolCallResult) and e.tool_name == tool.name]
     assert all(e.success for e in results)
@@ -974,7 +998,8 @@ async def test_original_scan_cannot_certify_a_declared_final_schema_without_the_
     )
     assert result.success and result.raw_output["data_valid"]
     issue = await gate.check()
-    assert issue.code == "TABLE_EDIT_VALIDATION_MISSING" and issue.repairable
+    # The new schema was never written: undone work, not a missing scan.
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and issue.repairable and not issue.advisory
 
 
 @pytest.mark.asyncio
@@ -1002,8 +1027,8 @@ async def test_wide_original_table_requires_every_column_before_completion(
         llm=ScriptedLLM(responses), messages=[Message(role="user", content=f"Analyze {path}")],
         tools={tool.name: tool}, workspace_dir=str(tmp_path), max_steps=6,
     )]
-    done = next(e for e in events if isinstance(e, DoneEvent))
-    assert done.stop_reason == (StopReason.END_TURN if validation == "valid" else StopReason.ERROR)
+    # An invalid value is reported; an omitted column leaves the input unvalidated.
+    assert gate_unmet(events) is (validation == "omitted_last_column")
     result = next(e for e in events if isinstance(e, ToolCallResult))
     if validation == "omitted_last_column":
         assert not result.success and "all 257 columns" in result.error
@@ -1015,8 +1040,6 @@ async def test_wide_original_table_requires_every_column_before_completion(
         assert all(stats["checked"] == 2 for stats in result.raw_output["fields"].values())
         if validation == "invalid_last_column":
             assert result.raw_output["fields"]["column_256"]["invalid"] == 1
-    if validation != "valid":
-        assert any(isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED" for e in events)
 
 
 @pytest.mark.asyncio
@@ -1051,7 +1074,7 @@ async def test_explicit_transaction_profile_is_inherited_and_cannot_be_downgrade
     assert inherited.raw_output["profile"] == "transaction_v1"
     changed = await tool.invoke({**arguments, "profile": "declared_fields"}, context=context)
     assert not changed.success and "TABLE_CONTRACT_CHANGED" in changed.error
-    assert (await gate.check()).code == "TABLE_VALIDATION_FAILED"
+    assert gate.receipts[path].profile == "transaction_v1" and await gate.check() is None
 
 
 @pytest.mark.asyncio
@@ -1098,8 +1121,7 @@ async def test_in_place_table_writes_require_both_versions_and_preserve_write_re
             tools={tool.name: tool, writer.name: writer}, max_steps=8,
             workspace_dir=str(tmp_path), session_log=log,
         )]
-        done = next(e for e in events if isinstance(e, DoneEvent))
-        assert done.stop_reason == (StopReason.END_TURN if validation == "both" else StopReason.ERROR)
+        assert gate_unmet(events) is (validation != "both")
         result = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == writer.name)
         assert result.success and path.read_text() == after
         assert result.raw_output["file_changes"] == [{
@@ -1155,11 +1177,7 @@ async def test_supplemented_table_requires_a_new_receipt_without_losing_existing
         messages=[Message(role="user", content=str(first) if initial_input else "Start the task")],
         tools={tool.name: tool}, inject_queue=queue, max_steps=6, workspace_dir=str(tmp_path),
     )]
-    done = next(event for event in events if isinstance(event, DoneEvent))
-    assert done.stop_reason == (StopReason.END_TURN if validate_added else StopReason.ERROR)
-    if not validate_added:
-        assert any(isinstance(event, ErrorEvent) and event.error_code == "COMPLETION_GATE_UNSATISFIED"
-                   for event in events)
+    assert gate_unmet(events) is not validate_added
 
 
 @pytest.mark.asyncio
@@ -1182,10 +1200,9 @@ async def test_runtime_completion_requires_actual_validator_invocation(tmp_path,
     )]
     done = [e for e in events if isinstance(e, DoneEvent)]
     assert len(done) == 1
-    completed = validate and (not invalid or purpose == "diagnosis")
-    assert done[0].stop_reason == (StopReason.END_TURN if completed else StopReason.ERROR)
-    if not completed:
-        assert any(isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED" for e in events)
+    # Invalid records never fail the task; only a missing scan stays unverified.
+    assert gate_unmet(events) is not validate
+    assert done[0].final_content == "All records and all fields were validated; done."
 
 
 @pytest.mark.asyncio
@@ -1203,7 +1220,9 @@ async def test_provider_refusal_cannot_bypass_active_completion_gate(tmp_path, m
         tools={tool.name: tool}, workspace_dir=str(tmp_path), max_steps=1,
     )]
     done = next(e for e in events if isinstance(e, DoneEvent))
-    assert done.stop_reason == (StopReason.ERROR if table_input else StopReason.END_TURN)
+    # The refusal is the reply either way; an active gate is flagged as unverified beside it.
+    assert done.stop_reason == StopReason.END_TURN and done.final_content == "Refused"
+    assert gate_unmet(events) is table_input
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1221,3 +1240,258 @@ def test_shared_tool_setup_registers_validator_only_with_file_capability(tmp_pat
         from pathlib import Path
         snapshot = json.loads((Path(__file__).parent / "fixtures/tool_engine/table_validation_schema.json").read_text())
         assert validators[0].to_schema() == snapshot["validate_table"]["schema"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose", ["computation", "diagnosis"])
+async def test_invalid_input_never_blocks_execution_or_replaces_the_answer(tmp_path, posix_shell, purpose):
+    """Regression: bad rows in a user's table used to block every bash/execute_code
+    call for the rest of the task and then replace a correct answer with an error."""
+    from box_agent.tools.bash_tool import BashTool
+
+    tool, _, path = await setup_gate(tmp_path, rows=[row(1), row(2, amount="-1")])
+    bash = BashTool(workspace_dir=str(tmp_path))
+    answer = "Total is 1.25; record 2 has a negative amount and was excluded."
+    responses = [
+        scripted_call(tool.name, {"path": str(path), "fields": FIELDS, "purpose": purpose}, "validate"),
+        scripted_call(bash.name, {"command": "echo computed"}, "compute"),
+        LLMResponse(content=answer, finish_reason="stop"),
+    ]
+    events = [event async for event in run_agent_loop(
+        llm=ScriptedLLM(responses), messages=[Message(role="user", content=f"Sum the amounts in {path}")],
+        tools={tool.name: tool, bash.name: bash}, workspace_dir=str(tmp_path), max_steps=5,
+    )]
+    validation = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == tool.name)
+    assert validation.success and validation.raw_output["data_valid"] is False
+    computed = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == bash.name)
+    assert computed.success and "computed" in computed.content
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.stop_reason == StopReason.END_TURN and done.final_content == answer
+    assert not gate_unmet(events)
+    assert not any(isinstance(e, ErrorEvent) for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_table_issue", [False, True])
+async def test_undone_write_reports_incomplete_but_keeps_the_answer(tmp_path, with_table_issue):
+    """A chunked write never finalized is undone work: the turn reports an error,
+    even beside an advisory table issue, yet the model's reply is not replaced."""
+    from box_agent.tools.file_tools import WriteTool
+
+    writer = WriteTool(str(tmp_path))
+    tools = {writer.name: writer}
+    prompt = "Write index.html"
+    if with_table_issue:
+        tool, _, path = await setup_gate(tmp_path, rows=[row(1)])
+        tools[tool.name] = tool
+        prompt += f" and summarize {path}"  # never validated: advisory TABLE_VALIDATION_MISSING
+    answer = "I wrote the first part of index.html."
+    responses = [scripted_call(writer.name, {"path": "index.html", "content": "<main>part 1",
+                                             "chunk_index": 0, "final": False}, "chunk")]
+    responses += [LLMResponse(content=answer, finish_reason="stop")] * 4
+    events = [event async for event in run_agent_loop(
+        llm=ScriptedLLM(responses), messages=[Message(role="user", content=prompt)],
+        tools=tools, workspace_dir=str(tmp_path), max_steps=6,
+    )]
+    assert gate_outcome(events) == "incomplete"
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.final_content == answer
+    # The final step is closed like any other before the turn ends.
+    from box_agent.events import StepEnd, StepStart
+    assert sum(isinstance(e, StepStart) for e in events) == sum(isinstance(e, StepEnd) for e in events)
+    assert isinstance(events[events.index(done) - 1], StepEnd)
+    error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+    assert "WRITE_FILE_UNCOMMITTED" in error.message
+    assert ("TABLE_VALIDATION_MISSING" in error.message) is with_table_issue
+
+
+@pytest.mark.asyncio
+async def test_refusal_reports_incomplete_only_for_undone_work(tmp_path, monkeypatch):
+    """The refusal text always stands; an undone write still marks the turn incomplete."""
+    import box_agent.llm.error_messages as errors
+    from box_agent.tools.file_tools import WriteTool
+    monkeypatch.setattr(errors, "structured_llm_error", lambda *a, **k: {"category": "content_filter", "message": "Refused"})
+
+    writer = WriteTool(str(tmp_path))
+
+    class LLM(ScriptedLLM):
+        async def generate_stream(self, *args, **kwargs):
+            response = next(self.responses, None)
+            if response is None:
+                raise RuntimeError("refused")
+            async for event in ScriptedLLM([response]).generate_stream():
+                yield event
+
+    events = [e async for e in run_agent_loop(
+        llm=LLM([scripted_call(writer.name, {"path": "index.html", "content": "<main>part 1",
+                                             "chunk_index": 0, "final": False}, "chunk")]),
+        messages=[Message(role="user", content="Write index.html")],
+        tools={writer.name: writer}, workspace_dir=str(tmp_path), max_steps=3,
+    )]
+    assert gate_outcome(events) == "incomplete"
+    assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "Refused"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replace_target", "edit_target"])
+async def test_declared_change_never_written_is_undone_but_written_unvalidated_is_advisory(tmp_path, mode):
+    tool, gate, path = await setup_gate(tmp_path)
+    context = ToolInvocationContext(completion_gate=gate)
+    final_fields = {key: value for key, value in FIELDS.items() if key != "note"}
+    arguments = {"path": str(path), "source_mode": mode}
+    if mode == "edit_target":
+        arguments.update(fields=FIELDS, output_fields=final_fields)
+    else:
+        arguments["fields"] = final_fields
+    assert (await tool.invoke(arguments, context=context)).success
+    issue = await gate.check()
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and not issue.advisory
+    # Once the change is on disk, only the missing re-validation remains: advisory.
+    write_table(path, [row(2)])
+    issue = await gate.check()
+    assert issue.code == "TABLE_EDIT_VALIDATION_MISSING" and issue.advisory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [("a.csv", "z.csv"), ("z.csv", "a.csv")])
+async def test_advisory_on_one_table_never_hides_undone_work_on_another(tmp_path, names):
+    """Whatever the file order, an unfinished deletion outranks another table's advisory."""
+    changed_name, delete_name = names
+    tool, gate, changed = await setup_gate(tmp_path, name=changed_name)
+    doomed = tmp_path / delete_name
+    write_table(doomed, [row(5)])
+    gate.sources[doomed] = None
+    context = ToolInvocationContext(completion_gate=gate)
+    assert (await tool.invoke({"path": str(changed), "fields": FIELDS}, context=context)).success
+    assert (await tool.invoke({"path": str(doomed), "source_mode": "delete_target"}, context=context)).success
+    write_table(changed, [row(9)])  # advisory: input changed after validation
+    issue = await gate.check()
+    assert issue.code == "TABLE_DELETE_PENDING" and not issue.advisory
+    doomed.unlink()
+    issue = await gate.check()
+    assert issue.code == "TABLE_SOURCE_UNVERIFIED" and issue.advisory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replace_target", "edit_target"])
+@pytest.mark.parametrize("gone", ["removed", "directory"])
+async def test_missing_edit_or_replace_target_is_undone_not_advisory(tmp_path, mode, gone):
+    """Removing the old version without writing a new one is unfinished work."""
+    tool, gate, path = await setup_gate(tmp_path)
+    context = ToolInvocationContext(completion_gate=gate)
+    final_fields = {key: value for key, value in FIELDS.items() if key != "note"}
+    arguments = {"path": str(path), "source_mode": mode}
+    if mode == "edit_target":
+        arguments.update(fields=FIELDS, output_fields=final_fields)
+    else:
+        arguments["fields"] = final_fields
+    assert (await tool.invoke(arguments, context=context)).success
+    path.unlink()
+    if gone == "directory":
+        path.mkdir()
+    issue = await gate.check()
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and not issue.advisory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replace_target", "edit_target"])
+async def test_loop_reports_removed_target_without_new_version_as_incomplete(tmp_path, posix_shell, mode):
+    """Regression: the old version was removed and no new one written, yet the
+    reply claimed success; the turn must not end as completed."""
+    from box_agent.tools.bash_tool import BashTool
+
+    tool, _, path = await setup_gate(tmp_path)
+    bash = BashTool(workspace_dir=str(tmp_path))
+    final_fields = {key: value for key, value in FIELDS.items() if key != "note"}
+    arguments = {"path": str(path), "source_mode": mode}
+    if mode == "edit_target":
+        arguments.update(fields=FIELDS, output_fields=final_fields)
+    else:
+        arguments["fields"] = final_fields
+    answer = "已修改表头。"
+    responses = [
+        scripted_call(tool.name, arguments, "prepare"),
+        scripted_call(bash.name, {"command": f"mv '{path}' '{path}.old'"}, "remove"),
+    ] + [LLMResponse(content=answer, finish_reason="stop")] * 4
+    events = [event async for event in run_agent_loop(
+        llm=ScriptedLLM(responses), messages=[Message(role="user", content=f"Rename the note column in {path}")],
+        tools={tool.name: tool, bash.name: bash}, workspace_dir=str(tmp_path), max_steps=8,
+    )]
+    assert not path.exists()
+    assert gate_outcome(events) == "incomplete"
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.final_content == answer
+    error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+    assert error.is_fatal and "TABLE_CHANGE_NOT_WRITTEN" in error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["edit_target", "replace_target"])
+async def test_unwritten_change_to_a_bad_table_is_undone_but_written_bad_table_is_advisory(tmp_path, mode):
+    """Bad data still in the original bytes means the declared change never landed."""
+    tool, gate, path = await setup_gate(tmp_path, rows=[row(1), row(2, amount="-1")])
+    context = ToolInvocationContext(completion_gate=gate)
+    # Prepare (replace) or scan the original (same-schema edit), then rescan without writing.
+    assert (await tool.invoke({"path": str(path), "fields": FIELDS, "source_mode": mode}, context=context))
+    if mode == "replace_target":
+        assert (await tool.invoke({"path": str(path), "fields": FIELDS, "source_mode": mode}, context=context))
+    issue = await gate.check()
+    assert issue.code == "TABLE_CHANGE_NOT_WRITTEN" and not issue.advisory
+    # Written, but the new version still has a bad record: only a notice.
+    write_table(path, [row(1), row(3, amount="-1")])
+    assert (await tool.invoke({"path": str(path), "source_mode": mode}, context=context))
+    issue = await gate.check()
+    assert issue.code == "TABLE_VALIDATION_FAILED" and issue.advisory
+
+
+@pytest.mark.asyncio
+async def test_replace_original_survives_checkpoint_restore(tmp_path):
+    from box_agent.tools.file.validate_table_tool import TableCompletionGate
+
+    tool, gate, path = await setup_gate(tmp_path, rows=[row(1), row(2, amount="-1")])
+    context = ToolInvocationContext(completion_gate=gate)
+    await tool.invoke({"path": str(path), "fields": FIELDS, "source_mode": "replace_target"}, context=context)
+    restored = TableCompletionGate.restore(tool, gate.context, gate.snapshot())
+    assert restored.replaced_originals == gate.replaced_originals and restored.replaced_originals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", [False, True])
+async def test_replace_of_an_unparsable_table_is_undone_until_a_new_version_exists(tmp_path, written):
+    """Regression: rescanning the original after a declared replacement must not
+    pass as done just because the scan stopped before EOF."""
+    path = tmp_path / "input.csv"
+    write_table(path, [row(1)])
+    with path.open("a") as stream:
+        stream.write('"unterminated')
+    tool = ValidateTableTool(str(tmp_path), allow_full_access=False)
+    answer = "已替换 input.csv。"
+    responses = [scripted_call(tool.name, {"path": str(path), "fields": FIELDS, "source_mode": "replace_target"}, "p")]
+    responses += [scripted_call(tool.name, {"path": str(path), "source_mode": "replace_target"}, "s")]
+    responses += [LLMResponse(content=answer, finish_reason="stop")] * 4
+
+    class WritingLLM(ScriptedLLM):
+        calls = 0
+
+        async def generate_stream(self, *args, **kwargs):
+            WritingLLM.calls += 1
+            if written and WritingLLM.calls == 2:
+                # A new version, itself unparsable to EOF, is written before the rescan.
+                path.write_text(path.read_text() + "\n2,x", encoding="utf-8")
+            async for event in super().generate_stream(*args, **kwargs):
+                yield event
+
+    events = [event async for event in run_agent_loop(
+        llm=WritingLLM(responses), messages=[Message(role="user", content=f"Replace `{path}` with a cleaned version")],
+        tools={tool.name: tool}, workspace_dir=str(tmp_path), max_steps=8,
+    )]
+    done = next(e for e in events if isinstance(e, DoneEvent))
+    assert done.final_content == answer
+    if written:
+        assert gate_outcome(events) == "advisory"
+        error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+        assert "TABLE_CHANGE_NOT_WRITTEN" not in error.message
+    else:
+        assert gate_outcome(events) == "incomplete"
+        error = next(e for e in events if isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED")
+        assert "TABLE_CHANGE_NOT_WRITTEN" in error.message
