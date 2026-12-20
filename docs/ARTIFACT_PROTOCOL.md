@@ -40,7 +40,8 @@ append/edit operations and failed writes do not announce a new revision.
 
 ### Internal metadata storage
 
-New publication, intermediate-asset, delivery-scope and chat-retention records
+New publication, intermediate-asset and delivery-scope records (and legacy chat-retention
+markers)
 live under the workspace's `.box-agent/artifact-metadata/` directory. File and
 directory-scope records use separate `files/` and `scopes/` directories. Each
 record is keyed by the SHA-256 of its canonical absolute path (UTF-8), and stores
@@ -61,31 +62,40 @@ metadata subdirectories remain subject to the redirect guard. In a Git
 workspace, the internal `.box-agent` directory is excluded locally without
 editing the user's `.gitignore`.
 Record classification and bounded publication scans also use the resolved store,
-so changing the profile target's directory name preserves retention protection
-and intermediate-file provenance.
+so changing the profile target's directory name preserves intermediate-file
+provenance.
 
-Chat-reference protection also has a shared derived cache under
-`<BOX_AGENT_HOME>/artifact-metadata/retained/` (default
-`~/.box-agent/artifact-metadata/retained/`). It lets another workspace discover
-references to shared external attachments and dependencies without writing in
-the attachment directory. Each canonical target path has its own SHA-256
-directory, containing independent workspace-keyed records
-`{"path":"/absolute/path","workspace":"/absolute/workspace"}`. Runtime retention
-registers these records after the Session Log reference event; producers only
-update workspace publication metadata. The cache does not establish new session
-facts and is rebuilt from Session Log on restoration. Confirmed deletion releases
-the target's registered workspace caches and shared owner records after the
-durable release event, leaving unrelated targets intact.
+Chat references no longer block deletion. Earlier versions kept a shared
+derived cache under `<BOX_AGENT_HOME>/artifact-metadata/retained/` so that a
+delete or overwrite of a file referenced in chat was refused; that protection
+was removed. The directory is only read for compatibility with records written
+by older versions, and new versions do not register entries in it. Legacy
+`retain_for_chat` markers are preserved when metadata is merged but no longer
+reject mutations.
 
-Filesystem roots and aliases resolving to them are not retained dependencies.
-HTML links such as `href="/"` and `<base href="/">` must not create root metadata
-or interrupt a successful file write. Session restoration ignores legacy root
-references without rewriting the log; ordinary file and bundle-directory
-references keep their cleanup protection.
+The guarantees are now separate:
+
+- **Reference records** (publication and intermediate metadata) describe what a
+  file is and whether it is delivered. They do not decide whether it may be
+  deleted.
+- **Deletion approval**: deleting files goes through the dangerous-command
+  approval. Sessions in `full_access` permission mode skip that approval.
+- **Backups**: before an approved delete, every target the command names, plus
+  the files its wildcards match in the shell that actually runs it, is copied
+  to `~/.box-agent/trash/<timestamp>/`. Backups still run under `full_access`.
+  Targets computed only at runtime (variables, command substitution) may not be
+  backed up.
+- **Turn-scoped refusals**: when the user refuses a delete, that refusal is kept
+  for the rest of the turn, so the same deletion is not retried in that turn.
+
+Filesystem roots and aliases resolving to them never become reference
+metadata. HTML links such as `href="/"` and `<base href="/">` must not create
+root metadata or interrupt a successful file write. Session restoration ignores
+legacy root references without rewriting the log.
 
 Single-file mutation checks use exact path and ancestor lookups. Directory checks
-scan only retained references and the affected subtree, with the existing limits;
-they do not enumerate unrelated publication/intermediate history. Internal-path
+scan only the affected subtree, with the existing limits; they do not enumerate
+unrelated publication/intermediate history. Internal-path
 classification is relative to the workspace: a workspace itself beneath the
 user's `.box-agent` profile still contains ordinary deliverables.
 
@@ -104,12 +114,11 @@ reference detection and workspace-diff detection honor it; neither guesses from
 directory names or extensions. Missing, malformed, or oversized (>4 KiB) metadata
 does not suppress publication. Internal records and legacy publication sidecars
 and `.artifact-delivery.json` are protocol metadata: none becomes an artifact or
-gets its own retention record.
+gets its own metadata record.
 
 An I/O error while opening publication records skips automatic artifact discovery
 for that result, preserving the successful tool result without risking publication
-of intermediates. Deletion-retention checks continue to reject mutations when
-their required records cannot be read.
+of intermediates.
 
 `generate_image` persists this metadata before returning, including `sha256` and
 `size_bytes`. Discovery enriches script-produced markers with these fields while
