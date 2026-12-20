@@ -3040,6 +3040,68 @@ async def _run_agent_loop_impl(
         provider_stale_retries = 0
         provider_stale_recoveries = 0
 
+        # ── Receipt delivered with the final reply ─────────
+        # A lone execution receipt is the turn's last action: run it and, once
+        # accepted, end the turn on the reply text of the same response (or the
+        # receipt's summary when there is none) instead of asking the model
+        # again just to repeat what it reported.
+        receipt_calls = (
+            prepared_tools.canonicalize_calls(response.tool_calls)
+            if response.tool_calls else []
+        )
+        if (
+            len(receipt_calls) == 1
+            and receipt_calls[0].function.name == EXECUTION_RESULT_TOOL_NAME
+            and EXECUTION_RESULT_TOOL_NAME in tools
+            and not step_budget_exhausted
+            and not plan_approval_gate_enabled
+        ):
+            if not await run_checkpoint():
+                _cleanup_incomplete_messages(messages)
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_done(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
+                yield DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
+                return
+            receipt_summary: ToolStepSummary | None = None
+            async with aclosing(tool_engine.execute_calls(
+                prepared_tools, response.tool_calls,
+                ToolStepControl(step=step + 1, pending_followup_tokens=pending_transient_followup_tokens),
+            )) as records:
+                async for record in records:
+                    if isinstance(record, ToolStepSummary):
+                        receipt_summary = record
+                    else:
+                        yield record
+            if receipt_summary is None:
+                raise RuntimeError("Tool engine ended without a step summary")
+            visible_tool_call_total += receipt_summary.visible_calls
+            if receipt_summary.repair_guidance:
+                yield MessageInjection(
+                    InjectionKind.TOOL_FEEDBACK, receipt_summary.repair_guidance,
+                ).apply(messages)
+            receipt_reply = response.content.strip() and response.content
+            if not receipt_reply:
+                receipt_reply = _receipt_reply_text(receipt_calls[0].function.arguments)
+            if (
+                EXECUTION_RESULT_TOOL_NAME in receipt_summary.successful_tools
+                and receipt_reply
+                and not cancelled()
+            ):
+                # Accepted: the reply already streamed is the final answer.
+                # Without one, show the receipt's summary as the reply.
+                if not response.content.strip():
+                    messages.append(Message(role="assistant", content=receipt_reply))
+                    yield ContentEvent(content=receipt_reply)
+                response = response.model_copy(update={"tool_calls": None, "content": receipt_reply})
+            else:
+                # Rejected (or cancelled): the model sees the reason and retries.
+                elapsed = perf_counter() - step_start
+                total = perf_counter() - run_start
+                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                continue
+
         # ── No tool calls → done (or continue if injected) ──
         if not response.tool_calls:
             if (
@@ -3555,6 +3617,18 @@ class AgentLoopKernel:
             await events.aclose()
             if self._services.tool_engine is not None:
                 await self._services.tool_engine.aclose()
+
+
+def _receipt_reply_text(arguments: Any) -> str:
+    """User-facing reply built from an execution receipt that came without text."""
+    if not isinstance(arguments, dict):
+        return ""
+    summary = arguments.get("summary")
+    parts = [summary.strip()] if isinstance(summary, str) and summary.strip() else []
+    questions = arguments.get("questions")
+    if isinstance(questions, list):
+        parts.extend(q.strip() for q in questions if isinstance(q, str) and q.strip())
+    return "\n\n".join(parts)
 
 
 async def run_agent_loop(
