@@ -1308,11 +1308,45 @@ def backup_file(file_path: Path) -> Path | None:
         return None
 
 
+def _expands_at_runtime(written: str) -> bool:
+    """Whether a shell word, as written with its quotes, contains an expansion.
+
+    ``$`` and backticks expand outside single quotes; ``{`` (brace expansion)
+    only outside any quotes. A backslash escapes the next character outside
+    single quotes. ``'FY{2026}.txt'`` and ``'budget$.txt'`` are literal names.
+    """
+    quote = None
+    escaped = False
+    for char in written:
+        if escaped:
+            escaped = False
+        elif quote == "'":
+            if char == "'":
+                quote = None
+        elif char == "\\":
+            escaped = True
+        elif char in "$`":
+            return True
+        elif quote == '"':
+            if char == '"':
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char == "{":
+            return True
+    return False
+
+
 def direct_deletion_targets(
     invocation: ShellInvocation, directory: Path | None, *, skip_dynamic: bool = False,
 ) -> Iterable[Path]:
     """Use the same argument boundaries and wildcard rules for backups and refusals."""
     args = invocation.arguments
+    start = invocation.executable_index + 1
+    raw_words = getattr(invocation, "raw_words", ()) or ()
+    written: tuple[str | None, ...] = (
+        tuple(raw_words[start:]) if len(raw_words) - start == len(args) else (None,) * len(args)
+    )
     literal = any(arg.casefold() in {"-literalpath", "-pspath", "-lp"} for arg in args)
     if "," in invocation.raw_segment:
         name = _normalized_executable(invocation.executable)
@@ -1334,11 +1368,12 @@ def direct_deletion_targets(
             lexer.escape = "`"
             try:
                 args = tuple(lexer)[invocation.executable_index + 1:]
+                written = (None,) * len(args)
             except ValueError:
                 pass  # Fall back to the inspected arguments.
 
     options_finished = False
-    for token in args:
+    for token, raw in zip(args, written):
         if token == "--":
             options_finished = True
             continue
@@ -1346,11 +1381,17 @@ def direct_deletion_targets(
             continue
         if not token or re.match(r"^\d*(?:>|>>|<)", token):
             continue
-        if skip_dynamic and any(char in token for char in "$`{}"):
-            continue
         if directory is None and not Path(token).is_absolute():
             continue
         path = directory / token if directory is not None else Path(token)
+        if skip_dynamic and (
+            _expands_at_runtime(raw) if raw is not None and raw != token
+            else any(char in token for char in "$`{}")
+        ) and not os.path.lexists(path):
+            # A real expansion cannot be resolved here. A name the shell would
+            # take literally (quoted, or a file that exists under that name) is
+            # still a target: backing it up or recording it is always safe.
+            continue
         yield path
         if not literal and glob.has_magic(str(path)):
             yield from map(Path, glob.glob(str(path)))

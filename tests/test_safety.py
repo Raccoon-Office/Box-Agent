@@ -926,6 +926,25 @@ class TestExtractRmTargets:
         command = 'rm known.txt "$target" "$(get_path)"; cd "$dir"; rm relative.txt'
         assert extract_rm_targets(command, str(tmp_path)) == [tmp_path / "known.txt"]
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting; '$' is not literal in PowerShell")
+    @pytest.mark.parametrize("command", [
+        "rm 'FY{2026}.txt' 'budget$.txt'",
+        "rm FY\\{2026\\}.txt budget\\$.txt",
+        "rm -f -- 'FY{2026}.txt' \"budget\"'$'.txt",
+    ])
+    def test_quoted_literal_names_are_backed_up(self, tmp_path, command):
+        for name in ("FY{2026}.txt", "budget$.txt"):
+            (tmp_path / name).write_text(name)
+        assert sorted(extract_rm_targets(command, str(tmp_path))) == sorted(
+            [tmp_path / "FY{2026}.txt", tmp_path / "budget$.txt"]
+        )
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+    def test_real_expansions_stay_skipped_even_when_quoting_is_mixed(self, tmp_path):
+        (tmp_path / "plain.txt").write_text("x")
+        command = 'rm plain.txt "$X" $Y "pre${Z}post" {a,b}.txt \'lit\'"$W"'
+        assert extract_rm_targets(command, str(tmp_path)) == [tmp_path / "plain.txt"]
+
     @pytest.mark.parametrize(("command", "names"), [
         ("Remove-Item a.txt, b.txt -Force", ["a.txt", "b.txt"]),
         ("ri -Path 'one file.txt','two files.txt'", ["one file.txt", "two files.txt"]),
@@ -1152,3 +1171,24 @@ class TestFrontierHarnessSafetyRegressions:
         assert detect_scope_escape(safe_cmd, workspace_dir=str(tmp_path)) is None
         assert detect_scope_escape(unsafe_redirect, workspace_dir=str(tmp_path)) is not None
         assert "/etc/evil.crt" in extract_absolute_paths(unsafe_out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+async def test_approved_delete_of_quoted_literal_names_keeps_recoverable_backups(tmp_path, monkeypatch):
+    """Approval to delete is not consent to lose the backup."""
+    from box_agent.tools.bash_tool import BashTool
+
+    trash = tmp_path / "trash"
+    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", trash)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    for name in ("FY{2026}.txt", "budget$.txt"):
+        (workspace / name).write_text(f"content of {name}")
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True)
+    tool.bypass_dangerous_command_approval = True
+    result = await tool.execute(command="rm 'FY{2026}.txt' 'budget$.txt'")
+    assert result.success, result.error
+    assert not any(workspace.iterdir())
+    backups = {p.name: p.read_text() for p in trash.rglob("*") if p.is_file()}
+    assert backups == {"FY{2026}.txt": "content of FY{2026}.txt", "budget$.txt": "content of budget$.txt"}
