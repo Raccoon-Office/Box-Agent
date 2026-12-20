@@ -1883,15 +1883,51 @@ def _mcp_http_client_options(url: str | None) -> dict:
     return {}
 
 
+# A session DELETE sent while unwinding a failed startup runs in the background
+# on its own short-lived client, bounded by this deadline.
+_MCP_SESSION_DELETE_TIMEOUT = 5.0
+_mcp_session_delete_jobs: set[asyncio.Task] = set()
+
+
+async def _delete_abandoned_session(open_client: Callable[[], Any], url: str, kwargs: dict[str, Any]) -> None:
+    async def send() -> None:
+        async with open_client() as client:
+            await client.delete(url, **kwargs)
+
+    try:
+        await asyncio.wait_for(send(), _MCP_SESSION_DELETE_TIMEOUT)
+    except asyncio.TimeoutError:
+        _warn(f"[mcp] session-delete:timeout timeout_s={_MCP_SESSION_DELETE_TIMEOUT}")
+    except Exception as error:  # noqa: BLE001 - best-effort courtesy request
+        _warn(f"[mcp] session-delete:failed error={error}")
+
+
 class _McpV1HttpClient:
     """Keep a single RPC's HTTP 5xx out of the v1 SDK's shared task group."""
 
-    def __init__(self, client: httpx.AsyncClient, get_session: Callable[[], ClientSession | None]):
+    def __init__(self, client: httpx.AsyncClient, get_session: Callable[[], ClientSession | None],
+                 open_client: Callable[[], Any] | None = None):
         self._client = client
         self._get_session = get_session
+        self._open_client = open_client
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
+
+    async def delete(self, url: str, **kwargs: Any) -> httpx.Response:
+        session = self._get_session()
+        if self._open_client is None or (session is not None and session.http_ready):
+            return await self._client.delete(url, **kwargs)
+        # The SDK sends DELETE while closing a transport whose startup failed
+        # (timeout, 5xx, auth). Awaiting it here would hold connect() until the
+        # server answers, so terminate the session in the background instead.
+        # The transport closes this client next, so the job opens its own.
+        job = asyncio.create_task(_delete_abandoned_session(self._open_client, url, kwargs),
+                                  name="mcp-session-delete")
+        _mcp_session_delete_jobs.add(job)
+        job.add_done_callback(_mcp_session_delete_jobs.discard)
+        # 204 tells the SDK the session is gone without logging a failure.
+        return httpx.Response(204, request=httpx.Request("DELETE", url))
 
     @asynccontextmanager
     async def stream(self, method: str, url: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
@@ -1984,7 +2020,8 @@ async def _open_streamable_http(
                 async with factory(**kwargs) as client:
                     if on_response is not None:
                         client.event_hooks.setdefault("response", []).append(on_response)
-                    yield _McpV1HttpClient(client, get_session) if get_session else client
+                    yield (_McpV1HttpClient(client, get_session, partial(factory, **kwargs))
+                           if get_session else client)
 
             options = {**options, "httpx_client_factory": observed_client}
         streams = await exit_stack.enter_async_context(
@@ -2356,7 +2393,9 @@ class MCPServerConnection:
                 # List available tools
                 stage = "list-tools"
                 tools_list = await session.list_tools()
-                if self.connection_type in ("http", "streamable_http"):
+                if self.connection_type in ("http", "streamable_http", "stdio_http"):
+                    # Startup succeeded: later 5xx replies fail one request, and
+                    # closing this session sends its DELETE in the foreground.
                     session.http_ready = True
                 _warn(
                     f"[mcp] connect:tools-listed server={self.name!r} "
