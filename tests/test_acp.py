@@ -538,8 +538,9 @@ async def test_acp_uses_saved_code_type_when_host_omits_session_mode(tmp_path, m
     assert Path(bash_tool.workspace_dir) == workspace.resolve()
     assert "BOX_AGENT_OUTPUT_DIR" not in bash_tool._subprocess_env
     scratch_dir = state.skill_scratch_dir.path
-    assert not scratch_dir.parent.exists()
-    assert scratch_dir.parent == workspace / ".box-agent-scratch"
+    assert not scratch_dir.exists()
+    assert scratch_dir == state.agent.session_log.path.parent / "scratch"
+    assert not (workspace / ".box-agent-scratch").exists()
     # code_agent shares the general template; the method comes from the
     # code-engineering Skill (inlined here because this session has no get_skill).
     assert "# 软件工程任务规范" in state.agent.system_prompt
@@ -6365,8 +6366,9 @@ async def test_acp_deprecated_artifact_mode_is_ignored(tmp_path, capsys):
     assert Path(bash_tool.workspace_dir) == tmp_path.resolve()
     assert "BOX_AGENT_OUTPUT_DIR" not in bash_tool._subprocess_env
     scratch_dir = state.skill_scratch_dir.path
-    assert not scratch_dir.parent.exists()
-    assert scratch_dir.parent == tmp_path / ".box-agent-scratch"
+    assert not scratch_dir.exists()
+    assert scratch_dir == state.agent.session_log.path.parent / "scratch"
+    assert not (tmp_path / ".box-agent-scratch").exists()
     assert "不要默认创建或使用 `output/`" in state.agent.system_prompt
     assert "{SANDBOX_INFO}" not in state.agent.system_prompt
     assert "artifact_mode" not in session.field_meta
@@ -6419,7 +6421,7 @@ async def test_acp_turn_cleanup_preserves_running_session_scratch(
     try:
         await asyncio.wait_for(second_started.wait(), timeout=5)
         first_file = (await first_state.skill_scratch_dir.ensure()) / "first-session.txt"
-        first_file.write_text("remove", encoding="utf-8")
+        first_file.write_text("reuse", encoding="utf-8")
         second_file = (await second_state.skill_scratch_dir.ensure()) / "second-session.txt"
         second_file.write_text("keep", encoding="utf-8")
 
@@ -6429,32 +6431,22 @@ async def test_acp_turn_cleanup_preserves_running_session_scratch(
             ))
         )
 
-        assert not first_file.exists()
+        assert first_file.exists()
         assert second_file.read_text(encoding="utf-8") == "keep"
         assert second_state.turn_active
     finally:
         release_second.set()
         await asyncio.wait_for(second_turn, timeout=5)
 
-    assert not second_file.exists()
+    assert second_file.exists()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stream_finishes", "cache_write_fails", "html_with_empty_style"),
-    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
-    ids=["stream-error", "completed", "retention-cache-write-error", "empty-html-style"],
-)
-async def test_acp_turn_cleanup_preserves_preview_linked_in_reply(
-    tmp_path, monkeypatch, stream_finishes, cache_write_fails, html_with_empty_style,
-):
+@pytest.mark.parametrize("stream_finishes", [False, True], ids=["stream-error", "completed"])
+async def test_acp_preserves_scratch_and_workspace_deliverables_across_turns(tmp_path, stream_finishes):
     class PreviewLLM(DoneLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
-            prefix = "[Preview](" if cache_write_fails else "![Preview]("
-            yield StreamEvent(type="text", delta=prefix)
-            yield StreamEvent(type="text", delta=f"{preview.as_uri()})")
-            if html_with_empty_style:
-                yield StreamEvent(type="text", delta=f" [Second preview]({other_preview.as_uri()})")
+            yield StreamEvent(type="text", delta=f"![Preview]({preview.as_uri()}) [Report]({report.as_uri()})")
             if stream_finishes:
                 yield StreamEvent(type="finish", finish_reason="stop")
 
@@ -6470,130 +6462,26 @@ async def test_acp_turn_cleanup_preserves_preview_linked_in_reply(
     # Tools prepare session scratch on first use; previews exist only after that.
     scratch = await agent._sessions[session.sessionId].skill_scratch_dir.ensure()
     preview = scratch / "shown.png"
-    preview_content = b"shown preview"
-    disposable = scratch / "unshown.png"
-    disposable.write_bytes(b"temporary preview")
-    if cache_write_fails:
-        from box_agent import artifact_publication
-
-        stylesheet = tmp_path / "style.css"
-        stylesheet.write_text("body {}", encoding="utf-8")
-        preview = scratch / "shown.html"
-        preview_content = f'<link rel="stylesheet" href="{stylesheet.as_uri()}">'.encode()
-
-        def fail_cache_write(*args, **kwargs):
-            raise PermissionError("workspace retention cache is read-only")
-
-        monkeypatch.setattr(artifact_publication, "write_metadata", fail_cache_write)
-    if html_with_empty_style:
-        preview = scratch / "shown.html"
-        preview_content = b"<div style>Preview</div>"
-        other_preview = scratch / "second.png"
-        other_preview.write_bytes(b"second preview")
-    preview.write_bytes(preview_content)
-
-    response = await agent.prompt(
-        **acp_params(SimpleNamespace(
-            sessionId=session.sessionId, prompt=[{"text": "Show the preview"}], field_meta={},
-        ))
-    )
-
-    assert response.field_meta["lastStopReason"] == ("end_turn" if stream_finishes else "error")
-    assert preview.exists()
-    assert preview.read_bytes() == preview_content
-    if html_with_empty_style:
-        assert other_preview.read_bytes() == b"second preview"
-    assert not disposable.exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("oversized", [False, True], ids=["scanned", "scan-too-large"])
-async def test_acp_turn_cleanup_keeps_sibling_dependency_of_top_level_preview(tmp_path, oversized):
-    class PreviewLLM(DoneLLM):
-        async def generate_stream(self, messages, tools=None, **kwargs):
-            yield StreamEvent(type="text", delta=f"[Preview]({preview.as_uri()})")
-            yield StreamEvent(type="finish", finish_reason="stop")
-
-    config = Config(
-        llm=LLMConfig(api_key="test-key"),
-        agent=AgentConfig(max_steps=1, workspace_dir=str(tmp_path)),
-        tools=ToolsConfig(enable_sub_agent=False),
-    )
-    agent = BoxACPAgent(DummyConn(), config, PreviewLLM(), [], "system")
-    session = await agent.new_session(
-        **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"}))
-    )
-    # Tools prepare session scratch on first use; previews exist only after that.
-    scratch = await agent._sessions[session.sessionId].skill_scratch_dir.ensure()
-    stylesheet = scratch / "styles.css"
-    stylesheet.write_text("body {}", encoding="utf-8")
-    preview = scratch / "preview.html"
-    html = '<link rel="stylesheet" href="styles.css"><p>Preview</p>'
-    if oversized:
-        # Past the whole-document parse limit, so links come from the chunked scan.
-        html += "<!--" + "x" * (8 * 1024 * 1024) + "-->"
-    preview.write_text(html, encoding="utf-8")
-    disposable = scratch / "disposable.txt"
-    disposable.write_text("temporary", encoding="utf-8")
-
-    response = await agent.prompt(**acp_params(SimpleNamespace(
-        sessionId=session.sessionId, prompt=[{"text": "Show the preview"}], field_meta={},
-    )))
-
-    assert response.field_meta["lastStopReason"] == "end_turn"
-    assert preview.exists()
-    assert stylesheet.read_text(encoding="utf-8") == "body {}"
-    assert not disposable.exists()
-
-
-@pytest.mark.asyncio
-async def test_acp_scratch_reply_completes_when_unrelated_report_cache_cannot_be_written(
-    tmp_path, monkeypatch,
-):
-    from box_agent import artifact_publication
-
-    class PreviewLLM(DoneLLM):
-        async def generate_stream(self, messages, tools=None, **kwargs):
-            yield StreamEvent(
-                type="text",
-                delta=f"[Preview]({preview.as_uri()}) and [Report]({report.as_uri()})",
-            )
-            yield StreamEvent(type="finish", finish_reason="stop")
-
-    config = Config(
-        llm=LLMConfig(api_key="test-key"),
-        agent=AgentConfig(max_steps=1, workspace_dir=str(tmp_path)),
-        tools=ToolsConfig(enable_sub_agent=False),
-    )
-    agent = BoxACPAgent(DummyConn(), config, PreviewLLM(), [], "system")
-    session = await agent.new_session(**acp_params(SimpleNamespace(
-        cwd=str(tmp_path), field_meta={"session_mode": "general", "session_id": "scratch-preview"},
-    )))
-    state = agent._sessions[session.sessionId]
-    preview = (await state.skill_scratch_dir.ensure()) / "preview.png"
     preview.write_bytes(b"preview")
-    report = tmp_path / "report.pdf"
-    report.write_bytes(b"report")
-    write_metadata = artifact_publication.write_metadata
+    report = tmp_path / "report.html"
+    report.write_text('<link rel="stylesheet" href="styles.css">')
+    stylesheet = tmp_path / "styles.css"
+    stylesheet.write_text("body {}")
 
-    def fail_report_cache(path, *args, **kwargs):
-        if path == report:
-            raise PermissionError("report cache is read-only")
-        return write_metadata(path, *args, **kwargs)
-
-    monkeypatch.setattr(artifact_publication, "write_metadata", fail_report_cache)
     response = await agent.prompt(**acp_params(SimpleNamespace(
         sessionId=session.sessionId, prompt=[{"text": "Show the preview and report"}], field_meta={},
     )))
 
-    assert response.field_meta["lastStopReason"] == "end_turn"
+    assert response.field_meta["lastStopReason"] == ("end_turn" if stream_finishes else "error")
     assert preview.read_bytes() == b"preview"
-    recorded = list(state.agent.session_log.events_of_type("chat/reference"))
-    assert [event["data"]["paths"] for event in recorded] == [[str(preview)]]
+    assert report.is_file()
+    assert stylesheet.read_text() == "body {}"
+    log = agent._sessions[session.sessionId].agent.session_log
+    assert not list(log.events_of_type("chat/reference"))
 
 
 @pytest.mark.asyncio
-async def test_acp_scratch_cleanup_preserves_preview_link_split_across_text_continuation(tmp_path):
+async def test_acp_preserves_scratch_preview_across_text_continuation(tmp_path):
     class PreviewLLM(DoneLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
             self.calls += 1
@@ -8755,6 +8643,14 @@ async def test_acp_implicit_restricted_mode_reads_persisted_tool_output(acp_perm
         result = await agent.tools["read_file"].execute(path=str(persisted[0]), limit=1)
         assert result.success, result.error
         assert "TOOL_OUTPUT_MARKER" in result.content
+        overwrite = await agent.tools["write_file"].execute(path=str(persisted[0]), content="changed")
+        assert not overwrite.success
+        other = layout.profile / "sessions" / "another-session" / "tool-results" / persisted[0].name
+        other.parent.mkdir(parents=True)
+        other.write_text("private", encoding="utf-8")
+        # Reads are never refused by session isolation (writes still are).
+        readable = await agent.tools["read_file"].execute(path=str(other))
+        assert readable.success and "private" in readable.content, readable.error
     finally:
         await adapter.aclose()
 
@@ -9396,8 +9292,9 @@ async def test_acp_host_env_context_feeds_bash_and_execute_code_runtime_env(
     assert bash_env["BOX_AGENT_NPM"] == str(npm_path)
     assert bash_env["BOX_AGENT_NPX"] == str(npx_path)
     scratch_dir = state.skill_scratch_dir.path
-    assert scratch_dir.parent == workspace / ".box-agent-scratch"
-    assert not scratch_dir.parent.exists()
+    assert scratch_dir == state.agent.session_log.path.parent / "scratch"
+    assert not (workspace / ".box-agent-scratch").exists()
+    assert not scratch_dir.exists()
     assert bash_env["BOX_AGENT_WORKSPACE_DIR"] == str(workspace.resolve())
     assert "BOX_AGENT_WORKSPACE_DIR" not in execute_code_env
     assert execute_code_env["BOX_AGENT_PROJECT_FONTS"].endswith("project_fonts.py")

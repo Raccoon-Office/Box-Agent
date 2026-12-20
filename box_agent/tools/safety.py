@@ -10,12 +10,12 @@ import platform
 import re
 import shlex
 import shutil
-import stat
 import sys
 from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
+from .skill_scratch import _is_link_or_reparse_point
 from .shell_inspection import (
     UNRESOLVED_DIRECTORY,
     ShellInspection,
@@ -294,7 +294,7 @@ def builtin_skill_command_write_error(
                             break
             targets = tuple(operands[-1:])
             target_indices = tuple(operand_indices[-1:])
-        elif name in {"rm", "rmdir", "remove-item", "tee", "chmod", "chown", "touch"}:
+        elif name in DELETE_COMMAND_REASONS or name in {"tee", "chmod", "chown", "touch"}:
             targets = args
             target_indices = tuple(range(len(args)))
         elif name == "sed" and any(arg.startswith("-i") for arg in args):
@@ -336,7 +336,9 @@ def builtin_skill_command_write_error(
         for cwd in directories:
             candidates = expanded_targets
             stable_copy_directory: Path | None = None
-            if name in {"cp", "install", "copy-item", "move-item", "rsync", "mv", "rm", "rmdir", "remove-item", "tee", "chmod", "chown", "touch", "sed"}:
+            if name in DELETE_COMMAND_REASONS or name in {
+                "cp", "install", "copy-item", "move-item", "rsync", "mv", "tee", "chmod", "chown", "touch", "sed",
+            }:
                 # Shell destination patterns can themselves name a protected
                 # file/link. Check every match, including directory-form copies.
                 target_matches: list[str] = []
@@ -417,7 +419,7 @@ def builtin_skill_command_write_error(
                 try:
                     if path.is_dir():
                         changed_directories.add(Path(os.path.abspath(path)))
-                        if name in {"mv", "rm", "rmdir"}:
+                        if name == "mv" or name in DELETE_COMMAND_REASONS:
                             changed_directories.add(path.parent.resolve(strict=False) / path.name)
                         else:
                             changed_directories.add(path.resolve(strict=False))
@@ -426,7 +428,19 @@ def builtin_skill_command_write_error(
         invalidated_directories.update(changed_directories)
     return None
 
+# Approval, per-turn refusals and backup target parsing must recognize the same verbs.
+DELETE_COMMAND_REASONS = {
+    "remove-item": "Remove-Item: removes files/directories",
+    "del": "del: removes files/directories",
+    "erase": "erase: removes files/directories",
+    "unlink": "unlink: removes a file",
+    "rm": "rm: removes files/directories",
+    "rmdir": "rmdir: removes directories",
+    "ri": "ri: removes files/directories",
+    "rd": "rd: removes files/directories",
+}
 _DANGEROUS_EXECUTABLE_REASONS = {
+    **DELETE_COMMAND_REASONS,
     "chmod": "chmod: changes file permissions",
     "chown": "chown: changes file ownership",
     "dd": "dd: raw disk write",
@@ -436,14 +450,12 @@ _DANGEROUS_EXECUTABLE_REASONS = {
     "launchctl": "launchctl: manages system services",
     "pkill": "pkill: terminates processes by pattern",
     "reboot": "reboot: reboots the system",
-    "rm": "rm: removes files/directories",
-    "rmdir": "rmdir: removes directories",
     "shutdown": "shutdown: shuts down the system",
 }
 _DANGEROUS_CANDIDATE_RE = re.compile(
     r"(?i)(?:^|[;&|\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
     r"(?:command\s+|env(?:\s+\S+)*?\s+|exec\s+|nohup\s+|sudo\s+)?"
-    r"(?:rm|rmdir|kill|killall|pkill|mkfs(?:\.[^\s;&|]+)?|dd|shutdown|"
+    rf"(?:{'|'.join(map(re.escape, DELETE_COMMAND_REASONS))}|kill|killall|pkill|mkfs(?:\.[^\s;&|]+)?|dd|shutdown|"
     r"reboot|sudo|chmod|chown|format|diskutil|launchctl)(?:\s|$)"
 )
 _TRUSTED_DYNAMIC_EXECUTABLE_REFERENCES = frozenset(
@@ -743,7 +755,7 @@ def detect_invalid_runtime_executable_syntax(command: str) -> str | None:
 
 
 def is_safe_scratch_cleanup(command: str, scratch_root: str | Path | None) -> bool:
-    """Return whether a simple rm/rmdir only targets real scratch descendants."""
+    """Return whether a simple deletion only targets real scratch descendants."""
 
     if not scratch_root:
         return False
@@ -759,7 +771,7 @@ def is_safe_scratch_cleanup(command: str, scratch_root: str | Path | None) -> bo
     invocation = inspection.invocations[0]
     executable = invocation.executable.casefold()
     if (
-        executable not in {"rm", "rmdir"}
+        executable not in DELETE_COMMAND_REASONS
         or invocation.prefix
         or invocation.dynamic_executable_sources
     ):
@@ -791,9 +803,23 @@ def is_safe_scratch_cleanup(command: str, scratch_root: str | Path | None) -> bo
     targets: list[str] = []
     options_done = False
     for argument in invocation.arguments:
-        if not options_done and argument == "--":
+        if executable not in {"rm", "rmdir", "unlink"}:
+            if argument.casefold() in {"-literalpath", "-recurse", "-force"}:
+                continue
+            # Only a single literal path can use the scratch exemption in PowerShell.
+            if targets or argument.startswith("-") or any(c in argument for c in ",`"):
+                return False
+            prefix = "$env:BOX_AGENT_SCRATCH_DIR"
+            if argument.startswith((prefix + "/", prefix + os.sep)):
+                argument = str(Path(scratch_root) / argument[len(prefix) + 1:])
+            if "$" in argument:
+                return False
+            targets.append(argument)
+        elif not options_done and argument == "--":
             options_done = True
         elif not options_done and argument.startswith("-"):
+            if executable == "unlink":
+                return False
             if argument in allowed_options or (
                 not argument.startswith("--")
                 and set(argument[1:]).issubset(
@@ -808,8 +834,11 @@ def is_safe_scratch_cleanup(command: str, scratch_root: str | Path | None) -> bo
         return False
 
     try:
-        root = Path(scratch_root).expanduser().resolve(strict=True)
-    except OSError:
+        root = Path(scratch_root).expanduser()
+        if _is_link_or_reparse_point(root.lstat()):
+            return False
+        root = root.resolve(strict=True)
+    except (OSError, RuntimeError):
         return False
     for target in targets:
         expanded = _expand_scratch_reference(target, root)
@@ -849,7 +878,7 @@ def _is_real_scratch_descendant(target: Path, root: Path) -> bool:
             stats = current.lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(stats.st_mode):
+        if _is_link_or_reparse_point(stats):
             return False
     return True
 
@@ -1279,6 +1308,29 @@ def backup_file(file_path: Path) -> Path | None:
         return None
 
 
+def deletion_operands(invocation: ShellInvocation, directory: Path) -> list[Path]:
+    """Literal operands of one delete invocation, as written (no glob or variable expansion).
+
+    Used only to remember deletions the user refused this turn. It never
+    authorizes or blocks anything on its own and never predicts glob matches.
+    """
+    operands: list[Path] = []
+    options_finished = False
+    for token in invocation.arguments:
+        if token == "--":
+            options_finished = True
+            continue
+        if not options_finished and token.startswith("-"):
+            continue
+        if not token or re.match(r"^\d*(?:>|>>|<)", token):
+            continue
+        if any(marker in token for marker in invocation.unresolved_markers):
+            continue
+        path = Path(token).expanduser()
+        operands.append(path if path.is_absolute() else directory / path)
+    return operands
+
+
 def extract_rm_targets(command: str, cwd: str | None = None) -> list[Path]:
     """Extract file/directory targets from an rm command (best-effort).
 
@@ -1300,7 +1352,7 @@ def extract_rm_targets(command: str, cwd: str | None = None) -> list[Path]:
             path = Path(invocation.arguments[-1]).expanduser()
             current_dir = path if path.is_absolute() else current_dir / path
             continue
-        if _normalized_executable(invocation.executable) not in {"rm", "rmdir"}:
+        if _normalized_executable(invocation.executable) not in DELETE_COMMAND_REASONS:
             continue
         options_finished = False
         for token in invocation.arguments:

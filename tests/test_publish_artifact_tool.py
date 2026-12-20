@@ -4,7 +4,6 @@ from pathlib import Path
 import pytest
 
 from box_agent.artifact_publication import metadata_path, read_metadata, write_metadata
-from box_agent.tools.chat_references import local_dependencies
 from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 from box_agent.tools.engine.artifact_results import _detect_tool_artifacts
 from box_agent.events import ArtifactEvent
@@ -264,7 +263,6 @@ async def test_publish_resolves_nested_styles_and_fonts_from_final_html(tmp_path
         assert page.read_text(encoding="utf-8") == ("previous" if staged else markup)
         (css / name).write_text(text, encoding="utf-8")
     assert (await tool.execute(**args)).success
-    assert css / "theme.css" in local_dependencies(css / "main.css", tmp_path)
 
 
 @pytest.mark.asyncio
@@ -359,4 +357,3 @@ async def test_relative_script_uses_first_active_base_at_delivery(tmp_path, base
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text("void 0", encoding="utf-8")
     assert (await tool.execute("web/page.html")).success
-    assert script in local_dependencies(page, tmp_path)

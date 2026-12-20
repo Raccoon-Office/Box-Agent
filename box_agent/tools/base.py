@@ -186,7 +186,7 @@ class ToolInvocationContext:
     skill_reader: Callable[..., ToolResult] | None = None
     child_budgets: tuple[DelegatedBudget, ...] = ()
     budget_charge: BudgetCharge = field(default_factory=BudgetCharge)
-    chat_references: Any = None
+    deletion_denials: Any = None
     completion_gate: Any = None
     # Capability-owned optional check_invocation(name, arguments) callbacks.
     # Kept off the public model schema and evaluated before tool side effects.

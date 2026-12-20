@@ -1528,7 +1528,7 @@ async def test_workspace_tools_share_stable_cwd(
     assert by_name["bash"].workspace_dir == str(workspace)
     assert by_name["bash"].scope_root_dir == str(workspace)
     assert "BOX_AGENT_OUTPUT_DIR" not in by_name["bash"]._subprocess_env
-    assert scratch.path.parent == workspace / ".box-agent-scratch"
+    assert scratch.path.parent == Path.home() / ".box-agent" / "scratch"
     assert not scratch.path.parent.exists()
 
     node = shutil.which("node")

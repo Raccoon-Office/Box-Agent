@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 import re
-from typing import Iterable, Iterator
-from time import monotonic
+from typing import Iterable
 
 from . import artifact_metadata as storage
 
@@ -15,12 +13,6 @@ SUFFIX = ".artifact.json"
 SCOPE_FILE = ".artifact-delivery.json"
 STAGING_DIRECTORY = ".box-agent-staging"
 MAX_HASH_BYTES = 64 * 1024 * 1024
-_REFERENCE_SCAN_MAX_ENTRIES = 10_000
-_REFERENCE_SCAN_TIMEOUT_SECONDS = 0.5
-
-
-class ChatReferenceScanError(RuntimeError):
-    """An incomplete protection check must never authorize deletion."""
 
 
 def is_publication_sidecar(path: Path) -> bool:
@@ -89,21 +81,6 @@ def content_fingerprint(path: Path) -> tuple[int, str] | None:
 
 def write_metadata(path: Path, value: dict, workspace: str | Path | None = None) -> None:
     storage.write_metadata(path, value, workspace)
-
-
-def retain_chat_file(path: Path, workspace: str | Path | None = None) -> None:
-    """Global cross-session retention cache is retired; session log owns chat references."""
-    return None
-
-
-def retained_chat_files_in(path: Path, workspace: str | Path | None = None) -> Iterator[Path]:
-    """Global cross-session retention scanning is retired; yields nothing."""
-    return iter(())
-
-
-def retained_chat_file_in(path: Path, workspace: str | Path | None = None) -> Path | None:
-    """Find the first retained file, rejecting incomplete directory scans."""
-    return next(retained_chat_files_in(path, workspace), None)
 
 
 def intermediate_fingerprints(metadata_files: Iterable[Path], workspace: str | Path | None = None) -> dict[int, set[str]]:

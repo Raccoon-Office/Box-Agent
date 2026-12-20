@@ -106,7 +106,6 @@ from box_agent.tools.skill_execution_env import (
     managed_node_modules_dir,
     managed_playwright_module,
 )
-from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.trace_viewer import launch_trace_viewer
 from box_agent.utils import calculate_display_width
 from box_agent.project_context import (
@@ -2421,12 +2420,6 @@ async def run_agent(
             if grant_store is not None and not non_interactive:
                 from box_agent.cli_permissions import CLIPermissionNegotiator
                 agent.set_permission_negotiator(CLIPermissionNegotiator(grant_store))
-            elif non_interactive and full_access_mode:
-                # Nobody can answer a prompt in --task. full_access stands in for the
-                # confirmation, but only for deleting chat-referenced files the user's
-                # own request explicitly asked to delete; everything else stays denied.
-                from box_agent.cli_permissions import FullAccessTaskNegotiator
-                agent.set_permission_negotiator(FullAccessTaskNegotiator())
 
             # Wire memory extractor
             if memory_extractor:
@@ -2606,15 +2599,6 @@ async def run_agent(
                             f"{autopilot.no_progress_turns} continuation(s) without recorded goal progress.{Colors.RESET}"
                         )
                     _save_cli_goal()
-                    if agent_session.skill_scratch_dir is not None:
-                        try:
-                            await acleanup_skill_scratch_dir(agent_session.skill_scratch_dir)
-                        except Exception as cleanup_error:
-                            print(
-                                f"{Colors.YELLOW}⚠️  Failed to clean Skill scratch: "
-                                f"{cleanup_error}{Colors.RESET}",
-                                file=sys.stderr,
-                            )
                     print_stats(agent, session_start)
                     if agent.last_stop_reason == StopReason.WAITING_FOR_USER.value:
                         print(
@@ -2992,15 +2976,6 @@ async def run_agent(
                         esc_listener_stop.set()
                         esc_thread.join(timeout=0.2)
                         _save_cli_goal()
-                        if agent_session.skill_scratch_dir is not None:
-                            try:
-                                await acleanup_skill_scratch_dir(agent_session.skill_scratch_dir)
-                            except Exception as cleanup_error:
-                                print(
-                                    f"{Colors.YELLOW}⚠️  Failed to clean Skill scratch: "
-                                    f"{cleanup_error}{Colors.RESET}",
-                                    file=sys.stderr,
-                                )
 
                     # Visual separation
                     print(f"\n{Colors.DIM}{'─' * 60}{Colors.RESET}\n")

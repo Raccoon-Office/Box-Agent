@@ -1,15 +1,11 @@
 """Test cases for safety utilities."""
 
-import asyncio
 import sys
-import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from box_agent.tools.safety import (
-    TRASH_DIR,
     backup_file,
     detect_dangerous_command,
     detect_invalid_runtime_executable_syntax,
@@ -25,6 +21,15 @@ from box_agent.tools.safety import (
 
 
 class TestDetectDangerousCommand:
+    @pytest.mark.parametrize("command", [
+        "Remove-Item -LiteralPath 'deck/report.pptx' -Force",
+        "remove-item deck -Recurse", "del report.txt", "erase report.txt", "unlink report.txt",
+        "ri -LiteralPath report.txt", "RD deck -Recurse",
+    ])
+    def test_direct_deletes_use_ordinary_command_approval(self, command):
+        assert detect_dangerous_command(command)
+        assert not detect_dangerous_command(f'echo "{command}"')
+
     def test_rm_detected(self):
         assert detect_dangerous_command("rm file.txt") is not None
         assert detect_dangerous_command("rm -rf /tmp/test") is not None
@@ -65,6 +70,13 @@ class TestDetectDangerousCommand:
             'rm -rf "$BOX_AGENT_SCRATCH_DIR/preview_shots"', scratch
         )
         assert is_safe_scratch_cleanup(f"rmdir {scratch / 'empty-preview'}", scratch)
+        command = 'Remove-Item -LiteralPath "$env:BOX_AGENT_SCRATCH_DIR/preview" -Recurse -Force'
+        assert is_safe_scratch_cleanup(command, scratch)
+        assert not is_safe_scratch_cleanup(command.replace("/preview", "/../deck"), scratch)
+        assert not is_safe_scratch_cleanup(command + ",report.pptx", scratch)
+        if sys.platform == "win32":
+            assert is_safe_scratch_cleanup(command.replace("/preview", r"\preview"), scratch)
+            assert not is_safe_scratch_cleanup(command.replace("/preview", r"\..\deck"), scratch)
 
     @pytest.mark.parametrize(
         "command",
@@ -906,6 +918,23 @@ class TestBackupFile:
 
 
 class TestExtractRmTargets:
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting; '$' is not literal in PowerShell")
+    @pytest.mark.parametrize("command", [
+        "rm 'FY{2026}.txt' 'budget$.txt'",
+        "rm FY\\{2026\\}.txt budget\\$.txt",
+        "rm -f -- 'FY{2026}.txt' \"budget\"'$'.txt",
+    ])
+    def test_quoted_literal_names_are_backed_up(self, tmp_path, command):
+        for name in ("FY{2026}.txt", "budget$.txt"):
+            (tmp_path / name).write_text(name)
+        assert sorted(extract_rm_targets(command, str(tmp_path))) == sorted(
+            [tmp_path / "FY{2026}.txt", tmp_path / "budget$.txt"]
+        )
+
+    def test_bash_rm_preserves_unquoted_comma(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("box_agent.tools.runtime.bundled_win_bash", lambda: Path("bash.exe"))
+        assert extract_rm_targets("rm one,two.txt", str(tmp_path)) == [tmp_path / "one,two.txt"]
+
     def test_simple_rm(self):
         targets = extract_rm_targets("rm file.txt", "/workspace")
         assert len(targets) == 1
@@ -1112,3 +1141,78 @@ class TestFrontierHarnessSafetyRegressions:
         assert detect_scope_escape(safe_cmd, workspace_dir=str(tmp_path)) is None
         assert detect_scope_escape(unsafe_redirect, workspace_dir=str(tmp_path)) is not None
         assert "/etc/evil.crt" in extract_absolute_paths(unsafe_out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+async def test_approved_delete_of_quoted_literal_names_keeps_recoverable_backups(tmp_path, monkeypatch):
+    """Approval to delete is not consent to lose the backup."""
+    from box_agent.tools.bash_tool import BashTool
+
+    trash = tmp_path / "trash"
+    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", trash)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    for name in ("FY{2026}.txt", "budget$.txt"):
+        (workspace / name).write_text(f"content of {name}")
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True)
+    tool.bypass_dangerous_command_approval = True
+    result = await tool.execute(command="rm 'FY{2026}.txt' 'budget$.txt'")
+    assert result.success, result.error
+    assert not any(workspace.iterdir())
+    backups = {p.name: p.read_text() for p in trash.rglob("*") if p.is_file()}
+    assert backups == {"FY{2026}.txt": "content of FY{2026}.txt", "budget$.txt": "content of budget$.txt"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+async def test_approved_delete_of_quoted_bracket_name_is_not_blocked_by_unrelated_matches(tmp_path, monkeypatch):
+    """A link matching the bracket as a pattern must not block deleting the literal file."""
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
+
+    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", tmp_path / "trash")
+    workspace, outside = tmp_path / "ws", tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (workspace / "report[1].txt").write_text("literal")
+    (outside / "target.txt").write_text("keep")
+    try:
+        (workspace / "report1.txt").symlink_to(outside / "target.txt")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True,
+                    permission_engine=PermissionEngine(CapabilityPolicy(), workspace))
+    tool.bypass_dangerous_command_approval = True
+    result = await tool.execute(command="rm 'report[1].txt'")
+    assert result.success, result.error
+    assert not (workspace / "report[1].txt").exists()
+    assert (outside / "target.txt").read_text() == "keep"
+    # Backups are best effort and stay in scope: the literal file is kept, and
+    # the out-of-scope glob match is neither copied nor a reason to refuse.
+    backed_up = [p for p in (tmp_path / "trash").rglob("*") if p.is_file()]
+    assert [p.read_text() for p in backed_up] == ["literal"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quoting")
+@pytest.mark.parametrize("pattern", ["FY{2026}-*.txt", "budget$.txt*"])
+async def test_approved_batch_delete_backs_up_every_match_before_running(tmp_path, monkeypatch, pattern):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
+
+    trash = tmp_path / "trash"
+    monkeypatch.setattr("box_agent.tools.safety.TRASH_DIR", trash)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    names = ["FY{2026}-a.txt", "FY{2026}-b.txt"] if "FY" in pattern else ["budget$.txt", "budget$.txt.bak"]
+    for name in names:
+        (workspace / name).write_text(name)
+    tool = BashTool(workspace_dir=str(workspace), non_interactive=True,
+                    permission_engine=PermissionEngine(CapabilityPolicy(), workspace))
+    tool.bypass_dangerous_command_approval = True
+    result = await tool.execute(command=f"rm {pattern}")
+    assert result.success, result.error
+    assert not any((workspace / name).exists() for name in names)
+    backed_up = {p.name for p in trash.rglob("*") if p.is_file()}
+    assert set(names) <= backed_up

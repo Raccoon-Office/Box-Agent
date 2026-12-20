@@ -28,7 +28,6 @@ from box_agent.kernel.hook_types import copy_data
 from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 from box_agent.session_log import run_session_write
 from box_agent.tools.base import ToolInvocationContext
-from box_agent.tools.chat_references import ChatReferences
 from box_agent.tools.model_tool_context import set_model_tool_context, reset_model_tool_context
 from box_agent.tools.mcp_app_followup import McpAppFollowupTool, McpAppObservations, model_observation
 
@@ -816,7 +815,6 @@ class McpAppsACP:
                       tool_name, arguments, allowed_connectors, revoked):
         from box_agent.tools.mcp_loader import call_mcp_app_tool
 
-        session_log = state.agent.session_log
         with self._execution_scope(session_id, state):
             arguments, still_authorized = await self._authorize(
                 state, session_id, tool_name, interaction_id, arguments, revoked,
@@ -824,9 +822,6 @@ class McpAppsACP:
             # App interactions carry session policy independently of model task completion.
             context = ToolInvocationContext(
                 parent_tool_call_id=interaction_id,
-                chat_references=await run_session_write(
-                    session_log, ChatReferences, state.agent.workspace_dir, state.agent.messages, session_log,
-                ),
             )
             observation_started_at = asyncio.get_running_loop().time()
             result = await call_mcp_app_tool(

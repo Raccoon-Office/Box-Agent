@@ -234,22 +234,6 @@ class ToolBudgetState:
                     )
                 )
 
-    def record_chat_reference_paths(self, paths: Iterable[Path]) -> None:
-        """Seed untouched image files from session chat references as input assets."""
-        for ref_path in paths:
-            if ref_path.suffix.casefold() in {
-                ".png",
-                ".jpg",
-                ".jpeg",
-                ".webp",
-                ".gif",
-                ".bmp",
-                ".tiff",
-                ".tif",
-                ".svg",
-            }:
-                self._record_input_path(str(ref_path.resolve(strict=False)))
-
     def sync_user_messages(
         self,
         messages: Iterable[Any],

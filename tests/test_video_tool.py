@@ -94,7 +94,8 @@ async def test_video_prepares_its_scratch_only_for_extraction(tmp_path, media):
     assert frame_outputs and all(path.is_relative_to(scratch.path) for path in frame_outputs)
 
 
-async def test_video_reports_scratch_denial_before_extraction(tmp_path, media, monkeypatch):
+async def test_video_falls_back_to_system_temp_when_scratch_is_denied(tmp_path, media, monkeypatch):
+    import tempfile
     from box_agent.tools import skill_scratch
 
     def deny(*args, **kwargs):
@@ -105,11 +106,10 @@ async def test_video_reports_scratch_denial_before_extraction(tmp_path, media, m
     result = await make_tool(tmp_path, scratch_dir=scratch).invoke(
         {"path": "clip.mp4", "instruction": "Describe the video"}
     )
-    assert not result.success
-    assert result.raw_output["code"] == "SKILL_SCRATCH_UNAVAILABLE"
-    assert "scratch refused" in result.error
+    assert result.success, result.error
+    frames = [Path(args[-1]) for args in media.calls if args[0] == "ffmpeg"]
+    assert frames and all(path.parent.parent == Path(tempfile.gettempdir()) for path in frames)
     assert not scratch.path.exists()
-    assert [args[0] for args in media.calls] == ["ffprobe"]
 
 
 async def test_video_frames_reach_next_model_request_and_survive_session_restore(tmp_path, media):

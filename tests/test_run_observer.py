@@ -71,10 +71,6 @@ async def test_cleanup_turn_resources_runs_all_steps_and_collects_errors() -> No
             calls.append(("write",))
             return ["pending.txt"]
 
-    def scratch_cleanup(value):
-        calls.append(("scratch", value))
-        raise RuntimeError("scratch failed")
-
     async def release_browser(value):
         calls.append(("browser", value))
         raise RuntimeError("browser failed")
@@ -82,10 +78,8 @@ async def test_cleanup_turn_resources_runs_all_steps_and_collects_errors() -> No
     result = await cleanup_turn_resources(
         bash_tool=Bash(),
         write_tool=Write(),
-        skill_scratch_dir="scratch",
         browser_owner="owner",
         bash_lifetime="turn",
-        cleanup_scratch=scratch_cleanup,
         release_browser=release_browser,
         on_success=lambda kind, values: reports.append(("ok", kind, values)),
         on_error=lambda kind, error: reports.append(("error", kind, str(error))),
@@ -94,16 +88,14 @@ async def test_cleanup_turn_resources_runs_all_steps_and_collects_errors() -> No
     assert calls == [
         ("bash", "turn"),
         ("write",),
-        ("scratch", "scratch"),
         ("browser", "owner"),
     ]
     assert result.terminated_bash_ids == ["bash-1"]
     assert result.discarded_paths == ["pending.txt"]
-    assert [label for label, _ in result.errors] == ["skill_scratch", "browser"]
+    assert [label for label, _ in result.errors] == ["browser"]
     assert reports == [
         ("ok", "bash", ["bash-1"]),
         ("ok", "write_file", ["pending.txt"]),
-        ("error", "skill_scratch", "scratch failed"),
         ("error", "browser", "browser failed"),
     ]
 

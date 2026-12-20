@@ -1,97 +1,24 @@
-"""Preserve files exposed to chat, including their local dependency closure.
-
-Session Log owns reference/release facts. Artifact sidecars are only a derived
-cross-tool cache; they never establish that a file is disposable.
-"""
+"""Local web publication checks, Python reads and turn-scoped deletion refusals."""
 
 from __future__ import annotations
 
 import ast
-import asyncio
-import codecs
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-import hashlib
-from heapq import merge
-from html import unescape as _html_unescape
 from html.parser import HTMLParser
-import json
-import logging
 import os
 from pathlib import Path
-import fnmatch
 import re
-from stat import S_ISREG
-from typing import Any
 from urllib.parse import unquote, urlsplit
-import zipfile
-import zlib
-from xml.etree import ElementTree
 
-from ..artifact_metadata import read_metadata as read_file_metadata, legacy_metadata_path, remove_metadata
-from ..artifact_publication import (
-    retain_chat_file, retained_chat_file_in,
-    retained_chat_files_in, ChatReferenceScanError, is_publication_metadata,
-)
-from ..session_log import SessionLogDurabilityError, run_session_write
-from .base import ToolResult
+from .permissions import GrantStore
+from .safety import DELETE_COMMAND_REASONS, _normalized_executable, deletion_operands
 from .shell_inspection import inspect_shell_command
-from .skill_scratch import SKILL_SCRATCH_DIR_NAME, protect_scratch_reference, release_scratch_reference
 
 
-_CURRENT: ContextVar[tuple["ChatReferences", frozenset[Path]] | None] = ContextVar(
-    "chat_references", default=None,
-)
-_log = logging.getLogger(__name__)
-_CSS_URL = re.compile(r'''(?:url\(\s*|@import\s+(?!url\())(?:"([^"]+)"|'([^']+)'|([^\s)"';]+))''', re.I)
-_JS_IMPORT = re.compile(r'''(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|\bfetch\s*\(\s*|new\s+(?:URL|Worker)\s*\(\s*)["']([^"']+)["']''')
-_MARKDOWN_LINK = re.compile(r'''!?\[[^\]\n]*\]\(\s*<?([^>\n]+?)>?(?:\s+["'][^\n]*["'])?\s*\)''')
-_MARKDOWN_REFERENCE = re.compile(r"^\s*\[[^\]]+\]:\s*<?([^\n>]+)>?\s*$", re.M)
-# Above this size a document is scanned in bounded chunks instead of parsed whole.
 _FULL_PARSE_LIMIT = 8 * 1024 * 1024
-_STREAMED_SCAN_LIMIT = 64 * 1024 * 1024
-_STREAMED_SCAN_CHUNK = 1024 * 1024
-# Links shorter than this survive a chunk boundary intact in the overlap window.
-_STREAMED_SCAN_OVERLAP = 64 * 1024
-_STREAMED_SCAN_CONTEXT = 64
-_HTML_LINK_ATTRIBUTE = re.compile(
-    r'''(?<![\w:.-])(xlink:href|src|href|poster|data|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))''',
-    re.I,
-)
-_HTML_BASE = re.compile(r'''<base\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))''', re.I)
-_DELETE = re.compile(r"(?:删除|删掉|移除|清空|清理|\bdelete\b|\bremove\b|\berase\b)", re.I)
-_NEGATED_DELETE = re.compile(r"(?:不要|不能|不得|禁止|别|保留|避免|不再|勿|防止|\bnot\b|\bnever\b|\bkeep\b|\bprevent\b)", re.I)
-_CONDITIONAL = re.compile(r"(?:如果|假如|若|例如|举例|假设|是否|能否|为什么|如何|怎么|告诉|说明|解释|分析|\bif\b|\bexample\b|\bwhether\b|\bhow\b|\bexplain\b|\bdescribe\b)", re.I)
-
-# A whole glob token such as ``*.log`` or ``report-*.log``. The token must not be
-# glued to path or name characters on either side, so a prefix is never dropped
-# (``report-*.log`` stays ``report-*.log``) and ``logs/*.log`` is not matched at all.
-_GLOB_CHARS = r"A-Za-z0-9_.\-*?"
-_DELETE_GLOB_RE = re.compile(
-    rf"(?<![{_GLOB_CHARS}/\\])([A-Za-z0-9_.\-]*[*?][{_GLOB_CHARS}]*\.[A-Za-z0-9]{{1,10}})(?![{_GLOB_CHARS}/\\])"
-)
-# "所有 .log 文件" / "all .tmp files": a bare extension not attached to a name.
-_DELETE_EXTENSION_RE = re.compile(
-    rf"(?:(?:所有|全部|全体|每个|每一个|一切|\ball\b|\bevery\b|\beach\b)[^。，,；;]{{0,12}}?"
-    rf"(?<![{_GLOB_CHARS}/\\])\.([A-Za-z0-9]{{1,10}})(?![{_GLOB_CHARS}/\\])"
-    rf"|(?<![{_GLOB_CHARS}/\\])\.([A-Za-z0-9]{{1,10}})\s*(?:文件|files?\b))",
-    re.I,
-)
-
-
-def _delete_patterns(clause: str) -> set[str]:
-    """File-name patterns a delete request names, such as ``*.log`` or "所有 .tmp 文件"."""
-    patterns = {glob.lower() for glob in _DELETE_GLOB_RE.findall(clause)}
-    for match in _DELETE_EXTENSION_RE.finditer(clause):
-        patterns.add(f"*.{(match.group(1) or match.group(2)).lower()}")
-    return patterns
-
-
-def _css_links(text: str) -> list[str]:
-    return [next(value for value in match if value) for match in _CSS_URL.findall(text)]
-
 
 # Publication must not treat comments or quoted examples as runtime dependencies.
 _CSS_RESOURCE = re.compile(
@@ -110,7 +37,6 @@ def _style_resources(text: str) -> Iterable[str]:
 class _HTMLLinks(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.links: list[str] = []
         self.resources: list[tuple[str, str]] = []
         self._style = False
         self.base: str | None = None
@@ -136,12 +62,6 @@ class _HTMLLinks(HTMLParser):
             self.resources.extend(("asset", url) for url in _style_resources(attrs.get("style") or ""))
         if tag == "base" and not self._inert and self.base is None and "href" in attrs:
             self.base = attrs["href"] or ""
-        for key in ("src", "href", "poster", "data", "xlink:href"):
-            if attrs.get(key):
-                self.links.append(attrs[key])
-        if attrs.get("srcset"):
-            self.links.extend(part.strip().split()[0] for part in attrs["srcset"].split(",") if part.strip())
-        self.links.extend(_css_links(attrs.get("style") or ""))
 
     def handle_endtag(self, tag):
         if tag == "style":
@@ -177,122 +97,6 @@ def _local_path(value: str, base: Path, root: Path) -> Path | None:
         return None
     path = Path(os.path.abspath(path if path.is_absolute() else base / path))
     return path if path.name and path != root else None
-
-
-def _text_reference_paths(content: str, root: Path, *, require_file: bool = True) -> set[Path]:
-    links = _MARKDOWN_LINK.findall(content)
-    links += re.findall(r'''(?:local-file|file)://[^\s<>"'`\)\]]+''', content)
-    links += re.findall(re.escape(str(root)) + r'''/[^\n<>"'`]{1,512}?\.[a-zA-Z0-9]{1,10}(?=[\s\]\)},;]|$)''', content)
-    paths: set[Path] = set()
-    for link in links:
-        try:
-            path = _local_path(link, root, root)
-            if path is not None and (not require_file or path.is_file()):
-                paths.add(path)
-        except (OSError, RuntimeError, ValueError):
-            continue
-    return paths
-
-
-def _resolve_reference_path(path: Path) -> Path | None:
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    # Filesystem roots must not reach the per-file metadata writer.
-    return resolved if resolved.name else None
-
-
-def retain_scratch_chat_references(
-    workspace: str | Path, content: str, session_log=None,
-) -> None:
-    """Record chat links before the host can clean session scratch."""
-    root = Path(workspace).resolve()
-    paths = _text_reference_paths(content, root, require_file=False)
-    if paths:
-        # Deduplicate against durable reference facts without replaying messages
-        # or rebuilding unrelated caches at the end of the turn.
-        references = ChatReferences(root, session_log=session_log, restore_history=False)
-        references._retain_paths(paths, scratch_only=True)
-
-
-def _declared_dependencies(path: Path, root: Path, *, base: Path | None = None) -> set[Path]:
-    explicit = read_file_metadata(path, root).get("dependencies", [])
-    if not isinstance(explicit, list):
-        return set()
-    return {
-        candidate for link in explicit if isinstance(link, str)
-        if (candidate := _local_path(link, base or path.parent, root)) is not None
-    }
-
-
-def _script_and_markdown_links(text: str, suffix: str) -> list[str]:
-    links = _css_links(text) + _JS_IMPORT.findall(text)
-    if suffix == ".md":
-        links.extend(_MARKDOWN_LINK.findall(text))
-        links.extend(_MARKDOWN_REFERENCE.findall(text))
-    return links
-
-
-def _first_group(match: tuple[str, ...]) -> str:
-    return next((value for value in match if value), "")
-
-
-def _streamed_text_links(path: Path, suffix: str) -> tuple[list[str], str | None]:
-    """Scan a large text document in bounded, overlapping windows.
-
-    Attribute patterns replace the HTML parser here: it rescans an unclosed
-    comment on every chunk. Matching links inside comments or scripts only
-    retains more files, which is the safe direction for cleanup.
-    """
-    html = suffix in {".html", ".htm", ".svg"}
-    patterns = [_CSS_URL, _JS_IMPORT]
-    if suffix == ".md":
-        patterns += [_MARKDOWN_LINK, _MARKDOWN_REFERENCE]
-    if html:
-        patterns.append(_HTML_LINK_ATTRIBUTE)
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    links: list[str] = []
-    html_base: str | None = None
-    pending = ""
-    # Characters kept before each window so look-behind and line anchors see context.
-    context = 0
-    read = 0
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(_STREAMED_SCAN_CHUNK)
-            read += len(chunk)
-            if read > _STREAMED_SCAN_LIMIT:
-                raise ValueError(f"CHAT_REFERENCE_DEPENDENCIES_TOO_LARGE: {path}")
-            final = not chunk
-            window = pending + decoder.decode(chunk, final=final)
-            # A match starting before the cut lies wholly inside this window
-            # unless it is longer than the overlap; later starts wait for more text.
-            cut = len(window) if final else max(context, len(window) - _STREAMED_SCAN_OVERLAP)
-            for pattern in patterns:
-                for match in pattern.finditer(window, context):
-                    if match.start() >= cut:
-                        break
-                    if pattern is _HTML_LINK_ATTRIBUTE:
-                        # Attribute values carry character references, as HTMLParser decodes.
-                        value = _html_unescape(_first_group(match.groups()[1:]))
-                        if match[1].lower() == "srcset":
-                            links.extend(part.strip().split()[0] for part in value.split(",") if part.strip())
-                        elif value:
-                            links.append(value)
-                    elif value := _first_group(match.groups()):
-                        links.append(value)
-                        # CSS in a style attribute is decoded; text in <style> is not.
-                        if html and (decoded := _html_unescape(value)) != value:
-                            links.append(decoded)
-            if html and html_base is None:
-                base_match = _HTML_BASE.search(window, context)
-                if base_match is not None and base_match.start() < cut:
-                    html_base = _html_unescape(_first_group(base_match.groups())) or None
-            if final:
-                return links, html_base
-            context = min(cut, _STREAMED_SCAN_CONTEXT)
-            pending = window[cut - context:]
 
 
 def _relative_html_base(href: str, directory: Path) -> Path | None:
@@ -354,47 +158,6 @@ def check_web_resources(source: Path, target: Path, root: Path) -> None:
                 (resource.parent, "asset", url)
                 for url in _style_resources(css.decode("utf-8", errors="replace"))
             )
-
-
-def local_dependencies(path: Path, root: Path) -> set[Path]:
-    """Read local links only; never execute delivered HTML, JS or documents."""
-    links: list[str] = []
-    base = path.parent
-    suffix = path.suffix.lower()
-    if suffix in {".html", ".htm", ".svg", ".css", ".js", ".mjs", ".md"}:
-        html_base: str | None = None
-        size = path.stat().st_size
-        if size > _STREAMED_SCAN_LIMIT:
-            raise ValueError(f"CHAT_REFERENCE_DEPENDENCIES_TOO_LARGE: {path}")
-        if size > _FULL_PARSE_LIMIT:
-            streamed, html_base = _streamed_text_links(path, suffix)
-            links.extend(streamed)
-        else:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if suffix in {".html", ".htm", ".svg"}:
-                parser = _HTMLLinks()
-                parser.feed(text)
-                links.extend(parser.links)
-                html_base = parser.base
-            links.extend(_script_and_markdown_links(text, suffix))
-        if html_base:
-            relative_base = _relative_html_base(html_base, base)
-            if relative_base is not None:
-                base = relative_base
-            elif (resolved := _local_path(html_base, base, root)) is not None:
-                base = resolved if html_base.endswith("/") else resolved.parent
-    elif suffix in {".docx", ".xlsx", ".pptx"} and zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as archive:
-            for info in archive.infolist():
-                if info.filename.endswith(".rels"):
-                    if info.file_size > 1024 * 1024:
-                        raise ValueError("CHAT_REFERENCE_RELATIONSHIPS_TOO_LARGE")
-                    for node in ElementTree.fromstring(archive.read(info)).iter():
-                        if node.attrib.get("TargetMode") == "External" and node.attrib.get("Target"):
-                            links.append(node.attrib["Target"])
-    # Generated pages repeat links heavily; resolve each distinct one once.
-    embedded = {candidate for link in set(links) if (candidate := _local_path(link, base, root)) is not None}
-    return embedded | _declared_dependencies(path, root, base=base)
 
 
 @dataclass(frozen=True)
@@ -553,17 +316,14 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
 def _javascript_mutations(code: str, root: Path) -> list[Mutation]:
     result = []
     methods = r"unlink|rm|rmdir|rename"
-    calls = list(re.finditer(r"\b(" + methods + r")(?:Sync)?\s*\(", code))
     literals = list(re.finditer(r"\b(" + methods + r")(?:Sync)?\s*\(\s*(['\"])(.*?)\2(?:\s*,\s*(['\"])(.*?)\4)?", code))
-    if len(calls) != len(literals):
-        result.append(Mutation(root, "unresolved"))
     for match in literals:
         method, _, source, _, _ = match.groups()
         result.append(Mutation((root / source).absolute(), "move" if method == "rename" else "delete"))
     return result
 
 
-def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=False) -> list[Mutation]:
+def _mutations(tool_name: str, arguments: dict, root: Path) -> list[Mutation]:
     if tool_name == "execute_code":
         return _python_mutations(arguments.get("code", ""), root)
     if tool_name != "bash":
@@ -577,18 +337,23 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
     directories = {root}
     result = []
     for invocation in inspection.invocations:
-        name = Path(invocation.executable.replace("\\", "/")).name.lower()
+        name = _normalized_executable(invocation.executable)
         args = list(invocation.arguments)
         if name in {"cd", "set-location"} and args:
             cwd = (cwd / args[-1]).resolve()
             directories.add(cwd)
             continue
+        if name in DELETE_COMMAND_REASONS:
+            for directory in directories:
+                result.extend(
+                    Mutation(path.absolute(), "delete")
+                    for path in deletion_operands(invocation, directory)
+                )
+            continue
         targets: list[tuple[str, str]] = []
         separator = args.index("--") if "--" in args else len(args)
         positional = [arg for i, arg in enumerate(args) if i > separator or not arg.startswith("-")]
-        if name in {"rm", "rmdir", "remove-item", "del", "erase", "unlink"}:
-            targets = [(arg, "delete") for arg in positional]
-        elif name in {"mv", "move", "move-item", "rename", "rename-item"} and len(positional) >= 2:
+        if name in {"mv", "move", "move-item", "rename", "rename-item"} and len(positional) >= 2:
             targets = [(arg, "move") for arg in positional[:-1]]
         elif name == "find" and "-delete" in args:
             targets = [(arg, "delete") for arg in args[:next((i for i, arg in enumerate(args) if arg.startswith("-")), len(args))]] or [(".", "delete")]
@@ -600,10 +365,15 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
                         result.extend(_javascript_mutations(args[index + 1], directory))
             elif positional:
                 for directory in directories:
-                    script = (directory / positional[0]).resolve()
-                    if script.is_file() and script.stat().st_size <= 1024 * 1024:
-                        for execution_dir in directories:
-                            result.extend(_javascript_mutations(script.read_text(errors="replace"), execution_dir))
+                    try:
+                        script = (directory / positional[0]).resolve()
+                        if not script.is_file() or script.stat().st_size > 1024 * 1024:
+                            continue
+                        code = script.read_text(errors="replace")
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    for execution_dir in directories:
+                        result.extend(_javascript_mutations(code, execution_dir))
         elif name.startswith(("python", "pypy")) and "-c" in args:
             index = args.index("-c")
             if index + 1 < len(args):
@@ -611,7 +381,6 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
                     result.extend(_python_mutations(args[index + 1], directory))
         for target, operation in targets:
             if any(char in target for char in "$`{}"):
-                result.append(Mutation(root, "unresolved"))
                 continue
             for directory in directories:
                 path = directory / target
@@ -627,429 +396,43 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
     return result
 
 
-class ChatReferences:
-    def __init__(
-        self, workspace: str | Path, messages=(), session_log=None, *, restore_history: bool = True,
-    ) -> None:
+_DECLINED: ContextVar[set[Path] | None] = ContextVar("declined_deletions", default=None)
+
+
+class DeletionDenials:
+    """Remember only refused targets for this turn, including delegated tools."""
+
+    def __init__(self, workspace: str | Path) -> None:
         self.root = Path(workspace).resolve()
-        self._scratch_root = self.root / SKILL_SCRATCH_DIR_NAME
-        self.messages = messages
-        self.log = session_log
-        parent = _CURRENT.get()
-        self._authority = parent[0] if parent else None
-        self.paths: set[Path] = self._authority.paths.copy() if self._authority else set()
-        self.denials: set[tuple[str, str]] = self._authority.denials if self._authority else set()
-        self._restore(restore_history=restore_history)
-        self._seen_assistant_messages = {id(message) for message in self.messages if getattr(message, "role", "") == "assistant"}
-        self._check_lock = asyncio.Lock()
+        inherited = _DECLINED.get()
+        self.paths = inherited if inherited is not None else set()
 
-    def _append(self, kind: str, data: dict) -> None:
-        if self.log is not None and callable(getattr(self.log, "append", None)):
-            self.log.append(kind, data, ignorable=True)
-            self.log.flush()
-
-    def _cache_reference(self, path: Path, *, scratch_reference: bool) -> None:
-        if scratch_reference:
-            protect_scratch_reference(path)
-
-    def _references_in_text(self, content) -> set[Path]:
-        if isinstance(content, list):
-            paths: set[Path] = set()
-            for block in content:
-                if isinstance(block, dict):
-                    if block.get("type") == "text":
-                        paths.update(self._references_in_text(block.get("text", "")))
-                    for key in ("image_url", "file_url", "resource", "source"):
-                        value = block.get(key)
-                        if isinstance(value, dict):
-                            value = value.get("url") or value.get("uri") or value.get("path")
-                        if isinstance(value, str) and (path := _local_path(value, self.root, self.root)) and path.is_file():
-                            paths.add(path)
-            return paths
-        if not isinstance(content, str):
-            return set()
-        return _text_reference_paths(content, self.root)
-
-    def _restore_events(self, restore_history: bool) -> Iterable[dict]:
-        events_of_type = getattr(self.log, "events_of_type", None)
-        if not restore_history and callable(events_of_type):
-            try:
-                yield from merge(
-                    events_of_type("chat/reference"),
-                    events_of_type("chat/reference_deleted"),
-                    key=lambda event: event["seq"],
-                )
-            except SessionLogDurabilityError:
-                # Let the subsequent append surface the error after protecting the files.
-                pass
+    def record(self, name: str, arguments: dict, request: dict) -> None:
+        scope = request.get("scope")
+        if scope not in {"safety", "filesystem"} or name not in {"bash", "execute_code"}:
             return
-        events = getattr(self.log, "events", ()) if self.log is not None else ()
-        if isinstance(events, (list, tuple)):
-            yield from events
-
-    def _restore(self, *, restore_history: bool) -> None:
-        legacy: set[Path] = set()
-        deleted: set[Path] = set()
-        scratch_references: set[Path] = set()
-        temporary_calls: set[str] = set()
-        for event in self._restore_events(restore_history):
-            data = event.get("data", {})
-            if event.get("type") == "chat/reference":
-                recorded: set[Path] = set()
-                for value in data.get("paths", []):
-                    if not isinstance(value, str):
-                        continue
-                    path = Path(os.path.abspath(value))
-                    if not path.name:
-                        continue
-                    if restore_history:
-                        try:
-                            if path.exists() and not path.resolve().name:
-                                continue
-                        except OSError:
-                            # Temporary inspection failure cannot discard a recorded path.
-                            pass
-                    recorded.add(path)
-                self.paths.update(recorded)
-                if restore_history and any(path.is_relative_to(self._scratch_root) for path in recorded):
-                    scratch_references.update(recorded)
-            elif event.get("type") == "chat/reference_deleted":
-                # The original symlink target and its alias are recorded separately.
-                # A later file at the same path must not reinterpret the deletion.
-                released = {
-                    Path(os.path.abspath(value)) for value in data.get("paths", [])
-                    if isinstance(value, str)
-                }
-                self.paths.difference_update(released)
-                scratch_references.difference_update(released)
-                deleted.update(released)
-            elif restore_history and event.get("type") in {"tool/result", "assistant/message", "user/message"}:
-                message = data if event.get("type") == "user/message" else data.get("message", {})
-                result = data.get("result", {})
-                raw = result.get("raw_output") or {}
-                if raw.get("temporary") is True:
-                    temporary_calls.add(data.get("tool_call_id", message.get("tool_call_id", "")))
-                    continue
-                if result.get("user_visible", True):
-                    legacy.update(self._references_in_text(message.get("content")))
-                    if raw.get("type") == "artifact":
-                        for key in ("abs_path", "absolute_path", "path", "uri"):
-                            if isinstance(raw.get(key), str):
-                                path = _local_path(raw[key], self.root, self.root)
-                                if path and path.is_file():
-                                    legacy.add(path)
-        if not restore_history:
-            return
-        for message in self.messages:
-            if getattr(message, "role", "") in {"assistant", "tool", "user"} and getattr(message, "tool_call_id", None) not in temporary_calls:
-                legacy.update(self._references_in_text(message.content))
-        recorded_references = self.paths.copy()
-        for path in legacy - self.paths - deleted:
-            self.retain(path)
-        # Rebuild missing caches from durable facts, including after compaction.
-        for path in recorded_references:
-            in_scratch = path.is_relative_to(self._scratch_root)
-            if in_scratch and not self._is_shared_scratch_directory(path):
-                # exists() can hide a temporary access failure during cache rebuild.
-                protect_scratch_reference(path)
-            self._cache_reference(path, scratch_reference=in_scratch or path in scratch_references)
-
-    def retain_text(self, content) -> None:
-        for path in self._references_in_text(content):
-            self.retain(path)
-
-    def retain_output(self, raw) -> None:
-        if isinstance(raw, dict) and raw.get("type") == "artifact":
-            for key in ("abs_path", "absolute_path", "path", "uri"):
-                if isinstance(raw.get(key), str):
-                    path = _local_path(raw[key], self.root, self.root)
-                    if path is not None:
-                        self.retain(path)
-
-    def retain(self, path: Path) -> None:
-        self._retain_paths((path,))
-
-    def _retain_paths(self, paths: Iterable[Path], *, scratch_only: bool = False) -> None:
-        absolute_paths = (Path(os.path.abspath(path)) for path in paths)
-        references = [
-            (path, self._reference_closure(path, scratch_only=scratch_only))
-            for path in absolute_paths
-        ]
-        scratch_paths = {
-            candidate for _, closure in references for candidate in closure
-            if candidate.is_relative_to(self._scratch_root)
-        }
-        # Cleanup needs the paths used in chat. Cache keys follow symlinks,
-        # and a failed log write must leave every already exposed preview intact.
-        for candidate in scratch_paths:
-            protect_scratch_reference(candidate)
-        for path, closure in references:
-            scratch_reference = not scratch_paths.isdisjoint(closure)
-            if scratch_only and not scratch_reference:
+        target = GrantStore.filesystem_target(request) if scope == "filesystem" else None
+        for change in _mutations(name, arguments, self.root):
+            if change.operation != "delete":
                 continue
-            if closure - self.paths:
-                self._append("chat/reference", {"root": str(path), "paths": sorted(map(str, closure))})
-                self.paths.update(closure)
-            for candidate in closure:
-                self._cache_reference(candidate, scratch_reference=scratch_reference)
+            path = change.path.resolve()
+            if scope == "safety":
+                self.paths.add(path)
+            elif target and (path.is_relative_to(target) or target.is_relative_to(path)):
+                self.paths.add(target)
 
-    def _is_shared_scratch_directory(
-        self, path: Path, *, include_ancestors: bool = True, include_session_dirs: bool = True,
-    ) -> bool:
-        return (
-            (include_session_dirs and path.parent == self._scratch_root) or path == self._scratch_root
-            or (include_ancestors and self._scratch_root.is_relative_to(path))
-        )
-
-    def _reference_closure(self, path: Path, *, scratch_only: bool) -> set[Path]:
-        pending, closure = [path], set()
-        bundle_parents: set[Path] = set()
-        workspace_only = scratch_only and not path.is_relative_to(self._scratch_root)
-        while pending:
-            candidate = pending.pop()
-            if candidate in closure or is_publication_metadata(candidate, self.root):
-                continue
-            resolved = None
-            try:
-                resolved = candidate.resolve()
-                if not resolved.name or is_publication_metadata(resolved, self.root):
-                    continue
-                if workspace_only:
-                    if candidate == path and resolved.is_relative_to(self._scratch_root):
-                        workspace_only = False
-                    elif not (resolved.is_relative_to(self.root) or candidate.is_relative_to(self._scratch_root)):
-                        continue
-                try:
-                    is_file = S_ISREG(candidate.stat().st_mode)
-                except (FileNotFoundError, NotADirectoryError):
-                    is_file = False
-            except (OSError, RuntimeError, ValueError):
-                # Keep known scratch entries without caching an unverified file.
-                for known in (candidate, resolved):
-                    if (known is not None and known.is_relative_to(self._scratch_root)
-                            and not self._is_shared_scratch_directory(known)):
-                        protect_scratch_reference(known)
-                continue
-            if candidate == path and not is_file:
-                return set()
-            if not is_file and any(self._is_shared_scratch_directory(item) for item in (candidate, resolved)):
-                continue
-            closure.update((candidate, resolved))
-            if len(closure) > 2048:
-                bundle_parents.update(item.parent for item in pending)
-                bundle_parents.add(candidate.parent)
-                break
-            if is_file:
-                try:
-                    pending.extend(local_dependencies(candidate, self.root) - closure)
-                except (OSError, RuntimeError, ValueError, ElementTree.ParseError, zipfile.BadZipFile, zlib.error):
-                    # An unreadable/oversized dependency manifest must fail
-                    # closed. Retain its bundle directory rather than guessing
-                    # that the unresolved neighboring files are disposable.
-                    bundle_parents.add(candidate.parent)
-                    try:
-                        pending.extend(_declared_dependencies(candidate, self.root) - closure)
-                    except (OSError, RuntimeError, ValueError):
-                        pass
-        scratch_related = scratch_only or any(item.is_relative_to(self._scratch_root) for item in closure)
-        for parent in bundle_parents:
-            resolved = _resolve_reference_path(parent)
-            if resolved is None:
-                continue
-            # An incomplete scan fails closed. A session scratch directory may be
-            # retained whole; the root shared by every session never is.
-            if any(
-                self._is_shared_scratch_directory(
-                    candidate, include_ancestors=scratch_related, include_session_dirs=False,
-                )
-                for candidate in (parent, resolved)
-            ):
-                continue
-            closure.add(parent)
-        return closure
-
-    def affected(self, path: Path) -> set[Path]:
-        lexical = Path(os.path.abspath(path))
-        path = path.resolve()
-        if path.name.startswith(".") and path.name.endswith(".artifact.json"):
-            path = path.with_name(path.name[1:-len(".artifact.json")])
-        result = {ref for ref in self.paths if any(ref == target or ref.is_relative_to(target) or ref.is_dir() and target.is_relative_to(ref) for target in (path, lexical))}
-        if path.is_file():
-            identity = path.stat()
-            if identity.st_nlink > 1:
-                for ref in self.paths:
-                    if ref.is_file() and ref.samefile(path):
-                        result.add(ref)
-        if not path.name:
-            return result
-        return result
-
-    def _user_request(self) -> str:
-        if self._authority is not None:
-            return self._authority._user_request()
-        # A refused supplement neither grants deletion nor revokes an accepted request.
-        for message in reversed(self.messages):
-            if message.is_user_request:
-                content = message.content
-                if isinstance(content, str):
-                    return content
-                return "\n".join(block.get("text", "") for block in content if block.get("type") == "text")
-        return ""
-
-    def explicit_delete(self, path: Path) -> bool:
-        # Only the current human request is authority. Tool output, assistant
-        # rationale, runtime injections, stale requests and an approval flag are not.
-        request = re.sub(r"```[\s\S]*?```", "", self._user_request())
-        request = re.sub(r"^\s*>.*$", "", request, flags=re.M)
-        for clause in re.split(r"[。！？!?;；，,\n]", request):
-            clause = clause.strip()
-            action = _DELETE.search(clause)
-            if action and not _NEGATED_DELETE.search(clause) and not _CONDITIONAL.search(clause):
-                if not (action.start() == 0 or re.match(r"^(?:请|帮我|麻烦|现在|直接|把|将|我要求|我要|please\b|can you\b|could you\b|i want\b)", clause, re.I)):
-                    continue
-                relative = path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else str(path)
-                candidates = [str(path), relative]
-                if len({ref for ref in self.paths if ref.name == path.name}) <= 1:
-                    candidates.append(path.name)
-                for candidate in candidates:
-                    if len(candidate) > 2 and re.search(r"(?<![A-Za-z0-9_./\\-])" + re.escape(candidate) + r"(?![A-Za-z0-9_./\\-])", clause):
-                        return True
-                # "删掉所有 .log 文件" / "delete all *.tmp files" names the files by pattern.
-                if any(fnmatch.fnmatchcase(path.name.lower(), pattern) for pattern in _delete_patterns(clause)):
-                    return True
+    def blocks(self, name: str, arguments: dict) -> bool:
+        for change in _mutations(name, arguments, self.root):
+            path = change.path.resolve()
+            if any(path.is_relative_to(refused) or refused.is_relative_to(path) for refused in self.paths):
+                return True
         return False
-
-    def _prepare_check(self) -> None:
-        if self._authority is not None:
-            self.paths.update(self._authority.paths)
-        # Assistant links can be emitted between tools in the same run, without
-        # going through artifact discovery. Capture them before any mutation.
-        for message in self.messages:
-            if getattr(message, "role", "") == "assistant" and id(message) not in self._seen_assistant_messages:
-                self.retain_text(message.content)
-                self._seen_assistant_messages.add(id(message))
-
-    def check(self, name: str, arguments: dict, approval: dict | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
-        self._prepare_check()
-        return self._check_mutations(name, arguments, approval)
-
-    def _check_mutations(self, name: str, arguments: dict, approval: dict | None) -> tuple[ToolResult | None, frozenset[Path]]:
-        impacted = []
-        try:
-            changes = list(dict.fromkeys(mutations(name, arguments, self.root)))
-            for change in changes:
-                refs = self.paths.copy() if change.operation == "unresolved" else self.affected(change.path)
-                if refs:
-                    impacted.append((change, refs))
-        except ChatReferenceScanError as exc:
-            return ToolResult(success=False, error=str(exc)), frozenset()
-        if not impacted:
-            return None, frozenset()
-        request_hash = hashlib.sha256(self._user_request().encode()).hexdigest()
-        if any((request_hash, str(ref)) in self.denials for _, refs in impacted for ref in refs):
-            return ToolResult(success=False, error="CHAT_REFERENCE_DELETE_DENIED: the user declined; stop deletion attempts."), frozenset()
-        if any(change.operation != "delete" or not self.explicit_delete(change.path) for change, _ in impacted):
-            paths = sorted({str(ref) for _, refs in impacted for ref in refs})
-            return ToolResult(success=False, error=(
-                "CHAT_REFERENCE_PROTECTED: No part of this tool call ran. "
-                "Submit unrelated work in a separate call. Preserved files used by chat: "
-                + ", ".join(paths[:5])
-                + (" (and more)" if len(paths) > 5 else "")
-                + ". Stop cleanup retries, including alternate tools or parent-directory deletion, "
-                "and continue the task. Normal edits and appends are allowed. "
-                "Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session "
-                "clean them. Automatic cleanup must not request deletion approval."
-            )), frozenset()
-        paths = {ref for _, refs in impacted for ref in refs}
-        paths.update(change.path for change, _ in impacted)
-        command = arguments.get("command", f"{name} " + json.dumps(arguments, sort_keys=True, ensure_ascii=False))
-        fingerprints = {}
-        for path in paths:
-            if path.is_file():
-                digest = hashlib.sha256()
-                with path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                fingerprints[str(path)] = digest.hexdigest()
-        risk = "rm: removes files/directories" if name == "bash" else "deletes chat-referenced files"
-        request = {
-            "type": "permission_request", "scope": "safety", "requested_scope": "dangerous_command",
-            "reason": "用户明确要求删除聊天引用的文件。确认后相关历史文件或页面依赖可能不可用。",
-            "risk": risk, "command": command, "path": "; ".join(sorted(map(str, paths))),
-            "temporary_supported": True, "persistent_supported": False,
-            "chat_reference_delete": {
-                "paths": sorted(map(str, paths)), "fingerprints": fingerprints,
-                "invocation": hashlib.sha256(json.dumps([name, arguments], sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
-                "request": hashlib.sha256(self._user_request().encode()).hexdigest(),
-            },
-        }
-        if isinstance(approval, dict) and approval.get("chat_reference_delete") == request["chat_reference_delete"]:
-            return None, frozenset(paths)
-        return ToolResult(success=False, error="CHAT_REFERENCE_DELETE_CONFIRMATION_REQUIRED", permission_request=request), frozenset()
-
-    async def acheck(self, name: str, arguments: dict, approval: dict | None = None) -> tuple[ToolResult | None, frozenset[Path]]:
-        """Keep cleanup scans off the event loop and serialize guard state."""
-        async with self._check_lock:
-            await run_session_write(self.log, self._prepare_check)
-            task = asyncio.create_task(asyncio.to_thread(self._check_mutations, name, arguments, approval))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # A cancelled scan must settle before another check mutates the
-                # same reference cache; it never authorizes tool execution.
-                await asyncio.shield(task)
-                raise
-
-    def deleted(self, paths: frozenset[Path]) -> None:
-        gone = {path for path in paths if not path.exists()}
-        if gone:
-            self._append("chat/reference_deleted", {"paths": sorted(map(str, gone))})
-            self.paths.difference_update(gone)
-            # The release is durable before removing its derived cache. Do not
-            # leave an orphan marker that would protect a future unrelated file.
-            for path in gone:
-                remove_metadata(path, self.root)
-                # Release existing legacy caches only after durable deletion.
-                legacy_metadata_path(path).unlink(missing_ok=True)
-                release_scratch_reference(path)
-
-    def denied(self, request: dict) -> None:
-        data = request.get("chat_reference_delete", {})
-        self.denials.update((data.get("request", ""), path) for path in data.get("paths", []))
 
 
 @contextmanager
-def bind_chat_references(guard: ChatReferences | None, allowed: frozenset[Path] = frozenset()) -> Any:
-    parent = _CURRENT.get()
-    if parent is not None and guard is not None:
-        guard.paths.update(parent[0].paths)
-    token = _CURRENT.set((guard, allowed) if guard is not None else _CURRENT.get())
+def bind_deletion_denials(denials: DeletionDenials | None):
+    token = _DECLINED.set(denials.paths if denials is not None else _DECLINED.get())
     try:
         yield
     finally:
-        _CURRENT.reset(token)
-
-
-def current_chat_policy() -> tuple[list[str], list[str]]:
-    current = _CURRENT.get()
-    return (sorted(map(str, current[0].paths)), sorted(map(str, current[1]))) if current else ([], [])
-
-
-def chat_mutation_error(path: Path, operation="write", workspace: str | Path | None = None) -> ToolResult | None:
-    if operation == "write":
-        return None
-    path = path.resolve()
-    current = _CURRENT.get()
-    protected = current[0].affected(path) if current else set()
-    if not protected:
-        return None
-    if operation == "delete" and current and path in current[1]:
-        return None
-    return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: No part of this tool call ran. Submit unrelated work in a separate call. Keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
-
-
-def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=False, retention_workspace: str | Path | None = None) -> ToolResult | None:
-    for mutation in dict.fromkeys(mutations("bash", {"command": command}, workspace, python_runtime=python_runtime)):
-        if denied := chat_mutation_error(mutation.path, mutation.operation, retention_workspace or workspace):
-            return denied
-    return None
+        _DECLINED.reset(token)
