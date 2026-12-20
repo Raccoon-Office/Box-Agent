@@ -1233,3 +1233,26 @@ async def test_approved_delete_of_quoted_bracket_name_is_not_blocked_by_unrelate
     assert result.success, result.error
     assert not (workspace / "report[1].txt").exists()
     assert (outside / "target.txt").read_text() == "keep"
+
+
+@pytest.mark.parametrize("command", [
+    "Remove-Item -Path 'report*.txt'",
+    'rm "report*.txt"',
+    "del 'report[1].txt'",
+])
+def test_powershell_expands_quoted_path_wildcards_for_backup(tmp_path, monkeypatch, command):
+    """PowerShell -Path (and its rm/del aliases) expands wildcards even when quoted."""
+    monkeypatch.setattr("box_agent.tools.safety._commands_run_in_powershell", lambda: True)
+    for name in ("report1.txt", "report2.txt"):
+        (tmp_path / name).write_text("x")
+    names = {p.name for p in extract_rm_targets(command, str(tmp_path))}
+    expected = {"report1.txt"} if "[1]" in command else {"report1.txt", "report2.txt"}
+    assert expected <= names
+
+
+def test_powershell_literal_path_stays_literal(tmp_path, monkeypatch):
+    monkeypatch.setattr("box_agent.tools.safety._commands_run_in_powershell", lambda: True)
+    for name in ("report[1].txt", "report1.txt"):
+        (tmp_path / name).write_text("x")
+    names = {p.name for p in extract_rm_targets("Remove-Item -LiteralPath 'report[1].txt'", str(tmp_path))}
+    assert names == {"report[1].txt"}

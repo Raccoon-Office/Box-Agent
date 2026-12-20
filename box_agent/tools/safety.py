@@ -1359,6 +1359,15 @@ def _globs_at_runtime(written: str) -> bool:
     return False
 
 
+def _commands_run_in_powershell() -> bool:
+    """Bash tool commands run in PowerShell on Windows without the bundled Bash."""
+    if sys.platform != "win32":
+        return False
+    from .runtime import bundled_win_bash
+
+    return bundled_win_bash() is None
+
+
 def direct_deletion_targets(
     invocation: ShellInvocation, directory: Path | None, *, skip_dynamic: bool = False,
 ) -> Iterable[Path]:
@@ -1366,8 +1375,13 @@ def direct_deletion_targets(
     args = invocation.arguments
     start = invocation.executable_index + 1
     raw_words = getattr(invocation, "raw_words", ()) or ()
+    # POSIX quoting decides literal vs. expanded words only where Bash runs the
+    # command. PowerShell's -Path expands wildcards even inside quotes, so there
+    # only -LiteralPath makes a name literal (the token rules below).
     written: tuple[str | None, ...] = (
-        tuple(raw_words[start:]) if len(raw_words) - start == len(args) else (None,) * len(args)
+        tuple(raw_words[start:])
+        if len(raw_words) - start == len(args) and not _commands_run_in_powershell()
+        else (None,) * len(args)
     )
     literal = any(arg.casefold() in {"-literalpath", "-pspath", "-lp"} for arg in args)
     if "," in invocation.raw_segment:
