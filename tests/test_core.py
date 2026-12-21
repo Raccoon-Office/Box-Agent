@@ -45,7 +45,7 @@ from box_agent.events import (
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.base import EventEmittingTool, Tool, ToolResult
-from box_agent.tools.file_tools import AppendTool, EditTool, ReadTool, WriteTool
+from box_agent.tools.file_tools import AppendTool, EditTool, ReadTool, SearchFilesTool, WriteTool
 from box_agent.tools.request_user_input_tool import RequestUserInputTool
 from box_agent.tools.staged_file_write_tool import StagedFileWriteTool
 from box_agent.tools.sub_agent_tool import SubAgentTool
@@ -4466,6 +4466,87 @@ async def test_web_search_concurrency_preserves_mixed_tool_order():
     )
 
     assert order == ["web:first", "echo:middle", "web:last"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_file_searches_observe_the_version_on_each_side_of_a_write(tmp_path, denied):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    path = workspace / "record.txt"
+    path.write_text("version_old", encoding="utf-8")
+    search = SearchFilesTool(str(workspace), allow_full_access=False)
+    write = WriteTool(str(workspace), allow_full_access=False)
+
+    def lookup(call_id):
+        return ToolCall(id=call_id, type="function", function=FunctionCall(
+            name=search.name, arguments={"path": path.name, "pattern": "version_"},
+        ))
+
+    calls = [
+        lookup("before"),
+        ToolCall(id="write", type="function", function=FunctionCall(
+            name=write.name,
+            arguments={"path": "../outside.txt" if denied else path.name, "content": "version_new"},
+        )),
+        lookup("after"),
+    ]
+    llm = CapturingStreamLLM([
+        LLMResponse(content="", tool_calls=calls, finish_reason="tool"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={search.name: search, write.name: write},
+        workspace_dir=str(workspace), max_steps=3,
+    ))
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    replies = [msg for msg in llm.message_calls[1] if msg.role == "tool"]
+    assert [event.tool_call_id for event in results] == ["before", "write", "after"]
+    assert [msg.tool_call_id for msg in replies] == ["before", "write", "after"]
+    assert [event.success for event in results] == [True, not denied, True]
+    if denied:
+        assert "outside the workspace" in results[1].error
+    assert "version_old" in replies[0].content
+    expected = "version_old" if denied else "version_new"
+    assert expected in replies[2].content
+    assert path.read_text(encoding="utf-8") == expected
+    assert not (tmp_path / "outside.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_parallel_prefix_overlaps_and_user_stop_prevents_later_write(tmp_path):
+    both_started = asyncio.Event()
+
+    class Probe(NamedTool):
+        parallel_safe = True
+
+        async def execute(self, text):
+            if text == "0":
+                await asyncio.wait_for(both_started.wait(), timeout=2)
+            else:
+                both_started.set()
+            return ToolResult(success=True, content=text)
+
+    calls = _named_tool_calls("probe", 2) + [
+        ToolCall(id="write", type="function", function=FunctionCall(
+            name="write_file", arguments={"path": "later.txt", "content": "unexpected"},
+        )),
+    ]
+    stopped = False
+    events = []
+    async for event in run_agent_loop(
+        llm=MockLLM([LLMResponse(content="", tool_calls=calls, finish_reason="tool")]),
+        messages=_msgs(), tools={"probe": Probe("probe"), "write_file": WriteTool(str(tmp_path))},
+        workspace_dir=str(tmp_path), is_cancelled=lambda: stopped, max_steps=2,
+    ):
+        events.append(event)
+        if isinstance(event, ToolCallResult) and event.tool_call_id == "probe-1":
+            stopped = True
+
+    assert [e.tool_call_id for e in events if isinstance(e, ToolCallStart)] == ["probe-0", "probe-1"]
+    assert [e.success for e in events if isinstance(e, ToolCallResult)] == [True, True]
+    assert any(isinstance(e, DoneEvent) and e.stop_reason == StopReason.CANCELLED for e in events)
+    assert not (tmp_path / "later.txt").exists()
 
 
 @pytest.mark.asyncio

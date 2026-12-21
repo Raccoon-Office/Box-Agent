@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -797,7 +798,6 @@ class DefaultToolEngine:
                     for call in unique)
             and len({call.arguments["path"] for call in unique}) == len(unique)
         )
-        serial, parallel = [], []
         for call in unique:
             call.parallel = can_parallelize and not _model_history_placeholder_argument(call.name, call.arguments) and (
                 call.target is not None and (
@@ -805,7 +805,6 @@ class DefaultToolEngine:
                     or getattr(call.target, "parallel_safe", False)
                 )
             )
-            (parallel if call.parallel else serial).append(call)
         outcomes: dict[str, bool] = {}
 
         async def finish_serial(
@@ -841,46 +840,9 @@ class DefaultToolEngine:
                         outcomes[call.call_id] = event.success
                     yield event
 
-        for call in serial:
-            async for event in self._start_call(call, prepared, control, summary, search):
-                yield event
-            async with aclosing(finish_serial(call)) as events:
-                async for event in events:
-                    yield event
-            if context.is_cancelled():
-                return
-        serial_after_hooks = []
-        prestarted_serial_count = 0
-        if parallel:
-            before = (_snapshot_workspace_signatures(context.workspace_dir)
-                      if self._options.artifact_detection_enabled and context.workspace_dir else None)
-            for index, call in enumerate(parallel):
-                async for event in self._start_call(
-                    call, prepared, control, summary, search,
-                    allow_hosted_image_approval=allow_hosted_image_approval,
-                ):
-                    yield event
-                if not call.parallel:
-                    # Keep the prepared prefix parallel. This call has already
-                    # run its Hook; leave later calls unstarted until it finishes.
-                    serial_after_hooks = parallel[index:]
-                    prestarted_serial_count = 1
-                    parallel = parallel[:index]
-                    break
-            if hosted_image_tool is not None and not hosted_image_tool.can_parallelize_hosted_batch(
-                [call.arguments for call in parallel if call.allowed],
-            ):
-                # A Hook can introduce a shared file or change the approval path.
-                serial_after_hooks, parallel = parallel, []
-                prestarted_serial_count = len(serial_after_hooks)
-                for call in serial_after_hooks:
-                    call.parallel = False
-                # These calls were recorded as parallel and are still buffered.
-                await run_session_write(context.session_log, context.flush_calls)
-            if allow_hosted_image_approval:
-                for call in parallel or serial_after_hooks:
-                    self._trace_call_request(call, control.step)
-        if parallel:
+        async def finish_parallel(
+            parallel: list[ToolCallRecord], before: dict[Path, tuple[int, int]] | None,
+        ) -> AsyncIterator[AgentEvent]:
             await run_session_write(context.session_log, context.flush_calls)
             results = {}
             emitted = set()
@@ -961,21 +923,62 @@ class DefaultToolEngine:
                         observed_paths.get(call.call_id, set()) if outcomes.get(call.call_id) else set(),
                         before, after,
                     )
+
+        # A serial call separates parallel batches. Never move a read across a
+        # write, or even start the next batch's hooks before the write finishes.
+        for is_parallel, group in groupby(unique, key=lambda call: call.parallel):
+            prestarted_serial_count = 0
+            if is_parallel:
+                parallel, serial = list(group), []
+                before = (_snapshot_workspace_signatures(context.workspace_dir)
+                          if self._options.artifact_detection_enabled and context.workspace_dir else None)
+                for index, call in enumerate(parallel):
+                    async for event in self._start_call(
+                        call, prepared, control, summary, search,
+                        allow_hosted_image_approval=allow_hosted_image_approval,
+                    ):
+                        yield event
+                    if not call.parallel:
+                        # Keep the prepared prefix parallel. This call has already
+                        # run its Hook; leave later calls unstarted until it finishes.
+                        serial = parallel[index:]
+                        prestarted_serial_count = 1
+                        parallel = parallel[:index]
+                        break
+                if hosted_image_tool is not None and not hosted_image_tool.can_parallelize_hosted_batch(
+                    [call.arguments for call in parallel if call.allowed],
+                ):
+                    # A Hook can introduce a shared file or change the approval path.
+                    serial, parallel = parallel, []
+                    prestarted_serial_count = len(serial)
+                    for call in serial:
+                        call.parallel = False
+                    # These calls were recorded as parallel and are still buffered.
+                    await run_session_write(context.session_log, context.flush_calls)
+                if allow_hosted_image_approval:
+                    for call in parallel or serial:
+                        self._trace_call_request(call, control.step)
+                if parallel:
+                    async with aclosing(finish_parallel(parallel, before)) as events:
+                        async for event in events:
+                            yield event
+                    if context.is_cancelled():
+                        return
+            else:
+                serial = list(group)
+            for index, call in enumerate(serial):
+                cancelled = context.is_cancelled()
+                call.parallel = False
+                if index >= prestarted_serial_count:
+                    if cancelled:
+                        break
+                    async for event in self._start_call(call, prepared, control, summary, search):
+                        yield event
+                async with aclosing(finish_serial(call, cancelled_before_invocation=cancelled)) as events:
+                    async for event in events:
+                        yield event
             if context.is_cancelled():
                 return
-        for index, call in enumerate(serial_after_hooks):
-            cancelled = context.is_cancelled()
-            call.parallel = False
-            if index >= prestarted_serial_count:
-                if cancelled:
-                    break
-                async for event in self._start_call(call, prepared, control, summary, search):
-                    yield event
-            async with aclosing(finish_serial(call, cancelled_before_invocation=cancelled)) as events:
-                async for event in events:
-                    yield event
-        if context.is_cancelled():
-            return
         for duplicate, source in duplicates:
             duplicate_events = await run_session_write(
                 context.session_log, self._finish_duplicate, duplicate, source,
