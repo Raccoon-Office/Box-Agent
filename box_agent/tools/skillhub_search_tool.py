@@ -47,6 +47,10 @@ an external source. External installation must follow applicable permission rule
 must not bypass a denied installation authorization."""
 
 HARD_CAPABILITY_GAP_PROMPT = """## Skill marketplace capability-gap fallback
+Before searching the marketplace, discover hidden market tools with
+`tool_search(tool_names=["search_skillhub"])`. On subsequent steps use
+`call_tool` with each tool's own `tool_ref`. Call by name only when offered directly.
+
 When the user requests an executable outcome that the currently installed Skills and
 available tools cannot faithfully deliver, first use `tool_search` if deferred MCP
 tools are available. If a hard capability gap still remains, call `search_skillhub`
@@ -54,11 +58,10 @@ with `request_kind=capability_gap` once before concluding the turn. Missing inpu
 ambiguity, authentication, permission, unsupported platform, and transient failures
 are not hard capability gaps.
 
-When the user explicitly asks to find or install a Skill from the product's Skill
-marketplace, call `search_skillhub` with `request_kind=explicit_marketplace_request`;
-this direct marketplace request does not require `tool_search` first. A repository URL
-or a request for general web discovery is not an explicit marketplace request. Never use
-`get_skill` to install anything: it only loads Skills that are already installed.
+For explicit requests to find or install a Skill from the product's Skill marketplace,
+skip the gap check and use `search_skillhub` with `request_kind=explicit_marketplace_request`.
+A repository URL or a request for general web discovery is not an explicit marketplace
+request. Never use `get_skill` to install anything. It only loads installed Skills.
 For an unspecified-source Skill find/install request, the marketplace search leg may use
 `explicit_marketplace_request`; this does not mean the user limited the source to the market.
 
@@ -185,13 +188,12 @@ class SkillHubSearchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Search the Skill marketplace once either after a hard capability gap has been "
-            "confirmed or because the user explicitly asked to find or install a marketplace "
-            "Skill. "
+            "Search the Skill marketplace (技能市场、搜索技能、查找技能、安装技能) once for a hard "
+            "capability gap or an explicit request to find or install a marketplace Skill. "
             "It may also be the marketplace search leg of an unspecified-source Skill "
             "find/install request; no matches must lead to external source discovery. "
-            "Capability-gap searches require relevant deferred MCP discovery first; direct "
-            "marketplace requests do not. Do not use for a user-supplied repository URL, general "
+            "Only capability-gap searches require prior discovery of relevant deferred MCP tools. "
+            "Do not use for a user-supplied repository URL, general "
             "web discovery, missing input, ambiguity, auth, permission, platform, transient "
             "failures, or optional quality upgrades. Search is read-only; never claim a "
             "candidate is installed and never install without user confirmation."

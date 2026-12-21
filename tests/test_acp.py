@@ -915,6 +915,136 @@ async def test_acp_skillhub_install_uses_host_rpc_after_confirmation(tmp_path) -
     assert install_request["displayName"] == "文字转语音"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(("discovery", "outcome"), [
+    ({"tool_names": ["search_skillhub"]}, "approve"),
+    ({"query": "技能市场"}, "approve"),
+    ({"query": "skillhub"}, "reject"),
+    ({"query": "Skill marketplace"}, "empty"),
+    ({"query": "技能市场"}, "search_only"),
+    ({"tool_names": ["search_skillhub", "install_skillhub_skill"]}, "unavailable"),
+])
+async def test_acp_skillhub_discovery_and_install_in_one_turn(tmp_path, version, discovery, outcome):
+    from acp.schema import AllowedOutcome, RequestPermissionResponse
+
+    user_skills = tmp_path / "skills"
+    user_skills.mkdir()
+    tools, loader = create_skill_tools(sources=[(user_skills, "user")])
+    calls = []
+    candidate = {"id": "skill-tts", "slug": "edge-tts", "name": "语音合成"}
+
+    class MarketHost(DummyConn):
+        async def ext_method(self, method, request):
+            if method == "session/skillhub_search":
+                calls.append(request["query"])
+                if outcome == "unavailable":
+                    return {"status": "unavailable"}
+                if outcome == "empty" or request["query"] == "TTS":
+                    return {"status": "empty", "items": []}
+                return {"status": "found", "items": [candidate]}
+            assert method == "session/skillhub_install"
+            calls.append(request["skillId"])
+            directory = user_skills / candidate["slug"]
+            directory.mkdir()
+            (directory / "SKILL.md").write_text(
+                "---\nname: edge-tts\ndescription: Speech generation.\n---\nUse the test synthesizer.\n",
+                encoding="utf-8",
+            )
+            return {"status": "installed", "skill": {"name": candidate["slug"]}}
+
+        async def request_permission(self, session_id, tool_call, options):
+            calls.append(tool_call.raw_input["requestedScope"])
+            assert [option.option_id for option in options] == ["approve", "reject"]
+            return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=outcome))
+
+    search_args = {
+        "request_kind": "explicit_marketplace_request",
+        "requested_outcome": "安装语音合成",
+        "missing_capability": "语音合成",
+        "gap_type": "missing_tool_or_runtime",
+        "fallback_assessment": "尚未安装",
+        "queries": ["TTS", "语音合成"],
+    }
+    steps = [("tool_search", discovery), ("search_skillhub", search_args)]
+    if outcome in {"approve", "reject"}:
+        steps.append(("install_skillhub_skill", {"skill_id": candidate["id"]}))
+    if outcome == "approve":
+        steps.append(("get_skill", {"skill_name": candidate["slug"]}))
+
+    class MarketLLM(DummyLLM):
+        async def generate_stream(self, messages, tools, **kwargs):
+            step = self.calls
+            self.calls += 1
+            direct = {tool.name for tool in tools}
+            if step == 0:
+                assert not {"search_skillhub", "install_skillhub_skill"} & direct
+                assert 'tool_search(tool_names=["search_skillhub"])' in messages[0].content
+            elif step == 1:
+                discovery_result = json.loads(messages[-1].content)
+                items = discovery_result["activated"]
+                self.descriptors = {item["name"]: item for item in items}
+                expected = {"search_skillhub"}
+                if outcome != "search_only":
+                    expected.add("install_skillhub_skill")
+                assert set(self.descriptors) == expected
+                assert len(items) == len(expected)
+                assert discovery_result["companion_count"] == len(items) - discovery_result["local_matched_count"]
+            elif step == 2 and outcome == "empty":
+                assert "returned no matching Skill" in messages[-1].content
+            elif step == 2 and outcome == "unavailable":
+                assert "could not be searched" in messages[-1].content
+            elif step == 2:
+                assert "skill_id='skill-tts'" in messages[-1].content
+
+            if step == len(steps):
+                if outcome == "approve":
+                    assert any(m.role == "tool" and "Use the test synthesizer." in m.content for m in messages)
+                if outcome == "reject":
+                    assert "INSTALL_NOT_APPROVED" in messages[-1].content
+                    assert "Do not retry" in messages[-1].content
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+
+            name, args = steps[step]
+            if name not in direct:
+                assert version == 2
+                name, args = "call_tool", {
+                    "tool_ref": self.descriptors[name]["tool_ref"], "arguments_json": json.dumps(args),
+                }
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[ToolCall(
+                id=f"market-{step}", type="function", function=FunctionCall(name=name, arguments=args),
+            )])
+
+    config = Config(llm=LLMConfig(api_key="test-key"),
+                    agent=AgentConfig(workspace_dir=str(tmp_path), tool_interface_version=version, max_steps=6),
+                    tools=ToolsConfig(enable_sub_agent=False))
+    conn = MarketHost()
+    host = BoxACPAgent(conn, config, MarketLLM(), tools, "system", skill_loader=loader)
+    capabilities = {"skillhubSearch": 1}
+    if outcome != "search_only":
+        capabilities["skillhubInstall"] = 1
+    session = await host.new_session(cwd=str(tmp_path), hostCapabilities=capabilities)
+    response = await host.prompt(session_id=session.sessionId, prompt=[text_block("在技能市场查找并安装语音合成")])
+    assert response.field_meta["ok"]
+    expected = ["TTS", "语音合成"]
+    if outcome in {"approve", "reject"}:
+        expected.append("install:skill-tts")
+    if outcome == "approve":
+        expected.append("skill-tts")
+    assert calls == expected
+    assert (loader.get_skill("edge-tts") is not None) == (outcome == "approve")
+    if outcome == "reject":
+        receipt, = [
+            raw for event in conn.updates
+            if isinstance(raw := event.model_dump(by_alias=True)["update"].get("rawOutput"), dict)
+            and raw.get("type") == "skillhub_installation"
+        ]
+        assert receipt["status"] == "failed" and receipt["code"] == "INSTALL_NOT_APPROVED"
+        assert receipt["policyDecision"]["decision"] == "denied"
+
+
 class ProjectArtifactLLM:
     def __init__(self):
         self.calls = 0

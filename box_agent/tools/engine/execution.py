@@ -357,6 +357,16 @@ async def stream_tool_permission_chain(
                     "Do not retry this path with another tool or copy the file. "
                     "Continue with independent work if possible."
                 )})
+            elif tool_name == "install_skillhub_skill" and permission_request.get("scope") == "skillhub":
+                result = result.model_copy(update={
+                    "error": (
+                        "INSTALL_NOT_APPROVED: Permission was not granted for this Skill installation. "
+                        "Do not retry or bypass it. Continue with independent work if possible."
+                    ),
+                    "raw_output": {
+                        **(result.raw_output or {}), "status": "failed", "code": "INSTALL_NOT_APPROVED",
+                    },
+                })
             policy_decision = _policy_decision_payload(
                 tool_name=tool_name,
                 permission_request=permission_request,
