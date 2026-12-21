@@ -1608,12 +1608,13 @@ def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
 
     from box_agent.tools.bash_tool import BashTool
 
-    lifetime = BashTool().parameters["properties"]["lifetime"]["description"]
-    for phrase in ("'turn' (default)", "bash_kill it as soon as the check is done",
-                   "reclaimed when the turn ends", "explicitly wants to use the service",
-                   "close only the automation browser", "URL and bash_id",
-                   "Box-Agent restart or client exit"):
-        assert phrase in lifetime
+    lifetime = BashTool().parameters["properties"]["lifetime"]
+    assert lifetime["default"] == "turn"
+    assert lifetime["enum"] == ["turn", "runtime"]
+    for phrase in ("For checks use turn and bash_kill promptly", "Remaining turn jobs stop at turn end",
+                   "Use runtime only for explicit post-reply use", "close only the automation browser",
+                   "leave the service running", "report URL, bash_id", "Box-Agent restart or client exit"):
+        assert phrase in lifetime["description"]
 
 
 def test_file_delivery_prompt_has_one_cwd_rooted_policy():
