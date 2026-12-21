@@ -291,12 +291,22 @@ async def test_decoder_failure_and_empty_frames_never_claim_visual_success(tmp_p
     assert result.image_content is None
 
 
-async def test_missing_vision_fails_even_with_an_audio_track(tmp_path, media):
+@pytest.mark.parametrize("status", ["disabled", "no_audio"])
+async def test_missing_vision_preserves_context_without_audio_processing(tmp_path, media, status):
+    if status == "no_audio":
+        media.metadata["streams"] = media.metadata["streams"][:1]
     result = await make_tool(tmp_path, proxy_llm_resolver=lambda: None).invoke(
-        {"path": "clip.mp4", "instruction": "Read"})
+        {"path": "clip.mp4", "instruction": "Read", "transcribe": True})
     assert not result.success
     assert result.raw_output["visual"]["status"] == "unavailable"
-    assert result.raw_output["audio"]["status"] == "disabled"
+    assert result.raw_output["audio"]["status"] == status
+    assert result.error == "VIDEO_UNDERSTANDING_UNAVAILABLE"
+    assert json.loads(result.content) == result.raw_output
+    reply = json.loads(result.model_context)
+    assert reply["error"] == result.error
+    assert reply["duration_seconds"] == 12 and len(reply["frames"]) == 6
+    assert reply["visual"] == {"status": "unavailable", "text": "No image-capable model is configured"}
+    assert reply["audio"]["status"] == status
 
 
 async def test_read_video_emits_progress_and_honors_cancellation_before_io(tmp_path, media):

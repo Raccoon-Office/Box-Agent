@@ -279,12 +279,16 @@ class ReadVideoTool(EventEmittingTool):
                 "limitations": ["Only sampled frames were read; unsampled events may be missed.",
                                 "Audio was not processed."],
             }
+            error = None if vision.success else "VIDEO_UNDERSTANDING_UNAVAILABLE"
             text = json.dumps(result, ensure_ascii=False)
+            projected = dict(result)
             model_context = text
-            if len(text) > _MAX_MODEL_CONTEXT_CHARS:
+            if error:
+                projected["error"] = error
+                model_context = json.dumps(projected, ensure_ascii=False)
+            if len(model_context) > _MAX_MODEL_CONTEXT_CHARS:
                 # Retain the full tool result, but never silently present an excerpt
                 # as complete coverage. The caller can reread narrower time ranges.
-                projected = dict(result)
                 projected["model_context_truncated"] = True
                 projected["continuation_hint"] = "Read a shorter time range to recover omitted visual findings."
                 projected["visual"] = {**result["visual"], "text": (result["visual"]["text"] or "")[:10_000]}
@@ -292,8 +296,7 @@ class ReadVideoTool(EventEmittingTool):
                 while len(model_context) > _MAX_MODEL_CONTEXT_CHARS:
                     projected["visual"]["text"] = projected["visual"]["text"][:len(projected["visual"]["text"]) // 2]
                     model_context = json.dumps(projected, ensure_ascii=False)
-            return ToolResult(success=vision.success, content=text,
-                              error=None if vision.success else "VIDEO_UNDERSTANDING_UNAVAILABLE",
+            return ToolResult(success=vision.success, content=text, error=error,
                               raw_output=result, model_context=model_context,
                               image_content=vision.image_content,
                               image_source=vision.image_source,

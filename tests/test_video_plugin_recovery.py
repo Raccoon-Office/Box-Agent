@@ -38,6 +38,10 @@ async def test_installed_director_shares_runtime_setup_and_skip_policy(host, mon
     tool.skip_video_generation = True
     skipped = await tool.execute(director)
     assert not skipped.success and skipped.raw_output is None
+    for result in (blocked, skipped):
+        assert "Local video generation is unavailable" in result.model_context
+        assert "Continue the original task" in result.model_context
+        assert "Do not request setup again" in result.model_context
 
 
 @pytest.mark.asyncio

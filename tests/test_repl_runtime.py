@@ -345,6 +345,7 @@ async def test_worker_reports_cell_errors_and_preserves_bindings(runtime):
         result = await js(runtime, code + "; steps.push('unexpected');")
         assert not result.success
         assert message in result.error
+        assert result.model_context == result.content == result.error
 
     recovered = await js(runtime, "nodeRepl.write(steps.length)")
     assert recovered.success, recovered.error

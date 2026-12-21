@@ -21,11 +21,14 @@ def plugin_skill_requirement(
             and skill.source == "plugin" and not skill.broken):
         return None
     if skip_video or not allow_setup:
+        error = "Local video generation is unavailable for this continuation."
         return ToolResult(
             success=False,
-            error="Local video generation is unavailable for this continuation.",
-            model_context="Continue the original task with ready tools. Finish any independent work, "
-                          "such as the script and storyboard, and explain remaining limits. Do not request setup again.",
+            error=error,
+            model_context=(
+                f"{error}\nContinue the original task with ready tools. Finish any independent work, "
+                "such as the script and storyboard, and explain remaining limits. Do not request setup again."
+            ),
         )
     return runtime_component_required(
         "video-generation", code="VIDEO_GENERATION_SETUP_REQUIRED",

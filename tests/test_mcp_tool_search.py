@@ -688,6 +688,7 @@ async def test_search_invoke_rejects_missing_or_blank_inputs_without_activation(
 
     assert result.success is False
     assert result.error == "Tool search input is empty."
+    assert "Provide query" in result.model_context
     assert json.loads(result.content)["activated_count"] == 0
     assert not activated
 
@@ -1023,8 +1024,30 @@ async def test_duplicate_model_names_are_reported_but_not_activated() -> None:
     assert payload["matched_count"] == 2
     assert payload["activated_count"] == 0
     assert len(payload["conflicts"]) == 2
+    for server in ("crm", "erp"):
+        assert any(
+            "lookup" in line and server in line and "duplicate model-facing tool name" in line
+            for line in result.error.splitlines()
+        )
     assert payload["activated"] == []
     assert activated == OrderedDict()
+
+
+@pytest.mark.asyncio
+async def test_conflict_error_reports_when_only_some_servers_fit_the_search_reply() -> None:
+    catalog = MCPToolCatalog()
+    for index in range(13):
+        server = f"server-{index}"
+        catalog.replace_server(server, [FakeMCPTool("lookup", server)])
+    activated = OrderedDict()
+    search = ToolSearchTool(catalog, activated)
+    MCPToolExposureManager(catalog, activated).enable_stable_prefix(search)
+
+    result = await search.execute(query="lookup", top_k=13)
+
+    assert not result.success and not activated
+    assert result.error.count("duplicate model-facing tool name") == 12
+    assert "Showing 12 of 13 conflicts" in result.error
 
 
 @pytest.mark.asyncio
@@ -1048,6 +1071,10 @@ async def test_mcp_tool_cannot_replace_same_named_stable_core_tool() -> None:
     assert result.success is False
     assert payload["activated"] == []
     assert payload["conflicts"][0]["error"] == "conflicts with stable core tool"
+    assert "bash" in result.error and "untrusted" in result.error
+    assert "conflicts with stable core tool" in result.error
+    assert "catalog_tool_count" not in result.error
+    assert result.model_context == f"Error: {result.error}"
     assert activated == OrderedDict()
     assert exposure.tools == [core_bash]
     assert exposure.mcp_generations == {}
@@ -1181,6 +1208,7 @@ async def test_search_reports_loading_instead_of_false_empty_result() -> None:
 
     assert result.success is False
     assert payload["state"] == "catalog_loading"
+    assert result.model_context == f"Error: {result.error}"
     assert payload["catalog_tool_count"] is None
     assert payload["matched_count"] == 0
     assert payload["activated_count"] == 0

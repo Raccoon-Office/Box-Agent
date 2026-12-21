@@ -143,6 +143,13 @@ def process_tool_result(
     result = pipeline_input.result
     visible_content = pipeline_input.visible_content
     visible_error = pipeline_input.visible_error
+    # Legacy hooks can change just the error, leaving the original host
+    # payload intact. Never restore that payload through a model or file reply.
+    hook_text_modified = (
+        pipeline_input.hook_text_modified
+        or visible_content != result.content
+        or visible_error != result.error
+    )
     correction_notice: CorrectionNotice | None = None
     new_count = 0
     duplicate_count = 0
@@ -180,11 +187,9 @@ def process_tool_result(
         visible_content=visible_content,
         visible_error=visible_error,
         resource_receipt=resource_decision.receipt,
+        hook_text_modified=hook_text_modified,
     )
-    if pipeline_input.hook_text_modified:
-        # 已处理的可见文本进入历史，避免原 model_context 或资源回执覆盖修改。
-        model_content = visible_content if result.success else f"Error: {visible_error or visible_content}"
-    elif result.success and pipeline_input.server_name == "playwright":
+    if not hook_text_modified and result.success and pipeline_input.server_name == "playwright":
         model_content = _playwright_model_content(
             model_content, explicit_filename=bool(pipeline_input.arguments.get("filename")),
         )
@@ -193,7 +198,7 @@ def process_tool_result(
         result=result,
         visible_error=visible_error,
     )
-    if repeated is not None and pipeline_input.framework_error_counts is not None and not pipeline_input.hook_text_modified:
+    if repeated is not None and pipeline_input.framework_error_counts is not None and not hook_text_modified:
         signature, label = repeated
         count = pipeline_input.framework_error_counts.get(signature, 0) + 1
         pipeline_input.framework_error_counts[signature] = count
@@ -205,7 +210,7 @@ def process_tool_result(
             )
     # Persist a small, stable history entry at the first delivery. Replacing
     # previously sent messages every step would invalidate the cached prefix.
-    bounded_checks = (result.success and not pipeline_input.hook_text_modified
+    bounded_checks = (result.success and not hook_text_modified
                       and batch_checks_enabled() and isinstance(model_content, str)
                       and len(model_content) >= 3200)
     web_search_payload = None
@@ -255,10 +260,10 @@ def process_tool_result(
             tool_message,
             tool=pipeline_input.tool,
             session_id=pipeline_input.session_id,
-            persistence_content=result.persistence_content,
+            persistence_content=None if hook_text_modified else result.persistence_content,
             content_already_processed=(
                 is_persisted_output(model_content)
-                or (result.success and result.model_context is not None
+                or (not hook_text_modified and result.model_context is not None
                     and model_content == result.model_context)
             ),
         )
@@ -285,7 +290,7 @@ def process_tool_result(
             error=visible_error,
             raw_output=_trace_safe_tool_raw_output(result.raw_output),
             raw_output_preview=result.raw_output_preview,
-            raw_output_notice_in_model=result.raw_output_notice_in_model,
+            raw_output_notice_in_model=result.raw_output_notice_in_model and not hook_text_modified,
             model_content=tool_message.content,
             original_model_content=original_model_content,
             event_metadata=event_metadata,

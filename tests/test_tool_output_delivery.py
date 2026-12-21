@@ -404,9 +404,8 @@ def test_persisting_large_output_does_not_allocate_a_second_complete_copy(tmp_pa
 def test_model_side_persistence_preserves_original_line_endings(tmp_path):
     text = "first\r\nsecond\n" * 10_000
     outcome = process_tool_result(_pipeline(tmp_path, ToolResult(success=True, content=text)))
-    # The model projection strips outer whitespace; the host text stays exact.
     assert outcome.events[0].content == text
-    assert next(tmp_path.rglob("*.txt")).read_bytes() == text.strip().encode("utf-8")
+    assert next(tmp_path.rglob("*.txt")).read_bytes() == text.encode("utf-8")
 
 
 class _LargeOutputTool(Tool):

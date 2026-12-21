@@ -95,7 +95,8 @@ async def test_query_results_keep_native_exit_codes_and_model_diagnostics(tmp_pa
     if "CONTINUED" in command:
         assert "CONTINUED" in result.stdout
     if "prior_output" in command:
-        assert "prior_output" in model_content and "error_output" in model_content
+        assert model_content.count("prior_output") == model_content.count("error_output") == 1
+        assert result.error == "Command failed with exit code 1"
     if outcome:
         assert "normal query result" in model_content
         assert not model_content.startswith("Error:")
@@ -263,6 +264,7 @@ async def test_rejects_oversized_command_before_execution():
     assert result.success is False
     assert result.error is not None
     assert result.error.startswith("BASH_ARGUMENT_TOO_LARGE")
+    assert result.model_context == f"Error: {result.error}"
     assert bash_tool.parameters["properties"]["command"]["maxLength"] == MAX_BASH_COMMAND_CHARS
     assert bash_tool.parameters["additionalProperties"] is False
 
@@ -1596,7 +1598,9 @@ async def test_macos_strings_failure_keeps_encoding_option_and_diagnostics(tmp_p
     assert result.success is False
     assert result.exit_code == 1
     assert "unknown flag: -e" in result.stderr
-    assert "unknown flag: -e" in result.error
+    assert result.error == "Command failed with exit code 1"
+    assert result.model_context.count("unknown flag: -e") == 1
+    assert result.error in result.model_context
     assert source.read_bytes() == payload
 
 
@@ -2427,10 +2431,7 @@ async def test_foreground_large_stderr_failure_is_bounded_without_error_duplicat
     assert not result.success
     assert result.exit_code == 7
     assert len(result.content) <= MAX_BASH_OUTPUT_CHARS + 600
-    assert result.error is not None
-    assert result.error.startswith("Command failed with exit code 7")
-    assert len(result.error) <= 8_500
-    assert "error context truncated" in result.error
+    assert result.error == "Command failed with exit code 7"
     assert result.raw_output is not None
     assert result.raw_output["dropped_chars"] > 0
     assert result.raw_output["original_stderr_chars"] >= 60_000

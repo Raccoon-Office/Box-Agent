@@ -243,6 +243,7 @@ async def test_suppression_preserves_execution_status_and_replaces_model_text(su
     assert result.success is success and tool.calls == ["original"]
     history = next(message.content for message in messages if message.role == "tool")
     assert "抑制" in result.content and "抑制" in history
+    assert history.count(result.content) == 1
     assert "原始" not in history and "original" not in history and "None" not in history
 
 
@@ -570,9 +571,35 @@ async def test_malformed_legacy_result_preserves_text_and_run_completion(malform
     assert result.success is success
     assert result.content == "original"
     assert result.error == (None if success else "原始失败")
-    assert [message.content for message in messages if message.role == "tool"] == [
-        "原始模型专用文本" if success else "Error: 原始失败"
-    ]
+    assert [message.content for message in messages if message.role == "tool"] == ["原始模型专用文本"]
+
+
+async def test_legacy_error_redaction_prevents_replaying_failure_model_context():
+    class Legacy(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            return kwargs["content"], "已脱敏"
+
+    _, _, model = await run(Echo(success=False), [], hooks=[Legacy()])
+    assert [m.content for m in model.history if m.role == "tool"] == ["Error: 已脱敏"]
+
+
+async def test_legacy_content_redaction_keeps_the_original_private_error_out_of_history():
+    class Legacy(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            return "已脱敏", kwargs["error"]
+
+    _, _, model = await run(Echo(success=False), [], hooks=[Legacy()])
+    assert [m.content for m in model.history if m.role == "tool"] == ["已脱敏\n\nTool reported failure."]
+
+
+async def test_failure_replacement_keeps_both_fields_after_redaction():
+    async def redact(ctx):
+        return ResultTextDecision.replace("已读取 2 条", "其余内容无权读取")
+
+    _, _, model = await run(Echo(success=False), [HookSpec(
+        "redact", ("tool.after_execution",), "result_text", redact,
+    )])
+    assert [m.content for m in model.history if m.role == "tool"] == ["已读取 2 条\n\nError: 其余内容无权读取"]
 
 
 @pytest.mark.parametrize("managed", [False, True])
