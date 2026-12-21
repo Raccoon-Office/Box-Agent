@@ -1099,7 +1099,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     skill_scratch_dir = SessionSkillScratch(workspace_dir, session_dir=session_dir)
     if permission_engine is not None:
         permission_engine = permission_engine.with_session_scratch(skill_scratch_dir.path, session_id=session_id)
-    for _, create in _workspace_tool_registrations(
+    for name, create in _workspace_tool_registrations(
         config, sandbox_mode=sandbox_mode, session_mode=session_mode, llm=llm,
         runtime_env=runtime_env, process_owner_id=process_owner_id,
         workspace_dir=workspace_dir, allow_full_access=allow_full_access,
@@ -1111,5 +1111,8 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         bypass_dangerous_command_approval=bypass_dangerous_command_approval,
         auto_resolve_decisions=auto_resolve_decisions, skill_entry=skill_entry, tools=tools,
     ):
-        tools.append(create())
+        tool = create()
+        if name in {"generate_image", "sub_agent"}:
+            tool._model_exposure_direct = not config.tools.on_demand_tool_exposure
+        tools.append(tool)
     return skill_scratch_dir

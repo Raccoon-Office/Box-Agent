@@ -2475,16 +2475,31 @@ async def test_missing_or_invalid_input_policy_preserves_default_conversation(tm
         await host.aclose()
 
 
+def discover_tool(name):
+    return ToolCall(id=f"find-{name}", type="function", function=FunctionCall(
+        name="tool_search", arguments={"tool_names": [name]},
+    ))
+
+
+def invoke_discovered_tool(messages, name, call_id, **arguments):
+    result = next(m for m in reversed(messages) if m.role == "tool" and m.name == "tool_search")
+    match, = json.loads(result.content)["activated"]
+    assert match["name"] == name and match["input_schema"]
+    return ToolCall(id=call_id, type="function", function=FunctionCall(
+        name="call_tool", arguments={"tool_ref": match["tool_ref"], "arguments_json": json.dumps(arguments)},
+    ))
+
+
 class ImageGenerationLLM(DoneLLM):
-    """Invoke the registered image generation tool on the first model step."""
+    """Discover the built-in image service before requesting a billed operation."""
 
     async def generate_stream(self, messages, tools=None, **kwargs):
         self.calls += 1
         if self.calls == 1:
-            assert "generate_image" in {tool.name for tool in tools}
-            call = ToolCall(id="image", type="function", function=FunctionCall(
-                name="generate_image", arguments={"prompt": "draw", "output_path": "image.png"},
-            ))
+            assert "generate_image" not in {tool.name for tool in tools}
+            call = discover_tool("generate_image")
+        elif self.calls == 2:
+            call = invoke_discovered_tool(messages, "generate_image", "image", prompt="draw", output_path="image.png")
         else:
             yield StreamEvent(type="text", delta="done")
             yield StreamEvent(type="finish", finish_reason="stop")
@@ -4519,14 +4534,17 @@ class SubAgentLLM:
         self.calls += 1
         self.tool_sets.append([tool.name for tool in tools])
         if self.calls == 1:
-            assert "sub_agent" in self.tool_sets[0]
+            assert "sub_agent" not in self.tool_sets[0]
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("sub_agent")])
+        elif self.calls == 2:
+            assert self.tool_sets[0] == self.tool_sets[1]
             yield StreamEvent(
                 type="finish", finish_reason="tool_use",
-                tool_calls=[ToolCall(id="sub1", type="function", function=FunctionCall(
-                    name="sub_agent", arguments={"task": "Inspect one file", "title": "file probe"},
-                ))],
+                tool_calls=[invoke_discovered_tool(
+                    messages, "sub_agent", "sub1", task="Inspect one file", title="file probe",
+                )],
             )
-        elif self.calls == 2:
+        elif self.calls == 3:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool_use",
@@ -4538,7 +4556,7 @@ class SubAgentLLM:
                     )
                 ],
             )
-        elif self.calls == 3:
+        elif self.calls == 4:
             yield StreamEvent(type="text", delta="child summary")
             yield StreamEvent(type="finish", finish_reason="stop")
         else:

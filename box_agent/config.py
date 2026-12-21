@@ -388,8 +388,9 @@ class ToolsConfig(BaseModel):
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_plan: bool = True  # Structured user-visible planning snapshots
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
-    # Offer execution receipts and MCP App follow-ups on trigger, and device
-    # operations beyond device_list on search. False always offers these tools.
+    # Offer receipts and MCP App follow-ups on trigger, device operations beyond
+    # device_list on search, and image generation and delegation on demand in v2.
+    # False always offers these tools.
     on_demand_tool_exposure: bool = True
     bash_default_timeout_seconds: int = Field(default=300, ge=1, le=3600)
     bash_max_timeout_seconds: int = Field(default=1200, ge=1, le=7200)

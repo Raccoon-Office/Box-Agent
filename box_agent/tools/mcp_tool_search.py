@@ -1254,7 +1254,10 @@ class MCPToolExposureManager:
             deferred = self._deferred_local_names_provider()
             for name, tool in self._stable_candidates.items():
                 # JSONL queries always use explicit search in v2, including inside Skills.
-                if (name == "query_jsonl" or name not in DISCOVERABLE_LOCAL_NAMES or name in deferred
+                # A plugin can enable background delegation mid-turn. Deliver the
+                # current wait/read/cancel schema in history, keeping the prefix stable.
+                required = name in DISCOVERABLE_LOCAL_NAMES and name not in deferred
+                if (name == "query_jsonl" or not (required or getattr(tool, "turn_scoped_schema", False))
                         or getattr(tool, "mcp_tool_id", None) is not None
                         or not self.is_discoverable(tool) or not self.is_current_target(name, tool)):
                     continue

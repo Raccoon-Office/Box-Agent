@@ -81,20 +81,14 @@ class RequestUserDecisionTool(Tool):
                 "default still waits for a person, never a model-selected alternative. "
             )
         return (
-            "Pause for one finite, user-visible decision whose options materially change the "
-            "deliverable, scope, format, or other user-facing outcome. Not for internal "
-            "implementation choices (choose those yourself), missing facts (use request_user_input), "
-            "or command-execution or image-generation/editing authorization (call the operation tool "
-            "and let its runtime handle approval). Clarify unresolved content, targets, or scope only. "
-            "If a safe path does not change the user-visible outcome, do not call this tool. "
-            "Provide 2-6 concise options with stable IDs. Prefer progress over waiting: when one "
-            "option safely continues the user's explicit request, put it first, set it as the default "
-            "and request a 30 second timeout. A timeout default is allowed only when it preserves the "
-            "user's stated intent, is low-risk and reversible, and must come with the default, risk, "
-            "reversibility and intent-preservation declarations; the runtime decides whether automatic "
-            "submission is allowed and denies it for sensitive or unsafe choices. When the user's "
-            "preference is unknown and must be chosen by the user, omit the default, timeout and "
-            "safety declarations to wait for a manual "
+            "Ask about material user-facing choices. Clarify unresolved content, targets, or scope only. "
+            "For internal or immaterial choices do not call this tool. Missing facts use request_user_input. "
+            "For command-execution or image-generation/editing authorization, call the operation and "
+            "let its runtime handle approval. Offer 2-6 options with stable IDs. Prefer progress over waiting. "
+            "If a low-risk reversible choice safely continues the user's explicit request, put it first, "
+            "declare risk, reversibility and preserved intent, and request a 30-second default. "
+            "Runtime denies unsafe or sensitive defaults. For manual choice omit default, timeout and safety "
+            "declarations and wait for a manual "
             f"{unattended_policy}After calling this tool, end the turn and do not repeat the options "
             "in Markdown."
         )
@@ -152,10 +146,8 @@ class RequestUserDecisionTool(Tool):
                     "maximum": _MAX_AUTO_SUBMIT_SECONDS,
                     "default": 30,
                     "description": (
-                        "Optional timeout; omit to wait for the user without automatic selection. "
-                        "The runtime may remove it. Requires a default "
-                        "option plus low risk, reversible, and intent-preserving declarations. "
-                        "Request 30 seconds when those conditions hold."
+                        "Request 30 seconds only with a low-risk, reversible, intent-preserving default. "
+                        "Omit for manual choice. Runtime may deny."
                     ),
                 },
                 "risk_level": {

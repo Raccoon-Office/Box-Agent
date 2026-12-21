@@ -1647,12 +1647,12 @@ class BashTool(Tool):
         shell = "PowerShell" if powershell else "bash"
         listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
         python = managed_python_shell_command(self.shell_name)
-        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Foreground timeout (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) in seconds. Background starts return a bash_id for bash_output and bash_kill.
-Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
-Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
-If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
-Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
-Do not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request."""
+        description = f"""Execute {shell} commands. Foreground seconds (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}). Background returns bash_id for bash_output and bash_kill.
+Call directly for clear commands and targets, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
+Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or use local_environment(action="ensure"). Join active installs. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
+If the user forbids installation, avoid provisioning including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed.
+Read via read_file. For searches use glob/grep when available or search_files. Use bash rg only for specialized operations like counts. List with {listing}.
+Without explicit request never commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config."""
         if not self.is_windows and platform.system() == "Darwin":
             description += """
 Host platform: macOS. System strings does not support GNU encoding options: -e, -el, -e l or --encoding. Do not use these options with macOS system strings. For UTF-16LE binary text, use execute_code or application-managed Python to read bytes and decode the required encoding. Simply removing the encoding option can lose Unicode text; raw string candidates do not establish document structure or page order."""
@@ -1679,10 +1679,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 "timeout": {
                     "type": "integer",
                     "description": (
-                        "Optional: Timeout in seconds "
-                        f"(default: {self.default_timeout_seconds}, "
-                        f"max: {self.max_timeout_seconds}). "
-                        "Only applies to foreground commands."
+                        "Foreground timeout in seconds."
                     ),
                     "minimum": 1,
                     "maximum": self.max_timeout_seconds,
@@ -1690,7 +1687,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 },
                 "run_in_background": {
                     "type": "boolean",
-                    "description": "Optional: Set to true to run the command in the background. Use this for long-running commands like servers. You can monitor output using bash_output tool.",
+                    "description": "Run in background, e.g. servers.",
                     "default": False,
                 },
                 "temporary_files": {
@@ -1703,17 +1700,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     "type": "string",
                     "enum": [BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME],
                     "description": (
-                        "Optional background-process lifetime. 'turn' (default) is for "
-                        "the agent's own checks, such as previewing a page it built: "
-                        "bash_kill it as soon as the check is done; anything left is "
-                        "reclaimed when the turn ends. Use 'runtime' only when the user "
-                        "explicitly wants to use the service or command after the final "
-                        "response (e.g. 'start it so I can look'): after validating, close "
-                        "only the automation browser and keep the shell running; the final "
-                        "response gives the URL and bash_id and says it runs until "
-                        "bash_kill, a Box-Agent restart or client exit. Fully consumed, "
-                        "completed shell history is limited to the most recent 128 "
-                        "records per runtime."
+                        "For checks use turn and bash_kill promptly. Remaining turn jobs stop at turn end. "
+                        "Use runtime only for explicit post-reply use. Validate, close only the automation "
+                        "browser, leave the service running and report URL, bash_id and lifetime "
+                        "(until bash_kill, Box-Agent restart or client exit). Only the last 128 fully "
+                        "consumed completed records are retained per runtime."
                     ),
                     "default": BASH_LIFETIME_TURN,
                 },
