@@ -99,6 +99,21 @@ def current_tool_run_control() -> RunControl | None:
     return _turn_control.get()
 
 
+class CancelScope:
+    """Rebindable cancellation predicate so an adopted task can switch owners."""
+
+    __slots__ = ("_checker",)
+
+    def __init__(self, checker: Callable[[], bool]) -> None:
+        self._checker = checker
+
+    def rebind(self, checker: Callable[[], bool]) -> None:
+        self._checker = checker
+
+    def __call__(self) -> bool:
+        return self._checker()
+
+
 @contextmanager
 def bind_tool_cancellation(
     is_cancelled: Callable[[], bool], control: RunControl | None = None,
@@ -106,7 +121,11 @@ def bind_tool_cancellation(
     """Carry cancellation through ordinary and delegated invocation wrappers."""
     parent = _cancel_checker.get()
     scope = _turn_control.set(control) if control is not None else None
-    token = _cancel_checker.set(lambda: is_cancelled() or (parent is not None and parent()))
+    if isinstance(is_cancelled, CancelScope):
+        checker: Callable[[], bool] = is_cancelled
+    else:
+        checker = lambda: is_cancelled() or (parent is not None and parent())
+    token = _cancel_checker.set(checker)
     try:
         yield
     finally:
@@ -203,6 +222,8 @@ class ToolInvocationContext:
     interruption_receipt: ToolInterruptionReceipt | None = None
     # Shared only by calls issued together, before the model can observe results.
     batch_token: object | None = None
+    # Session-scoped background job registry when background execution is enabled.
+    job_registry: Any = None
 
 
 class Tool:
@@ -211,6 +232,7 @@ class Tool:
     aliases: tuple[str, ...] = ()
     parallel_safe: bool = False
     supports_parallel_handoff: bool = False
+    background_capable: bool = False
     allowed_during_wrapup: bool = False
     # Trusted opt-in: identical calls in one model response may share an
     # execution and its outcome (including failure). This also skips per-call

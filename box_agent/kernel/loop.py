@@ -1062,11 +1062,33 @@ async def _run_agent_loop_impl(
             skill_subjects=tuple(s for s in subjects if s.kind == "skill"), workspace=workspace_dir or "",
         )
 
+    # Resolve session-scoped background job registry from offered tools when present.
+    job_registry = next(
+        (
+            getattr(tool, "job_registry", None)
+            for tool in tools.values()
+            if getattr(tool, "job_registry", None) is not None
+        ),
+        None,
+    )
+    if job_registry is None and any(
+        getattr(tool, "background_capable", False) or getattr(tool, "supports_parallel_handoff", False)
+        for tool in tools.values()
+    ):
+        from ..tools.jobs import BackgroundJobRegistry
+
+        job_registry = BackgroundJobRegistry()
+    if job_registry is not None and inject_queue is None:
+        inject_queue = InjectionManager()
+
     tool_run_context = ToolRunContext(
         messages=messages, hooks=hook_mgr, result_storage=result_storage,
         hook_dispatch=_services.hook_dispatch, hook_context=_services.hook_context,
         is_cancelled=cancelled, record_call=tool_messages.record_call,
         run_control=run_control if hasattr(run_control, "own_invocations") else None,
+        job_registry=job_registry,
+        inject_queue=inject_queue,
+        step_getter=lambda: compaction_state.step,
         flush_calls=tool_messages.flush_calls,
         commit_result=tool_messages.commit_result,
         validate_followup=validate_followup,
@@ -1383,6 +1405,75 @@ async def _run_agent_loop_impl(
             )
             yield event
 
+    from ..tools.jobs import build_lost_jobs_injection, record_job_notice_committed, wait_first
+
+    async def _park_for_background_jobs(park_step: int) -> AsyncIterator[AgentEvent]:
+        """Keep the turn open while turn-scoped background jobs run."""
+        assert job_registry is not None
+        activity_interval = max(0.5, float(_runtime_defaults.tool_activity_interval_seconds))
+        coalesce_seconds = 0.1
+        last_activity = perf_counter()
+        has_wait_cancel = run_control is not None and hasattr(run_control, "wait_cancelled")
+        while (
+            not cancelled()
+            and job_registry.has_active_turn_jobs()
+            and (inject_queue is None or inject_queue.empty())
+        ):
+            job_registry.clear_change_event()
+            if (
+                cancelled()
+                or not job_registry.has_active_turn_jobs()
+                or (inject_queue is not None and not inject_queue.empty())
+            ):
+                break
+            waitables: list[Any] = [job_registry.change_event.wait()]
+            if isinstance(inject_queue, InjectionManager):
+                waitables.append(inject_queue.item_ready_event.wait())
+            if has_wait_cancel:
+                waitables.append(run_control.wait_cancelled())
+            poll_timeout = (
+                activity_interval
+                if has_wait_cancel
+                else min(activity_interval, float(_runtime_defaults.tool_event_poll_interval_seconds))
+            )
+            await wait_first(waitables, poll_timeout)
+            if cancelled():
+                break
+            if inject_queue is not None and not inject_queue.empty():
+                is_user_steer = (
+                    isinstance(inject_queue, InjectionManager)
+                    and inject_queue.user_steer_event.is_set()
+                )
+                if not is_user_steer and job_registry.has_active_turn_jobs():
+                    steer_waitables: list[Any] = []
+                    if isinstance(inject_queue, InjectionManager):
+                        steer_waitables.append(inject_queue.user_steer_event.wait())
+                    if has_wait_cancel:
+                        steer_waitables.append(run_control.wait_cancelled())
+                    await wait_first(steer_waitables, coalesce_seconds)
+                break
+            now = perf_counter()
+            if now - last_activity >= activity_interval:
+                active = job_registry.active_jobs(lifetime="turn")
+                yield LLMActivityEvent(
+                    step=park_step,
+                    payload={
+                        "phase": "waiting_on_background_jobs",
+                        "active_jobs": [job.snapshot() for job in active],
+                    },
+                )
+                last_activity = now
+
+    # Surface any crash-lost background jobs once at the start of a resumed turn.
+    lost_injection = build_lost_jobs_injection(session_log)
+    if lost_injection is not None:
+        if inject_queue is None:
+            inject_queue = InjectionManager()
+        if isinstance(inject_queue, InjectionManager):
+            inject_queue.submit(lost_injection)
+        else:
+            inject_queue.put_nowait(lost_injection)
+
     # Explicitly bounded runs get one extra iteration for their final answer.
     steps = step_counter() if max_steps is None else range(max_steps + 1)
     for step in steps:
@@ -1432,6 +1523,12 @@ async def _run_agent_loop_impl(
                                                  skill_reader=context_engine.tool_reader if context_engine is not None else None),
                     )
                     expose_gate_tools()
+                if (injection.kind is InjectionKind.BACKGROUND_JOB
+                        and injected_event.status == "injected"):
+                    record_job_notice_committed(
+                        job_registry, session_log, injection.injection_id,
+                        turn_id=turn_id, step=step + 1,
+                    )
                 yield injected_event
 
         plan_approval_gate_enabled = (
@@ -3111,7 +3208,29 @@ async def _run_agent_loop_impl(
             # so input that arrived with the final answer reaches the next step.
             async for event in apply_local_replies(step):
                 yield event
-            if cancelled() or (inject_queue is not None and not inject_queue.empty()):
+            if (
+                not cancelled()
+                and (inject_queue is None or inject_queue.empty())
+                and job_registry is not None
+                and not step_budget_exhausted
+                and job_registry.has_active_turn_jobs()
+            ):
+                async for park_event in _park_for_background_jobs(step + 1):
+                    yield park_event
+                if not await run_checkpoint():
+                    yield await cancellation_done_event()
+                    return
+                async for event in apply_local_replies(step):
+                    yield event
+            if (
+                cancelled()
+                or (inject_queue is not None and not inject_queue.empty())
+                or (
+                    job_registry is not None
+                    and not step_budget_exhausted
+                    and job_registry.has_active_turn_jobs()
+                )
+            ):
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 if hook_mgr.hooks:
@@ -3137,7 +3256,15 @@ async def _run_agent_loop_impl(
             )
             async for event in apply_local_replies(step):
                 yield event
-            if cancelled() or (inject_queue is not None and not inject_queue.empty()):
+            if (
+                cancelled()
+                or (inject_queue is not None and not inject_queue.empty())
+                or (
+                    job_registry is not None
+                    and not step_budget_exhausted
+                    and job_registry.has_active_turn_jobs()
+                )
+            ):
                 continue
             if completion_issues:
                 message = "Completion blocked: " + "\n".join(

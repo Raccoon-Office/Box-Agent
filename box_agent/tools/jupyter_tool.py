@@ -25,7 +25,16 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
-from .base import Tool, ToolResult, current_tool_run_control
+from .base import (
+    CancelScope,
+    Tool,
+    ToolInvocationContext,
+    ToolResult,
+    bind_tool_cancellation,
+    current_tool_run_control,
+    tool_cancellation_requested,
+)
+from .jobs import BackgroundJobRegistry, JOB_LIFETIME_TURN
 from .jupyter_output import _png_versions, _strip_plot_data
 from .kernel_attachment_guard import (
     ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
@@ -55,6 +64,7 @@ IS_FROZEN = getattr(sys, "frozen", False)
 KERNEL_EXEC_TIMEOUT = "KERNEL_EXEC_TIMEOUT"
 _SANDBOX_PREPARE_TIMEOUT_SECONDS = 60.0
 _KERNEL_START_TIMEOUT_SECONDS = 60.0
+_BACKGROUND_CELL_MAX_TIMEOUT_SECONDS = 600
 _KERNEL_STOP_TIMEOUT_SECONDS = 5.0
 
 # Environment bootstrap runs before a tool call can return anything to the
@@ -1813,7 +1823,9 @@ class JupyterSandboxTool(Tool):
     - %pip install support for additional packages
     """
 
+    background_capable = True
     _sessions: dict[str, "JupyterKernelSession | InProcessKernelSession"] = {}
+    _busy_kernels: set[str] = set()
     # A discarded busy kernel must never return to the execution pool, even
     # when closing it fails. Retain each instance and its trusted owner for retry.
     _retired_sessions: dict[int, tuple[str, "JupyterKernelSession | InProcessKernelSession"]] = {}
@@ -1827,6 +1839,8 @@ class JupyterSandboxTool(Tool):
         process_owner_id: str | None = None,
         skill_scratch_dir: SessionSkillScratch | None = None,
         permission_engine: PermissionEngine | None = None,
+        job_registry: BackgroundJobRegistry | None = None,
+        promote_on_timeout: bool = True,
     ):
         """Initialize sandbox tool.
 
@@ -1835,6 +1849,10 @@ class JupyterSandboxTool(Tool):
             runtime_env: Host runtime environment exported by env_context.
             process_owner_id: Trusted host session identity used to namespace
                 persistent kernels. Model-provided session IDs never cross it.
+            job_registry: Optional session-scoped registry for timeout promotion.
+            promote_on_timeout: When True and a job_registry is available, a
+                foreground cell that exceeds ``timeout`` continues in the
+                background instead of discarding the kernel.
         """
         self.workspace_dir = workspace_dir
         self._perm = permission_engine
@@ -1842,10 +1860,20 @@ class JupyterSandboxTool(Tool):
         self.runtime_env.pop("BOX_AGENT_OUTPUT_DIR", None)
         self._skill_scratch_dir = skill_scratch_dir
         self.process_owner_id = (process_owner_id or "").strip()
+        self.job_registry = job_registry
+        self.promote_on_timeout = promote_on_timeout
         self._session_id: Optional[str] = None
         self._requires_subprocess = False
         # Optional ACP host binding. CLI and older hosts retain their existing behavior.
         self.runtime_preparer: Callable[[], Awaitable[None]] | None = None
+
+    async def _invoke_validated(
+        self,
+        arguments: dict[str, Any],
+        *,
+        context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        return await self.execute(**arguments, _invocation_context=context)
 
     def fork_for_child(self, child_id: str) -> "JupyterSandboxTool":
         """Reuse runtime settings while isolating a trusted child's kernels."""
@@ -2114,6 +2142,11 @@ If the user forbids installation, do not install packages or trigger environment
                     "type": "string",
                     "description": "Optional absolute path to a verified application-managed Python with ipykernel. Prefer omitting this to use the default managed environment. Do not use this parameter to switch to a system, project or third-party runtime. Retained for this kernel session; a path change requires a new session_id.",
                 },
+                "run_in_background": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Use a distinct session_id if running another cell concurrently.",
+                },
             },
             "required": ["code"],
         }
@@ -2137,6 +2170,9 @@ If the user forbids installation, do not install packages or trigger environment
         session_id: Optional[str] = None,
         timeout: int = 60,
         python_path: str | None = None,
+        run_in_background: bool = False,
+        *,
+        _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         """Execute Python code in sandbox with persistent kernel.
 
@@ -2333,6 +2369,18 @@ If the user forbids installation, do not install packages or trigger environment
                 )
 
         session = self._sessions[session_key]
+        if session_key in self._busy_kernels:
+            return ToolResult(
+                success=False,
+                content="",
+                error=(
+                    f"KERNEL_BUSY: Jupyter kernel session '{session_id}' is currently busy "
+                    "executing another cell (e.g. a background job). Wait for it to finish, "
+                    "stop it with job_kill, or specify a different session_id."
+                ),
+                raw_output={"code": "KERNEL_BUSY", "session_id": session_id},
+            )
+        self._busy_kernels.add(session_key)
 
         # Snapshot files in workspace BEFORE execution to detect new ones
         workspace = session.workspace
@@ -2342,8 +2390,111 @@ If the user forbids installation, do not install packages or trigger environment
         # Execute code — run synchronous kernel execute in a thread to avoid
         # blocking the event loop (pip installs inside %pip or auto-install can
         # take minutes).  Wrap with an overall timeout as a safety net.
-        _EXEC_TIMEOUT = timeout + 15  # write-guard setup (10s) and cleanup (5s)
         execute_code = self._execute_session_code
+
+        registry = (
+            _invocation_context.job_registry
+            if _invocation_context is not None and _invocation_context.job_registry is not None
+            else self.job_registry
+        )
+        can_promote = (
+            not run_in_background
+            and self.promote_on_timeout
+            and registry is not None
+            and registry.has_capacity()
+        )
+        cell_timeout = (
+            max(timeout, _BACKGROUND_CELL_MAX_TIMEOUT_SECONDS)
+            if (run_in_background or can_promote)
+            else timeout
+        )
+        cell_kwargs = dict(
+            session=session,
+            session_id=session_id,
+            session_key=session_key,
+            env=env,
+            workspace=workspace,
+            pre_files=pre_files,
+            execute_code=execute_code,
+            code=code,
+            timeout=cell_timeout,
+        )
+        if not can_promote:
+            return await self._execute_cell(**cell_kwargs)
+
+        assert registry is not None
+        cancel_scope = CancelScope(tool_cancellation_requested)
+
+        async def _run_scoped_cell() -> ToolResult:
+            with bind_tool_cancellation(cancel_scope):
+                return await self._execute_cell(**cell_kwargs)
+
+        cell_task = asyncio.create_task(_run_scoped_cell())
+        promoted = False
+        try:
+            try:
+                return await asyncio.wait_for(asyncio.shield(cell_task), timeout=timeout)
+            except asyncio.TimeoutError:
+                origin_call_id = (
+                    _invocation_context.parent_tool_call_id if _invocation_context is not None else ""
+                )
+                job = registry.adopt_task_job(
+                    kind=self.name,
+                    label=code,
+                    task=cell_task,
+                    cancel_scope=cancel_scope,
+                    lifetime=JOB_LIFETIME_TURN,
+                    origin_call_id=origin_call_id,
+                    origin_tool_name=self.name,
+                )
+                if job is not None:
+                    promoted = True
+                    return ToolResult(
+                        success=True,
+                        content=(
+                            f"[Still running after {timeout}s; moved to background job {job.job_id} "
+                            f"(session '{session_id}' remains busy until it finishes; use a different "
+                            "session_id for concurrent cells). Do not re-run it; completion will be "
+                            "delivered automatically, or inspect/stop with job_output / job_kill.]"
+                        ),
+                        raw_output={
+                            "code": "BACKGROUND_JOB_PROMOTED",
+                            "job_id": job.job_id,
+                            "kind": self.name,
+                            "lifetime": JOB_LIFETIME_TURN,
+                            "session_id": session_id,
+                            "timeout_seconds": timeout,
+                        },
+                    )
+                cell_task.cancel()
+                await asyncio.gather(cell_task, return_exceptions=True)
+                return ToolResult(
+                    success=False,
+                    content="",
+                    error=(
+                        f"Code execution timed out ({timeout}s) and background job limit is full. "
+                        "The kernel was reset. Stop an unneeded job with job_kill or retry."
+                    ),
+                )
+        finally:
+            if not promoted and not cell_task.done():
+                cell_task.cancel()
+                await asyncio.gather(cell_task, return_exceptions=True)
+
+    async def _execute_cell(
+        self,
+        *,
+        session: "JupyterKernelSession | InProcessKernelSession",
+        session_id: str,
+        session_key: str,
+        env: SandboxEnvironment,
+        workspace: Path,
+        pre_files: set[Path],
+        execute_code: Callable[..., Any],
+        code: str,
+        timeout: int,
+    ) -> ToolResult:
+        _EXEC_TIMEOUT = timeout + 15  # write-guard setup (10s) and cleanup (5s)
         try:
             stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
 
@@ -2448,6 +2599,8 @@ If the user forbids installation, do not install packages or trigger environment
                 content="",
                 error=f"Execution failed: {str(e)}",
             )
+        finally:
+            self._busy_kernels.discard(session_key)
     _MODULE_TO_PIP = {
         "sklearn": "scikit-learn",
         "cv2": "opencv-python",

@@ -68,6 +68,9 @@ class ToolRunContext:
     completion_gates: dict[str, Any] = field(default_factory=dict)
     managed_browser_click_requested: bool = False
     run_control: RunControl | None = None
+    job_registry: Any = None
+    inject_queue: Any = None
+    step_getter: Callable[[], int | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)

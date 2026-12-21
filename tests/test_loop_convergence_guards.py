@@ -28,7 +28,8 @@ from box_agent.tools.argument_limits import (
     RECOMMENDED_WRITE_FILE_CHUNK_CHARS,
 )
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
-from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashOutputResult, BashOutputTool
+from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashOutputResult
+from box_agent.tools.jobs import BackgroundJobRegistry, JobOutputTool
 from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
 from box_agent.tools.engine.budget import ToolBudgetState
@@ -151,9 +152,9 @@ async def test_repeated_waits_prompt_the_next_request_once_and_allow_more_work(t
         messages=[Message(role="user", content="Make a preview.")],
         workspace_dir=str(tmp_path), max_steps=8, no_progress_limit=1,
     )]
-    notices = [e.content for e in events if isinstance(e, InjectedMessageEvent) and "重新评估等待策略" in e.content]
+    notices = [e.content for e in events if isinstance(e, InjectedMessageEvent) and "后台任务完成后会自动通知" in e.content]
     assert len(notices) == 1
-    assert "先做能独立推进的工作" in notices[0] and "单独调用 bash_output" in notices[0]
+    assert "先做能独立推进的工作" in notices[0] and "job_output" in notices[0]
     assert not any(notices[0] in str(m.content) for m in llm.requests[1])
     assert any(notices[0] in str(m.content) for m in llm.requests[2])
     assert len([e for e in events if isinstance(e, ToolCallResult) and e.success]) == len(calls)
@@ -165,15 +166,20 @@ async def test_repeated_waits_prompt_the_next_request_once_and_allow_more_work(t
 async def test_background_read_error_preserves_output_and_exit_code_for_next_request(
     tmp_path, monkeypatch, size, error_size,
 ):
-    shell = BackgroundShell("render", "render", SimpleNamespace(returncode=7), 0, owner_id="owner")
+    registry = BackgroundJobRegistry(owner_id="owner")
+    job = registry.register_job(kind="bash", label="render", owner_id="owner", job_id="render")
     output = "preview saved\n" + "x" * size + "\nlast frame"
-    shell.add_output(output)
-    shell.output_error = "Failed to read background output: " + "y" * error_size + "pipe closed"
-    shell.update_status(False, 7)
-    monkeypatch.setattr(BackgroundShellManager, "_shells", {shell.bash_id: shell})
-    reader = BashOutputTool("owner")
+    job.append_text(output)
+    registry.settle(
+        job.job_id,
+        status="failed",
+        cause="producer",
+        exit_code=7,
+        output_error="Failed to read background output: " + "y" * error_size + "pipe closed",
+    )
+    reader = JobOutputTool(job_registry=registry, process_owner_id="owner")
     call = ToolCall(id="wait", type="function", function=FunctionCall(
-        name="bash_output", arguments={"bash_id": shell.bash_id, "wait_seconds": 30, "wait_for": "completion"},
+        name="job_output", arguments={"job_id": job.job_id, "wait": True, "timeout_ms": 30000, "wait_for": "completion"},
     ))
     llm = _ScriptedVisionLLM([call, "Use the saved preview."])
     events = [event async for event in run_agent_loop(
@@ -181,8 +187,8 @@ async def test_background_read_error_preserves_output_and_exit_code_for_next_req
         workspace_dir=str(tmp_path), tool_result_storage=ToolResultStorage(tmp_path), max_steps=3,
     )]
     message = next(m.content for m in llm.requests[1] if m.tool_call_id == "wait")
-    assert "pipe closed" in message and "[status]:\nerror" in message
-    assert "preview saved" in message and "last frame" in message and "[exit_code]:\n7" in message
+    assert "pipe closed" in message and "status: failed" in message
+    assert "preview saved" in message and "last frame" in message and "exit_code: 7" in message
     assert len(message) < 10_000
     assert message.count("pipe closed") == 1
     if size:
@@ -190,12 +196,12 @@ async def test_background_read_error_preserves_output_and_exit_code_for_next_req
         full = saved.read_text(encoding="utf-8")
         assert output in full
         if error_size:
-            assert shell.output_error in full
+            assert job.output_error in full
     else:
         assert "Full output saved to:" not in message
     assert not next(event for event in events if isinstance(event, ToolCallResult)).success
     assert events[-1].stop_reason == "end_turn"
-    assert (await reader.execute(shell.bash_id)).stdout == ""
+    assert "(no new output)" in (await reader.execute(job.job_id)).content
 
 
 def test_unchanged_queries_notice_once_and_reset_when_progress_resumes():
@@ -222,9 +228,13 @@ def test_background_polling_distinguishes_new_lines_even_when_text_repeats():
     guidance = WaitGuidance()
 
     def check(shell="a", line="", status="running"):
-        result = BashOutputResult(success=True, bash_id=shell, status=status, stdout=line,
-                                  stderr="", exit_code=None if status == "running" else 0)
-        guidance.observe("bash_output", {"bash_id": shell}, result)
+        body = line or "(no new output)"
+        result = ToolResult(
+            success=True,
+            content=f"{body}\n[status: {status}]",
+            raw_output={"job": {"jobId": shell, "status": status}},
+        )
+        guidance.observe("job_output", {"job_id": shell}, result)
         return guidance.take()
 
     assert not check() and not check() and not check("b")

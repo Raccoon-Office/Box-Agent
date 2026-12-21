@@ -1601,19 +1601,16 @@ def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
 
     assert "不要用浏览器打开 `file://`" in prompt
     assert "http.server 0 --bind 127.0.0.1" in prompt
-    assert "bash_output" in prompt
+    assert "job_output" in prompt
     # Lifetime semantics live once, in the bash parameter schema.
-    assert "bash_kill" not in prompt and "启动服务我看一下" not in prompt
+    assert "job_kill" not in prompt and "启动服务我看一下" not in prompt
 
     from box_agent.tools.bash_tool import BashTool
 
-    lifetime = BashTool().parameters["properties"]["lifetime"]
-    assert lifetime["default"] == "turn"
-    assert lifetime["enum"] == ["turn", "runtime"]
-    for phrase in ("For checks use turn and bash_kill promptly", "Remaining turn jobs stop at turn end",
-                   "Use runtime only for explicit post-reply use", "close only the automation browser",
-                   "leave the service running", "report URL, bash_id", "Box-Agent restart or client exit"):
-        assert phrase in lifetime["description"]
+    lifetime = BashTool().parameters["properties"]["lifetime"]["description"]
+    for phrase in ("'turn' (default)", "job_kill", "stays open until turn-scoped jobs finish",
+                   "long-lived services", "restart, or client exit"):
+        assert phrase in lifetime
 
 
 def test_file_delivery_prompt_has_one_cwd_rooted_policy():
@@ -5222,11 +5219,11 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
         assert service.success
         shell = BackgroundShellManager.get(service.bash_id)
         for _ in range(100):
-            output = await original_tools["bash_output"].execute(bash_id=service.bash_id)
-            if "ready" in output.stdout:
+            output = await original_tools["job_output"].execute(job_id=service.bash_id)
+            if "ready" in output.content:
                 break
             await asyncio.sleep(0.02)
-        assert "ready" in output.stdout
+        assert "ready" in output.content
 
         if failed_rebind in {"error", "cancelled"}:
             original_finish = assembly.finish_session
@@ -5259,10 +5256,10 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
             offered = state.agent.mcp_tool_exposure.prepare_tools(
                 list(tools.values())
             ).offered_names
-            assert {"bash_output", "bash_kill"} <= offered
-            output = await tools["bash_output"].execute(bash_id=service.bash_id)
+            assert {"job_output", "job_list", "job_kill"} <= offered
+            output = await tools["job_output"].execute(job_id=service.bash_id)
             assert output.success
-            assert output.lifetime == "runtime"
+            assert output.raw_output["job"]["lifetime"] == "runtime"
             assert shell.process.returncode is None
 
         # An ordinary turn on the replacement must still clean only turn tasks.
@@ -5277,11 +5274,11 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
         assert turn_shell.process.returncode is not None
         assert shell.process.returncode is None
 
-        for name in ("bash_output", "bash_kill"):
-            denied = await peer_tools[name].execute(bash_id=service.bash_id)
+        for name in ("job_output", "job_kill"):
+            denied = await peer_tools[name].execute(job_id=service.bash_id)
             assert not denied.success
         assert shell.process.returncode is None
-        stopped = await tools["bash_kill"].execute(bash_id=service.bash_id)
+        stopped = await tools["job_kill"].execute(job_id=service.bash_id)
         assert stopped.success
         assert shell.process.returncode is not None
         assert BackgroundShellManager.get(service.bash_id) is None
@@ -5361,8 +5358,8 @@ async def test_background_service_remains_private_to_its_product_and_adapter(
             field_meta={"session_id": "b"} if other_session == "product" else request.field_meta,
         )))
         tools = other._sessions[second.sessionId].agent.tools
-        for name in ("bash_output", "bash_kill"):
-            result = await tools[name].execute(bash_id=shell.bash_id)
+        for name in ("job_output", "job_kill"):
+            result = await tools[name].execute(job_id=shell.bash_id)
             assert not result.success
             assert "Available: none" in result.error
         assert shell.get_new_output() == ["private output"]

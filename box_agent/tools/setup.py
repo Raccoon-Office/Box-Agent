@@ -29,7 +29,13 @@ from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
 from box_agent.llm.task_budgets import LONG_TASK_MAX_OUTPUT_TOKENS
 from box_agent.tools.base import Tool
 from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
-from box_agent.tools.bash_tool import BashKillTool, BashOutputTool, BashTool
+from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.jobs import (
+    BackgroundJobRegistry,
+    JobKillTool,
+    JobListTool,
+    JobOutputTool,
+)
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file import JsonlQueryTool, ReadTool
 from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
@@ -236,14 +242,14 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     recipe are dropped when the session lacks those tools.
     """
     image = tools is None or "generate_image" in tools
-    background_shell = tools is None or {"bash", "bash_output", "bash_kill"} <= set(tools)
+    background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
     preview_directory = '"$PWD"'
     # Turn/runtime semantics and cleanup live in the bash ``lifetime``
     # parameter; the system prompt only routes previews away from file://.
     preview_guidance = (
         "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`；用 bash 后台运行 "
         "`${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 "
-        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `bash_output` 读端口后访问 "
+        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `job_output` 读端口后访问 "
         "`http://127.0.0.1:<port>/...`。"
     )
     prompt = (
@@ -408,16 +414,12 @@ async def initialize_base_tools(
             f"{Colors.RESET}"
         )
 
-    # 1. Bash auxiliary tools (output monitoring and kill)
-    # Note: BashTool itself is created in add_workspace_tools() with workspace_dir as cwd
+    # 1. Background job control tools (static surface for background-capable tools)
     if config.tools.enable_bash:
-        bash_output_tool = BashOutputTool()
-        tools.append(bash_output_tool)
-        _out(f"{Colors.GREEN}✅ Loaded Bash Output tool{Colors.RESET}")
-
-        bash_kill_tool = BashKillTool()
-        tools.append(bash_kill_tool)
-        _out(f"{Colors.GREEN}✅ Loaded Bash Kill tool{Colors.RESET}")
+        tools.append(JobOutputTool())
+        tools.append(JobListTool())
+        tools.append(JobKillTool())
+        _out(f"{Colors.GREEN}✅ Loaded Background Job tools (job_output, job_list, job_kill){Colors.RESET}")
 
     # 1b. Scheduled-task draft tool (workspace-independent).
     # Pops a pre-filled "create scheduled task" window on the desktop host via
@@ -780,6 +782,8 @@ def _workspace_tool_registrations(
         workspace_dir, permission_engine=permission_engine, builtin_skills_dir=builtin_skills_dir,
     )
 
+    session_job_registry = BackgroundJobRegistry(owner_id=process_owner_id)
+
     if config.tools.enable_bash:
         def pptx_sync_scripts() -> tuple[Path, ...] | Path | None:
             relative_path = "scripts/sync_image_manifest_status.js"
@@ -806,17 +810,26 @@ def _workspace_tool_registrations(
                 builtin_skills_dir=builtin_skills_dir,
                 pptx_sync_script_provider=pptx_sync_scripts if skill_loader is not None else None,
                 process_owner_id=process_owner_id,
+                job_registry=session_job_registry,
                 bypass_dangerous_command_approval=bypass_dangerous_command_approval,
                 default_timeout_seconds=config.tools.bash_default_timeout_seconds,
                 max_timeout_seconds=config.tools.bash_max_timeout_seconds,
             )
 
         yield "bash", create_bash
-        if process_owner_id is not None:
-            # Session-scoped tools override their process-global base instances.
-            yield "bash_output", lambda: BashOutputTool(process_owner_id=process_owner_id)
-            yield "bash_kill", lambda: BashKillTool(process_owner_id=process_owner_id)
         _out(f"{Colors.GREEN}✅ Loaded Bash tool (cwd: {relative_root}){Colors.RESET}")
+
+    if config.tools.enable_bash or (config.tools.enable_sub_agent and llm is not None) or sandbox_mode:
+        # Session-scoped job controls override process-global base instances.
+        yield "job_output", lambda: JobOutputTool(
+            job_registry=session_job_registry, process_owner_id=process_owner_id,
+        )
+        yield "job_list", lambda: JobListTool(
+            job_registry=session_job_registry, process_owner_id=process_owner_id,
+        )
+        yield "job_kill", lambda: JobKillTool(
+            job_registry=session_job_registry, process_owner_id=process_owner_id,
+        )
 
     # File tools retain workspace scope and resolve relative paths from cwd.
     if config.tools.enable_file_tools:
@@ -951,6 +964,7 @@ def _workspace_tool_registrations(
                 runtime_env=sandbox_runtime_env,
                 process_owner_id=process_owner_id,
                 skill_scratch_dir=skill_scratch_dir,
+                job_registry=session_job_registry,
             )
             return sandbox_tool
 

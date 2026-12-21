@@ -147,6 +147,9 @@ KNOWN_EVENT_TYPES = frozenset(
         "compaction/summary",
         "compaction/end",
         "subagent/descriptor",
+        "job/registered",
+        "job/settled",
+        "job/notice",
     }
 )
 
@@ -1863,10 +1866,67 @@ class SessionLog:
         )
         return closers
 
+    def unnotified_lost_jobs(self) -> list[dict[str, Any]]:
+        """Return crash-lost background jobs that have not yet been surfaced via job/notice."""
+        registered: dict[str, dict[str, Any]] = {}
+        lost: dict[str, dict[str, Any]] = {}
+        notified: set[str] = set()
+        for event in self._active_events():
+            event_type = event.get("type")
+            data = event.get("data", {})
+            if event_type == "job/registered":
+                jid = str(data.get("job_id") or "")
+                if jid:
+                    registered[jid] = dict(data)
+            elif event_type == "job/settled":
+                jid = str(data.get("job_id") or "")
+                if jid:
+                    if data.get("status") == "lost":
+                        lost[jid] = {**registered.get(jid, {}), **data}
+                    else:
+                        lost.pop(jid, None)
+            elif event_type == "job/notice":
+                for jid in data.get("job_ids") or ():
+                    notified.add(str(jid))
+        return [entry for jid, entry in lost.items() if jid not in notified]
+
+    def repair_unsettled_jobs(self) -> list[dict[str, Any]]:
+        """Mark any registered-but-unsettled background jobs as lost on resume."""
+        unsettled: dict[str, dict[str, Any]] = {}
+        for event in self._active_events():
+            event_type = event.get("type")
+            data = event.get("data", {})
+            if event_type == "job/registered":
+                jid = str(data.get("job_id") or "")
+                if jid:
+                    unsettled[jid] = dict(data)
+            elif event_type == "job/settled":
+                jid = str(data.get("job_id") or "")
+                unsettled.pop(jid, None)
+        closers: list[dict[str, Any]] = []
+        for jid, info in unsettled.items():
+            closers.append(
+                self.append(
+                    "job/settled",
+                    {
+                        "job_id": jid,
+                        "status": "lost",
+                        "cause": "interrupted",
+                        "exit_code": None,
+                        "finished_at": None,
+                        "awaited": False,
+                        "label": info.get("label", ""),
+                        "kind": info.get("kind", "job"),
+                    },
+                )
+            )
+        return closers
+
     def prepare_resume(self) -> list[dict[str, Any]]:
         """Close a crash-open lifecycle and durably delimit the loaded prefix."""
 
         appended = self.repair_interrupted_turn()
+        appended.extend(self.repair_unsettled_jobs())
         appended.append(self.append("session/end-seed", {}))
         self.flush()
         return appended

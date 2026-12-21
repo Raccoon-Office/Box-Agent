@@ -468,12 +468,12 @@ def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():
         async def execute(self):
             return ToolResult(success=True, content="ok")
     _, manager, search, engine = make()
-    for tool in [Local("read_file"), Local("query_jsonl"), Local("bash_output"),
-                 Local("bash_kill"), Local("memory_search", explicit=True), Local("append_file")]:
+    for tool in [Local("read_file"), Local("query_jsonl"), Local("job_output"),
+                 Local("job_list"), Local("job_kill"), Local("memory_search", explicit=True), Local("append_file")]:
         engine._tools[tool.name] = tool
     first = engine.prepare_tools()
     names = {definition.name for definition in first.definitions}
-    assert {"read_file", "memory_search", "bash_output", "bash_kill"} <= names
+    assert {"read_file", "memory_search", "job_output", "job_list", "job_kill"} <= names
     assert names.isdisjoint({"query_jsonl", "append_file"})
     engine._tools["append_file"]._model_exposure_direct = True
     assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == [definition.to_schema() for definition in first.definitions]

@@ -766,6 +766,16 @@ prepare_resume 修复未闭合生命周期后写入的恢复边界；不是关�
 
 写入位置：[box_agent/acp/__init__.py:2668](https://github.com/Raccoon-Office/Box-Agent/blob/9f0db4746fd9fba08adbe5580811bab946b6f069/box_agent/acp/__init__.py#L2668)。
 
+### 3.27 job/registered、job/settled、job/notice
+
+记录会话内后台工具调用（`BackgroundJobRegistry`）的注册、结算与完成通知投递，均在 `KNOWN_EVENT_TYPES` 中：
+
+- `job/registered`：`job_id`、`kind`、`label`、`lifetime`（`turn` / `runtime`）、`owner`、`entry`（`explicit` / `handoff`）、`origin{turn_id, step, tool_call_id, tool_name}`、`started_at`。
+- `job/settled`：`job_id`、`status`（`completed` / `failed` / `cancelled` / `lost`）、`cause`（`producer` / `model_kill` / `user_kill` / `turn_cancel` / `session_end` / `shutdown` / `interrupted`）、`exit_code`、`finished_at`、`awaited`。恢复（`prepare_resume`）时，若日志存在未结算的 `job/registered`，追加一条 `status="lost", cause="interrupted"` 的 `job/settled`，绝不自动重跑。
+- `job/notice`：`job_ids`、`delivered_turn_id`、`step`、`message_seq`，记录已投递给模型的完成或丢失通知。
+
+写入位置：`box_agent/tools/jobs/registry.py`、`box_agent/session_log.py`、`box_agent/kernel/loop.py`。
+
 ## 4. 消息及附加字段
 
 ### 4.1 Message

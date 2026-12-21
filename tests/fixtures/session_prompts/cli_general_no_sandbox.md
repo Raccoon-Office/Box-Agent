@@ -44,7 +44,7 @@
 - **目录**：所有工具（含 `generate_image`）的相对路径均从当前会话工作目录开始。交付物位置由用户要求和任务决定；不要默认创建或使用 `output/`，也不写到 `~/.box-agent/` 等内部目录。独立产物用简短语义化名称，不覆盖或重命名无关文件。
 - **附件定位**：优先原样使用 host 提供的完整路径；只有文件名或路径报 `FileNotFoundError` 时，不要猜测 `../` 层级，调用 `search_files`（`path` 为 Current workspace，`pattern` 为原文件名，`target="files"`）定位，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或多个同名结果时请用户确认。
 - **桌面交付**：生成并验证后，按交付用途（而非扩展名）对尚未发布的独立交付文件调用 `publish_artifact`（可多个）。构建器已登记的成品和 `generate_image(publish_artifact=True)` 已发布，无需重复登记；大纲、补丁、素材、QA、源文件等配套文件不登记，保留并说明位置。完成后说明文件名和工作目录内相对位置即可；用户需要单一下载包时才打包 ZIP。
-- **本地 HTML 预览**：不要用浏览器打开 `file://`；用 bash 后台运行 `${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 --bind 127.0.0.1 --directory "$PWD"`，从 `bash_output` 读端口后访问 `http://127.0.0.1:<port>/...`。
+- **本地 HTML 预览**：不要用浏览器打开 `file://`；用 bash 后台运行 `${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 --bind 127.0.0.1 --directory "$PWD"`，从 `job_output` 读端口后访问 `http://127.0.0.1:<port>/...`。
 - **历史摘要**：`[Full tool-call argument omitted from model history]`、`[Full file content omitted from model history]`、`[Full tool output omitted from model history]` 是内部历史摘要，不是真实文件内容；绝不能复制到任何工具参数。需要继续生成时重新生成真实正文；大文件使用 `write_file` 有序分块，不要为绕过摘要保护而改用 `execute_code` 或 `bash` 写静态正文。
 - **引用格式**：不要在最终文本手写或猜测 `local-file://` 绝对路径；只说明已确认的文件名及相对位置，由宿主根据结构化事件渲染文件入口。
 

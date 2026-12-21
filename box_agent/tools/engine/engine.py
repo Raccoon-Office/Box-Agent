@@ -35,7 +35,15 @@ from ...schema import Message, ToolCall
 from ...session_log import SessionLogDurabilityError, run_session_io, run_session_write
 from ...session_trace import emit_session_trace
 from ..background_delegation import batch_checks_enabled, current_jobs, wait_instruction
-from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
+from ..base import (
+    CancelScope,
+    Tool,
+    ToolInvocationContext,
+    ToolInterruptionReceipt,
+    ToolResult,
+    bind_tool_cancellation,
+)
+from ..jobs import BackgroundJobLimitError, BackgroundJobRegistry, JOB_LIFETIME_TURN
 from ..execution_result_tool import ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
@@ -99,6 +107,7 @@ class DefaultToolEngine:
         self._active_calls: AsyncIterator | None = None
         self._batch_token: object | None = None
         self._pause_skill_read = False
+        self._job_registry: BackgroundJobRegistry | None = None
 
     def prepare_tools(
         self,
@@ -172,6 +181,17 @@ class DefaultToolEngine:
         self._empty_search_guidance = False
         self._wait_guidance = WaitGuidance()
         self._execution_targets: dict[str, Tool] = {}
+        self._job_registry = context.job_registry
+        if self._job_registry is not None:
+            self._job_registry.bind_run(
+                session_log=context.session_log,
+                inject_queue=context.inject_queue,
+                turn_id=context.turn_id,
+                step_getter=context.step_getter,
+                tool_result_store=context.result_storage,
+                session_id=context.session_id,
+                is_cancelled=context.is_cancelled,
+            )
         self._scheduler = ToolEngine(
             tools=self._execution_targets, is_cancelled=context.is_cancelled,
             run_control=context.run_control,
@@ -183,12 +203,33 @@ class DefaultToolEngine:
             web_search_concurrency=options.web_search_concurrency,
             web_search_tool_name="web_search",
             passthrough_exceptions=(SessionLogDurabilityError,),
+            adopt_job=self._adopt_background_job if self._job_registry is not None else None,
         )
 
     async def aclose(self) -> None:
         if self._active_calls is not None:
             await self._active_calls.aclose()
             self._active_calls = None
+        if self._job_registry is not None:
+            try:
+                if self._context is not None and self._context.is_cancelled():
+                    cleanup_coro = self._job_registry.cancel_owner(
+                        None,
+                        lifetime=JOB_LIFETIME_TURN,
+                        cause="turn_cancel",
+                    )
+                    cleanup_task = asyncio.create_task(cleanup_coro)
+                    grace = self._options.cancel_grace_seconds if hasattr(self, "_options") else 2.0
+                    _done, pending = await asyncio.wait((cleanup_task,), timeout=grace)
+                    if pending:
+                        control = self._context.run_control
+                        if control is not None:
+                            control.retain_cleanup_task(
+                                cleanup_task, owner=("jobs", self._job_registry.default_owner_id),
+                            )
+            finally:
+                self._job_registry.unbind_run()
+                self._job_registry = None
 
     def budget_guidance(self) -> list[str]:
         """Return original one-shot budget notices at the next request boundary."""
@@ -438,6 +479,127 @@ class DefaultToolEngine:
                      "arguments": call.arguments, **payload},
         )
 
+    @staticmethod
+    def _background_job_label(tool_name: str, arguments: Mapping[str, Any]) -> str:
+        for key in ("title", "command", "task", "code", "query", "path"):
+            value = arguments.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+        return tool_name
+
+    def _start_background_call(self, call: ToolCallRecord) -> ToolResult:
+        tool = call.target
+        assert tool is not None
+        if (
+            getattr(tool, "ends_turn_on_success", False)
+            or tool.invocation_may_require_user_input(call.arguments)
+            or getattr(tool, "transient_followup_allowed", False)
+        ):
+            return ToolResult(
+                success=False,
+                error=f"BACKGROUND_NOT_SUPPORTED: tool '{call.name}' cannot run in the background.",
+                raw_output={"code": "BACKGROUND_NOT_SUPPORTED", "tool": call.name},
+            )
+        registry = self._job_registry
+        if registry is None:
+            return ToolResult(
+                success=False,
+                error="BACKGROUND_UNAVAILABLE: background job registry is not configured.",
+                raw_output={"code": "BACKGROUND_UNAVAILABLE"},
+            )
+        exec_args = dict(call.arguments)
+        base_context = self._invocation_context(call)
+        label = self._background_job_label(call.name, exec_args)
+
+        async def _run_in_bg(progress_queue: asyncio.Queue[Any]) -> ToolResult:
+            ctx = replace(base_context, event_queue=progress_queue, job_registry=None)
+            result = await tool.invoke(exec_args, context=ctx)
+            if result.permission_request is not None:
+                return ToolResult(
+                    success=False,
+                    content=result.content,
+                    error=(
+                        "BACKGROUND_PERMISSION_REQUIRED: "
+                        + (result.error or "Tool required interactive permission while running in background.")
+                    ),
+                    raw_output={"code": "BACKGROUND_PERMISSION_REQUIRED", "tool": call.name},
+                )
+            return result
+
+        try:
+            job = registry.start_coroutine_job(
+                kind=call.name,
+                label=label,
+                coro_factory=_run_in_bg,
+                lifetime=JOB_LIFETIME_TURN,
+                entry="explicit",
+                origin_call_id=call.call_id,
+                origin_tool_name=call.name,
+            )
+        except BackgroundJobLimitError as exc:
+            return ToolResult(
+                success=False,
+                error=str(exc),
+                raw_output={"code": "BACKGROUND_JOB_LIMIT", "active_jobs": exc.active_ids},
+            )
+        call.invoked = True
+        return ToolResult(
+            success=True,
+            content=(
+                f"Background job started with ID: {job.job_id} ({job.kind}: {job.label}). "
+                "Completion will be delivered automatically when it finishes; continue independent "
+                "work or inspect/stop with job_output / job_list / job_kill."
+            ),
+            raw_output={
+                "code": "BACKGROUND_JOB_STARTED",
+                "job_id": job.job_id,
+                "kind": job.kind,
+                "lifetime": job.lifetime,
+            },
+        )
+
+    def _adopt_background_job(
+        self,
+        request: ToolInvocationRequest,
+        task: asyncio.Task[Any],
+        cancel_scope: CancelScope,
+        receipt: ToolInterruptionReceipt,
+    ) -> ToolResult | None:
+        registry = self._job_registry
+        if registry is None:
+            return None
+        label = self._background_job_label(request.tool_name, request.arguments)
+        job = registry.adopt_task_job(
+            kind=request.tool_name,
+            label=label,
+            task=task,
+            cancel_scope=cancel_scope,
+            receipt=receipt,
+            lifetime=JOB_LIFETIME_TURN,
+            origin_call_id=request.call_id,
+            origin_tool_name=request.tool_name,
+            result_extractor=lambda out: out.result if isinstance(out, ToolInvocationCompleted) else out,
+        )
+        if job is None:
+            return None
+        partial_text = ""
+        if receipt.result is not None and receipt.result.content:
+            partial_text = f"{receipt.result.content.rstrip()}\n\n"
+        return ToolResult(
+            success=True,
+            content=(
+                f"{partial_text}[Still running; moved to background job {job.job_id} "
+                f"({job.kind}: {job.label}). Do not re-run it; completion will be delivered "
+                "automatically, or inspect/stop with job_output / job_kill.]"
+            ),
+            raw_output={
+                "code": "BACKGROUND_JOB_PROMOTED",
+                "job_id": job.job_id,
+                "kind": job.kind,
+                "lifetime": job.lifetime,
+            },
+        )
+
     def _request(self, call: ToolCallRecord, prepared: PreparedTools) -> ToolInvocationRequest:
         error = call.rejection if not call.allowed else (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name))
         if call.allowed and call.target is None:
@@ -448,6 +610,14 @@ class DefaultToolEngine:
             result = ToolResult(
                 success=False, content="", error=error or "", raw_output=call.hook_rejection,
             ) if not call.allowed or error else None
+        if (
+            result is None
+            and call.allowed
+            and call.target is not None
+            and getattr(call.target, "background_capable", False)
+            and call.arguments.get("run_in_background") is True
+        ):
+            result = self._start_background_call(call)
         return ToolInvocationRequest(
             call.call_id, call.name, call.arguments, immediate_result=result,
             on_invoke=lambda: setattr(call, "invoked", True),
@@ -466,6 +636,7 @@ class DefaultToolEngine:
             capability_gates=tuple(self._context.completion_gates.values()),
             managed_browser_click_requested=self._context.managed_browser_click_requested,
             browser_qa_budget=self._budget if call.name == "browser_repl_js" else None,
+            job_registry=self._job_registry,
         )
 
     def _log_result(self, call: ToolCallRecord, result: ToolResult) -> None:

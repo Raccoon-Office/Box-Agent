@@ -136,9 +136,13 @@ from box_agent.tools.skill_execution_env import bind_user_source_text
 from box_agent.tools.bash_tool import (
     BASH_LIFETIME_TURN,
     BackgroundShellManager,
-    BashKillTool,
-    BashOutputTool,
     BashTool,
+)
+from box_agent.tools.jobs import (
+    BackgroundJobRegistry,
+    JobKillTool,
+    JobListTool,
+    JobOutputTool,
 )
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
@@ -3465,11 +3469,22 @@ class BoxACPAgent:
                     if isinstance(runtime_tool, JupyterSandboxTool):
                         runtime_environment_tool.runtime_env.update(runtime_tool.runtime_env)
                         runtime_tool.runtime_preparer = runtime_environment_tool.ensure_python
+            from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+            if not hasattr(self, "_job_registries"):
+                self._job_registries: dict[str, BackgroundJobRegistry] = {}
+            session_job_registry = self._job_registries.setdefault(
+                bash_process_owner_id,
+                BackgroundJobRegistry(owner_id=bash_process_owner_id),
+            )
             for tool in tools:
-                # Keep Bash ownership across a rebind while other process-backed
-                # tools (notably Python kernels) remain handle-scoped.
-                if isinstance(tool, (BashTool, BashOutputTool, BashKillTool)):
+                # Keep Bash and background job ownership across a rebind while other
+                # process-backed tools (notably Python kernels) remain handle-scoped.
+                if isinstance(tool, (BashTool, JobOutputTool, JobListTool, JobKillTool)):
                     tool.process_owner_id = bash_process_owner_id
+                    tool.job_registry = session_job_registry
+                elif isinstance(tool, JupyterSandboxTool):
+                    tool.job_registry = session_job_registry
                 if isinstance(tool, SkillHubInstallTool):
                     tool._skill_loader = session_skill_loader
 
@@ -9022,6 +9037,8 @@ async def run_acp_server(config: Config | None = None) -> None:
             await asyncio.gather(task, return_exceptions=True)
 
         async def stop_background_shells():
+            for reg in list(getattr(agent, "_job_registries", {}).values()):
+                await reg.cancel_all(cause="shutdown")
             terminated_bash_ids = await BackgroundShellManager.terminate_all()
             if terminated_bash_ids:
                 log.info(

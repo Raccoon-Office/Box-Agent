@@ -1,0 +1,973 @@
+"""Regression tests for P0/P1 asynchronous background tool execution."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from box_agent.events import (
+    DoneEvent,
+    InjectedMessageEvent,
+    LLMActivityEvent,
+    StopReason,
+    ToolCallResult,
+)
+from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
+from box_agent.kernel.loop import AgentLoopKernel, run_agent_loop
+from box_agent.kernel.ports import KernelServices
+from box_agent.run_control import RunControl
+from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
+from box_agent.session_log import SessionLog
+from box_agent.tools import bash_tool
+from box_agent.tools.base import Tool, ToolResult
+from box_agent.tools.bash_tool import (
+    BASH_LIFETIME_RUNTIME,
+    BASH_LIFETIME_TURN,
+    BackgroundShellManager,
+    BashTool,
+)
+from box_agent.tools.engine.engine import DefaultToolEngine
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup_background_shells():
+    yield
+    await BackgroundShellManager.terminate_all()
+    BackgroundShellManager._shells.clear()
+from box_agent.tools.jobs import (
+    BackgroundJobRegistry,
+    JobKillTool,
+    JobListTool,
+    JobOutputTool,
+)
+from box_agent.tools.jupyter_tool import JupyterSandboxTool
+from box_agent.tools.sub_agent_tool import SubAgentTool
+
+
+class _DummyHooks:
+    hooks: list[Any] = []
+
+    async def fire_agent_start(self, **kwargs: Any) -> None: ...
+    async def fire_step_start(self, **kwargs: Any) -> None: ...
+    async def fire_llm_response(self, **kwargs: Any) -> None: ...
+    async def fire_step_end(self, **kwargs: Any) -> None: ...
+    async def fire_done(self, **kwargs: Any) -> None: ...
+    async def fire_error(self, **kwargs: Any) -> None: ...
+    async def fire_tool_start(self, **kwargs: Any) -> dict[str, Any]:
+        return kwargs["arguments"]
+    async def fire_tool_result(self, **kwargs: Any) -> tuple[str, str | None]:
+        return kwargs["content"], kwargs["error"]
+
+
+def _reply(content: str = "", tool_calls: list[ToolCall] | None = None) -> LLMResponse:
+    return LLMResponse(
+        content=content,
+        tool_calls=tool_calls,
+        finish_reason="tool_calls" if tool_calls else "stop",
+    )
+
+
+class _ScriptedLLM:
+    """Minimal scripted LLM implementing LLMPort for loop-level tests."""
+
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.calls: list[list[Message]] = []
+
+    async def generate(self, messages: list[Message], tools: list[Any] | None = None, **kwargs: Any) -> LLMResponse:
+        self.calls.append(list(messages))
+        result = self._handler(len(self.calls), list(messages), tools or [])
+        if asyncio.iscoroutine(result):
+            return await result
+        return result
+
+    async def generate_stream(self, messages: list[Message], tools: list[Any] | None = None, **kwargs: Any):
+        response = await self.generate(messages, tools=tools, **kwargs)
+        if response.content:
+            yield StreamEvent(type="text", delta=response.content)
+        yield StreamEvent(
+            type="finish",
+            finish_reason=response.finish_reason,
+            tool_calls=response.tool_calls,
+        )
+
+
+class _SlowBackgroundTool(Tool):
+    """Test double for generic background_capable + parallel handoff tools."""
+
+    background_capable = True
+    supports_parallel_handoff = True
+    parallel_safe = True
+
+    def __init__(self, *, name: str = "slow_work", fail: bool = False) -> None:
+        self._name = name
+        self._fail = fail
+        self.completed_runs: list[str] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def description(self) -> str:
+        return "Slow test tool that supports explicit background and handoff."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "tag": {"type": "string"},
+                "delay": {"type": "number", "default": 0.05},
+                "run_in_background": {"type": "boolean", "default": False},
+            },
+            "required": ["tag"],
+            "additionalProperties": False,
+        }
+
+    async def execute(self, tag: str, delay: float = 0.05, run_in_background: bool = False) -> ToolResult:
+        await asyncio.sleep(delay)
+        self.completed_runs.append(tag)
+        if self._fail:
+            return ToolResult(success=False, error=f"failed:{tag}")
+        return ToolResult(success=True, content=f"done:{tag}")
+
+
+def _services_for(llm: Any, tools: dict[str, Tool], session_log: SessionLog | None = None) -> KernelServices:
+    return KernelServices(
+        llm=llm,
+        summary_llm=None,
+        permission_gateway=None,
+        memory_lookup=None,
+        memory_extraction=None,
+        memory_promotion=None,
+        session_store=session_log,
+        hook_bus=_DummyHooks(),
+        tool_catalog=tools,
+        tool_exposure=None,
+        tool_result_store=None,
+        tool_engine=DefaultToolEngine(tools=tools),
+    )
+
+
+def test_legacy_bash_output_and_bash_kill_are_removed():
+    assert not hasattr(bash_tool, "BashOutputTool")
+    assert not hasattr(bash_tool, "BashKillTool")
+    assert "run_in_background" in SubAgentTool.parameters.fget(object.__new__(SubAgentTool))["properties"]
+    assert "run_in_background" in JupyterSandboxTool.parameters.fget(object.__new__(JupyterSandboxTool))["properties"]
+
+
+@pytest.mark.asyncio
+async def test_bash_background_lifecycle_with_job_tools_and_owner_fence(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-a", max_concurrent_jobs=2)
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-a", job_registry=registry)
+    job_output = JobOutputTool(job_registry=registry, process_owner_id="sess-a")
+    job_list = JobListTool(job_registry=registry, process_owner_id="sess-a")
+    job_kill = JobKillTool(job_registry=registry, process_owner_id="sess-a")
+    foreign_output = JobOutputTool(job_registry=registry, process_owner_id="sess-b")
+    foreign_kill = JobKillTool(job_registry=registry, process_owner_id="sess-b")
+
+    try:
+        start = await bash.execute(
+            command=f"{sys.executable} -u -c \"import time; print('hello-job', flush=True); time.sleep(0.15); print('bye-job', flush=True)\"",
+            run_in_background=True,
+        )
+        assert start.success
+        job_id = start.raw_output["job_id"]
+        assert job_id.startswith("bash-")
+
+        # Owner fence rejects foreign session without revealing existence.
+        denied_out = await foreign_output.execute(job_id=job_id)
+        assert not denied_out.success
+        assert denied_out.raw_output["code"] == "JOB_NOT_FOUND"
+        denied_kill = await foreign_kill.execute(job_id=job_id)
+        assert not denied_kill.success
+        assert denied_kill.raw_output["code"] == "JOB_NOT_FOUND"
+
+        listed = await job_list.execute()
+        assert listed.success
+        assert job_id in listed.content
+
+        out = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000, wait_for="completion")
+        assert out.success
+        assert "hello-job" in out.content
+        assert "bye-job" in out.content
+        assert "status: completed" in out.content
+
+        # Killing an already finished job succeeds cleanly.
+        killed = await job_kill.execute(job_id=job_id)
+        assert killed.success
+        assert "already finished" in killed.content
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.asyncio
+async def test_bash_foreground_timeout_promotes_to_background_job(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-promote")
+    bash = BashTool(
+        workspace_dir=str(tmp_path),
+        process_owner_id="sess-promote",
+        job_registry=registry,
+        promote_on_timeout=True,
+    )
+    job_output = JobOutputTool(job_registry=registry, process_owner_id="sess-promote")
+
+    try:
+        res = await bash.execute(
+            command=f"{sys.executable} -u -c \"import time; print('part1', flush=True); time.sleep(1.5); print('part2', flush=True)\"",
+            timeout=1,
+        )
+        assert res.success
+        assert res.raw_output["code"] == "BACKGROUND_JOB_PROMOTED"
+        job_id = res.raw_output["job_id"]
+        assert "part1" in res.stdout
+
+        # Promoted process stays alive and delivers remaining output on completion.
+        done = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000, wait_for="completion")
+        assert done.success
+        assert "part2" in done.content
+        assert "status: completed" in done.content
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.asyncio
+async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-park")
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-park", job_registry=registry)
+    tools: dict[str, Tool] = {
+        "bash": bash,
+        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-park"),
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-park"),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-park"),
+    }
+    inject_queue = InjectionManager()
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="Starting background check.",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="call-bg-1",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={
+                                "command": f"{sys.executable} -u -c \"import time; time.sleep(0.25); print('bg-finished-ok', flush=True)\"",
+                                "run_in_background": True,
+                            },
+                        ),
+                    )
+                ],
+            )
+        if step == 2:
+            # Model returns plain text while the turn-scoped job is still running.
+            # Loop must park rather than ending the turn!
+            return _reply(content="Waiting for the background job to finish.")
+        assert step == 3
+        notices = [
+            m.content for m in messages
+            if m.source == "runtime" and "<background_job_update>" in str(m.content)
+        ]
+        assert notices, f"Expected background_job_update notice in messages: {messages}"
+        assert "bg-finished-ok" in notices[-1]
+        return _reply(content="Background job finished with bg-finished-ok.")
+
+    llm = _ScriptedLLM(llm_handler)
+    messages = [
+        Message(role="system", content="System prompt"),
+        Message(role="user", content="Run a background job and summarize the result."),
+    ]
+    events = [
+        event
+        async for event in run_agent_loop(
+            _services=_services_for(llm, tools),
+            messages=messages,
+            workspace_dir=str(tmp_path),
+            inject_queue=inject_queue,
+            max_steps=6,
+            completion_checks_enabled=False,
+        )
+    ]
+
+    done = [e for e in events if isinstance(e, DoneEvent)][-1]
+    assert done.stop_reason == StopReason.END_TURN
+    assert "bg-finished-ok" in done.final_content
+    assert len(llm.calls) == 3
+    # Internal job notice must never leak into user-visible terminal receipts.
+    inject_queue.end_run()
+    assert inject_queue.terminal_receipts() == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_job_does_not_block_turn_completion(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-runtime")
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-runtime", job_registry=registry)
+    tools: dict[str, Tool] = {
+        "bash": bash,
+        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-runtime"),
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-runtime"),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-runtime"),
+    }
+
+    def llm_handler(step: int, _messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="call-rt-1",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={
+                                "command": f"{sys.executable} -u -c \"import time; time.sleep(10)\"",
+                                "run_in_background": True,
+                                "lifetime": BASH_LIFETIME_RUNTIME,
+                            },
+                        ),
+                    )
+                ],
+            )
+        return _reply(content="Runtime server started.")
+
+    llm = _ScriptedLLM(llm_handler)
+    messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="Start a long runtime server."),
+    ]
+    try:
+        events = await asyncio.wait_for(
+            _collect_events(
+                run_agent_loop(
+                    _services=_services_for(llm, tools),
+                    messages=messages,
+                    workspace_dir=str(tmp_path),
+                    max_steps=4,
+                    completion_checks_enabled=False,
+                )
+            ),
+            timeout=3.0,
+        )
+        done = [e for e in events if isinstance(e, DoneEvent)][-1]
+        assert done.stop_reason == StopReason.END_TURN
+        assert len(registry.active_jobs("sess-runtime", lifetime=BASH_LIFETIME_RUNTIME)) == 1
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.asyncio
+async def test_steering_wakes_parked_turn_without_killing_job_and_releases_job_output_wait(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-steer")
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-steer", job_registry=registry)
+    job_output = JobOutputTool(job_registry=registry, process_owner_id="sess-steer")
+    job_kill = JobKillTool(job_registry=registry, process_owner_id="sess-steer")
+    tools: dict[str, Tool] = {
+        "bash": bash,
+        "job_output": job_output,
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-steer"),
+        "job_kill": job_kill,
+    }
+    inject_queue = InjectionManager()
+    started_job_id: list[str] = []
+
+    async def send_steer_soon() -> None:
+        await asyncio.sleep(0.15)
+        inject_queue.submit(
+            MessageInjection(
+                kind=InjectionKind.USER_SUPPLEMENT,
+                content="Stop waiting and cancel the job.",
+                injection_id="steer-1",
+                user_visible=True,
+            )
+        )
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="call-long",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={
+                                "command": f"{sys.executable} -u -c \"import time; time.sleep(15)\"",
+                                "run_in_background": True,
+                            },
+                        ),
+                    )
+                ],
+            )
+        if step == 2:
+            tool_msg = next(m for m in messages if m.role == "tool")
+            jid = tool_msg.content.split("Background job started with ID: ")[1].splitlines()[0].strip()
+            started_job_id.append(jid)
+            asyncio.create_task(send_steer_soon())
+            return _reply(content="Waiting for job...")
+        if step == 3:
+            # Woken immediately by user steer while job is STILL running!
+            assert registry.get(started_job_id[0], "sess-steer").is_active
+            return _reply(
+                content="Cancelling as requested.",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="call-kill",
+                        function=FunctionCall(
+                            name="job_kill",
+                            arguments={"job_id": started_job_id[0], "reason": "user requested"},
+                        ),
+                    )
+                ],
+            )
+        return _reply(content="Cancelled the background job.")
+
+    llm = _ScriptedLLM(llm_handler)
+    messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="Run a long job."),
+    ]
+    try:
+        events = await asyncio.wait_for(
+            _collect_events(
+                run_agent_loop(
+                    _services=_services_for(llm, tools),
+                    messages=messages,
+                    workspace_dir=str(tmp_path),
+                    inject_queue=inject_queue,
+                    max_steps=6,
+                    completion_checks_enabled=False,
+                )
+            ),
+            timeout=4.0,
+        )
+        done = [e for e in events if isinstance(e, DoneEvent)][-1]
+        assert done.stop_reason == StopReason.END_TURN
+        assert len(llm.calls) == 4
+
+        # Also verify job_output(wait=true) returns early on user steer without killing job.
+        q2 = InjectionManager()
+        registry.bind_run(inject_queue=q2)
+        start2 = await bash.execute(
+            command=f"{sys.executable} -u -c \"import time; time.sleep(15)\"",
+            run_in_background=True,
+        )
+        jid2 = start2.raw_output["job_id"]
+
+        async def steer_wait() -> None:
+            await asyncio.sleep(0.1)
+            q2.submit(
+                MessageInjection(
+                    kind=InjectionKind.USER_SUPPLEMENT,
+                    content="Hey!",
+                    injection_id="steer-2",
+                    user_visible=True,
+                )
+            )
+
+        asyncio.create_task(steer_wait())
+        waited = await asyncio.wait_for(
+            job_output.execute(job_id=jid2, wait=True, timeout_ms=10_000, wait_for="completion"),
+            timeout=2.0,
+        )
+        assert waited.success
+        assert "user steered" in waited.content
+        assert registry.get(jid2, "sess-steer").is_active
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.asyncio
+async def test_generic_background_capable_tool_explicit_and_failure_isolation(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-gen")
+    ok_tool = _SlowBackgroundTool(name="slow_ok", fail=False)
+    fail_tool = _SlowBackgroundTool(name="slow_fail", fail=True)
+    tools: dict[str, Tool] = {
+        "slow_ok": ok_tool,
+        "slow_fail": fail_tool,
+        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-gen"),
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-gen"),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-gen"),
+    }
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="c1",
+                        function=FunctionCall(
+                            name="slow_ok",
+                            arguments={"tag": "alpha", "delay": 0.12, "run_in_background": True},
+                        ),
+                    ),
+                    ToolCall(
+                        type="function",
+                        id="c2",
+                        function=FunctionCall(
+                            name="slow_fail",
+                            arguments={"tag": "beta", "delay": 0.12, "run_in_background": True},
+                        ),
+                    ),
+                ],
+            )
+        if step == 2:
+            return _reply(content="Both jobs launched; waiting for completion.")
+        runtime_texts = "\n".join(
+            str(m.content) for m in messages if m.source == "runtime"
+        )
+        assert "done:alpha" in runtime_texts
+        assert "failed:beta" in runtime_texts
+        return _reply(content="Alpha succeeded, beta failed; continuing cleanly.")
+
+    llm = _ScriptedLLM(llm_handler)
+    messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="Run alpha and beta in background."),
+    ]
+    events = await _collect_events(
+        run_agent_loop(
+            _services=_services_for(llm, tools),
+            messages=messages,
+            workspace_dir=str(tmp_path),
+            max_steps=6,
+            completion_checks_enabled=False,
+        )
+    )
+    done = [e for e in events if isinstance(e, DoneEvent)][-1]
+    assert done.stop_reason == StopReason.END_TURN
+    assert "Alpha succeeded" in done.final_content
+    # Both completed in the coalesce window so it took only 3 LLM calls total.
+    assert len(llm.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_timeout_adopts_handoff_tool_without_cancelling(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-adopt")
+    slow = _SlowBackgroundTool(name="slow_handoff", fail=False)
+    tools: dict[str, Tool] = {
+        "slow_handoff": slow,
+        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-adopt"),
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-adopt"),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-adopt"),
+    }
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="c-adopt",
+                        function=FunctionCall(
+                            name="slow_handoff",
+                            arguments={"tag": "promoted-item", "delay": 0.35},
+                        ),
+                    )
+                ],
+            )
+        if step == 2:
+            tool_msg = next(m for m in messages if m.role == "tool")
+            assert "moved to background job" in tool_msg.content
+            return _reply(content="Tool promoted to background; waiting.")
+        runtime_texts = "\n".join(str(m.content) for m in messages if m.source == "runtime")
+        assert "done:promoted-item" in runtime_texts
+        return _reply(content="Received promoted-item completion.")
+
+    llm = _ScriptedLLM(llm_handler)
+    messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="Run slow handoff."),
+    ]
+    events = await _collect_events(
+        run_agent_loop(
+            _services=_services_for(llm, tools),
+            messages=messages,
+            workspace_dir=str(tmp_path),
+            parallel_tool_timeout_seconds=0.1,
+            max_steps=6,
+            completion_checks_enabled=False,
+        )
+    )
+    done = [e for e in events if isinstance(e, DoneEvent)][-1]
+    assert done.stop_reason == StopReason.END_TURN
+    assert slow.completed_runs == ["promoted-item"]
+    assert "Received promoted-item completion." in done.final_content
+
+
+@pytest.mark.asyncio
+async def test_session_log_persists_job_events_and_marks_unsettled_lost_on_resume(tmp_path: Path):
+    log_root = tmp_path / "sessions"
+    session_log = SessionLog.create(
+        session_id="sess-log-jobs",
+        cwd=str(tmp_path),
+        root=log_root,
+    )
+    try:
+        registry = BackgroundJobRegistry(owner_id="sess-log-jobs")
+        registry.bind_run(session_log=session_log, turn_id="turn-1")
+        job = registry.register_job(
+            kind="bash",
+            label="pytest -q",
+            owner_id="sess-log-jobs",
+            lifetime=BASH_LIFETIME_TURN,
+            origin_call_id="call-1",
+        )
+        session_log.flush()
+    finally:
+        session_log.close()
+
+    # Reopen after simulated crash: prepare_resume marks unsettled job as lost (never re-run).
+    reopened = SessionLog.open(session_id="sess-log-jobs", cwd=str(tmp_path), root=log_root)
+    try:
+        appended = reopened.prepare_resume()
+        lost_events = [e for e in appended if e["type"] == "job/settled" and e["data"]["status"] == "lost"]
+        assert len(lost_events) == 1
+        assert lost_events[0]["data"]["job_id"] == job.job_id
+        assert lost_events[0]["data"]["cause"] == "interrupted"
+
+        unnotified = reopened.unnotified_lost_jobs()
+        assert len(unnotified) == 1
+        assert unnotified[0]["job_id"] == job.job_id
+
+        # Resumed turn surfaces the lost job notice once and records job/notice.
+        seen_lost: list[str] = []
+
+        def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+            for msg in messages:
+                if msg.source == "runtime" and job.job_id in str(msg.content) and "[status: lost]" in str(msg.content):
+                    seen_lost.append(str(msg.content))
+            return _reply(content="Acknowledged lost job.")
+
+        llm = _ScriptedLLM(llm_handler)
+        reg2 = BackgroundJobRegistry(owner_id="sess-log-jobs")
+        tools: dict[str, Tool] = {
+            "job_list": JobListTool(job_registry=reg2, process_owner_id="sess-log-jobs"),
+        }
+        messages = [
+            Message(role="system", content="System"),
+            Message(role="user", content="Continue after restart."),
+        ]
+        await _collect_events(
+            run_agent_loop(
+                _services=_services_for(llm, tools, session_log=reopened),
+                messages=messages,
+                workspace_dir=str(tmp_path),
+                session_turn=2,
+                max_steps=3,
+                completion_checks_enabled=False,
+            )
+        )
+        assert seen_lost
+        assert reopened.unnotified_lost_jobs() == []
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_execute_code_kernel_busy_guard_prevents_concurrent_corruption(tmp_path: Path):
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="sess-jup")
+    session_key = tool._session_key("k1")
+    tool._busy_kernels.add(session_key)
+    try:
+        # Provide a minimal stub session so execute reaches the busy guard without booting a real kernel.
+        class _AliveStub:
+            def is_alive(self) -> bool:
+                return True
+
+        tool._sessions[session_key] = _AliveStub()  # type: ignore[assignment]
+        tool._get_sandbox_env = lambda: type(  # type: ignore[method-assign]
+            "_Env", (), {"ensure_ready": staticmethod(lambda **_kw: asyncio.sleep(0))}
+        )()
+        res = await tool.execute(code="print(1)", session_id="k1")
+        assert not res.success
+        assert res.raw_output["code"] == "KERNEL_BUSY"
+    finally:
+        tool._busy_kernels.discard(session_key)
+        tool._sessions.pop(session_key, None)
+
+
+@pytest.mark.asyncio
+async def test_pending_notice_withdrawn_by_job_output_without_losing_output():
+    registry = BackgroundJobRegistry(owner_id="sess-dedupe")
+    q = InjectionManager()
+    registry.bind_run(inject_queue=q)
+
+    job = registry.register_job(kind="bash", label="echo hi", owner_id="sess-dedupe")
+    job.append_text("important-line")
+    registry.settle(job.job_id, status="completed", cause="producer", exit_code=0)
+
+    # Notice was queued into InjectionManager.
+    assert not q.empty()
+
+    # Model calls job_output before the next step drains the notice.
+    res = await registry.read_output(job.job_id, owner_id="sess-dedupe")
+    assert "important-line" in res.output
+    # Notice was withdrawn so it will not be delivered a second time.
+    assert q.empty()
+
+
+@pytest.mark.asyncio
+async def test_user_kill_notifies_model_while_model_kill_is_silent():
+    registry = BackgroundJobRegistry(owner_id="sess-kill")
+    q = InjectionManager()
+    registry.bind_run(inject_queue=q)
+
+    j_model = registry.register_job(kind="bash", label="cmd1", owner_id="sess-kill")
+    await registry.kill(j_model.job_id, owner_id="sess-kill", cause="model_kill")
+    assert q.empty()
+
+    j_user = registry.register_job(kind="bash", label="cmd2", owner_id="sess-kill")
+    await registry.kill(j_user.job_id, owner_id="sess-kill", cause="user_kill", reason="cancelled by user")
+    assert not q.empty()
+    item = q.get_nowait()
+    assert "cancelled by user" in item.content
+
+
+@pytest.mark.asyncio
+async def test_run_control_cancel_stops_parked_turn_and_cancels_turn_jobs(tmp_path: Path):
+    registry = BackgroundJobRegistry(owner_id="sess-cancel")
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-cancel", job_registry=registry)
+    tools: dict[str, Tool] = {
+        "bash": bash,
+        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-cancel"),
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-cancel"),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-cancel"),
+    }
+    control = RunControl()
+
+    def llm_handler(step: int, _messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="c-cancel-1",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={
+                                "command": f"{sys.executable} -u -c \"import time; time.sleep(20)\"",
+                                "run_in_background": True,
+                            },
+                        ),
+                    )
+                ],
+            )
+        asyncio.get_running_loop().call_later(0.15, control.request_cancel)
+        return _reply(content="Waiting on turn job...")
+
+    llm = _ScriptedLLM(llm_handler)
+    messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="Run job then cancel."),
+    ]
+    try:
+        events = await asyncio.wait_for(
+            _collect_events(
+                AgentLoopKernel(
+                    _services=_services_for(llm, tools),
+                    messages=messages,
+                    workspace_dir=str(tmp_path),
+                    is_cancelled=lambda: control.cancelled,
+                    run_control=control,
+                    max_steps=4,
+                    completion_checks_enabled=False,
+                ).run()
+            ),
+            timeout=4.0,
+        )
+        done = [e for e in events if isinstance(e, DoneEvent)][-1]
+        assert done.stop_reason == StopReason.CANCELLED
+        assert not registry.has_active_turn_jobs("sess-cancel")
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.asyncio
+async def test_parallel_sub_agent_batch_timeout_promotes_to_background_without_wrapup(tmp_path: Path):
+    """Parallel batch timeout adopts a sub_agent-like tool to background instead of stopping for wrap-up."""
+    from box_agent.tools.base import current_parallel_tool_window
+
+    saw_parallel_window: list[bool] = []
+    started_slow = asyncio.Event()
+    release_slow = asyncio.Event()
+
+    class _ParallelSubAgentLikeTool(Tool):
+        parallel_safe = True
+        supports_parallel_handoff = True
+        background_capable = True
+
+        @property
+        def name(self) -> str:
+            return "sub_agent"
+
+        @property
+        def description(self) -> str:
+            return "Sub-agent stub with both parallel handoff and background handoff flags."
+
+        @property
+        def parameters(self) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {"task": {"type": "string"}, "slow": {"type": "boolean"}},
+                "required": ["task"],
+            }
+
+        async def execute(self, task: str, slow: bool = False) -> ToolResult:
+            window = current_parallel_tool_window()
+            saw_parallel_window.append(window is not None)
+            if slow:
+                started_slow.set()
+                await release_slow.wait()
+                # If a ParallelToolWindow were attached, checking wrapping_up() here would stop early.
+                assert window is None
+                return ToolResult(success=True, content=f"completed full work: {task}")
+            return ToolResult(success=True, content=f"fast done: {task}")
+
+    registry = BackgroundJobRegistry(owner_id="sess-par-sub")
+    sub_tool = _ParallelSubAgentLikeTool()
+    tools: dict[str, Tool] = {
+        "sub_agent": sub_tool,
+        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-par-sub"),
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-par-sub"),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-par-sub"),
+    }
+    inject_queue = InjectionManager()
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="sub-fast",
+                        function=FunctionCall(name="sub_agent", arguments={"task": "quick", "slow": False}),
+                    ),
+                    ToolCall(
+                        type="function",
+                        id="sub-slow",
+                        function=FunctionCall(name="sub_agent", arguments={"task": "deep research", "slow": True}),
+                    ),
+                ],
+            )
+        if step == 2:
+            # Verify the slow sub-agent was promoted (not wrapped up/stopped) and release it while parked.
+            tool_msgs = [m for m in messages if m.role == "tool" and m.tool_call_id == "sub-slow"]
+            assert tool_msgs and "moved to background job" in str(tool_msgs[-1].content)
+            asyncio.get_running_loop().call_later(0.05, release_slow.set)
+            return _reply(content="Waiting for promoted sub-agent to finish.")
+        assert step == 3
+        notices = [
+            str(m.content)
+            for m in messages
+            if m.source == "runtime" and "<background_job_update>" in str(m.content)
+        ]
+        assert notices and "completed full work: deep research" in notices[-1]
+        return _reply(content="All parallel sub-agents completed.")
+
+    llm = _ScriptedLLM(llm_handler)
+    messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="Run two sub-agents in parallel."),
+    ]
+    services = _services_for(llm, tools)
+
+    try:
+        events = await asyncio.wait_for(
+            _collect_events(
+                run_agent_loop(
+                    _services=services,
+                    messages=messages,
+                    workspace_dir=str(tmp_path),
+                    inject_queue=inject_queue,
+                    max_steps=6,
+                    completion_checks_enabled=False,
+                    parallel_tool_timeout_seconds=0.15,
+                )
+            ),
+            timeout=5.0,
+        )
+        assert saw_parallel_window == [False, False]
+        done = [e for e in events if isinstance(e, DoneEvent)][-1]
+        assert done.stop_reason == StopReason.END_TURN
+        assert done.final_content == "All parallel sub-agents completed."
+        assert not registry.has_active_turn_jobs("sess-par-sub")
+    finally:
+        release_slow.set()
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.asyncio
+async def test_execute_code_foreground_timeout_promotes_to_background_and_guards_busy_kernel(tmp_path: Path):
+    """When execute_code exceeds foreground timeout with a job_registry, it promotes to background."""
+    registry = BackgroundJobRegistry(owner_id="sess-jup-promote")
+    tool = JupyterSandboxTool(
+        workspace_dir=str(tmp_path),
+        process_owner_id="handle-jup",
+        job_registry=registry,
+        promote_on_timeout=True,
+    )
+    job_output = JobOutputTool(job_registry=registry, process_owner_id="sess-jup-promote")
+    session_key = tool._session_key("k-promote")
+    release = asyncio.Event()
+    observed_timeouts: list[int] = []
+
+    class _StubSession:
+        workspace = tmp_path
+
+        def is_alive(self) -> bool:
+            return True
+
+    async def fake_execute_owned(_fn, _session, _code: str, exec_timeout: int):
+        observed_timeouts.append(exec_timeout)
+        await release.wait()
+        return ("cell-finished-output", [], None)
+
+    tool._sessions[session_key] = _StubSession()  # type: ignore[assignment]
+    tool._get_sandbox_env = lambda: type(  # type: ignore[method-assign]
+        "_Env", (), {"ensure_ready": staticmethod(lambda **_kw: asyncio.sleep(0)), "_explicit_python": True}
+    )()
+    tool._execute_owned_code = fake_execute_owned  # type: ignore[method-assign]
+
+    try:
+        promoted = await tool.execute(code="long_cell()", session_id="k-promote", timeout=1)
+        assert promoted.success
+        assert promoted.raw_output["code"] == "BACKGROUND_JOB_PROMOTED"
+        job_id = promoted.raw_output["job_id"]
+        assert observed_timeouts == [600]
+
+        # Same kernel session stays busy while promoted cell runs.
+        busy = await tool.execute(code="print(1)", session_id="k-promote", timeout=1)
+        assert not busy.success
+        assert busy.raw_output["code"] == "KERNEL_BUSY"
+
+        # Release the cell and verify full output is delivered and busy lock clears.
+        release.set()
+        done = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000, wait_for="completion")
+        assert done.success
+        assert "cell-finished-output" in done.content
+        assert "status: completed" in done.content
+        assert session_key not in tool._busy_kernels
+    finally:
+        release.set()
+        await registry.cancel_all(cause="shutdown")
+        tool._busy_kernels.discard(session_key)
+        tool._sessions.pop(session_key, None)
+
+
+async def _collect_events(aiter) -> list[Any]:
+    return [item async for item in aiter]

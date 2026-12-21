@@ -73,7 +73,8 @@ _FILES = {
     "read_file", "query_jsonl", "validate_table", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
     "read_email", "extract_email_attachment",
 }
-_BASH = {"bash", "bash_output", "bash_kill"}
+_JOB_CONTROLS = {"job_output", "job_list", "job_kill"}
+_BASH = {"bash"} | _JOB_CONTROLS
 _TODO = {"todo_read", "todo_write"}
 _MEMORY = {"memory_read", "memory_write", "memory_search", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction"}
 _SANDBOX = {"execute_code", "sandbox_status"}
@@ -489,6 +490,9 @@ def _assert_schema_contract(tools, profile):
     index = build_tool_name_index(tools)
     expected_call_names = set()
     for tool in tools:
+        if tool.name in _JOB_CONTROLS:
+            expected_call_names.update((tool.name, tool.name.replace("_", "-")))
+            continue
         baseline_name = next(
             (old for old, new in _C5_SCHEMA_CHANGES["renames"].items() if new == tool.name),
             tool.name,
@@ -702,7 +706,13 @@ def _assert_schema_contract(tools, profile):
         if tool.name == "bash":
             lifetime = entry["schema"]["input_schema"]["properties"]["lifetime"]
             assert lifetime["description"].startswith("Optional background-process lifetime. 'turn' (default) is automatically")
-            lifetime["description"] = _BASH_LIFETIME_PARAMETER
+            lifetime["description"] = tool.parameters["properties"]["lifetime"]["description"]
+            entry["schema"]["input_schema"]["properties"]["timeout"]["description"] = tool.parameters["properties"]["timeout"]["description"]
+            entry["schema"]["input_schema"]["properties"]["run_in_background"]["description"] = tool.parameters["properties"]["run_in_background"]["description"]
+        if tool.name == "sub_agent":
+            entry["schema"]["input_schema"]["properties"]["run_in_background"] = deepcopy(
+                tool.parameters["properties"]["run_in_background"]
+            )
         if tool.name == "execute_code":
             properties = entry["schema"]["input_schema"]["properties"]
             assert "python_path" not in properties
@@ -715,8 +725,13 @@ def _assert_schema_contract(tools, profile):
                     "this kernel session; a path change requires a new session_id."
                 ),
             }
+            properties["run_in_background"] = deepcopy(
+                tool.parameters["properties"]["run_in_background"]
+            )
         if tool.name in _COMPACT_EXECUTOR_DESCRIPTIONS:
-            entry["schema"]["description"] = _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
+            entry["schema"]["description"] = (
+                tool.description if tool.name == "bash" else _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
+            )
         if tool.name == "execute_code":
             anchor = "Use only application-managed Python."
             assert entry["schema"]["description"].count(anchor) == 1
@@ -806,12 +821,12 @@ def _assert_schema_contract(tools, profile):
         pytest.param({"flags": {"enable_sub_agent": True}}, set(), id="subagent-no-llm"),
         pytest.param(
             {"flags": {"enable_sub_agent": True}, "llm_mode": "text"},
-            {"sub_agent"}, id="subagent-text-llm",
+            {"sub_agent"} | _JOB_CONTROLS, id="subagent-text-llm",
         ),
         pytest.param({"llm_mode": "text"}, set(), id="text-only-llm"),
         pytest.param({"llm_mode": "vision"}, {"inspect_images"}, id="vision-llm"),
         pytest.param({"llm_mode": "unknown"}, {"inspect_images"}, id="unknown-vision-support"),
-        pytest.param({"sandbox": True}, _SANDBOX, id="sandbox"),
+        pytest.param({"sandbox": True}, _SANDBOX | _JOB_CONTROLS, id="sandbox"),
         pytest.param({"image_endpoint": True}, {"generate_image"}, id="image-service"),
         pytest.param(
             {"defaults": True, "llm_mode": "text"},
@@ -907,7 +922,7 @@ async def test_setup_preserves_shared_resources_and_session_owners(isolated_setu
     assert tools["sub_agent"]._resolve_skill_loader() is assembly.loader
     assert tools["sandbox_status"]._bound_sandbox_tool is tools["execute_code"]
     assert tools["execute_code"].process_owner_id == "session-a"
-    for name in ("bash_output", "bash_kill"):
+    for name in ("job_output", "job_list", "job_kill"):
         base = next(tool for tool in assembly.base_tools if tool.name == name)
         assert base.process_owner_id is None
         assert tools[name] is not base

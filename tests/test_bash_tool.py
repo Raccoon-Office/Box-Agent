@@ -20,13 +20,12 @@ from box_agent.tools.bash_tool import (
     BASH_LIFETIME_TURN,
     MAX_BASH_OUTPUT_CHARS,
     BackgroundShellManager,
-    BashKillTool,
-    BashOutputTool,
     BashTool,
     _truncate_bash_output,
     _truncate_bash_streams,
     _query_exit_outcome,
 )
+from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobOutputTool
 from box_agent.tools.argument_limits import MAX_BASH_COMMAND_CHARS
 from box_agent.tools.file_result_adapter import _tool_message_content_for_model
 from box_agent.tools.pptx_safety import (
@@ -217,7 +216,8 @@ async def test_repeated_cancellation_waits_for_foreground_cleanup(tmp_path, monk
 
 def test_bash_tools_opt_out_of_shared_result_compression():
     assert math.isinf(BashTool.max_result_size_chars)
-    assert math.isinf(BashOutputTool.max_result_size_chars)
+    assert math.isinf(JobOutputTool.max_result_size_chars)
+    assert math.isinf(JobKillTool.max_result_size_chars)
 
 
 @pytest.mark.parametrize(
@@ -1034,10 +1034,10 @@ def test_image_status_rejection_does_not_disclose_local_paths(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_command_timeout():
-    """Test command timeout."""
+    """Test command timeout when background promotion is disabled."""
     print("\n=== Testing Command Timeout ===")
 
-    bash_tool = BashTool()
+    bash_tool = BashTool(promote_on_timeout=False)
     result = await bash_tool.execute(command="sleep 10", timeout=1)
 
     assert not result.success
@@ -1058,24 +1058,24 @@ async def test_background_command():
 
     assert result.success
     assert result.bash_id is not None
-    assert "Background command started" in result.stdout
+    assert "Background job started" in result.stdout
 
     bash_id = result.bash_id
-    print(f"Background command started with ID: {bash_id}")
+    print(f"Background job started with ID: {bash_id}")
 
     # Wait a bit for output
     await asyncio.sleep(1)
 
     # Check output
-    bash_output_tool = BashOutputTool()
-    output_result = await bash_output_tool.execute(bash_id=bash_id)
+    job_output_tool = JobOutputTool()
+    output_result = await job_output_tool.execute(job_id=bash_id)
 
     assert output_result.success
     print(f"Output:\n{output_result.content}")
 
     # Clean up - terminate the background process
-    bash_kill_tool = BashKillTool()
-    kill_result = await bash_kill_tool.execute(bash_id=bash_id)
+    job_kill_tool = JobKillTool()
+    kill_result = await job_kill_tool.execute(job_id=bash_id)
     assert kill_result.success
     print("Background process terminated")
 
@@ -1089,8 +1089,8 @@ async def test_background_processes_are_scoped_and_cleaned_by_owner():
     assert started.bash_id is not None
 
     try:
-        hidden = await BashOutputTool(process_owner_id="session-b").execute(
-            bash_id=started.bash_id
+        hidden = await JobOutputTool(process_owner_id="session-b").execute(
+            job_id=started.bash_id
         )
         assert hidden.success is False
         assert "Available: none" in hidden.error
@@ -1106,18 +1106,15 @@ async def test_background_processes_are_scoped_and_cleaned_by_owner():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["a", "b", None])
-async def test_bash_kill_missing_shell_lists_only_callers_available_ids(monkeypatch, owner):
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(BackgroundShellManager, "_shells", {
-        "a-shell": SimpleNamespace(owner_id="a"),
-        "b-shell": SimpleNamespace(owner_id="b"),
-    })
-    result = await BashKillTool(process_owner_id=owner).execute(bash_id="missing")
+async def test_job_kill_missing_job_lists_only_callers_available_ids(owner):
+    registry = BackgroundJobRegistry()
+    registry.register_job(kind="bash", label="a", owner_id="a", job_id="a-shell")
+    registry.register_job(kind="bash", label="b", owner_id="b", job_id="b-shell")
+    result = await JobKillTool(job_registry=registry, process_owner_id=owner).execute(job_id="missing")
 
     assert not result.success
     expected = ["a-shell", "b-shell"] if owner is None else [f"{owner}-shell"]
-    assert result.error == f"Shell not found: missing. Available: {expected}"
+    assert result.error == f"Job not found: missing. Available: {expected}"
 
 
 @pytest.mark.asyncio
@@ -1147,11 +1144,11 @@ async def test_turn_cleanup_preserves_runtime_background_process():
         assert BackgroundShellManager.get(turn_process.bash_id) is None
         assert BackgroundShellManager.get(runtime_process.bash_id) is not None
 
-        output = await BashOutputTool(
+        output = await JobOutputTool(
             process_owner_id="session-lifetimes"
-        ).execute(bash_id=runtime_process.bash_id)
+        ).execute(job_id=runtime_process.bash_id)
         assert output.success is True
-        assert output.lifetime == BASH_LIFETIME_RUNTIME
+        assert output.raw_output["job"]["lifetime"] == BASH_LIFETIME_RUNTIME
     finally:
         await tool.cleanup_background_processes()
 
@@ -1216,7 +1213,7 @@ async def test_owner_cleanup_kills_grandchild_after_shell_wrapper_exits():
 
 
 @pytest.mark.asyncio
-async def test_bash_output_monitoring():
+async def test_job_output_monitoring():
     """Test monitoring background command output."""
     print("\n=== Testing Output Monitoring ===")
 
@@ -1231,24 +1228,24 @@ async def test_bash_output_monitoring():
     bash_id = result.bash_id
     print(f"Started background command: {bash_id}")
 
-    bash_output_tool = BashOutputTool()
+    job_output_tool = JobOutputTool()
 
     # Check output multiple times (incremental output)
     for i in range(3):
         await asyncio.sleep(1)
-        output_result = await bash_output_tool.execute(bash_id=bash_id)
+        output_result = await job_output_tool.execute(job_id=bash_id)
         assert output_result.success
         print(f"\n--- Check #{i + 1} ---")
         print(f"Output:\n{output_result.content}")
 
     # Clean up
-    bash_kill_tool = BashKillTool()
-    await bash_kill_tool.execute(bash_id=bash_id)
+    job_kill_tool = JobKillTool()
+    await job_kill_tool.execute(job_id=bash_id)
 
 
 @pytest.mark.asyncio
-async def test_bash_output_with_filter():
-    """Test bash_output with regex filter."""
+async def test_job_output_with_filter():
+    """Test job_output with regex filter."""
     print("\n=== Testing Output Filter ===")
 
     bash_tool = BashTool()
@@ -1265,22 +1262,21 @@ async def test_bash_output_with_filter():
     await asyncio.sleep(2)
 
     # Get filtered output (only lines with "Line 2" or "Line 4")
-    bash_output_tool = BashOutputTool()
-    output_result = await bash_output_tool.execute(bash_id=bash_id, filter_str="Line [24]")
+    job_output_tool = JobOutputTool()
+    output_result = await job_output_tool.execute(job_id=bash_id, filter_str="Line [24]")
 
     assert output_result.success
-    lines = output_result.content
     print(f"Filtered output:\n{output_result.content}")
 
     # Clean up
-    bash_kill_tool = BashKillTool()
-    await bash_kill_tool.execute(bash_id=bash_id)
+    job_kill_tool = JobKillTool()
+    await job_kill_tool.execute(job_id=bash_id)
 
 
 @pytest.mark.asyncio
-async def test_bash_kill():
+async def test_job_kill():
     """Test terminating a background command."""
-    print("\n=== Testing Bash Kill ===")
+    print("\n=== Testing Job Kill ===")
 
     bash_tool = BashTool()
 
@@ -1298,12 +1294,11 @@ async def test_bash_kill():
     assert bg_shell.status == "running"
 
     # Kill it
-    bash_kill_tool = BashKillTool()
-    kill_result = await bash_kill_tool.execute(bash_id=bash_id)
+    job_kill_tool = JobKillTool()
+    kill_result = await job_kill_tool.execute(job_id=bash_id)
 
     assert kill_result.success
-    # exit_code -15 means terminated by SIGTERM
-    assert kill_result.exit_code == -15 or kill_result.bash_id == bash_id
+    assert kill_result.raw_output["job"]["jobId"] == bash_id
     print(f"Kill result:\n{kill_result.content}")
 
     # Verify it's removed from manager
@@ -1312,12 +1307,12 @@ async def test_bash_kill():
 
 
 @pytest.mark.asyncio
-async def test_bash_kill_nonexistent():
-    """Test killing a non-existent bash process."""
-    print("\n=== Testing Kill Non-existent Process ===")
+async def test_job_kill_nonexistent():
+    """Test killing a non-existent job."""
+    print("\n=== Testing Kill Non-existent Job ===")
 
-    bash_kill_tool = BashKillTool()
-    result = await bash_kill_tool.execute(bash_id="nonexistent123")
+    job_kill_tool = JobKillTool()
+    result = await job_kill_tool.execute(job_id="nonexistent123")
 
     assert not result.success
     assert "not found" in result.error.lower()
@@ -1325,12 +1320,12 @@ async def test_bash_kill_nonexistent():
 
 
 @pytest.mark.asyncio
-async def test_bash_output_nonexistent():
-    """Test getting output from non-existent bash process."""
-    print("\n=== Testing Output From Non-existent Process ===")
+async def test_job_output_nonexistent():
+    """Test getting output from non-existent job."""
+    print("\n=== Testing Output From Non-existent Job ===")
 
-    bash_output_tool = BashOutputTool()
-    result = await bash_output_tool.execute(bash_id="nonexistent123")
+    job_output_tool = JobOutputTool()
+    result = await job_output_tool.execute(job_id="nonexistent123")
 
     assert not result.success
     assert "not found" in result.error.lower()
@@ -1357,16 +1352,16 @@ async def test_multiple_background_commands():
     # Wait and check all commands
     await asyncio.sleep(1)
 
-    bash_output_tool = BashOutputTool()
+    job_output_tool = JobOutputTool()
     for bash_id in bash_ids:
-        output_result = await bash_output_tool.execute(bash_id=bash_id)
+        output_result = await job_output_tool.execute(job_id=bash_id)
         assert output_result.success
         print(f"\nOutput for {bash_id}:\n{output_result.content[:100]}...")
 
     # Clean up all
-    bash_kill_tool = BashKillTool()
+    job_kill_tool = JobKillTool()
     for bash_id in bash_ids:
-        await bash_kill_tool.execute(bash_id=bash_id)
+        await job_kill_tool.execute(job_id=bash_id)
 
     print("All background processes cleaned up")
 
@@ -2126,7 +2121,7 @@ async def test_foreground_timeout_kills_grandchild_process(tmp_path):
         "wait"
     )
 
-    bash_tool = BashTool()
+    bash_tool = BashTool(promote_on_timeout=False)
     result = await bash_tool.execute(command=command, timeout=1)
 
     assert not result.success
@@ -2163,7 +2158,7 @@ async def test_foreground_timeout_kills_grandchild_when_shell_already_exited(tmp
         f"( for i in $(seq 1 100); do echo tick >> {sentinel}; sleep 0.2; done ) &"
     )
 
-    bash_tool = BashTool()
+    bash_tool = BashTool(promote_on_timeout=False)
     result = await bash_tool.execute(command=command, timeout=1)
 
     assert not result.success
@@ -2184,7 +2179,7 @@ async def test_foreground_timeout_kills_grandchild_when_shell_already_exited(tmp
 async def test_foreground_timeout_reaps_process_no_zombie():
     """B4 regression: after a timeout the process must be reaped (returncode set),
     not left as a zombie."""
-    bash_tool = BashTool()
+    bash_tool = BashTool(promote_on_timeout=False)
     # Wrap _create_subprocess to capture the process object.
     captured = {}
     orig = bash_tool._create_subprocess
@@ -2467,12 +2462,12 @@ async def test_background_output_truncated_when_oversize():
             break
         await asyncio.sleep(0.05)
 
-    bash_output_tool = BashOutputTool()
-    output_result = await bash_output_tool.execute(bash_id=bash_id)
+    job_output_tool = JobOutputTool()
+    output_result = await job_output_tool.execute(job_id=bash_id)
     try:
         assert output_result.success
-        assert len(output_result.stdout) <= MAX_BASH_OUTPUT_CHARS + 500
-        assert "truncated" in output_result.stdout
+        assert len(output_result.content) <= MAX_BASH_OUTPUT_CHARS + 500
+        assert "truncated" in output_result.content
         assert output_result.raw_output is not None
         assert output_result.raw_output["dropped_chars"] > 0
         assert output_result.persistence_content is not None
@@ -2480,7 +2475,7 @@ async def test_background_output_truncated_when_oversize():
     finally:
         # Best-effort cleanup so the test doesn't leak a monitor task.
         try:
-            await BashKillTool().execute(bash_id=bash_id)
+            await JobKillTool().execute(job_id=bash_id)
         except Exception:
             pass
         _ = bg_shell_cls  # silence unused

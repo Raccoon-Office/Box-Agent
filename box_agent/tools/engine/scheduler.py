@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from ...run_control import RunControl
 
 from ..base import (
+    CancelScope,
     EventEmittingTool,
     ParallelToolWindow,
     Tool,
@@ -118,6 +119,10 @@ class ToolEngine:
         web_search_concurrency: int,
         web_search_tool_name: str,
         passthrough_exceptions: tuple[type[BaseException], ...] = (),
+        adopt_job: Callable[
+            [ToolInvocationRequest, asyncio.Task[Any], CancelScope, ToolInterruptionReceipt],
+            ToolResult | None,
+        ] | None = None,
     ) -> None:
         self._tools = tools
         self._is_cancelled = is_cancelled
@@ -129,6 +134,7 @@ class ToolEngine:
         self._batch_timeout_seconds = batch_timeout_seconds
         self._web_search_concurrency = web_search_concurrency
         self._web_search_tool_name = web_search_tool_name
+        self._adopt_job = adopt_job
         self._passthrough_exceptions = (
             SessionLogDurabilityError, *passthrough_exceptions,
         )
@@ -185,6 +191,7 @@ class ToolEngine:
         request: ToolInvocationRequest,
         event_queue: asyncio.Queue[Any] | None,
         parallel_window: ParallelToolWindow | None = None,
+        cancel_scope: CancelScope | None = None,
     ) -> ToolResult:
         if self._is_cancelled():
             return ToolResult(
@@ -215,7 +222,8 @@ class ToolEngine:
                 parallel_window is not None and parallel_window.seconds_remaining() <= 0
             )
 
-        with bind_tool_cancellation(is_cancelled, self._run_control), bind_parallel_tool_window(parallel_window):
+        effective_cancel: Callable[[], bool] = cancel_scope if cancel_scope is not None else is_cancelled
+        with bind_tool_cancellation(effective_cancel, self._run_control), bind_parallel_tool_window(parallel_window):
             return await invoke_tool_once(
                 tool, request.arguments, context=context,
                 approved_permission_request=request.approved_permission_request,
@@ -224,14 +232,22 @@ class ToolEngine:
             )
 
     @asynccontextmanager
-    async def _own_invocations(self, tasks: Sequence[asyncio.Task], state: ToolExecutionState):
+    async def _own_invocations(
+        self,
+        tasks: Sequence[asyncio.Task],
+        state: ToolExecutionState,
+        adopted: set[asyncio.Task[Any]] | None = None,
+    ):
         """Deliver one stop to every sibling and retain unfinished cleanup."""
         interrupted = set()
+        adopted_tasks = adopted if adopted is not None else set()
 
         def stop():
             state.cancellation_observed = True
             state.cancellation_event.set()
             for task in tasks:
+                if task in adopted_tasks:
+                    continue
                 if not task.done() and task not in interrupted:
                     interrupted.add(task)
                     self._cancel_invocation(task)
@@ -254,15 +270,16 @@ class ToolEngine:
                 if watcher is not None:
                     watcher.cancel()
                     await asyncio.gather(watcher, return_exceptions=True)
+                remaining_owned = [task for task in tasks if task not in adopted_tasks]
                 if state.cancellation_observed or self._is_cancelled():
                     stop()
-                    for task in tasks:
+                    for task in remaining_owned:
                         if task.done() and task not in interrupted:
                             self._consume_late_task(task)
                         else:
                             self._retain_cleanup_task(task)
                 else:
-                    await self._cancel_tasks(tasks, wait=not state.timed_out)
+                    await self._cancel_tasks(remaining_owned, wait=not state.timed_out)
 
     async def _wait_for_progress(
         self,
@@ -288,6 +305,14 @@ class ToolEngine:
                     event.cancel()
                 await asyncio.gather(event, return_exceptions=True)
 
+    def _can_adopt_handoff(self, tool_name: str) -> bool:
+        tool = self._tools.get(tool_name)
+        return (
+            self._adopt_job is not None
+            and tool is not None
+            and getattr(tool, "supports_parallel_handoff", False)
+        )
+
     async def invoke_serial(
         self,
         request: ToolInvocationRequest,
@@ -305,7 +330,9 @@ class ToolEngine:
         async with self._own_invocations((task,), state) as (interrupted, cancelled):
             while not task.done() and not state.cancellation_observed:
                 progress = await self._wait_for_progress(
-                    queue, (task,), cancelled,
+                    queue,
+                    (task,),
+                    cancelled,
                     self._event_poll_interval_seconds if queue is not None else self._activity_interval_seconds,
                 )
                 if state.cancellation_observed:
@@ -356,6 +383,8 @@ class ToolEngine:
         timeout_seconds = None if wait_for_host_approval else self._batch_timeout_seconds
         windows: dict[int, ParallelToolWindow] = {}
         timed_out_invocations: set[int] = set()
+        adopted: set[asyncio.Task[Any]] = set()
+        promoted_results: dict[int, ToolResult] = {}
         timeout_deadline = None
         if timeout_seconds is not None and timeout_seconds > 0:
             timeout_deadline = state.last_activity_at + timeout_seconds
@@ -364,13 +393,26 @@ class ToolEngine:
                 return deadline - perf_counter()
 
             for index, request in enumerate(requests):
-                if request.immediate_result is None and getattr(
-                    self._tools.get(request.tool_name), "supports_parallel_handoff", False
+                if (
+                    request.immediate_result is None
+                    and not self._can_adopt_handoff(request.tool_name)
+                    and getattr(
+                        self._tools.get(request.tool_name), "supports_parallel_handoff", False
+                    )
                 ):
                     windows[index] = ParallelToolWindow(
                         seconds_remaining, min(MAX_BATCH_WRAPUP_SECONDS, timeout_seconds / 6),
                         timeout_seconds,
                     )
+
+        cancel_scopes = tuple(
+            CancelScope(
+                lambda idx=idx: self._is_cancelled() or (
+                    idx in windows and windows[idx].seconds_remaining() <= 0
+                )
+            )
+            for idx in range(len(requests))
+        )
 
         async def run_one(
             index: int,
@@ -401,12 +443,14 @@ class ToolEngine:
                                 request,
                                 event_queue,
                                 window,
+                                cancel_scope=cancel_scopes[index],
                             )
                     else:
                         result = await self._invoke_with_optional_events(
                             request,
                             event_queue,
                             window,
+                            cancel_scope=cancel_scopes[index],
                         )
             except asyncio.CancelledError:
                 raise
@@ -422,7 +466,7 @@ class ToolEngine:
             asyncio.create_task(run_one(index, request))
             for index, request in enumerate(requests)
         )
-        async with self._own_invocations(tasks, state) as (interrupted, cancelled):
+        async with self._own_invocations(tasks, state, adopted) as (interrupted, cancelled):
             while True:
                 if state.cancellation_observed:
                     break
@@ -443,6 +487,16 @@ class ToolEngine:
                     )
                     for index, task in enumerate(tasks):
                         if not task.done():
+                            req = requests[index]
+                            if self._can_adopt_handoff(req.tool_name):
+                                assert self._adopt_job is not None
+                                promoted = self._adopt_job(
+                                    req, task, cancel_scopes[index], receipts[index],
+                                )
+                                if promoted is not None:
+                                    adopted.add(task)
+                                    promoted_results[index] = promoted
+                                    continue
                             window = windows.get(index)
                             if window is not None and window.timeout_result is not None:
                                 timed_out_invocations.add(index)
@@ -472,18 +526,27 @@ class ToolEngine:
                 yield ToolEngineProgress(event=event_queue.get_nowait())
 
             if (state.timed_out or state.cancellation_observed) and tasks:
-                _done, pending_tasks = await asyncio.wait(
-                    tasks,
-                    timeout=self._cancel_grace_seconds,
-                )
-                for task in pending_tasks:
-                    self._retain_cleanup_task(task)
+                unadopted = [task for task in tasks if task not in adopted]
+                if unadopted:
+                    _done, pending_tasks = await asyncio.wait(
+                        unadopted,
+                        timeout=self._cancel_grace_seconds,
+                    )
+                    for task in pending_tasks:
+                        self._retain_cleanup_task(task)
                 while not event_queue.empty() and not state.cancellation_observed:
                     yield ToolEngineProgress(event=event_queue.get_nowait())
 
             outcomes_by_id: dict[str, ToolInvocationCompleted] = {}
             for index, request in enumerate(requests):
                 task = tasks[index]
+                if index in promoted_results:
+                    outcomes_by_id[request.call_id] = ToolInvocationCompleted(
+                        call_id=request.call_id,
+                        index=index,
+                        result=promoted_results[index],
+                    )
+                    continue
                 if not task.done():
                     outcome = ToolInvocationCompleted(
                         call_id=request.call_id,

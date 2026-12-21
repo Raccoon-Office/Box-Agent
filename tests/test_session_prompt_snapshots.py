@@ -46,8 +46,9 @@ SKILL_RUNTIME_MARKER = "## Skill Runtime Context\n<skill runtime facts>"
 # Tool names a default session registers (plus ripgrep-backed grep/glob and a
 # configured image service). Prompts only mention tools the session has.
 FULL_TOOLS = frozenset("""
-    append_file bash bash_kill bash_output create_scheduled_task edit_file execute_code extract_email_attachment
-    generate_image get_skill glob goal_read goal_write grep inspect_images list_skills mcp_config memory_read memory_search
+    append_file bash create_scheduled_task edit_file execute_code extract_email_attachment
+    generate_image get_skill glob goal_read goal_write grep inspect_images job_kill job_list job_output
+    list_skills mcp_config memory_read memory_search
     memory_write publish_artifact query_jsonl read_email read_file report_execution_result
     request_user_decision request_user_input sandbox_status search_files sub_agent todo_read todo_write
     tool_search validate_table write_file
@@ -55,7 +56,7 @@ FULL_TOOLS = frozenset("""
 # No image service, no ripgrep, task tracking/delegation and bash disabled by config.
 MINIMAL_TOOLS = FULL_TOOLS - {
     "generate_image", "glob", "grep", "todo_read", "todo_write",
-    "sub_agent", "bash", "bash_output", "bash_kill",
+    "sub_agent", "bash", "job_output", "job_list", "job_kill",
 }
 
 # name -> (profile, session_mode, utility, sandbox_mode, follow_up, tools)
