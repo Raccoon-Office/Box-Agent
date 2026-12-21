@@ -34,6 +34,7 @@ DISCOVERABLE_LOCAL_NAMES = frozenset({
 V2_CAPABILITY_HINTS = {
     "generate_image": "内置生图、改图",
     "sub_agent": "委派独立子任务",
+    "request_user_input": "向用户询问缺失的必要事实",
     "local_environment": "检查本地环境、环境检查、环境准备",
     "memory_managed_read": "按引用读取记忆",
     "memory_experience_search": "检索历史经验",

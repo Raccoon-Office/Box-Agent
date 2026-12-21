@@ -389,7 +389,8 @@ class ToolsConfig(BaseModel):
     enable_plan: bool = True  # Structured user-visible planning snapshots
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
     # Offer receipts and MCP App follow-ups on trigger, device operations beyond
-    # device_list on search, and image generation and delegation on demand in v2.
+    # device_list on search, and image generation, delegation and requests for
+    # missing facts on demand in v2. Choice prompts stay directly available.
     # False always offers these tools.
     on_demand_tool_exposure: bool = True
     bash_default_timeout_seconds: int = Field(default=300, ge=1, le=3600)

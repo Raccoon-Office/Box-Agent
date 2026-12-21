@@ -39,7 +39,7 @@ from tests.test_tool_engine_compatibility import (
 
 @pytest.mark.asyncio
 async def test_v2_desktop_tools_are_callable_after_discovery_without_growing_the_prefix(isolated_setup):
-    assembly = await _assemble(isolated_setup, defaults=True, llm_mode="vision", sandbox=True)
+    assembly = await _assemble(isolated_setup, defaults=True, llm_mode="vision", sandbox=True, image_endpoint=True)
     agent = Agent(llm_client=assembly.llm, system_prompt="test", tools=assembly.tools,
                   workspace_dir=str(assembly.workspace), tool_interface_version=2)
     exposure = agent.mcp_tool_exposure
@@ -48,9 +48,9 @@ async def test_v2_desktop_tools_are_callable_after_discovery_without_growing_the
     agent.local_tool_exposure.require_tools(("query_jsonl",))
     first = engine.prepare_tools()
     names = {"query_jsonl", "create_scheduled_task", "read_video",
-             "read_email", "extract_email_attachment"}
+             "read_email", "extract_email_attachment", "generate_image", "sub_agent", "request_user_input"}
     assert names.isdisjoint(first.targets)
-    assert {"tool_search", "call_tool", "bash", "execute_code", "inspect_images", "sub_agent"} <= first.targets.keys()
+    assert {"tool_search", "call_tool", "bash", "execute_code", "inspect_images", "request_user_decision"} <= first.targets.keys()
     assert all(json.loads(item).get("name") not in names for item in exposure.pending_bootstrap_descriptions())
 
     for name in sorted(names):

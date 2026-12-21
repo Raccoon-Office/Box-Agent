@@ -1112,7 +1112,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         auto_resolve_decisions=auto_resolve_decisions, skill_entry=skill_entry, tools=tools,
     ):
         tool = create()
-        if name in {"generate_image", "sub_agent"}:
+        if name in {"generate_image", "sub_agent", "request_user_input"}:
             tool._model_exposure_direct = not config.tools.on_demand_tool_exposure
         tools.append(tool)
     return skill_scratch_dir
