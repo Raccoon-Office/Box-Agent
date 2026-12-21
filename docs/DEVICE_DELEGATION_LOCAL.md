@@ -10,6 +10,8 @@ uv run python -m examples.device_parent_demo
 
 The endpoint uses standard NDJSON ACP stdio. Initialize with protocolVersion 1. Create a parent with `session/new`, `cwd` pointing to its task workspace, `mcpServers: []`, and `_meta: {"device":{"version":1}}`. When the launcher sets `BOX_AGENT_RUNTIME_LOCATION=cloud`, regular sessions also expose device tools when `session/new` or `session/resume` omits `_meta.device`.
 
+The parent registers all nine operations. Only `device_list` is visible to the model by default. Its description lists the names to request with `tool_search` (for example, `{"tool_names":["session_start"]}`). On v2, pass the returned `tool_ref` and serialized arguments to `call_tool`. On v1, call the discovered tool by name on the next step. The demo performs discovery automatically. Search does not contact a device or grant access. Setting `tools.on_demand_tool_exposure` to `false` keeps all registered device tools visible.
+
 The table defines the target model tool names and the exact values of `_device/request.params.operation`. Switch Box-Agent, desktop and router/mock together. The [migration table](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#本轮-acp-报文差异) lists the previous development wire names for comparison.
 
 All nine tools use id-bearing `_device/request` with `version: 1`, the parent ACP `sessionId`, a logical `operationId`, an `operation` and `args`. Every request except discovery carries a destination `deviceId`. A retry of an unresolved start/send retains its `operationId` and uses a new transport request ID.

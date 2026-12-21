@@ -11,6 +11,9 @@ from .base import Tool, build_tool_name_index
 
 DISCOVERABLE_LOCAL_NAMES = frozenset({
     "append_file", "query_jsonl", "sandbox_status",
+    # device_list stays direct and points to these operations by exact name.
+    "session_list", "session_read", "session_start", "session_send",
+    "session_get_turn", "session_wait", "session_cancel", "device_artifact_upload",
     "mcp_config", "report_execution_result", "mcp_app_followup",
     "cua_repl_js", "cua_repl_reset", "browser_repl_js", "browser_repl_reset",
     "mcp__computer-use__list_apps", "mcp__computer-use__get_app", "mcp__computer-use__list_windows",

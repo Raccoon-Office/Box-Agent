@@ -3446,7 +3446,9 @@ class BoxACPAgent:
                 state.inject_queue.model_response_receipts = state.device_delegations.response_receipts
                 state.inject_queue.on_model_commit = state.device_delegations.confirm_receipts
                 for action in TOOL_NAMES:
-                    tool = DeviceTool(state.device_delegations, action)
+                    tool = DeviceTool(
+                        state.device_delegations, action, on_demand=self._config.tools.on_demand_tool_exposure,
+                    )
                     agent.tools[tool.name] = tool
             tools = list(agent.tools.values())
             if runtime_environment_tool is not None:

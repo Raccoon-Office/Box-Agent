@@ -1856,7 +1856,8 @@ class DeviceDelegations:
 
 
 class DeviceTool(Tool):
-    def __init__(self, delegations: DeviceDelegations, action: str) -> None:
+    def __init__(self, delegations: DeviceDelegations, action: str, *, on_demand: bool = True) -> None:
+        self._model_exposure_direct = not on_demand
         self.delegations = delegations
         self.operation = action
         if self.operation not in TOOL_NAMES:
@@ -1868,6 +1869,16 @@ class DeviceTool(Tool):
 
     @property
     def description(self) -> str:
+        if self.operation == "list":
+            description = (
+                "Discover registered device names, online state, capabilities and execute authorization. "
+                "Select by the exact deviceName. isCurrent marks the desktop that submitted this prompt. "
+                "Older directories may return only deviceId. Follow nextCursor for more devices."
+            )
+            if not self._model_exposure_direct:
+                names = ", ".join(name for action, name in TOOL_NAMES.items() if action != "list")
+                description += f" Use tool_search with the exact tool_names needed for device tasks ({names})."
+            return description
         approval_guidance = (
             "For waiting_approval, the host handles the user's decision. "
             "Continue other available work. If there is none, tell the user approval is pending and end the parent turn. "
@@ -1876,12 +1887,6 @@ class DeviceTool(Tool):
             "Continue other available work or end the parent turn to receive subsequent updates."
         )
         return {
-            "list": (
-                "Discover registered device names, online state, capabilities and execute authorization. "
-                "Select by the exact deviceName. isCurrent marks the desktop that submitted this prompt. "
-                "Older directories may return only deviceId. "
-                "Follow nextCursor for more devices."
-            ),
             "session.list": "List device session history with cursor pagination; the host can request execute access.",
             "session.read": "Read one page of authorized device session messages; follow nextCursor for remaining history.",
             "session.start": (

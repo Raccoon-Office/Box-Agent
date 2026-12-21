@@ -76,10 +76,12 @@ class DeterministicLLM:
         approval_write = "approval write" in text.lower() or approval_continuation
         args = self._prompt_arguments(text)
         tool_messages = [message for message in tail if message.get("role") == "tool"]
+        # Search is a model step, not a device response or a page of the device directory.
+        search = tool_messages.pop() if tool_messages and tool_messages[-1].get("name") == "tool_search" else None
         if (args and "instruction" in args and "operation" not in args and "deviceId" not in args
                 and any(tool.name == "device_list" for tool in tools or ())
                 and (not tool_messages or tool_messages[-1].get("name") == "device_list")):
-            event = self._discover_device(args, tool_messages)
+            event = self._discover_device(args, tool_messages, tools, search)
             yield event
             if event.type == "text":
                 yield StreamEvent(type="finish", finish_reason="stop")
@@ -130,7 +132,7 @@ class DeterministicLLM:
         if args and "operation" in args:
             operation = args["operation"]
             name = TOOL_NAMES.get(operation) if isinstance(operation, str) else None
-            if not any(tool.name == name for tool in tools or ()):
+            if not name:
                 yield StreamEvent(type="text", delta="Unknown or unavailable device operation.")
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return
@@ -159,10 +161,31 @@ class DeterministicLLM:
                 path = str(Path.home().resolve() / "device-demo-approval.txt")
                 yield self._tool_call("write_file", {"path": path, "content": "ok"})
                 return
-            name = "write_file"
             filename = "output/result.txt" if self._original_text(facts).strip() == "publish fixture report" else "result.txt"
-            arguments = {"path": filename, "content": "ok"}
-        yield self._tool_call(name, arguments)
+            yield self._tool_call("write_file", {"path": filename, "content": "ok"})
+            return
+        event = self._device_call(name, arguments, tools, search)
+        yield event
+        if event.type == "text":
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    def _device_call(self, name, arguments, tools, search):
+        offered = {tool.name for tool in tools or ()}
+        if name in offered:
+            return self._tool_call(name, arguments)
+        if search is None and {"device_list", "tool_search"} <= offered:
+            return self._tool_call("tool_search", {"tool_names": [name]})
+        if search and "call_tool" in offered:
+            try:
+                matches = json.loads(search["content"])["activated"]
+            except (ValueError, TypeError, KeyError):
+                matches = []
+            for match in matches:
+                if match["name"] == name and match.get("tool_ref"):
+                    return self._tool_call("call_tool", {
+                        "tool_ref": match["tool_ref"], "arguments_json": json.dumps(arguments),
+                    })
+        return StreamEvent(type="text", delta="Unknown or unavailable device operation.")
 
     @staticmethod
     def _original_text(facts):
@@ -180,7 +203,7 @@ class DeterministicLLM:
                 return candidate
         return None
 
-    def _discover_device(self, args, tool_messages):
+    def _discover_device(self, args, tool_messages, tools, search):
         if not tool_messages:
             return self._tool_call("device_list", {})
         cursor = None
@@ -210,10 +233,10 @@ class DeterministicLLM:
             return self._tool_call("device_list", {"cursor": cursor})
         if len(eligible_devices) == 1:
             (selector, value), = eligible_devices
-            return self._tool_call("session_start", {
+            return self._device_call("session_start", {
                 selector: value, "instruction": args["instruction"],
                 **({"artifactDelivery": args["artifactDelivery"]} if "artifactDelivery" in args else {}),
-            })
+            }, tools, search)
         if eligible_devices:
             return StreamEvent(type="text", delta="Multiple devices can execute tasks. Specify a registered deviceName.")
         return StreamEvent(type="text", delta="No matching online device can execute tasks.")
