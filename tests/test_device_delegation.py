@@ -903,11 +903,13 @@ async def test_invalid_tool_arguments_and_wrong_event_identity_are_rejected():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cloud_workspace", [False, True])
 @pytest.mark.parametrize("runtime_location", ["local", "cloud"])
-async def test_acp_device_collaboration_exposes_all_tools_before_discovery(
+async def test_acp_device_collaboration_registers_all_tools_before_discovery(
     tmp_path, monkeypatch, cloud_workspace, runtime_location,
 ):
+    import json
     from box_agent.acp import BoxACPAgent
     from box_agent.config import Config, ToolsConfig, LLMConfig, AgentConfig
+    from box_agent.tools.engine.engine import DefaultToolEngine
     from examples.device_parent_demo import DeterministicLLM
 
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", runtime_location)
@@ -944,6 +946,96 @@ async def test_acp_device_collaboration_exposes_all_tools_before_discovery(
         restored = adapter._sessions[enabled.session_id]
         assert restored.device_delegations.workspace_id == ("季度报告" if cloud_workspace else None)
         assert expected == {name for name, tool in restored.agent.tools.items() if isinstance(tool, DeviceTool)}
+        agent = restored.agent
+        engine = DefaultToolEngine(tools=agent.tools, tool_exposure=agent.mcp_tool_exposure)
+        assert expected.intersection(engine.prepare_tools().targets) == {"device_list"}
+        deferred = expected - {"device_list"}
+        search = await agent.tools["tool_search"].invoke({"tool_names": sorted(deferred)})
+        matches = json.loads(search.content)["activated"]
+        assert {item["name"] for item in matches} == deferred
+        assert all(item["tool_ref"] and item["input_schema"] == agent.tools[item["name"]].parameters
+                   for item in matches)
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version, on_demand, granted", [
+    (1, True, True), (2, True, True), (2, True, False), (1, False, True), (2, False, True),
+])
+async def test_device_history_discovery_preserves_execution_grants(tmp_path, version, on_demand, granted):
+    import json
+    from acp import text_block
+    from acp.schema import AllowedOutcome, RequestPermissionResponse
+    from box_agent.acp import BoxACPAgent
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from box_agent.device_delegation import TOOL_NAMES
+    from examples.device_parent_demo import DeterministicLLM
+
+    requests, calls, cards = [], [], []
+
+    class Model(DeterministicLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            requests.append((list(messages), {tool.name: tool for tool in tools}))
+            async for event in super().generate_stream(messages, tools=tools, **kwargs):
+                yield event
+
+    class Conn:
+        async def ext_method(self, method, params):
+            calls.append(params)
+            if params["operation"] == "list":
+                return {"devices": [{"deviceId": "d", "online": True, "capabilities": ["session.history"],
+                                     "authorization": {"execute": granted}}]}
+            return {"sessionId": "child", "messages": [{"text": "history result"}]}
+
+        async def request_permission(self, **kwargs):
+            cards.append(kwargs["tool_call"].raw_input)
+            return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id="decline"))
+
+        async def session_update(self, *args, **kwargs):
+            pass
+
+    config = Config(agent=AgentConfig(workspace_dir=str(tmp_path), tool_interface_version=version),
+                    tools=ToolsConfig(on_demand_tool_exposure=on_demand), llm=LLMConfig(api_key="test"))
+    adapter = BoxACPAgent(Conn(), config, Model(), [], "test")
+    try:
+        sid = (await adapter.new_session(str(tmp_path), [], device={"version": 1})).session_id
+        prompt = {"operation": "session.read", "deviceId": "d", "args": {"sessionId": "child"}}
+        await adapter.prompt(sid, [text_block(json.dumps(prompt))], sourceDeviceId="d")
+        first_messages, first_tools = requests[0]
+        device_names = set(TOOL_NAMES.values())
+        history = requests[-1][0]
+        results = [m for m in history if m.role == "tool"]
+        if granted:
+            assert not cards
+            assert [call["operation"] for call in calls] == ["list", "session.read"]
+            assert calls[-1]["deviceId"] == "d" and calls[-1]["args"] == prompt["args"]
+            assert "history result" in results[-1].content
+        else:
+            assert cards == [{"action": "grant_device_permission", "deviceId": "d", "permission": "execute"}]
+            assert [call["operation"] for call in calls] == ["list"]
+            assert "DEVICE_PERMISSION_DENIED" in results[-1].content
+
+        if not on_demand:
+            assert device_names <= first_tools.keys()
+            assert "tool_search" not in first_tools["device_list"].description
+            assert [m.name for m in results] == ["session_read"]
+            return
+        assert device_names.intersection(first_tools) == {"device_list"}
+        assert "tool_search" in first_tools
+        for name in device_names - {"device_list"}:
+            assert name in first_tools["device_list"].description
+            assert not any(name in str(m.content) for m in first_messages if m.name == "tool_descriptions")
+        assert [m.name for m in results] == ["tool_search", "session_read"]
+        found = json.loads(results[0].content)["activated"]
+        assert [row["name"] for row in found] == ["session_read"]
+        if version == 2:
+            assert all(tools.keys() == first_tools.keys() for _, tools in requests)
+            assert any(call.function.name == "call_tool" and
+                       call.function.arguments["tool_ref"] == found[0]["tool_ref"]
+                       for m in history for call in m.tool_calls or ())
+        else:
+            assert device_names.intersection(requests[-1][1]) == {"device_list", "session_read"}
     finally:
         await adapter.aclose()
 
