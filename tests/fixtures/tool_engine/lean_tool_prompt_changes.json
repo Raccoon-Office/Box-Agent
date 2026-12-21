@@ -5,7 +5,17 @@
         "description"
       ],
       "before": "Pause the current task for one finite, user-visible decision whose options materially change the deliverable, scope, format, or other user-facing outcome. Do not use this for internal implementation choices: choose those yourself. Do not use it for missing facts; use request_user_input instead. Do not use this tool for command-execution or image-generation/editing authorization; call the operation tool and let its runtime handle approval. Clarify unresolved content, targets, or scope only. Provide 2-6 concise options with stable IDs. You may request a timeout default only when it preserves the user's stated intent, is low-risk, and is reversible. Prefer progress over waiting: when one option safely continues the user's explicit request, put that recommended option first, set it as the default, and request a 30 second timeout. When the user's preference is unknown and must be chosen by the user, omit the default, timeout and safety declarations to wait for a manual response; in unattended runs, a choice declared low or medium risk and reversible without a timeout is made by the model instead of stopping the task. Calls that request a timeout must supply the default, risk, reversibility, and intent-preservation declarations; the runtime will deny automatic submission for sensitive or unsafe choices. If the model can choose a safe path without changing the user-visible outcome, do not call this tool. The runtime decides whether automatic submission is actually allowed. After calling this tool, end the turn and do not repeat the options in Markdown.",
-      "after": "Pause for one finite, user-visible decision whose options materially change the deliverable, scope, format, or other user-facing outcome. Not for internal implementation choices (choose those yourself), missing facts (use request_user_input), or command-execution or image-generation/editing authorization (call the operation tool and let its runtime handle approval). Clarify unresolved content, targets, or scope only. If a safe path does not change the user-visible outcome, do not call this tool. Provide 2-6 concise options with stable IDs. Prefer progress over waiting: when one option safely continues the user's explicit request, put it first, set it as the default and request a 30 second timeout. A timeout default is allowed only when it preserves the user's stated intent, is low-risk and reversible, and must come with the default, risk, reversibility and intent-preservation declarations; the runtime decides whether automatic submission is allowed and denies it for sensitive or unsafe choices. When the user's preference is unknown and must be chosen by the user, omit the default, timeout and safety declarations to wait for a manual response; in unattended runs, a choice declared low or medium risk and reversible without a timeout is made by the model instead of stopping the task. After calling this tool, end the turn and do not repeat the options in Markdown."
+      "after": "Ask about material user-facing choices. Clarify unresolved content, targets, or scope only. For internal or immaterial choices do not call this tool. Missing facts use request_user_input. For command-execution or image-generation/editing authorization, call the operation and let its runtime handle approval. Offer 2-6 options with stable IDs. Prefer progress over waiting. If a low-risk reversible choice safely continues the user's explicit request, put it first, declare risk, reversibility and preserved intent, and request a 30-second default. Runtime denies unsafe or sensitive defaults. For manual choice omit default, timeout and safety declarations and wait for a manual response; in unattended runs, a choice declared low or medium risk and reversible without a timeout is made by the model instead of stopping the task. After calling this tool, end the turn and do not repeat the options in Markdown."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "requested_auto_submit_seconds",
+        "description"
+      ],
+      "before": "Optional timeout; omit to wait for the user without automatic selection. The runtime may remove it. Requires a default option plus low risk, reversible, and intent-preserving declarations. Request 30 seconds when those conditions hold.",
+      "after": "Request 30 seconds only with a low-risk, reversible, intent-preserving default. Omit for manual choice. Runtime may deny."
     }
   ],
   "report_execution_result": [
@@ -27,6 +37,82 @@
       ],
       "before": "Python code to execute. Keep this under 8,000 characters. For large generated static content such as HTML/CSS/JS, shared styles, JSON manifests, templates, base64, or file bodies, do not inline the body in execute_code; use ordered write_file chunks using chunk_index/final unless Python processing is actually required. Reads may use allowed input paths, but durable writes are confined to the session cwd. Variables and functions from previous calls in the same session are available. Use %pip install <pkg> to install packages.",
       "after": "Python code to execute. Keep this under 8,000 characters. For large generated static content such as HTML/CSS/JS, shared styles, JSON manifests, templates, base64, or file bodies, do not inline the body in execute_code; use ordered write_file chunks using chunk_index/final unless Python processing is actually required. Use %pip install <pkg> to install packages."
+    }
+  ],
+  "bash": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Execute bash commands for builds, tests, git, scripts and processes. Foreground timeout (default: 300, max: 1200) in seconds. Background starts return a bash_id for bash_output and bash_kill.\nCall directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.\nUse only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action=\"ensure\"); join an active installation. Do not use or install alternate runtimes. Example: \"$BOX_AGENT_PYTHON\" -u -m http.server 0 --bind 127.0.0.1.\nIf the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.\nRead text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with find . -mindepth 1 -maxdepth 1 -print.\nDo not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request.\nOutside scratch, declare temporary_files before creation. Only unchanged, unpublished files qualify for cleanup by exact path without command confirmation.\nUse && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures.",
+      "after": "Execute bash commands. Foreground seconds (default: 300, max: 1200). Background returns bash_id for bash_output and bash_kill.\nCall directly for clear commands and targets, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.\nUse only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or use local_environment(action=\"ensure\"). Join active installs. Do not use or install alternate runtimes. Example: \"$BOX_AGENT_PYTHON\" -u -m http.server 0 --bind 127.0.0.1.\nIf the user forbids installation, avoid provisioning including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed.\nRead via read_file. For searches use glob/grep when available or search_files. Use bash rg only for specialized operations like counts. List with find . -mindepth 1 -maxdepth 1 -print.\nDo not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request.\nOutside scratch, declare temporary_files before creation. Only unchanged, unpublished files qualify for cleanup by exact path without command confirmation.\nUse && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "timeout",
+        "description"
+      ],
+      "before": "Optional: Timeout in seconds (default: 300, max: 1200). Only applies to foreground commands.",
+      "after": "Foreground timeout in seconds."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "run_in_background",
+        "description"
+      ],
+      "before": "Optional: Set to true to run the command in the background. Use this for long-running commands like servers. You can monitor output using bash_output tool.",
+      "after": "Run in background, e.g. servers."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "lifetime",
+        "description"
+      ],
+      "before": "Optional background-process lifetime. 'turn' (default) is for the agent's own checks, such as previewing a page it built: bash_kill it as soon as the check is done; anything left is reclaimed when the turn ends. Use 'runtime' only when the user explicitly wants to use the service or command after the final response (e.g. 'start it so I can look'): after validating, close only the automation browser and keep the shell running; the final response gives the URL and bash_id and says it runs until bash_kill, a Box-Agent restart or client exit. Fully consumed, completed shell history is limited to the most recent 128 records per runtime.",
+      "after": "For checks use turn and bash_kill promptly. Remaining turn jobs stop at turn end. Use runtime only for explicit post-reply use. Validate, close only the automation browser, leave the service running and report URL, bash_id and lifetime (until bash_kill, Box-Agent restart or client exit). Only the last 128 fully consumed completed records are retained per runtime."
+    }
+  ],
+  "read_file": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Read a text file with line numbers and bounded pagination. For Word .docx files, use an available Python execution tool (prefer execute_code) with python-docx (from docx import Document) to read paragraphs and tables directly; do not try read_file first. Use this instead of cat/head/tail or shell commands that print file contents. Output uses 'LINE_NUMBER|LINE_CONTENT' (1-indexed). The default page is 500 lines and the maximum is 2000; use offset and limit to continue through large files. For CSV/TSV calculations, start with a small header/sample page (e.g. limit=10), then use available execution tools for full-file processing and validation instead of dumping large raw pages into the conversation. A preview does not prove full processing; explicit full-text or semantic-review requests still require all relevant records. For JSONL logs, especially those with large records, use query_jsonl to filter and project fields instead of returning raw records. For .eml emails use read_email to decode MIME bodies and attachments. Binary and structured document files are rejected with an actionable error. Call it repeatedly to read different files or page through one file. For large text or long lines, set byte_offset (zero-based) to read up to 16 KiB without line numbering. Continue with next_byte_offset until it is null. Byte mode overrides offset/limit and reads toward EOF. Oversized line pages automatically return the first byte chunk from their starting line. Numbered output normalizes line endings; EOF newline metadata identifies the original final terminator. Use byte_offset=0 to preserve original line endings when copying text.",
+      "after": "Read text instead of cat/head/tail. Output is 1-based LINE_NUMBER|LINE_CONTENT. Page with offset/limit. Numbered lines normalize endings and report the EOF newline. For original endings or long lines use byte_offset=0, then next_byte_offset until null. Oversized pages start byte mode at the requested line. For CSV/TSV calculations take a small header/sample page (limit=10), then use code for full-file processing and validation. Full-text or semantic review needs all relevant records. Filter/project JSONL with query_jsonl. Decode .eml with read_email. Binary and structured documents are rejected. For Word .docx, use python-docx (from docx import Document) directly for paragraphs and tables, preferably in execute_code."
+    }
+  ],
+  "get_skill": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Read a Skill's method and resource paths. Follow next_offset with the returned revision when paged. Read required_skills before their steps; related_skills are optional. Skill guidance does not grant tools or permission. Use list_skills for names and availability. After compaction, reread a missing method before resuming its work; a summary is insufficient. Only for an unrelated method, set not_needed_reason to explicitly defer it for this turn. Track every required deliverable in the method and verify each once, including separate audit receipts and sidecar files; values embedded in another report do not replace required files. Reuse successful checks for unchanged inputs and files only when they cover the same requirements; confirm the delivery checklist before finishing without repeating those checks. When the user names a Skill or the task clearly matches an available Skill, read its full instructions with get_skill before planning, delegating, or authoring. A complete Skill reference already supplied in context counts as read; catalog metadata alone does not. When several Skills match, honor the user's choice or select by the requested outcome and the Skill descriptions. When using a Skill, follow its applicable workflow, required reference files and verification, consistent with the user request and permissions. If a required step is blocked, use an available permitted recovery or report it as incomplete; do not treat required steps as optional. If a Skill requires a manual user choice, call request_user_decision and wait for the response before executing a branch. Do not substitute prose or a JSON code block for the tool call, or infer a default or timeout from general progress guidance.",
+      "after": "Read a Skill method and paths. See list_skills for availability. Page with next_offset and revision. Read required_skills before use, related_skills are optional. Skills grant no tools or permissions. After compaction reread missing methods before resuming, even with a summary. Defer unrelated ones with not_needed_reason. Check every required deliverable, including separate receipts and sidecars. Embedded values cannot replace required files. Reuse passed checks only for unchanged inputs, files and requirements. Confirm the checklist before finishing. When the user names a Skill or the task clearly matches an available Skill, read its full instructions with get_skill before planning, delegating, or authoring. A complete Skill reference already supplied in context counts as read; catalog metadata alone does not. When several Skills match, honor the user's choice or select by the requested outcome and the Skill descriptions. When using a Skill, follow its applicable workflow, required reference files and verification, consistent with the user request and permissions. If a required step is blocked, use an available permitted recovery or report it as incomplete; do not treat required steps as optional. If a Skill requires a manual user choice, call request_user_decision and wait for the response before executing a branch. Do not substitute prose or a JSON code block for the tool call, or infer a default or timeout from general progress guidance."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "not_needed_reason",
+        "description"
+      ],
+      "before": "Only when a previously read method is missing after compaction AND unrelated to this turn: explain why it is not needed instead of reading it. Do not use this for a method the user asks to resume.",
+      "after": "Explain why a method lost to compaction is unrelated this turn. Never defer requested work."
+    }
+  ],
+  "request_user_input": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Pause the current task when missing user-provided information genuinely blocks a faithful result. Ask one focused question, list only the fields that are actually required, then end the turn. Existing artifacts and the active delivery workflow are preserved; when the user replies in the same session, continue from those artifacts instead of restarting. Do not use this for optional details that can safely be marked as pending or omitted. Never use it for audience, purpose, style, page count, scope, format, or content-direction preferences when you can propose finite choices; use request_user_decision with a recommended default and countdown instead.",
+      "after": "Only for missing facts that block delivery. Ask one question with minimal required fields, end the turn and resume existing work after the reply. Omit optional details. Never use it for audience, purpose, style, page count, scope, format, or content-direction preferences when you can propose finite choices; use request_user_decision with a recommended default and countdown instead."
     }
   ]
 }

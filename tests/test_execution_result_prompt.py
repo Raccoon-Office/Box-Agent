@@ -166,7 +166,8 @@ async def test_child_agent_file_changes_make_the_receipt_tool_direct_for_the_par
              ReportExecutionResultTool()]
     delegate = SubAgentTool(llm=ScriptedLLM(child), parent_tools={tool.name: tool for tool in tools},
                             workspace_dir=root)
-    llm = ScriptedLLM([_call("sub_agent", task="Do the delegated part", **delegation),
+    search = [_call("tool_search", tool_names=["sub_agent"])] if version == 2 else []
+    llm = ScriptedLLM([*search, _call("sub_agent", task="Do the delegated part", **delegation),
                        LLMResponse(content="done", finish_reason="stop")])
     agent = Agent(llm_client=llm, system_prompt="sys", workspace_dir=root, tools=[*tools, delegate],
                   tool_interface_version=version)
@@ -177,7 +178,8 @@ async def test_child_agent_file_changes_make_the_receipt_tool_direct_for_the_par
     changed = (tmp_path / "report.md").exists() or (tmp_path / "app.py").read_text() != "x = 1\n"
     assert changed is expected
     assert EXECUTION_RESULT_TOOL_NAME not in llm.offered[0]
-    assert (EXECUTION_RESULT_TOOL_NAME in llm.offered[1]) is expected
+    assert ("sub_agent" in llm.offered[0]) is (version == 1)
+    assert (EXECUTION_RESULT_TOOL_NAME in llm.offered[1 + len(search)]) is expected
 
 
 def test_step_triggers_name_only_registered_situational_tools():

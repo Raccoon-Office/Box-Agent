@@ -1608,12 +1608,13 @@ def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
 
     from box_agent.tools.bash_tool import BashTool
 
-    lifetime = BashTool().parameters["properties"]["lifetime"]["description"]
-    for phrase in ("'turn' (default)", "bash_kill it as soon as the check is done",
-                   "reclaimed when the turn ends", "explicitly wants to use the service",
-                   "close only the automation browser", "URL and bash_id",
-                   "Box-Agent restart or client exit"):
-        assert phrase in lifetime
+    lifetime = BashTool().parameters["properties"]["lifetime"]
+    assert lifetime["default"] == "turn"
+    assert lifetime["enum"] == ["turn", "runtime"]
+    for phrase in ("For checks use turn and bash_kill promptly", "Remaining turn jobs stop at turn end",
+                   "Use runtime only for explicit post-reply use", "close only the automation browser",
+                   "leave the service running", "report URL, bash_id", "Box-Agent restart or client exit"):
+        assert phrase in lifetime["description"]
 
 
 def test_file_delivery_prompt_has_one_cwd_rooted_policy():
@@ -2475,16 +2476,31 @@ async def test_missing_or_invalid_input_policy_preserves_default_conversation(tm
         await host.aclose()
 
 
+def discover_tool(name):
+    return ToolCall(id=f"find-{name}", type="function", function=FunctionCall(
+        name="tool_search", arguments={"tool_names": [name]},
+    ))
+
+
+def invoke_discovered_tool(messages, name, call_id, **arguments):
+    result = next(m for m in reversed(messages) if m.role == "tool" and m.name == "tool_search")
+    match, = json.loads(result.content)["activated"]
+    assert match["name"] == name and match["input_schema"]
+    return ToolCall(id=call_id, type="function", function=FunctionCall(
+        name="call_tool", arguments={"tool_ref": match["tool_ref"], "arguments_json": json.dumps(arguments)},
+    ))
+
+
 class ImageGenerationLLM(DoneLLM):
-    """Invoke the registered image generation tool on the first model step."""
+    """Discover the built-in image service before requesting a billed operation."""
 
     async def generate_stream(self, messages, tools=None, **kwargs):
         self.calls += 1
         if self.calls == 1:
-            assert "generate_image" in {tool.name for tool in tools}
-            call = ToolCall(id="image", type="function", function=FunctionCall(
-                name="generate_image", arguments={"prompt": "draw", "output_path": "image.png"},
-            ))
+            assert "generate_image" not in {tool.name for tool in tools}
+            call = discover_tool("generate_image")
+        elif self.calls == 2:
+            call = invoke_discovered_tool(messages, "generate_image", "image", prompt="draw", output_path="image.png")
         else:
             yield StreamEvent(type="text", delta="done")
             yield StreamEvent(type="finish", finish_reason="stop")
@@ -4374,32 +4390,27 @@ class CompleteDeckTool(Tool):
 class ClarifyThenResumePptLLM:
     def __init__(self):
         self.calls = 0
+        self.schemas = []
 
     async def generate_stream(self, messages, tools=None, **_):
         self.calls += 1
+        self.schemas.append([tool.to_schema() for tool in tools])
         if self.calls == 1:
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[discover_tool("request_user_input")])
+        elif self.calls == 2:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool",
-                tool_calls=[
-                    ToolCall(
-                        id="ask-market-size",
-                        type="function",
-                        function=FunctionCall(
-                            name="request_user_input",
-                            arguments={
-                                "question": "请补充市场规模口径。",
-                                "missing_fields": ["TAM", "SAM", "SOM"],
-                                "reason": "融资路演不能虚构市场数据。",
-                            },
-                        ),
-                    )
-                ],
+                tool_calls=[invoke_discovered_tool(
+                    messages, "request_user_input", "ask-market-size",
+                    question="请补充市场规模口径。", missing_fields=["TAM", "SAM", "SOM"],
+                    reason="融资路演不能虚构市场数据。",
+                )],
             )
-        elif self.calls == 2:
+        elif self.calls == 3:
             yield StreamEvent(type="text", delta="请补充 TAM、SAM 和 SOM。")
             yield StreamEvent(type="finish", finish_reason="stop")
-        elif self.calls == 3:
+        elif self.calls == 4:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool",
@@ -4519,14 +4530,17 @@ class SubAgentLLM:
         self.calls += 1
         self.tool_sets.append([tool.name for tool in tools])
         if self.calls == 1:
-            assert "sub_agent" in self.tool_sets[0]
+            assert "sub_agent" not in self.tool_sets[0]
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("sub_agent")])
+        elif self.calls == 2:
+            assert self.tool_sets[0] == self.tool_sets[1]
             yield StreamEvent(
                 type="finish", finish_reason="tool_use",
-                tool_calls=[ToolCall(id="sub1", type="function", function=FunctionCall(
-                    name="sub_agent", arguments={"task": "Inspect one file", "title": "file probe"},
-                ))],
+                tool_calls=[invoke_discovered_tool(
+                    messages, "sub_agent", "sub1", task="Inspect one file", title="file probe",
+                )],
             )
-        elif self.calls == 2:
+        elif self.calls == 3:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool_use",
@@ -4538,7 +4552,7 @@ class SubAgentLLM:
                     )
                 ],
             )
-        elif self.calls == 3:
+        elif self.calls == 4:
             yield StreamEvent(type="text", delta="child summary")
             yield StreamEvent(type="finish", finish_reason="stop")
         else:
@@ -7392,6 +7406,10 @@ async def test_acp_waiting_turn_resumes_only_from_real_user_messages(tmp_path):
     assert first.field_meta["completed"] is False
     assert first.field_meta["paused"] is False
     assert "deliveryStatus" not in first.field_meta
+    names = {schema["name"] for schema in llm.schemas[0]}
+    assert "request_user_input" not in names
+    assert {"tool_search", "call_tool", "request_user_decision"} <= names
+    assert llm.calls == 2
 
     second = await agent.prompt(
         **acp_params(SimpleNamespace(
@@ -7401,7 +7419,7 @@ async def test_acp_waiting_turn_resumes_only_from_real_user_messages(tmp_path):
     )
 
     assert second.stopReason == "end_turn"
-    assert llm.calls == 2
+    assert llm.calls == 3
     assert completion_tool.calls == 0
     assert not (output_dir / "index.html").exists()
     assert second.field_meta["runStatus"] == "completed"
@@ -7414,7 +7432,8 @@ async def test_acp_waiting_turn_resumes_only_from_real_user_messages(tmp_path):
     )
 
     assert third.stopReason == "end_turn"
-    assert llm.calls == 4
+    assert llm.calls == 5
+    assert all(schemas == llm.schemas[0] for schemas in llm.schemas)
     assert completion_tool.calls == 1
     assert (output_dir / "index.html").is_file()
     assert third.field_meta["runStatus"] == "completed"

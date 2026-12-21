@@ -34,7 +34,7 @@ from .convergence import (
 from ...schema import Message, ToolCall
 from ...session_log import SessionLogDurabilityError, run_session_io, run_session_write
 from ...session_trace import emit_session_trace
-from ..background_delegation import batch_checks_enabled, current_jobs
+from ..background_delegation import batch_checks_enabled, current_jobs, wait_instruction
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
@@ -332,7 +332,7 @@ class DefaultToolEngine:
             # on the far side of that boundary. No question has been sent yet.
             call.rejection = (
                 "Question not sent. It would end the current turn and discard outstanding jobs. "
-                "Collect with sub_agent(task='wait', wait_for='all') or cancel unneeded jobs. "
+                f"Collect outstanding results or cancel unneeded jobs. {wait_instruction('all')} "
                 "Verify and record results, then ask the same question before proceeding."
             )
         elif call.name == "web_search":

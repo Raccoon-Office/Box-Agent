@@ -32,6 +32,9 @@ DISCOVERABLE_LOCAL_NAMES = frozenset({
 
 # Hints only apply to tools registered for the current session.
 V2_CAPABILITY_HINTS = {
+    "generate_image": "内置生图、改图",
+    "sub_agent": "委派独立子任务",
+    "request_user_input": "向用户询问缺失的必要事实",
     "local_environment": "检查本地环境、环境检查、环境准备",
     "memory_managed_read": "按引用读取记忆",
     "memory_experience_search": "检索历史经验",
@@ -103,7 +106,10 @@ def event_reports_file_change(event: Any) -> bool:
 def v2_capability_hints(tools: Mapping[str, Tool]) -> dict[str, str]:
     from ..desktop_memory.tools import DesktopMemoryTool
 
-    hints = {name: label for name, label in V2_CAPABILITY_HINTS.items() if name in tools}
+    hints = {
+        name: label for name, label in V2_CAPABILITY_HINTS.items()
+        if name in tools and not getattr(tools[name], "_model_exposure_direct", False)
+    }
     if isinstance(tools.get("memory_search"), DesktopMemoryTool):
         hints["memory_search"] = "长期记忆检索（项目代号、历史约定、用户偏好等信息不足时先用 general 模式）"
     # Other backends register the same memory_read name with a different path contract.

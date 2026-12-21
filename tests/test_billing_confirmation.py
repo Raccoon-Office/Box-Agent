@@ -13,7 +13,7 @@ from PIL import Image
 from box_agent.acp.billing import BillingConfirmation
 from box_agent.auth import HostedAuthRequiredError, refresh_hosted_auth_token_if_needed
 from box_agent.run_control import RunControl
-from box_agent.schema import FunctionCall, StreamEvent, ToolCall
+from box_agent.schema import StreamEvent
 from box_agent.tools.billing import confirm_billing, confirmation
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.base import ToolResult
@@ -87,6 +87,7 @@ async def test_image_waits_for_host_decision_before_request(tmp_path, monkeypatc
     if not allowed:
         assert "no image request was sent" in result.error
         assert "call generate_image directly again" in result.error
+        assert "call_tool" in result.error and "generate_image tool_ref" in result.error
         assert "request_user_decision" in result.error
 
 
@@ -217,7 +218,7 @@ async def test_acp_image_permission_waits_and_finishes_in_same_turn_with_full_ac
 async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, monkeypatch, scenario):
     from tests.test_acp import (
         BoxACPAgent, DummyConn, DoneLLM, Config, AgentConfig, ToolsConfig,
-        LLMConfig, ImageGenerationConfig, acp_params,
+        LLMConfig, ImageGenerationConfig, acp_params, discover_tool, invoke_discovered_tool,
     )
 
     prompts = [f"image-{index}" for index in range(7)]
@@ -251,15 +252,17 @@ async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, m
 
     class ImageBatchLLM(DoneLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
-            if self.calls:
+            if not self.calls:
+                self.calls += 1
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("generate_image")])
+                return
+            if self.calls > 1:
                 async for event in super().generate_stream(messages, tools, **kwargs):
                     yield event
                 return
             self.calls += 1
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                ToolCall(id=prompt, type="function", function=FunctionCall(
-                    name="generate_image", arguments={"prompt": prompt, "output_path": f"{prompt}.png"},
-                ))
+                invoke_discovered_tool(messages, "generate_image", prompt, prompt=prompt, output_path=f"{prompt}.png")
                 for prompt in prompts
             ])
 

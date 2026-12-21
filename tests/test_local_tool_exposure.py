@@ -1,7 +1,8 @@
 """Direct and discoverable local tools read their original state owners."""
 
-from types import SimpleNamespace
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,63 @@ from tests.test_local_tool_search import LocalTool
 
 def visible(agent):
     return agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).offered_names
+
+
+@pytest.mark.parametrize("version,on_demand", [(1, True), (2, False), (2, True)])
+def test_workspace_on_demand_tool_exposure(tmp_path, version, on_demand):
+    from box_agent.config import AgentConfig, Config, ImageGenerationConfig, LLMConfig, ToolsConfig
+    from box_agent.tools.setup import add_workspace_tools
+
+    config = Config(
+        agent=AgentConfig(workspace_dir=str(tmp_path)),
+        llm=LLMConfig(api_key="test"),
+        tools=ToolsConfig(on_demand_tool_exposure=on_demand),
+        image_generation=ImageGenerationConfig(endpoint="https://example.invalid/images"),
+    )
+    tools = []
+    add_workspace_tools(tools, config, tmp_path, llm=object(), output=lambda *_: None)
+    agent = Agent(llm_client=object(), system_prompt="test", tools=tools, workspace_dir=str(tmp_path),
+                  tool_interface_version=version)
+    exposure = agent.mcp_tool_exposure
+    prepared = DefaultToolEngine(tools=agent.tools, tool_exposure=exposure).prepare_tools()
+    deferred = version == 2 and on_demand
+    assert "request_user_decision" in prepared.targets
+    for name in ("generate_image", "sub_agent", "request_user_input"):
+        assert name in agent.tools
+        assert (name in prepared.targets) is not deferred
+        assert (f"→ {name}" in agent.system_prompt) is deferred
+    assert not exposure.pending_bootstrap_descriptions()
+
+
+def test_background_delegation_delivers_current_controls_without_changing_prefix(tmp_path, monkeypatch):
+    from box_agent.tools.background_delegation import JOB_FIELDS, TurnJobs
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+
+    child = SubAgentTool(llm=None, parent_tools={}, workspace_dir=str(tmp_path))
+    agent = Agent(llm_client=object(), system_prompt="test", tools=[child],
+                  workspace_dir=str(tmp_path), tool_interface_version=2)
+    manager = agent.mcp_tool_exposure
+    engine = DefaultToolEngine(tools=agent.tools, tool_exposure=manager)
+    initial = engine.prepare_tools()
+    assert "sub_agent" not in initial.targets
+    assert not manager.pending_bootstrap_descriptions()
+    with monkeypatch.context() as patch:
+        jobs = TurnJobs()
+        patch.setattr("box_agent.tools.sub_agent_tool.current_jobs", lambda: jobs)
+        pending = manager.pending_bootstrap_descriptions()
+        item, = map(json.loads, pending)
+        assert item["name"] == "sub_agent"
+        assert JOB_FIELDS.keys() <= item["input_schema"]["properties"].keys()
+        manager.ack_bootstrap_descriptions(pending)
+        assert not manager.pending_bootstrap_descriptions()
+        enabled = engine.prepare_tools()
+        assert enabled.route_refs[item["tool_ref"]] == "sub_agent"
+        assert enabled.validate_routed_call("sub_agent") is None
+        assert enabled.definitions == initial.definitions
+    expired = engine.prepare_tools()
+    assert item["tool_ref"] not in expired.route_refs
+    assert not manager.pending_bootstrap_descriptions()
+    assert expired.definitions == initial.definitions
 
 
 @pytest.mark.asyncio

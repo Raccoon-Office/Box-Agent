@@ -31,12 +31,8 @@ class RequestUserInputTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Pause the current task when missing user-provided information genuinely "
-            "blocks a faithful result. Ask one focused question, list only the fields "
-            "that are actually required, then end the turn. Existing artifacts and the "
-            "active delivery workflow are preserved; when the user replies in the same "
-            "session, continue from those artifacts instead of restarting. Do not use "
-            "this for optional details that can safely be marked as pending or omitted. "
+            "Only for missing facts that block delivery. Ask one question with minimal required "
+            "fields, end the turn and resume existing work after the reply. Omit optional details. "
             "Never use it for audience, purpose, style, page count, scope, format, or "
             "content-direction preferences when you can propose finite choices; use "
             "request_user_decision with a recommended default and countdown instead."

@@ -344,7 +344,7 @@ def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_sche
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered", [True, False], ids=["registered", "unavailable"])
-async def test_image_and_subagent_tools_are_direct_only_when_registered(tmp_path, registered):
+async def test_image_generation_and_delegation_are_discoverable_only_when_registered(tmp_path, registered):
     from box_agent.tools.image_generation_tool import GenerateImageTool
     from box_agent.tools.image_inspection_tool import ImageInspectionTool
     from box_agent.tools.sub_agent_tool import SubAgentTool
@@ -360,13 +360,28 @@ async def test_image_and_subagent_tools_are_direct_only_when_registered(tmp_path
     initial = engine.prepare_tools()
     schemas = [definition.to_schema() for definition in initial.definitions]
     for tool in tools:
-        assert (tool.to_schema() in schemas) is registered
-        assert (initial.validate_call(tool.name) is None) is registered
-        if registered:
+        direct = registered and tool.name == "inspect_images"
+        assert (tool.to_schema() in schemas) is direct
+        assert (initial.validate_call(tool.name) is None) is direct
+        if direct:
             assert initial.targets[tool.name] is tool
 
     result = await search.execute(tool_names=[tool.name for tool in tools])
-    assert json.loads(result.content)["activated"] == []
+    matches = json.loads(result.content)["activated"]
+    expected = {"generate_image", "sub_agent"} if registered else set()
+    assert {item["name"] for item in matches} == expected
+    for item in matches:
+        assert item["input_schema"] == engine._tools[item["name"]].parameters and item["tool_ref"]
+    assert not engine.prepare_tools().routed_targets
+    manager.record_search_result("search", result.content)
+    manager.acknowledge_search_results([Message(
+        role="tool", name="tool_search", tool_call_id="search", content=result.content,
+    )])
+    after = engine.prepare_tools()
+    assert set(after.routed_targets) == expected
+    for name in expected:
+        assert after.routed_targets[name] is engine._tools[name]
+        assert after.validate_routed_call(name) is None
     assert not manager.pending_bootstrap_descriptions()
     assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == schemas
 

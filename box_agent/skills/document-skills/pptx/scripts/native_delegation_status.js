@@ -155,8 +155,11 @@ function inspect(marker) {
     return unknown("request tool schema is incomplete or unknown");
   }
   const native = tools.find(tool => tool.name === "sub_agent");
+  // The request header only lists direct functions. Discovery must establish
+  // whether this session can actually delegate before the Skill falls back.
+  const lookup = tools.some(tool => tool.name === "tool_search") && tools.some(tool => tool.name === "call_tool");
   return {
-    status: native ? "present" : "absent",
+    status: native ? "present" : lookup ? "lookup_required" : "absent",
     tool: "sub_agent",
     reason: "bound current request header",
     invocation: marker,

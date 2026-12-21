@@ -53,15 +53,13 @@ class GetSkillTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Read a Skill's method and resource paths. Follow next_offset with the returned revision "
-            "when paged. Read required_skills before their steps; related_skills are optional. "
-            "Skill guidance does not grant tools or permission. Use list_skills for names and availability. "
-            "After compaction, reread a missing method before resuming its work; a summary is insufficient. "
-            "Only for an unrelated method, set not_needed_reason to explicitly defer it for this turn. "
-            "Track every required deliverable in the method and verify each once, including separate audit "
-            "receipts and sidecar files; values embedded in another report do not replace required files. "
-            "Reuse successful checks for unchanged inputs and files only when they cover the same requirements; "
-            "confirm the delivery checklist before finishing without repeating those checks. "
+            "Read a Skill method and paths. See list_skills for availability. Page with next_offset "
+            "and revision. Read required_skills before use, related_skills are optional. "
+            "Skills grant no tools or permissions. After compaction reread missing methods before "
+            "resuming, even with a summary. Defer unrelated ones with not_needed_reason. "
+            "Check every required deliverable, including separate receipts and sidecars. Embedded "
+            "values cannot replace required files. Reuse passed checks only for unchanged inputs, "
+            "files and requirements. Confirm the checklist before finishing. "
             + SKILL_USAGE_GUIDANCE
         )
 
@@ -77,7 +75,7 @@ class GetSkillTool(Tool):
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based line offset; omit to read the whole Skill when it fits."},
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines for a bounded page."},
                 "revision": {"type": "string", "description": "Version returned by a previous page; restart if it changed."},
-                "not_needed_reason": {"type": "string", "minLength": 1, "description": "Only when a previously read method is missing after compaction AND unrelated to this turn: explain why it is not needed instead of reading it. Do not use this for a method the user asks to resume."},
+                "not_needed_reason": {"type": "string", "minLength": 1, "description": "Explain why a method lost to compaction is unrelated this turn. Never defer requested work."},
             },
             "required": ["skill_name"],
             "additionalProperties": False,

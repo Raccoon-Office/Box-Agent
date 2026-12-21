@@ -143,13 +143,13 @@ class DeterministicLLM:
         elif args and "deviceId" in args:
             name = "session_start"
             arguments = {"deviceId": args["deviceId"], "instruction": args["instruction"]}
+        elif asks_for_code:
+            name = "request_user_input"
+            arguments = {
+                "question": "Which project code should I use?",
+                "missing_fields": ["project_code"],
+            }
         else:
-            if asks_for_code:
-                yield self._tool_call("request_user_input", {
-                    "question": "Which project code should I use?",
-                    "missing_fields": ["project_code"],
-                })
-                return
             if "wait" in text.lower():
                 await asyncio.sleep(300)
             if approval_write:
@@ -164,16 +164,16 @@ class DeterministicLLM:
             filename = "output/result.txt" if self._original_text(facts).strip() == "publish fixture report" else "result.txt"
             yield self._tool_call("write_file", {"path": filename, "content": "ok"})
             return
-        event = self._device_call(name, arguments, tools, search)
+        event = self._call_with_discovery(name, arguments, tools, search)
         yield event
         if event.type == "text":
             yield StreamEvent(type="finish", finish_reason="stop")
 
-    def _device_call(self, name, arguments, tools, search):
+    def _call_with_discovery(self, name, arguments, tools, search):
         offered = {tool.name for tool in tools or ()}
         if name in offered:
             return self._tool_call(name, arguments)
-        if search is None and {"device_list", "tool_search"} <= offered:
+        if search is None and "tool_search" in offered and (name == "request_user_input" or "device_list" in offered):
             return self._tool_call("tool_search", {"tool_names": [name]})
         if search and "call_tool" in offered:
             try:
@@ -233,7 +233,7 @@ class DeterministicLLM:
             return self._tool_call("device_list", {"cursor": cursor})
         if len(eligible_devices) == 1:
             (selector, value), = eligible_devices
-            return self._device_call("session_start", {
+            return self._call_with_discovery("session_start", {
                 selector: value, "instruction": args["instruction"],
                 **({"artifactDelivery": args["artifactDelivery"]} if "artifactDelivery" in args else {}),
             }, tools, search)
