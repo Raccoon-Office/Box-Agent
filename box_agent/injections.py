@@ -33,6 +33,7 @@ class InjectionKind(Enum):
     REQUEST_RECOVERY = "request_recovery"
     TEXT_CONTINUATION = "text_continuation"
     TASK_CONTINUATION = "task_continuation"
+    BACKGROUND_JOB = "background_job"
 
 
 def _self_contained(content: str) -> str:
@@ -54,6 +55,7 @@ _PROMPT_FORMATTERS = {
     InjectionKind.REQUEST_RECOVERY: _self_contained,
     InjectionKind.TEXT_CONTINUATION: _self_contained,
     InjectionKind.TASK_CONTINUATION: _self_contained,
+    InjectionKind.BACKGROUND_JOB: _self_contained,
 }
 
 
@@ -193,8 +195,11 @@ class InjectionManager(asyncio.Queue[Any]):
         self.run_id = str(uuid4())
         self._statuses: dict[str, InjectionStatus] = {}
         self._inputs: dict[str, str] = {}
+        self._receipt_visible: dict[str, bool] = {}
         self._committing: set[str] = set()
         self._run_finished = False
+        self._item_ready = asyncio.Event()
+        self._user_steer = asyncio.Event()
         self.prepare_input = None
         self.request_injections: Callable[[list[Message]], Iterable[MessageInjection]] | None = None
         self.model_response_receipts: Callable[[list[Message]], dict[str, dict[str, int]]] | None = None
@@ -226,9 +231,36 @@ class InjectionManager(asyncio.Queue[Any]):
             (injection.input_facts or {}).get("policy", {}).get("local_reply"), str,
         )
 
+    @property
+    def item_ready_event(self) -> asyncio.Event:
+        """Non-consuming readiness signal set whenever any item is queued."""
+        return self._item_ready
+
+    @property
+    def user_steer_event(self) -> asyncio.Event:
+        """Non-consuming signal set only when a USER_SUPPLEMENT item is queued."""
+        return self._user_steer
+
+    def _sync_events(self) -> None:
+        if self.empty():
+            self._item_ready.clear()
+            self._user_steer.clear()
+            return
+        self._item_ready.set()
+        has_steer = any(
+            (parsed := parse_queued_injection(queued)) is not None
+            and parsed.kind is InjectionKind.USER_SUPPLEMENT
+            for queued in self._queue
+        )
+        if has_steer:
+            self._user_steer.set()
+        else:
+            self._user_steer.clear()
+
     def terminal_receipts(self):
         return [(identifier, status.value) for identifier, status in self._statuses.items()
-                if status in {InjectionStatus.CANCELLED, InjectionStatus.DISCARDED}]
+                if status in {InjectionStatus.CANCELLED, InjectionStatus.DISCARDED}
+                and self._receipt_visible.get(identifier, True)]
 
     def receipt(self, injection_id: str, fingerprint: str) -> InjectionStatus | None:
         status = self.status(injection_id)
@@ -266,6 +298,13 @@ class InjectionManager(asyncio.Queue[Any]):
         if identifier is not None:
             self._statuses[identifier] = InjectionStatus.PENDING
             self._inputs[identifier] = fingerprint
+            visible = (
+                injection.kind is InjectionKind.USER_SUPPLEMENT
+                if injection.user_visible is None
+                else injection.user_visible
+            )
+            self._receipt_visible[identifier] = visible
+        self._sync_events()
         return True
 
     def put_nowait(self, item: Any) -> None:
@@ -276,6 +315,7 @@ class InjectionManager(asyncio.Queue[Any]):
         injection = parse_queued_injection(item)
         if injection is not None and injection.injection_id is not None:
             self._statuses[injection.injection_id] = InjectionStatus.TAKEN
+        self._sync_events()
         return item
 
     def cancel(self, injection_id: str) -> bool:
@@ -302,6 +342,7 @@ class InjectionManager(asyncio.Queue[Any]):
             self.task_done()
         if removed:
             self._statuses[injection_id] = InjectionStatus.CANCELLED
+        self._sync_events()
         return removed
 
     def discard_pending(self) -> list[Any]:
@@ -313,6 +354,7 @@ class InjectionManager(asyncio.Queue[Any]):
             if injection is not None and injection.injection_id is not None:
                 self._statuses[injection.injection_id] = InjectionStatus.DISCARDED
             discarded.append(item)
+        self._sync_events()
         return discarded
 
     def begin_run(self, *, discard_pending: bool = False) -> list[Any]:
@@ -323,8 +365,12 @@ class InjectionManager(asyncio.Queue[Any]):
             if status is InjectionStatus.PENDING
         }
         self._inputs = {identifier: self._inputs[identifier] for identifier in self._statuses}
+        self._receipt_visible = {
+            identifier: self._receipt_visible.get(identifier, True) for identifier in self._statuses
+        }
         self.run_id = str(uuid4())
         self._run_finished = False
+        self._sync_events()
         return discarded
 
     def end_run(self) -> None:

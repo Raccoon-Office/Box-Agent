@@ -28,10 +28,17 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
-from .base import Tool, ToolInvocationContext, ToolResult, current_tool_run_control
-from .jupyter_output import (
-    _png_versions, append_exception, changed_files, compact_output, render_display,
+from .base import (
+    CancelScope,
+    Tool,
+    ToolInvocationContext,
+    ToolResult,
+    bind_tool_cancellation,
+    current_tool_run_control,
+    tool_cancellation_requested,
 )
+from .jobs import BackgroundJobRegistry, JOB_LIFETIME_TURN
+from .jupyter_output import _png_versions, _strip_plot_data
 from .kernel_attachment_guard import (
     ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
 )
@@ -72,6 +79,7 @@ class KernelResult:
 
 _SANDBOX_PREPARE_TIMEOUT_SECONDS = 60.0
 _KERNEL_START_TIMEOUT_SECONDS = 60.0
+_BACKGROUND_CELL_MAX_TIMEOUT_SECONDS = 600
 _KERNEL_STOP_TIMEOUT_SECONDS = 5.0
 
 # Environment bootstrap runs before a tool call can return anything to the
@@ -1861,8 +1869,9 @@ class JupyterSandboxTool(Tool):
     - %pip install support for additional packages
     """
 
-    max_result_size_chars = 4_000
+    background_capable = True
     _sessions: dict[str, "JupyterKernelSession | InProcessKernelSession"] = {}
+    _busy_kernels: set[str] = set()
     # A discarded busy kernel must never return to the execution pool, even
     # when closing it fails. Retain each instance and its trusted owner for retry.
     _retired_sessions: dict[int, tuple[str, "JupyterKernelSession | InProcessKernelSession"]] = {}
@@ -1876,6 +1885,8 @@ class JupyterSandboxTool(Tool):
         process_owner_id: str | None = None,
         skill_scratch_dir: SessionSkillScratch | None = None,
         permission_engine: PermissionEngine | None = None,
+        job_registry: BackgroundJobRegistry | None = None,
+        promote_on_timeout: bool = True,
     ):
         """Initialize sandbox tool.
 
@@ -1883,7 +1894,11 @@ class JupyterSandboxTool(Tool):
             workspace_dir: Base workspace directory for sandbox sessions.
             runtime_env: Host runtime environment exported by env_context.
             process_owner_id: Trusted host session identity used to namespace
-                persistent kernels. Legacy session IDs never cross it.
+                persistent kernels. Model-provided session IDs never cross it.
+            job_registry: Optional session-scoped registry for timeout promotion.
+            promote_on_timeout: When True and a job_registry is available, a
+                foreground cell that exceeds ``timeout`` continues in the
+                background instead of discarding the kernel.
         """
         self.workspace_dir = workspace_dir
         self._perm = permission_engine
@@ -1891,12 +1906,21 @@ class JupyterSandboxTool(Tool):
         self.runtime_env = dict(runtime_env or {})
         self.runtime_env.pop("BOX_AGENT_OUTPUT_DIR", None)
         self._skill_scratch_dir = skill_scratch_dir
-        self.process_owner_id = (process_owner_id or "").strip() or f"local-{uuid.uuid4().hex}"
-        self._execution_lock = asyncio.Lock()
+        self.process_owner_id = (process_owner_id or "").strip()
+        self.job_registry = job_registry
+        self.promote_on_timeout = promote_on_timeout
         self._session_id: Optional[str] = None
         self._requires_subprocess = False
         # Optional ACP host binding. CLI and older hosts retain their existing behavior.
         self.runtime_preparer: Callable[[], Awaitable[None]] | None = None
+
+    async def _invoke_validated(
+        self,
+        arguments: dict[str, Any],
+        *,
+        context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        return await self.execute(**arguments, _invocation_context=context)
 
     def fork_for_child(self, child_id: str) -> "JupyterSandboxTool":
         """Reuse runtime settings while isolating a trusted child's kernels."""
@@ -2165,6 +2189,11 @@ necessary inputs from files. Code is never automatically replayed."""
                     "default": DEFAULT_EXECUTE_CODE_TIMEOUT,
                     "description": "Execution timeout in seconds.",
                 },
+                "run_in_background": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Use a distinct session_id if running another cell concurrently.",
+                },
             },
             "required": ["code"],
         }
@@ -2199,6 +2228,9 @@ necessary inputs from files. Code is never automatically replayed."""
         session_id: Optional[str] = None,
         timeout: int = DEFAULT_EXECUTE_CODE_TIMEOUT,
         python_path: str | None = None,
+        run_in_background: bool = False,
+        *,
+        _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         # Guard setup, cell execution, cleanup and result collection form one
         # transaction on the same kernel channels, including during cold start.
@@ -2372,21 +2404,131 @@ necessary inputs from files. Code is never automatically replayed."""
                 )
 
         session = self._sessions[session_key]
+        if session_key in self._busy_kernels:
+            return ToolResult(
+                success=False,
+                content="",
+                error=(
+                    f"KERNEL_BUSY: Jupyter kernel session '{session_id}' is currently busy "
+                    "executing another cell (e.g. a background job). Wait for it to finish, "
+                    "stop it with job_kill, or specify a different session_id."
+                ),
+                raw_output={"code": "KERNEL_BUSY", "session_id": session_id},
+            )
+        self._busy_kernels.add(session_key)
 
         workspace = session.workspace
-        notices = []
-        # Older kernel adapters have no write audit. Limit their fallback to
-        # top-level files, and never let optional discovery change execution.
-        before = None
-        if not hasattr(session, "cell_writes"):
-            try:
-                before = await asyncio.to_thread(lambda: set(workspace.iterdir()) if workspace.exists() else set())
-                pre_pngs = await asyncio.to_thread(_png_versions, before)
-            except OSError:
-                before = None
-                notices.append("Warning: File discovery unavailable.")
-        _EXEC_TIMEOUT = timeout + 15
+        pre_files = set(workspace.iterdir()) if workspace.exists() else set()
+        pre_pngs = _png_versions(pre_files)
+
+        # Execute code — run synchronous kernel execute in a thread to avoid
+        # blocking the event loop (pip installs inside %pip or auto-install can
+        # take minutes).  Wrap with an overall timeout as a safety net.
         execute_code = self._execute_session_code
+
+        registry = (
+            _invocation_context.job_registry
+            if _invocation_context is not None and _invocation_context.job_registry is not None
+            else self.job_registry
+        )
+        can_promote = (
+            not run_in_background
+            and self.promote_on_timeout
+            and registry is not None
+            and registry.has_capacity()
+        )
+        cell_timeout = (
+            max(timeout, _BACKGROUND_CELL_MAX_TIMEOUT_SECONDS)
+            if (run_in_background or can_promote)
+            else timeout
+        )
+        cell_kwargs = dict(
+            session=session,
+            session_id=session_id,
+            session_key=session_key,
+            env=env,
+            workspace=workspace,
+            pre_files=pre_files,
+            execute_code=execute_code,
+            code=code,
+            timeout=cell_timeout,
+        )
+        if not can_promote:
+            return await self._execute_cell(**cell_kwargs)
+
+        assert registry is not None
+        cancel_scope = CancelScope(tool_cancellation_requested)
+
+        async def _run_scoped_cell() -> ToolResult:
+            with bind_tool_cancellation(cancel_scope):
+                return await self._execute_cell(**cell_kwargs)
+
+        cell_task = asyncio.create_task(_run_scoped_cell())
+        promoted = False
+        try:
+            try:
+                return await asyncio.wait_for(asyncio.shield(cell_task), timeout=timeout)
+            except asyncio.TimeoutError:
+                origin_call_id = (
+                    _invocation_context.parent_tool_call_id if _invocation_context is not None else ""
+                )
+                job = registry.adopt_task_job(
+                    kind=self.name,
+                    label=code,
+                    task=cell_task,
+                    cancel_scope=cancel_scope,
+                    lifetime=JOB_LIFETIME_TURN,
+                    origin_call_id=origin_call_id,
+                    origin_tool_name=self.name,
+                )
+                if job is not None:
+                    promoted = True
+                    return ToolResult(
+                        success=True,
+                        content=(
+                            f"[Still running after {timeout}s; moved to background job {job.job_id} "
+                            f"(session '{session_id}' remains busy until it finishes; use a different "
+                            "session_id for concurrent cells). Do not re-run it; completion will be "
+                            "delivered automatically, or inspect/stop with job_output / job_kill.]"
+                        ),
+                        raw_output={
+                            "code": "BACKGROUND_JOB_PROMOTED",
+                            "job_id": job.job_id,
+                            "kind": self.name,
+                            "lifetime": JOB_LIFETIME_TURN,
+                            "session_id": session_id,
+                            "timeout_seconds": timeout,
+                        },
+                    )
+                cell_task.cancel()
+                await asyncio.gather(cell_task, return_exceptions=True)
+                return ToolResult(
+                    success=False,
+                    content="",
+                    error=(
+                        f"Code execution timed out ({timeout}s) and background job limit is full. "
+                        "The kernel was reset. Stop an unneeded job with job_kill or retry."
+                    ),
+                )
+        finally:
+            if not promoted and not cell_task.done():
+                cell_task.cancel()
+                await asyncio.gather(cell_task, return_exceptions=True)
+
+    async def _execute_cell(
+        self,
+        *,
+        session: "JupyterKernelSession | InProcessKernelSession",
+        session_id: str,
+        session_key: str,
+        env: SandboxEnvironment,
+        workspace: Path,
+        pre_files: set[Path],
+        execute_code: Callable[..., Any],
+        code: str,
+        timeout: int,
+    ) -> ToolResult:
+        _EXEC_TIMEOUT = timeout + 15  # write-guard setup (10s) and cleanup (5s)
         try:
             result = await self._execute_owned_code(execute_code, session, code, timeout)
             stdout, error = result.output, result.error
@@ -2425,60 +2567,21 @@ necessary inputs from files. Code is never automatically replayed."""
                 success=False, error=f"Execution outcome unknown: {exc}. Kernel retired. Check effects before retrying.",
                 raw_output={"execution_status": ExecutionStatus.UNKNOWN.value},
             )
-
-        generated_pngs = set()
-        parts = []
-        try:
-            if before is not None:
-                def fallback_files():
-                    after = set(workspace.iterdir()) if workspace.exists() else set()
-                    names = {f.name for f in after - before if f.is_file() and not f.name.startswith(".")}
-                    charts = {name for name, version in _png_versions(after).items() if pre_pngs.get(name) != version}
-                    return names, charts
-                names, generated_pngs = await asyncio.to_thread(fallback_files)
-            else:
-                writes = getattr(session, "cell_writes", {})
-                names, generated_pngs = await asyncio.to_thread(changed_files, workspace, writes)
-                if "..." in writes:
-                    notices.append("Warning: Only the first 1024 write targets were tracked.")
-            printed = set(stdout.splitlines())
-            parts.extend(f"[{name}]" for name in sorted(names) if name not in printed and f"[{name}]" not in printed)
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            notices.append(f"Warning: File discovery failed ({type(exc).__name__}).")
-        parts.extend(notices)
-        return await asyncio.to_thread(
-            self._format_result, workspace, result.status, stdout, parts,
-            generated_pngs, error, bool(notices), self.runtime_env.get(SKILL_SCRATCH_ENV),
-        )
-
-    @staticmethod
-    def _format_result(
-        workspace: Path, status: ExecutionStatus, stdout: str, extra: list[str],
-        generated_pngs: set[str], error: str | None, has_notices: bool, scratch: str | None = None,
-    ) -> ToolResult:
-        """Keep host evidence separate from the complete cleaned model input."""
-        success = status is ExecutionStatus.COMPLETED
-        parts = [stdout.rstrip("\r\n")] if stdout.strip() else []
-        content = "\n".join(parts + extra) or ("(No output)" if success else "")
-        error = None if success else error or status.value
-        evidence = [stdout.complete_path] if isinstance(stdout, CapturedOutput) else []
-        content = bound_output_text(content, workspace / ".box-agent" / "tool-results", with_reference=True)
-        if isinstance(content, CapturedOutput):
-            evidence.append(content.complete_path)
-        model_context = compact_output(
-            stdout, workspace,
-            generated_pngs=generated_pngs if success else frozenset(),
-            extra=extra, error=error, scratch=scratch,
-        )
-        reply = ToolResult(
-            success=success, content=str(content), error=error,
-            model_context=model_context if isinstance(model_context, str) else None,
-            raw_output={"execution_status": status.value} if has_notices else None,
-        )
-        if callable(model_context):
-            reply._model_context_stream = model_context
-        reply._artifact_evidence_files = tuple(evidence)
-        return reply
+        finally:
+            self._busy_kernels.discard(session_key)
+    _MODULE_TO_PIP = {
+        "sklearn": "scikit-learn",
+        "cv2": "opencv-python",
+        "PIL": "Pillow",
+        "bs4": "beautifulsoup4",
+        "yaml": "PyYAML",
+        "skimage": "scikit-image",
+        "dateutil": "python-dateutil",
+        "lxml": "lxml",
+        "xlrd": "xlrd",
+        "sqlalchemy": "SQLAlchemy",
+        "dotenv": "python-dotenv",
+    }
 
     @staticmethod
     def _looks_like_python_pptx_new_deck(code: str) -> bool:

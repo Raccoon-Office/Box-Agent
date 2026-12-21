@@ -116,14 +116,15 @@ def test_private_explicit_custom_image_endpoint_keeps_existing_registration(monk
     ),
     pytest.param(
         {"tools": {"enable_bash": True},
-         "present": {"bash"},
+         "present": {"bash", "job_output", "job_list", "job_kill"},
          "absent": {"bash_output", "bash_kill"}},
         id="bash-enabled",
     ),
     pytest.param(
         {"tools": {"enable_bash": True},
          "owner": "test-owner",
-         "present": {"bash_output", "bash", "bash_kill"}},
+         "present": {"job_output", "job_list", "bash", "job_kill"},
+         "absent": {"bash_output", "bash_kill"}},
         id="bash-owner-tools",
     ),
     pytest.param(

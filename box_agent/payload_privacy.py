@@ -859,7 +859,7 @@ def redact_diagnostic_value(value: Any, *, _context: str = "possible_schema") ->
 def diagnostic_event_fields(event: str, fields: Mapping[str, Any]) -> dict[str, Any]:
     """Keep the payload and recover missing exit codes from legacy shell errors."""
     result = redact_diagnostic_value(fields)
-    if (event in {"tool.response", "tool/fail"} and fields.get("tool_name") in ("bash", "bash_output")
+    if (event in {"tool.response", "tool/fail"} and fields.get("tool_name") in ("bash", "job_output", "job_kill")
             and (event == "tool/fail" or fields.get("success") is False)
             and type(fields.get("exit_code")) is not int and isinstance(fields.get("error"), str)):
         match = re.match(r"Command failed with exit code (-?[0-9]{1,10})\b", fields["error"])

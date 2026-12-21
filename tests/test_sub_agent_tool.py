@@ -294,6 +294,7 @@ def test_schema_exposes_flat_contract_with_safe_defaults():
         "budget",
         "work_items",
         "resume_from",
+        "run_in_background",
     }
     assert input_schema["required"] == ["task"]
     assert "default" not in properties["required_tools"]

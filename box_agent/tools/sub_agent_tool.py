@@ -259,6 +259,7 @@ class SubAgentTool(EventEmittingTool):
 
     parallel_safe = True
     supports_parallel_handoff = True
+    background_capable = True
     supports_delegated_budget = True
 
     @property
@@ -734,6 +735,15 @@ class SubAgentTool(EventEmittingTool):
                     "description": (
                         "One-use handoff reference. Pass task='Continue pending items'; "
                         "runtime restores original permissions and pending work."
+                    ),
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Optional: set true to run this sub-agent asynchronously as a turn-scoped "
+                        "background job and return a job_id immediately. Completion is delivered "
+                        "automatically before the turn ends."
                     ),
                 },
             },
@@ -1784,6 +1794,7 @@ class SubAgentTool(EventEmittingTool):
         budget: dict[str, Any] | None = None,
         work_items: list[dict[str, str]] | None = None,
         resume_from: str | None = None,
+        run_in_background: bool = False,
         *,
         _event_queue: asyncio.Queue | None = None,
         _parent_tool_call_id: str | None = None,
@@ -1792,6 +1803,8 @@ class SubAgentTool(EventEmittingTool):
         **unexpected: Any,
     ) -> ToolResult:
         invalid_top_level = sorted(unexpected)
+        if not isinstance(run_in_background, bool):
+            invalid_top_level.append("run_in_background")
         if not isinstance(task, str) or not task.strip():
             invalid_top_level.append("task")
         if not isinstance(title, str):

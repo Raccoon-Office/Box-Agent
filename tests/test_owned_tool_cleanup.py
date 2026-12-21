@@ -93,7 +93,9 @@ async def test_repeated_cancel_bounds_process_cleanup_and_retains_original_run(t
         await control.wait_cleanup(0.5)
 
 
-async def test_repeated_cancel_of_bash_kill_keeps_termination_owned(monkeypatch):
+async def test_repeated_cancel_of_job_kill_keeps_termination_owned(monkeypatch):
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool
+
     monkeypatch.setattr(bash_tool, "_PROCESS_CLEANUP_TIMEOUT", 0.02, raising=False)
     monkeypatch.setattr(bash_tool.BackgroundShellManager, "_shells", {})
     monkeypatch.setattr(bash_tool.BackgroundShellManager, "_monitor_tasks", {})
@@ -107,18 +109,32 @@ async def test_repeated_cancel_of_bash_kill_keeps_termination_owned(monkeypatch)
         target.returncode = -9
 
     monkeypatch.setattr(bash_tool.BashTool, "_kill_process_tree", stop_tree)
-    shell = bash_tool.BackgroundShell("owned", "command", process, 0, owner_id="owner")
+    registry = BackgroundJobRegistry(owner_id="owner")
+    job = registry.register_job(
+        kind="bash",
+        label="command",
+        owner_id="owner",
+        job_id="owned",
+        cancel_fn=lambda _r, preserve: bash_tool.BackgroundShellManager.terminate(
+            "owned", "owner", preserve_output=preserve,
+        ),
+    )
+    shell = bash_tool.BackgroundShell(
+        "owned", "command", process, 0, owner_id="owner", job=job, registry=registry,
+    )
     bash_tool.BackgroundShellManager.add(shell)
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
-        task = asyncio.create_task(bash_tool.BashKillTool("owner").execute("owned"))
+        task = asyncio.create_task(
+            JobKillTool(job_registry=registry, process_owner_id="owner").execute("owned")
+        )
     try:
         await asyncio.wait_for(entered.wait(), 0.5)
         task.cancel()
         await asyncio.sleep(0)
         task.cancel()
         done, _ = await asyncio.wait({task}, timeout=0.2)
-        assert done, "bash_kill did not bound its cleanup wait"
+        assert done, "job_kill did not bound its cleanup wait"
         with pytest.raises(asyncio.CancelledError):
             await task
         assert control.has_pending_cleanup, "bash tree termination was abandoned"
