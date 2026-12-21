@@ -333,12 +333,30 @@ async def test_decoder_failure_and_empty_frames_never_claim_visual_success(tmp_p
     assert result.image_content is None
 
 
-async def test_missing_vision_and_asr_report_unavailable(tmp_path, media):
-    result = await make_tool(tmp_path, proxy_llm_resolver=lambda: None).invoke(
-        {"path": "clip.mp4", "instruction": "Read"})
+@pytest.mark.parametrize("status", ["unavailable", "disabled", "no_audio", "failed"])
+async def test_missing_vision_and_asr_report_unavailable(tmp_path, media, monkeypatch, status):
+    tool = make_tool(tmp_path, proxy_llm_resolver=lambda: None)
+    if status == "no_audio":
+        media.metadata["streams"] = media.metadata["streams"][:1]
+    if status == "failed":
+        async def fail(*args, **kwargs):
+            raise module.TranscriptionError("Volc ASR timed out")
+
+        monkeypatch.setattr(module, "transcribe_pcm", fail)
+        tool._runtime_env = {"VOLC_ASR_API_KEY": "test"}
+    result = await tool.invoke({"path": "clip.mp4", "instruction": "Read", "transcribe": status != "disabled"})
     assert not result.success
-    assert result.raw_output["visual"]["status"] == "unavailable"
-    assert result.raw_output["audio"]["status"] == "unavailable"
+    assert result.error == "VIDEO_UNDERSTANDING_UNAVAILABLE"
+    assert json.loads(result.content) == result.raw_output
+    reply = json.loads(result.model_context)
+    assert reply["error"] == result.error
+    assert reply["duration_seconds"] == 12 and len(reply["frames"]) == 6
+    assert reply["visual"] == {"status": "unavailable", "text": "No image-capable model is configured"}
+    assert reply["audio"]["status"] == status
+    if status == "unavailable":
+        assert "credentials are not configured" in reply["audio"]["reason"]
+    elif status == "failed":
+        assert reply["audio"]["reason"] == "Volc ASR timed out"
 
 
 async def test_read_video_emits_progress_and_honors_cancellation_before_io(tmp_path, media):

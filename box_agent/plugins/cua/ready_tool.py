@@ -92,25 +92,27 @@ class EnsureCuaReadyTool(Tool):
                 result = {"success": True}
         except (OSError, RuntimeError, ValueError) as error:
             result = {"success": False, "error": str(error)}
-        if (not result.get("success") and not self.service.mcp_disabled
-                and os.environ.get(HOST_RUNTIME_ENV, "").strip()):
-            return runtime_component_required(
-                "computer-use", code="COMPUTER_USE_UNAVAILABLE",
-                message=result.get("error") or "Desktop control is not ready",
-                guidance=("Ask the user to prepare Desktop control in the host plugin settings, "
-                          "complete OS permissions and check readiness before retrying. "
-                          "Do not install drivers, change settings, grant permissions, or start a daemon with other tools."),
+        if not result.get("success"):
+            reason = result.get("error") or "Desktop control is not ready"
+            if result.get("superseded"):
+                reason = "A newer connection attempt superseded this one. Check desktop readiness again."
+            elif not self.service.mcp_disabled and os.environ.get(HOST_RUNTIME_ENV, "").strip():
+                return runtime_component_required(
+                    "computer-use", code="COMPUTER_USE_UNAVAILABLE", message=reason,
+                    guidance=("Ask the user to prepare Desktop control in the host plugin settings, "
+                              "complete OS permissions and check readiness before retrying. "
+                              "Do not install drivers, change settings, grant permissions, or start a daemon with other tools."),
+                )
+            return ToolResult(
+                success=False, content=json.dumps(result), error=reason, model_context=f"Error: {reason}",
             )
-        instructions = ""
-        if result.get("success"):
-            instructions = (
-                "CUA ready. Discover Driver actions and use only window_id, snapshot_id and element_token "
-                "values from current observations.\n" if self.service.uses_driver_tools else
-                "CUA ready. Use get_app to bind the application and get_state to observe it. "
-                "Observe again after each action.\n"
-            )
-        return ToolResult(success=result.get("success", False),
-                          content=instructions + json.dumps(result), error=result.get("error"))
+        instructions = (
+            "CUA ready. Discover Driver actions and use only window_id, snapshot_id and element_token "
+            "values from current observations.\n" if self.service.uses_driver_tools else
+            "CUA ready. Use get_app to bind the application and get_state to observe it. "
+            "Observe again after each action.\n"
+        )
+        return ToolResult(success=True, content=instructions + json.dumps(result), error=result.get("error"))
 
 
 def create_cua_service(config):

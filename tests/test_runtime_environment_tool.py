@@ -273,7 +273,8 @@ async def test_execute_code_returns_facts_without_waiting_or_installing(monkeypa
     requester = AsyncMock(return_value={
         "status": status, "installerRunning": status == "installing",
         "components": [{"id": "python-packages", "ready": False, "missing": ["ipykernel"]}],
-        "logTail": "pip pending" if status == "installing" else "offline",
+        "logTail": "pip pending\nAuthorization: Bearer example-credential",
+        "unrelated": "private-host-field",
     })
     environment = RuntimeEnvironmentTool(requester)
     tool.runtime_preparer = environment.ensure_python
@@ -284,7 +285,12 @@ async def test_execute_code_returns_facts_without_waiting_or_installing(monkeypa
     facts = json.loads(result.content)
     assert facts["status"] == status
     assert facts["components"][0]["missing"] == ["ipykernel"]
-    assert facts["logTail"]
+    assert "example-credential" in facts["logTail"]
+    assert "pip pending" in result.model_context and "ipykernel" in result.model_context
+    assert "example-credential" not in result.model_context and "private-host-field" not in result.model_context
+    assert result.model_context.count("RUNTIME_NOT_READY") == 1
+    assert "action='ensure'" in result.model_context
+    assert "logTail" not in result.error
     assert "action='ensure'" in result.error
     assert "Do not use or install alternate runtimes" in result.error
     assert "separate existing environment" not in result.error
@@ -481,6 +487,7 @@ async def test_chromium_failure_diagnostics_survive_model_history_with_bounded_r
     history = _model_history(result)
     assert not result.success
     assert history.startswith("Error: Chromium runtime diagnostics: ")
+    assert history == result.model_context
     diagnostic = json.loads(history.split("diagnostics: ", 1)[1])
     assert diagnostic["category"] == "installation_failed"
     assert diagnostic["status"] == "failed"

@@ -579,9 +579,7 @@ class ValidateTableTool(ReadTool):
             summary = json.dumps(payload, ensure_ascii=False)
             result = ToolResult(
                 success=receipt.complete, content=summary, raw_output=payload,
-                # Failed tool history uses error rather than content. Keep the
-                # bounded diagnostics visible there as well as in host payloads.
-                error=None if receipt.complete else "TABLE_VALIDATION_INCOMPLETE: " + summary,
+                error=None if receipt.complete else "TABLE_VALIDATION_INCOMPLETE: Validation did not finish.",
             )
             if receipt.valid and not dry_run:
                 # Includes the actual source and schema digests, purpose and file role.

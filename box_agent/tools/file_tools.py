@@ -631,13 +631,18 @@ class SearchFilesTool(EventEmittingTool):
             output_limited = bool(scan.get("output_limited", False))
             truncated = scan["has_more"] or scan["timed_out"]
             content = "\n".join(selected)
-            if not content:
-                content = (
-                    f"Search timed out after {self.search_timeout_seconds:g} seconds before "
-                    "finding a match. Narrow the path, pattern, or file_glob."
-                    if scan["timed_out"]
-                    else "No matches found."
-                )
+            matched = scan["matched_results"]
+            if not selected and matched:
+                if target == "files" or output_mode in {"files_only", "count"}:
+                    unit = "matching file" if matched == 1 else "matching files"
+                else:
+                    unit = "match" if matched == 1 else "matches"
+                if scan["exact_total"]:
+                    content = f"Found {matched} {unit} in total. This page is empty (offset={offset})."
+                else:
+                    content = f"Found at least {matched} {unit}. No results returned for offset={offset}."
+            elif not selected and scan["exact_total"]:
+                content = "No matches found."
             if scan["has_more"]:
                 next_offset = offset + len(selected)
                 limit_label = (
@@ -652,6 +657,12 @@ class SearchFilesTool(EventEmittingTool):
                 content += (
                     f"\n\n[Warning: search timed out after {self.search_timeout_seconds:g} seconds. "
                     "Partial results are shown; narrow the search before retrying.]"
+                )
+            elif scan["timed_out"]:
+                detail = content or "No results were returned."
+                content = (
+                    f"Search timed out after {self.search_timeout_seconds:g} seconds. "
+                    f"{detail} Narrow the path, pattern, or file_glob."
                 )
             if len(content) > MAX_SEARCH_OUTPUT_CHARS:
                 content = content[:MAX_SEARCH_OUTPUT_CHARS]
@@ -670,10 +681,8 @@ class SearchFilesTool(EventEmittingTool):
                 raw_output={
                     "target": target,
                     "path": str(search_path),
-                    "total_matches": (
-                        scan["matched_results"] if scan["exact_total"] else None
-                    ),
-                    "matched_through": scan["matched_results"],
+                    "total_matches": matched if scan["exact_total"] else None,
+                    "matched_through": matched,
                     "total_is_exact": scan["exact_total"],
                     "returned_matches": len(selected),
                     "truncated": truncated,
@@ -709,6 +718,19 @@ class _PendingTextWrite:
             "with final=false before appending. If replacing the draft or unsure of the "
             "original, first call write_file on the same path with content='' and "
             "cancel=true, then restart at chunk_index=0. Do not delete the target."
+        )
+
+    def commit_retry_instruction(self, *, temporary: bool) -> str:
+        retained = f"Chunk {self.next_index - 1} was retained."
+        if self.next_index >= MAX_WRITE_FILE_CHUNKS:
+            return (
+                f"{retained} The chunk limit prevents another commit attempt. "
+                "Keep a copy of the full content before cancelling and restarting with fewer chunks."
+            )
+        options = ", temporary=true" if temporary else ""
+        return (
+            f"{retained} Retry the commit with "
+            f'chunk_index={self.next_index}, content="", final=true{options}.'
         )
 
 
@@ -1013,6 +1035,32 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         transaction_output["final"] = False
         return result.model_copy(update={"raw_output": transaction_output})
 
+    def _retained_write_failure(
+        self, state: _PendingTextWrite, exc: OSError, guidance: str,
+    ) -> ToolResult:
+        """Report an I/O failure with a known, recoverable draft."""
+        error = f"WRITE_FILE_FAILED: {exc}"
+        # A failed replacement can remove the draft if restoring its private
+        # permissions also fails. Never advise appending to a missing draft.
+        try:
+            intact = state.temporary.stat().st_size == state.size_bytes
+        except OSError:
+            intact = False
+        if not intact:
+            return self._active_result(state, ToolResult(success=False, error=error))
+        unit = "byte" if state.size_bytes == 1 else "bytes"
+        return self._active_result(
+            state,
+            ToolResult(
+                success=False,
+                error=error,
+                model_context=(
+                    f"Error: {error}\nThe target file has not been committed. "
+                    f"The active draft retains {state.size_bytes} {unit}.\n{guidance}"
+                ),
+            ),
+        )
+
     def _discarded_result(
         self,
         state: _PendingTextWrite,
@@ -1184,9 +1232,10 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     reason="chunk_write_rollback_failed",
                     final=final,
                 )
-            return self._active_result(
-                state,
-                ToolResult(success=False, error=f"WRITE_FILE_FAILED: {exc}"),
+            return self._retained_write_failure(
+                state, exc,
+                f"Chunk {chunk_index} was rolled back. Retry chunk_index={state.next_index} "
+                f"with the original content and final={str(final).lower()}.",
             )
         state.chunk_hashes[chunk_index] = hashlib.sha256(data).hexdigest()
         state.next_index += 1
@@ -1240,7 +1289,12 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             # normal atomic replacement without granting cleanup ownership.
             os.link(state.temporary, state.target)
         except OSError:
-            replace_preserving_access(state.temporary, state.target)
+            try:
+                replace_preserving_access(state.temporary, state.target)
+            except OSError as exc:
+                return self._retained_write_failure(
+                    state, exc, state.commit_retry_instruction(temporary=temporary),
+                )
         else:
             state.temporary.unlink()
             created = True

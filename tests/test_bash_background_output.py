@@ -224,8 +224,9 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
     result = await asyncio.wait_for(pending, 1)
     assert not result.success
     assert "read failed" in result.error
-    assert "[status]:\nerror" in result.error
-    assert "partial" in result.error and "[exit_code]" not in result.error
+    assert "[status]:\nerror" in result.content
+    assert "partial" in result.content and "[exit_code]" not in result.content
+    assert "partial" not in result.error and "[status]" not in result.error
     assert result.stdout == "partial"
     assert shell.status == "error"
     assert result.status == "error" and result.exit_code is None
@@ -235,7 +236,8 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
     shell.process.returncode = 7
     later = await bash.BashOutputTool("owner").execute(shell.bash_id)
     assert later.status == "error" and later.exit_code == 7 and later.stdout == ""
-    assert "[exit_code]:\n7" in later.error and "partial" not in later.error
+    assert "[exit_code]:\n7" in later.content and "partial" not in later.content
+    assert later.error == result.error
 
 
 @pytest.mark.asyncio

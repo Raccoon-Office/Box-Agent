@@ -320,6 +320,9 @@ class ReplRuntime:
                                                                preserve_geometry=True))
                     ] or None
                     result.image_source = capability
+                if not success and result.content:
+                    # The worker returns the exception and any prior output as one transcript.
+                    result.model_context = result.content
                 return result
             except asyncio.CancelledError:
                 realm.cell["cancelled"].set()

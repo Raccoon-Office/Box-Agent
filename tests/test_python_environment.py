@@ -114,6 +114,88 @@ def execution(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_chart_data_stays_in_the_host_result_while_the_model_gets_text_and_files(
+    execution, monkeypatch, tmp_path,
+):
+    tool, path = execution
+    marker = '<!--PLOT_DATA:{"type":"bar","filename":"chart.png","series":[{"data":[1,2]}]}-->'
+
+    def plot(*args):
+        (tmp_path / "chart.png").write_bytes(b"png")
+        return f"Found two rows\n{marker}\nSaved chart.png\n", [], None
+
+    monkeypatch.setattr(tool, "_execute_session_code", plot)
+    result = await tool.execute("plot()", python_path=str(path))
+    assert result.success, result.error
+    assert result.content == f"Found two rows\n{marker}\nSaved chart.png\n[chart.png]"
+    assert result.model_context == "Found two rows\nSaved chart.png\n[chart.png]"
+
+
+@pytest.mark.asyncio
+async def test_chart_only_output_requires_a_png_written_in_this_cell(execution, monkeypatch, tmp_path):
+    tool, path = execution
+    marker = '<!--PLOT_DATA:{"type":"bar","filename":"chart.png"}-->'
+    chart = tmp_path / "chart.png"
+    chart.write_bytes(b"old")
+
+    def run_cell(session, code, timeout):
+        if code == "plot()":
+            chart.write_bytes(b"updated")
+        return marker, [], None
+
+    monkeypatch.setattr(tool, "_execute_session_code", run_cell)
+    printed = await tool.execute("print(marker)", python_path=str(path))
+    assert printed.success and printed.model_context == printed.content == marker
+    saved = await tool.execute("plot()", python_path=str(path))
+    assert saved.success and saved.content == marker
+    assert saved.model_context == "图表已生成"
+
+
+@pytest.mark.asyncio
+async def test_plot_preserves_source_examples_and_unconfirmed_records(execution, monkeypatch, tmp_path):
+    tool, path = execution
+    marker = '<!--PLOT_DATA:{"type":"bar","filename":"chart.png"}-->'
+    examples = "\n".join([
+        f"print('{marker}')",
+        "<!--PLOT_DATA:invalid JSON-->",
+        '<!--PLOT_DATA:{"filename":"chart.png"}-->',
+        '<!--PLOT_DATA:{"type":"bar","filename":[]}-->',
+        '<!--PLOT_DATA:{"type":"bar","filename":"other.png"}-->',
+        '<!--PLOT_DATA:{"type":"bar",\n"filename":"chart.png"}-->',
+    ])
+
+    def plot(*args):
+        (tmp_path / "chart.png").write_bytes(b"png")
+        return f"{examples}\n{marker}", [], None
+
+    monkeypatch.setattr(tool, "_execute_session_code", plot)
+    result = await tool.execute("plot()", python_path=str(path))
+    assert result.success, result.error
+    assert result.model_context == f"{examples}\n[chart.png]"
+
+
+@pytest.mark.asyncio
+async def test_failed_save_keeps_printed_chart_record_and_error(execution, monkeypatch):
+    tool, path = execution
+    marker = '<!--PLOT_DATA:{"type":"bar","filename":"chart.png"}-->'
+    error = "OSError: save failed"
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: (marker, [], error))
+    result = await tool.execute("plot()", python_path=str(path))
+    assert not result.success and result.content == marker
+    assert error in result.error and result.model_context is None
+
+
+@pytest.mark.asyncio
+async def test_failed_cell_keeps_stdout_separate_from_the_exception(execution, monkeypatch):
+    tool, path = execution
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: ("row 1\n", [], "ValueError: bad row"))
+    result = await tool.execute("print('row 1'); raise ValueError('bad row')", python_path=str(path))
+    assert not result.success
+    assert result.content == "row 1"
+    assert "ValueError: bad row" in result.error and "row 1" not in result.error
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("python_path", [None, "", " \t\n"])
 async def test_explicit_python_bypasses_host_and_persists_in_session(execution, python_path):
     tool, path = execution
@@ -151,6 +233,7 @@ async def test_blank_python_path_uses_host_readiness_and_managed_runtime(
         assert tool._sessions["managed"].sandbox_env.python_path == path
     else:
         assert "RUNTIME_NOT_READY" in result.error
+        assert result.content == ""
         assert tool._sessions == {}
 
 

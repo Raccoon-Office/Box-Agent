@@ -575,6 +575,18 @@ class BashOutputResult(ToolResult):
         return self
 
 
+def _bash_failure(
+    error: str, *, exit_code: int, stderr: str | None = None,
+    permission_request: dict | None = None, raw_output: dict | None = None,
+) -> BashOutputResult:
+    """Report a tool failure without treating synthetic stderr as process output."""
+    return BashOutputResult(
+        success=False, error=error, model_context=f"Error: {error}",
+        stdout="", stderr=error if stderr is None else stderr, exit_code=exit_code,
+        permission_request=permission_request, raw_output=raw_output,
+    )
+
+
 class _BackgroundOutputBuffer:
     """Unread bytes, spilling to a private temporary file above the RAM budget."""
 
@@ -773,16 +785,9 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
             "bash/background_output_truncated bash_id=%s stdout_dropped=%d",
             shell.bash_id, dropped,
         )
-    error = shell.output_error
-    diagnostic_dropped = 0
-    if error:
-        # Failed tool messages use error alone in model history. Preserve
-        # consumed output and known exit status within the foreground budget.
-        diagnostic, diagnostic_dropped = _truncate_bash_output(complete_content, "error context", limit=8_000)
-        error = f"{error}\n{diagnostic}"
     return BashOutputResult(
         success=shell.output_error is None,
-        error=error,
+        error=shell.output_error,
         stdout=stdout,
         stderr="",  # Background shells combine stdout/stderr.
         exit_code=shell.exit_code,
@@ -790,7 +795,7 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
         bash_id=shell.bash_id,
         lifetime=shell.lifetime,
         raw_output=raw_output,
-        persistence_content=complete_content if dropped or diagnostic_dropped else None,
+        persistence_content=complete_content if dropped else None,
     )
 
 
@@ -1742,10 +1747,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             except SkillScratchUnavailable as exc:
                 # Never let "$BOX_AGENT_SCRATCH_DIR/file" expand to "/file".
                 if SKILL_SCRATCH_ENV in command.upper() or str(self._skill_scratch_dir.path) in command:
-                    return BashOutputResult(
-                        success=False, error=str(exc), stdout="", stderr=str(exc), exit_code=-1,
-                        raw_output={"code": exc.code},
-                    )
+                    return _bash_failure(str(exc), exit_code=-1, raw_output={"code": exc.code})
         return await self._execute_command(
             command, approvals=approvals, timeout=timeout, run_in_background=run_in_background,
             lifetime=lifetime, temporary_files=temporary_files,
@@ -1781,25 +1783,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 error = (
                     "BASH_INVALID_LIFETIME: lifetime must be 'turn' or 'runtime'."
                 )
-                return BashOutputResult(
-                    success=False,
-                    error=error,
-                    stdout="",
-                    stderr=error,
-                    exit_code=1,
-                )
+                return _bash_failure(error, exit_code=1)
             if lifetime == BASH_LIFETIME_RUNTIME and not run_in_background:
                 error = (
                     "BASH_INVALID_LIFETIME: lifetime='runtime' requires "
                     "run_in_background=true."
                 )
-                return BashOutputResult(
-                    success=False,
-                    error=error,
-                    stdout="",
-                    stderr=error,
-                    exit_code=1,
-                )
+                return _bash_failure(error, exit_code=1)
             if len(command) > MAX_BASH_COMMAND_CHARS:
                 error = (
                     "BASH_ARGUMENT_TOO_LARGE: bash.command is "
@@ -1807,41 +1797,20 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     "Do not put generated file bodies, heredocs, or base64 payloads in bash. "
                     "Use ordered write_file chunks for large text artifacts."
                 )
-                return BashOutputResult(
-                    success=False,
-                    error=error,
-                    stdout="",
-                    stderr=error,
-                    exit_code=1,
-                )
+                return _bash_failure(error, exit_code=1)
             runtime_syntax_error = detect_invalid_runtime_executable_syntax(command)
             if runtime_syntax_error:
-                return BashOutputResult(
-                    success=False,
-                    error=runtime_syntax_error,
-                    stdout="",
-                    stderr=runtime_syntax_error,
-                    exit_code=1,
-                )
+                return _bash_failure(runtime_syntax_error, exit_code=1)
             # --- Safety checks ---
             command_env = self._command_environment()
             if source_error := builtin_skill_command_write_error(
                 command, self.workspace_dir, self._builtin_skills_dir,
                 environment=command_env,
             ):
-                return BashOutputResult(
-                    success=False, error=source_error, stdout="", stderr=source_error,
-                    exit_code=1,
-                )
+                return _bash_failure(source_error, exit_code=1)
             bypass_error = detect_pptx_self_check_bypass(None, command)
             if bypass_error:
-                return BashOutputResult(
-                    success=False,
-                    error=bypass_error,
-                    stdout="",
-                    stderr=bypass_error,
-                    exit_code=1,
-                )
+                return _bash_failure(bypass_error, exit_code=1)
             # 仅目标同步命令查询当前会话的技能资源，不缓存可能已失效的路径。
             expert_sync_script = (
                 self._pptx_sync_script_provider()
@@ -1861,40 +1830,28 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 ),
             )
             if image_status_error:
-                return BashOutputResult(
-                    success=False,
-                    error=image_status_error,
-                    stdout="",
-                    stderr=image_status_error,
-                    exit_code=1,
-                )
+                return _bash_failure(image_status_error, exit_code=1)
 
             lark_identity_error = _detect_lark_user_mode_violation(command)
             if lark_identity_error:
-                return BashOutputResult(
-                    success=False,
+                return _bash_failure(
                     error=f"Blocked: {lark_identity_error}\nCommand: {command}",
-                    stdout="",
                     stderr=f"Blocked: {lark_identity_error}",
                     exit_code=1,
                 )
 
             dingtalk_workspace_error = _detect_dingtalk_workspace_violation(command)
             if dingtalk_workspace_error:
-                return BashOutputResult(
-                    success=False,
+                return _bash_failure(
                     error=f"Blocked: {dingtalk_workspace_error}\nCommand: {command}",
-                    stdout="",
                     stderr=f"Blocked: {dingtalk_workspace_error}",
                     exit_code=1,
                 )
 
             obsidian_cli_error = _detect_obsidian_cli_violation(command)
             if obsidian_cli_error:
-                return BashOutputResult(
-                    success=False,
+                return _bash_failure(
                     error=f"Blocked: {obsidian_cli_error}\nCommand: {command}",
-                    stdout="",
                     stderr=f"Blocked: {obsidian_cli_error}",
                     exit_code=1,
                 )
@@ -1932,13 +1889,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     not self.bypass_dangerous_command_approval
                     and _safety_approval_key(command, danger_reason) not in approvals
                 ):
-                    return BashOutputResult(
-                        success=False,
+                    return _bash_failure(
                         error=(
                             f"Dangerous command requires approval: {danger_reason}. "
                             f"Command: {command}"
                         ),
-                        stdout="",
                         stderr=f"Approval required: {danger_reason}",
                         exit_code=-1,
                         permission_request=_dangerous_command_permission_request(
@@ -1995,14 +1950,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 # CONSERVATIVE: if an escape pattern has no extractable path,
                 # deny it rather than silently allowing an unverifiable command.
                 if escape_reason and not abs_paths:
-                    return BashOutputResult(
-                        success=False,
+                    return _bash_failure(
                         error=(
                             f"Command blocked (phase 1 permission engine): {escape_reason}. "
                             f"Cannot verify path permissions for this command pattern. "
                             f"Use absolute paths or request broader access."
                         ),
-                        stdout="",
                         stderr=f"Blocked: {escape_reason}",
                         exit_code=1,
                     )
@@ -2046,10 +1999,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             if len(abs_paths) > 1
                             else ""
                         )
-                        return BashOutputResult(
-                            success=False,
+                        return _bash_failure(
                             error=(decision.reason or "Permission denied") + extracted_summary,
-                            stdout="",
                             stderr=decision.reason or "Permission denied",
                             exit_code=1,
                             permission_request=decision.permission_request,
@@ -2070,14 +2021,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         escape_reason = "relative path is outside workspace"
                         break
                 if escape_reason:
-                    return BashOutputResult(
-                        success=False,
+                    return _bash_failure(
                         error=(
                             f"Command blocked: {escape_reason}. "
                             f"Tools are restricted to workspace ({self.scope_root_dir}). "
                             f"Set 'allow_full_access: true' in config to allow full system access."
                         ),
-                        stdout="",
                         stderr=f"Blocked: {escape_reason}",
                         exit_code=-1,
                     )
@@ -2105,7 +2054,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                                    self.workspace_dir, environment=permission_env,
                                ))
                     if error := await asyncio.to_thread(guard_unrestricted_tool, self, target, write=writing):
-                        return BashOutputResult(success=False, error=error, stdout="", stderr=error, exit_code=1)
+                        return _bash_failure(error, exit_code=1)
                     if writing:
                         attachment_write_paths.append(target)
 
@@ -2120,9 +2069,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             capability=FILESYSTEM_WRITE, resource={"path": str(path)}, tool_name="bash",
                         )
                         if not decision.allowed:
-                            return BashOutputResult(
-                                success=False, error=decision.reason or "Permission denied",
-                                stdout="", stderr=decision.reason or "Permission denied", exit_code=1,
+                            return _bash_failure(
+                                decision.reason or "Permission denied", exit_code=1,
                                 permission_request=decision.permission_request,
                             )
             if temporary_files:
@@ -2143,9 +2091,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
             if tool_cancellation_requested():
                 error = "Command cancelled before launch."
-                return BashOutputResult(
-                    success=False, error=error, stdout="", stderr=error, exit_code=-1,
-                )
+                return _bash_failure(error, exit_code=-1)
 
             if run_in_background:
                 # Background execution: Create isolated process
@@ -2192,9 +2138,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             # The finally block reaps the foreground tree before the
                             # tool returns. Earlier external effects may still exist.
                             error = "Foreground command interrupted. Verify any partial effects before retrying."
-                            return BashOutputResult(
-                                success=False, error=error, stdout="", stderr=error, exit_code=-1,
-                            )
+                            return _bash_failure(error, exit_code=-1)
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
@@ -2228,13 +2172,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             "tree was stopped. Preserve existing artifacts, skip or fix "
                             "this step, and continue with a warning when possible."
                         )
-                        return BashOutputResult(
-                            success=False,
-                            error=error_msg,
-                            stdout="",
-                            stderr=error_msg,
-                            exit_code=-1,
-                        )
+                        return _bash_failure(error_msg, exit_code=-1)
                     stdout, stderr = communicate_task.result()
 
                     # Decode output
@@ -2283,21 +2221,20 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             for target in attachment_write_paths:
                                 await asyncio.to_thread(self._perm.record_attachment_write, target)
                     error_msg = None
+                    model_context = None
                     if not is_success:
                         error_msg = f"Command failed with exit code {process.returncode}"
+                        # Keep the native exit-code field in the host receipt.
+                        # The model already gets the code in the diagnostic.
+                        model_context = f"Error: {error_msg}"
                         if stdout_text or stderr_text:
-                            # Failed tool messages use ``error`` in model history.
-                            # Preserve both streams, including short diff/patch
-                            # output, within the existing diagnostic budget.
-                            diagnostic, _ = _truncate_bash_output(
-                                _format_bash_result_content(stdout_text, stderr_text),
-                                "error context", limit=8_000,
-                            )
-                            error_msg += f"\n{diagnostic.strip()}"
+                            streams = _format_bash_result_content(stdout_text, stderr_text)
+                            model_context = f"{streams}\n\n{model_context}"
 
                     return BashOutputResult(
                         success=is_success,
                         error=error_msg,
+                        model_context=model_context,
                         stdout=stdout_text,
                         stderr=stderr_text,
                         exit_code=process.returncode or 0,
@@ -2313,13 +2250,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         await asyncio.shield(guard_task)
 
         except Exception as e:
-            return BashOutputResult(
-                success=False,
-                error=str(e),
-                stdout="",
-                stderr=str(e),
-                exit_code=-1,
-            )
+            return _bash_failure(str(e), exit_code=-1)
         finally:
             self.owned_file_cleanup.discard_empty(reservations)
 
@@ -2396,10 +2327,8 @@ Reads consume output. Unread lines are retained. Turn shells expire at turn end.
                 available_ids = BackgroundShellManager.get_available_ids(
                     self.process_owner_id
                 )
-                return BashOutputResult(
-                    success=False,
+                return _bash_failure(
                     error=f"Shell not found: {bash_id}. Available: {available_ids or 'none'}",
-                    stdout="",
                     stderr="",
                     exit_code=-1,
                 )
@@ -2409,8 +2338,8 @@ Reads consume output. Unread lines are retained. Turn shells expire at turn end.
                 or not 0 <= wait_seconds <= _MAX_BACKGROUND_WAIT_SECONDS
                 or wait_for not in ("output", "completion")
             ):
-                return BashOutputResult(
-                    success=False, stdout="", stderr="", exit_code=-1,
+                return _bash_failure(
+                    stderr="", exit_code=-1,
                     error=f"Use wait_seconds between 0 and {_MAX_BACKGROUND_WAIT_SECONDS} "
                           "and wait_for 'output' or 'completion'.",
                 )
@@ -2420,10 +2349,8 @@ Reads consume output. Unread lines are retained. Turn shells expire at turn end.
             return result
 
         except Exception as e:
-            return BashOutputResult(
-                success=False,
+            return _bash_failure(
                 error=f"Failed to get bash output: {str(e)}",
-                stdout="",
                 stderr=str(e),
                 exit_code=-1,
             )
@@ -2492,18 +2419,14 @@ class BashKillTool(Tool):
             available_ids = BackgroundShellManager.get_available_ids(
                 self.process_owner_id
             )
-            return BashOutputResult(
-                success=False,
+            return _bash_failure(
                 error=f"{str(e)}. Available: {available_ids or 'none'}",
-                stdout="",
                 stderr=str(e),
                 exit_code=-1,
             )
         except Exception as e:
-            return BashOutputResult(
-                success=False,
+            return _bash_failure(
                 error=f"Failed to terminate bash shell: {str(e)}",
-                stdout="",
                 stderr=str(e),
                 exit_code=-1,
             )

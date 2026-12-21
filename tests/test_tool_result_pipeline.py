@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import sys
 from hashlib import sha256
 from pathlib import Path
 
@@ -24,27 +26,17 @@ _AUTO_SNAPSHOT = "- [Snapshot](.playwright-mcp/page-2026-11-19T18-06-05-997Z.yml
 _CONSOLE_EVENT = "- New console entries: .playwright-mcp/console-2026-11-19T18-06-05-970Z.log#L1"
 
 
-@pytest.mark.parametrize(
-    ("tool_name", "content", "expected_model_content"),
-    [
-        ("cua_repl_js", "", "(cua_repl_js completed with no output)"),
-        ("cua_repl_js", " \n", "(cua_repl_js completed with no output)"),
-        ("execute_code", '<!--PLOT_DATA:{"type":"bar"}-->', "图表已生成"),
-        ("execute_code", '<!--PLOT_DATA:{"type":"bar"}-->\nSaved chart.png', "Saved chart.png"),
-    ],
-)
-def test_tool_result_reports_chart_only_when_plot_marker_is_the_only_output(
-    tmp_path, tool_name, content, expected_model_content,
-):
+@pytest.mark.parametrize("content", ["", " \n"])
+def test_empty_tool_output_gets_a_completion_receipt(tmp_path, content):
     messages = []
     outcome = process_tool_result(ToolResultPipelineInput(
-        messages=messages, tool_call_id="call-1", tool_name=tool_name,
+        messages=messages, tool_call_id="call-1", tool_name="cua_repl_js",
         arguments={}, result=ToolResult(success=True, content=content),
         visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
     ))
 
     assert outcome.visible_content == content
-    assert messages[-1].content == outcome.model_content == expected_model_content
+    assert messages[-1].content == outcome.model_content == "(cua_repl_js completed with no output)"
 
 
 @pytest.mark.parametrize("server_name, explicit_filename", [
@@ -108,6 +100,7 @@ class _OneToolCallLLM:
         self._tool_name = tool_name
         self._arguments = arguments or {}
         self._calls = 0
+        self.tool_replies = []
 
     async def generate(self, **_kwargs):
         raise AssertionError("this fixture must not need context summarization")
@@ -127,8 +120,64 @@ class _OneToolCallLLM:
                 ],
             )
             return
+        self.tool_replies = [m.content for m in messages if m.role == "tool"]
         yield StreamEvent(type="text", delta="done")
         yield StreamEvent(type="finish", finish_reason="stop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["search_files", "grep", "bash"])
+async def test_next_request_preserves_literal_plot_markers_in_search_results(tmp_path, name):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.file_tools import SearchFilesTool
+    from box_agent.tools.ripgrep_tool import GrepTool
+
+    marker = '<!--PLOT_DATA:{"type":"bar","filename":"chart.png"}-->'
+    (tmp_path / "sample.txt").write_text(f"print('{marker}')\n{marker}\n")
+    args = {"path": "sample.txt", "pattern": "PLOT_DATA"}
+    if name == "search_files":
+        tool = SearchFilesTool(workspace_dir=str(tmp_path))
+    elif name == "grep":
+        if not (rg := shutil.which("rg")):
+            pytest.skip("ripgrep is not installed")
+        tool = GrepTool(workspace_dir=str(tmp_path), executable=rg)
+    else:
+        if sys.platform == "win32":
+            pytest.skip("POSIX grep command")
+        tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
+        args = {"command": "grep '^<!--PLOT_DATA:' sample.txt"}
+
+    llm = _OneToolCallLLM(tool.name, args)
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Find the markers")],
+        tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert result.success and result.content.count(marker) == (1 if name == "bash" else 2)
+    assert llm.tool_replies == [result.content]
+
+
+@pytest.mark.asyncio
+async def test_failed_skill_setup_delivers_guidance_once_and_keeps_host_error(tmp_path, monkeypatch):
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(tmp_path))
+    tool = GetSkillTool(SkillLoader(sources=[(tmp_path, "plugin")]))
+    llm = _OneToolCallLLM(tool.name, {"skill_name": "hyperframes-video"})
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Load the video Skill")],
+        tool_result_storage=ToolResultStorage(tmp_path, default_result_limit=64),
+        max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert not result.success and not result.content
+    assert result.error.startswith("VIDEO_GENERATION_SETUP_REQUIRED:")
+    assert "end this turn" not in result.error
+    reply, = llm.tool_replies
+    assert reply.startswith(result.error + "\n")
+    assert reply.count("VIDEO_GENERATION_SETUP_REQUIRED") == 1
+    assert "end this turn and wait" in reply
 
 
 class _EchoTool(Tool):
@@ -149,6 +198,74 @@ class _EchoTool(Tool):
 
     async def execute(self) -> ToolResult:
         return ToolResult(success=True, content="echoed")
+
+
+@pytest.mark.parametrize(("success", "content", "error", "context", "expected"), [
+    (False, "row 1", "bad row 2", None, "row 1\n\nError: bad row 2"),
+    (False, "", "permission denied", None, "Error: permission denied"),
+    (False, "row 1", None, None, "row 1\n\nTool reported failure."),
+    (False, "", None, None, "Tool reported failure."),
+    (False, "  ", " \n", None, "Tool reported failure."),
+    (False, "private data", "private error", "Safe summary", "Safe summary"),
+    (True, "row 1", "optional lookup failed", None, "row 1\n\nError: optional lookup failed"),
+    (True, "private data", "private error", "Safe summary", "Safe summary"),
+    (True, "", None, None, "(echo completed with no output)"),
+])
+@pytest.mark.asyncio
+async def test_next_request_receives_the_complete_visible_result(
+    tmp_path, success, content, error, context, expected,
+):
+    class ResultTool(_EchoTool):
+        async def execute(self) -> ToolResult:
+            return ToolResult(
+                success=success, content=content, error=error, model_context=context,
+                raw_output={"private": "host only"},
+            )
+
+    tool = ResultTool(parallel_safe=False)
+    llm = _OneToolCallLLM(tool.name)
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Inspect the result")],
+        tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert (result.success, result.content, result.error) == (success, content, error)
+    assert llm.tool_replies == [expected]
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_replaced_failure_cannot_reintroduce_original_output_through_storage(tmp_path, explicit):
+    result = ToolResult(
+        success=False, content="original", error="private error", model_context="private summary",
+        persistence_content="private full output",
+    )
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="call-1", tool_name="echo", arguments={}, result=result,
+        visible_content="replaced" if explicit else result.content, visible_error="safe error",
+        hook_text_modified=explicit, result_storage=ToolResultStorage(tmp_path),
+    ))
+    expected = "replaced\n\nError: safe error" if explicit else "Error: safe error"
+    assert outcome.model_content == expected
+    assert not list(tmp_path.rglob("*.txt"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell command")
+async def test_failed_bash_delivers_both_streams_and_one_exit_status_to_the_next_request(tmp_path):
+    from box_agent.tools.bash_tool import BashTool
+
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
+    output = "a" * 6000 + "MIDDLE" + "b" * 6000
+    (tmp_path / "report").write_text(output)
+    llm = _OneToolCallLLM(tool.name, {"command": "cat report; printf 'bad row' >&2; exit 7"})
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Check the report")],
+        tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert not result.success and result.error == "Command failed with exit code 7"
+    assert output in result.content and "[exit_code]:\n7" in result.content
+    assert llm.tool_replies == [f"{output}\n[stderr]:\nbad row\n\nError: {result.error}"]
 
 
 @pytest.mark.asyncio

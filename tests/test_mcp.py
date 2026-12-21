@@ -742,6 +742,28 @@ class TestMCPToolExecution:
 
         assert result.success is False
         assert result.error == "Query 不能为空。"
+        assert result.model_context == "Error: Query 不能为空。"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text, structured, expected", [
+        ("query failed", None, "Error: query failed"),
+        ('{"rows":[1],"error":"query failed"}', None, 'Error: {"rows":[1],"error":"query failed"}'),
+        ("row 1", {"error": "query failed"}, "row 1\n\nError: query failed"),
+    ])
+    async def test_failed_call_preserves_distinct_text_and_reports_the_error_once(self, text, structured, expected):
+        from box_agent.tools.file_result_adapter import _tool_message_content_for_model
+
+        class Session:
+            async def call_tool(self, name, arguments):
+                return SimpleNamespace(content=[SimpleNamespace(text=text)], structuredContent=structured, isError=True)
+
+        tool = MCPTool(name="query", description="query", parameters={"type": "object"}, session=Session())
+        result = await tool.execute()
+        assert not result.success and result.content == text and result.error == "query failed"
+        assert _tool_message_content_for_model(
+            tool_name=tool.name, arguments={}, result=result,
+            visible_content=result.content, visible_error=result.error,
+        ) == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("turn_id", ["", "parent-turn"])

@@ -172,6 +172,15 @@ async def test_diagnosis_cannot_complete_with_a_partial_parse(tmp_path):
         context=ToolInvocationContext(completion_gate=gate),
     )
     assert not result.success
+    assert result.error.startswith("TABLE_VALIDATION_INCOMPLETE")
+    assert result.content not in result.error
+    assert json.loads(result.content) == result.raw_output
+    from box_agent.tools.file_result_adapter import _tool_message_content_for_model
+    history = _tool_message_content_for_model(
+        tool_name=tool.name, arguments={}, result=result,
+        visible_content=result.content, visible_error=result.error,
+    )
+    assert history == f"{result.content}\n\nError: {result.error}"
     assert result.raw_output["validation_complete"] is False
     assert result.raw_output["data_valid"] is None
     assert (await gate.check()).code == "TABLE_VALIDATION_INCOMPLETE"

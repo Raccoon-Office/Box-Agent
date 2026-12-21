@@ -401,8 +401,9 @@ async def test_write_file_enforces_transaction_size_and_chunk_limits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("temporary", [False, True])
 async def test_write_file_commit_failure_reports_authoritative_active_index(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, temporary
 ):
     tool = WriteTool(workspace_dir=str(tmp_path))
     real_replace = os.replace
@@ -418,7 +419,7 @@ async def test_write_file_commit_failure_reports_authoritative_active_index(
     monkeypatch.setattr("box_agent.tools.file_tools.os.link", fail_replace)
     monkeypatch.setattr("box_agent.tools.file_tools.os.replace", fail_replace)
     failed = await tool.execute(
-        path="a.txt", content="last", chunk_index=1, final=True
+        path="a.txt", content="last", chunk_index=1, final=True, temporary=temporary
     )
 
     assert first.success is True
@@ -426,15 +427,50 @@ async def test_write_file_commit_failure_reports_authoritative_active_index(
     assert failed.error == "WRITE_FILE_FAILED: simulated replace failure"
     assert failed.raw_output["transaction_state"] == "active"
     assert failed.raw_output["next_chunk_index"] == 2
+    assert failed.content == ""
+    assert failed.model_context.startswith(f"Error: {failed.error}\n")
+    assert "not been committed" in failed.model_context
+    assert "Chunk 1 was retained" in failed.model_context
+    assert "10 bytes" in failed.model_context
+    assert 'chunk_index=2, content="", final=true' in failed.model_context
+    assert ("temporary=true" in failed.model_context) is temporary
+    assert not (tmp_path / "a.txt").exists()
 
     monkeypatch.setattr("box_agent.tools.file_tools.os.replace", real_replace)
     committed = await tool.execute(
-        path="a.txt", content="", chunk_index=2, final=True
+        path="a.txt", content="", chunk_index=2, final=True, temporary=temporary
     )
 
     assert committed.success is True
+    assert committed.raw_output["temporary"] is temporary
     assert committed.raw_output["transaction_state"] == "committed"
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "first-last"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft_removed", [False, True])
+async def test_write_file_failed_commit_only_suggests_an_available_retry(tmp_path, monkeypatch, draft_removed):
+    tool = WriteTool(workspace_dir=str(tmp_path))
+    monkeypatch.setattr("box_agent.tools.file_tools.MAX_WRITE_FILE_CHUNKS", 2 if draft_removed else 1)
+
+    def fail_link(source, target):
+        raise OSError("hard links unavailable")
+
+    def fail_replace(source, target):
+        if draft_removed:
+            Path(source).unlink()
+        raise OSError("replacement refused")
+
+    monkeypatch.setattr(os, "link", fail_link)
+    monkeypatch.setattr(os, "replace", fail_replace)
+    failed = await tool.execute(path="a.txt", content="文")
+    assert not failed.success and failed.error == "WRITE_FILE_FAILED: replacement refused"
+    assert "chunk_index=1" not in (failed.model_context or "")
+    if draft_removed:
+        assert "retained" not in (failed.model_context or "")
+    else:
+        assert "3 bytes" in failed.model_context
+        assert "chunk limit" in failed.model_context
 
 
 @pytest.mark.asyncio
@@ -463,6 +499,13 @@ async def test_write_file_partial_append_failure_rolls_back_before_retry(
     assert failed.error == "WRITE_FILE_FAILED: simulated partial append"
     assert failed.raw_output["transaction_state"] == "active"
     assert failed.raw_output["next_chunk_index"] == 1
+    assert failed.content == ""
+    assert failed.model_context.startswith(f"Error: {failed.error}\n")
+    assert "not been committed" in failed.model_context
+    assert "Chunk 1 was rolled back" in failed.model_context
+    assert "3 bytes" in failed.model_context
+    assert "Retry chunk_index=1 with the original content" in failed.model_context
+    assert "final=false" in failed.model_context
     temporary = next(tmp_path.glob(".a.txt.box-agent-*.part"))
     assert temporary.read_bytes() == b"abc"
 
@@ -496,6 +539,7 @@ async def test_write_file_initial_partial_append_failure_discards_transaction(
     assert failed.success is False
     assert failed.raw_output["transaction_state"] == "discarded"
     assert failed.raw_output["reason"] == "initial_chunk_rejected"
+    assert failed.model_context is None
     assert not list(tmp_path.glob(".a.txt.box-agent-*.part"))
 
     monkeypatch.setattr(tool, "_write_bytes", real_write)
@@ -531,6 +575,7 @@ async def test_write_file_failed_partial_append_discards_when_rollback_fails(
     assert failed.success is False
     assert failed.raw_output["transaction_state"] == "discarded"
     assert failed.raw_output["reason"] == "chunk_write_rollback_failed"
+    assert failed.model_context is None
     assert not list(tmp_path.glob(".a.txt.box-agent-*.part"))
 
     monkeypatch.setattr(tool, "_write_bytes", real_write)

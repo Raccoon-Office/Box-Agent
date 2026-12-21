@@ -745,6 +745,36 @@ async def test_search_files_paginates_results(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [2, 10])
+async def test_search_files_distinguishes_empty_page_from_no_matches(tmp_path, offset):
+    (tmp_path / "sample.py").write_text("class A:\nclass B:\n", encoding="utf-8")
+    tool = SearchFilesTool(workspace_dir=str(tmp_path))
+
+    page = await tool.execute(pattern="^class ", offset=offset)
+    assert page.success and page.raw_output["total_matches"] == 2
+    assert page.raw_output["returned_matches"] == 0
+    assert page.raw_output["next_offset"] is None
+    assert page.content == f"Found 2 matches in total. This page is empty (offset={offset})."
+
+    missing = await tool.execute(pattern="^class C", offset=offset)
+    assert missing.success and missing.raw_output["total_matches"] == 0
+    assert missing.content == "No matches found."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [
+    {"target": "files", "pattern": "*.txt"},
+    {"output_mode": "files_only", "pattern": "needle"},
+    {"output_mode": "count", "pattern": "needle"},
+])
+async def test_search_files_empty_file_page_counts_files_not_lines(tmp_path, options):
+    (tmp_path / "sample.txt").write_text("needle\nneedle\n", encoding="utf-8")
+    result = await SearchFilesTool(workspace_dir=str(tmp_path)).execute(**options, offset=1)
+    assert result.success and result.raw_output["total_matches"] == 1
+    assert result.content == "Found 1 matching file in total. This page is empty (offset=1)."
+
+
+@pytest.mark.asyncio
 async def test_search_files_stops_after_page_plus_one_match(tmp_path, monkeypatch):
     for index in range(100):
         (tmp_path / f"file-{index:03d}.txt").write_text("value", encoding="utf-8")
@@ -872,6 +902,32 @@ async def test_search_files_count_mode_streams_and_paginates_file_counts(tmp_pat
     assert result.raw_output["matched_through"] == 3
     assert result.raw_output["returned_matches"] == 1
     assert result.raw_output["next_offset"] == 2
+
+
+@pytest.mark.asyncio
+async def test_search_files_timeout_before_page_reports_known_matches(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from box_agent.tools import file_tools
+
+    # Expire the scan after one directory, before it can reach the requested page.
+    clock = SimpleNamespace(monotonic=lambda: 0)
+
+    def walk(root, **kwargs):
+        yield root, [], ["a.txt", "b.txt"]
+        clock.monotonic = lambda: 2
+        yield root, [], ["c.txt"]
+
+    monkeypatch.setattr(file_tools, "time", clock)
+    monkeypatch.setattr(file_tools.os, "walk", walk)
+    tool = SearchFilesTool(workspace_dir=str(tmp_path), search_timeout_seconds=1)
+    result = await tool.execute(pattern="*.txt", target="files", offset=10)
+    assert result.success and result.raw_output["timed_out"]
+    assert result.raw_output["total_matches"] is None
+    assert result.raw_output["returned_matches"] == 0
+    assert "timed out" in result.content
+    assert "at least 2 matching files" in result.content
+    assert "offset=10" in result.content
 
 
 @pytest.mark.asyncio

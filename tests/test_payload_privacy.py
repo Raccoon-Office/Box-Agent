@@ -61,10 +61,12 @@ async def test_failed_command_retains_diagnostics_without_changing_result(tmp_pa
         reset_session_trace_writer(token)
     data = json.loads(writer.file_path.read_text())["data"]
     assert data["exit_code"] == 7
-    assert "missing fixture" in data["error"]
     assert not outcome.events[0].success
-    assert data["error"] == outcome.events[0].error
-    assert "missing fixture" in data["model_content"]
+    assert data["error"] == outcome.events[0].error == "Command failed with exit code 7"
+    assert data["content"] == outcome.events[0].content
+    assert "missing fixture" in data["content"]
+    assert data["model_content"].count("missing fixture") == 1
+    assert data["error"] in data["model_content"]
 
 
 @pytest.mark.parametrize("code,error", [

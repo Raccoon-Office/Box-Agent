@@ -52,6 +52,9 @@ async def test_child_error_or_interruption_keeps_partial_output_without_reportin
     assert result.content == "partial work"
     assert stop_reason.value in result.error
     assert result.raw_output["stop_reason"] == stop_reason.value
+    assert result.error in result.model_context
+    assert "incomplete" in result.model_context.lower()
+    assert "partial work" in result.model_context
 
 
 @pytest.mark.parametrize("stop_reason", [StopReason.END_TURN, StopReason.MAX_TOKENS, None])
@@ -65,6 +68,35 @@ async def test_child_fatal_error_is_not_success_even_with_final_output(monkeypat
     assert result.error == "Input budget exceeded"
     assert result.content == ("partial work" if stop_reason is not None else "")
     assert result.raw_output["error_code"] == "CONTEXT_INPUT_BUDGET_EXCEEDED"
+    if stop_reason is None:
+        assert result.model_context is None
+    else:
+        assert "Input budget exceeded" in result.model_context
+        assert "incomplete" in result.model_context.lower()
+        assert "partial work" in result.model_context
+
+
+@pytest.mark.parametrize("final_content", ["", "  \n", "Input budget exceeded"])
+async def test_child_failure_without_distinct_output_only_reports_error(monkeypatch, final_content):
+    result = await _run_child_loop_events(monkeypatch, [
+        ErrorEvent(message="Input budget exceeded", is_fatal=True),
+        DoneEvent(stop_reason=StopReason.ERROR, final_content=final_content),
+    ])
+    assert not result.success and result.error == "Input budget exceeded"
+    assert result.content == ""
+    assert result.model_context is None
+
+
+@pytest.mark.parametrize("events", [
+    [DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")],
+    [ErrorEvent(message="Output filtered", is_fatal=True, error_category="content_filter"),
+     DoneEvent(stop_reason=StopReason.ERROR, final_content="filtered response")],
+])
+async def test_child_cancellation_notice_and_filtered_text_are_not_partial_work(monkeypatch, events):
+    result = await _run_child_loop_events(monkeypatch, events)
+    assert not result.success and result.error
+    assert result.content == ""
+    assert result.model_context is None
 
 
 @pytest.mark.parametrize("stop_reason", [
