@@ -390,17 +390,22 @@ been removed from the ACP artifact.
 
 #### Conversational Skill marketplace installation
 
-An ACP host may enable read-only recommendation and confirmed conversational
-installation independently:
+The ACP host declares marketplace capabilities in the session request's
+`_meta`. Omit `skillhubInstall` for a search-only session.
 
 ```json
 {
-  "host_capabilities": {
-    "skillhub_search": 1,
-    "skillhub_install": 1
+  "hostCapabilities": {
+    "skillhubSearch": 1,
+    "skillhubInstall": 1
   }
 }
 ```
+
+For deferred tools, start with `tool_search(tool_names=["search_skillhub"])`.
+When the host supports installation, either match returns both tools. On the
+next step, use `call_tool` with the chosen tool's `tool_ref`. In older sessions
+that offer the tools directly, call them by name.
 
 `search_skillhub` retains only candidates returned by the host for that session.
 The `skillhub_*` names are compatibility identifiers for the product's Skill

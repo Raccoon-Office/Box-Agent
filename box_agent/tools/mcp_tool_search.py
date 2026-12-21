@@ -48,6 +48,12 @@ _ACTIVATION_COMPANIONS: dict[str, tuple[str, ...]] = {
     # complete once a workflow requires exact-page evidence.
     "managed_browser_navigate": ("managed_browser_snapshot",),
 }
+# A market install needs a candidate from this session. Either tool can
+# rank first, and discovery returns just one match by default.
+_LOCAL_ACTIVATION_COMPANIONS = {
+    "search_skillhub": "install_skillhub_skill",
+    "install_skillhub_skill": "search_skillhub",
+}
 
 
 def _status_terms(text: str) -> set[str]:
@@ -721,6 +727,11 @@ class ToolSearchTool(Tool):
         if not server_direct and not connector_direct:
             for entry in tuple(hits):
                 if entry.tool_id.startswith("local:"):
+                    companion = local_entries.get(_LOCAL_ACTIVATION_COMPANIONS.get(entry.model_name, ""))
+                    if companion is not None and companion.tool_id not in hit_ids:
+                        hit_ids.add(companion.tool_id)
+                        hits.append(companion)
+                        companion_entries.append(companion)
                     continue
                 managed_browser = self._stable_manager is not None and entry.server_name == "playwright"
                 if normalized_tool_names and not managed_browser:

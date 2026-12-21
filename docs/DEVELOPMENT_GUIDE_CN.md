@@ -443,16 +443,20 @@ uv run python scripts/generate_skills_manifest.py
 
 #### 对话式 Skill 市场安装
 
-ACP 宿主可以分别声明只读推荐和确认后对话安装能力：
+ACP 宿主在会话请求的 `_meta` 中声明市场能力。只需搜索时省略 `skillhubInstall`。
 
 ```json
 {
-  "host_capabilities": {
-    "skillhub_search": 1,
-    "skillhub_install": 1
+  "hostCapabilities": {
+    "skillhubSearch": 1,
+    "skillhubInstall": 1
   }
 }
 ```
+
+工具按需加载时，先用 `tool_search(tool_names=["search_skillhub"])` 查找市场工具。
+宿主支持安装时，查到任一项就会同时返回搜索和安装工具。下一步使用各自的 `tool_ref`
+通过 `call_tool` 调用。旧会话中直接提供工具名时，按名称调用。
 
 `search_skillhub` 只在当前会话中保留宿主真实返回的候选项。`skillhub_*`
 是 Skill 市场协议的兼容标识，不是面向用户的产品名称。直接来源和广泛发现由
