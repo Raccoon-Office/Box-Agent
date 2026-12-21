@@ -25,6 +25,13 @@ JOB_FIELDS = {
 }
 
 
+def wait_instruction(target: str) -> str:
+    return (
+        f"Use sub_agent with only task='wait', wait_for='{target}'. "
+        "If not directly exposed, use call_tool with the current sub_agent tool_ref and arguments_json."
+    )
+
+
 def _reply(**data) -> ToolResult:
     return ToolResult(success=True, content=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
@@ -97,7 +104,7 @@ class TurnJobs:
         key = "job_" + uuid4().hex[:16]
         self._jobs[key] = _Job(title[:64], channel, roots, asyncio.create_task(bounded(), name=key))
         return _reply(job=key, title=title[:64], status="started",
-                      next="Use this time for independent preparation and checks. Only when blocked, sub_agent(task='wait', wait_for='any') with no other arguments. "
+                      next=f"Continue independent preparation and checks. Wait only when blocked. {wait_instruction('any')} "
                            "Review completed items before waiting again. Collect before questions or final reply.")
 
     @staticmethod
@@ -135,7 +142,7 @@ class TurnJobs:
             guidance = {}
             if self.pending and self.auto:
                 guidance["next"] = ("Review completed items and launch newly unblocked work now. "
-                                    "Reuse the returned evidence. Wait only when blocked: sub_agent(task='wait', wait_for='any').")
+                                    f"Reuse the returned evidence. Wait only when blocked. {wait_instruction('any')}")
             reply = _reply(completed=rows, pending=self.pending, **guidance)
             counts = [(self._result(selected[row["job"]]).raw_output or {}).get("tool_calls") for row in rows]
             reply.raw_output = {

@@ -17,6 +17,65 @@ def fresh(root, outline):
     write(root / 'outline.json', outline)
     result = run('design_plan.js', 'prepare', 'outline.json', cwd=root)
     assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_ppt_fast_discovers_both_roles_or_keeps_fallback_when_disabled(design_case, enabled):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from box_agent.schema import StreamEvent
+    from tests.test_acp import DoneLLM, DummyConn, discover_tool, invoke_discovered_tool
+
+    root, outline, _, _ = design_case
+    handoff = fresh(root, outline)
+    instructions = (SKILL / "SKILL.md").read_text()
+    assert '{"tool_names":["sub_agent"]}' in instructions and "lookup_required" in instructions
+    review = json.loads(instructions.split("#### Independent content review")[1].split("```json")[1].split("```")[0])
+    review["task"] = f"Review {root / 'outline.json'} using {SKILL / 'references/content-review-role.md'}"
+    roles = [("review", review), ("design", handoff["designer_task"])]
+    children, lookups = [], []
+
+    class RoleLLM(DoneLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            names = {t.name for t in tools}
+            if "bash" not in names:
+                assert {"read_file", "search_files"} <= names
+                children.append(next(m.content for m in messages if m.role == "user"))
+            elif not lookups:
+                assert "sub_agent" not in names and {"tool_search", "call_tool"} <= names
+                search = next((m for m in messages if m.name == "tool_search" and m.role == "tool"), None)
+                if search is None:
+                    yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("sub_agent")])
+                    return
+                lookups.append(json.loads(search.content))
+            if "bash" in names and lookups[0]["activated"] and len(children) < len(roles):
+                role, args = roles[len(children)]
+                call = invoke_discovered_tool(messages, "sub_agent", role, **args)
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])
+                return
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                yield event
+
+    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(max_steps=12),
+                    tools=ToolsConfig(enable_sub_agent=enabled, enable_mcp=False))
+    host = BoxACPAgent(DummyConn(), config, RoleLLM(), [], "system")
+    try:
+        session = await host.new_session(str(root), [])
+        await host.prompt(session_id=session.session_id, prompt=[text_block("Review and design the presentation")])
+    finally:
+        await host.aclose()
+    if enabled:
+        assert lookups[0]["activated"][0]["source"] == "local"
+        assert len(children) == 2
+        assert "content-review-role.md" in children[0] and handoff["designer_brief"] in children[1]
+    else:
+        assert lookups[0]["missing"] == ["sub_agent"] and not children
+        result = run("design_plan.js", "accept", "design_input.json", cwd=root)
+        assert json.loads(result.stdout)["status"] == "degraded"
+        assert (root / "fallback.html").exists()
 
 
 def decision(count=3):

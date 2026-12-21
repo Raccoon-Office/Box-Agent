@@ -105,7 +105,8 @@ class SubAgentHandoff:
             payload["resume_from"] = resume_from
             next_step = (
                 "Verify the checkpoint and reuse the committed outputs. Continue only the pending items "
-                "with sub_agent(resume_from=<value>, task='Continue pending items')."
+                "with sub_agent using resume_from=<value> and task='Continue pending items'. "
+                "If not directly exposed, use call_tool with the current sub_agent tool_ref and arguments_json."
             )
         elif self.work_items and not pending:
             next_step = "All assigned items were checkpointed. Verify and synthesize the existing results."

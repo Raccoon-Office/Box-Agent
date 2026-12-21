@@ -731,7 +731,9 @@ class GenerateImageTool(Tool):
                             "Continue other feasible work. Do not retry or ask for authorization through "
                             "request_user_decision, request_user_input, or a separate chat question in this turn. "
                             "If the user later explicitly asks to continue generating or editing the image, "
-                            "call generate_image directly again; the runtime will check and collect any required "
+                            "call generate_image directly again if exposed. Otherwise use call_tool with the current "
+                            "generate_image tool_ref and arguments_json, using tool_search if needed. "
+                            "The runtime will check and collect any required "
                             "billing consent. A chat answer or generic decision is not a runtime approval."
                             + _NO_SERVICE_SWITCH
                         ),

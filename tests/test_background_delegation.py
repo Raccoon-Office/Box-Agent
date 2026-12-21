@@ -21,7 +21,10 @@ async def test_wait_any_is_early_drain_is_unique_and_long_results_are_readable()
     async def fast(window):
         return ToolResult(success=True, content="early" * 1000 + "tail", raw_output={"tool_calls": 3})
 
-    one = json.loads(jobs.start("slow", "a", (), 90, slow).content)["job"]
+    receipt = json.loads(jobs.start("slow", "a", (), 90, slow).content)
+    assert "wait_for='any'" in receipt["next"]
+    assert "call_tool" in receipt["next"] and "sub_agent tool_ref" in receipt["next"]
+    one = receipt["job"]
     two = json.loads(jobs.start("fast", "b", (), 90, fast).content)["job"]
     assert not jobs.start("same", "b", (), 90, fast).success
     first = await asyncio.wait_for(jobs.wait("any"), 1)

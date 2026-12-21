@@ -263,6 +263,18 @@ def test_present_receipt_is_bound_to_current_call_and_does_not_write(case):
     assert list(case["workspace"].iterdir()) == []
 
 
+@pytest.mark.parametrize("direct", [False, True])
+def test_discovery_requires_exact_lookup_unless_direct_schema_is_present(case, direct):
+    tools = [tool("bash"), tool("tool_search"), tool("call_tool")]
+    if direct:
+        tools.append(tool("sub_agent"))
+    case["records"][3]["data"]["header"]["tools"] = tools
+    save(case)
+    result = run(case)
+    assert result["status"] == ("present" if direct else "lookup_required")
+    assert ("tool_schema" in result) is direct
+
+
 def test_complete_current_tool_inventory_can_prove_absence(case):
     case["records"][3]["data"]["header"]["tools"] = [tool("bash"), tool("read_file")]
     save(case)

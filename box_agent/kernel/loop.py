@@ -261,7 +261,7 @@ from ..tools.base import (
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
-from ..tools.background_delegation import batch_checks_enabled
+from ..tools.background_delegation import batch_checks_enabled, wait_instruction
 from ..turn_policy import (
     text_is_short_non_task_reply,
     text_requests_plan_start,
@@ -3141,8 +3141,8 @@ async def _run_agent_loop_impl(
                 collection_reminder_sent = True
                 reminder = MessageInjection(
                     InjectionKind.BUDGET,
-                    "Background results are outstanding. Before finishing, use sub_agent(task='wait', "
-                    "wait_for='any') to collect and verify results, or cancel unneeded jobs.",
+                    "Background results are outstanding. Before finishing, collect and verify results "
+                    f"or cancel unneeded jobs. {wait_instruction('any')}",
                 )
             if reminder is not None:
                 yield reminder.apply(messages)

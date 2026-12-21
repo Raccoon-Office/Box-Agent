@@ -59,13 +59,16 @@ complete role-based palette, structured visual requirements, slide layouts and t
 render. Do not select themes, composition families or whole-deck variants in the
 main agent, and do not load the complete design catalog into its context.
 
-Invoke native role tools directly from their exposed function schema. In Box-Agent,
-`sub_agent` is a direct local tool and is not a `tool_search` discovery candidate.
-Do not search for or try to activate it through that catalog. A catalog result
-cannot establish whether this already exposed function is callable. Use the
-actual function definition and invocation result when assessing availability.
-If you would fall back because its schema seems missing in Box-Agent, first run
-this read-only check from the presentation directory, using the expanded path:
+For both content review and design, use the host's native delegation tool.
+In Box-Agent, call `sub_agent` directly when its function is exposed. Otherwise
+use its current local `tool_ref`, looking it up with `tool_search` and
+`{"tool_names":["sub_agent"]}` when needed. Select only the `activated` entry
+named `sub_agent` with `source: "local"`. Invoke `call_tool` with that `tool_ref`
+and the complete role arguments serialized once as `arguments_json`.
+Never substitute a connector or run the same role through both routes.
+
+If the invocation route is unclear, before falling back run this read-only
+check from the presentation directory, using the expanded path:
 
 ```bash
 "$BOX_AGENT_NODE" scripts/native_delegation_status.js --invocation <fresh-literal-UUID-v4>
@@ -74,11 +77,12 @@ this read-only check from the presentation directory, using the expanded path:
 Choose a fresh UUID v4 and put it literally in this standalone Bash command;
 do not reuse it or generate it through shell substitution. The helper binds this
 pending invocation to the host's current request header, not a tool catalog or
-another session. `present` supplies the native schema: invoke that function for
-the required role. `absent` establishes its absence in this request. `unknown`
-means the evidence could not be established; it does not mean the tool is absent.
-Do not inspect or repair session logs to change the result. A direct invocation
-or explicit host restriction remains valid availability evidence.
+another session. `present` supplies the direct schema. `lookup_required` means
+the header exposes discovery, so use the exact lookup above. Only an explicit
+`missing` result for `sub_agent` without a direct schema, an `absent` header
+with neither route, or an explicit host restriction establishes unavailability.
+Treat `unknown`, pending lookups, conflicts and lookup errors as unverified.
+Do not inspect or repair session logs to change the result.
 
 The designer's instructions are in `references/design-role.md`. They are inputs
 for the isolated role, not another full Skill to preload into the main agent.
@@ -259,8 +263,7 @@ for them. Mechanical success does not establish semantic correctness.
 Before design or outline-only delivery of a broad research-backed story, obtain
 one initial isolated content review using `references/content-review-role.md`. Direct
 mapping of complete supplied pages and small content edits need no extra role.
-Invoke the host-authorized native `sub_agent` directly using its exposed schema,
-as explained above; do not use `tool_search` for this tool. Use
+Invoke the host-authorized `sub_agent` through the applicable route above. Use
 `required_tools: ["read_file", "search_files"]`; for permitted public research,
 also include the available `web_search` tool for the role's bounded independent
 verification queries. Never enable external research for a file-only task.
@@ -278,7 +281,7 @@ as planning context to check, not an intended verdict.
 Include the report's claim-strength items in the existing support audit and save
 their dispositions in `qa/content_review.md`; this adds no review round or repair
 budget.
-Call the native tool named `sub_agent` with an argument object, for example:
+Example role arguments for `sub_agent`:
 
 ```json
 {
@@ -344,12 +347,9 @@ cannot be resolved. If the call exhausts its budget without a usable audit,
 preserve that result and complete the remaining checks locally; label them as
 local checks, not an independent pass. Do not restart broad research or discard
 completed work to obtain a preferred verdict. This recheck does not certify later layout rewrites.
-In Box-Agent, use the availability check above before a missing-schema fallback;
-record its actual result, an explicit host restriction, or a direct invocation
-establishing that delegation itself is unavailable. A catalog miss or an
-unverified claim about the tool list is insufficient. With `unknown`, use any
-exposed native schema; if independent review still cannot be performed, report
-that it was not performed and availability was unverified, then check locally.
+In Box-Agent, follow the availability rules above and record the actual evidence
+before falling back. If access remains unverified and the review cannot run,
+disclose both facts, then check locally.
 On other hosts that genuinely provide no native delegation function, state that
 host limitation and perform the same checks locally. Label local review honestly;
 do not claim independence or ask permission for the authorized review.
@@ -384,9 +384,10 @@ never restore a stale sibling JSON over those edits.
 
 ### 3. Delegate and import the independent response
 
-Call the native `sub_agent` with the complete `designer_task` object returned
-by `design_plan.js prepare`. Copy it unchanged. The designer reads the role and
-brief at the provided paths. Put page content, visual requirements and requested
+Use the same direct or discovered `sub_agent` route with the complete
+`designer_task` object returned by `design_plan.js prepare`. Copy it unchanged.
+The designer reads the role and brief at the provided paths.
+Put page content, visual requirements and requested
 image slots in the outline before prepare so the brief already has this context.
 Keep image source decisions in the main workflow. The designer chooses the theme,
 palette, and compatible page layouts and visual options.
@@ -404,8 +405,8 @@ The role returns a response, not a complete deck plan. Never write or repair
 
 Attempt the available native designer before acceptance; do not call `accept`
 with no child response as a tool-availability probe. For uncertain availability,
-use the same request-header check above. Actual unavailability still uses the
-existing neutral recovery path and its disclosure.
+use the availability check above. For actual unavailability use the existing
+neutral recovery path and its disclosure.
 
 The importer finds only completed child sessions that read this exact brief in
 this workspace. It binds version, hashes, ordered page numbers, and content

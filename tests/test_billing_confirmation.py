@@ -87,6 +87,7 @@ async def test_image_waits_for_host_decision_before_request(tmp_path, monkeypatc
     if not allowed:
         assert "no image request was sent" in result.error
         assert "call generate_image directly again" in result.error
+        assert "call_tool" in result.error and "generate_image tool_ref" in result.error
         assert "request_user_decision" in result.error
 
 
