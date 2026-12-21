@@ -6,6 +6,20 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-22 — Execution receipts
+
+- This extends the [final reply behavior](../AGENT_SESSION.md#task-status-and-exit-code)
+  from `363ba212`. Models may omit unused fields in `report_execution_result`.
+  Existing full inputs and the v1 host result remain valid. Reporting completion
+  still requires changes, passing checks and evidence for each criterion.
+- Direct and deferred submissions share one correction per run until new work,
+  a relevant recheck or new user input. An unresolved required check allows
+  one further report of an incomplete outcome. Rejection does not end a turn.
+- Verify with `tests/test_execution_result_schema_evidence.py` and
+  `tests/test_receipt_with_final_reply.py`. Live model cost needs separate
+  measurement. Roll back the tool and its prompts together to restore the
+  previous required fields. No session migration is needed.
+
 ## 2026-12-20 — Local plugin progress and per-card reads
 
 - The [local plugin contract](../integration/mcp-apps.md#本机插件的子任务进度与卡片资源)
@@ -592,6 +606,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |

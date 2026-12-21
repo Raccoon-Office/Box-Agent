@@ -36,6 +36,7 @@ from ...session_log import SessionLogDurabilityError, run_session_io, run_sessio
 from ...session_trace import emit_session_trace
 from ..background_delegation import batch_checks_enabled, current_jobs, wait_instruction
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
+from ..execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..bash_tool import BashTool
@@ -105,14 +106,17 @@ class DefaultToolEngine:
         """Prepare the model's definitions without copying tool instances."""
         if self._tool_exposure is not None and getattr(self._tool_exposure, "stable_prefix", False):
             self._tool_exposure._live_candidates = lambda tools=self._tools: tools
+        paused = self._context is not None and self._budget.execution_review.reporting_paused
+
+        def visible(tool: Tool) -> bool:
+            if paused and isinstance(tool, ReportExecutionResultTool):
+                return False
+            return is_tool_visible is None or is_tool_visible(tool.name)
+
         return prepare_tools(
             list(self._tools.values()),
             tool_exposure=self._tool_exposure,
-            is_tool_visible=(
-                (lambda tool: is_tool_visible(tool.name))
-                if is_tool_visible is not None
-                else None
-            ),
+            is_tool_visible=visible if paused or is_tool_visible is not None else None,
         )
 
     async def aconfigure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
@@ -313,6 +317,10 @@ class DefaultToolEngine:
         if offer_error and intent_error:
             offer_error = f"{intent_error}\n{offer_error}"
         placeholder = _model_history_placeholder_argument(call.name, call.arguments)
+        # Previously issued references and calls in the same batch can outlive
+        # the tool list the model saw. Check again before invoking the tool.
+        if call.name == EXECUTION_RESULT_TOOL_NAME and isinstance(self._tools.get(call.name), ReportExecutionResultTool):
+            offer_error = self._budget.execution_review.submission_error(call.arguments.get("outcome")) or offer_error
         if summary.completed_turn_ending_tool is not None:
             call.rejection = (
                 f"Skipped because interactive tool '{summary.completed_turn_ending_tool}' "
@@ -471,6 +479,8 @@ class DefaultToolEngine:
         )
         if changed and not intermediate:
             self._budget.observe_generated_files(changed, workspace_dir=self._context.workspace_dir)
+        if result.success and not intermediate and (changed or tracked_changed):
+            self._budget.execution_review.reopen_reporting()
         # Observe after discovery so render words in a generator cannot count
         # that same invocation as both an independent check and a repair.
         self._budget.observe_completed_call(
@@ -518,6 +528,8 @@ class DefaultToolEngine:
                 call.policy_decision = _policy_decision_payload(
                     tool_name=call.name, permission_request=result.permission_request, decision="requested",
                 )
+        if call.invoked and isinstance(call.target, ReportExecutionResultTool):
+            result = self._budget.execution_review.record_submission(result)
         # Keep the actual execution outcome apart from adaptations and Hook
         # display changes. Large result payloads are referenced, not recopied.
         call.execution_result = result

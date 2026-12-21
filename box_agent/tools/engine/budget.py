@@ -255,6 +255,7 @@ class ToolBudgetState:
             for msg in unseen
         ):
             self._failed_operations.clear()
+            self.execution_review.reopen_reporting()
             self._inspections.clear()
             self.last_previews = frozenset()
             self.preview_rounds = 0

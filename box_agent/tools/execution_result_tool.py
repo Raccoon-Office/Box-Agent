@@ -26,6 +26,7 @@ def _valid_text(value: Any, max_length: int) -> bool:
 
 
 EXECUTION_RESULT_TOOL_NAME = "report_execution_result"
+_REPORT_ATTEMPTS = 2  # Initial submission and one correction.
 
 
 def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
@@ -40,12 +41,9 @@ def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
         return ""
     return (
         "## Execution Result\n\n"
-        "- When this turn creates or modifies files for the user, call "
-        f"`{EXECUTION_RESULT_TOOL_NAME}` once after verification, in the same response as your "
-        "final reply: write the reply text and make this call together. The turn ends as soon as "
-        "it is accepted, so that text is your final reply (without text, the summary is shown "
-        "instead); if it is rejected, fix the report and send it again. Report only observed "
-        "changes and checks. Do not call it for a turn that only answers questions and changes no files."
+        "If this turn creates or modifies files for the user, verify them and call "
+        f"`{EXECUTION_RESULT_TOOL_NAME}` once with your final reply. Omit unused fields. "
+        "Skip it if the turn only answers questions and changes no files."
     )
 
 
@@ -75,6 +73,38 @@ class ExecutionReview:
     # Next line expected from a paged read of each output.
     _read_to: dict[str, int] = field(default_factory=dict)
 
+    # Per run, not on the tool instance shared by sessions. The engine records
+    # attempts here even when argument validation prevents execute() from running.
+    _rejections: int = 0
+    _reported: bool = False
+
+    def reopen_reporting(self) -> None:
+        self._rejections = 0
+        self._reported = False
+
+    @property
+    def reporting_paused(self) -> bool:
+        # Preserve one way to report a draft honestly after a required check fails.
+        limit = _REPORT_ATTEMPTS + 1 if self.pending else _REPORT_ATTEMPTS
+        return self._reported or self._rejections >= limit
+
+    def submission_error(self, outcome: object) -> str | None:
+        if self._reported:
+            return "Result already reported. Continue without resubmitting it."
+        if self.reporting_paused:
+            return "Stop retrying this report. Continue other work or reply without it and disclose the limitation."
+        if self._rejections >= _REPORT_ATTEMPTS and outcome not in ("partial", "blocked", "needs_input"):
+            return "Recheck before claiming completion. Otherwise report remaining limitations once or reply without a receipt."
+        return None
+
+    def record_submission(self, result: ToolResult) -> ToolResult:
+        if result.success:
+            self._reported = True
+            return result
+        self._rejections += 1
+        guidance = self.submission_error("completed") or "At most one correction."
+        return result.model_copy(update={"error": f"{result.error} {guidance}"})
+
     def _invalidate(self) -> None:
         """A possible edit makes earlier inspections and passing reruns stale."""
         self.verified.clear()
@@ -96,6 +126,10 @@ class ExecutionReview:
         """Record inspections of reported outputs and reruns of failed commands."""
         if name in {"write_file", "edit_file", "apply_patch", "append_file"}:
             self._invalidate()
+            if result.success:
+                self.reopen_reporting()
+        elif name == "publish_artifact" and result.success and (result.raw_output or {}).get("type") == "artifact":
+            self.reopen_reporting()
         elif name in {"bash", "execute_code"}:
             self._observe_command(args, result, workspace, unchanged)
         elif name in {"read_file", "validate_table", "inspect_images"}:
@@ -106,7 +140,7 @@ class ExecutionReview:
             elif name == "read_file":
                 self._observe_read(refs, args, meta)
             elif not any(meta.get(k) for k in ("has_more", "partial", "truncated")):
-                self.verified |= refs
+                self._verify(refs)
 
     def _observe_command(
         self, args: Mapping[str, Any], result: ToolResult, workspace: str | None, unchanged: bool,
@@ -125,6 +159,7 @@ class ExecutionReview:
             elif unchanged and command in self.failing and not args.get("run_in_background"):
                 self.failing.discard(command)
                 self.recovered.add(command)
+                self.reopen_reporting()
         if not unchanged or not result.success:
             return
         path = report.get("file") or report.get("path")
@@ -135,6 +170,11 @@ class ExecutionReview:
             else:
                 self.verified.clear()
         elif report.get("ok") is True or report.get("status") == "valid":
+            self._verify(refs)
+
+    def _verify(self, refs: set[str]) -> None:
+        if refs - self.verified:
+            self.reopen_reporting()
             self.verified |= refs
 
     def _observe_read(self, refs: set[str], args: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
@@ -150,7 +190,7 @@ class ExecutionReview:
                 if isinstance(following, int):
                     self._read_to[ref] = max(following, self._read_to.get(ref, 1))
             else:
-                self.verified.add(ref)
+                self._verify({ref})
 
     def review(self, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
         checks = arguments.get("checks") or []
@@ -184,11 +224,9 @@ class ExecutionReview:
         if unresolved:
             return ToolResult(success=False, error=(
                 f"Required check still unresolved: {unresolved[0]}. "
-                "Recheck after the last edit, then report the same required check as passed: rerun the "
-                "command that failed, unchanged and in the foreground, until it succeeds (one per check), "
-                "read or inspect the whole referenced output, or run a separate validator returning JSON "
-                "with file and ok. Otherwise report partial with the failed check and known limitations "
-                "for a usable draft. Do not omit or relabel the check as advisory."
+                "After the last edit, rerun the same failed command in the foreground, "
+                "inspect the full output, or validate it with JSON file and ok. "
+                "Keep the same required check. For a usable draft report partial with known_limitations."
             ))
         if result.success:
             self.pending.clear()
@@ -227,17 +265,11 @@ class ReportExecutionResultTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "After the work and verification are finished, report the machine-readable result "
-            "to the host in the same response as your final reply text; the turn ends once it is "
-            "accepted, and that text (or, without it, the summary) is the final reply. Report only observed changes, checks, limitations, and questions. completed "
-            "requires nonempty changes, passed checks, and criteria_evaluations with observed "
-            "evidence; checks alone do not replace criteria_evaluations. partial: the requested "
-            "deliverables exist and are usable but some quality checks still fail after repair; "
-            "requires a change and a known limitation naming what remains. blocked: only when work "
-            "cannot continue without something outside the agent's control (missing environment, "
-            "permission, data, or a required output that could not be produced). needs_input "
-            "requires a question. This does not submit, accept, or authorize work in any external "
-            "team system: the host owns workflow identity, task versions, context, and submission."
+            "Report observed results with the final reply (summary if no text). "
+            "completed requires changes, passed checks and criteria_evaluations with evidence. "
+            "partial requires a usable change and known_limitations. "
+            "Use blocked for external obstacles, needs_input with questions. "
+            "This does not authorize or submit external work."
         )
 
     @property
@@ -248,17 +280,11 @@ class ReportExecutionResultTool(Tool):
                 "outcome": {
                     "type": "string",
                     "enum": list(_OUTCOMES),
-                    "description": (
-                        "Execution outcome; never use completed to mean accepted. "
-                        "partial = usable deliverable with remaining quality defects; "
-                        "blocked = cannot continue."
-                    ),
                 },
                 "summary": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 4000,
-                    "description": "Concise factual summary of the execution result.",
                 },
                 "changes": {
                     "type": "array",
@@ -284,7 +310,7 @@ class ReportExecutionResultTool(Tool):
                                 ),
                             },
                         },
-                        "required": ["kind", "summary", "reference"],
+                        "required": ["summary", "reference"],
                         "additionalProperties": False,
                     },
                 },
@@ -318,7 +344,7 @@ class ReportExecutionResultTool(Tool):
                                 "description": "True when this check is informative and does not block delivery.",
                             },
                         },
-                        "required": ["name", "status", "summary"],
+                        "required": ["name", "status"],
                         "additionalProperties": False,
                     },
                 },
@@ -326,11 +352,8 @@ class ReportExecutionResultTool(Tool):
                     "type": "array",
                     "maxItems": 50,
                     "description": (
-                        "For outcome=completed this array MUST NOT be empty: evaluate the actual "
-                        "host/task acceptance criteria in zero-based order with observed evidence. "
-                        "Example: criterion_index=0, status=passed, summary=Output opened and checked, "
-                        "evidence=[result.pptx]. Never invent evidence. Use needs_human when the evidence exists but the "
-                        "criterion requires human judgment."
+                        "Use zero-based task criteria and actual evidence. "
+                        "Use needs_human for judgments requiring human review."
                     ),
                     "items": {
                         "type": "object",
@@ -380,29 +403,23 @@ class ReportExecutionResultTool(Tool):
                     "items": {"type": "string", "minLength": 1, "maxLength": 1000},
                 },
             },
-            "required": [
-                "outcome",
-                "summary",
-                "changes",
-                "checks",
-                "criteria_evaluations",
-                "known_limitations",
-                "questions",
-            ],
+            "required": ["outcome", "summary"],
             "additionalProperties": False,
-            "anyOf": [
-                {"properties": {"outcome": {"enum": ["blocked", "needs_input"]}}},
-                {"properties": {
-                    "outcome": {"enum": ["partial"]},
-                    "changes": {"minItems": 1},
-                    "known_limitations": {"minItems": 1},
-                }},
-                {"properties": {
-                    "outcome": {"enum": ["completed"]},
-                    "changes": {"minItems": 1},
-                    "checks": {"minItems": 1},
-                    "criteria_evaluations": {"minItems": 1},
-                }},
+            # Conditional requirements give the model the exact missing field
+            # instead of a generic failure at the root of an anyOf.
+            "allOf": [
+                {
+                    "if": {"properties": {"outcome": {"const": outcome}}, "required": ["outcome"]},
+                    "then": {
+                        "required": fields,
+                        "properties": {name: {"minItems": 1} for name in fields},
+                    },
+                }
+                for outcome, fields in (
+                    ("completed", ["changes", "checks", "criteria_evaluations"]),
+                    ("partial", ["changes", "known_limitations"]),
+                    ("needs_input", ["questions"]),
+                )
             ],
         }
 
@@ -420,6 +437,11 @@ class ReportExecutionResultTool(Tool):
         normalized_summary = summary.strip()
         normalized_changes = [dict(item) for item in changes or []]
         normalized_checks = [dict(item) for item in checks or []]
+        # Keep the host's v1 shape without inventing a check result or evidence.
+        for change in normalized_changes:
+            change.setdefault("kind", "other")
+        for check in normalized_checks:
+            check.setdefault("summary", check.get("name"))
         normalized_criteria = [dict(item) for item in criteria_evaluations or []]
         normalized_limitations = _text_list(known_limitations)
         normalized_questions = _text_list(questions)

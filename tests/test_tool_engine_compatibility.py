@@ -399,6 +399,28 @@ def _assert_schema_contract(tools, profile):
     expected["create_scheduled_task"]["schema"] = _apply_schedule_schema_changes(
         expected["create_scheduled_task"]["schema"],
     )
+    # Only the model's input is shorter. Keep the C1 snapshot and pin the
+    # conditional requirements independently of the tool implementation.
+    receipt = expected["report_execution_result"]["schema"]["input_schema"]
+    fields = receipt["properties"]
+    del fields["outcome"]["description"], fields["summary"]["description"], receipt["anyOf"]
+    fields["changes"]["items"]["required"] = ["summary", "reference"]
+    fields["checks"]["items"]["required"] = ["name", "status"]
+    fields["criteria_evaluations"]["description"] = (
+        "Use zero-based task criteria and actual evidence. Use needs_human for judgments requiring human review."
+    )
+    receipt["required"] = ["outcome", "summary"]
+    receipt["allOf"] = [
+        {
+            "if": {"properties": {"outcome": {"const": outcome}}, "required": ["outcome"]},
+            "then": {"required": required, "properties": {name: {"minItems": 1} for name in required}},
+        }
+        for outcome, required in (
+            ("completed", ["changes", "checks", "criteria_evaluations"]),
+            ("partial", ["changes", "known_limitations"]),
+            ("needs_input", ["questions"]),
+        )
+    ]
     plan_schema = expected["plan_write"]["schema"]
     plan_schema["description"] = plan_schema["description"].replace(
         "when the user asks for a plan/proposal, when the approach needs to be shown before "
