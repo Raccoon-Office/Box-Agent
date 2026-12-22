@@ -37,6 +37,16 @@ MAX_BATCH_WRAPUP_SECONDS = 300.0
 _retained_tool_tasks: set[asyncio.Task[Any]] = set()
 
 
+class _BatchProgressQueue(asyncio.Queue):
+    """Stop accepting progress once the batch hands off its remaining calls."""
+
+    closed = False
+
+    def put_nowait(self, item: Any) -> None:
+        if not self.closed:
+            super().put_nowait(item)
+
+
 @dataclass(slots=True)
 class ToolExecutionState:
     """Mutable timing and cancellation state for one invocation or batch."""
@@ -187,12 +197,17 @@ class ToolEngine:
         context = replace(context, interruption_receipt=receipt)
         return replace(request, invocation_context=context), receipt
 
+    async def invoke_background(self, request: ToolInvocationRequest, tool: Tool) -> ToolResult:
+        """Detached work uses the same admission and cancellation path as foreground calls."""
+        return await self._invoke_with_optional_events(request, None, prepared_target=tool)
+
     async def _invoke_with_optional_events(
         self,
         request: ToolInvocationRequest,
         event_queue: asyncio.Queue[Any] | None,
         parallel_window: ParallelToolWindow | None = None,
         cancel_scope: CancelScope | None = None,
+        prepared_target: Tool | None = None,
     ) -> ToolResult:
         if self._is_cancelled():
             return ToolResult(
@@ -209,7 +224,8 @@ class ToolEngine:
                 event_queue=event_queue,
                 parallel_window=parallel_window,
             )
-        tool = self._tools[request.tool_name]
+        # Detached calls may start after the next step has replaced the target map.
+        tool = prepared_target if prepared_target is not None else self._tools[request.tool_name]
         parent_window = current_parallel_tool_window()
 
         def admission_check() -> str | None:
@@ -224,9 +240,12 @@ class ToolEngine:
             )
 
         effective_cancel: Callable[[], bool] = cancel_scope if cancel_scope is not None else is_cancelled
-        with bind_tool_cancellation(effective_cancel, self._run_control), bind_parallel_tool_window(parallel_window):
+        with (
+            bind_tool_cancellation(effective_cancel, self._run_control),
+            bind_parallel_tool_window(None if cancel_scope else parallel_window),
+        ):
             return await invoke_tool_once(
-                tool, request.arguments, context=context,
+                tool, request.arguments, context=context, prepared=prepared_target is not None,
                 approved_permission_request=request.approved_permission_request,
                 on_invoke=request.on_invoke,
                 admission_check=admission_check if parent_window is not None else request.admission_check,
@@ -306,14 +325,6 @@ class ToolEngine:
                     event.cancel()
                 await asyncio.gather(event, return_exceptions=True)
 
-    def _can_adopt_handoff(self, tool_name: str) -> bool:
-        tool = self._tools.get(tool_name)
-        return (
-            self._adopt_job is not None
-            and tool is not None
-            and getattr(tool, "supports_parallel_handoff", False)
-        )
-
     async def invoke_serial(
         self,
         request: ToolInvocationRequest,
@@ -371,7 +382,7 @@ class ToolEngine:
         apply_batch_timeout: bool = True,
     ) -> AsyncIterator[ToolEngineRecord]:
         """Run a bounded batch and retain all completed sibling results."""
-        event_queue: asyncio.Queue[Any] = asyncio.Queue()
+        event_queue = _BatchProgressQueue()
         prepared = [self._with_interruption_receipt(request) for request in requests]
         requests = tuple(request for request, _ in prepared)
         receipts = tuple(receipt for _, receipt in prepared)
@@ -382,6 +393,7 @@ class ToolEngine:
         # A trusted hosted image batch uses per-request approval and HTTP timeouts.
         timeout_seconds = self._batch_timeout_seconds if apply_batch_timeout and not wait_for_host_approval else None
         windows: dict[int, ParallelToolWindow] = {}
+        cancel_scopes: dict[int, CancelScope] = {}
         timed_out_invocations: set[int] = set()
         adopted: set[asyncio.Task[Any]] = set()
         promoted_results: dict[int, ToolResult] = {}
@@ -393,23 +405,18 @@ class ToolEngine:
                 return deadline - perf_counter()
 
             for index, request in enumerate(requests):
-                if (
-                    request.immediate_result is None
-                    and not self._can_adopt_handoff(request.tool_name)
-                    and getattr(
-                        self._tools.get(request.tool_name), "supports_parallel_handoff", False
-                    )
+                if request.immediate_result is not None or not getattr(
+                    self._tools.get(request.tool_name), "supports_parallel_handoff", False
                 ):
-                    windows[index] = ParallelToolWindow(
-                        seconds_remaining, min(MAX_BATCH_WRAPUP_SECONDS, timeout_seconds / 6),
-                        timeout_seconds,
-                    )
-
-        cancel_scopes: dict[int, CancelScope] = {
-            idx: CancelScope(self._is_cancelled)
-            for idx, req in enumerate(requests)
-            if self._can_adopt_handoff(req.tool_name)
-        }
+                    continue
+                # Keep the existing checkpoint callback even when adoption fails.
+                # An adoptable call has no foreground wrap-up deadline.
+                if self._adopt_job is not None:
+                    cancel_scopes[index] = CancelScope(self._is_cancelled)
+                windows[index] = ParallelToolWindow(
+                    seconds_remaining if self._adopt_job is None else lambda: float("inf"),
+                    min(MAX_BATCH_WRAPUP_SECONDS, timeout_seconds / 6), timeout_seconds,
+                )
 
         async def run_one(
             index: int,
@@ -436,20 +443,9 @@ class ToolEngine:
                                 raw_output={"code": "PARALLEL_BATCH_NOT_STARTED"},
                             ),
                         )
-                    if request.tool_name == self._web_search_tool_name:
-                        async with web_search_semaphore:
-                            result = await self._invoke_with_optional_events(
-                                request,
-                                event_queue,
-                                window,
-                                cancel_scope=cancel_scopes.get(index),
-                            )
-                    else:
+                    async with web_search_semaphore if request.tool_name == self._web_search_tool_name else nullcontext():
                         result = await self._invoke_with_optional_events(
-                            request,
-                            event_queue,
-                            window,
-                            cancel_scope=cancel_scopes.get(index),
+                            request, event_queue, window, cancel_scope=cancel_scopes.get(index),
                         )
             except asyncio.CancelledError:
                 raise
@@ -487,7 +483,7 @@ class ToolEngine:
                     for index, task in enumerate(tasks):
                         if not task.done():
                             req = requests[index]
-                            if self._can_adopt_handoff(req.tool_name):
+                            if index in cancel_scopes:
                                 assert self._adopt_job is not None
                                 promoted = self._adopt_job(
                                     req, task, cancel_scopes[index], receipts[index],
@@ -500,6 +496,8 @@ class ToolEngine:
                             if window is not None and window.timeout_result is not None:
                                 timed_out_invocations.add(index)
                             self._cancel_invocation(task)
+                    if adopted:
+                        event_queue.closed = True
                     break
                 for index, window in windows.items():
                     if not tasks[index].done() and window.on_wrapup is not None and window.wrapping_up():

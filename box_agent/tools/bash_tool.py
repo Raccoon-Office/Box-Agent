@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,7 +30,7 @@ from .permissions import local_permission_request
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
 from .base import (
-    Tool,
+    JobAwareTool,
     ToolInvocationContext,
     ToolResult,
     current_tool_run_control,
@@ -47,9 +47,9 @@ from .jobs import (
     format_promoted_notice,
     truncate_middle_output,
 )
-from .jobs.registry import (
-    _READ_CHUNK_BYTES as _BACKGROUND_READ_CHUNK_BYTES,
-    _SPOOL_MEMORY_BYTES as _BACKGROUND_MEMORY_BYTES,
+from .output_capture import (
+    READ_CHUNK_BYTES as _BACKGROUND_READ_CHUNK_BYTES,
+    SPOOL_MEMORY_BYTES as _BACKGROUND_MEMORY_BYTES,
 )
 from .process_cleanup import await_cleanup, start_cleanup
 from .bash_windows_job import create_owned_windows_subprocess
@@ -624,7 +624,7 @@ async def _drain_pipe_to_job(stream: Any, job: BackgroundJob) -> None:
 
 async def _settle_process_monitor(job: BackgroundJob) -> None:
     """Drain the killed process monitor before releasing its temporary output file."""
-    task = job._task
+    task = job.task
     if task is None:
         return
     try:
@@ -635,8 +635,6 @@ async def _settle_process_monitor(job: BackgroundJob) -> None:
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        if job._task is task:
-            job._task = None
 
 
 def start_process_monitor(
@@ -644,6 +642,7 @@ def start_process_monitor(
     job: BackgroundJob,
     *,
     existing_readers: tuple[asyncio.Task[Any], ...] = (),
+    on_exit: Callable[[int], Awaitable[None]] | None = None,
 ) -> asyncio.Task[Any]:
     """Start draining a process-backed job's pipes and settling it on exit."""
     process = job.process
@@ -662,9 +661,11 @@ def start_process_monitor(
                     await asyncio.gather(*(_drain_pipe_to_job(pipe, job) for pipe in pipes))
             job.finish_output()
             returncode = await process.wait()
+            if on_exit is not None:
+                await on_exit(returncode)
             if job.is_active:
-                if job._cancel_requested:
-                    status, cause = "cancelled", (job._cancel_cause or "model_kill")
+                if job.cancel_cause:
+                    status, cause = "cancelled", job.cancel_cause
                 else:
                     status, cause = ("completed" if returncode == 0 else "failed"), "producer"
                 registry.settle(
@@ -693,13 +694,9 @@ def start_process_monitor(
             log.warning("bash/background_read_failed job_id=%s error=%s", job.job_id, exc)
         finally:
             job.finish_output()
-            if job._task is asyncio.current_task():
-                job._task = None
-            registry._prune_completed()
 
     task = asyncio.create_task(monitor(), name=f"bash-monitor-{job.job_id}")
-    job._task = task
-    registry._retain_task(task)
+    registry.track_monitor(job, task)
     return task
 
 
@@ -715,6 +712,7 @@ def attach_process_job(
     origin_call_id: str = "",
     origin_tool_name: str = "bash",
     existing_readers: tuple[asyncio.Task[Any], ...] = (),
+    on_exit: Callable[[int], Awaitable[None]] | None = None,
     on_registered: Callable[[BackgroundJob], None] | None = None,
     start_monitor: bool = True,
     enforce_limit: bool = False,
@@ -726,7 +724,7 @@ def attach_process_job(
     async def _terminate_process(job: BackgroundJob) -> None:
         # A stopped reader cannot drain a paused pipe. Close that pipe before
         # process.wait(), which can otherwise wait for pipe EOF after exit.
-        reader = job._task
+        reader = job.task
         if reader is None or reader.done():
             transport = getattr(process, "_transport", None)
             pipe = transport.get_pipe_transport(1) if transport is not None else None
@@ -788,8 +786,9 @@ def attach_process_job(
         origin_call_id=origin_call_id,
         origin_tool_name=origin_tool_name,
         cancel_fn=_cancel_process,
-        poll_returncode_fn=lambda p=process: getattr(p, "returncode", None),
-        is_alive_fn=lambda: is_process_group_alive(process, job_holder[0]._task if job_holder else None),
+        # A promoted writer must finish bookkeeping before publishing completion.
+        poll_returncode_fn=None if on_exit else lambda: getattr(process, "returncode", None),
+        is_alive_fn=lambda: is_process_group_alive(process, job_holder[0].task if job_holder else None),
         process=process,
         output_max_memory_bytes=_BACKGROUND_MEMORY_BYTES,
         enforce_limit=enforce_limit,
@@ -798,11 +797,11 @@ def attach_process_job(
     if on_registered is not None:
         on_registered(job)
     if start_monitor:
-        start_process_monitor(registry, job, existing_readers=existing_readers)
+        start_process_monitor(registry, job, existing_readers=existing_readers, on_exit=on_exit)
     return job
 
 
-class BashTool(Tool):
+class BashTool(JobAwareTool):
     """Execute shell commands in foreground or background.
 
     Automatically detects OS and uses appropriate shell:
@@ -1465,17 +1464,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             "additionalProperties": False,
         }
 
-    async def _invoke_validated(
-        self,
-        arguments: dict[str, Any],
-        *,
-        context: ToolInvocationContext | None,
-    ) -> ToolResult:
-        return await self.execute(
-            **arguments,
-            _invocation_context=context,
-        )
-
     async def execute(
         self,
         command: str,
@@ -1528,6 +1516,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         """
 
         reservations = {}
+        transferred = False
         try:
             if temporary_files and (run_in_background or len(temporary_files) > 64):
                 raise ValueError("temporary_files supports at most 64 foreground output files")
@@ -1845,18 +1834,33 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 error = "Command cancelled before launch."
                 return _bash_failure(error, exit_code=-1)
 
-            registry = (
-                invocation_context.job_registry
-                if invocation_context is not None and invocation_context.job_registry is not None
-                else self.job_registry
-            )
+            registry = self._resolve_registry(invocation_context)
             origin_call_id = (
                 invocation_context.parent_tool_call_id if invocation_context is not None else ""
             )
 
+            async def finish_writes(exit_code: int) -> None:
+                nonlocal reservations
+                try:
+                    if exit_code == 0:
+                        if reservations:
+                            await asyncio.to_thread(self.owned_file_cleanup.finish, reservations)
+                        from .attachment_versions import record_unrestricted_write
+
+                        for target in attachment_write_paths:
+                            await asyncio.to_thread(record_unrestricted_write, self, target)
+                            if self._perm:
+                                await asyncio.to_thread(self._perm.record_attachment_write, target)
+                finally:
+                    if reservations:
+                        await asyncio.to_thread(self.owned_file_cleanup.discard_empty, reservations)
+                        reservations = {}
+
+            finalize = finish_writes if reservations or attachment_write_paths else None
             if run_in_background:
                 try:
-                    registry.check_capacity(self.process_owner_id)
+                    with registry.reserve_start(self.process_owner_id):
+                        process = await self._create_subprocess(command, merge_stderr=True)
                 except BackgroundJobLimitError as exc:
                     return BashOutputResult(
                         success=False,
@@ -1867,7 +1871,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         raw_output={"code": "BACKGROUND_JOB_LIMIT", "active_jobs": exc.active_ids},
                     )
 
-                process = await self._create_subprocess(command, merge_stderr=True)
                 job = attach_process_job(
                     registry,
                     process=process,
@@ -1875,6 +1878,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     owner_id=self.process_owner_id,
                     lifetime=lifetime,
                     entry="explicit",
+                    on_exit=finalize,
                     origin_call_id=origin_call_id,
                     origin_tool_name=self.name,
                 )
@@ -1929,7 +1933,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     communicate_task = asyncio.create_task(_wait_complete())
                 else:
                     communicate_task = asyncio.create_task(process.communicate())
-                promoted = False
                 try:
                     deadline = time.monotonic() + timeout
                     resource_error: str | None = None
@@ -1966,10 +1969,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         and registry.has_capacity(self.process_owner_id)
                     ):
                         # Promote the live foreground process to a turn-scoped background job.
-                        promoted = True
                         # Detach only the outer wait wrapper; keep stdout_reader/stderr_reader alive.
-                        communicate_task.cancel()
-                        await asyncio.gather(communicate_task, return_exceptions=True)
+                        with registry.reserve_start(self.process_owner_id):
+                            communicate_task.cancel()
+                            await asyncio.gather(communicate_task, return_exceptions=True)
 
                         job = attach_process_job(
                             registry,
@@ -1982,16 +1985,26 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             origin_tool_name=self.name,
                             existing_readers=tuple(r for r in (stdout_reader, stderr_reader) if r is not None),
                             on_registered=promoted_job.append,
+                            on_exit=finalize,
                         )
+                        transferred = True
 
                         partial_out = b"".join(stdout_chunks).decode("utf-8", errors="replace")
                         partial_err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
                         notice, raw_output = format_promoted_notice(job, timeout_seconds=timeout)
-                        stdout_display = f"{partial_out}\n{notice}" if partial_out else notice
+                        stdout_display, stderr_display, dropped = _truncate_bash_streams(partial_out, partial_err)
+                        stdout_display = f"{stdout_display}\n{notice}" if stdout_display else notice
+                        if dropped:
+                            raw_output["dropped_chars"] = dropped
                         return BashOutputResult(
                             success=True,
                             stdout=stdout_display,
-                            stderr=partial_err,
+                            stderr=stderr_display,
+                            persistence_content=(
+                                _format_bash_result_content(partial_out, partial_err, bash_id=job.job_id,
+                                                            lifetime=job.lifetime, status=job.status, exit_code=None)
+                                if dropped else None
+                            ),
                             status=job.status,
                             exit_code=None,
                             bash_id=job.job_id,
@@ -2050,14 +2063,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     is_success = process.returncode == 0 or outcome is not None
                     if outcome:
                         raw_output = {**(raw_output or {}), "command_outcome": outcome}
-                    if is_success:
-                        self.owned_file_cleanup.finish(reservations)
-                        from .attachment_versions import record_unrestricted_write
-                        for target in attachment_write_paths:
-                            await asyncio.to_thread(record_unrestricted_write, self, target)
-                        if self._perm:
-                            for target in attachment_write_paths:
-                                await asyncio.to_thread(self._perm.record_attachment_write, target)
+                    if is_success and finalize is not None:
+                        await finalize(0)
                     error_msg = None
                     model_context = None
                     preview_omitted = False
@@ -2089,7 +2096,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     )
 
                 finally:
-                    if not promoted:
+                    if not transferred:
                         readers = [t for t in (stdout_reader, stderr_reader) if t is not None]
                         for t in readers:
                             if not t.done():
@@ -2105,4 +2112,5 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         except Exception as e:
             return _bash_failure(str(e), exit_code=-1)
         finally:
-            self.owned_file_cleanup.discard_empty(reservations)
+            if reservations and not transferred:
+                await asyncio.to_thread(self.owned_file_cleanup.discard_empty, reservations)

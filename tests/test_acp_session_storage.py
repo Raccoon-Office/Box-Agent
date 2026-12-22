@@ -15,7 +15,7 @@ from tests.test_acp_history_edit import CaptureLLM, adapter, request
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("checkpoint", ["turn/binding", "user/message", "assistant/message", "turn/end"])
+@pytest.mark.parametrize("checkpoint", ["turn/binding", "user/message", "assistant/message", "turn/end", "job/settled"])
 async def test_another_session_can_finish_while_a_checkpoint_is_on_disk(tmp_path, monkeypatch, checkpoint):
     from acp.agent.connection import AgentSideConnection
     from acp.connection import Connection
@@ -60,6 +60,10 @@ async def test_another_session_can_finish_while_a_checkpoint_is_on_disk(tmp_path
             sessions.append(response["sessionId"])
         slow, independent = sessions
         log = host._sessions[slow].agent.session_log
+        if checkpoint == "job/settled":
+            registry = host._sessions[slow].job_registry
+            job = registry.register_job(kind="bash", label="service", lifetime="runtime")
+            registry.settle(job.job_id, status="completed", cause="producer", exit_code=0)
         slow_fd = log._handle.fileno()
         fsync = session_log._timed_fsync
 

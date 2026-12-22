@@ -26,7 +26,7 @@ from box_agent.tools.mcp_loader import MCPTool
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
 from tests.test_tool_engine_compatibility import (
-    _C5_DISCOVERABLE, _c5_names, _EMAIL_SCHEMAS,
+    _C5_DISCOVERABLE, _c5_names, _EMAIL_SCHEMAS, _JOB_CONTROLS,
     _agent,
     _assemble,
     _apply_schedule_schema_changes,
@@ -102,7 +102,9 @@ async def test_preparation_preserves_legacy_order_schemas_and_aliases(
     legacy_names = build_tool_name_index(legacy_tools)
     baseline = json.loads(_SCHEMA_FIXTURE.read_text(encoding="utf-8"))["tools"]
     # The frozen C1 inventory predates removal of the built-in Plan tools.
-    expected_names = _c5_names(set(baseline) - {"plan_read", "plan_write"}) - _C5_DISCOVERABLE
+    expected_names = _c5_names(set(baseline) - {"plan_read", "plan_write"}) - _C5_DISCOVERABLE - {"obsidian_daily_note"}
+    expected_names.difference_update({"bash_output", "bash_kill"})
+    expected_names.update(_JOB_CONTROLS)
     expected_names.add("list_skills")
     expected_names.add("query_jsonl")  # The existing file configuration supplies JSONL directly.
     expected_names.add("apply_patch")

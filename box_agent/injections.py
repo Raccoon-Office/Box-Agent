@@ -44,6 +44,7 @@ def _self_contained(content: str) -> str:
 _PROMPT_FORMATTERS = {
     InjectionKind.USER_SUPPLEMENT: format_injected_message,
     InjectionKind.RUNTIME_STATE: format_runtime_context_update,
+    InjectionKind.BACKGROUND_JOB: format_runtime_context_update,
     InjectionKind.REQUEST_INSTRUCTION: format_runtime_context_update,
     InjectionKind.PLAN: format_runtime_context_update,
     InjectionKind.BUDGET: format_runtime_context_update,
@@ -55,7 +56,6 @@ _PROMPT_FORMATTERS = {
     InjectionKind.REQUEST_RECOVERY: _self_contained,
     InjectionKind.TEXT_CONTINUATION: _self_contained,
     InjectionKind.TASK_CONTINUATION: _self_contained,
-    InjectionKind.BACKGROUND_JOB: _self_contained,
 }
 
 
@@ -77,6 +77,10 @@ class MessageInjection:
             raise ValueError("injection source does not match its type")
         object.__setattr__(self, "source", expected)
 
+    @property
+    def receipt_visible(self) -> bool:
+        return self.kind is InjectionKind.USER_SUPPLEMENT if self.user_visible is None else self.user_visible
+
     def model_content(self) -> str:
         if self.input_facts is not None:
             return self.content
@@ -87,7 +91,6 @@ class MessageInjection:
     def apply(self, messages: list[Message]) -> InjectedMessageEvent:
         """Append the model message and return its matching host event."""
         formatted = self.model_content()
-        from_user = self.kind is InjectionKind.USER_SUPPLEMENT
         messages.append(Message(
             role="user", source=self.source, content=formatted, input_facts=deepcopy(self.input_facts),
             name=self.message_name,
@@ -101,7 +104,7 @@ class MessageInjection:
             # 透传已有语义，不改变注入的正文、来源或用户可见性。
             kind=self.kind.value,
             injection_id=self.injection_id,
-            user_visible=from_user if self.user_visible is None else self.user_visible,
+            user_visible=self.receipt_visible,
             local_reply=local_reply if isinstance(local_reply, str) else None,
         )
 
@@ -195,7 +198,7 @@ class InjectionManager(asyncio.Queue[Any]):
         self.run_id = str(uuid4())
         self._statuses: dict[str, InjectionStatus] = {}
         self._inputs: dict[str, str] = {}
-        self._receipt_visible: dict[str, bool] = {}
+        self._hidden_receipts: set[str] = set()
         self._committing: set[str] = set()
         self._run_finished = False
         self._item_ready = asyncio.Event()
@@ -241,26 +244,20 @@ class InjectionManager(asyncio.Queue[Any]):
         """Non-consuming signal set only when a USER_SUPPLEMENT item is queued."""
         return self._user_steer
 
-    def _sync_events(self) -> None:
+    def _after_removal(self) -> None:
         if self.empty():
             self._item_ready.clear()
-            self._user_steer.clear()
-            return
-        self._item_ready.set()
-        has_steer = any(
+        if self._user_steer.is_set() and not any(
             (parsed := parse_queued_injection(queued)) is not None
             and parsed.kind is InjectionKind.USER_SUPPLEMENT
             for queued in self._queue
-        )
-        if has_steer:
-            self._user_steer.set()
-        else:
+        ):
             self._user_steer.clear()
 
     def terminal_receipts(self):
         return [(identifier, status.value) for identifier, status in self._statuses.items()
                 if status in {InjectionStatus.CANCELLED, InjectionStatus.DISCARDED}
-                and self._receipt_visible.get(identifier, True)]
+                and identifier not in self._hidden_receipts]
 
     def receipt(self, injection_id: str, fingerprint: str) -> InjectionStatus | None:
         status = self.status(injection_id)
@@ -298,13 +295,11 @@ class InjectionManager(asyncio.Queue[Any]):
         if identifier is not None:
             self._statuses[identifier] = InjectionStatus.PENDING
             self._inputs[identifier] = fingerprint
-            visible = (
-                injection.kind is InjectionKind.USER_SUPPLEMENT
-                if injection.user_visible is None
-                else injection.user_visible
-            )
-            self._receipt_visible[identifier] = visible
-        self._sync_events()
+            if not injection.receipt_visible:
+                self._hidden_receipts.add(identifier)
+        self._item_ready.set()
+        if injection.kind is InjectionKind.USER_SUPPLEMENT:
+            self._user_steer.set()
         return True
 
     def put_nowait(self, item: Any) -> None:
@@ -315,7 +310,7 @@ class InjectionManager(asyncio.Queue[Any]):
         injection = parse_queued_injection(item)
         if injection is not None and injection.injection_id is not None:
             self._statuses[injection.injection_id] = InjectionStatus.TAKEN
-        self._sync_events()
+        self._after_removal()
         return item
 
     def cancel(self, injection_id: str) -> bool:
@@ -342,7 +337,7 @@ class InjectionManager(asyncio.Queue[Any]):
             self.task_done()
         if removed:
             self._statuses[injection_id] = InjectionStatus.CANCELLED
-        self._sync_events()
+        self._after_removal()
         return removed
 
     def discard_pending(self) -> list[Any]:
@@ -354,7 +349,6 @@ class InjectionManager(asyncio.Queue[Any]):
             if injection is not None and injection.injection_id is not None:
                 self._statuses[injection.injection_id] = InjectionStatus.DISCARDED
             discarded.append(item)
-        self._sync_events()
         return discarded
 
     def begin_run(self, *, discard_pending: bool = False) -> list[Any]:
@@ -365,12 +359,9 @@ class InjectionManager(asyncio.Queue[Any]):
             if status is InjectionStatus.PENDING
         }
         self._inputs = {identifier: self._inputs[identifier] for identifier in self._statuses}
-        self._receipt_visible = {
-            identifier: self._receipt_visible.get(identifier, True) for identifier in self._statuses
-        }
+        self._hidden_receipts.intersection_update(self._statuses)
         self.run_id = str(uuid4())
         self._run_finished = False
-        self._sync_events()
         return discarded
 
     def end_run(self) -> None:

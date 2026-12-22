@@ -6,12 +6,11 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
 
 from anyio import fail_after
 
 from .base import ParallelToolWindow, ToolResult, bind_parallel_tool_window
-from .jobs import BackgroundJob, BackgroundJobRegistry, JOB_LIFETIME_TURN
+from .jobs import BackgroundJob, BackgroundJobLimitError, BackgroundJobRegistry
 
 BACKGROUND = "com.raccoon/backgroundDelegation"
 BATCH_CHECKS = "com.raccoon/batchChecks"
@@ -43,7 +42,6 @@ def unavailable(reason: str) -> ToolResult:
 
 @dataclass
 class _Job:
-    title: str
     channel: str
     roots: tuple[Path, ...]
     bg_job: BackgroundJob
@@ -51,8 +49,8 @@ class _Job:
 
     @property
     def task(self) -> asyncio.Task[object]:
-        assert self.bg_job._task is not None
-        return self.bg_job._task
+        assert self.bg_job.task is not None
+        return self.bg_job.task
 
 
 class TurnJobs:
@@ -108,19 +106,14 @@ class TurnJobs:
             except Exception as exc:
                 return unavailable(f"Background delegation failed ({type(exc).__name__}). Check partial work.")
 
-        key = "job_" + uuid4().hex[:16]
-        bg_job = self._registry.start_coroutine_job(
-            job_id=key,
-            kind="sub_agent",
-            label=title[:64],
-            lifetime=JOB_LIFETIME_TURN,
-            entry="explicit",
-            origin_tool_name="sub_agent",
-            enforce_limit=False,
-            externally_managed=True,
-            coro_factory=bounded,
-        )
-        self._jobs[key] = _Job(title[:64], channel, roots, bg_job)
+        try:
+            bg_job = self._registry.start_coroutine_job(
+                kind="sub_agent", label=title[:64], externally_managed=True, coro_factory=bounded,
+            )
+        except BackgroundJobLimitError as exc:
+            return unavailable(str(exc))
+        key = bg_job.job_id
+        self._jobs[key] = _Job(channel, roots, bg_job)
         return _reply(job=key, title=title[:64], status="started",
                       next=f"Continue independent preparation and checks. Wait only when blocked. {wait_instruction('any')} "
                            "Review completed items before waiting again. Collect before questions or final reply.")
@@ -134,7 +127,7 @@ class TurnJobs:
     def _collect(self, key: str, job: _Job) -> dict:
         result = self._result(job)
         job.delivered = True
-        row = dict(job=key, title=job.title, success=result.success, summary=result.content[:1200])
+        row = dict(job=key, title=job.bg_job.label, success=result.success, summary=result.content[:1200])
         if result.error:
             row["error"] = result.error[:600]
         if len(result.content) > 1200:
@@ -187,6 +180,8 @@ class TurnJobs:
             return unavailable("Unknown, collected or currently awaited job.")
         if job.bg_job.is_active:
             await self._registry.kill(key, cause="model_kill", preserve_output=False)
+            if job.bg_job.is_active:
+                return unavailable("Cancellation pending. Wait for cleanup before reusing the write scope.")
         return await self.wait(key)
 
     async def close(self) -> None:
@@ -194,6 +189,11 @@ class TurnJobs:
         ids = list(self._jobs)
         if ids:
             await self._registry.cancel_ids(ids, cause="turn_cancel")
+            self._registry.release_completed(ids)
+            for key, job in self._jobs.items():
+                if job.bg_job.is_active:
+                    # A producer that outlives cancellation still owns its slot.
+                    job.task.add_done_callback(lambda _, key=key: self._registry.release_completed([key]))
         self._jobs.clear()
         self.batch_checks = False
         self.channels.clear()
