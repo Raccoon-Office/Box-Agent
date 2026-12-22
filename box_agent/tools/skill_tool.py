@@ -53,7 +53,7 @@ class GetSkillTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Read a Skill method and paths. See list_skills for availability. Page with next_offset "
+            "Read with skill_name alone first. See list_skills for availability. Page with next_offset "
             "and revision. Read required_skills before use, related_skills are optional. "
             "Skills grant no tools or permissions. After compaction reread missing methods before "
             "resuming, even with a summary. Defer unrelated ones with not_needed_reason. "
@@ -75,11 +75,31 @@ class GetSkillTool(Tool):
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based line offset; omit to read the whole Skill when it fits."},
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines for a bounded page."},
                 "revision": {"type": "string", "description": "Version returned by a previous page; restart if it changed."},
-                "not_needed_reason": {"type": "string", "minLength": 1, "description": "Explain why a method lost to compaction is unrelated this turn. Never defer requested work."},
+                "not_needed_reason": {"type": "string", "minLength": 1, "description": "Only with skill_name alone: explain why a missing method is unrelated. Omit for reads."},
             },
             "required": ["skill_name"],
             "additionalProperties": False,
         }
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        # Responses bridges can otherwise make every optional field required,
+        # including the mutually exclusive page and deferral arguments.
+        schema = super().to_openai_schema()
+        schema["function"]["strict"] = False
+        return schema
+
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            return arguments  # Leave malformed inputs to the schema validator.
+        # Some providers populate the whole schema. A fully specified page
+        # requests a real read, never permission to skip a missing method.
+        page = {"offset", "limit", "revision"} <= arguments.keys()
+        if page and isinstance(arguments.get("not_needed_reason"), str):
+            arguments = {k: v for k, v in arguments.items() if k != "not_needed_reason"}
+        if (arguments.get("revision") == "" and arguments.get("offset", 0) == 0
+                and "not_needed_reason" not in arguments):
+            arguments = {k: v for k, v in arguments.items() if k != "revision"}
+        return arguments
 
     def component_requirement(self, skill_name: str, *, catalog=None) -> ToolResult | None:
         """Apply this reader's setup policy to a Skill with a host component."""
@@ -194,7 +214,10 @@ class GetSkillTool(Tool):
             if not isinstance(gate, SkillRecoveryGate):
                 return ToolResult(success=False, error="Skill deferral requires an active recovery checkpoint.")
             if any(key in arguments for key in ("offset", "limit", "revision")):
-                return ToolResult(success=False, error="Do not combine Skill deferral with reading arguments.")
+                return ToolResult(success=False, error=(
+                    "To read, call get_skill with skill_name alone first. To defer an unrelated "
+                    "missing method, send only skill_name and not_needed_reason."
+                ))
             return await run_session_write(
                 gate.context.session_log, gate.defer, arguments["skill_name"], arguments["not_needed_reason"],
             )

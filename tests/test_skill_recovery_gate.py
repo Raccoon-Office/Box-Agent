@@ -461,3 +461,121 @@ async def test_public_agent_recovers_complete_method_before_writing_receipt(tmp_
     # The recovery is ordinary history; all requests keep system and tool definitions stable.
     assert len({json.dumps((m[0].content, t), sort_keys=True, default=str) for m, t in model.requests}) == 1
     assert model.step == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', [' ', 'x', 'not needed'])
+async def test_filled_optional_fields_read_the_page_without_deferring(tmp_path, reason):
+    runtime, references, history, gate = compacted(tmp_path)
+    reader = GetSkillTool(runtime.loader)
+    ctx = ToolInvocationContext(completion_gate=gate, skill_reader=Reader(references).read)
+    args = dict(skill_name='analysis', limit=1, offset=0, revision='', not_needed_reason=reason)
+    result = await invoke_tool_once(reader, args, ctx)
+    assert result.success and not gate.deferred
+    page = result.raw_output['skill_reference']
+    assert page['next_offset'] == 1 and not page['complete']
+    assert args['not_needed_reason'] == reason and args['revision'] == ''
+    history.append(Message(role='tool', name='get_skill', tool_call_id='first', content=result.model_context))
+    references.prepare_request(history, budget_chars=50000)
+    assert await gate.check_invocation('execute_code', {}) is not None
+    for revision in ('stale', ''):
+        bad = await reader.invoke(dict(args, offset=1, revision=revision), context=ctx)
+        assert not bad.success and 'changed' in bad.error
+    rest = await reader.invoke(dict(args, offset=1, revision=page['revision'], limit=200), context=ctx)
+    assert rest.success and 'ANALYSIS_BODY' in rest.content
+    history.append(Message(role='tool', name='get_skill', tool_call_id='next', content=rest.model_context))
+    assert await gate.check_invocation('execute_code', {}) is None and not gate.deferred
+
+
+@pytest.mark.asyncio
+async def test_skill_read_fallback_respects_scope_and_version(tmp_path):
+    runtime, _, _ = skill_context(tmp_path)
+    args = dict(skill_name='analysis', limit=200, offset=0, revision='', not_needed_reason='x')
+    denied = await GetSkillTool(runtime.loader, allowed_skill_names=frozenset({'slides'})).invoke(args)
+    assert not denied.success and 'scope' in denied.error
+    reader = GetSkillTool(runtime.loader)
+    malformed = await reader.invoke(json.loads('[]'))
+    assert not malformed.success and malformed.raw_output['code'] == 'INVALID_TOOL_ARGUMENTS'
+    stale = await reader.invoke(dict(args, revision='old'))
+    assert not stale.success and 'changed' in stale.error
+    assert (await reader.invoke(dict(skill_name='analysis', revision=''))).success
+    assert not (await reader.invoke(dict(skill_name='analysis', not_needed_reason='unrelated'))).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('args, attempts, outcome', [
+    (dict(skill_name='missing', offset=0, limit=200, revision=''), 5, 'skipped'),
+    (dict(skill_name='analysis', offset=0, limit=1, revision=''), 3, 'page'),
+    (dict(skill_name='analysis', offset=0, limit=0, revision=''), 3, 'invalid'),
+    (dict(skill_name='analysis', offset=0), 3, 'conflict'),
+])
+async def test_skill_retry_loop_yields_to_other_work_then_restores_reading(tmp_path, args, attempts, outcome):
+    from box_agent.agent import Agent
+    from box_agent.events import DoneEvent, StopReason, ToolCallResult
+    from box_agent.schema import LLMResponse
+    from tests.test_validate_table_tool import ScriptedLLM, scripted_call
+
+    runtime, _, _ = skill_context(tmp_path)
+    offers = []
+
+    class Model(ScriptedLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            offers.append({tool.name: tool.to_openai_schema()['function'] for tool in tools})
+            async for event in super().generate_stream(messages, tools=tools, **kwargs):
+                yield event
+
+    def responses():
+        for i in range(attempts):
+            yield scripted_call('get_skill', dict(args, not_needed_reason=f'placeholder {i}'), str(i))
+        yield scripted_call('execute_code', {}, 'other')
+        yield scripted_call('get_skill', dict(skill_name='analysis', offset=0, limit=200,
+                                              revision='', not_needed_reason='x'), 'read')
+        yield LLMResponse(content='Done', finish_reason='stop')
+
+    other = Executor()
+    agent = Agent(llm_client=Model(responses()), system_prompt='BASE', skill_runtime=runtime,
+                  tool_interface_version=2, tools=[GetSkillTool(runtime.loader), other],
+                  workspace_dir=str(tmp_path), max_steps=10)
+    agent.add_user_message('Continue the task')
+    events = [event async for event in agent.run_events()]
+    results = {e.tool_call_id: e for e in events if isinstance(e, ToolCallResult)}
+    if outcome == 'skipped':
+        assert all('REPEATED_TOOL_FAILURE' in results[str(i)].error for i in (3, 4))
+    elif outcome == 'page':
+        assert all(results[str(i)].raw_output['skill_reference']['next_offset'] == 1 for i in range(attempts))
+    else:
+        expected = 'INVALID_TOOL_ARGUMENTS' if outcome == 'invalid' else 'skill_name alone'
+        assert all(not results[str(i)].success and expected in results[str(i)].error for i in range(attempts))
+    assert all('get_skill' in offer for offer in offers[:attempts])
+    assert 'get_skill' not in offers[attempts] and 'execute_code' in offers[attempts]
+    assert offers[attempts + 1] == offers[0] and offers[0]['get_skill']['strict'] is False
+    assert other.calls == 1 and results['other'].success
+    assert results['read'].success and results['read'].raw_output['skill_reference']['complete']
+    assert any(isinstance(e, DoneEvent) and e.stop_reason == StopReason.END_TURN for e in events)
+
+
+def test_skill_retry_pause_resets_on_progress_or_user_input(tmp_path):
+    from box_agent.tools.base import ToolResult
+    from box_agent.tools.engine.budget import ToolBudgetState
+    from box_agent.tools.engine.call_contracts import ToolCallRecord
+
+    runtime, _, history = skill_context(tmp_path)
+    reader = GetSkillTool(runtime.loader)
+    budget = ToolBudgetState({}, None, None, 3)
+    budget.sync_user_messages(history)
+
+    def observe(offset, revision='a'):
+        page = dict(name='analysis', revision=revision, offset=offset, end_offset=offset + 1)
+        call = ToolCallRecord('read', reader.name, reader.name, {}, reader)
+        call.execution_result = ToolResult(success=True, raw_output={'skill_reference': page})
+        budget.observe_skill_step([call])
+
+    for offset in range(4):
+        observe(offset)
+    observe(3)
+    observe(3, 'b')
+    assert not budget.take_skill_pause(history, None)
+    observe(3, 'b')
+    observe(3, 'b')
+    history.append(Message(role='user', content='Read the new instructions'))
+    assert not budget.take_skill_pause(history, None)

@@ -785,6 +785,7 @@ def _assert_schema_contract(tools, profile):
             "function": {
                 "name": schema["name"], "description": schema["description"],
                 "parameters": schema["input_schema"],
+                **({"strict": False} if tool.name == "get_skill" else {}),
             },
         }, tool.name
         for declared in (tool.name, *entry["aliases"]):
