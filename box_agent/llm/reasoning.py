@@ -1,6 +1,5 @@
 """Validated, provider-independent session reasoning choices."""
 from typing import Literal, cast
-from urllib.parse import urlparse
 
 ReasoningEffort = Literal["fast", "low", "medium", "high", "xhigh", "max"]
 REASONING_EFFORTS = ("fast", "low", "medium", "high", "xhigh", "max")
@@ -60,32 +59,37 @@ def is_raccoon_gateway(client: object) -> bool:
     ``reasoning_effort``, ``enable_thinking``) for ordinary models and only
     honours the top-level ``raccoon_thinking_level``. Either a hosted model
     profile with an ``authFile`` (the only path that attaches the thinking
-    catalog, also used by private deployments) or a ``xiaohuanxiong.com``
-    api_base, including any subdomain, marks it. A plain ``auth_file`` is not
-    a signal: config.yaml always fills in a default path.
+    catalog) or a configured Raccoon gateway ``api_base`` (``xiaohuanxiong.com``
+    subdomains, private deployment URL, or local gateway origin) marks it.
+    A plain ``auth_file`` is not a signal: config.yaml always fills in a
+    default path.
     """
     if hasattr(client, "raccoon_thinking_models"):
         return True
-    try:
-        hostname = urlparse(str(getattr(client, "api_base", "") or "")).hostname or ""
-    except ValueError:
-        return False
-    hostname = hostname.lower().rstrip(".")
-    return hostname == "xiaohuanxiong.com" or hostname.endswith(".xiaohuanxiong.com")
+    from box_agent.auth import should_attach_auth_header
+
+    return should_attach_auth_header(str(getattr(client, "api_base", "") or ""))
 
 
-def unified_thinking_params(client: object, thinking_enabled: bool) -> dict | None:
+def unified_thinking_params(client: object, thinking_enabled: bool, *, main_chat: bool = True) -> dict | None:
     """None means legacy route; an empty dict means unified with backend defaults.
 
     Thinking off is always sent explicitly as ``off`` (``level_1`` when the
     catalog says the model cannot disable it), so the gateway never falls back
     to its old-client default for a request this client meant to keep quiet.
     """
+    level = getattr(client, "raccoon_thinking_level", None)
     capabilities = getattr(client, "raccoon_thinking_models", {})
     capability = normalize_raccoon_thinking(capabilities.get(getattr(client, "model", None)))
-    if capability is None or capability.get("managed") is False:
+    if capability is None:
+        # Only an explicit choice for the bound model can fill a catalog gap.
+        # Inherited choices and auxiliary calls still use the gateway default.
+        if (main_chat and thinking_enabled and level is not None and getattr(client, "explicit_hosted_level", False)
+                and is_raccoon_gateway(client)):
+            return {"raccoon_thinking_level": level}
         return None
-    level = getattr(client, "raccoon_thinking_level", None)
+    if capability.get("managed") is False:
+        return None
     if not thinking_enabled:
         level = "off"
     elif level is None or not capability["supported"]:

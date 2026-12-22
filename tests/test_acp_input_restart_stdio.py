@@ -124,3 +124,35 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
             )
         finally:
             await second.stop()
+
+
+@pytest.mark.asyncio
+async def test_invalid_prompt_thinking_leaves_second_session_usable():
+    repository = Path(__file__).resolve().parents[1]
+    workspace = repository / "workspace"
+    workspace.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="thinking-sdk-", dir=workspace) as directory:
+        await _probe_prompt_rejection(repository, Path(directory))
+
+
+async def _probe_prompt_rejection(repository, tmp_path):
+    probe = AcpHostProbe(
+        command=[sys.executable, "-m", "tests.desktop_runtime_fixture"],
+        cwd=repository,
+        env={"BOX_AGENT_DESKTOP_TEST_ROOT": str(tmp_path)}, timeout_s=30,
+    )
+    await probe.start()
+    try:
+        initialized = await probe.initialize()
+        assert initialized["_meta"]["promptThinking"]["protocolVersion"] == 1
+        first = await probe.session_new(cwd=str(tmp_path / "first"))
+        second = await probe.session_new(cwd=str(tmp_path / "second"))
+        for meta in ({"reasoningEffort": "invalid"}, {"raccoonThinkingLevel": "off"}):
+            with pytest.raises(RpcError) as rejected:
+                await probe.session_prompt(first, "invalid", meta=meta)
+            assert rejected.value.code == -32602
+        for handle in (second, first):
+            reply = await probe.session_prompt(handle, "continue")
+            assert reply["_meta"]["ok"] is True
+    finally:
+        await probe.stop()

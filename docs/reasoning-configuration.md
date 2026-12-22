@@ -12,28 +12,93 @@ same provider adapter, so endpoint compatibility applies to them too.
 
 ## Unified hosted model selection
 
-ACP initialize advertises `_meta.raccoon_thinking.protocol_version: 1`.
-Hosts must verify this capability before sending an explicit unified preference;
-older runtimes may silently ignore unknown metadata. The desktop rejects such
-requests with upgrade/reset guidance, while omitted preferences remain compatible.
-The capability must be renegotiated for each runtime process.
+ACP `initialize` advertises `_meta.raccoonThinking.protocolVersion: 1` for
+session binding and `_meta.promptThinking.protocolVersion: 1` for per-turn
+changes. Check capabilities for each runtime process. With older runtimes,
+continue to rebind via `session/resume` when changing preferences.
 
-ACP carries the original preference, not the main model's derived HTTP value.
-For example, `off` on a required-thinking parent becomes `level_1` only in that
-parent's HTTP request; a child using a disable-capable model still sends `off`.
-Unsupported parent models likewise retain an enabled preference for later child
-models and rebinding. Utility calls do not inherit it; they send explicit `off`.
+`session/new`, `session/load`, `session/resume` and `session/prompt` accept
+`_meta.llmBinding` together with one of `raccoonThinkingLevel` or
+`reasoningEffort`. For example, on an already bound hosted session, send
+`"_meta": {"raccoonThinkingLevel": "level_3"}` with the prompt. A prompt
+can change just the preference, just the model, or both. An explicit choice
+replaces the other field. Later prompts inherit the choice when omitted.
+A smaller context window must pass the usual input preflight before the
+model and preference switch together. A prompt with `historyEdit` reuses
+the current session binding and ignores any model and effort selections
+on that prompt. It does not restore the original turn's model.
 
-Ordinary hosted business models use `_meta.raccoon_thinking_level`: `off`,
-`level_1` … `level_5`. Whenever a request does not think (deep think off, no
-preference, utility and summary calls), a cataloged model receives explicit
-`off` (`level_1` when `can_disable=false`); the gateway's old-client default is
-not relied on. The desktop reads `models[].params.raccoon_thinking` from
-the ordinary model catalog and freezes the validated per-model capability map
-as `raccoonThinkingModels` in its authenticated model-profile revision. Box-Agent
-uses that profile metadata, never a model-name heuristic or a bare ACP flag, to
-select the unified protocol. The OpenAI SDK extension emits the new field at the
-HTTP top level, with no native reasoning controls. Model IDs are unchanged.
+An explicit preference must match the target model. A known managed model
+accepts `raccoonThinkingLevel`, and a native model (including a gateway
+entry with `managed=false`) accepts `reasoningEffort`. A conflict returns
+ACP error `-32602` before binding the turn, updating connector selections,
+or changing the saved preference. The host can correct the request and
+reuse the same turn ID. For clients that skip `session/new`, Box-Agent
+validates the prompt's model and thinking options before creating a session
+or its log. It reuses the validated default profile for that request.
+A model-only switch still adapts the saved preference.
+
+For a gateway model with a missing or malformed catalog entry, use
+`raccoonThinkingLevel` on `session/prompt`. An explicit `reasoningEffort`
+override returns `-32602` and preserves the previous choice because the
+gateway filters native controls on this route. For compatibility,
+`session/new`, `session/load` and `session/resume` still accept a saved
+native effort on that route. Its presence does not enable native controls.
+
+Keep the user's preference separate from the effective request. For example,
+a saved `off` becomes `level_1` on a model requiring thinking, then returns to
+`off` when switching back to a model that can disable it. Switching to a
+native endpoint without a new preference uses its disabled/default policy.
+An internal idle wake preserves whether the level was explicitly selected
+for this model or inherited from another model. A host-initiated resume
+continues to use the options provided by that host.
+Updating only the context window, output limit, routing pool or profile
+revision on the same hosted provider, endpoint and model preserves an
+explicit level even when the catalog lacks that model.
+
+When a resumed model has a smaller context budget, its explicit level
+belongs to that target while the previous model prepares the history.
+A history edit uses the previously accepted model and thinking preference.
+The next ordinary prompt still attempts the pending switch.
+If a host input policy answers locally, the latest selection that needs
+context preflight stays pending until the next ordinary model request.
+Box-Agent can release the idle session and its log writer while keeping
+this choice in memory. During a subsequent `session/resume` or `session/load`
+in the same process, an explicit model takes priority. If omitted, the
+pending model takes precedence over the default. The host can update the
+thinking preference without bypassing context preflight. An immediate
+switch clears any older pending selection, even on a local reply.
+Changing only the budget on the first prompt preserves the level. Selecting
+the previous model instead supersedes the pending switch. If the new
+request cannot fit, subsequent prompts and idle wake use the previous model
+and its previous thinking preference.
+Once the switch commits, ordinary delegation and batch file synthesis use
+the new thinking setting in the same turn.
+
+While a prompt is waking a session or reading its profile, a concurrent `session/resume` or
+`session/load` for the same session returns `SESSION_BUSY` (`-32010`),
+including when the two requests use UUID and legacy `acp-v1-` handles.
+The host can retry the restore after preparation settles. Both handle
+formats retain the same pending model on a live session. A successful
+restore invalidates the old handle's idle snapshot. A failed restore
+leaves the snapshot available for retry.
+
+For clients that skip `session/new`, the original prompt handle remains
+reserved through implicit creation. The client can cancel using that handle
+while the default profile loads. A concurrent prompt on the same handle
+returns `SESSION_BUSY` until preparation settles. Other sessions remain available.
+
+The desktop stores `models[].params.raccoon_thinking` as
+`raccoonThinkingModels` in the authenticated profile. Box-Agent applies
+valid catalog capabilities to explicit and inherited preferences alike.
+For missing or malformed capabilities, only an explicit level on a hosted
+OpenAI-compatible route can fall back to gateway validation. The main request
+sends `raccoonThinkingLevel` (`off` or `level_1` through `level_5`) as the
+top-level HTTP field `raccoon_thinking_level`. An inherited level, child model
+or auxiliary call cannot activate that fallback, even when manual routing
+reuses the main client. Profile credentials, endpoint
+and context limits still apply. A valid but outdated capability remains in
+effect until the host refreshes its profile.
 
 Catalog metadata distinguishes managed supported, managed unsupported, and
 unmanaged entries. `managed` may be omitted only on an otherwise valid managed
@@ -46,27 +111,19 @@ Managed unsupported entries instead require `can_disable=true` and
 `default_level=off`; their unified route sends `off` when thinking is off and no
 level otherwise.
 
-Unsupported models send only `off`. `off` on a model that cannot disable
-thinking becomes `level_1` for that request; the host preserves the saved `off`
-preference. Sparse display levels round upward for presentation only: a saved
-`level_4` still sends `level_4` even when the UI displays the `level_5` label.
-Missing/malformed capabilities disable the new control. Off the Raccoon gateway
-they retain the old native route. On the gateway (an api_base host of
-`xiaohuanxiong.com` or any subdomain, or a hosted profile that attached
-`raccoonThinkingModels`) the request carries no thinking control at all: the
-gateway filters native fields for ordinary models and applies "off if possible,
-otherwise the lowest level". Sending `thinking.type`, `reasoning_effort` or
-`enable_thinking` there was silently dropped, so turning thinking off did not
-reliably turn it off. Special catalogs (explicit unmanaged entries) and custom
-native profiles off the gateway retain their native behavior.
+Sparse display levels affect presentation only. A saved `level_4` still
+sends `level_4` even when the UI displays the `level_5` label. The Raccoon
+gateway is identified by a hosted profile with an attached capability catalog,
+or by a configured gateway origin (`xiaohuanxiong.com` and its subdomains,
+private deployment `RACCOON_PRIVATE_OFFICE_URL`, or local gateway origin). Without a matching
+capability or explicit fallback, ordinary gateway requests leave thinking to
+the backend. Native controls are filtered there.
 
-The new and legacy ACP effort fields are mutually exclusive. Invalid values
-(including null), conflicting fields, or a new field without a hosted capability
-return ACP `-32602 Invalid params` before workspace creation. Utility sessions
-and in-session summaries send `off` instead of inherited unified levels; native utilities retain
-the endpoint's existing disabled policy. Explicit main-request Fast is evaluated
-by the provider adapter; `thinking_enabled=False` always means the auxiliary/
-legacy disabled policy, without a session-effort override.
+The two ACP effort fields are mutually exclusive. Invalid values (including
+null), conflicting fields, or a unified choice on a native endpoint return
+ACP `-32602 Invalid params`. Utility and summary requests retain the disabled
+policy, including the minimum level on models that cannot disable thinking.
+Native main-request Fast is evaluated by the provider adapter.
 
 The business backend owns native model translation and must be deployed with
 its matching LiteLLM support. Capability availability gates adoption; local tests
@@ -74,11 +131,10 @@ do not establish deployment or live-provider acceptance.
 
 ## Native host selection
 
-ACP `session/new` and `session/load` accept optional `_meta.reasoning_effort`:
+The optional ACP field `_meta.reasoningEffort` accepts
 `fast`, `low`, `medium`, `high`, `xhigh`, or `max`. Invalid values fail validation.
-When present, this field takes precedence over `deep_think`; omission keeps the
-legacy boolean behavior. It is independent of the three-level `execution_profile`.
-Hosts must recreate/load the ACP session to change effort between turns.
+At session binding, this field takes precedence over `deepThink`. Omission keeps
+the legacy boolean behavior. It is independent of `executionProfile`.
 
 The session owns an isolated provider view. Model rebinding and child model
 clones preserve the choice without modifying process defaults. Calls that

@@ -78,10 +78,11 @@ _FIELDS = {
     "request.connectorContinuation": "request_id tool_call_id connector_id skip_connector_id skip_connector_ids",
     "request.memory": "tenant_id user_id",
     "response": (
-        "history_revision_id expert_package_download raccoon_thinking connector_discovery session_replay "
+        "history_revision_id expert_package_download raccoon_thinking prompt_thinking connector_discovery session_replay "
         "history_import history_import_control desktop_memory expert_context self_evolve"
     ),
     "response.raccoonThinking": "protocol_version",
+    "response.promptThinking": "protocol_version",
     "response.historyImportControl": "protocol_version",
     "response.historyImport": "protocol_version",
     "response.sessionReplay": "protocol_version",
