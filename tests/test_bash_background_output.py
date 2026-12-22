@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import box_agent.tools.bash_tool as bash
+from box_agent.run_control import RunControl
+from box_agent.tools.base import bind_tool_cancellation
 from box_agent.tools.jobs import (
     MAX_JOB_OUTPUT_CHARS,
     BackgroundJob,
@@ -282,6 +284,53 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
     assert not later.success
     assert later.raw_output["job"]["exitCode"] == 7
     assert "exit_code: 7" in later.error and "partial" not in later.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["pipe", "drain_timeout", "finalize"])
+async def test_promoted_file_reservation_cleanup_on_monitor_failure(registry, tmp_path, monkeypatch, failure):
+    tool = bash.BashTool(workspace_dir=str(tmp_path), job_registry=registry)
+    release = asyncio.Event()
+
+    async def read(size):
+        await release.wait()
+        if failure == "pipe":
+            raise OSError("broken pipe")
+        return b""
+
+    process = SimpleNamespace(
+        pid=None, stdout=SimpleNamespace(read=read), stderr=None, returncode=None, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(tool, "_create_subprocess", AsyncMock(return_value=process))
+    control = RunControl()
+    with bind_tool_cancellation(lambda: False, control):
+        result = await tool.execute("true", timeout=1, temporary_files=["reserved.txt"])
+    assert result.raw_output["code"] == "BACKGROUND_JOB_PROMOTED"
+    job = registry.get(result.bash_id)
+    reserved = tmp_path / "reserved.txt"
+    assert reserved.exists()
+    if failure == "drain_timeout":
+        async def stop(proc):
+            proc.returncode = -15
+
+        monkeypatch.setattr(bash.BashTool, "_kill_process_tree", stop)
+        await asyncio.wait_for(registry.kill(job.job_id), 5)
+        assert "Timed out draining" in job.output_error
+    else:
+        if failure == "finalize":
+            process.returncode = 0
+            monkeypatch.setattr(tool.owned_file_cleanup, "finish", Mock(side_effect=OSError("bookkeeping")))
+        release.set()
+        await asyncio.wait_for(job.task, 2)
+        assert job.status == "failed"
+        if failure == "pipe":
+            assert "broken pipe" in job.output_error
+            assert reserved.exists() and control.has_pending_cleanup
+            process.returncode = 1
+            assert await control.wait_cleanup(2)
+        else:
+            assert "bookkeeping" in job.output_error and "read background output" not in job.output_error
+    assert not reserved.exists()
 
 
 @pytest.mark.asyncio

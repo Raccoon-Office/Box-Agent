@@ -642,12 +642,24 @@ def start_process_monitor(
     job: BackgroundJob,
     *,
     existing_readers: tuple[asyncio.Task[Any], ...] = (),
-    on_exit: Callable[[int], Awaitable[None]] | None = None,
+    on_exit: Callable[[int | None], Awaitable[None]] | None = None,
 ) -> asyncio.Task[Any]:
     """Start draining a process-backed job's pipes and settling it on exit."""
     process = job.process
 
+    async def finalize(returncode: int | None) -> None:
+        assert on_exit is not None
+        try:
+            # A failed pipe does not imply the writer has stopped using its files.
+            while returncode is None and is_process_group_alive(process):
+                await asyncio.sleep(_FOREGROUND_RESOURCE_POLL_SECONDS)
+            await on_exit(returncode)
+        except Exception as exc:
+            job.output_error = job.output_error or f"Failed to finalize background writes: {exc}"
+            log.warning("bash/background_finalize_failed job_id=%s error=%s", job.job_id, exc)
+
     async def monitor() -> None:
+        returncode = None
         try:
             if existing_readers:
                 await asyncio.gather(*existing_readers)
@@ -661,39 +673,32 @@ def start_process_monitor(
                     await asyncio.gather(*(_drain_pipe_to_job(pipe, job) for pipe in pipes))
             job.finish_output()
             returncode = await process.wait()
-            if on_exit is not None:
-                await on_exit(returncode)
-            if job.is_active:
-                if job.cancel_cause:
-                    status, cause = "cancelled", job.cancel_cause
-                else:
-                    status, cause = ("completed" if returncode == 0 else "failed"), "producer"
-                registry.settle(
-                    job.job_id,
-                    status=status,
-                    cause=cause,
-                    exit_code=returncode,
-                    output_error=job.output_error,
-                )
-            elif job.exit_code is None and returncode is not None:
-                job.exit_code = returncode
-            if win_job := getattr(process, "_box_agent_windows_job", None):
-                if not win_job.active_processes():
-                    win_job.close()
         except Exception as exc:
             job.output_error = f"Failed to read background output: {exc}"
-            job.finish_output()
-            if job.is_active:
-                registry.settle(
-                    job.job_id,
-                    status="failed",
-                    cause="producer",
-                    exit_code=getattr(process, "returncode", None),
-                    output_error=job.output_error,
-                )
             log.warning("bash/background_read_failed job_id=%s error=%s", job.job_id, exc)
         finally:
             job.finish_output()
+            if on_exit is not None:
+                if returncode is None and is_process_group_alive(process):
+                    start_cleanup(finalize(None), name="bash-finalize-writes", owner=("bash-writes", id(job)))
+                else:
+                    await finalize(returncode)
+
+        if returncode is None:
+            returncode = getattr(process, "returncode", None)
+        if job.is_active:
+            status = "completed" if returncode == 0 and not job.output_error else "failed"
+            registry.settle(
+                job.job_id,
+                status="cancelled" if job.cancel_cause else status,
+                cause=job.cancel_cause or "producer",
+                exit_code=returncode,
+                output_error=job.output_error,
+            )
+        elif job.exit_code is None:
+            job.exit_code = returncode
+        if (win_job := getattr(process, "_box_agent_windows_job", None)) and not is_process_group_alive(process):
+            win_job.close()
 
     task = asyncio.create_task(monitor(), name=f"bash-monitor-{job.job_id}")
     registry.track_monitor(job, task)
@@ -712,7 +717,7 @@ def attach_process_job(
     origin_call_id: str = "",
     origin_tool_name: str = "bash",
     existing_readers: tuple[asyncio.Task[Any], ...] = (),
-    on_exit: Callable[[int], Awaitable[None]] | None = None,
+    on_exit: Callable[[int | None], Awaitable[None]] | None = None,
     on_registered: Callable[[BackgroundJob], None] | None = None,
     start_monitor: bool = True,
     enforce_limit: bool = False,
@@ -1839,7 +1844,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 invocation_context.parent_tool_call_id if invocation_context is not None else ""
             )
 
-            async def finish_writes(exit_code: int) -> None:
+            async def finish_writes(exit_code: int | None) -> None:
                 nonlocal reservations
                 try:
                     if exit_code == 0:

@@ -1064,7 +1064,7 @@ async def _run_agent_loop_impl(
 
     from ..tools.jobs import BackgroundJobRegistry
 
-    job_registry = BackgroundJobRegistry.for_run(_services.job_registry, tools, nested=call_kind == "subagent_step")
+    job_registry = BackgroundJobRegistry.for_run(tools, nested=call_kind == "subagent_step")
     if job_registry is not None and inject_queue is None:
         inject_queue = InjectionManager()
     if job_registry is not None and call_kind != "subagent_step":

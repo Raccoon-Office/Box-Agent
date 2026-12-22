@@ -28,7 +28,7 @@ from box_agent.run_control import RunControl
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog, run_session_write
 from box_agent.tools import bash_tool
-from box_agent.tools.base import Tool, ToolResult, tool_cancellation_requested
+from box_agent.tools.base import CancelScope, Tool, ToolInterruptionReceipt, ToolResult, tool_cancellation_requested
 from box_agent.tools.bash_tool import (
     BASH_LIFETIME_RUNTIME,
     BASH_LIFETIME_TURN,
@@ -181,6 +181,14 @@ def test_legacy_bash_output_and_bash_kill_are_removed():
     assert not hasattr(bash_tool, "BashKillTool")
     assert "run_in_background" in SubAgentTool.parameters.fget(object.__new__(SubAgentTool))["properties"]
     assert "run_in_background" in JupyterSandboxTool.parameters.fget(object.__new__(JupyterSandboxTool))["properties"]
+
+
+def test_registry_from_tool_catalog_reuses_session_and_isolates_children():
+    registry = BackgroundJobRegistry()
+    tools = {"job_output": JobOutputTool(), "job_list": JobListTool(job_registry=registry)}
+    assert BackgroundJobRegistry.for_run(tools, nested=False) is registry
+    child = BackgroundJobRegistry.for_run(tools, nested=True)
+    assert child is not None and child is not registry and child is not default_job_registry()
 
 
 @pytest.mark.asyncio
@@ -1446,6 +1454,25 @@ async def test_background_invocation_enforces_shared_gate_and_continues(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["turn_cancel", "session_end", "shutdown", "model_kill"])
+async def test_cancelled_handoff_does_not_pin_interruption_receipt(cause):
+    registry = BackgroundJobRegistry(max_retained_completed=1)
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    receipt = ToolInterruptionReceipt(ToolResult(success=False, content="x" * 2049))
+    job = registry.adopt_task_job(
+        kind="test", label="handoff", task=asyncio.create_task(asyncio.Event().wait()),
+        cancel_scope=CancelScope(lambda: False), receipt=receipt,
+    )
+    await registry.kill(job.job_id, cause=cause, preserve_output=cause != "model_kill")
+    assert job.status == "cancelled" and job.final_result is receipt.result
+    assert queue.empty() and job.unread_bytes == 0
+    registry.unbind_run()
+    registry.bind_run()
+    registry.register_job(kind="test", label="next turn")
+
+
+@pytest.mark.asyncio
 async def test_late_cancel_retains_ownership_and_result(monkeypatch):
     from box_agent.tools.jobs import registry as jobs
 
@@ -1461,7 +1488,7 @@ async def test_late_cancel_retains_ownership_and_result(monkeypatch):
             await release.wait()
         except asyncio.CancelledError:
             await release.wait()
-        return ToolResult(success=True, content="write completed")
+        return ToolResult(success=True, content="write completed" * 200)
 
     job = registry.start_coroutine_job(kind="test", label="slow cleanup", coro_factory=worker)
     await asyncio.wait_for(started.wait(), 1)
@@ -1470,12 +1497,14 @@ async def test_late_cancel_retains_ownership_and_result(monkeypatch):
             response = await JobKillTool(job_registry=registry).execute(job.job_id)
             assert "pending" in response.content and job.status == "stopping"
             assert control.has_pending_cleanup and not registry.has_capacity()
+        await registry.cancel_current_turn_jobs()
     finally:
         release.set()
         await asyncio.wait_for(job.task, 1)
     assert await control.wait_cleanup(1)
     assert registry.has_capacity() and job.status == "completed"
-    assert job.final_result.content == "write completed"
+    assert job.unread_bytes > 0
+    assert (await registry.read_output(job.job_id)).output == "write completed" * 200
 
 
 @pytest.mark.asyncio

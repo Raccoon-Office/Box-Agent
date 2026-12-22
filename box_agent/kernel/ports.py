@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from ..schema import ToolCall
     from ..tools.engine.call_contracts import ToolExecutionOptions, ToolRunContext, ToolStepControl, ToolStepSummary
     from ..tools.engine.contracts import PreparedTools
-    from ..tools.jobs import BackgroundJobRegistry
 
 from .context_types import CompactionInput, CompactionOutcome
 
@@ -455,7 +454,6 @@ class KernelServices:
     skill_engine: SkillEnginePort | None = None
     context_engine: ContextEnginePort | None = None
     compact_engine: CompactEnginePort | None = None
-    job_registry: BackgroundJobRegistry | None = None
 
 
 __all__ = [
