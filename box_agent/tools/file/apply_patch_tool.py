@@ -50,12 +50,12 @@ class _Update:
     source_version: tuple[int, int, str] | None
 
 
-def _check_path(path: Path) -> os.stat_result:
+def _check_path(path: Path, source_version: tuple[int, int, str] | None = None) -> os.stat_result:
     if path.resolve() != path:
         raise PatchError("UNSAFE_PATH", "Use a direct path without symlinks.", str(path))
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise PatchError("UNSAFE_PATH", "Expected a regular file without hard links.", str(path))
+    if not stat.S_ISREG(info.st_mode) or (info.st_nlink != 1 and source_version is None):
+        raise PatchError("UNSAFE_PATH", "Expected a regular workspace file or a read attachment.", str(path))
     return info
 
 
@@ -68,7 +68,7 @@ def _prepare(
     seen_files: set[tuple[int, int]],
 ) -> _Update:
     check_tool_cancellation()
-    info = _check_path(path)
+    info = _check_path(path, source_version)
     if str(_edit_destination(path)) != str(path):
         raise _stale(path)  # A case-only rename while waiting changed the lock key.
     # Only compare identities under the batch locks. A replacement can recycle an inode while we wait.
@@ -122,13 +122,13 @@ def _draft(target: Path, data: bytes) -> Iterator[Path]:
 def _commit(update: _Update, committed: list[_Update]) -> None:
     target = update.path
     check_tool_cancellation()
-    if _file_stamp(_check_path(target)) != update.stamp:
+    if _file_stamp(_check_path(target, update.source_version)) != update.stamp:
         raise _stale(target)
     backup_file(target)
     with _draft(target, update.updated) as draft:
         if error := check_pinned_version(target, update.source_version):
             raise PatchError("ATTACHMENT_EXTERNAL_CHANGED", error, str(target))
-        if file_hash(target) != update.before or _file_stamp(_check_path(target)) != update.stamp:
+        if file_hash(target) != update.before or _file_stamp(_check_path(target, update.source_version)) != update.stamp:
             raise _stale(target)
         check_tool_cancellation()
         replace_preserving_access(draft, target)
@@ -272,6 +272,9 @@ class ApplyPatchTool(Tool):
             targets[path] = hunks
         return targets
 
+    def _check_candidate(self, path: Path) -> None:
+        _check_path(path, attachment_baseline(self, path))
+
     def _denied(self, path: Path, context: ToolInvocationContext | None) -> ToolResult | None:
         if isinstance(context, FileWriteInvocationContext) and context.validate_write_target:
             if error := context.validate_write_target(path):
@@ -315,7 +318,7 @@ class ApplyPatchTool(Tool):
                 current = str(path)
                 if denied := await run_session_io(self._denied, path, context):
                     return denied
-                await run_session_io(_check_path, path)
+                await run_session_io(self._check_candidate, path)
                 target = await run_session_io(_edit_destination, path)
                 if not target.is_relative_to(self.workspace_dir):
                     raise PatchError("UNSAFE_PATH", "Expected a direct workspace path.", current)
@@ -327,7 +330,7 @@ class ApplyPatchTool(Tool):
                 # Every direct path has one lock key. Use the same order across calls.
                 for path in sorted(targets, key=str):
                     current = str(path)
-                    await run_session_io(_check_path, path)
+                    await run_session_io(self._check_candidate, path)
                     try:
                         await asyncio.wait_for(locks.enter_async_context(destination_lock(path)), timeout=30)
                     except asyncio.TimeoutError as exc:

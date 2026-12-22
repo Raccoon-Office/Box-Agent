@@ -1064,6 +1064,7 @@ class Agent:
         from .input_resources import verify_input_versions
         verify_input_versions(record["context"].get("files", []), self.workspace_dir,
                               getattr(self, "_input_permission_engine", None),
+                              attachment_grants=getattr(self, "_input_attachment_grants", None),
                               allow_full_access=getattr(self, "_input_allow_full_access", False))
         paths = resource_image_paths(record)
         if not paths or "image_result" in record:
@@ -1577,6 +1578,8 @@ class Agent:
                                                 memory_owner=self,
                                                 input_permission_engine=getattr(
                                                     self, "_input_permission_engine", None),
+                                                input_attachment_grants=getattr(
+                                                    self, "_input_attachment_grants", None),
                                                 input_allow_full_access=getattr(
                                                     self, "_input_allow_full_access", False)),
             current_turn_text=effective_options.current_turn_text,

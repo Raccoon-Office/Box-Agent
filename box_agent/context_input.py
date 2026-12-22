@@ -122,6 +122,7 @@ class DefaultContextEngine:
         memory_owner: Any = None,
         input_permission_engine: Any = None,
         input_allow_full_access: bool = False,
+        input_attachment_grants: Any = None,
     ) -> None:
         self._system_prompt_projector = system_prompt_projector
         self.image_context = image_context
@@ -134,6 +135,7 @@ class DefaultContextEngine:
         self._memory_owner = memory_owner
         self._input_permission_engine = input_permission_engine
         self._input_allow_full_access = input_allow_full_access
+        self._input_attachment_grants = input_attachment_grants
         self._memory_history = None
         self._system_without_memory: Message | None = None
         self._local_memory_refresh = None
@@ -694,6 +696,7 @@ class DefaultContextEngine:
                 return [path for record in pending for path in verify_input_versions(
                     record["context"].get("files", []), record["workspace"],
                     self._input_permission_engine, allow_full_access=self._input_allow_full_access,
+                    attachment_grants=self._input_attachment_grants,
                 )]
 
             try:

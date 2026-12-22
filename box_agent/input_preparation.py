@@ -18,7 +18,7 @@ from .input_resources import normalize_file_inputs
 
 def prepare_user_input(
     value: str | UserInput, workspace_dir: str | Path, permission_engine=None,
-    *, local_reply: str | None = None, allow_full_access: bool = False,
+    *, local_reply: str | None = None, allow_full_access: bool = False, attachment_grants=None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     value = UserInput.text(value) if isinstance(value, str) else value
     if not isinstance(value, UserInput):
@@ -32,7 +32,7 @@ def prepare_user_input(
         record["policy"]["local_reply"] = local_reply
         return record, images
     files = normalize_file_inputs(list(value.blocks), workspace_dir, permission_engine,
-                                 allow_full_access=allow_full_access)
+                                 allow_full_access=allow_full_access, attachment_grants=attachment_grants)
     if sum(block["type"] == "image" for block in value.blocks) + sum(
         item.get("mimeType", "").startswith("image/") for item in files
     ) > MAX_INPUT_IMAGES:

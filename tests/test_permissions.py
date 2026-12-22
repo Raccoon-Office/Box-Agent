@@ -2019,7 +2019,8 @@ class TestAttachmentFileGrants:
         file.unlink()
         file.hardlink_to(other)
         store.replace_attachment_files([str(file)])
-        assert not store.has_attachment_file_grant(file)
+        assert store.has_attachment_file_grant(file)
+        assert not store.has_attachment_file_grant(other)
 
 
     def test_attachment_admission_does_not_do_disk_io_and_invalid_snapshot_keeps_existing_grants(self, tmp_path, monkeypatch):

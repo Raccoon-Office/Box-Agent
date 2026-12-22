@@ -8,6 +8,23 @@ from box_agent.tools.attachment_versions import AttachmentVersions
 from box_agent.tools.jupyter_tool import _kernel_write_guard_setup_code
 
 
+def test_kernel_selected_original_with_multiple_names_allows_normal_in_place_write(tmp_path):
+    target, alias = tmp_path / "original.txt", tmp_path / "alias.txt"
+    target.write_text("before")
+    alias.hardlink_to(target)
+    versions = AttachmentVersions()
+    versions.replace([str(target)])
+    code = _kernel_write_guard_setup_code(tmp_path, attachment_versions=versions) + f"""
+from pathlib import Path
+source = Path({str(target)!r})
+assert source.read_text() == 'before'
+source.write_text('after')
+"""
+    result = subprocess.run([sys.executable, '-c', code], text=True, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == alias.read_text() == "after"
+
+
 def test_kernel_only_returns_changes_for_current_grants_and_unchanged_baselines(tmp_path):
     from box_agent.tools.kernel_attachment_guard import accept_kernel_versions
 

@@ -22,13 +22,13 @@ def _box_attachment_key(path):
 
 def _box_attachment_version(path):
     info = _box_guard_os.lstat(path)
-    if not _box_attachment_stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not _box_attachment_stat.S_ISREG(info.st_mode):
         raise OSError('original is not a regular file')
     flags = _box_guard_os.O_RDONLY | getattr(_box_guard_os, 'O_NONBLOCK', 0) | getattr(_box_guard_os, 'O_NOFOLLOW', 0)
     with _box_guard_os.fdopen(_box_guard_os.open(path, flags), 'rb') as stream:
         before = _box_guard_os.fstat(stream.fileno())
         remaining = 100 * 1024 * 1024 + 1
-        if not _box_attachment_stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size >= remaining:
+        if not _box_attachment_stat.S_ISREG(before.st_mode) or before.st_size >= remaining:
             raise OSError('unsupported original')
         digest = _box_attachment_hashlib.sha256()
         while remaining:
