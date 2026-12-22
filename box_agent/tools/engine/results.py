@@ -352,6 +352,7 @@ def process_tool_result(
             pass  # Memory observation must not change the executed tool's outcome.
     _record_context_resource_history(
         tool_call_id=pipeline_input.tool_call_id,
+        arguments=pipeline_input.arguments,
         decision=resource_decision,
         result=result,
         visible_content=visible_content,

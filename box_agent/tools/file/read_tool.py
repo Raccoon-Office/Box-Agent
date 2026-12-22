@@ -216,14 +216,6 @@ def _similar_file_suggestions(file_path: Path, limit: int = 5) -> list[str]:
     return [str(candidate) for candidate in ranked[:limit] if score(candidate)[0] > 0]
 
 
-def source_header(path: str) -> str:
-    """First line of a read result. Callers that already label the file may strip it.
-
-    No brackets: "[name.ext]" is an artifact reference and would trigger a workspace scan.
-    """
-    return f"File: {path}"
-
-
 class ReadTool(Tool):
     """Read file content."""
 
@@ -546,9 +538,6 @@ class ReadTool(Tool):
             numbered_lines.insert(
                 0, "[Raw email source: use read_email to decode headers, body and attachments for analysis.]",
             )
-        # Name the source inside the result. Weak models misattribute parallel reads
-        # whose bodies are only numbered lines, and summaries then carry the error.
-        numbered_lines.insert(0, source_header(path))
         content = "\n".join(numbered_lines)
         has_more = start + selected_line_count < total_lines
         if has_more:

@@ -25,6 +25,10 @@ current tool result. A directory or a nested file's basename is insufficient.
 Parallel results are attributed to their own tool call, never to the first call
 in the batch. Files only changed by another task are not emitted or registered.
 
+For `read_file`, the model sees a `File: <requested path>` label above each
+numbered page or byte fragment. This label stays out of the host result and
+artifact detection. Bracketed references in the file body still work as before.
+
 Structured artifact outputs and bracketed file references remain available
 without snapshots. Scripts that do not return output paths must explicitly
 publish their deliverables with `publish_artifact`; silent workspace writes do

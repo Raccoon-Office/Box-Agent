@@ -42,7 +42,7 @@ from ..skill_dependencies import SkillDependencyError
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
 from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult, current_tool_run_control
 from .background_delegation import JOB_FIELDS, current_jobs, unavailable
-from .file.read_tool import MAX_READ_LINES, ReadTool, source_header
+from .file.read_tool import MAX_READ_LINES, ReadTool
 from .file_change_receipts import FileWriteInvocationContext
 from .schema_validation import ToolArgumentIssue
 from .jupyter_tool import JupyterSandboxTool, SandboxStatusTool
@@ -230,8 +230,7 @@ async def _read_all_pages(read: Callable[[dict[str, Any]], Awaitable[ToolResult]
         if version not in (None, current):
             return ToolResult(success=False, error="The file changed while it was being read; retry.")
         version = current
-        # The UNTRUSTED_FILE block already names the file.
-        content = result.content.removeprefix(source_header(path) + "\n")
+        content = result.content
         if raw["has_more"]:
             content = content[:content.rindex("\n\n[Hint: showing lines ")]
         if pages and content.startswith("["):
