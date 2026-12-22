@@ -417,8 +417,17 @@ def _apply_integration_overlay(relative: str, data: bytes) -> bytes:
         return _replace_once(data.decode("utf-8"),
             '出口（standard / dazzle / creative）', '出口（standard / dazzle）').encode("utf-8")
     if relative == "skills/sn-ppt-tools/references/capability-policy.md":
-        return _replace_once(data.decode("utf-8"),
-            '- Creative 的原生与内置图片生成都不可用：只停止 Creative 出口，保留\n  `task_pack.json`、`info_pack.json`、`outline.md`、visual plan 和现有页面；状态写\n  `partial`，不得自动切换出口。\n', '').encode("utf-8")
+        text = _replace_once(data.decode("utf-8"),
+            '- Creative 的原生与内置图片生成都不可用：只停止 Creative 出口，保留\n  `task_pack.json`、`info_pack.json`、`outline.md`、visual plan 和现有页面；状态写\n  `partial`，不得自动切换出口。\n', '')
+        text = _replace_once(text, "2. **Bundled**：原生工具不存在，",
+            "   Box-Agent 会把部分原生工具按需提供：首轮工具列表里没有 `generate_image`\n"
+            "   不代表原生工具不存在。当前有 `tool_search` 和 `call_tool` 时，先用\n"
+            "   `{\"tool_names\":[\"generate_image\"]}` 查找；返回 `activated` 就把其\n"
+            "   `tool_ref` 交给 `call_tool` 调用，仍属 Native。\n"
+            "2. **Bundled**：原生工具不存在（查找返回 `missing`，或没有直接定义也没有查找入口），")
+        text = _replace_once(text, "“原生可用”指当前 runtime 确实暴露了对应工具并能完成配置检查或实际调用，",
+            "“原生可用”指当前 runtime 直接暴露或经查找激活了对应工具，并能完成配置检查或实际调用，")
+        return text.encode("utf-8")
     if relative == "skills/sn-ppt-doctor/ppt_doctor/check_environment.py":
         text = data.decode("utf-8")
         text = _replace_once(text, '        "python_pptx": module_available("pptx"),\n', '')
