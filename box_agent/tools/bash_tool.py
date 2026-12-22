@@ -40,8 +40,16 @@ from .jobs import (
     BackgroundJob,
     BackgroundJobLimitError,
     BackgroundJobRegistry,
-    JobOutputBuffer,
+    JOB_LIFETIME_RUNTIME,
+    JOB_LIFETIME_TURN,
+    MAX_JOB_OUTPUT_CHARS,
     default_job_registry,
+    format_promoted_notice,
+    truncate_middle_output,
+)
+from .jobs.registry import (
+    _READ_CHUNK_BYTES as _BACKGROUND_READ_CHUNK_BYTES,
+    _SPOOL_MEMORY_BYTES as _BACKGROUND_MEMORY_BYTES,
 )
 from .process_cleanup import await_cleanup, start_cleanup
 from .bash_windows_job import create_owned_windows_subprocess
@@ -83,47 +91,26 @@ log = logging.getLogger(__name__)
 # searches returned 3.7M chars combined and the next LLM request exceeded its
 # context limit. The marker itself is intentionally additional to this payload
 # budget. This mirrors Hermes terminal's 50K, 40%-head/60%-tail policy.
-MAX_BASH_OUTPUT_CHARS = 50_000
+MAX_BASH_OUTPUT_CHARS = MAX_JOB_OUTPUT_CHARS
 _BASH_FAILURE_PREVIEW_CHARS = 8_000
-_BACKGROUND_READ_CHUNK_BYTES = 64 * 1024
-_BACKGROUND_MEMORY_BYTES = 256 * 1024
-_MAX_BACKGROUND_WAIT_SECONDS = 300
-_BACKGROUND_EXIT_CHECK_SECONDS = 0.05
-_MAX_RETAINED_COMPLETED_SHELLS = 128
 _DEFAULT_TOOLS_CONFIG = ToolsConfig()
-BASH_LIFETIME_TURN = "turn"
-BASH_LIFETIME_RUNTIME = "runtime"
+BASH_LIFETIME_TURN = JOB_LIFETIME_TURN
+BASH_LIFETIME_RUNTIME = JOB_LIFETIME_RUNTIME
 _BASH_LIFETIMES = frozenset({BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME})
 _FOREGROUND_PROCESS_TREE_MEMORY_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
 _FOREGROUND_RESOURCE_POLL_SECONDS = 0.5
 _PROCESS_CLEANUP_TIMEOUT = 5.0
 
+_BASH_TRUNCATION_TIP = (
+    "Tip: use narrower search patterns, `rg -m N`, or restrict the "
+    "search path; cap displayed lines with `head -N` on POSIX or "
+    "`Select-Object -First N` on PowerShell."
+)
+
 
 def _truncate_bash_output(text: str, label: str, limit: int = MAX_BASH_OUTPUT_CHARS) -> tuple[str, int]:
-    """Truncate bash output to ``limit`` payload chars using head 40% + tail 60%.
-
-    Returns ``(truncated_text, dropped_chars)``. Empty / short-enough text is
-    returned unchanged with ``dropped_chars == 0``.
-
-    The middle marker embeds an actionable hint (use narrower patterns,
-    ``head -N``, ``rg -m N``, ...) so the model sees the guidance in the
-    same visual position where it would otherwise conclude "no more matches
-    beyond here" mid-scroll.
-    """
-    if not text or len(text) <= limit:
-        return text, 0
-    head_n = limit * 2 // 5
-    tail_n = limit - head_n
-    dropped = len(text) - limit
-    head, tail = text[:head_n], text[-tail_n:]
-    marker = (
-        f"\n\n...[{label} truncated: dropped {dropped:,} chars "
-        f"(showing first {head_n:,} + last {tail_n:,} of {len(text):,}). "
-        f"Tip: use narrower search patterns, `rg -m N`, or restrict the "
-        f"search path; cap displayed lines with `head -N` on POSIX or "
-        f"`Select-Object -First N` on PowerShell.]...\n\n"
-    )
-    return head + marker + tail, dropped
+    """Truncate bash output to ``limit`` payload chars using head 40% + tail 60%."""
+    return truncate_middle_output(text, label, limit=limit, tip=_BASH_TRUNCATION_TIP)
 
 
 def _truncate_bash_streams(
@@ -601,411 +588,218 @@ def _bash_failure(
     )
 
 
-def _BackgroundOutputBuffer() -> JobOutputBuffer:
-    """Create a JobOutputBuffer honoring bash_tool._BACKGROUND_MEMORY_BYTES."""
-    return JobOutputBuffer(max_memory_bytes=_BACKGROUND_MEMORY_BYTES)
-
-
-class BackgroundShell:
-    """Process state and consumable output owned by BackgroundShellManager."""
-
-    def __init__(
-        self,
-        bash_id: str,
-        command: str,
-        process: "asyncio.subprocess.Process",
-        start_time: float,
-        owner_id: str | None = None,
-        lifetime: str = BASH_LIFETIME_TURN,
-        *,
-        job: BackgroundJob | None = None,
-        registry: BackgroundJobRegistry | None = None,
-    ):
-        self.bash_id = bash_id
-        self.command = command
-        self.process = process
-        self.start_time = start_time
-        self.owner_id = owner_id
-        self.lifetime = lifetime
-        self._job = job
-        self._registry = registry
-        self._output = job.output if job is not None else _BackgroundOutputBuffer()
-        self._output_ready = job._output_ready if job is not None else asyncio.Event()
-        self._finished = job._finished if job is not None else asyncio.Event()
-        self._termination_task: asyncio.Task | None = None
-        self.output_error: str | None = None
-        self.completed_at: float | None = None
-        self.status = "running"
-        self.exit_code: int | None = None
-
-    def add_output(self, line: str):
-        """Add new output line."""
-        self.append_output((line + "\n").encode("utf-8"))
-
-    def append_output(self, data: bytes) -> None:
-        if self._job is not None:
-            self._job.append_output(data)
-            return
-        self._output.append(data)
-        if b"\n" in data:
-            self._output_ready.set()
-
-    def finish_output(self) -> None:
-        self._output.finish()
-        self._output_ready.set()
-
-    def get_new_output(self, filter_pattern: str | None = None) -> list[str]:
-        """Get new output since last check, optionally filtered by regex."""
-        new_lines = self._output.take_lines()
-        if self.status == "running":
-            self._output_ready.clear()
-
-        if filter_pattern:
-            try:
-                pattern = re.compile(filter_pattern)
-                new_lines = [line for line in new_lines if pattern.search(line)]
-            except re.error:
-                # Invalid regex, return all lines
-                pass
-
-        return new_lines
-
-    def update_status(self, is_alive: bool, exit_code: int | None = None):
-        """Update process status."""
-        if not is_alive:
-            # The reader can reap a killed child before process-tree cleanup returns.
-            if self.output_error:
-                self.status = "error"
-            elif self._termination_task is not None and not self._termination_task.done():
-                self.status = "terminated"
-            elif self.status != "terminated":
-                self.status = "completed" if exit_code == 0 else "failed"
-            self.exit_code = exit_code
-            self.completed_at = time.monotonic()
-            if self._job is not None and self._registry is not None:
-                if self._job.is_active:
-                    cause = "model_kill" if self.status == "terminated" else "producer"
-                    job_status = (
-                        "cancelled"
-                        if self.status == "terminated"
-                        else ("completed" if self.status == "completed" else "failed")
-                    )
-                    self._registry.settle(
-                        self._job.job_id,
-                        status=job_status,
-                        cause=cause,
-                        exit_code=exit_code,
-                        output_error=self.output_error,
-                    )
-                else:
-                    if self.output_error and not self._job.output_error:
-                        self._job.output_error = self.output_error
-                    if self._job.exit_code is None and exit_code is not None:
-                        self._job.exit_code = exit_code
-            self._finished.set()
-            self._output_ready.set()
-        else:
-            self.status = "running"
-
-    async def terminate(self):
-        """Terminate the background process and its whole subtree.
-
-        Delegates to ``BashTool._kill_process_tree`` — same tree-kill logic
-        used by the foreground timeout path. Without this, a Windows
-        background command whose wrapper spawned children (e.g. a Python
-        server that forked workers) would leave orphans holding the merged
-        stdout pipe alive after ``bash_kill``; on Unix ``terminate()`` alone
-        (SIGTERM to the wrapper) misses grandchildren the same way.
-        """
-        # Always target the process group. The shell wrapper may already have
-        # exited while a backgrounded grandchild still owns the group and its
-        # stdout pipe; checking only ``returncode`` would miss that orphan.
-        await BashTool._kill_process_tree(self.process)
-        self.status = "terminated"
-        self.update_status(False, self.process.returncode)
-
-    def is_group_alive(self) -> bool:
-        """Return True if the process, its monitor, or its process group may still be alive."""
-        if self.bash_id in BackgroundShellManager._monitor_tasks:
-            return True
-        if self.process.returncode is None:
-            return True
-        if job := getattr(self.process, "_box_agent_windows_job", None):
-            try:
-                if job.active_processes():
-                    return True
-            except OSError:
-                return True  # Retain ownership when liveness is unknown.
-        if not sys.platform.startswith("win"):
-            # The wrapper may have exited while a child service still uses
-            # its process group, even when that child closed stdout.
-            try:
-                os.killpg(self.process.pid, 0)
-            except ProcessLookupError:
-                return False
-            except OSError:
-                return True  # Unknown ownership/liveness: retain the handle.
-            else:
-                return True
-        return False
-
-
-class BackgroundShellManager:
-    """Manager for all background shell processes."""
-
-    _shells: dict[str, BackgroundShell] = {}
-    _monitor_tasks: dict[str, asyncio.Task] = {}
-
-    @classmethod
-    def add(cls, shell: BackgroundShell) -> None:
-        """Add a background shell to management."""
-        cls._shells[shell.bash_id] = shell
-        cls._prune_completed()
-
-    @classmethod
-    def _prune_completed(cls) -> None:
-        """Keep a bounded history without discarding unread output or services."""
-        completed = sorted(
-            (shell for shell in cls._shells.values()
-             if shell.status in {"completed", "failed"}
-             and not shell._output.size
-             and shell.process.returncode is not None
-             and shell.bash_id not in cls._monitor_tasks),
-            key=lambda shell: shell.completed_at or shell.start_time,
-        )
-        excess = len(completed) - _MAX_RETAINED_COMPLETED_SHELLS
-        for shell in completed:
-            if excess <= 0:
-                break
-            if shell.is_group_alive():
-                continue
-            cls._remove(shell.bash_id)
-            excess -= 1
-
-    @classmethod
-    def get(
-        cls, bash_id: str, owner_id: str | None = None
-    ) -> BackgroundShell | None:
-        """Get a background shell by ID."""
-        shell = cls._shells.get(bash_id)
-        if shell is not None and owner_id is not None and shell.owner_id != owner_id:
-            return None
-        return shell
-
-    @classmethod
-    def get_available_ids(
-        cls,
-        owner_id: str | None = None,
-        *,
-        lifetime: str | None = None,
-    ) -> list[str]:
-        """Get all available bash IDs."""
-        return [
-            bash_id
-            for bash_id, shell in cls._shells.items()
-            if (owner_id is None or shell.owner_id == owner_id)
-            and (lifetime is None or shell.lifetime == lifetime)
-        ]
-
-    @classmethod
-    def _remove(cls, bash_id: str, *, preserve_output: bool = False) -> None:
-        """Remove a background shell from management (internal use only)."""
-        if bash_id in cls._shells:
-            shell = cls._shells.pop(bash_id)
-            if job := getattr(shell.process, "_box_agent_windows_job", None):
-                job.close()
-            if not preserve_output:
-                shell._output.close()
-
-    @classmethod
-    async def start_monitor(
-        cls,
-        bash_id: str,
-        *,
-        existing_readers: tuple[asyncio.Task[Any], ...] = (),
-    ) -> None:
-        """Start monitoring a background shell's output."""
-        shell = cls.get(bash_id)
-        if not shell:
-            return
-
-        async def _drain_pipe(stream: Any) -> None:
-            while chunk := await stream.read(_BACKGROUND_READ_CHUNK_BYTES):
-                shell.append_output(chunk)
-
-        async def monitor():
-            try:
-                process = shell.process
-                if existing_readers:
-                    await asyncio.gather(*existing_readers)
-                else:
-                    # Chunk reads handle arbitrarily long lines and drain buffered
-                    # bytes even if the process exited before this task ran.
-                    pipes = [pipe for pipe in (process.stdout, process.stderr) if pipe is not None]
-                    if len(pipes) == 1:
-                        await _drain_pipe(pipes[0])
-                    elif len(pipes) > 1:
-                        await asyncio.gather(*(_drain_pipe(pipe) for pipe in pipes))
-                shell.finish_output()
-                returncode = await process.wait()
-                shell.update_status(is_alive=False, exit_code=returncode)
-                if job := getattr(process, "_box_agent_windows_job", None):
-                    if not job.active_processes():
-                        job.close()
-            except Exception as e:
-                shell.output_error = f"Failed to read background output: {e}"
-                shell.update_status(False, shell.process.returncode)
-                log.warning("bash/background_read_failed bash_id=%s error=%s", bash_id, e)
-            finally:
-                shell.finish_output()
-                cls._monitor_tasks.pop(bash_id, None)
-                cls._prune_completed()
-
-        task = asyncio.create_task(monitor())
-        cls._monitor_tasks[bash_id] = task
-
-    @classmethod
-    async def _settle_monitor(cls, shell: BackgroundShell) -> None:
-        """Drain the killed process before releasing its temporary output file."""
-        task = cls._monitor_tasks.get(shell.bash_id)
-        if task is None:
-            return
+def is_process_group_alive(
+    process: Any,
+    monitor_task: asyncio.Task[Any] | None = None,
+) -> bool:
+    """Return True if the process, its monitor, or its process group may still be alive."""
+    if monitor_task is not None and not monitor_task.done():
+        return True
+    if getattr(process, "returncode", None) is None:
+        return True
+    if win_job := getattr(process, "_box_agent_windows_job", None):
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=2)
-        except asyncio.TimeoutError:
-            shell.output_error = "Timed out draining background output after termination"
+            if win_job.active_processes():
+                return True
+        except OSError:
+            return True  # Retain ownership when liveness is unknown.
+    if not sys.platform.startswith("win") and getattr(process, "pid", None) is not None:
+        # The wrapper may have exited while a child service still uses
+        # its process group, even when that child closed stdout.
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # Unknown ownership/liveness: retain the handle.
+        else:
+            return True
+    return False
+
+
+async def _drain_pipe_to_job(stream: Any, job: BackgroundJob) -> None:
+    while chunk := await stream.read(_BACKGROUND_READ_CHUNK_BYTES):
+        job.append_output(chunk)
+
+
+async def _settle_process_monitor(job: BackgroundJob) -> None:
+    """Drain the killed process monitor before releasing its temporary output file."""
+    task = job._task
+    if task is None:
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=2)
+    except asyncio.TimeoutError:
+        job.output_error = "Timed out draining background output after termination"
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if job._task is task:
+            job._task = None
+
+
+def start_process_monitor(
+    registry: BackgroundJobRegistry,
+    job: BackgroundJob,
+    *,
+    existing_readers: tuple[asyncio.Task[Any], ...] = (),
+) -> asyncio.Task[Any]:
+    """Start draining a process-backed job's pipes and settling it on exit."""
+    process = job.process
+
+    async def monitor() -> None:
+        try:
+            if existing_readers:
+                await asyncio.gather(*existing_readers)
+            else:
+                # Chunk reads handle arbitrarily long lines and drain buffered
+                # bytes even if the process exited before this task ran.
+                pipes = [pipe for pipe in (getattr(process, "stdout", None), getattr(process, "stderr", None)) if pipe is not None]
+                if len(pipes) == 1:
+                    await _drain_pipe_to_job(pipes[0], job)
+                elif len(pipes) > 1:
+                    await asyncio.gather(*(_drain_pipe_to_job(pipe, job) for pipe in pipes))
+            job.finish_output()
+            returncode = await process.wait()
+            if job.is_active:
+                if job._cancel_requested:
+                    status, cause = "cancelled", (job._cancel_cause or "model_kill")
+                else:
+                    status, cause = ("completed" if returncode == 0 else "failed"), "producer"
+                registry.settle(
+                    job.job_id,
+                    status=status,
+                    cause=cause,
+                    exit_code=returncode,
+                    output_error=job.output_error,
+                )
+            elif job.exit_code is None and returncode is not None:
+                job.exit_code = returncode
+            if win_job := getattr(process, "_box_agent_windows_job", None):
+                if not win_job.active_processes():
+                    win_job.close()
+        except Exception as exc:
+            job.output_error = f"Failed to read background output: {exc}"
+            job.finish_output()
+            if job.is_active:
+                registry.settle(
+                    job.job_id,
+                    status="failed",
+                    cause="producer",
+                    exit_code=getattr(process, "returncode", None),
+                    output_error=job.output_error,
+                )
+            log.warning("bash/background_read_failed job_id=%s error=%s", job.job_id, exc)
         finally:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            cls._monitor_tasks.pop(shell.bash_id, None)
+            job.finish_output()
+            if job._task is asyncio.current_task():
+                job._task = None
+            registry._prune_completed()
 
-    @classmethod
-    async def terminate(
-        cls, bash_id: str, owner_id: str | None = None, *, preserve_output: bool = False,
-    ) -> BackgroundShell:
-        """Terminate a background shell and clean up all resources.
+    task = asyncio.create_task(monitor(), name=f"bash-monitor-{job.job_id}")
+    job._task = task
+    registry._retain_task(task)
+    return task
 
-        Args:
-            bash_id: The unique identifier of the background shell
 
-        Returns:
-            The terminated BackgroundShell object
+def attach_process_job(
+    registry: BackgroundJobRegistry,
+    *,
+    process: Any,
+    command: str,
+    owner_id: str | None = None,
+    lifetime: str = BASH_LIFETIME_TURN,
+    entry: str = "explicit",
+    job_id: str | None = None,
+    origin_call_id: str = "",
+    origin_tool_name: str = "bash",
+    existing_readers: tuple[asyncio.Task[Any], ...] = (),
+    on_registered: Callable[[BackgroundJob], None] | None = None,
+    start_monitor: bool = True,
+    enforce_limit: bool = False,
+) -> BackgroundJob:
+    """Register a live subprocess directly on BackgroundJobRegistry."""
+    job_holder: list[BackgroundJob] = []
+    cleanup_state: dict[str, Any] = {"task": None, "control": None, "has_control": False}
 
-        Raises:
-            ValueError: If shell not found
-        """
-        shell = cls.get(bash_id, owner_id)
-        if not shell:
-            raise ValueError(f"Shell not found: {bash_id}")
+    async def _terminate_process(job: BackgroundJob) -> None:
+        # A stopped reader cannot drain a paused pipe. Close that pipe before
+        # process.wait(), which can otherwise wait for pipe EOF after exit.
+        reader = job._task
+        if reader is None or reader.done():
+            transport = getattr(process, "_transport", None)
+            pipe = transport.get_pipe_transport(1) if transport is not None else None
+            if pipe is not None:
+                pipe.close()
 
-        task = shell._termination_task
-        if not hasattr(shell, "_cleanup_control"):
-            shell._cleanup_control = current_tool_run_control()
+        await BashTool._kill_process_tree(process)
+        if job.exit_code is None and getattr(process, "returncode", None) is not None:
+            job.exit_code = process.returncode
+
+        try:
+            try:
+                await _settle_process_monitor(job)
+            finally:
+                # A failed/cancelled reader can leave a paused pipe open after
+                # the child exits. Explicitly release its asyncio transport.
+                transport = getattr(process, "_transport", None)
+                if transport is not None:
+                    transport.close()
+                    await asyncio.sleep(0)  # Run queued pipe-close callbacks.
+                if win_job := getattr(process, "_box_agent_windows_job", None):
+                    win_job.close()
+        except BaseException:
+            job.output.close()
+            raise
+
+    async def _cancel_process(_reason: str | None, preserve_output: bool) -> None:
+        job = job_holder[0]
+        if not cleanup_state["has_control"]:
+            cleanup_state["control"] = current_tool_run_control()
+            cleanup_state["has_control"] = True
+        task = cleanup_state["task"]
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
-            task = shell._termination_task = start_cleanup(
-                cls._terminate_shell(shell, preserve_output=preserve_output),
-                name="bash-background-cleanup", owner=("bash", id(shell)),
-                control=shell._cleanup_control,
+            task = cleanup_state["task"] = start_cleanup(
+                _terminate_process(job),
+                name="bash-background-cleanup",
+                owner=("bash", id(job)),
+                control=cleanup_state["control"],
             )
         try:
             await await_cleanup(task, timeout=_PROCESS_CLEANUP_TIMEOUT)
         except BaseException:
             if preserve_output:
-                # An interrupted bash_kill will never consume its final output.
-                def release_output(done: asyncio.Task) -> None:
+                # An interrupted job_kill will never consume its final output.
+                def release_output(done: asyncio.Task[Any]) -> None:
                     if not done.cancelled() and done.exception() is None:
-                        shell._output.close()
+                        job.output.close()
+
                 task.add_done_callback(release_output)
             raise
-        return shell
 
-    @classmethod
-    async def _terminate_shell(cls, shell: BackgroundShell, *, preserve_output: bool) -> None:
-        bash_id = shell.bash_id
-
-        # A stopped reader cannot drain a paused pipe. Close that pipe before
-        # process.wait(), which can otherwise wait for pipe EOF after exit.
-        reader = cls._monitor_tasks.get(bash_id)
-        if reader is None or reader.done():
-            transport = getattr(shell.process, "_transport", None)
-            pipe = transport.get_pipe_transport(1) if transport is not None else None
-            if pipe is not None:
-                pipe.close()
-
-        # Terminate the process
-        await shell.terminate()
-
-        # Settle the reader before closing its output file. bash_kill consumes
-        # the final bytes; lifecycle cleanup closes them without materializing.
-        try:
-            try:
-                await cls._settle_monitor(shell)
-            finally:
-                # A failed/cancelled reader can leave a paused pipe open after
-                # the child exits. Process has no public close API; explicitly
-                # release its asyncio transport rather than relying on GC.
-                # Normal readers have already drained the final output above.
-                transport = getattr(shell.process, "_transport", None)
-                if transport is not None:
-                    transport.close()
-                    await asyncio.sleep(0)  # Run queued pipe-close callbacks.
-        except BaseException:
-            cls._remove(bash_id)
-            raise
-        cls._remove(bash_id, preserve_output=preserve_output)
-
-    @classmethod
-    async def terminate_owner(
-        cls,
-        owner_id: str,
-        *,
-        lifetime: str | None = None,
-    ) -> list[str]:
-        """Terminate and forget every background process owned by one session."""
-        bash_ids = cls.get_available_ids(owner_id, lifetime=lifetime)
-        if not bash_ids:
-            return []
-
-        results = await asyncio.gather(
-            *(cls.terminate(bash_id, owner_id) for bash_id in bash_ids),
-            return_exceptions=True,
-        )
-        terminated: list[str] = []
-        for bash_id, result in zip(bash_ids, results):
-            if isinstance(result, BaseException):
-                log.warning(
-                    "bash/session_cleanup_failed owner_id=%s bash_id=%s error=%s",
-                    owner_id,
-                    bash_id,
-                    result,
-                )
-                continue
-            terminated.append(bash_id)
-        return terminated
-
-    @classmethod
-    async def terminate_all(cls) -> list[str]:
-        """Terminate every managed background process before runtime exit."""
-        bash_ids = cls.get_available_ids()
-        if not bash_ids:
-            return []
-
-        results = await asyncio.gather(
-            *(cls.terminate(bash_id) for bash_id in bash_ids),
-            return_exceptions=True,
-        )
-        terminated: list[str] = []
-        for bash_id, result in zip(bash_ids, results):
-            if isinstance(result, BaseException):
-                log.warning(
-                    "bash/runtime_cleanup_failed bash_id=%s error=%s",
-                    bash_id,
-                    result,
-                )
-                continue
-            terminated.append(bash_id)
-        return terminated
+    job = registry.register_job(
+        kind="bash",
+        label=command,
+        owner_id=owner_id,
+        lifetime=lifetime,  # type: ignore[arg-type]
+        entry=entry,  # type: ignore[arg-type]
+        job_id=job_id,
+        origin_call_id=origin_call_id,
+        origin_tool_name=origin_tool_name,
+        cancel_fn=_cancel_process,
+        poll_returncode_fn=lambda p=process: getattr(p, "returncode", None),
+        is_alive_fn=lambda: is_process_group_alive(process, job_holder[0]._task if job_holder else None),
+        process=process,
+        output_max_memory_bytes=_BACKGROUND_MEMORY_BYTES,
+        enforce_limit=enforce_limit,
+    )
+    job_holder.append(job)
+    if on_registered is not None:
+        on_registered(job)
+    if start_monitor:
+        start_process_monitor(registry, job, existing_readers=existing_readers)
+    return job
 
 
 class BashTool(Tool):
@@ -1100,7 +894,6 @@ class BashTool(Tool):
         self.process_owner_id = process_owner_id
         self.job_registry = job_registry or default_job_registry()
         self.promote_on_timeout = promote_on_timeout
-        self._started_background_shell = False
         self.bypass_dangerous_command_approval = bypass_dangerous_command_approval
         self._approved_safety_commands: set[str] = set()
         self._subprocess_env = None
@@ -1191,16 +984,11 @@ class BashTool(Tool):
         """Reclaim background processes created by this ACP session."""
         if self.process_owner_id is None:
             return []
-        cancelled_jobs = await self.job_registry.cancel_owner(
+        return await self.job_registry.cancel_owner(
             self.process_owner_id,
             lifetime=lifetime,
             cause="turn_cancel" if lifetime == BASH_LIFETIME_TURN else "session_end",
         )
-        terminated_shells = await BackgroundShellManager.terminate_owner(
-            self.process_owner_id,
-            lifetime=lifetime,
-        )
-        return list(dict.fromkeys([*cancelled_jobs, *terminated_shells]))
 
     def approve_permission_request(self, permission_request: dict[str, Any]) -> None:
         """Record a one-shot approval before core retries a safety-gated command."""
@@ -2066,59 +1854,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 invocation_context.parent_tool_call_id if invocation_context is not None else ""
             )
 
-            async def _attach_background_shell(
-                proc: asyncio.subprocess.Process,
-                *,
-                job_lifetime: str,
-                entry: str,
-                existing_readers: tuple[asyncio.Task[Any], ...] = (),
-                on_registered: Callable[[BackgroundJob], None] | None = None,
-            ) -> BackgroundJob:
-                shell_holder: list[BackgroundShell] = []
-
-                async def _cancel_shell(_reason: str | None, preserve_output: bool) -> None:
-                    if not shell_holder:
-                        return
-                    sid = shell_holder[0].bash_id
-                    if BackgroundShellManager.get(sid, self.process_owner_id) is not None:
-                        await BackgroundShellManager.terminate(
-                            sid, self.process_owner_id, preserve_output=preserve_output,
-                        )
-
-                job = registry.register_job(
-                    kind="bash",
-                    label=command,
-                    owner_id=self.process_owner_id,
-                    lifetime=job_lifetime,
-                    entry=entry,
-                    origin_call_id=origin_call_id,
-                    origin_tool_name=self.name,
-                    cancel_fn=_cancel_shell,
-                    poll_returncode_fn=lambda p=proc: p.returncode,
-                    is_alive_fn=lambda: bool(shell_holder) and shell_holder[0].is_group_alive(),
-                    enforce_limit=False,
-                )
-                if on_registered is not None:
-                    on_registered(job)
-                bg_shell = BackgroundShell(
-                    bash_id=job.job_id,
-                    command=command,
-                    process=proc,
-                    start_time=job.started_at,
-                    owner_id=self.process_owner_id,
-                    lifetime=job_lifetime,
-                    job=job,
-                    registry=registry,
-                )
-                shell_holder.append(bg_shell)
-                job._producer = bg_shell
-                BackgroundShellManager.add(bg_shell)
-                await BackgroundShellManager.start_monitor(
-                    job.job_id, existing_readers=existing_readers,
-                )
-                self._started_background_shell = True
-                return job
-
             if run_in_background:
                 try:
                     registry.check_capacity(self.process_owner_id)
@@ -2133,8 +1868,15 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     )
 
                 process = await self._create_subprocess(command, merge_stderr=True)
-                job = await _attach_background_shell(
-                    process, job_lifetime=lifetime, entry="explicit",
+                job = attach_process_job(
+                    registry,
+                    process=process,
+                    command=command,
+                    owner_id=self.process_owner_id,
+                    lifetime=lifetime,
+                    entry="explicit",
+                    origin_call_id=origin_call_id,
+                    origin_tool_name=self.name,
                 )
 
                 return BashOutputResult(
@@ -2229,21 +1971,22 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         communicate_task.cancel()
                         await asyncio.gather(communicate_task, return_exceptions=True)
 
-                        job = await _attach_background_shell(
-                            process,
-                            job_lifetime=BASH_LIFETIME_TURN,
+                        job = attach_process_job(
+                            registry,
+                            process=process,
+                            command=command,
+                            owner_id=self.process_owner_id,
+                            lifetime=BASH_LIFETIME_TURN,
                             entry="handoff",
+                            origin_call_id=origin_call_id,
+                            origin_tool_name=self.name,
                             existing_readers=tuple(r for r in (stdout_reader, stderr_reader) if r is not None),
                             on_registered=promoted_job.append,
                         )
 
                         partial_out = b"".join(stdout_chunks).decode("utf-8", errors="replace")
                         partial_err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-                        notice = (
-                            f"[Still running after {timeout}s; moved to background job {job.job_id}. "
-                            "Do not re-run it; completion will be delivered automatically, or inspect/stop "
-                            "with job_output / job_kill.]"
-                        )
+                        notice, raw_output = format_promoted_notice(job, timeout_seconds=timeout)
                         stdout_display = f"{partial_out}\n{notice}" if partial_out else notice
                         return BashOutputResult(
                             success=True,
@@ -2253,24 +1996,15 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             exit_code=None,
                             bash_id=job.job_id,
                             lifetime=BASH_LIFETIME_TURN,
-                            raw_output={
-                                "code": "BACKGROUND_JOB_PROMOTED",
-                                "job_id": job.job_id,
-                                "kind": "bash",
-                                "lifetime": BASH_LIFETIME_TURN,
-                                "timeout_seconds": timeout,
-                            },
+                            raw_output=raw_output,
                         )
 
                     if resource_error is not None or not communicate_task.done():
-                        # Kill the whole process group and reap, so the shell and any
-                        # children it spawned are torn down (no orphans, no zombie).
+                        # Kill the whole process group and reap; readers are cleaned in finally.
                         await self._kill_process_tree(process)
-                        active_tasks = [t for t in (communicate_task, stdout_reader, stderr_reader) if t is not None]
-                        for t in active_tasks:
-                            if not t.done():
-                                t.cancel()
-                        await asyncio.gather(*active_tasks, return_exceptions=True)
+                        if not communicate_task.done():
+                            communicate_task.cancel()
+                        await asyncio.gather(communicate_task, return_exceptions=True)
                         error_msg = resource_error or (
                             f"Command timed out after {timeout} seconds and its process "
                             "tree was stopped. Preserve existing artifacts, skip or fix "

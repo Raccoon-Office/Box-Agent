@@ -7,15 +7,15 @@ from .registry import (
     JOB_LIFETIME_RUNTIME,
     JOB_LIFETIME_TURN,
     JobOutputBuffer,
-    JobReadResult,
-    VALID_JOB_LIFETIMES,
+    MAX_JOB_OUTPUT_CHARS,
     build_lost_jobs_injection,
     default_job_registry,
-    format_job_label,
+    format_promoted_notice,
     record_job_notice_committed,
+    truncate_middle_output,
     wait_first,
 )
-from .tools import JobKillTool, JobListTool, JobOutputTool, MAX_JOB_OUTPUT_CHARS
+from .tools import JobKillTool, JobListTool, JobOutputTool
 
 __all__ = [
     "BackgroundJob",
@@ -27,12 +27,11 @@ __all__ = [
     "JobListTool",
     "JobOutputBuffer",
     "JobOutputTool",
-    "JobReadResult",
     "MAX_JOB_OUTPUT_CHARS",
-    "VALID_JOB_LIFETIMES",
     "build_lost_jobs_injection",
     "default_job_registry",
-    "format_job_label",
+    "format_promoted_notice",
     "record_job_notice_committed",
+    "truncate_middle_output",
     "wait_first",
 ]

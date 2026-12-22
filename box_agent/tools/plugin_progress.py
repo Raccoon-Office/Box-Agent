@@ -44,7 +44,7 @@ def register_channels(tool: MCPTool, context: ModelToolContext, meta: Any) -> No
     if (context.activity is not None and meta.get(BACKGROUND) is True
             and (tool.mcp_descriptor.get("_meta") or {}).get(BACKGROUND) is True):
         if context.activity.jobs is None:
-            context.activity.jobs = TurnJobs()
+            context.activity.jobs = TurnJobs(registry=context.activity.job_registry)
         jobs = context.activity.jobs
         offered = {c for c in channels if isinstance(c, str) and _CHANNEL.fullmatch(c)}
         jobs.channels.update(offered)
@@ -151,6 +151,7 @@ class TurnActivity:
 
     def __init__(self) -> None:
         self.jobs: TurnJobs | None = None
+        self.job_registry: Any = None
         self._targets: dict[tuple[int, str], ProgressReporter] = {}
         self._last = ""
         self._sent_at = 0.0

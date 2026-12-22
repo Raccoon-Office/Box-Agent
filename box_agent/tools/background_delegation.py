@@ -1,4 +1,4 @@
-"""Turn-owned, explicitly enabled background delegations. No global job registry."""
+"""Turn-owned, explicitly enabled background delegations backed by BackgroundJobRegistry."""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +11,7 @@ from uuid import uuid4
 from anyio import fail_after
 
 from .base import ParallelToolWindow, ToolResult, bind_parallel_tool_window
+from .jobs import BackgroundJob, BackgroundJobRegistry, JOB_LIFETIME_TURN
 
 BACKGROUND = "com.raccoon/backgroundDelegation"
 BATCH_CHECKS = "com.raccoon/batchChecks"
@@ -45,14 +46,20 @@ class _Job:
     title: str
     channel: str
     roots: tuple[Path, ...]
-    task: asyncio.Task[ToolResult]
+    bg_job: BackgroundJob
     delivered: bool = False
+
+    @property
+    def task(self) -> asyncio.Task[object]:
+        assert self.bg_job._task is not None
+        return self.bg_job._task
 
 
 class TurnJobs:
-    """One instance per top-level model loop. A job never outlives its owning turn."""
+    """Turn-scoped plugin delegation adapter backed by BackgroundJobRegistry."""
 
-    def __init__(self):
+    def __init__(self, *, registry: BackgroundJobRegistry | None = None):
+        self._registry = registry if registry is not None else BackgroundJobRegistry(max_concurrent_jobs=4)
         self._jobs: dict[str, _Job] = {}
         self._closed = False
         self._waiting = False
@@ -72,7 +79,7 @@ class TurnJobs:
 
     def conflicts(self, roots: tuple[Path, ...]) -> bool:
         return any(a == b or a in b.parents or b in a.parents
-                   for job in self._jobs.values() if not job.task.done()
+                   for job in self._jobs.values() if job.bg_job.is_active
                    for a in job.roots for b in roots)
 
     def start(
@@ -83,13 +90,13 @@ class TurnJobs:
             return unavailable("Turn closed or job limit reached. Use completed results.")
         if self.owns(channel):
             return unavailable("Already delegated. Use wait_for or read_result.")
-        if self.conflicts(roots) or sum(not j.task.done() for j in self._jobs.values()) >= 4:
+        if self.conflicts(roots) or sum(j.bg_job.is_active for j in self._jobs.values()) >= 4:
             return unavailable("Overlapping writes or four active jobs. Wait before dispatch.")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + seconds
         window = ParallelToolWindow(lambda: deadline - loop.time(), min(15, seconds * .1), seconds)
 
-        async def bounded():
+        async def bounded() -> ToolResult:
             try:
                 with bind_parallel_tool_window(window):
                     with fail_after(max(0, deadline - loop.time())):
@@ -102,16 +109,27 @@ class TurnJobs:
                 return unavailable(f"Background delegation failed ({type(exc).__name__}). Check partial work.")
 
         key = "job_" + uuid4().hex[:16]
-        self._jobs[key] = _Job(title[:64], channel, roots, asyncio.create_task(bounded(), name=key))
+        bg_job = self._registry.start_coroutine_job(
+            job_id=key,
+            kind="sub_agent",
+            label=title[:64],
+            lifetime=JOB_LIFETIME_TURN,
+            entry="explicit",
+            origin_tool_name="sub_agent",
+            enforce_limit=False,
+            externally_managed=True,
+            coro_factory=bounded,
+        )
+        self._jobs[key] = _Job(title[:64], channel, roots, bg_job)
         return _reply(job=key, title=title[:64], status="started",
                       next=f"Continue independent preparation and checks. Wait only when blocked. {wait_instruction('any')} "
                            "Review completed items before waiting again. Collect before questions or final reply.")
 
     @staticmethod
     def _result(job: _Job) -> ToolResult:
-        if job.task.cancelled():
+        if job.bg_job.status == "cancelled" or job.task.cancelled():
             return unavailable("cancelled")
-        return job.task.result()
+        return job.bg_job.final_result or unavailable("Background delegation failed.")
 
     def _collect(self, key: str, job: _Job) -> dict:
         result = self._result(job)
@@ -167,18 +185,15 @@ class TurnJobs:
         job = self._jobs.get(key)
         if not job or job.delivered or self._waiting:
             return unavailable("Unknown, collected or currently awaited job.")
-        if not job.task.done():
-            job.task.cancel()
+        if job.bg_job.is_active:
+            await self._registry.kill(key, cause="model_kill", preserve_output=False)
         return await self.wait(key)
 
     async def close(self) -> None:
         self._closed = True
-        tasks = [j.task for j in self._jobs.values()]
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        ids = list(self._jobs)
+        if ids:
+            await self._registry.cancel_ids(ids, cause="turn_cancel")
         self._jobs.clear()
         self.batch_checks = False
         self.channels.clear()

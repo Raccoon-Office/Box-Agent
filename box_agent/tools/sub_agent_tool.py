@@ -723,7 +723,21 @@ class SubAgentTool(EventEmittingTool):
                     },
                     "additionalProperties": False,
                 },
-                **(JOB_FIELDS if (jobs := current_jobs()) is not None else {}),
+                **(
+                    JOB_FIELDS
+                    if (jobs := current_jobs()) is not None
+                    else {
+                        "run_in_background": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "Optional: set true to run this sub-agent asynchronously as a turn-scoped "
+                                "background job and return a job_id immediately. Completion is delivered "
+                                "automatically before the turn ends."
+                            ),
+                        },
+                    }
+                ),
                 **({"progress_channel": {
                     "type": "string", "description": "Foreground lifecycle only. Use an assigned channel here "
                     "instead of adding it to fixed required_tools. No child permissions added.",
@@ -735,15 +749,6 @@ class SubAgentTool(EventEmittingTool):
                     "description": (
                         "One-use handoff reference. Pass task='Continue pending items'; "
                         "runtime restores original permissions and pending work."
-                    ),
-                },
-                "run_in_background": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": (
-                        "Optional: set true to run this sub-agent asynchronously as a turn-scoped "
-                        "background job and return a job_id immediately. Completion is delivered "
-                        "automatically before the turn ends."
                     ),
                 },
             },
