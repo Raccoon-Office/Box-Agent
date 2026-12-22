@@ -260,9 +260,13 @@ async def test_next_patch_matches_current_lines_after_external_edit(tool, tmp_pa
 
 
 @pytest.mark.parametrize("full", [False, True])
-async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, tmp_path, full):
+@pytest.mark.parametrize("shared", [False, True])
+async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, tmp_path, full, shared):
     grants = GrantStore()
     target = tmp_path / "a.txt"
+    alias = tmp_path / "alias.txt"
+    if shared:
+        alias.hardlink_to(target)
     grants.replace_attachment_files([str(target)])
     if not full:
         tool._perm = PermissionEngine(
@@ -280,6 +284,9 @@ async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, t
     assert (await reader.invoke({"path": "a.txt"})).success
     assert (await tool.invoke(batch("a.txt"))).success
     assert grants.attachment_versions.check_write(target) is None
+    if shared:
+        assert not target.samefile(alias)
+        assert alias.read_text() == "old\nuser change"
 
 
 @pytest.mark.parametrize("external", [False, True])

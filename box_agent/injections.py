@@ -141,7 +141,8 @@ class InjectionStatus(Enum):
     DISCARDED = "discarded"
 
 
-def submit_user_input(value, *, agent, queue, active=True, local_reply=None, permission_engine=None):
+def submit_user_input(value, *, agent, queue, active=True, local_reply=None, permission_engine=None,
+                      attachment_grants=None):
     """Prepare once, with receipt lookup before touching mutable resources."""
     from .api.input import UserInput
     from .input_preparation import prepare_user_input
@@ -169,8 +170,10 @@ def submit_user_input(value, *, agent, queue, active=True, local_reply=None, per
         raise ValueError("empty_text")
     if permission_engine is None:
         permission_engine = getattr(agent, "_input_permission_engine", None)
+    if attachment_grants is None:
+        attachment_grants = getattr(agent, "_input_attachment_grants", None)
     record, images = prepare_user_input(value, agent.workspace_dir, permission_engine,
-                                       local_reply=local_reply,
+                                       local_reply=local_reply, attachment_grants=attachment_grants,
                                        allow_full_access=getattr(agent, "_input_allow_full_access", False))
     record.update(id=identifier, kind="user_supplement")
     queue.submit(MessageInjection(InjectionKind.USER_SUPPLEMENT, value.user_text,

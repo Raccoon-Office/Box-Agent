@@ -91,6 +91,7 @@ class AgentSession:
 
     def __post_init__(self) -> None:
         self.agent._input_permission_engine = self.permission_engine
+        self.agent._input_attachment_grants = self.grant_store
         self.agent._input_allow_full_access = bool(self.config and self.config.tools.allow_full_access)
         if isinstance(self.inject_queue, InjectionManager):
             self.inject_queue.prepare_input = getattr(self.agent, "prepare_injected_input", None)

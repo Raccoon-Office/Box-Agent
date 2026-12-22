@@ -4245,6 +4245,7 @@ class BoxACPAgent:
         input_engine, preview = _preview_input_grants(state, meta)
         prepared_input, _ = prepare_user_input(
             input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
+            attachment_grants=preview or state.grant_store,
             allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
         )
         if provenance is not None:
@@ -5374,6 +5375,7 @@ class BoxACPAgent:
         if prepared_input is None:
             prepared_input, _ = prepare_user_input(
                 input_value, state.agent.workspace_dir, state.permission_engine,
+                attachment_grants=state.grant_store,
                 allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
             )
         prepared_input["policy"] = {"ui_language": ui_language,
@@ -6187,6 +6189,7 @@ class BoxACPAgent:
                 receipt = submit_user_input(
                     value, agent=state.agent, queue=state.inject_queue,
                     active=state.turn_active, local_reply=local_reply, permission_engine=input_engine,
+                    attachment_grants=preview or state.grant_store,
                 )
                 if preview is not None and not receipt.get("deduplicated"):
                     state.grant_store.accept_attachment_files(preview)

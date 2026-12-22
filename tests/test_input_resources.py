@@ -20,6 +20,13 @@ def link(path: Path, **fields):
             "mimeType": "text/csv", **fields}
 
 
+def model_file_paths(messages):
+    user = next(m.content for m in messages if m.role == "user")
+    text = user if isinstance(user, str) else "".join(block["text"] for block in user if block["type"] == "text")
+    facts, _ = json.JSONDecoder().raw_decode(text[text.index('{"files":'):])
+    return [item["path"] for item in facts["files"]]
+
+
 def test_all_files_keep_names_and_encoded_paths_without_duplicate_entries(tmp_path):
     punctuation = "%#" if os.name == "nt" else "%#?"
     paths = [tmp_path / f"资料 {index}{punctuation}.csv" for index in range(9)]
@@ -136,7 +143,7 @@ async def test_external_original_reaches_model_only_in_authorized_session(tmp_pa
             await host.prompt(session_id=denied.session_id, prompt=[link(source)], turnId="retry")
         assert not llm.requests
         await host.prompt(session_id=allowed.session_id, prompt=[link(source)], turnId="accepted")
-        assert str(source) in str(llm.requests[-1])
+        assert model_file_paths(llm.requests[-1]) == [str(source.resolve())]
         assert source.read_text() == "source content"
         assert not (workspace / source.name).exists()
         await host.prompt(session_id=denied.session_id,
@@ -172,6 +179,40 @@ def test_external_reference_rechecks_permission_at_model_adoption(tmp_path):
         projection.on_committed()
     denied = context.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
     assert denied.blocked_reason == "INPUT_RESOURCE_VERSION_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("mode", ["default", "unrestricted_filesystem", "full_access"])
+@pytest.mark.asyncio
+async def test_only_selected_hardlink_reaches_model_without_copy(tmp_path, mode):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    other = tmp_path / "other.pdf"
+    other.write_bytes(b"%PDF-1.4")
+    selected = tmp_path / "selected (2).pdf"
+    selected.hardlink_to(other)
+    llm = CaptureLLM()
+    host = adapter(workspace, llm)
+    try:
+        sid = (await host.new_session(str(workspace), permissionMode=mode)).session_id
+        grants = [str(selected.resolve())]
+        with pytest.raises(ValueError, match="not_a_regular_owned_file"):
+            await host.prompt(sid, [link(other)], turnId="wrong", attachment_file_grants=grants)
+        await host.prompt(sid, [link(selected, mimeType="application/pdf")], turnId="right",
+                          attachment_file_grants=grants)
+        assert len(llm.requests) == 1
+        assert model_file_paths(llm.requests[-1]) == grants
+        assert not (workspace / selected.name).exists()
+        assert selected.samefile(other)
+        state = host._sessions[sid]
+        assert state.grant_store.attachment_versions.check_write(selected).startswith("ATTACHMENT_READ_REQUIRED:")
+        assert state.grant_store.has_attachment_file_grant(selected)
+        assert not state.grant_store.has_attachment_file_grant(other)
+        await host.prompt(sid, [{"type": "text", "text": "continue"}], turnId="next",
+                          attachment_file_grants=[])
+        assert len(llm.requests) == 2
+        assert not state.grant_store.has_attachment_file_grant(selected)
+    finally:
+        await host.aclose()
 
 
 def test_unrestricted_reference_still_checks_file_identity_and_versions(tmp_path):

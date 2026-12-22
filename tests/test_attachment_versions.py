@@ -26,6 +26,61 @@ def original(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("full_access", [False, True])
+@pytest.mark.parametrize("tool", [WriteTool, AppendTool, EditTool, StagedFileWriteTool])
+async def test_selected_attachment_uses_normal_write_rules_with_multiple_names(original, full_access, tool):
+    target, grants, permission, options = original
+    alias = target.with_name("alias.txt")
+    alias.hardlink_to(target)
+    assert permission.check("filesystem.read", {"path": str(target)}).allowed
+    for operation in ("read", "write"):
+        assert not permission.check("filesystem." + operation, {"path": str(alias)}).allowed
+    config = dict(workspace_dir=options["workspace_dir"], allow_full_access=True) if full_access else options
+    reader, writer = ReadTool(**config), tool(**config)
+    reader._attachment_versions = writer._attachment_versions = grants.attachment_versions
+    assert grants.attachment_versions.check_write(target).startswith("ATTACHMENT_READ_REQUIRED:")
+    assert (await reader.execute(str(target))).success
+    assert grants.attachment_versions.check_write(target) is None
+    assert permission.check("filesystem.write", {"path": str(target)}).allowed
+    if tool is StagedFileWriteTool:
+        begin = await writer.execute(action="begin", path=str(target), expected_chunks=1)
+        assert begin.success, begin.error
+        token = begin.raw_output["write_id"]
+        assert (await writer.execute(action="append_text", write_id=token, chunk_index=0, content="after")).success
+        result = await writer.execute(action="commit", write_id=token)
+    elif tool is EditTool:
+        result = await writer.execute(path=str(target), old_str="before", new_str="after")
+    else:
+        result = await writer.execute(path=str(target), content="after")
+    assert result.success, result.error
+    assert result.permission_request is None
+    expected = "beforeafter" if tool is AppendTool else "after"
+    assert target.read_text() == expected
+    in_place = tool in (EditTool, AppendTool)
+    assert alias.samefile(target) == in_place
+    assert alias.read_text() == (expected if in_place else "before")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_access", [False, True])
+async def test_external_edit_through_another_name_requires_reread(original, full_access):
+    target, grants, _, options = original
+    alias = target.with_name("alias.txt")
+    alias.hardlink_to(target)
+    config = dict(workspace_dir=options["workspace_dir"], allow_full_access=True) if full_access else options
+    reader, writer = ReadTool(**config), WriteTool(**config)
+    reader._attachment_versions = writer._attachment_versions = grants.attachment_versions
+    assert (await reader.execute(str(target))).success
+    alias.write_text("external")
+    result = await writer.execute(path=str(target), content="stale")
+    assert not result.success and "ATTACHMENT_EXTERNAL_CHANGED" in result.error
+    assert target.read_text() == "external"
+    assert (await reader.execute(str(target))).success
+    assert (await writer.execute(path=str(target), content="fresh")).success
+    assert target.read_text() == "fresh"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("change", ["edit", "move", "revoke"])
 async def test_abandoning_a_conflicted_draft_allows_another_delivery(original, change, resume):

@@ -1759,7 +1759,10 @@ def _edit_destination(path: Path) -> Path:
 
 
 def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    # On Windows, stat and fstat can report creation and change time respectively
+    # as ctime after another name is added. Compare the same clock on both sides.
+    stamp = getattr(info, "st_birthtime_ns", info.st_ctime_ns) if os.name == "nt" else info.st_ctime_ns
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp)
 
 
 @dataclass(frozen=True, slots=True)
