@@ -17,6 +17,9 @@ RAW_OUTPUT_NOTICE = "Structured output externalized. Full JSON saved to: "
 _CHUNK_CHARS = 8 * 1024
 _OMITTED = b"\n...[middle omitted from preview]...\n"
 
+_HEAD_BYTES = OUTPUT_PREVIEW_BYTES // 5
+_TAIL_BYTES = OUTPUT_PREVIEW_BYTES - _HEAD_BYTES - len(_OMITTED)
+
 
 class CapturedOutput(str):
     """A bounded reply with an internal reference to its complete output."""
@@ -69,9 +72,7 @@ class OutputCapture:
             if len(combined) <= OUTPUT_PREVIEW_BYTES:
                 self._preview = combined
             else:
-                head_size = OUTPUT_PREVIEW_BYTES // 5
-                tail_size = OUTPUT_PREVIEW_BYTES - head_size - len(_OMITTED)
-                self._preview = combined[:head_size] + _OMITTED + combined[-tail_size:]
+                self._preview = combined[:_HEAD_BYTES] + _OMITTED + combined[-_TAIL_BYTES:]
 
     def _fail_storage(self, exc: Exception) -> None:
         # Exception reprs may contain the entire offending output. Record only
@@ -189,12 +190,17 @@ class JobOutputBuffer:
         """Expose the final unterminated line once writing has stopped."""
         self._readable = self.size
 
-    def peek_text(self) -> str:
+    def peek_text(self, *, preview: bool = False) -> str:
         """Return currently readable text without consuming the buffer."""
         if not self._readable or self._stream is None:
             return ""
         self._stream.seek(0)
-        data = self._stream.read(self._readable)
+        if preview and self._readable > OUTPUT_PREVIEW_BYTES:
+            head = self._stream.read(_HEAD_BYTES)
+            self._stream.seek(self._readable - _TAIL_BYTES)
+            data = head + _OMITTED + self._stream.read(_TAIL_BYTES)
+        else:
+            data = self._stream.read(self._readable)
         text = data.decode("utf-8", errors="replace")
         return text[:-1] if text.endswith("\n") else text
 

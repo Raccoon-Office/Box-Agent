@@ -222,7 +222,7 @@ class DefaultToolEngine:
         if self._job_registry is not None:
             try:
                 was_cancelled = self._context is not None and self._context.is_cancelled()
-                if was_cancelled or self._job_registry.has_active_turn_jobs():
+                if was_cancelled or self._job_registry.has_live_jobs():
                     cleanup_task = start_cleanup(
                         self._job_registry.cancel_current_turn_jobs(
                             cause="turn_cancel" if was_cancelled else "session_end",
@@ -497,6 +497,24 @@ class DefaultToolEngine:
                      "arguments": call.arguments, **payload},
         )
 
+    async def _result_text_hook(
+        self, call: ToolCallRecord, step: int, result: ToolResult, *, executed: bool,
+    ) -> ResultTextResolution:
+        context = self._context
+        text = ResultText(result.content, result.error)
+        if context.hook_dispatch is not None:
+            return await context.hook_dispatch.after_tool(
+                self._hook_context(call, step, "tool.after_execution", executed=executed,
+                                   success=result.success, user_visible=call.user_visible), text,
+            )
+        if context.hooks.hooks and call.user_visible:
+            content, error = await context.hooks.fire_tool_result(
+                tool_call_id=call.call_id, tool_name=call.name, success=result.success,
+                content=text.content, error=text.error,
+            )
+            return ResultTextResolution(ResultText(content, error), modified=(content, error) != (text.content, text.error))
+        return ResultTextResolution(text)
+
     @staticmethod
     def _background_job_label(tool_name: str, arguments: Mapping[str, Any]) -> str:
         for key in ("title", "command", "task", "code", "query", "path"):
@@ -547,7 +565,7 @@ class DefaultToolEngine:
                 coro_factory=_run_in_bg,
                 lifetime=JOB_LIFETIME_TURN,
                 entry="explicit",
-                origin_call_id=call.call_id,
+                invocation_context=request.invocation_context,
                 origin_tool_name=call.name,
             )
         except BackgroundJobLimitError as exc:
@@ -589,6 +607,7 @@ class DefaultToolEngine:
             cancel_scope=cancel_scope,
             receipt=receipt,
             lifetime=JOB_LIFETIME_TURN,
+            invocation_context=request.invocation_context,
             origin_call_id=request.call_id,
             origin_tool_name=request.tool_name,
             result_extractor=lambda out: out.result if isinstance(out, ToolInvocationCompleted) else out,
@@ -634,7 +653,18 @@ class DefaultToolEngine:
         return request
 
     def _invocation_context(self, call: ToolCallRecord) -> ToolInvocationContext:
+        context = self._context
+        step = context.step_getter() if context.step_getter else 0
+
+        async def background_result(result: ToolResult) -> ToolResult:
+            resolution = await self._result_text_hook(call, step, result, executed=True)
+            if not resolution.modified:
+                return result
+            # Replaced text must also take precedence over any raw persistence copy.
+            return ToolResult(success=result.success, content=resolution.text.content, error=resolution.text.error)
+
         return ToolInvocationContext(
+            background_result_hook=background_result if context.hook_dispatch or context.hooks.hooks else None,
             parent_tool_call_id=call.call_id, skill_reader=self._context.skill_reader,
             batch_token=self._batch_token,
             child_budgets=self._child_budgets, budget_charge=call.budget_charge,
@@ -808,18 +838,7 @@ class DefaultToolEngine:
         if not skip_result_hooks and not hooks_interrupted:
             try:
                 with result_hook_scope():
-                    if context.hook_dispatch is not None:
-                        text_resolution = await context.hook_dispatch.after_tool(
-                            self._hook_context(
-                                call, control.step, "tool.after_execution", executed=call.executed,
-                                success=result.success, user_visible=call.user_visible,
-                            ), ResultText(content, error),
-                        )
-                    elif context.hooks.hooks and call.user_visible:
-                        content, error = await context.hooks.fire_tool_result(
-                            tool_call_id=call.call_id, tool_name=call.name, success=result.success,
-                            content=content, error=error,
-                        )
+                    text_resolution = await self._result_text_hook(call, control.step, result, executed=call.executed)
             except asyncio.CancelledError:
                 if not preserve_result_on_cancel or not context.is_cancelled():
                     raise

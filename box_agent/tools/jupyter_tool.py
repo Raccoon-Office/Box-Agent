@@ -2411,16 +2411,13 @@ If the user forbids installation, do not install packages or trigger environment
             try:
                 return await asyncio.wait_for(asyncio.shield(cell_task), timeout=timeout)
             except asyncio.TimeoutError:
-                origin_call_id = (
-                    _invocation_context.parent_tool_call_id if _invocation_context is not None else ""
-                )
                 job = registry.adopt_task_job(
                     kind=self.name,
                     label=code,
                     task=cell_task,
                     cancel_scope=cancel_scope,
                     lifetime=JOB_LIFETIME_TURN,
-                    origin_call_id=origin_call_id,
+                    invocation_context=_invocation_context,
                     origin_tool_name=self.name,
                 )
                 if job is not None:

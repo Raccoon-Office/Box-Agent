@@ -1089,7 +1089,7 @@ async def test_downloaded_expert_can_require_enabled_workspace_tool(
         path.write_text("EXPERT_WORKSPACE_TOOL_OK", encoding="utf-8")
         result = await tool.execute(str(path))
     else:
-        result = await tool.execute("echo EXPERT_WORKSPACE_TOOL_OK", timeout=10)
+        result = await tool.execute("echo EXPERT_WORKSPACE_TOOL_OK")
     assert result.success, result.error
     assert "EXPERT_WORKSPACE_TOOL_OK" in result.content
 

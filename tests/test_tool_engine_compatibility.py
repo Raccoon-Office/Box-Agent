@@ -671,6 +671,7 @@ def _assert_schema_contract(tools, profile):
             })
         if tool.name == "bash":
             properties = entry["schema"]["input_schema"]["properties"]
+            del properties["timeout"], properties["lifetime"]
             properties["temporary_files"] = {
                 "type": "array", "items": {"type": "string"}, "maxItems": 64,
                 "description": "New disposable output files this foreground command will create, relative to the workspace (not inline cd). Parents must exist. Runtime reserves absent paths; existing files cannot be adopted. Write reserved files in place. Later exact rm is approval-free only while unchanged and unpublished.",

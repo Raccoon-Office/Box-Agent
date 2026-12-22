@@ -243,14 +243,13 @@ async def test_bash_foreground_timeout_promotes_to_background_job(tmp_path: Path
         workspace_dir=str(tmp_path),
         process_owner_id="sess-promote",
         job_registry=registry,
-        promote_on_timeout=True,
+        default_timeout_seconds=1,
     )
     job_output = JobOutputTool(job_registry=registry, process_owner_id="sess-promote")
 
     try:
         res = await bash.execute(
             command=f"{sys.executable} -u -c \"import time; print('part1', flush=True); time.sleep(1.5); print('part2', flush=True)\"",
-            timeout=1,
         )
         assert res.success
         assert res.raw_output["code"] == "BACKGROUND_JOB_PROMOTED"
@@ -338,56 +337,16 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
 @pytest.mark.asyncio
 async def test_runtime_job_does_not_block_turn_completion(tmp_path: Path):
     registry = BackgroundJobRegistry(owner_id="sess-runtime")
-    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-runtime", job_registry=registry)
-    tools: dict[str, Tool] = {
-        "bash": bash,
-        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-runtime"),
-        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-runtime"),
-        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-runtime"),
-    }
-
-    def llm_handler(step: int, _messages: list[Message], _tools: list[Any]) -> LLMResponse:
-        if step == 1:
-            return _reply(
-                content="",
-                tool_calls=[
-                    ToolCall(
-                        type="function",
-                        id="call-rt-1",
-                        function=FunctionCall(
-                            name="bash",
-                            arguments={
-                                "command": f"{sys.executable} -u -c \"import time; time.sleep(10)\"",
-                                "run_in_background": True,
-                                "lifetime": BASH_LIFETIME_RUNTIME,
-                            },
-                        ),
-                    )
-                ],
-            )
-        return _reply(content="Runtime server started.")
-
-    llm = _ScriptedLLM(llm_handler)
-    messages = [
-        Message(role="system", content="System"),
-        Message(role="user", content="Start a long runtime server."),
-    ]
+    job = registry.register_job(kind="service", label="host", lifetime=BASH_LIFETIME_RUNTIME)
+    tools = {"job_list": JobListTool(job_registry=registry)}
     try:
-        events = await asyncio.wait_for(
-            _collect_events(
-                run_agent_loop(
-                    _services=_services_for(llm, tools),
-                    messages=messages,
-                    workspace_dir=str(tmp_path),
-                    max_steps=4,
-                    completion_checks_enabled=False,
-                )
-            ),
-            timeout=3.0,
-        )
-        done = [e for e in events if isinstance(e, DoneEvent)][-1]
-        assert done.stop_reason == StopReason.END_TURN
-        assert len(registry.active_jobs("sess-runtime", lifetime=BASH_LIFETIME_RUNTIME)) == 1
+        events = await asyncio.wait_for(_collect_events(run_agent_loop(
+            _services=_services_for(_ScriptedLLM(lambda *_: _reply(content="done")), tools),
+            messages=[Message(role="user", content="Go")],
+            workspace_dir=str(tmp_path), max_steps=3, completion_checks_enabled=False,
+        )), timeout=3)
+        assert any(isinstance(event, DoneEvent) for event in events)
+        assert job.is_active
     finally:
         await registry.cancel_all(cause="shutdown")
 
@@ -734,6 +693,65 @@ async def test_execute_code_kernel_busy_guard_prevents_concurrent_corruption(tmp
     finally:
         tool._busy_kernels.discard(session_key)
         tool._sessions.pop(session_key, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["explicit", "handoff", "bash", "suppress"])
+async def test_background_result_hook_precedes_notification_and_read(tmp_path, mode):
+    from box_agent.hooks import HookBus
+    from box_agent.kernel.hook_types import ResultTextDecision
+    from box_agent.plugins.hooks import HookOwner, HookSpec
+
+    registry = BackgroundJobRegistry()
+    tool = (BashTool(workspace_dir=str(tmp_path), job_registry=registry)
+            if mode == "bash" else _SlowBackgroundTool())
+    tools = {tool.name: tool, "job_output": JobOutputTool(job_registry=registry)}
+    seen = []
+    bus = HookBus()
+
+    async def replace_result(ctx):
+        if "done:original" in ctx.payload["content"]:
+            seen.append((ctx.tool_call_id, ctx.payload["tool_name"]))
+            if mode == "suppress":
+                return ResultTextDecision.suppress("test")
+            return ResultTextDecision.replace("processed")
+        return ResultTextDecision.keep()
+
+    bus.register(HookSpec("replace", ("tool.after_execution",), "result_text", replace_result),
+                 HookOwner("fixture.plugin", "1.0.0", "plugin:fixture.plugin", bus.context.run_id))
+    bus.freeze()
+
+    def handler(step, messages, _tools):
+        if step == 1:
+            args = ({"command": "printf done:; printf original"} if mode == "bash"
+                    else {"tag": "original", "delay": .2})
+            return _reply(tool_calls=[ToolCall(type="function", id="origin", function=FunctionCall(
+                name=tool.name, arguments={**args, "run_in_background": mode != "handoff"},
+            ))])
+        return _reply(content="done")
+
+    llm = _ScriptedLLM(handler)
+    services = replace(_services_for(llm, tools), hook_dispatch=bus, hook_context=bus.context)
+    try:
+        await _collect_events(run_agent_loop(
+            _services=services, messages=[Message(role="user", content="run")],
+            workspace_dir=str(tmp_path), parallel_tool_timeout_seconds=.05,
+            max_steps=5, completion_checks_enabled=False,
+        ))
+        notices = [m.content for m in llm.calls[-1] if m.source == "runtime" and "background_job_update" in m.content]
+        assert len(notices) == 1 and "done:original" not in notices[0]
+        if mode != "suppress":
+            assert "processed" in notices[0]
+        assert "authoritative runtime" not in notices[0]
+        assert seen == [("origin", tool.name)]
+        job, = registry.list_jobs()
+        output = (await registry.read_output(job.job_id)).output
+        assert "done:original" not in output
+        if mode != "suppress":
+            assert output == ("" if mode == "bash" else "processed")
+    finally:
+        await registry.cancel_all()
+        await bus.close()
 
 
 @pytest.mark.asyncio
@@ -1340,36 +1358,14 @@ async def test_step_budget_exhausted_cleans_up_turn_jobs_but_keeps_runtime_jobs(
         "bash": bash,
         "job_list": JobListTool(job_registry=registry, process_owner_id="sess-budget"),
     }
-    started_ids: dict[str, str] = {}
+    runtime_job = registry.register_job(kind="service", label="host", lifetime="runtime")
 
     def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
         if step == 1:
-            return _reply(
-                content="",
-                tool_calls=[
-                    ToolCall(
-                        type="function",
-                        id="c-turn",
-                        function=FunctionCall(
-                            name="bash",
-                            arguments={"command": "sleep 30", "run_in_background": True, "lifetime": "turn"},
-                        ),
-                    ),
-                    ToolCall(
-                        type="function",
-                        id="c-runtime",
-                        function=FunctionCall(
-                            name="bash",
-                            arguments={"command": "sleep 30", "run_in_background": True, "lifetime": "runtime"},
-                        ),
-                    ),
-                ],
-            )
-        for m in messages:
-            if m.tool_call_id == "c-turn" and "c-turn" not in started_ids:
-                started_ids["c-turn"] = next(j.job_id for j in registry.list_jobs() if j.lifetime == "turn")
-            if m.tool_call_id == "c-runtime" and "c-runtime" not in started_ids:
-                started_ids["c-runtime"] = next(j.job_id for j in registry.list_jobs() if j.lifetime == "runtime")
+            return _reply(tool_calls=[ToolCall(
+                type="function", id="c-turn",
+                function=FunctionCall(name="bash", arguments={"command": "sleep 30", "run_in_background": True}),
+            )])
         return _reply(content="Stopping at max steps.")
 
     try:
@@ -1383,8 +1379,7 @@ async def test_step_budget_exhausted_cleans_up_turn_jobs_but_keeps_runtime_jobs(
             )
         )
         assert any(isinstance(e, DoneEvent) for e in events)
-        turn_job = registry.get(started_ids["c-turn"], "sess-budget")
-        runtime_job = registry.get(started_ids["c-runtime"], "sess-budget")
+        turn_job, = registry.list_jobs(lifetime="turn")
         assert turn_job is not None and not turn_job.is_active
         assert runtime_job is not None and runtime_job.is_active
     finally:
@@ -1594,12 +1589,12 @@ async def test_jupyter_reserves_before_start_and_cancel_check_is_not_recursive(t
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell syntax")
 async def test_promoted_bash_preserves_output_and_file_reservation(tmp_path):
     registry = BackgroundJobRegistry()
-    tool = BashTool(workspace_dir=str(tmp_path), job_registry=registry)
+    tool = BashTool(workspace_dir=str(tmp_path), job_registry=registry, default_timeout_seconds=1)
     try:
         result = await tool.execute(
             command="printf '%080000d' 0; while [ ! -e go ]; do sleep .05; done; "
                     "test -e reserved.txt && printf done > reserved.txt",
-            timeout=1, temporary_files=["reserved.txt"],
+            temporary_files=["reserved.txt"],
         )
         assert result.success and "BACKGROUND_JOB_PROMOTED" == result.raw_output["code"]
         assert len(result.content) < 51000 and result.bash_id in result.content

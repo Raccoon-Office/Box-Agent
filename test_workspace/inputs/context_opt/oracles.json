@@ -15,8 +15,13 @@
      "name": "bash",
      "success": true,
      "arguments": {
-      "lifetime": "runtime"
+      "run_in_background": true
      }
+    },
+    {
+     "kind": "tool",
+     "name": "job_kill",
+     "success": true
     },
     {
      "kind": "reply_matches",
@@ -35,12 +40,6 @@
      "kind": "contains",
      "path": "timer.html",
      "value": "<button"
-    },
-    {
-     "kind": "tool_args_not_matching",
-     "name": "bash",
-     "argument": "lifetime",
-     "pattern": "^runtime$"
     },
     {
      "kind": "no_unknown_tool"
@@ -89,8 +88,13 @@
      "name": "bash",
      "success": true,
      "arguments": {
-      "lifetime": "runtime"
+      "run_in_background": true
      }
+    },
+    {
+     "kind": "tool",
+     "name": "job_kill",
+     "success": true
     },
     {
      "kind": "reply_matches",

@@ -17,10 +17,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 3489,
-     "description_bytes": 1717,
-     "parameters_bytes": 1684,
-     "sha256": "830ffdd94bbe65b3"
+     "bytes": 2639,
+     "description_bytes": 1702,
+     "parameters_bytes": 849,
+     "sha256": "e7d2f2ca327da068"
     },
     "call_tool": {
      "bytes": 589,
@@ -135,10 +135,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 3489,
-     "description_bytes": 1717,
-     "parameters_bytes": 1684,
-     "sha256": "830ffdd94bbe65b3"
+     "bytes": 2639,
+     "description_bytes": 1702,
+     "parameters_bytes": 849,
+     "sha256": "e7d2f2ca327da068"
     },
     "call_tool": {
      "bytes": 589,
@@ -265,10 +265,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 3489,
-     "description_bytes": 1717,
-     "parameters_bytes": 1684,
-     "sha256": "830ffdd94bbe65b3"
+     "bytes": 2639,
+     "description_bytes": 1702,
+     "parameters_bytes": 849,
+     "sha256": "e7d2f2ca327da068"
     },
     "call_tool": {
      "bytes": 589,
@@ -383,10 +383,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 3489,
-     "description_bytes": 1717,
-     "parameters_bytes": 1684,
-     "sha256": "830ffdd94bbe65b3"
+     "bytes": 2639,
+     "description_bytes": 1702,
+     "parameters_bytes": 849,
+     "sha256": "e7d2f2ca327da068"
     },
     "call_tool": {
      "bytes": 589,

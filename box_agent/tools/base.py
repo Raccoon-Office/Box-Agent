@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -220,6 +220,7 @@ class ToolInvocationContext:
     batch_token: object | None = None
     # Session-scoped background job registry when background execution is enabled.
     job_registry: Any = None
+    background_result_hook: Callable[[ToolResult], Awaitable[ToolResult]] | None = None
 
 
 class Tool:

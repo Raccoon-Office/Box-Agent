@@ -11,7 +11,6 @@ import os
 import shlex
 import socket
 import sys
-import urllib.request
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -1601,15 +1600,14 @@ def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
     assert "不要用浏览器打开 `file://`" in prompt
     assert "http.server 0 --bind 127.0.0.1" in prompt
     assert "job_output" in prompt
-    # Lifetime semantics live once, in the bash parameter schema.
+    # Cleanup guidance lives in the background option.
     assert "job_kill" not in prompt and "启动服务我看一下" not in prompt
 
     from box_agent.tools.bash_tool import BashTool
 
-    lifetime = BashTool().parameters["properties"]["lifetime"]["description"]
-    for phrase in ("'turn' (default)", "job_kill", "stays open until turn-scoped jobs finish",
-                   "long-lived services", "restart, or client exit"):
-        assert phrase in lifetime
+    properties = BashTool().parameters["properties"]
+    assert "lifetime" not in properties and "timeout" not in properties
+    assert "job_kill" in properties["run_in_background"]["description"]
 
 
 def test_file_delivery_prompt_has_one_cwd_rooted_policy():
@@ -5124,74 +5122,31 @@ async def test_acp_prompt_waits_for_background_bash_at_turn_end(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell command quoting")
-async def test_acp_prompt_keeps_runtime_http_service_reachable_after_turn_end(
-    tmp_path,
-):
-    tmp_path.joinpath("index.html").write_text("service is alive", encoding="utf-8")
-    with socket.socket() as reserved_socket:
-        reserved_socket.bind(("127.0.0.1", 0))
-        port = reserved_socket.getsockname()[1]
-    command = (
-        f"{shlex.quote(sys.executable)} -u -m http.server {port} "
-        f"--bind 127.0.0.1 --directory {shlex.quote(str(tmp_path))}"
-    )
-    config = Config(
-        llm=LLMConfig(api_key="test-key"),
-        agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
-        tools=ToolsConfig(enable_sub_agent=False),
-    )
-    agent = BoxACPAgent(
-        DummyConn(),
-        config,
-        BackgroundBashLLM(lifetime="runtime", command=command),
-        [],
-        "system",
-    )
-    # The test runner may live outside the workspace (for example in Conda).
-    # Authorize its executable directory without granting broad filesystem access.
-    session = await agent.new_session(
-        **acp_params(SimpleNamespace(cwd=None, field_meta={
-            "session_mode": "general",
-            "filesystem_policy": {
-                "allowed_directories": [str(Path(sys.executable).resolve().parent)],
-            },
-        }))
-    )
-    bash_tool = agent._sessions[session.sessionId].agent.tools["bash"]
+async def test_acp_rejects_legacy_bash_lifetime_and_allows_followup(tmp_path, policy_connection, monkeypatch):
+    host, llm, client = policy_connection
+    script = BackgroundBashLLM(lifetime="runtime", command="echo should-not-run")
+    monkeypatch.setattr(llm, "generate_stream", script.generate_stream)
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    for name in ("first", "peer"):
+        session = await client.send_request("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [], "_meta": {"session_id": name},
+        })
+        response = await asyncio.wait_for(client.send_request("session/prompt", {
+            "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "try command"}],
+        }), 5)
+        assert response["stopReason"] == "end_turn"
+        assert not host._sessions[session["sessionId"]].job_registry.list_jobs()
+    assert script.calls >= 3
 
-    try:
-        assert bash_tool._perm is not None
-        assert bash_tool.allow_full_access is False
-        assert bash_tool.bypass_dangerous_command_approval is False
-        response = await agent.prompt(
-            **acp_params(SimpleNamespace(
-                sessionId=session.sessionId,
-                prompt=[{"text": "start server for me to inspect"}],
-            ))
-        )
 
-        active_jobs = bash_tool.job_registry.active_jobs(bash_tool.process_owner_id)
-        assert response.stopReason == "end_turn"
-        assert len(active_jobs) == 1
-        assert active_jobs[0].lifetime == "runtime"
-        for _ in range(50):
-            try:
-                with urllib.request.urlopen(
-                    f"http://127.0.0.1:{port}/",
-                    timeout=0.2,
-                ) as http_response:
-                    assert http_response.status == 200
-                    assert http_response.read() == b"service is alive"
-                break
-            except OSError:
-                await asyncio.sleep(0.02)
-        else:
-            pytest.fail("runtime HTTP service did not remain reachable after turn end")
-    finally:
-        await bash_tool.cleanup_background_processes()
-        await agent.aclose()
-    assert bash_tool.job_registry.active_jobs(bash_tool.process_owner_id) == []
+async def _start_host_service(bash, command):
+    # Only the host can own a runtime service across ACP handle replacements.
+    from box_agent.tools.bash_tool import attach_process_job
+
+    return attach_process_job(
+        bash.job_registry, process=await bash._create_subprocess(command, merge_stderr=True),
+        command=command, owner_id=bash.process_owner_id, lifetime="runtime",
+    )
 
 
 @pytest.mark.asyncio
@@ -5213,14 +5168,9 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
     peer = await agent.new_session(cwd=str(tmp_path))
     peer_tools = agent._sessions[peer.sessionId].agent.tools
     try:
-        service = await original_tools["bash"].execute(
-            command="echo ready; sleep 30", run_in_background=True, lifetime="runtime",
-        )
-        assert service.success
-        service_job = original_tools["bash"].job_registry.get(service.bash_id)
-        assert service_job is not None
+        service_job = await _start_host_service(original_tools["bash"], "echo ready; sleep 30")
         for _ in range(100):
-            output = await original_tools["job_output"].execute(job_id=service.bash_id)
+            output = await original_tools["job_output"].execute(job_id=service_job.job_id)
             if "ready" in output.content:
                 break
             await asyncio.sleep(0.02)
@@ -5260,7 +5210,7 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
                 list(tools.values())
             ).offered_names
             assert {"job_output", "job_list", "job_kill"} <= offered
-            output = await tools["job_output"].execute(job_id=service.bash_id)
+            output = await tools["job_output"].execute(job_id=service_job.job_id)
             assert output.success
             assert output.raw_output["job"]["lifetime"] == "runtime"
             assert service_job.process.returncode is None
@@ -5279,24 +5229,21 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
         assert service_job.process.returncode is None
 
         for name in ("job_output", "job_kill"):
-            denied = await peer_tools[name].execute(job_id=service.bash_id)
+            denied = await peer_tools[name].execute(job_id=service_job.job_id)
             assert not denied.success
         assert service_job.process.returncode is None
-        stopped = await tools["job_kill"].execute(job_id=service.bash_id)
+        stopped = await tools["job_kill"].execute(job_id=service_job.job_id)
         assert stopped.success
         assert service_job.process.returncode is not None
         assert not service_job.is_live
 
         # Even when there is no longer a live service, a replacement handle
         # can consume output that arrived just before rebinding.
-        finished = await tools["bash"].execute(
-            command="echo final-line", run_in_background=True, lifetime="runtime",
-        )
-        job = state.job_registry.get(finished.bash_id)
+        job = await _start_host_service(tools["bash"], "echo final-line")
         await asyncio.wait_for(job.task, 3)
         await agent.resume_session(str(tmp_path), first.sessionId)
         rebound = agent._sessions[first.sessionId].agent.tools
-        output = await rebound["job_output"].execute(job_id=finished.bash_id)
+        output = await rebound["job_output"].execute(job_id=job.job_id)
         assert output.success and "final-line" in output.content
     finally:
         await original_tools["bash"].cleanup_background_processes()

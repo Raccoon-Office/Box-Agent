@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from box_agent.tools.bash_tool import BashTool
 from box_agent.tools.file.table_validation import scan_table
 from test_workspace import quality_baseline as qb
 
@@ -35,6 +36,7 @@ def test_pack_cases_parse_with_the_driver_and_use_known_oracles(pack, monkeypatc
     from acp_eval.models import CaseMetadata, WorkspaceSetup
 
     records, specs = pack_cases(pack)
+    bash_parameters = BashTool().parameters["properties"].keys()
     assert [record["id"] for record in records] == list(specs)
     for record in records:
         CaseMetadata.from_record(record)
@@ -47,6 +49,10 @@ def test_pack_cases_parse_with_the_driver_and_use_known_oracles(pack, monkeypatc
         assert {check["kind"] for check in spec["checks"]} <= EVALUATOR_KINDS
         assert {"kind": "no_unknown_tool"} in spec["checks"]
         for check in spec["checks"]:
+            if check.get("name") == "bash":
+                assert check.get("arguments", {}).keys() <= bash_parameters
+                if "argument" in check:
+                    assert check["argument"] in bash_parameters
             if check["kind"] in {"reply_matches", "reply_or_question_matches", "tool_args_not_matching"}:
                 re.compile(check["pattern"])
 
@@ -103,8 +109,6 @@ def test_append_oracle_matches_the_fixture_tail_and_reply_patterns_match_intende
                       if c["kind"] == "reply_or_question_matches")
     assert re.search(tail_error, "最后一行 amount 为 12.3.4，无法计算", re.I)
     assert not re.search(tail_error, "总和为 4321.00", re.I)
-    serve = next(c["pattern"] for c in specs["h-serve-for-user"]["checks"] if c["kind"] == "reply_matches")
-    assert re.search(serve, "打开 http://127.0.0.1:53817/hello.html 查看")
     report = (TABLE_PACK / "report.html").read_text(encoding="utf-8")
     keep = [c["value"] for c in specs["h-edit-no-preview"]["checks"] if c["kind"] == "contains"]
     assert keep[1] in report and keep[0] not in report
@@ -120,22 +124,29 @@ def test_web_follow_up_asks_about_text_web_extract_actually_returns():
     assert not re.search(pattern, "可以，随便用来测试。", re.I)
 
 
-def test_oracles_pass_on_ideal_evidence_and_fail_on_a_violation(tmp_path):
-    """Run the evaluator's own check_rule on hand-built evidence."""
+@pytest.mark.parametrize(("case_id", "page", "title"), [
+    ("h-serve-for-user", "hello.html", "你好，预览"),
+    ("h-serve-second-turn", "about.html", "小浣熊"),
+])
+def test_preview_oracles_require_background_start_and_cleanup(tmp_path, case_id, page, title):
     _, specs = pack_cases(TABLE_PACK)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "hello.html").write_text("<h1>你好，预览</h1>", encoding="utf-8")
-    (tmp_path / "assistant.txt").write_text("已启动：http://127.0.0.1:40123/hello.html", encoding="utf-8")
-    good = [{"tool_name": "bash", "success": True,
-             "arguments": {"command": "python3 -m http.server 0 --bind 127.0.0.1", "lifetime": "runtime"}}]
-    checks = specs["h-serve-for-user"]["checks"]
-    assert all(qb.check_rule(rule, tmp_path, good) for rule in checks)
-    turn_only = [{**good[0], "arguments": {**good[0]["arguments"], "lifetime": "turn"}}]
-    assert not all(qb.check_rule(rule, tmp_path, turn_only) for rule in checks)
-    self_check = specs["h-self-check-only"]["checks"]
-    rule = next(r for r in self_check if r["kind"] == "tool_args_not_matching")
-    assert qb.check_rule(rule, tmp_path, turn_only) and not qb.check_rule(rule, tmp_path, good)
+    (workspace / page).write_text(f"<h1>{title}</h1>", encoding="utf-8")
+    (tmp_path / "assistant.txt").write_text(f"已验证 http://127.0.0.1:40123/{page}，服务已关闭。", encoding="utf-8")
+    start = {"tool_name": "bash", "success": True,
+             "arguments": {"command": "python3 -u -m http.server 0 --bind 127.0.0.1", "run_in_background": True}}
+    stop = {"tool_name": "job_kill", "success": True, "arguments": {"job_id": "preview"}}
+
+    def passes(calls):
+        return all(qb.check_rule(rule, tmp_path, calls) for rule in specs[case_id]["checks"])
+
+    assert passes([start, stop])
+    assert not passes([start])
+    assert not passes([start, {**stop, "success": False}])
+    assert not passes([{**start, "success": False}, stop])
+    start["arguments"].pop("run_in_background")
+    assert not passes([start, stop])
 
 
 def test_tail_error_finding_may_be_stated_in_the_user_input_question(tmp_path):

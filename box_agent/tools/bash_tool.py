@@ -96,7 +96,7 @@ _BASH_FAILURE_PREVIEW_CHARS = 8_000
 _DEFAULT_TOOLS_CONFIG = ToolsConfig()
 BASH_LIFETIME_TURN = JOB_LIFETIME_TURN
 BASH_LIFETIME_RUNTIME = JOB_LIFETIME_RUNTIME
-_BASH_LIFETIMES = frozenset({BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME})
+_PIPE_DRAIN_SECONDS = 0.5
 _FOREGROUND_PROCESS_TREE_MEMORY_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
 _FOREGROUND_RESOURCE_POLL_SECONDS = 0.5
 _PROCESS_CLEANUP_TIMEOUT = 5.0
@@ -622,6 +622,38 @@ async def _drain_pipe_to_job(stream: Any, job: BackgroundJob) -> None:
         job.append_output(chunk)
 
 
+def _close_output_pipes(process: Any) -> None:
+    transport = getattr(process, "_transport", None)
+    if transport is not None:
+        for fd in (1, 2):
+            if pipe := transport.get_pipe_transport(fd):
+                pipe.close()
+
+
+async def _wait_for_command(process: Any, readers: tuple[asyncio.Task, ...], job: BackgroundJob | None = None) -> int:
+    """Process.wait() can wait for inherited pipe handles even after the shell exits."""
+    pending = set(readers)
+    while pending and process.returncode is None:
+        done, pending = await asyncio.wait(pending, timeout=0.02, return_when=asyncio.FIRST_COMPLETED)
+        for reader in done:
+            reader.result()
+    if not pending:
+        if job is not None:
+            job.finish_output()
+        return process.returncode if process.returncode is not None else await process.wait()
+
+    # The leader exited. Give both pipes a single, shared drain deadline.
+    done, pending = await asyncio.wait(pending, timeout=_PIPE_DRAIN_SECONDS)
+    if pending:
+        _close_output_pipes(process)
+        for reader in pending:
+            reader.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    for reader in done:
+        reader.result()
+    return process.returncode
+
+
 async def _settle_process_monitor(job: BackgroundJob) -> None:
     """Drain the killed process monitor before releasing its temporary output file."""
     task = job.task
@@ -659,35 +691,37 @@ def start_process_monitor(
             log.warning("bash/background_finalize_failed job_id=%s error=%s", job.job_id, exc)
 
     async def monitor() -> None:
+        readers = existing_readers or tuple(
+            asyncio.create_task(_drain_pipe_to_job(pipe, job))
+            for pipe in (getattr(process, "stdout", None), getattr(process, "stderr", None))
+            if pipe is not None
+        )
         returncode = None
         try:
-            if existing_readers:
-                await asyncio.gather(*existing_readers)
-            else:
-                # Chunk reads handle arbitrarily long lines and drain buffered
-                # bytes even if the process exited before this task ran.
-                pipes = [pipe for pipe in (getattr(process, "stdout", None), getattr(process, "stderr", None)) if pipe is not None]
-                if len(pipes) == 1:
-                    await _drain_pipe_to_job(pipes[0], job)
-                elif len(pipes) > 1:
-                    await asyncio.gather(*(_drain_pipe_to_job(pipe, job) for pipe in pipes))
-            job.finish_output()
-            returncode = await process.wait()
+            returncode = await _wait_for_command(process, readers, job)
         except Exception as exc:
             job.output_error = f"Failed to read background output: {exc}"
             log.warning("bash/background_read_failed job_id=%s error=%s", job.job_id, exc)
+            # A failed reader must not strand a writer on a full pipe, or
+            # publish a terminal status while the shell is still running.
+            _close_output_pipes(process)
+            returncode = process.returncode if process.returncode is not None else await process.wait()
         finally:
-            job.finish_output()
+            for reader in readers:
+                if not reader.done():
+                    reader.cancel()
+            if readers:
+                await asyncio.gather(*readers, return_exceptions=True)
             if on_exit is not None:
                 if returncode is None and is_process_group_alive(process):
                     start_cleanup(finalize(None), name="bash-finalize-writes", owner=("bash-writes", id(job)))
                 else:
                     await finalize(returncode)
 
-        if returncode is None:
-            returncode = getattr(process, "returncode", None)
         if job.is_active:
-            status = "completed" if returncode == 0 and not job.output_error else "failed"
+            job.output.finish()
+            await registry.prepare_stream_result(job, returncode)
+            status = "completed" if returncode == 0 else "failed"
             registry.settle(
                 job.job_id,
                 status="cancelled" if job.cancel_cause else status,
@@ -714,7 +748,7 @@ def attach_process_job(
     lifetime: str = BASH_LIFETIME_TURN,
     entry: str = "explicit",
     job_id: str | None = None,
-    origin_call_id: str = "",
+    invocation_context: ToolInvocationContext | None = None,
     origin_tool_name: str = "bash",
     existing_readers: tuple[asyncio.Task[Any], ...] = (),
     on_exit: Callable[[int | None], Awaitable[None]] | None = None,
@@ -731,10 +765,7 @@ def attach_process_job(
         # process.wait(), which can otherwise wait for pipe EOF after exit.
         reader = job.task
         if reader is None or reader.done():
-            transport = getattr(process, "_transport", None)
-            pipe = transport.get_pipe_transport(1) if transport is not None else None
-            if pipe is not None:
-                pipe.close()
+            _close_output_pipes(process)
 
         await BashTool._kill_process_tree(process)
         if job.exit_code is None and getattr(process, "returncode", None) is not None:
@@ -788,11 +819,9 @@ def attach_process_job(
         lifetime=lifetime,  # type: ignore[arg-type]
         entry=entry,  # type: ignore[arg-type]
         job_id=job_id,
-        origin_call_id=origin_call_id,
+        invocation_context=invocation_context,
         origin_tool_name=origin_tool_name,
         cancel_fn=_cancel_process,
-        # A promoted writer must finish bookkeeping before publishing completion.
-        poll_returncode_fn=None if on_exit else lambda: getattr(process, "returncode", None),
         is_alive_fn=lambda: is_process_group_alive(process, job_holder[0].task if job_holder else None),
         process=process,
         output_max_memory_bytes=_BACKGROUND_MEMORY_BYTES,
@@ -1396,7 +1425,7 @@ class BashTool(JobAwareTool):
         shell = "PowerShell" if powershell else "bash"
         listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
         python = managed_python_shell_command(self.shell_name)
-        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Foreground timeout (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) in seconds; commands still running on timeout are promoted to a background job instead of being killed. Background starts return a job_id for job_output, job_list, and job_kill.
+        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Commands still running after {self.default_timeout_seconds}s move to a background job. The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
 Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
@@ -1425,22 +1454,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         "Quote file paths with spaces using double quotes."
                     ),
                 },
-                "timeout": {
-                    "type": "integer",
-                    "description": (
-                        "Optional: Foreground wait threshold in seconds "
-                        f"(default: {self.default_timeout_seconds}, "
-                        f"max: {self.max_timeout_seconds}). "
-                        "On expiry the command moves to a background job instead of being killed. "
-                        "Only applies to foreground commands."
-                    ),
-                    "minimum": 1,
-                    "maximum": self.max_timeout_seconds,
-                    "default": self.default_timeout_seconds,
-                },
                 "run_in_background": {
                     "type": "boolean",
-                    "description": "Optional: Set to true to run the command in the background and return a job_id immediately. Use job_output, job_list, and job_kill to inspect or stop it.",
+                    "description": "Start a job and return its job_id immediately. The turn waits for completion. Use job_output or job_list to inspect it and job_kill to stop services when done.",
                     "default": False,
                 },
                 "temporary_files": {
@@ -1448,21 +1464,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     "items": {"type": "string"},
                     "maxItems": 64,
                     "description": "New disposable output files this foreground command will create, relative to the workspace (not inline cd). Parents must exist. Runtime reserves absent paths; existing files cannot be adopted. Write reserved files in place. Later exact rm is approval-free only while unchanged and unpublished.",
-                },
-                "lifetime": {
-                    "type": "string",
-                    "enum": [BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME],
-                    "description": (
-                        "Optional background-job lifetime. 'turn' (default) is for "
-                        "bounded work and checks that belong to this turn: the turn "
-                        "stays open until turn-scoped jobs finish or are stopped with "
-                        "job_kill, and completions are delivered automatically. "
-                        "Use 'runtime' only for long-lived services that should keep "
-                        "running after the final response (e.g. a dev/preview server "
-                        "the user wants to inspect): 'runtime' jobs do not block turn "
-                        "completion and stay alive until job_kill, a restart, or client exit."
-                    ),
-                    "default": BASH_LIFETIME_TURN,
                 },
             },
             "required": ["command"],
@@ -1472,9 +1473,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
     async def execute(
         self,
         command: str,
-        timeout: int | None = None,
+        *,
         run_in_background: bool = False,
-        lifetime: str = BASH_LIFETIME_TURN,
         temporary_files: list[str] | None = None,
         _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
@@ -1492,8 +1492,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 if SKILL_SCRATCH_ENV in command.upper() or str(self._skill_scratch_dir.path) in command:
                     return _bash_failure(str(exc), exit_code=-1, raw_output={"code": exc.code})
         return await self._execute_command(
-            command, approvals=approvals, timeout=timeout, run_in_background=run_in_background,
-            lifetime=lifetime, temporary_files=temporary_files,
+            command, approvals=approvals, run_in_background=run_in_background,
+            temporary_files=temporary_files,
             invocation_context=_invocation_context,
         )
 
@@ -1502,40 +1502,15 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         command: str,
         *,
         approvals: set[str],
-        timeout: int | None = None,
         run_in_background: bool = False,
-        lifetime: str = BASH_LIFETIME_TURN,
         temporary_files: list[str] | None = None,
         invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
-        """Execute shell command with optional background execution.
-
-        Args:
-            command: The shell command to execute
-            timeout: Timeout in seconds. Uses the configured default when omitted.
-            run_in_background: Set true to run command in background
-            lifetime: Background process lifetime (`turn` or `runtime`)
-
-        Returns:
-            BashExecutionResult with command output and status
-        """
-
         reservations = {}
         transferred = False
         try:
             if temporary_files and (run_in_background or len(temporary_files) > 64):
                 raise ValueError("temporary_files supports at most 64 foreground output files")
-            if lifetime not in _BASH_LIFETIMES:
-                error = (
-                    "BASH_INVALID_LIFETIME: lifetime must be 'turn' or 'runtime'."
-                )
-                return _bash_failure(error, exit_code=1)
-            if lifetime == BASH_LIFETIME_RUNTIME and not run_in_background:
-                error = (
-                    "BASH_INVALID_LIFETIME: lifetime='runtime' requires "
-                    "run_in_background=true."
-                )
-                return _bash_failure(error, exit_code=1)
             if len(command) > MAX_BASH_COMMAND_CHARS:
                 error = (
                     "BASH_ARGUMENT_TOO_LARGE: bash.command is "
@@ -1829,20 +1804,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             if danger_reason:
                 await asyncio.to_thread(self._backup_rm_targets, command)
 
-            # Validate timeout against the configured foreground bounds.
-            if timeout is None or timeout < 1:
-                timeout = self.default_timeout_seconds
-            elif timeout > self.max_timeout_seconds:
-                timeout = self.max_timeout_seconds
-
             if tool_cancellation_requested():
                 error = "Command cancelled before launch."
                 return _bash_failure(error, exit_code=-1)
 
             registry = self._resolve_registry(invocation_context)
-            origin_call_id = (
-                invocation_context.parent_tool_call_id if invocation_context is not None else ""
-            )
 
             async def finish_writes(exit_code: int | None) -> None:
                 nonlocal reservations
@@ -1881,10 +1847,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     process=process,
                     command=command,
                     owner_id=self.process_owner_id,
-                    lifetime=lifetime,
                     entry="explicit",
                     on_exit=finalize,
-                    origin_call_id=origin_call_id,
+                    invocation_context=invocation_context,
                     origin_tool_name=self.name,
                 )
 
@@ -1895,50 +1860,41 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     status=job.status,
                     exit_code=job.exit_code,
                     bash_id=job.job_id,
-                    lifetime=lifetime,
+                    lifetime=job.lifetime,
                     raw_output={
                         "code": "BACKGROUND_JOB_STARTED",
                         "job_id": job.job_id,
                         "kind": "bash",
-                        "lifetime": lifetime,
+                        "lifetime": job.lifetime,
                     },
                 )
 
             else:
                 # Foreground execution: stream stdout/stderr so timeout can promote to background.
                 process = await self._create_subprocess(command, merge_stderr=False)
-                has_pipes = (
-                    getattr(process, "stdout", None) is not None
-                    or getattr(process, "stderr", None) is not None
-                )
                 stdout_chunks: list[bytes] = []
                 stderr_chunks: list[bytes] = []
                 promoted_job: list[BackgroundJob] = []
 
                 async def _read_stream(stream: Any, target: list[bytes]) -> None:
-                    if stream is None:
-                        return
                     while chunk := await stream.read(_BACKGROUND_READ_CHUNK_BYTES):
                         if promoted_job:
                             promoted_job[0].append_output(chunk)
                         else:
                             target.append(chunk)
 
-                stdout_reader = asyncio.create_task(_read_stream(getattr(process, "stdout", None), stdout_chunks)) if has_pipes else None
-                stderr_reader = asyncio.create_task(_read_stream(getattr(process, "stderr", None), stderr_chunks)) if has_pipes else None
-
-                if has_pipes:
-                    async def _wait_complete() -> tuple[bytes, bytes]:
-                        readers = [r for r in (stdout_reader, stderr_reader) if r is not None]
-                        if readers:
-                            await asyncio.gather(*(asyncio.shield(r) for r in readers))
-                        await process.wait()
-                        return b"".join(stdout_chunks), b"".join(stderr_chunks)
-
-                    communicate_task = asyncio.create_task(_wait_complete())
+                readers = tuple(
+                    asyncio.create_task(_read_stream(stream, chunks))
+                    for stream, chunks in ((getattr(process, "stdout", None), stdout_chunks),
+                                           (getattr(process, "stderr", None), stderr_chunks))
+                    if stream is not None
+                )
+                if readers:
+                    communicate_task = asyncio.create_task(_wait_for_command(process, readers))
                 else:
                     communicate_task = asyncio.create_task(process.communicate())
                 try:
+                    timeout = self.default_timeout_seconds
                     deadline = time.monotonic() + timeout
                     resource_error: str | None = None
                     while not communicate_task.done():
@@ -1947,6 +1903,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             return _bash_failure(error, exit_code=-1)
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
+                            if readers and process.returncode is not None:
+                                await asyncio.shield(communicate_task)
                             break
                         try:
                             await asyncio.wait_for(
@@ -1954,6 +1912,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                                 timeout=min(_FOREGROUND_RESOURCE_POLL_SECONDS, remaining),
                             )
                         except asyncio.TimeoutError:
+                            if readers and process.returncode is not None:
+                                continue
                             rss_bytes = self._process_tree_rss_bytes(process)
                             if (
                                 rss_bytes is not None
@@ -1969,7 +1929,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     if (
                         resource_error is None
                         and not communicate_task.done()
-                        and has_pipes
+                        and readers
                         and self.promote_on_timeout
                         and registry.has_capacity(self.process_owner_id)
                     ):
@@ -1986,9 +1946,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             owner_id=self.process_owner_id,
                             lifetime=BASH_LIFETIME_TURN,
                             entry="handoff",
-                            origin_call_id=origin_call_id,
+                            invocation_context=invocation_context,
                             origin_tool_name=self.name,
-                            existing_readers=tuple(r for r in (stdout_reader, stderr_reader) if r is not None),
+                            existing_readers=readers,
                             on_registered=promoted_job.append,
                             on_exit=finalize,
                         )
@@ -2029,7 +1989,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             "this step, and continue with a warning when possible."
                         )
                         return _bash_failure(error_msg, exit_code=-1)
-                    stdout, stderr = communicate_task.result()
+                    if readers:
+                        communicate_task.result()
+                        stdout, stderr = b"".join(stdout_chunks), b"".join(stderr_chunks)
+                    else:
+                        stdout, stderr = communicate_task.result()
 
                     # Decode output
                     stdout_text = stdout.decode("utf-8", errors="replace")
@@ -2102,13 +2066,16 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
                 finally:
                     if not transferred:
-                        readers = [t for t in (stdout_reader, stderr_reader) if t is not None]
                         for t in readers:
                             if not t.done():
                                 t.cancel()
                         if (process.returncode is None or not communicate_task.done()
                                 or getattr(process, "_box_agent_windows_job", None)):
                             await self._cleanup_foreground_process(process, communicate_task)
+                        elif readers and is_process_group_alive(process):
+                            # The foreground caller has no job_id with which to stop leftover children.
+                            start_cleanup(self._kill_process_tree(process), name="bash-reap-group",
+                                          owner=("bash", id(process)))
                         if readers:
                             await asyncio.gather(*readers, return_exceptions=True)
                         if guard_task := getattr(process, "_box_agent_guard_task", None):

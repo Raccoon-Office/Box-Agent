@@ -244,8 +244,6 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     image = tools is None or "generate_image" in tools
     background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
     preview_directory = '"$PWD"'
-    # Turn/runtime semantics and cleanup live in the bash ``lifetime``
-    # parameter; the system prompt only routes previews away from file://.
     preview_guidance = (
         "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`；用 bash 后台运行 "
         "`${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 "
