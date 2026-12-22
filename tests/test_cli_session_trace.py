@@ -87,7 +87,7 @@ def cli_trace_setup(tmp_path, monkeypatch):
         ),
         tools=ToolsConfig(
             enable_mcp=False, enable_skills=False, enable_bash=False,
-            enable_file_tools=False, enable_todo=False, enable_plan=False,
+            enable_file_tools=False, enable_todo=False,
             enable_sub_agent=False, allow_full_access=True,
         ),
     )

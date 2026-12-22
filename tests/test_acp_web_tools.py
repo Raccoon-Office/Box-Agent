@@ -59,7 +59,7 @@ def _config(workspace):
         agent=AgentConfig(workspace_dir=str(workspace)),
         tools=ToolsConfig(
             enable_bash=False, enable_file_tools=False, enable_todo=False,
-            enable_plan=False, enable_sub_agent=False, enable_skills=False,
+            enable_sub_agent=False, enable_skills=False,
             mcp=MCPConfig(deferred_loading_enabled=True),
         ),
     )

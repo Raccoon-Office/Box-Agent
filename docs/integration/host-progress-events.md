@@ -1,13 +1,13 @@
 # Host progress event integration
 
-Box-Agent emits agent text, tool calls, and structured tool progress through ACP session updates. Host UIs should treat `rawOutput.type` as the discriminator for structured execution state. Do not infer sub-agent state from generic fields such as `rawInput.task`; tools like `todo_write` also have a `task` argument.
+Box-Agent emits agent text, tool calls, and structured tool progress through ACP session updates. Host UIs should treat `rawOutput.type` as the discriminator for structured execution state. Do not infer sub-agent state from generic fields such as `rawInput.task`; other tools can also carry task descriptions.
 
 ## Rendering model
 
 Recommended host layout:
 
 - Main conversation: assistant text, final answer, and user-visible fatal errors.
-- Tool/activity cards: tool calls, sub-agent progress, plan snapshots, todo snapshots, artifacts, and web search metadata.
+- Tool/activity cards: tool calls, sub-agent progress, todo snapshots, artifacts, and web search metadata.
 - Default collapsed details: sub-agent internals should be grouped and collapsible, not appended one-by-one as chat messages.
 
 ## Turn usage and billing correlation
@@ -215,86 +215,12 @@ the parent `sub_agent` card and keep `sub_agent_progress` as the only
 discriminator for live child activity. The complete runtime contract and error
 codes are documented in [Sub-agent Delegation](../SUB_AGENT_DELEGATION.md).
 
-## Plan snapshots
+## Written proposals
 
-Plan tools emit a structured, user-visible plan through tool-call result `rawOutput`. This is the proposed approach for the task, not execution progress.
-
-When the user explicitly asks to plan first, Box-Agent may emit an early skeleton before the model finishes the full `plan_write` call:
-
-```json
-{
-  "type": "plan_snapshot",
-  "version": 1,
-  "action": "start",
-  "plan": {
-    "id": "pending",
-    "title": "正在制定执行方案",
-    "objective": "根据当前请求梳理目标、范围、步骤、验证方式和风险。",
-    "scope": "",
-    "status": "draft",
-    "steps": [],
-    "verification": [],
-    "risks": [],
-    "assumptions": [],
-    "createdAt": "...",
-    "updatedAt": "..."
-  },
-  "summary": {
-    "steps": 0,
-    "verification": 0,
-    "risks": 0,
-    "assumptions": 0
-  }
-}
-```
-
-ACP starts this flow when the current user request explicitly asks to plan first, for example `先规划一下`, `plan first`, or `/plan`. A host can request this flow with `_meta.forcePlanStart`. Box-Agent emits the early `action: "start"` skeleton before the model call and requires the model to publish the full plan through `plan_write`. If it answers before publishing a plan, Box-Agent gives it one retry.
-
-An explicit planning turn waits for confirmation unless the host sends `_meta.autoApprovePlan: true`. A confirmation reply continues the pending plan, and an explicit request such as `修改当前计划` can revise it. An ordinary request in the same session supersedes the pending plan and executes immediately. A model-initiated `plan_write` during an ordinary turn can publish a snapshot while execution continues.
-
-The full plan later replaces the skeleton with `action: "set"`:
-
-```json
-{
-  "type": "plan_snapshot",
-  "version": 1,
-  "action": "set",
-  "plan": {
-    "id": "1",
-    "title": "Plan host integration",
-    "objective": "Render plans separately from todo progress.",
-    "scope": "Box-Agent ACP payload and host rendering contract.",
-    "status": "active",
-    "steps": [
-      {
-        "id": "1",
-        "title": "Add plan_snapshot handling",
-        "details": "Dispatch by rawOutput.type."
-      }
-    ],
-    "verification": ["Check rawOutput.type in tool-call updates."],
-    "risks": ["Older runtimes do not emit plan_snapshot."],
-    "assumptions": ["Host renders structured rawOutput payloads."],
-    "createdAt": "...",
-    "updatedAt": "..."
-  },
-  "summary": {
-    "steps": 1,
-    "verification": 1,
-    "risks": 1,
-    "assumptions": 1
-  }
-}
-```
-
-Host behavior:
-
-- Render this as a plan/proposal panel, not as a checklist with completion state.
-- Replace the current plan state with `plan` for that session or message scope.
-- If `action` is `start`, render a draft/skeleton state and expect a later `set` to replace it.
-- If `action` is `clear` or `plan` is `null`, remove the current plan panel.
-- Treat `plan.status` as plan lifecycle (`draft`, `active`, `revised`, `complete`), not per-step progress.
-- Keep todo rendering separate; `plan_snapshot.steps` do not imply pending/in-progress/completed work.
+When a user explicitly asks for a plan first, render the assistant’s written proposal
+as a normal reply. The agent waits for confirmation before execution unless the
+host explicitly approves it. A user can revise the proposal or request a new task.
+A historical plan card does not start a new approval flow.
 
 ## Todo snapshots
 
@@ -303,20 +229,18 @@ Todo tools emit host-friendly snapshots through tool-call result `rawOutput`:
 ```json
 {
   "type": "todo_snapshot",
-  "action": "set",
+  "action": "create",
   "items": [
     {
       "id": "1",
       "task": "Plan host integration",
       "status": "in_progress",
-      "priority": "medium",
       "created_at": "..."
     },
     {
       "id": "2",
       "task": "Verify host snapshot",
       "status": "pending",
-      "priority": "medium",
       "created_at": "..."
     }
   ],
@@ -324,21 +248,22 @@ Todo tools emit host-friendly snapshots through tool-call result `rawOutput`:
     "total": 2,
     "completed": 0,
     "in_progress": 1,
-    "pending": 1
+    "pending": 1,
+    "blocked": 0,
+    "cancelled": 0
   }
 }
 ```
 
-Host behavior:
+The host replaces its checklist with the complete `items` returned for the
+session. A preview with `omitted_items` only represents part of that checklist.
+Keep the ID of each task as its identity. The model omits IDs on `create` and
+provides them on `update`. Each write can change several items. The final
+list may have zero or one active task. No automatic activation occurs.
 
-- Render this as a checklist/task panel.
-- Replace the current todo state with `items` for that session or message scope.
-- Treat every `todo_snapshot` as a complete snapshot, including results from filtered or single-item `todo_read` calls.
-- Use stable `items[].id` values as task identity. `set` preserves supplied existing IDs and allocates new IDs only for new tasks.
-- Every item in a non-empty `set` request must include `status`. While unfinished work remains, the complete list must contain exactly one `in_progress` item; empty or fully completed lists contain none.
-- `action: "transition"` may include an optional `transition` object with `completed_id` and `in_progress_id`; hosts do not need this field to consume the complete snapshot.
-- Do not classify `todo_write` as sub-agent work just because `rawInput.task` exists.
-- A `todo_read` result also includes `todo_snapshot`; it may omit `action` and `item`.
+A blocked or cancelled item carries a `reason`. Historical tasks can also have a
+`priority`. Filtered and single-item reads return the full snapshot in
+`rawOutput` and may omit `action`.
 
 ## Goal snapshots
 
@@ -394,11 +319,6 @@ function handleToolUpdate(update: ToolCallUpdate) {
     return;
   }
 
-  if (raw && typeof raw === 'object' && raw.type === 'plan_snapshot') {
-    replacePlanSnapshot(raw.plan, raw.summary);
-    return;
-  }
-
   if (raw && typeof raw === 'object' && raw.type === 'todo_snapshot') {
     replaceTodoSnapshot(raw.items, raw.summary);
     return;
@@ -416,7 +336,6 @@ function handleToolUpdate(update: ToolCallUpdate) {
 ## Compatibility notes
 
 - Older runtimes may return no `sub_agent_delegation` diagnostic; keep the generic parent tool-result renderer as fallback.
-- Older runtimes may not emit `plan_snapshot`; hosts should keep rendering ordinary assistant text and generic tool details as fallback.
 - Older runtimes may return todo results as plain text only; hosts should keep the generic tool renderer as fallback.
 - Older runtimes may emit `goal_snapshot.goal` with only `objective`, `status`, `createdAt`, and `updatedAt`; treat missing `evidence`, `progress`, `blockedReason`, and `completedBy` as empty/unknown.
 - `rawOutput.type` is the stable discriminator. Avoid title/text heuristics such as `title.includes("sub_agent")` or `rawInput.task`.

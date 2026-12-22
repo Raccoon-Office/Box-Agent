@@ -687,7 +687,7 @@ def test_workspace_file_tools_expose_only_write_file_for_transactional_writes(tm
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(),
-        tools=ToolsConfig(enable_bash=False, enable_todo=False, enable_plan=False),
+        tools=ToolsConfig(enable_bash=False, enable_todo=False),
     )
 
     add_workspace_tools(tools, config, tmp_path)

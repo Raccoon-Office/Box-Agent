@@ -106,7 +106,7 @@ async def test_raw_driver_choice_keeps_lazy_readiness_discovery_and_revocation(
                           memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),
         tools=ToolsConfig(enable_mcp=True, mcp_config_path=str(file), enable_skills=False,
                           enable_bash=False, enable_file_tools=False, enable_todo=False,
-                          enable_plan=False, enable_sub_agent=False))
+                          enable_sub_agent=False))
     config.plugins["cua"] = {"server_name": "desktop-raw", "tool_interface": "driver", "runtime": {
         "enabled": True, "mode": "external", "driver_path": "/host/old-driver", "endpoint": "/host/private.sock"}}
     llm = DriverSteps(attempts)

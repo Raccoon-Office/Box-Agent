@@ -32,7 +32,7 @@ async def make_adapter(tmp_path, monkeypatch, kernel, conn, **limits):
         agent=AgentConfig(workspace_dir=str(tmp_path), enable_memory=False,
                           enable_memory_extraction=False, memory_maintainer_enabled=False),
         tools=ToolsConfig(enable_file_tools=False, enable_bash=False, enable_todo=False,
-                          enable_plan=False, enable_sub_agent=False, enable_mcp=False,
+                          enable_sub_agent=False, enable_mcp=False,
                           enable_skills=False),
     )
     adapter = acp_module.BoxACPAgent(conn, config, DoneLLM(), [], "system")

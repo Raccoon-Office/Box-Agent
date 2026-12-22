@@ -4,7 +4,6 @@ import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from acp import PromptRequest, text_block
@@ -15,7 +14,7 @@ from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.test_acp import DoneLLM, DummyConn
 from tests.acp_helpers import acp_params
-from tests.test_core import CountingEchoTool, PlanWriteStubTool
+from tests.test_core import CountingEchoTool
 from tests.test_validate_table_tool import FIELDS, setup_gate
 
 
@@ -298,7 +297,7 @@ async def test_handoff_blocks_tools_without_changing_next_local_turn(
     tool = CountingEchoTool()
     tool.parallel_safe = parallel
     llm = CallingLLM('{"instruction":"Continue the analysis","dependency_paths":[]}')
-    adapter = BoxACPAgent(DummyConn(), config, llm, [tool, PlanWriteStubTool()], "system")
+    adapter = BoxACPAgent(DummyConn(), config, llm, [tool], "system")
     try:
         session_id = (await adapter.new_session(cwd=str(tmp_path), mcp_servers=[])).session_id
         state = adapter._sessions[session_id]
@@ -335,9 +334,7 @@ async def test_handoff_cannot_rewrite_the_pending_plan(handoff_session, monkeypa
     state = adapter._sessions[session_id]
     pending = {"required": True, "state": "pending", "request_id": "original-plan"}
     state.pending_plan_approval = pending.copy()
-    tool = state.agent.tools["plan_write"]
-    execute = AsyncMock(wraps=tool.execute)
-    monkeypatch.setattr(tool, "execute", execute)
+    assert "plan_write" not in state.agent.tools
     original_stream = llm.generate_stream
 
     async def call_plan(messages, tools=None, **kwargs):
@@ -354,7 +351,6 @@ async def test_handoff_cannot_rewrite_the_pending_plan(handoff_session, monkeypa
 
     monkeypatch.setattr(llm, "generate_stream", call_plan)
     response = await send(adapter, session_id)
-    execute.assert_not_awaited()
     assert state.pending_plan_approval == pending
     assert response.field_meta["cloudHandoff"] is True
 
@@ -363,9 +359,9 @@ async def test_handoff_cannot_rewrite_the_pending_plan(handoff_session, monkeypa
 @pytest.mark.parametrize("outcome", ["success", "invalid_json", "cancelled", "error"])
 @pytest.mark.parametrize(("pause_tool", "resume"), [
     (tool, mode)
-    for tool in ("plan_write", "request_user_input")
+    for tool in ("proposal", "request_user_input")
     for mode in ("memory", "reload", "validate")
-] + [("plan_write", "new_task")])
+] + [("proposal", "new_task")])
 async def test_handoff_preserves_paused_table_checks_for_local_resume(
     tmp_path, monkeypatch, pause_tool, outcome, resume,
 ):
@@ -379,10 +375,11 @@ async def test_handoff_preserves_paused_table_checks_for_local_resume(
     async def generate(messages, tools=None, **kwargs):
         nonlocal phase
         if phase == "pause":
-            arguments = (
-                {"action": "set", "title": "Original table task"} if pause_tool == "plan_write"
-                else {"question": "Continue?", "missing_fields": ["decision"]}
-            )
+            if pause_tool == "proposal":
+                yield StreamEvent(type="text", delta="I will validate the table after confirmation. Proceed?")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            arguments = {"question": "Continue?", "missing_fields": ["decision"]}
             yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[
                 ToolCall(id="pause-original", type="function", function=FunctionCall(
                     name=pause_tool, arguments=arguments,
@@ -419,13 +416,13 @@ async def test_handoff_preserves_paused_table_checks_for_local_resume(
         ),
     )
     adapter = BoxACPAgent(
-        DummyConn(), config, llm, [validation, PlanWriteStubTool(), RequestUserInputTool()], "system",
+        DummyConn(), config, llm, [validation, RequestUserInputTool()], "system",
     )
     try:
         session_id = (await adapter.new_session(cwd=str(tmp_path), mcp_servers=[])).session_id
         original_request = (
             f"Plan first, then process {path} completely"
-            if pause_tool == "plan_write" else f"Process {path} completely"
+            if pause_tool == "proposal" else f"Process {path} completely"
         )
         await adapter.prompt(session_id=session_id, prompt=[text_block(original_request)])
         state = adapter._sessions[session_id]
@@ -484,7 +481,7 @@ async def test_handoff_preserves_paused_table_checks_for_local_resume(
             await adapter.load_session(cwd=str(tmp_path), session_id=session_id, mcp_servers=[])
         phase = "validate" if resume == "validate" else "resume"
         llm.output = "Done"
-        approval = {"planApproval": {"decision": "approved"}} if pause_tool == "plan_write" else {}
+        approval = {"planApproval": {"decision": "approved"}} if pause_tool == "proposal" else {}
         response = await adapter.prompt(
             session_id=session_id, prompt=[text_block("Continue the original task")], autoApprovePlan=True,
             **approval,

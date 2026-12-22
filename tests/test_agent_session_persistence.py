@@ -31,7 +31,6 @@ from box_agent.session_log import (
 )
 from box_agent.session_projection import SessionProjection
 from box_agent.tools.base import Tool, ToolResult
-from box_agent.tools.plan_tool import PlanReadTool, PlanStore, PlanWriteTool
 from box_agent.tools.skill_loader import SkillLoader
 from box_agent.tools.skill_tool import GetSkillTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
@@ -1089,14 +1088,11 @@ async def test_compaction_without_native_replay_keeps_in_memory_surface(tmp_path
 async def test_agent_restores_goal_plan_and_todos_from_session_log(tmp_path):
     root = tmp_path / "sessions"
     log = SessionLog.create(root, session_id="domain-restore", cwd=tmp_path)
-    plan_store = PlanStore()
     todo_store = TodoStore()
     agent = Agent(
         llm_client=_ToolCallingLLM(),
         system_prompt="system",
         tools=[
-            PlanWriteTool(plan_store),
-            PlanReadTool(plan_store),
             TodoWriteTool(todo_store),
             TodoReadTool(todo_store),
         ],
@@ -1105,26 +1101,20 @@ async def test_agent_restores_goal_plan_and_todos_from_session_log(tmp_path):
         session_log=log,
     )
     agent.set_goal("persist state")
-    plan_result = await agent.tools["plan_write"].invoke(
-        {
-            "action": "set",
-            "title": "Durable plan",
-            "steps": [{"title": "Implement"}],
-        }
-    )
+    # A historical event must remain readable without registering its retired tools.
+    log.append("plan/write", {"plan": {"title": "Durable plan"}})
     todo_result = await agent.tools["todo_write"].invoke(
         {
-            "action": "set",
+            "action": "create",
             "todos": [
                 {
                     "task": "Implement",
                     "status": "in_progress",
-                    "priority": "high",
                 }
             ],
         }
     )
-    assert plan_result.success and todo_result.success
+    assert todo_result.success
     log.close()
 
     restored_log = SessionLog.open(
@@ -1132,14 +1122,11 @@ async def test_agent_restores_goal_plan_and_todos_from_session_log(tmp_path):
         session_id="domain-restore",
         cwd=tmp_path,
     )
-    restored_plan_store = PlanStore()
     restored_todo_store = TodoStore()
     restored_agent = Agent(
         llm_client=_ToolCallingLLM(),
         system_prompt="system",
         tools=[
-            PlanWriteTool(restored_plan_store),
-            PlanReadTool(restored_plan_store),
             TodoWriteTool(restored_todo_store),
             TodoReadTool(restored_todo_store),
         ],
@@ -1150,12 +1137,12 @@ async def test_agent_restores_goal_plan_and_todos_from_session_log(tmp_path):
 
     assert restored_agent.goal is not None
     assert restored_agent.goal.objective == "persist state"
-    assert restored_plan_store.get()["title"] == "Durable plan"
+    assert restored_log.replay().plan["title"] == "Durable plan"
     assert restored_todo_store.list()[0]["task"] == "Implement"
     restored_log.close()
 
 
-class _PlanCallingLLM:
+class _TodoCallingLLM:
     model = "test-model"
     max_output_tokens = 1024
 
@@ -1170,11 +1157,11 @@ class _PlanCallingLLM:
                 finish_reason="tool",
                 tool_calls=[
                     ToolCall(
-                        id="plan-call",
+                        id="todo-call",
                         type="function",
                         function=FunctionCall(
-                            name="plan_write",
-                            arguments={"action": "set", "title": "Must persist"},
+                            name="todo_write",
+                            arguments={"action": "create", "todos": [{"task": "Must persist", "status": "pending"}]},
                         ),
                     )
                 ],
@@ -1191,34 +1178,33 @@ async def test_state_persistence_failure_aborts_before_next_provider_call(
 ):
     root = tmp_path / "sessions"
     log = SessionLog.create(root, session_id="state-flush-failure", cwd=tmp_path)
-    llm = _PlanCallingLLM()
-    store = PlanStore()
+    llm = _TodoCallingLLM()
+    store = TodoStore()
     agent = Agent(
         llm_client=llm,
         system_prompt="system",
-        tools=[PlanWriteTool(store), PlanReadTool(store)],
+        tools=[TodoWriteTool(store), TodoReadTool(store)],
+        tool_interface_version=2,
         workspace_dir=str(tmp_path),
         deferred_mcp_loading_enabled=False,
         session_log=log,
     )
-    agent.add_user_message("make a plan")
+    agent.add_user_message("track a task")
     original_flush = log.flush
-    flush_count = 0
 
-    def fail_plan_flush():
-        nonlocal flush_count
-        flush_count += 1
-        if flush_count == 3:
+    def fail_todo_flush():
+        if log.events[-1]["type"] == "todo/write":
             log._failed = True
             raise SessionLogDurabilityError("disk full")
         original_flush()
 
-    monkeypatch.setattr(log, "flush", fail_plan_flush)
+    monkeypatch.setattr(log, "flush", fail_todo_flush)
 
     with pytest.raises(SessionLogDurabilityError, match="disk full"):
         _ = [event async for event in agent.run_events()]
 
     assert llm.calls == 1
+    assert not store.list()
     log.close()
 
 

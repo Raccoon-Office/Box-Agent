@@ -136,7 +136,6 @@ async def test_acp_public_path_reaches_plugin_composition_and_agent_loop_kernel(
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=False,
@@ -1978,7 +1977,7 @@ class TodoLLM:
                         function=FunctionCall(
                             name="todo_write",
                             arguments={
-                                "action": "set",
+                                "action": "create",
                                 "todos": [
                                     {
                                         "task": "Plan host integration",
@@ -2005,81 +2004,11 @@ class TodoLLM:
                         function=FunctionCall(
                             name="todo_write",
                             arguments={
-                                "action": "transition",
-                                "todo_id": "1",
-                                "next_todo_id": "2",
-                            },
-                        ),
-                    )
-                ],
-            )
-        else:
-            yield StreamEvent(type="text", delta="done")
-            yield StreamEvent(type="finish", finish_reason="stop")
-
-    async def generate(self, messages, tools=None):
-        return LLMResponse(content="general", finish_reason="stop")
-
-
-class PlanLLM:
-    def __init__(self):
-        self.calls = 0
-
-    async def generate_stream(self, messages, tools, **_):
-        self.calls += 1
-        if self.calls == 1:
-            yield StreamEvent(
-                type="finish",
-                finish_reason="tool_use",
-                tool_calls=[
-                    ToolCall(
-                        id="plan1",
-                        type="function",
-                        function=FunctionCall(
-                            name="plan_write",
-                            arguments={
-                                "action": "set",
-                                "title": "Plan host integration",
-                                "objective": "Render plans separately from todo progress.",
-                                "steps": [{"title": "Add plan_snapshot handling"}],
-                                "verification": ["Check rawOutput.type"],
-                            },
-                        ),
-                    )
-                ],
-            )
-        else:
-            yield StreamEvent(type="text", delta="done")
-            yield StreamEvent(type="finish", finish_reason="stop")
-
-    async def generate(self, messages, tools=None):
-        return LLMResponse(content="general", finish_reason="stop")
-
-
-class PlanAfterRetryLLM:
-    def __init__(self):
-        self.calls = 0
-
-    async def generate_stream(self, messages, tools, **_):
-        self.calls += 1
-        if self.calls == 1:
-            yield StreamEvent(type="text", delta="draft answer")
-            yield StreamEvent(type="finish", finish_reason="stop")
-        elif self.calls == 2:
-            yield StreamEvent(
-                type="finish",
-                finish_reason="tool_use",
-                tool_calls=[
-                    ToolCall(
-                        id="plan-retry",
-                        type="function",
-                        function=FunctionCall(
-                            name="plan_write",
-                            arguments={
-                                "action": "set",
-                                "title": "Forced host plan",
-                                "objective": "Render a full plan after a forced host request.",
-                                "steps": [{"title": "Publish plan_write"}],
+                                "action": "update",
+                                "todos": [
+                                    {"id": "1", "status": "completed"},
+                                    {"id": "2", "status": "in_progress"},
+                                ],
                             },
                         ),
                     )
@@ -2094,33 +2023,18 @@ class PlanAfterRetryLLM:
 
 
 class PlanApprovalThenEchoLLM:
-    def __init__(self, *, revise=False):
+    def __init__(self, *, revise=False, execute=False):
         self.calls = 0
         self.revise = revise
+        self.execute = execute
 
     async def generate_stream(self, messages, tools, **_):
         self.calls += 1
-        if self.calls == 1 or (self.revise and self.calls == 3):
-            yield StreamEvent(
-                type="finish",
-                finish_reason="tool_use",
-                tool_calls=[
-                    ToolCall(
-                        id=f"plan-approval-{self.calls}",
-                        type="function",
-                        function=FunctionCall(
-                            name="plan_write",
-                            arguments={
-                                "action": "set",
-                                "title": "Approval-gated plan" if self.calls == 1 else "Revised plan",
-                                "objective": "Wait for host approval before echoing.",
-                                "steps": [{"title": "Call echo after approval"}],
-                            },
-                        ),
-                    )
-                ],
-            )
-        elif self.calls == 2:
+        if (not self.execute and self.calls == 1) or (self.revise and self.calls == 2):
+            text = "Approval-gated plan" if self.calls == 1 else "Revised plan"
+            yield StreamEvent(type="text", delta=text)
+            yield StreamEvent(type="finish", finish_reason="stop")
+        elif self.calls == (1 if self.execute else 2):
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool_use",
@@ -8672,7 +8586,7 @@ def _acp_permission_config(layout, *, full_access=False, officev3=None):
         agent=AgentConfig(workspace_dir=str(layout.profile / "workspace"), max_steps=1,
                           enable_memory=False, enable_memory_extraction=False),
         tools=ToolsConfig(allow_full_access=full_access, enable_mcp=False,
-                          enable_sub_agent=False, enable_plan=False, enable_todo=False),
+                          enable_sub_agent=False, enable_todo=False),
     )
     if officev3 is not None:
         config.officev3 = officev3
@@ -9478,74 +9392,19 @@ async def test_acp_emits_todo_snapshot_raw_output(tmp_path):
         and update.update.rawOutput.get("type") == "todo_snapshot"
     ]
     assert any(
-        snapshot["action"] == "set"
+        snapshot["action"] == "create"
         and [item["task"] for item in snapshot["items"]]
         == ["Plan host integration", "Verify host snapshot"]
         and snapshot["summary"]
-        == {"total": 2, "completed": 0, "in_progress": 1, "pending": 1}
+        == {"total": 2, "completed": 0, "in_progress": 1, "pending": 1, "blocked": 0, "cancelled": 0}
         for snapshot in todo_snapshots
     )
     assert any(
-        snapshot["action"] == "transition"
+        snapshot["action"] == "update"
         and [item["id"] for item in snapshot["items"]] == ["1", "2"]
         and [item["status"] for item in snapshot["items"]]
         == ["completed", "in_progress"]
-        and snapshot["transition"]
-        == {"completed_id": "1", "in_progress_id": "2"}
         for snapshot in todo_snapshots
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("language,title", [("zh", "正在制定执行方案"), ("zh-TW", "正在制定執行計畫")])
-async def test_acp_emits_plan_snapshot_raw_output(tmp_path, language, title):
-    config = Config(
-        llm=LLMConfig(api_key="test-key"),
-        agent=AgentConfig(tool_interface_version=1, max_steps=3, workspace_dir=str(tmp_path)),
-        tools=ToolsConfig(enable_sub_agent=False),
-    )
-    conn = DummyConn()
-    agent = BoxACPAgent(conn, config, PlanLLM(), [], "system")
-
-    session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
-    response = await agent.prompt(
-        **acp_params(SimpleNamespace(sessionId=session.sessionId, field_meta={"ui_language": language},
-                                    prompt=[{"text": "开发一个 React 个人介绍网站，先做规划"}]))
-    )
-
-    assert response.stopReason == "end_turn"
-    plan_update_indexes = [
-        index
-        for index, update in enumerate(conn.updates)
-        if getattr(update.update, "rawOutput", None)
-        and isinstance(update.update.rawOutput, dict)
-        and update.update.rawOutput.get("type") == "plan_snapshot"
-    ]
-    assert plan_update_indexes
-    first_plan_update = conn.updates[plan_update_indexes[0]].update
-    first_plan_tool_id = first_plan_update.toolCallId
-    assert first_plan_update.status == "completed"
-    assert any(
-        index < plan_update_indexes[0]
-        and getattr(update.update, "sessionUpdate", None) == "tool_call"
-        and update.update.toolCallId == first_plan_tool_id
-        and update.update.title == title
-        for index, update in enumerate(conn.updates)
-    )
-    plan_outputs = [
-        update.update.rawOutput
-        for update in conn.updates
-        if getattr(update.update, "rawOutput", None)
-        and isinstance(update.update.rawOutput, dict)
-        and update.update.rawOutput.get("type") == "plan_snapshot"
-    ]
-    assert plan_outputs[0]["action"] == "start"
-    assert plan_outputs[0]["plan"]["status"] == "draft"
-    assert any(
-        output.get("action") == "set"
-        and output["plan"]["title"] == "Plan host integration"
-        and output["summary"]["steps"] == 1
-        for output in plan_outputs
     )
 
 
@@ -9557,7 +9416,7 @@ async def test_acp_session_meta_force_plan_start_hint_is_one_shot(tmp_path):
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    llm = PlanAfterRetryLLM()
+    llm = DoneLLM()
     agent = BoxACPAgent(conn, config, llm, [], "system")
 
     session = await agent.new_session(
@@ -9595,7 +9454,7 @@ async def test_acp_prompt_meta_force_plan_start_is_hint_only(tmp_path):
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    llm = PlanAfterRetryLLM()
+    llm = DoneLLM()
     agent = BoxACPAgent(conn, config, llm, [], "system")
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
@@ -9626,7 +9485,7 @@ async def test_acp_history_plan_snapshot_does_not_force_plan_for_short_reply(tmp
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    llm = PlanAfterRetryLLM()
+    llm = DoneLLM()
     agent = BoxACPAgent(conn, config, llm, [], "system")
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
@@ -9666,7 +9525,7 @@ async def test_acp_history_plan_snapshot_does_not_force_plan_from_host_hint(tmp_
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    llm = PlanAfterRetryLLM()
+    llm = DoneLLM()
     agent = BoxACPAgent(conn, config, llm, [], "system")
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
@@ -9703,7 +9562,7 @@ async def test_acp_latest_user_plan_request_still_triggers_plan_with_history(tmp
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    llm = PlanAfterRetryLLM()
+    llm = DoneLLM()
     agent = BoxACPAgent(conn, config, llm, [], "system")
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
@@ -9724,9 +9583,9 @@ plan: {"title": "旧计划", "steps": []}
     )
 
     assert response.stopReason == "end_turn"
-    assert llm.calls == 2
+    assert llm.calls == 1
     assert agent._sessions[session.sessionId].pending_plan_approval is not None
-    assert any(
+    assert not any(
         getattr(update.update, "rawOutput", None)
         and isinstance(update.update.rawOutput, dict)
         and update.update.rawOutput.get("type") == "plan_snapshot"
@@ -9760,7 +9619,7 @@ async def test_acp_prompt_text_plan_request_waits_for_approval_without_meta(tmp_
     state = agent._sessions[session.sessionId]
     assert state.pending_plan_approval is not None
     assert state.pending_plan_approval["state"] == "pending"
-    assert any(
+    assert not any(
         getattr(update.update, "rawOutput", None)
         and update.update.rawOutput.get("type") == "plan_snapshot"
         and update.update.rawOutput.get("approval", {}).get("state") == "pending"
@@ -9780,7 +9639,7 @@ async def test_acp_prompt_text_plan_request_auto_approves_with_meta(tmp_path):
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    llm = PlanApprovalThenEchoLLM()
+    llm = PlanApprovalThenEchoLLM(execute=True)
     agent = BoxACPAgent(conn, config, llm, [EchoTool()], "system")
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
@@ -9793,7 +9652,7 @@ async def test_acp_prompt_text_plan_request_auto_approves_with_meta(tmp_path):
     )
 
     assert response.stopReason == "end_turn"
-    assert llm.calls == 3
+    assert llm.calls == 2
     state = agent._sessions[session.sessionId]
     assert state.pending_plan_approval is None
     plan_outputs = [
@@ -9803,8 +9662,7 @@ async def test_acp_prompt_text_plan_request_auto_approves_with_meta(tmp_path):
         and isinstance(update.update.rawOutput, dict)
         and update.update.rawOutput.get("type") == "plan_snapshot"
     ]
-    assert any(output.get("action") == "set" for output in plan_outputs)
-    assert not any(output.get("approval", {}).get("state") == "pending" for output in plan_outputs)
+    assert not plan_outputs
     assert any(
         getattr(update.update, "toolCallId", "") == "echo-after-approval"
         and getattr(update.update, "status", None) == "completed"
@@ -9814,19 +9672,19 @@ async def test_acp_prompt_text_plan_request_auto_approves_with_meta(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("meta", [{}, {"autoApprovePlan": True}])
-async def test_acp_ordinary_task_executes_after_model_writes_plan(tmp_path, meta):
+async def test_acp_ordinary_task_executes_without_plan_tools(tmp_path, meta):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(tool_interface_version=1, max_steps=3, workspace_dir=str(tmp_path)),
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    llm = PlanApprovalThenEchoLLM()
+    llm = PlanApprovalThenEchoLLM(execute=True)
     agent = BoxACPAgent(conn, config, llm, [EchoTool()], "system")
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     state = agent._sessions[session.sessionId]
-    state.agent.local_tool_exposure.require_tools(["plan_write"])
+    assert {"plan_read", "plan_write"}.isdisjoint(state.agent.tools)
     response = await agent.prompt(
         **acp_params(SimpleNamespace(
             sessionId=session.sessionId,
@@ -9836,7 +9694,7 @@ async def test_acp_ordinary_task_executes_after_model_writes_plan(tmp_path, meta
     )
 
     assert response.stopReason == "end_turn"
-    assert llm.calls == 3
+    assert llm.calls == 2
     assert state.pending_plan_approval is None
     plan_outputs = [
         update.update.rawOutput
@@ -9844,8 +9702,7 @@ async def test_acp_ordinary_task_executes_after_model_writes_plan(tmp_path, meta
         if isinstance(getattr(update.update, "rawOutput", None), dict)
         and update.update.rawOutput.get("type") == "plan_snapshot"
     ]
-    assert [output["action"] for output in plan_outputs] == ["set"]
-    assert "approval" not in plan_outputs[0]
+    assert not plan_outputs
     assert any(
         getattr(update.update, "toolCallId", "") == "echo-after-approval"
         and getattr(update.update, "status", None) == "completed"
@@ -9919,7 +9776,7 @@ async def test_acp_explicit_plan_revision_waits_for_a_new_confirmation(tmp_path,
 
     assert state.pending_plan_approval["state"] == "pending"
     assert state.pending_plan_approval["request_id"] != original_approval
-    assert state.pending_plan_approval["title"] == "Revised plan"
+    assert state.agent.messages[-1].content == "Revised plan"
     assert not any(
         getattr(update.update, "toolCallId", "") == "echo-after-approval"
         and getattr(update.update, "status", None) == "completed"
@@ -9950,17 +9807,10 @@ async def test_acp_plan_approval_text_continues_pending_plan(tmp_path):
     state = agent._sessions[session.sessionId]
     assert state.pending_plan_approval is not None
     assert state.pending_plan_approval["state"] == "pending"
-    plan_outputs = [
-        update.update.rawOutput
-        for update in conn.updates
-        if getattr(update.update, "rawOutput", None)
-        and isinstance(update.update.rawOutput, dict)
-        and update.update.rawOutput.get("type") == "plan_snapshot"
-    ]
-    assert any(
-        output.get("approval", {}).get("state") == "pending"
-        and output["plan"]["title"] == "Approval-gated plan"
-        for output in plan_outputs
+    assert state.agent.messages[-1].content == "Approval-gated plan"
+    assert not any(
+        (getattr(u.update, "rawOutput", None) or {}).get("type") == "plan_snapshot"
+        for u in conn.updates if isinstance(getattr(u.update, "rawOutput", None), dict)
     )
 
     approval_prompt = """以下是当前会话最近的上下文，请在此基础上继续回答：

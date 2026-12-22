@@ -93,7 +93,7 @@ async def test_cli_session_asks_before_writing_outside_the_workspace(
             memory_promotion_proposal_enabled=False,
         ),
         tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_bash=False, enable_todo=False,
-                          enable_plan=False, enable_sub_agent=False, allow_full_access=False),
+                          enable_sub_agent=False, allow_full_access=False),
     )
     provider = _WritesOutside(outside)
     typed = ["Save the shared file", "/exit"]

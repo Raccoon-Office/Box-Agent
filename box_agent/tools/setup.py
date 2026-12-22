@@ -70,7 +70,6 @@ from box_agent.tools.memory_tool import (
     MemoryWriteTool,
 )
 from box_agent.tools.obsidian_tool import obsidian_tool_registrations
-from box_agent.tools.plan_tool import PlanReadTool, PlanStore, PlanWriteTool
 from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 from box_agent.tools.request_user_decision_tool import RequestUserDecisionTool
 from box_agent.tools.request_user_input_tool import RequestUserInputTool
@@ -910,18 +909,6 @@ def _workspace_tool_registrations(
         yield "todo_write", create_todo_write
         yield "todo_read", lambda: TodoReadTool(todo_store)
         _out(f"{Colors.GREEN}✅ Loaded todo tools (todo_write, todo_read){Colors.RESET}")
-
-    if getattr(config.tools, "enable_plan", True):
-        plan_store = None
-
-        def create_plan_write():
-            nonlocal plan_store
-            plan_store = PlanStore()
-            return PlanWriteTool(plan_store)
-
-        yield "plan_write", create_plan_write
-        yield "plan_read", lambda: PlanReadTool(plan_store)
-        _out(f"{Colors.GREEN}✅ Loaded plan tools (plan_write, plan_read){Colors.RESET}")
 
     yield "request_user_input", RequestUserInputTool
     _out(f"{Colors.GREEN}✅ Loaded user-input request tool{Colors.RESET}")

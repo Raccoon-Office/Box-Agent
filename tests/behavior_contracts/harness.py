@@ -173,7 +173,7 @@ class BoxEngine:
             'enable_memory': False, 'enable_memory_extraction': False,
             'memory_maintainer_enabled': False,
             'tools': {'enable_file_tools': True, 'enable_bash': False,
-                      'enable_todo': False, 'enable_plan': True,
+                      'enable_todo': False,
                       'enable_sub_agent': False, 'enable_skills': False,
                       'enable_mcp': False, 'allow_full_access': False},
         }))

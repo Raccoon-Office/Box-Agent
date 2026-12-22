@@ -23,7 +23,6 @@ from box_agent.tool_result_storage import (
 )
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.file.read_tool import ReadTool
-from box_agent.tools.plan_tool import PlanReadTool, PlanStore, PlanWriteTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.output_capture import OUTPUT_REPLY_BYTES, OutputCapture
 
@@ -168,77 +167,32 @@ def test_raw_json_is_complete_and_small_status_fields_keep_their_types(tmp_path)
     assert result.raw_output == raw  # Internal tool data is never mutated.
 
 
-@pytest.mark.parametrize("save_fails", [False, True])
-@pytest.mark.parametrize("read_back", [False, True])
-async def test_large_plan_keeps_host_fields_and_steps_after_shared_delivery(tmp_path, monkeypatch, save_fails, read_back):
-    store = PlanStore()
-    tool = PlanWriteTool(store)
-    result = await tool.execute(
-        action="set", title="Migration plan", objective="Preserve existing behavior",
-        steps=[{"title": f"Step {index}", "details": "HEAD" + "x" * 3000 + "TAIL"} for index in range(24)],
-        verification=["Verify the migration"],
-    )
-    if read_back:
-        tool = PlanReadTool(store)
-        result = await tool.execute()
-    original = result.raw_output
-    assert len(json.dumps(original).encode()) > MAX_RAW_OUTPUT_BYTES
-    if save_fails:
-        original_open = Path.open
-
-        def fail_json(path, *args, **kwargs):
-            if path.suffix == ".json":
-                raise OSError("disk full")
-            return original_open(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "open", fail_json)
+async def test_todo_conflict_reaches_model_with_ids_and_direct_retry_guidance(tmp_path):
+    tool = TodoWriteTool(TodoStore())
+    await tool.execute(action="create", todos=[
+        {"task": "Prepare", "status": "in_progress"},
+        {"task": "Generate", "status": "pending"},
+        {"task": "Verify", "status": "pending"},
+    ])
+    result = await tool.execute(action="update", todos=[
+        {"id": "2", "status": "completed"}, {"id": "3", "status": "in_progress"},
+    ])
     request = replace(_pipeline(tmp_path, result), tool_name=tool.name, tool=tool)
     outcome = process_tool_result(request)
-    event = outcome.events[0]
-    raw = event.raw_output
-    assert event.success
-    assert raw["type"] == "plan_snapshot" and raw.get("action") == original.get("action")
-    assert raw["summary"] == original["summary"]
-    plan = raw["plan"]
-    assert plan["id"] == original["plan"]["id"]
-    assert plan["title"] == "Migration plan"
-    assert plan["objective"] == "Preserve existing behavior"
-    assert plan["verification"] == ["Verify the migration"]
-    assert len(plan["steps"]) == 24
-    for actual, expected in zip(plan["steps"], original["plan"]["steps"]):
-        assert actual["id"] == expected["id"]
-        assert actual["title"] == expected["title"]
-        assert actual["details"].startswith("HEAD") and actual["details"].endswith("TAIL")
-        if actual["details"] != expected["details"]:
-            assert "omitted" in actual["details"]
-    assert any("omitted" in step["details"] for step in plan["steps"])
-    reference = raw["_persisted_output"]
-    assert reference["file_complete"] is not save_fails
-    if save_fails:
-        assert "cannot be recovered" in outcome.model_content
-        assert "Full JSON saved" not in outcome.model_content
-    else:
-        assert json.loads(Path(reference["path"]).read_text(encoding="utf-8")) == original
-    assert len(json.dumps(raw).encode()) <= MAX_RAW_OUTPUT_BYTES
-    assert len(json.dumps(EventEnvelope("r", "r:1", 1, event).to_dict()).encode()) < MAX_TOOL_RESULT_BYTES
-    assert result.raw_output is original and len(original["plan"]["steps"][0]["details"]) > 3000
-
-
-async def test_plan_preview_accepts_restored_plan_without_optional_fields(tmp_path):
-    store = PlanStore()
-    store.restore({"id": "42", "title": "Restored plan", "status": "active"})
-    result = await PlanReadTool(store).execute()
-    assert result.success
-    assert result.raw_output_preview["plan"]["id"] == "42"
-    assert result.raw_output_preview["plan"]["steps"] == []
+    assert not outcome.events[0].success
+    assert "MULTIPLE_IN_PROGRESS" in outcome.events[0].error
+    assert outcome.model_content == (
+        "Tasks #1 and #3 would both be in_progress. Keep at most one. "
+        "No changes applied. Update them together."
+    )
 
 
 @pytest.mark.parametrize("read_back", [False, True])
 async def test_todo_owns_its_large_snapshot_preview_and_keeps_active_work(tmp_path, read_back):
     store = TodoStore()
     tool = TodoWriteTool(store)
-    result = await tool.execute(action="set", todos=[
-        {"task": "中文" * 2000, "status": "in_progress" if index == 49 else "pending"}
+    result = await tool.execute(action="create", todos=[
+        {"task": f"{index} " + "中文" * 2000, "status": "in_progress" if index == 49 else "pending"}
         for index in range(50)
     ])
     if read_back:

@@ -65,7 +65,7 @@ def make_host(tmp_path, model=None):
         agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=6, tool_interface_version=1,
                           enable_memory=False, enable_memory_extraction=False),
         tools=ToolsConfig(enable_file_tools=False, enable_bash=False, enable_mcp=False,
-                          enable_skills=False, enable_sub_agent=False, enable_plan=False))
+                          enable_skills=False, enable_sub_agent=False))
     conn = DummyConn()
     model = model or DecisionWorkflowLLM()
     return BoxACPAgent(conn, config, model, [EchoTool()], "system"), conn, model

@@ -13,7 +13,7 @@ from tests.acp_helpers import acp_params
 from tests.test_acp import DummyConn
 
 
-class PlanModel:
+class TodoModel:
     model = 'offline-acp'
     max_output_tokens = 512
 
@@ -29,16 +29,15 @@ class PlanModel:
     async def generate_stream(self, messages, tools=None, **kwargs):
         self.requests.append(([m.model_copy(deep=True) for m in messages], list(tools or [])))
         if len(self.requests) == 1:
-            call = ToolCall(id='discover-plan', type='function', function=FunctionCall(
-                name='tool_search', arguments={'tool_names': ['plan_write']}))
+            call = ToolCall(id='discover-retired', type='function', function=FunctionCall(
+                name='tool_search', arguments={'tool_names': ['plan_write', 'plan_read', 'todo_write']}))
         elif len(self.requests) == 2:
-            search = next(m for m in messages if m.role == 'tool' and m.tool_call_id == 'discover-plan')
-            target = next(row for row in json.loads(search.content)['activated'] if row['name'] == 'plan_write')
-            arguments = {'action': 'set', 'title': 'Migration plan', 'objective': 'Verify migration',
-                         'steps': [{'title': 'Check the result'}]}
-            call = ToolCall(id='plan-v2', type='function', function=FunctionCall(
-                name='call_tool', arguments={'tool_ref': target['tool_ref'],
-                                             'arguments_json': json.dumps(arguments)}))
+            search = next(m for m in messages if m.role == 'tool' and m.tool_call_id == 'discover-retired')
+            assert json.loads(search.content)['activated'] == []
+            call = ToolCall(id='todo-v2', type='function', function=FunctionCall(
+                name='todo_write', arguments={'action': 'create', 'todos': [
+                    {'task': 'Verify migration', 'status': 'pending'},
+                ]}))
         else:
             yield StreamEvent(type='text', delta='done')
             yield StreamEvent(type='finish', finish_reason='stop')
@@ -47,7 +46,7 @@ class PlanModel:
 
 
 @pytest.mark.asyncio
-async def test_default_acp_v2_search_routes_plan_and_persists_skill_catalog(tmp_path):
+async def test_default_acp_v2_offers_todo_without_plan_and_persists_skill_catalog(tmp_path):
     folder = tmp_path / 'skills' / 'demo'
     folder.mkdir(parents=True)
     folder.joinpath('SKILL.md').write_text(
@@ -56,8 +55,8 @@ async def test_default_acp_v2_search_routes_plan_and_persists_skill_catalog(tmp_
     loader.discover_skills()
     config = Config(llm=LLMConfig(api_key='test'),
                     agent=AgentConfig(max_steps=5, workspace_dir=str(tmp_path)),
-                    tools=ToolsConfig(enable_sub_agent=False, enable_todo=False, enable_mcp=False))
-    model, conn = PlanModel(), DummyConn()
+                    tools=ToolsConfig(enable_sub_agent=False, enable_todo=True, enable_mcp=False))
+    model, conn = TodoModel(), DummyConn()
     host = BoxACPAgent(conn, config, model, [GetSkillTool(loader)],
                        f'BASE\n{SKILL_SLOT_SENTINEL}', skill_loader=loader)
     try:
@@ -70,7 +69,9 @@ async def test_default_acp_v2_search_routes_plan_and_persists_skill_catalog(tmp_
         first, tools = model.requests[0]
         schemas = [tool.to_schema() for tool in tools]
         assert 'call_tool' in {item['name'] for item in schemas}
-        assert 'plan_write' not in {item['name'] for item in schemas}
+        assert {'plan_write', 'plan_read'}.isdisjoint(state.agent.tools)
+        assert 'diagnostics, plans,' not in first[0].content
+        assert {'todo_write', 'todo_read'} <= {item['name'] for item in schemas}
         for messages, current_tools in model.requests:
             assert messages[0].content == first[0].content
             assert [tool.to_schema() for tool in current_tools] == schemas
@@ -80,11 +81,13 @@ async def test_default_acp_v2_search_routes_plan_and_persists_skill_catalog(tmp_
         assert any(m.role == 'user' and m.source == 'runtime' and m.content == catalogs[-1].content
                    for m in state.agent.session_log.replay().messages)
         history = state.agent.messages
-        assert any(m.role == 'assistant' and m.tool_calls and m.tool_calls[0].function.name == 'call_tool'
+        assert any(m.role == 'assistant' and m.tool_calls and m.tool_calls[0].function.name == 'todo_write'
                    for m in history)
-        assert any(m.role == 'tool' and m.tool_call_id == 'plan-v2' and m.name == 'plan_write' for m in history)
+        assert any(m.role == 'tool' and m.tool_call_id == 'todo-v2' and m.name == 'todo_write' for m in history)
         updates = [u.update.rawOutput for u in conn.updates
                    if isinstance(getattr(u.update, 'rawOutput', None), dict)]
-        assert any(item.get('type') == 'plan_snapshot' for item in updates)
+        assert not any(item.get('type') == 'plan_snapshot' for item in updates)
+        assert any(item.get('type') == 'todo_snapshot' for item in updates)
+        assert state.agent.session_log.replay().todos[0]['status'] == 'pending'
     finally:
         await host.aclose()

@@ -111,7 +111,6 @@ class AgentRunOptions:
     require_plan_approval: bool = False
     plan_approval: dict[str, Any] | None = None
     plan_start_text: str | None = None
-    pause_after_plan_write: bool = False
     max_tool_calls: int | None = None
     max_delegated_tool_calls: int | None = None
     web_search_total_limit: int | None = None
@@ -708,7 +707,7 @@ class Agent:
                 "prefer its connector over general-purpose tools. For a relevant connected MCP "
                 "connector in <connector-status>, use tool_search(connector=<id>) and invoke the matching "
                 "business tool even if the user did not name the service. For CLI connectors use their Skill. "
-                "Use `tool_search` for local utilities (file append, diagnostics, plans, goals, memory, "
+                "Use `tool_search` for local utilities (file append, diagnostics, goals, memory, "
                 "scheduling, integrations) and connected deferred MCP capabilities the visible tools lack. "
                 f"{discovery_instructions}Search one short capability or exact tool name per query; "
                 "set `top_k` to what you need. An `mcp_config` write only updates configuration: do not "
@@ -789,10 +788,6 @@ class Agent:
         self.image_context.model_round = getattr(projection, "model_round", 0)
         self.image_context.add_references(getattr(projection, "images", []))
         self.restore_goal(projection.goal)
-        plan_tool = self.tools.get("plan_write")
-        configure_plan = getattr(plan_tool, "configure_session_persistence", None)
-        if callable(configure_plan):
-            configure_plan(self.session_log, projection.plan)
         todo_tool = self.tools.get("todo_write")
         configure_todos = getattr(todo_tool, "configure_session_persistence", None)
         if callable(configure_todos):
@@ -1411,7 +1406,6 @@ class Agent:
         force_plan_start: bool | None = None,
         require_plan_approval: bool | None = None,
         plan_approval: dict | None = None,
-        pause_after_plan_write: bool | None = None,
         artifact_detection_enabled: bool | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Execute the agent loop, yielding structured events.
@@ -1455,16 +1449,10 @@ class Agent:
             legacy_overrides["require_plan_approval"] = require_plan_approval
         if plan_approval is not None:
             legacy_overrides["plan_approval"] = plan_approval
-        if pause_after_plan_write is not None:
-            legacy_overrides["pause_after_plan_write"] = pause_after_plan_write
         if artifact_detection_enabled is not None:
             legacy_overrides["artifact_detection_enabled"] = artifact_detection_enabled
         if legacy_overrides:
             effective_options = replace(effective_options, **legacy_overrides)
-
-        if (effective_options.force_plan_start or effective_options.require_plan_approval
-                or effective_options.pause_after_plan_write):
-            self.local_tool_exposure.require_tools(("plan_read", "plan_write"))
 
         sub_agent_tool = self.tools.get("sub_agent")
         set_child_thinking = getattr(sub_agent_tool, "set_thinking_enabled", None)
@@ -1557,7 +1545,6 @@ class Agent:
             require_plan_approval=effective_options.require_plan_approval,
             plan_approval=effective_options.plan_approval,
             plan_start_text=effective_options.plan_start_text,
-            pause_after_plan_write=effective_options.pause_after_plan_write,
             no_progress_limit=effective_options.no_progress_limit,
             truncation_continuation_enabled=self.truncation_continuation_enabled,
             max_truncation_continuations=self.max_truncation_continuations,
@@ -1789,7 +1776,6 @@ class Agent:
         force_plan_start: bool = False,
         require_plan_approval: bool = False,
         plan_approval: dict | None = None,
-        pause_after_plan_write: bool = False,
         artifact_detection_enabled: bool = True,
         current_turn_text: str | None = None,
     ) -> str:
@@ -1807,7 +1793,6 @@ class Agent:
             force_plan_start=force_plan_start,
             require_plan_approval=require_plan_approval,
             plan_approval=plan_approval,
-            pause_after_plan_write=pause_after_plan_write,
             artifact_detection_enabled=artifact_detection_enabled,
         )
         return await render_agent_events(self, events)

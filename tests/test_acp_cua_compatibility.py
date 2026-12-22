@@ -51,7 +51,7 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
                           memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),
         tools=ToolsConfig(enable_mcp=case != "mcp-off", mcp_config_path=str(mcp_file),
                           enable_skills=False, enable_bash=False, enable_file_tools=False,
-                          enable_todo=False, enable_plan=False, enable_sub_agent=False))
+                          enable_todo=False, enable_sub_agent=False))
     if case == "cua-off":
         config.plugins["cua"] = {"runtime": {"enabled": False}}
     if case in {"missing-node", "repl-permissions"}:

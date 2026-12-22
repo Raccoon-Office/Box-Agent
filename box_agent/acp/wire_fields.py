@@ -18,8 +18,6 @@ _FIELDS = {
     "toolContext": "task_id turn_id policy_decision",
     "toolContext.policyDecision": _POLICY_FIELDS,
     "toolReceipt": "session_id task_id turn_id policy_decision file_changes_version file_changes",
-    "planSnapshot.approval": "request_id plan_id",
-    "planSnapshot.plan": "created_at updated_at",
     "activity": "tool_name argument_chars seconds_since_provider_chunk",
     "toolReceipt.fileChanges": "before_sha256 after_sha256",
     "toolReceipt.policyDecision": _POLICY_FIELDS,
@@ -172,14 +170,8 @@ def artifact_output(raw: dict) -> dict:
 
 
 def tool_receipt(raw: dict) -> dict:
-    if raw.get("type") == "plan_snapshot":
-        raw = plan_snapshot(raw)
     path = "toolReceipt" if raw.get("file_changes_version") in (1, 2) else "toolContext"
     return _translate(raw, path, encode=True)
-
-
-def plan_snapshot(raw: dict) -> dict:
-    return _translate(raw, "planSnapshot", encode=True)
 
 
 def activity_output(raw: dict) -> dict:

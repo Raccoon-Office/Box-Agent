@@ -12,8 +12,8 @@ from box_agent.tools.tool_call_tool import CallTool
 
 
 class Deferred(Tool):
-    name = "plan_write"
-    description = "Write a plan."
+    name = "append_file"
+    description = "Append text."
     parameters = {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}
 
     async def execute(self, value):
@@ -81,13 +81,13 @@ async def test_search_returns_complete_schema_and_next_snapshot_resolves(decoded
     after = engine.prepare_tools()
     resolved, routed, error = after.resolve_call(request)
     assert routed and error is None
-    assert resolved.function.name == "plan_write"
+    assert resolved.function.name == "append_file"
     assert resolved.function.arguments == {"value": "中文\\x"}
     assert request.function.name == "call_tool"
     assert request.function.arguments["arguments_json"] == arguments
     resolved.function.arguments["value"] = "execution copy changed"
     assert request.function.arguments["arguments_json"] == arguments
-    assert after.validate_call("plan_write") is not None
+    assert after.validate_call("append_file") is not None
     assert [x.to_schema() for x in before.definitions] == [x.to_schema() for x in after.definitions]
 
 
@@ -204,7 +204,7 @@ async def test_real_engine_invokes_discovered_target_with_original_assistant_cal
         tool_exposure_manager=engine._tool_exposure,
     )]
     result = next(event for event in events if isinstance(event, ToolCallResult) and event.tool_call_id == "route-3")
-    assert result.success and result.tool_name == "plan_write" and result.content == "hello"
+    assert result.success and result.tool_name == "append_file" and result.content == "hello"
     assert any(message.role == "assistant" and message.tool_calls and message.tool_calls[0].function.name == "call_tool" for message in messages)
     routed_message = next(message for message in messages if message.role == "assistant"
                           and message.tool_calls and message.tool_calls[0].id == "route-3")
@@ -320,7 +320,7 @@ async def test_routed_hook_sees_real_name_and_arguments_and_validation_after_cha
             return ToolResult(success=True, content=value)
     class Hook(BaseHook):
         async def on_tool_start(self, *, tool_call_id, tool_name, arguments):
-            assert tool_name == "plan_write" and arguments == {"value": "valid"}
+            assert tool_name == "append_file" and arguments == {"value": "valid"}
             return {"value": 42}
     target = Recording()
     manager, tools, ref = await prepared_runtime(target)
@@ -330,7 +330,7 @@ async def test_routed_hook_sees_real_name_and_arguments_and_validation_after_cha
         hooks=[Hook()], max_steps=2,
     )]
     result = next(event for event in events if isinstance(event, ToolCallResult))
-    assert result.tool_name == "plan_write" and not result.success
+    assert result.tool_name == "append_file" and not result.success
     assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
     assert calls == []
 
@@ -376,7 +376,7 @@ async def test_routed_permission_retry_rechecks_revocation_and_cancellation(canc
             if cancel:
                 state["cancelled"] = True
             else:
-                tools.pop("plan_write")
+                tools.pop("append_file")
             return True
     events = [event async for event in run_agent_loop(
         llm=RoutedModel([call(ref, {"value": "ok"} if decoded else '{"value":"ok"}')]), tools=tools,
@@ -412,7 +412,7 @@ async def test_routed_parallel_calls_reuse_scheduler():
     )]
     results = [event for event in events if isinstance(event, ToolCallResult)]
     assert entered == {"a", "b"}
-    assert len(results) == 2 and all(result.success and result.tool_name == "plan_write" for result in results)
+    assert len(results) == 2 and all(result.success and result.tool_name == "append_file" for result in results)
 
 
 @pytest.mark.asyncio

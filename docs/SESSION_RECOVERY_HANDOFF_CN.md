@@ -10,7 +10,7 @@
 当前 officev3 会把一个稳定的产品会话映射到 Box-Agent 进程内的 ACP Session。ACP Session
 被取消超时强拆、运行时重启、配置切换或进程异常清理后，映射随内存状态一起消失。下一次发送会
 调用 `session/new`，Box-Agent 创建全新的 `Agent`，最多再从宿主提供的最近 12 条
-user/assistant 文本构造语义 continuation。这不是完整恢复：Goal、工具协议、Plan/Todo、Skill、
+user/assistant 文本构造语义 continuation。这不是完整恢复：Goal、工具协议、Todo、Skill、
 工作流和中断状态均可能丢失。
 
 本方案不把 ACP handle 持久化，也不引入前端可见的 epoch。它采用以下最小模型：
@@ -94,7 +94,7 @@ officev3 的 `src/lib/agent/localAgentContinuation.ts` 与 Box-Agent 的
 - 单条最多 12,000 字符；
 - 总计最多 48,000 字符；
 - 不包含工具调用和工具结果；
-- 不包含 Goal、Plan、Todo、Skill 和 ACP 运行状态。
+- 不包含 Goal、Todo、Skill 和 ACP 运行状态。
 
 Box-Agent 的 `Agent.seed_continuation_messages()` 也明确只向新 Agent 注入语义消息，不恢复工具
 协议状态。
@@ -271,7 +271,6 @@ ACP handle 只指向当前内存 `SessionState`。它消失时，持久化逻辑
     {"name": "skill-name", "sha256": "..."}
   ],
   "stateful_tools": {
-    "plan": {},
     "todo": {}
   },
   "session_state": {
@@ -337,7 +336,7 @@ evidence、blocked reason 和 completion metadata 均应恢复。
 
 ### 7.4 有状态工具
 
-PlanStore、TodoStore 等工具通过统一内部 Interface 暴露：
+TodoStore 等工具通过统一内部 Interface 暴露：
 
 ```python
 export_session_state() -> dict
@@ -388,7 +387,7 @@ ACP 已在 `_run_turn()` 中消费共享 Agent events。以下事件发生后保
 - `ToolCallStartEvent`：保存 assistant tool call 意图；
 - `ToolCallResultEvent`：保存匹配 tool result；
 - `ContextCheckpointEvent`：保存工作流 checkpoint；
-- Goal、Plan、Todo 或 active Skill 状态发生变化；
+- Goal、Todo 或 active Skill 状态发生变化；
 - `DoneEvent`：保存 Turn 终态。
 
 ### 8.3 流式 partial
@@ -655,9 +654,8 @@ officev3 看到 `resumed=true` 后不再发送 continuation，避免把 UI 历�
 | --- | --- |
 | `box_agent/acp/__init__.py` | 注入 store；`newSession` 恢复；prompt 幂等/checkpoint；cancel 状态；删除 prompt auto-create；`resumed` metadata；purge 扩展 |
 | `box_agent/agent.py` | 增加受控 `restore_history()`；复用 Goal 恢复；确保当前 system prompt 保留 |
-| `box_agent/tools/plan_tool.py` | PlanStore 导出/恢复 Session 状态 |
 | `box_agent/tools/todo_tool.py` | TodoStore 导出/恢复 Session 状态并保持现有校验 |
-| `box_agent/tools/setup.py` | 保持 Plan/Todo Store 可被 Agent Session 捕获；不复制持久化策略 |
+| `box_agent/tools/setup.py` | 保持 TodoStore 可被 Agent Session 捕获；不复制持久化策略 |
 | `box_agent/core.py` | provider 静默期间可立即响应取消；必要时提取稳定的 dangling tool history 校验 |
 | `tests/test_acp.py` | ACP 重建、取消、幂等、metadata、未知 handle、迁移和 purge 回归 |
 | `tests/test_core.py` | 静默 provider 快速取消及协议完整性回归 |
@@ -687,7 +685,7 @@ officev3 不需要新增 `agentSessionId`，也不需要持久化 ACP handle。�
 ### 阶段 A：持久化 Module 与回合边界恢复
 
 1. 新增 `session_state.py` 和直接测试；
-2. 增加 Agent history、Plan、Todo 的受控恢复；
+2. 增加 Agent history、Todo 的受控恢复；
 3. ACP `newSession` 按 `upstream_session_id` 加载；
 4. Turn start、tool result 和 Done 后 checkpoint；
 5. 未知 ACP handle 明确失败；
@@ -728,7 +726,7 @@ officev3 不需要新增 `agentSessionId`，也不需要持久化 ACP handle。�
 - schema 不兼容明确失败；
 - system prompt 不从快照恢复；
 - request-only 图片/脱敏内容不落盘；
-- Goal、Plan、Todo、Skill 名称和 Session 状态恢复；
+- Goal、Todo、Skill 名称和 Session 状态恢复；
 - 旧 generation 不能覆盖新 generation；
 - delete 幂等并只删除 Session 自有状态。
 
@@ -738,7 +736,7 @@ officev3 不需要新增 `agentSessionId`，也不需要持久化 ACP handle。�
 - 不同产品 Session 不共享上下文；
 - 正常 cancel 后下一 Turn 保留历史；
 - 强拆后重建保留历史；
-- 进程重建模拟后恢复 Goal、Plan、Todo 和工具结果；
+- 进程重建模拟后恢复 Goal、Todo 和工具结果；
 - 相同 `turnId` 重试不重复模型/工具调用；
 - unknown ACP handle 不自动新建；
 - resumed Session 不应用 continuation；
@@ -752,7 +750,7 @@ officev3 不需要新增 `agentSessionId`，也不需要持久化 ACP handle。�
 - cancel 后 provider stream 被关闭；
 - tool call 后、tool result 前中断，恢复历史仍满足 provider 协议；
 - unknown 副作用工具不会自动重跑；
-- Plan/Todo 恢复后 read 与中断前一致；
+- Todo 恢复后 read 与中断前一致；
 - 大工具结果引用在恢复后仍可读取。
 
 ### 17.4 officev3
@@ -786,7 +784,7 @@ officev3 不需要新增 `agentSessionId`，也不需要持久化 ACP handle。�
 以下全部满足才算完成：
 
 1. 用户正常取消后，下一条消息仍使用同一逻辑 Session 和完整已完成上下文。
-2. officev3 强拆 ACP handle 后，新 handle 能恢复消息、Goal、Plan、Todo 和已完成工具结果。
+2. officev3 强拆 ACP handle 后，新 handle 能恢复消息、Goal、Todo 和已完成工具结果。
 3. Box-Agent 进程重启后恢复行为与 handle 强拆一致。
 4. 相同 `turnId` 不会导致第二次模型调用或副作用工具执行。
 5. 异常中断的工具调用不会形成非法 provider 消息序列。
@@ -808,7 +806,7 @@ uv run pytest tests/test_acp.py -v
 uv run pytest tests/test_core.py -v
 ```
 
-根据实际改动范围补充 Plan/Todo、workflow checkpoint、tool result storage 和 full suite。
+根据实际改动范围补充 Todo、workflow checkpoint、tool result storage 和 full suite。
 
 officev3 运行对应 Vitest focused tests，并做一个真实 stdio ACP probe：
 

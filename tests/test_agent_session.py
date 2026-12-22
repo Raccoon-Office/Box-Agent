@@ -48,7 +48,7 @@ def session_config(tmp_path, *, max_steps=2):
         ),
         tools=ToolsConfig(
             enable_mcp=False, enable_skills=False, enable_bash=False,
-            enable_file_tools=False, enable_todo=False, enable_plan=False,
+            enable_file_tools=False, enable_todo=False,
             enable_sub_agent=False,
         ),
     )

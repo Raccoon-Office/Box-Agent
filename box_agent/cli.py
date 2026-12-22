@@ -430,7 +430,6 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             "enable_file_tools": config.tools.enable_file_tools,
             "enable_bash": config.tools.enable_bash,
             "enable_todo": config.tools.enable_todo,
-            "enable_plan": config.tools.enable_plan,
             "enable_sub_agent": config.tools.enable_sub_agent,
             "bash_default_timeout_seconds": config.tools.bash_default_timeout_seconds,
             "bash_max_timeout_seconds": config.tools.bash_max_timeout_seconds,
@@ -508,7 +507,6 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
         f"{tools['bash_max_timeout_seconds']}s max)"
     )
     print(f"  todo              : {tools['enable_todo']}")
-    print(f"  plan              : {tools['enable_plan']}")
     print(f"  sub_agent         : {tools['enable_sub_agent']}")
     print(f"  skills            : {tools['enable_skills']} ({tools['skills_dir']})")
     print(f"  mcp               : {tools['enable_mcp']} ({tools['mcp_config_path']})")
@@ -1233,7 +1231,7 @@ Examples:
     parser.add_argument(
         "--force-plan-start",
         action="store_true",
-        help="Force the next agent turn to publish a structured plan first",
+        help="Ask for a written plan before executing the next task",
     )
     parser.add_argument(
         "--no-goal-autopilot",
@@ -2138,7 +2136,7 @@ async def run_agent(
         verify_api: If True, probe API connectivity before starting the session
         json_summary: If True in non-interactive mode, append a JSON execution summary
         deep_think: If True, enable thinking mode for the run
-        force_plan_start: If True, require the next turn to publish a plan first
+        force_plan_start: If True, ask for a written plan before execution
         goal_autopilot_enabled: If True, continue active goals in --task mode within configured budgets
         session_id: Optional logical session ID, supplied by keyword
         learn: Override learning for user turns in this CLI invocation

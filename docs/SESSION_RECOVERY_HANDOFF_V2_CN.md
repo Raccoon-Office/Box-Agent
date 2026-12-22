@@ -179,7 +179,6 @@ DeepSeek 没有用 `subagent/link`、`subagent/established` 或 `subagent/settle
 
 - `Agent.messages`；
 - `Agent.goal`；
-- `PlanStore`；
 - `TodoStore`；
 - active Skill 的名称、内容 hash 和加载顺序；
 - 当前 Turn/Step 和工具调用配对状态；
@@ -272,7 +271,7 @@ Box-Agent 为当前已有状态新增，但 DeepSeek 没有同名通用 Event：
 
 | Event | 为什么必须新增 |
 | --- | --- |
-| `plan/write` | `PlanStore` 会影响后续执行，必须能从日志恢复完整当前值 |
+| `plan/write` | 仅用于回放历史记录，不参与当前任务跟踪 |
 | `skill/change` | active Skill 会改变后续 system prompt，必须恢复名称、hash 和加载顺序 |
 
 除这两个明确的 Box-Agent 扩展外，首版不再新增其他 Event 名称。
@@ -344,7 +343,7 @@ drain。任何检查点失败都必须阻止后续 provider 请求或工具副�
 -> 扫描完整 JSONL records
 -> 如最后一条 record 不完整，截断到最后一个完整 record
 -> 校验 seq 和必需 Event vocabulary
--> 回放 Surface、Goal、Plan、Todo、Skill 和 Turn/Step 状态
+-> 回放 Surface、Goal、Todo、Skill 和 Turn/Step 状态
 -> 对开放 Turn 生成普通 closer events
 -> append + fsync closers
 -> append session/end-seed，标记恢复前缀结束
@@ -464,7 +463,6 @@ Child 中断时按普通 Session 规则闭合自己的开放 Turn；父侧如果
 | `box_agent/core.py` | 在模型、工具和实际压缩切换处 append/flush |
 | `box_agent/agent.py` | 记录 Turn/Step/Surface，并从 replay 恢复 messages、Goal 和 active Skill |
 | `box_agent/acp/__init__.py` | stable product Session ID 到 Session Log 的加载/创建 |
-| `box_agent/tools/plan_tool.py` | Plan 写成功后记录完整 `plan/write` |
 | `box_agent/tools/todo_tool.py` | Todo 写成功后记录完整 `todo/write` |
 | `box_agent/tools/sub_agent_tool.py` | 为当前 one-shot child 创建独立 Session Log |
 | `tests/test_core.py` | 语义检查点、压缩 replacement、中断工具测试 |
@@ -487,7 +485,7 @@ Child 中断时按普通 Session 规则闭合自己的开放 Turn；父侧如果
 
 ### 阶段 B：Box-Agent 状态和压缩
 
-1. 接入 Goal、Plan、Todo、Skill Event；
+1. 接入 Goal、Todo、Skill Event；
 2. 把当前上下文切换改为 durable replacement 后再更新 messages；
 3. 验证压缩前 Event 可审计、恢复使用压缩后 Surface；
 4. 验证现有 workflow checkpoint、Memory、trace 和 ToolResultStorage 行为未被接管。
@@ -539,7 +537,7 @@ Child 中断时按普通 Session 规则闭合自己的开放 Turn；父侧如果
 ## 9. 验收标准
 
 1. Box-Agent 进程重启后，相同产品 Session ID 能从 `session.jsonl` 恢复已提交模型上下文。
-2. Goal、Plan、Todo、active Skill 和压缩后的 Surface 与崩溃前最后耐久状态一致。
+2. Goal、Todo、active Skill 和压缩后的 Surface 与崩溃前最后耐久状态一致。
 3. 可以从完整 Event Log 查看压缩前消息、模型输出、工具调用和工具结果。
 4. 工具副作用前的 `tool/call` 已持久化；缺失结果恢复为 outcome unknown，不盲目重跑。
 5. 当前 one-shot subagent 有独立日志，父结果可以定位 Child Session。
@@ -568,7 +566,6 @@ Box-Agent：
 - `box_agent/core.py`；
 - `box_agent/acp/__init__.py`；
 - `box_agent/events.py`；
-- `box_agent/tools/plan_tool.py`；
 - `box_agent/tools/todo_tool.py`；
 - `box_agent/tools/sub_agent_tool.py`；
 - `box_agent/session_trace.py`；

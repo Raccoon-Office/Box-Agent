@@ -95,7 +95,6 @@ tools:
   bash_default_timeout_seconds: 300
   bash_max_timeout_seconds: 1200
   enable_todo: true
-  enable_plan: true
   enable_sub_agent: true
   enable_skills: true
   skills_dir: "./skills"

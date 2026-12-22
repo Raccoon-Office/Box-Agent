@@ -68,6 +68,12 @@ def _render_skill_sourcing(tools: Collection[str] | None, provided: bool) -> str
 
 
 _SCHEMA_NOTE = "参数和状态转换以当前工具 schema 为准。"
+_TODO_GUIDANCE = (
+    "对于包含 3 个及以上独立步骤的任务、用户提出的多项任务或明确的清单要求，"
+    "主动使用 `todo_write` 跟踪进度。执行中发现任务复杂时及时补建。"
+    "开始一项工作前标记进行中，完成后立即更新，不要在最后集中补记。"
+    "最终回复前核对清单与实际进度是否一致。"
+)
 _SUB_AGENT_GUIDANCE = (
     "`sub_agent` 只在独立上下文、并行耗时或证据隔离的收益明显高于启动和合并成本时使用；"
     "最终交付和验证由主 Agent 完成。"
@@ -178,23 +184,10 @@ def render_web_access_policy(tools: Collection[str] | None) -> str:
 
 
 def render_planning_tools(tools: Collection[str] | None) -> str:
-    """Planning/progress/delegation tool guidance for the Plan workflow step."""
-    plan, todo = _has(tools, "plan_write"), _has(tools, "todo_write")
-    if plan and todo:
-        text = (
-            "用户明确要求先展示或修改执行计划时用 `plan_write`，普通任务直接执行；"
-            "≥3 步的执行进度用 `todo_write`。Plan 表达方法，Todo 只记录进度，"
-            "不是事实证据或结论来源；" + _SCHEMA_NOTE
-        )
-    elif plan:
-        text = (
-            "用户明确要求先展示执行计划或修改当前计划时用 `plan_write`。普通任务直接执行。"
-            "Plan 表达方法，不是事实证据或结论来源；" + _SCHEMA_NOTE
-        )
-    elif todo:
-        text = "≥3 步的执行进度用 `todo_write`。Todo 只记录进度，不是事实证据或结论来源；" + _SCHEMA_NOTE
-    else:
-        text = ""
+    """Progress tracking and delegation guidance for available tools."""
+    text = ""
+    if _has(tools, "todo_write"):
+        text = f"{_TODO_GUIDANCE}Todo 只记录进度，不是事实证据或结论来源；{_SCHEMA_NOTE}"
     if _has(tools, "sub_agent"):
         text += _SUB_AGENT_GUIDANCE
     return text

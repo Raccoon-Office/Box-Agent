@@ -78,7 +78,7 @@ async def test_cli_keeps_native_entry_without_granting_local_javascript(
                           memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),
         tools=ToolsConfig(enable_mcp=case != "mcp_opt_out", enable_skills=False,
                           enable_bash=False, enable_file_tools=False, enable_todo=False,
-                          enable_plan=False, enable_sub_agent=False,
+                          enable_sub_agent=False,
                           allow_full_access=case in {"default_full", "trusted_full"},
                           mcp_config_path=str(mcp_file)),
     )
@@ -267,7 +267,7 @@ async def test_default_python_sdk_keeps_native_tools_without_enabling_javascript
                           memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),
         tools=ToolsConfig(enable_mcp=True, mcp_config_path=str(file), enable_skills=False,
                           enable_bash=False, enable_file_tools=False, enable_todo=False,
-                          enable_plan=False, enable_sub_agent=False))
+                          enable_sub_agent=False))
     options = SessionOptions(workspace_dir=tmp_path)
     assert options.profile == "python"
     session = await AgentSession.open(config=config, host=HostBindings(llm_client=llm), options=options)

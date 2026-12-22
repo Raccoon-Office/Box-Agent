@@ -145,7 +145,6 @@ async def test_agent_run_events_forwards_host_run_options(
         require_plan_approval=True,
         plan_approval=plan_approval,
         plan_start_text="write a plan",
-        pause_after_plan_write=True,
         max_tool_calls=9,
         max_delegated_tool_calls=12,
         web_search_total_limit=36,

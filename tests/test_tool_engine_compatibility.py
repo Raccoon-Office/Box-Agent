@@ -75,7 +75,6 @@ _FILES = {
 }
 _BASH = {"bash", "bash_output", "bash_kill"}
 _TODO = {"todo_read", "todo_write"}
-_PLAN = {"plan_read", "plan_write"}
 _MEMORY = {"memory_read", "memory_write", "memory_search", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction"}
 _SANDBOX = {"execute_code", "sandbox_status"}
 _GOALS = {"goal_read", "goal_write"}
@@ -83,13 +82,15 @@ _FLAGS_OFF = {
     "enable_file_tools": False,
     "enable_bash": False,
     "enable_todo": False,
-    "enable_plan": False,
     "enable_sub_agent": False,
     "enable_skills": False,
     "enable_mcp": False,
 }
 _IMAGE_LABEL_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/image_label_schema_changes.json").read_text(encoding="utf-8")
+)
+_TODO_SCHEMAS = json.loads(
+    (Path(__file__).parent / "fixtures/tool_engine/todo_schemas.json").read_text(encoding="utf-8")
 )
 _SCHEMA_FIXTURE = Path(__file__).parent / "fixtures/tool_engine/c1_schemas.json"
 _LEAN_TOOL_PROMPT_CHANGES = json.loads(
@@ -225,7 +226,7 @@ _COMPACT_EXECUTOR_DESCRIPTIONS = json.loads(
 _C5_DISCOVERABLE = {
     "append_file", "query_jsonl", "sandbox_status",
     "mcp_config", "report_execution_result",
-    "plan_read", "plan_write", "todo_read", "todo_write", "goal_read", "goal_write",
+    "todo_read", "todo_write", "goal_read", "goal_write",
     "memory_read", "memory_search", "memory_write", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction", "obsidian_create_note",
     "obsidian_update_note", "obsidian_daily_note", "search_skillhub", "install_skillhub_skill",
     "validate_table",
@@ -421,15 +422,7 @@ def _assert_schema_contract(tools, profile):
             ("needs_input", ["questions"]),
         )
     ]
-    plan_schema = expected["plan_write"]["schema"]
-    plan_schema["description"] = plan_schema["description"].replace(
-        "when the user asks for a plan/proposal, when the approach needs to be shown before "
-        "substantial work, or when the host UI should render a plan card. This is not an "
-        "execution progress tracker; use todo_write",
-        "when the user explicitly asks to plan first or to revise the current execution plan, "
-        "or when the host requires a plan card. For ordinary requests, proceed with the task "
-        "and use todo_write",
-    )
+    expected.update(_TODO_SCHEMAS)
     # Preserve the old fixture and enumerate the Skill Engine's public additions.
     expected["apply_patch"] = {
         "aliases": [],
@@ -803,7 +796,6 @@ def _assert_schema_contract(tools, profile):
         pytest.param({"flags": {"enable_file_tools": True}}, _FILES, id="files"),
         pytest.param({"flags": {"enable_bash": True}}, _BASH, id="bash"),
         pytest.param({"flags": {"enable_todo": True}}, _TODO, id="todo"),
-        pytest.param({"flags": {"enable_plan": True}}, _PLAN, id="plan"),
         pytest.param({"memory": True}, _MEMORY, id="memory-manager"),
         pytest.param({"flags": {"enable_skills": True}}, _SKILLS, id="empty-skills"),
         pytest.param(
@@ -823,13 +815,13 @@ def _assert_schema_contract(tools, profile):
         pytest.param({"image_endpoint": True}, {"generate_image"}, id="image-service"),
         pytest.param(
             {"defaults": True, "llm_mode": "text"},
-            _FILES | _BASH | _TODO | _PLAN | _SKILLS | {"sub_agent", "fixture_lookup", "ensure_cua_ready"},
+            _FILES | _BASH | _TODO | _SKILLS | {"sub_agent", "fixture_lookup", "ensure_cua_ready"},
             id="config-defaults",
         ),
         pytest.param(
             {"defaults": True, "llm_mode": "vision", "memory": True,
              "sandbox": True, "image_endpoint": True, "process_owner_id": "fixture-session"},
-            _FILES | _BASH | _TODO | _PLAN | _MEMORY | _SANDBOX | _SKILLS
+            _FILES | _BASH | _TODO | _MEMORY | _SANDBOX | _SKILLS
             | {"sub_agent", "fixture_lookup", "ensure_cua_ready", "inspect_images", "generate_image"},
             id="all-capabilities-session-owned",
         ),
@@ -909,8 +901,6 @@ async def test_setup_preserves_shared_resources_and_session_owners(isolated_setu
         assert tools[name]._mgr is assembly.manager
     assert tools["memory_write"]._llm is assembly.llm
     assert tools["todo_write"]._store is tools["todo_read"]._store
-    assert tools["plan_write"]._store is tools["plan_read"]._store
-    assert tools["plan_write"]._store is not tools["todo_write"]._store
     assert tools["get_skill"].skill_loader is assembly.loader
     assert tools["list_skills"].skill_loader is assembly.loader
     assert set(assembly.loader.loaded_skills) == {"fixture-skill"}
@@ -925,12 +915,11 @@ async def test_setup_preserves_shared_resources_and_session_owners(isolated_setu
         assert sum(tool.name == name for tool in assembly.tools) == 2
 
     other = await _assemble(
-        isolated_setup, flags={"enable_bash": True, "enable_plan": True, "enable_todo": True},
+        isolated_setup, flags={"enable_bash": True, "enable_todo": True},
         sandbox=True, process_owner_id="session-b", workspace_name="workspace-b",
     )
     other_tools = _agent(other).tools
-    for name in ("plan_read", "todo_read"):
-        assert other_tools[name]._store is not tools[name]._store
+    assert other_tools["todo_read"]._store is not tools["todo_read"]._store
     assert other_tools["sandbox_status"]._bound_sandbox_tool is other_tools["execute_code"]
     assert other_tools["execute_code"] is not tools["execute_code"]
     assert other_tools["execute_code"].process_owner_id == "session-b"

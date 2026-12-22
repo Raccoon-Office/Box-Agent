@@ -431,7 +431,7 @@ class ToolSearchTool(Tool):
         return (
             "Search allowed local utilities and the connected deferred MCP catalog "
             "by capability. Local utilities include file append, diagnostics, "
-            "plans, progress, goals, memory, scheduling and integrations when available. Every hit "
+            "todo tracking, goals, memory, scheduling and integrations when available. Every hit "
             "returned by this call is immediately activated for this session and "
             "only those activated hits are added to the next model step; other "
             "deferred catalog schemas are not exposed, while alwaysLoad tools remain "

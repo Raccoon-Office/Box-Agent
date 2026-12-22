@@ -72,7 +72,7 @@ async def wire_agent(tmp_path, provider=LLMProvider.OPENAI, respond=None,
         agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=2,
             enable_memory=False, enable_memory_extraction=False, goal_autopilot_enabled=False),
         tools=ToolsConfig(enable_file_tools=False, enable_bash=False, enable_mcp=False,
-            enable_sub_agent=False, enable_skills=False, enable_plan=False, enable_todo=False),
+            enable_sub_agent=False, enable_skills=False, enable_todo=False),
     )
     host = BoxACPAgent(None, config, llm, [], "system")
     local, remote = socket.socketpair()

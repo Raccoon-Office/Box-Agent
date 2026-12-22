@@ -169,7 +169,7 @@ async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_
         ),
         tools=ToolsConfig(
             enable_mcp=False, enable_skills=False, enable_file_tools=False,
-            enable_bash=False, enable_plan=False, enable_todo=False, enable_sub_agent=False,
+            enable_bash=False, enable_todo=False, enable_sub_agent=False,
         ),
     )
     tools = [WebExtractTool(None)]
@@ -234,7 +234,7 @@ def session_config(workspace, *, sub_agents=False):
         ),
         tools=ToolsConfig(
             enable_mcp=True, enable_skills=False, enable_file_tools=False,
-            enable_bash=False, enable_plan=False, enable_todo=False,
+            enable_bash=False, enable_todo=False,
             enable_sub_agent=sub_agents,
         ),
     )

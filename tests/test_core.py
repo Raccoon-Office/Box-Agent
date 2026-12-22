@@ -33,7 +33,6 @@ from box_agent.events import (
     InjectedMessageEvent,
     LLMActivityEvent,
     LLMOutputEvent,
-    PlanSnapshotEvent,
     ProgressEvent,
     StepEnd,
     StepStart,
@@ -956,48 +955,6 @@ class RawOutputTool(Tool):
         )
 
 
-class PlanWriteStubTool(Tool):
-    @property
-    def name(self):
-        return "plan_write"
-
-    @property
-    def description(self):
-        return "Publishes a plan"
-
-    @property
-    def parameters(self):
-        return {"type": "object", "properties": {}}
-
-    async def execute(self, **kwargs):
-        title = str(kwargs.get("title") or "Test plan")
-        return ToolResult(
-            success=True,
-            content="plan set",
-            raw_output={
-                "type": "plan_snapshot",
-                "version": 1,
-                "action": "set",
-                "plan": {
-                    "id": "plan-test",
-                    "title": title,
-                    "objective": str(kwargs.get("objective") or ""),
-                    "status": "active",
-                    "steps": list(kwargs.get("steps") or []),
-                    "verification": list(kwargs.get("verification") or []),
-                    "risks": [],
-                    "assumptions": [],
-                },
-                "summary": {
-                    "steps": len(kwargs.get("steps") or []),
-                    "verification": len(kwargs.get("verification") or []),
-                    "risks": 0,
-                    "assumptions": 0,
-                },
-            },
-        )
-
-
 class ModelContextTool(Tool):
     @property
     def name(self):
@@ -1310,294 +1267,50 @@ async def test_repetitive_stream_is_aborted_before_it_floods_history():
 
 
 @pytest.mark.asyncio
-async def test_plan_start_snapshot_emits_before_llm_output_for_explicit_planning_request():
-    llm = MockLLM([LLMResponse(content="我来规划。", finish_reason="stop")])
-    messages = [
-        Message(role="system", content="sys"),
-        Message(role="user", content="开发一个 React 个人介绍网站，先做规划"),
-    ]
-
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=messages,
-            tools={"plan_write": PlanWriteStubTool()},
-            max_steps=5,
-        )
-    )
-
-    plan_index = next(i for i, event in enumerate(events) if isinstance(event, PlanSnapshotEvent))
-    content_index = next(i for i, event in enumerate(events) if isinstance(event, ContentEvent))
-    plan_event = events[plan_index]
-
-    assert plan_index < content_index
-    assert plan_event.payload["type"] == "plan_snapshot"
-    assert plan_event.payload["action"] == "start"
-    assert plan_event.payload["plan"]["status"] == "draft"
-
-
-@pytest.mark.asyncio
-async def test_plan_start_snapshot_not_emitted_without_plan_tool():
-    llm = MockLLM([LLMResponse(content="我来规划。", finish_reason="stop")])
-    messages = [
-        Message(role="system", content="sys"),
-        Message(role="user", content="开发一个 React 个人介绍网站，先做规划"),
-    ]
-
-    events = await collect(run_agent_loop(llm=llm, messages=messages, tools={}, max_steps=5))
-
-    assert not any(isinstance(event, PlanSnapshotEvent) for event in events)
-
-
-@pytest.mark.asyncio
-async def test_force_plan_start_snapshot_emits_without_planning_trigger():
-    llm = MockLLM(
-        [
-            LLMResponse(
-                content="",
-                finish_reason="tool",
-                tool_calls=[
-                    ToolCall(
-                        id="plan1",
-                        type="function",
-                        function=FunctionCall(
-                            name="plan_write",
-                            arguments={"action": "set", "title": "Forced plan"},
-                        ),
-                    )
-                ],
-            ),
-            LLMResponse(content="hello", finish_reason="stop"),
-        ]
-    )
-
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=[
-                Message(role="system", content="sys"),
-                Message(role="user", content="hello"),
-            ],
-            tools={"plan_write": PlanWriteStubTool()},
-            max_steps=5,
-            force_plan_start=True,
-        )
-    )
-
-    plan_events = [event for event in events if isinstance(event, PlanSnapshotEvent)]
-    assert len(plan_events) == 1
-    assert plan_events[0].payload["action"] == "start"
-    assert any(
-        isinstance(event, InjectedMessageEvent) and event.user_visible is False
-        for event in events
-    )
-    assert any(
-        isinstance(event, ToolCallStart) and event.tool_name == "plan_write"
-        for event in events
-    )
-
-
-@pytest.mark.asyncio
-async def test_force_plan_start_snapshot_not_emitted_without_plan_tool():
-    llm = MockLLM([LLMResponse(content="hello", finish_reason="stop")])
-
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=[
-                Message(role="system", content="sys"),
-                Message(role="user", content="hello"),
-            ],
-            tools={},
-            max_steps=5,
-            force_plan_start=True,
-        )
-    )
-
-    assert not any(isinstance(event, PlanSnapshotEvent) for event in events)
-
-
-@pytest.mark.asyncio
-async def test_plan_retry_preserves_original_user_request():
+async def test_written_plan_does_not_require_a_second_model_call_or_a_plan_tool():
     from box_agent.kernel.loop import _latest_user_text
 
-    llm = CapturingStreamLLM([
-        LLMResponse(content="Preparing the plan.", finish_reason="stop"),
-        LLMResponse(content="", finish_reason="tool", tool_calls=[
-            ToolCall(id="plan-retry", type="function", function=FunctionCall(
-                name="plan_write", arguments={"action": "set", "title": "Plan"},
-            )),
-        ]),
-        LLMResponse(content="done", finish_reason="stop"),
-    ])
-    await collect(run_agent_loop(
-        llm=llm, messages=_task_msgs(), tools={"plan_write": PlanWriteStubTool()},
-        max_steps=5, force_plan_start=True,
+    llm = CapturingStreamLLM([LLMResponse(content="Proposed steps.", finish_reason="stop")])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_task_msgs(), tools={}, max_steps=5, force_plan_start=True,
     ))
-    request = llm.message_calls[1]
-    feedback = [message for message in request if message.source == "runtime"]
-    assert len(feedback) == 2
-    assert all("Runtime state update:" in message.content for message in feedback)
-    assert all("The user sent" not in message.content for message in feedback)
+    assert len(llm.message_calls) == 1
+    request = llm.message_calls[0]
     assert _latest_user_text(request) == _latest_user_text(_task_msgs())
+    assert any(m.source == "runtime" and "written plan" in m.content for m in request)
+    assert not any("plan_write" in str(m.content) for m in request)
+    assert not any(isinstance(event, ToolCallStart) for event in events)
+    assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "Proposed steps."
 
 
 @pytest.mark.asyncio
-async def test_require_plan_approval_blocks_non_plan_tools_and_marks_plan_pending():
-    llm = MockLLM(
-        [
-            LLMResponse(
-                content="",
-                finish_reason="tool",
-                tool_calls=[
-                    ToolCall(
-                        id="echo1",
-                        type="function",
-                        function=FunctionCall(name="echo", arguments={"text": "write files"}),
-                    ),
-                    ToolCall(
-                        id="plan1",
-                        type="function",
-                        function=FunctionCall(
-                            name="plan_write",
-                            arguments={"action": "set", "title": "Approval plan"},
-                        ),
-                    ),
-                ],
-            ),
-            LLMResponse(content="should not run", finish_reason="stop"),
-        ]
-    )
+async def test_written_approval_blocks_execution_and_allows_a_reply():
+    llm = MockLLM([
+        LLMResponse(content="", finish_reason="tool", tool_calls=[
+            ToolCall(id="echo1", type="function", function=FunctionCall(name="echo", arguments={"text": "write files"})),
+        ]),
+        LLMResponse(content="Shall I write the files?", finish_reason="stop"),
+    ])
     echo = CountingEchoTool()
-
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=_task_msgs(),
-            tools={"echo": echo, "plan_write": PlanWriteStubTool()},
-            max_steps=5,
-            require_plan_approval=True,
-        )
-    )
-
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_task_msgs(), tools={"echo": echo}, max_steps=5, require_plan_approval=True,
+    ))
     assert echo.calls == 0
-    echo_result = next(
-        event
-        for event in events
-        if isinstance(event, ToolCallResult) and event.tool_name == "echo"
-    )
-    assert echo_result.success is False
-    assert echo_result.user_visible is False
-    assert "paused until the user approves" in (echo_result.error or "")
-    plan_result = next(
-        event
-        for event in events
-        if isinstance(event, ToolCallResult) and event.tool_name == "plan_write"
-    )
-    assert plan_result.raw_output["approval"]["required"] is True
-    assert plan_result.raw_output["approval"]["state"] == "pending"
-    assert plan_result.raw_output["plan"]["status"] == "draft"
-    done = next(event for event in events if isinstance(event, DoneEvent))
-    assert done.final_content == "计划已生成，等待用户确认后再执行。"
-    assert not any(
-        isinstance(event, ContentEvent) and event.content == "should not run"
-        for event in events
-    )
+    refused = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == "echo")
+    assert not refused.success and not refused.user_visible
+    assert "needs confirmation" in refused.error
+    assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "Shall I write the files?"
 
 
 @pytest.mark.asyncio
 async def test_require_plan_approval_does_not_force_plan_for_short_acknowledgement():
     llm = MockLLM([LLMResponse(content="好的，我等你的下一步。", finish_reason="stop")])
-
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=[
-                Message(role="system", content="sys"),
-                Message(role="user", content="ok"),
-            ],
-            tools={"plan_write": PlanWriteStubTool()},
-            max_steps=5,
-            require_plan_approval=True,
-        )
-    )
-
-    assert not any(isinstance(event, PlanSnapshotEvent) for event in events)
-    assert not any(
-        isinstance(event, InjectedMessageEvent)
-        and "Host UI requires an explicit user approval" in event.content
-        for event in events
-    )
-    assert not any(
-        isinstance(event, ToolCallStart) and event.tool_name == "plan_write"
-        for event in events
-    )
-    assert any(
-        isinstance(event, ContentEvent) and event.content == "好的，我等你的下一步。"
-        for event in events
-    )
-
-
-@pytest.mark.asyncio
-async def test_pause_after_plan_write_marks_organic_plan_pending_and_stops_siblings():
-    llm = MockLLM(
-        [
-            LLMResponse(
-                content="",
-                finish_reason="tool",
-                tool_calls=[
-                    ToolCall(
-                        id="plan1",
-                        type="function",
-                        function=FunctionCall(
-                            name="plan_write",
-                            arguments={"action": "set", "title": "Organic plan"},
-                        ),
-                    ),
-                    ToolCall(
-                        id="echo1",
-                        type="function",
-                        function=FunctionCall(name="echo", arguments={"text": "too soon"}),
-                    ),
-                ],
-            ),
-            LLMResponse(content="should not run", finish_reason="stop"),
-        ]
-    )
-    echo = CountingEchoTool()
-
-    events = await collect(
-        run_agent_loop(
-            llm=llm,
-            messages=_msgs(),
-            tools={"echo": echo, "plan_write": PlanWriteStubTool()},
-            max_steps=5,
-            pause_after_plan_write=True,
-        )
-    )
-
-    assert echo.calls == 0
-    plan_result = next(
-        event
-        for event in events
-        if isinstance(event, ToolCallResult) and event.tool_name == "plan_write"
-    )
-    assert plan_result.raw_output["approval"]["required"] is True
-    assert plan_result.raw_output["approval"]["state"] == "pending"
-    echo_result = next(
-        event
-        for event in events
-        if isinstance(event, ToolCallResult) and event.tool_name == "echo"
-    )
-    assert echo_result.success is False
-    assert echo_result.user_visible is False
-    assert "paused until the user approves" in (echo_result.error or "")
-    done = next(event for event in events if isinstance(event, DoneEvent))
-    assert done.final_content == "计划已生成，等待用户确认后再执行。"
-    assert not any(
-        isinstance(event, ContentEvent) and event.content == "should not run"
-        for event in events
-    )
+    events = await collect(run_agent_loop(
+        llm=llm, messages=[Message(role="system", content="sys"), Message(role="user", content="ok")],
+        tools={}, max_steps=5, require_plan_approval=True,
+    ))
+    assert not any(isinstance(e, InjectedMessageEvent) and "ask the user to confirm" in e.content for e in events)
+    assert any(isinstance(e, ContentEvent) and e.content == "好的，我等你的下一步。" for e in events)
 
 
 @pytest.mark.asyncio
@@ -1624,7 +1337,7 @@ async def test_require_plan_approval_approved_decision_allows_execution():
         run_agent_loop(
             llm=llm,
             messages=_msgs(),
-            tools={"echo": echo, "plan_write": PlanWriteStubTool()},
+            tools={"echo": echo},
             max_steps=5,
             require_plan_approval=True,
             plan_approval={"decision": "approved", "request_id": "plan-test"},
@@ -7592,7 +7305,6 @@ async def test_compaction_restores_runtime_state_without_replaying_files():
         "read_file": read_tool,
         "write_file": write_tool,
         "todo_read": _PostCompactStateTool("todo_read", "◑ implement compaction"),
-        "plan_read": _PostCompactStateTool("plan_read", "Plan #1: context compaction"),
     }
 
     outcome = await _maybe_summarize(
@@ -7625,7 +7337,6 @@ async def test_compaction_restores_runtime_state_without_replaying_files():
     )
     assert runtime_state.role == "user"
     assert "◑ implement compaction" in rendered
-    assert "Plan #1: context compaction" in rendered
     assert "codebase-design" not in rendered
 
 

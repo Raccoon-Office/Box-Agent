@@ -1,0 +1,86 @@
+{
+  "todo_read": {
+    "aliases": [],
+    "schema": {
+      "name": "todo_read",
+      "description": "Read the current task list and statuses. Use when you need to recover task details or IDs.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "todo_id": {
+            "type": "string",
+            "description": "Optional: get a single item by ID."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "in_progress",
+              "completed",
+              "blocked",
+              "cancelled"
+            ],
+            "description": "Optional: filter by status."
+          }
+        }
+      }
+    }
+  },
+  "todo_write": {
+    "aliases": [],
+    "schema": {
+      "name": "todo_write",
+      "description": "Create and update a user-visible task list for multi-step work.\n\nUse 'create' to append tasks and 'update' to modify existing tasks by ID. Mark a task in_progress before starting it and completed once verified. Keep at most one task in_progress. You can complete the current task and start the next in one update. Provide a reason for blocked or cancelled tasks. Only call this tool when the list changes.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "todos"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "update"
+            ]
+          },
+          "todos": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Omit on create. Required on update."
+                },
+                "task": {
+                  "type": "string",
+                  "description": "Required for create."
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "completed",
+                    "blocked",
+                    "cancelled"
+                  ],
+                  "description": "Required for create."
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "Required for blocked or cancelled."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

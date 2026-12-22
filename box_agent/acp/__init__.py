@@ -181,7 +181,6 @@ from box_agent.events import (
     LLMOutputEvent,
     LLMActivityEvent,
     MemoryProposalEvent,
-    PlanSnapshotEvent,
     ProgressEvent,
     StepEnd,
     StepStart,
@@ -226,7 +225,7 @@ from box_agent.api.input import UserInput
 from box_agent.input_preparation import prepare_user_input, resource_image_paths
 from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.acp.wire_fields import (
-    activity_output, artifact_output, expert_progress, llm_usage, permission_input, plan_snapshot,
+    activity_output, artifact_output, expert_progress, llm_usage, permission_input,
     request_metadata, response_metadata, tool_receipt,
 )
 from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id, uuid7
@@ -895,29 +894,6 @@ def _user_source_text_for_binding(prompt_text: str) -> str:
     return "\n\n".join(user_blocks) if user_blocks else text
 
 
-def _update_pending_plan_approval_from_raw(
-    state: "SessionState",
-    raw_output: Any,
-) -> None:
-    if not isinstance(raw_output, dict) or raw_output.get("type") != "plan_snapshot":
-        return
-    approval = raw_output.get("approval")
-    if not isinstance(approval, dict) or not approval.get("required"):
-        return
-    approval_state = str(approval.get("state") or "").strip().lower()
-    if approval_state == "pending":
-        pending = dict(approval)
-        plan = raw_output.get("plan")
-        if isinstance(plan, dict):
-            for source_key, target_key in (("id", "plan_id"), ("title", "title")):
-                value = plan.get(source_key)
-                if isinstance(value, str) and value.strip() and target_key not in pending:
-                    pending[target_key] = value.strip()
-        state.pending_plan_approval = pending
-    elif approval_state in {"approved", "cancelled", "canceled", "rejected", "none"}:
-        state.pending_plan_approval = None
-
-
 def _deprecated_artifact_fields(meta: Any) -> list[str]:
     """Return legacy host fields that are accepted but ignored."""
     if not isinstance(meta, dict):
@@ -1047,7 +1023,7 @@ def _tool_result_raw_output(
                 payload.setdefault("turnId", turn_id)
             if policy_decision is not None:
                 payload.update(tool_receipt({"policy_decision": policy_decision}))
-            return plan_snapshot(payload) if payload.get("type") == "plan_snapshot" else payload
+            return payload
         if task_id:
             payload.setdefault("task_id", task_id)
         if turn_id:
@@ -7653,36 +7629,6 @@ class BoxACPAgent:
                                 update_tool_call(f"agent-progress-{s}", raw_output=payload),
                             )
 
-                        case PlanSnapshotEvent(payload=payload):
-                            log.debug("plan/snapshot", session_id=session_id, payload=payload)
-                            _update_pending_plan_approval_from_raw(state, payload)
-                            plan_call_id = f"plan-snapshot-start-{uuid4().hex[:8]}"
-                            title = str((payload.get("plan") or {}).get("title") or "执行方案")
-                            if title == "正在制定执行方案":
-                                title = {
-                                    "zh-tw": "正在制定執行計畫",
-                                    "en": "Preparing execution plan",
-                                    "ja": "実行計画を作成中",
-                                }.get(ui_language, title)
-                            await self._send(
-                                session_id, turn_id,
-                                start_tool_call(
-                                    plan_call_id,
-                                    title,
-                                    kind="execute",
-                                    raw_input={"action": payload.get("action")},
-                                ),
-                            )
-                            await self._send(
-                                session_id, turn_id,
-                                update_tool_call(
-                                    plan_call_id,
-                                    status="completed",
-                                    content=[tool_content(text_block(title))],
-                                    raw_output=plan_snapshot(payload),
-                                ),
-                            )
-
                         case LLMOutputEvent(
                             step=s,
                             content=content,
@@ -7817,7 +7763,6 @@ class BoxACPAgent:
                                     error=err,
                                     user_visible=user_visible,
                                 )
-                            _update_pending_plan_approval_from_raw(state, raw_output)
                             skill_usage_payload = (
                                 _record_skill_usage(skill_name_by_tool_call_id.get(tid), raw_output)
                                 if tname == "get_skill" and ok
@@ -7973,6 +7918,11 @@ class BoxACPAgent:
 
                         case DoneEvent(stop_reason=reason, final_content=final_content):
                             log.debug("done", session_id=session_id, stop_reason=reason.value)
+                            if require_plan_approval and reason == StopReason.END_TURN and final_content:
+                                # A written proposal still waits for consent and suppresses goal autopilot.
+                                state.pending_plan_approval = {
+                                    "required": True, "state": "pending", "request_id": turn_id,
+                                }
                             observer.trace(
                                 "turn.output",
                                 data={

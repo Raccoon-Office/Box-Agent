@@ -180,8 +180,6 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
     workspace = root / 'workspace'
     session = await engine.open(workspace, 'plan-gate')
     model.script('plan', tool('write_file', path='must-wait.txt', content='TOO_EARLY'),
-                 tool('plan_write', action='set', title='Contract plan',
-                      steps=[{'title': 'Write the approved result'}], verification=['Read the file']),
                  {'text': 'Awaiting approval.'})
     await engine.prompt(session, 'plan', inputContext={
         'schemaVersion': 1, 'userRequest': 'Please plan first.',
@@ -189,8 +187,7 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
     assert not (workspace / 'must-wait.txt').exists()
     plans = [n['params']['update'].get('rawOutput', {}) for n in engine.notifications
              if 'update' in n.get('params', {})]
-    assert any(p.get('type') == 'plan_snapshot' and
-               p.get('approval', {}).get('state') == 'pending' for p in plans)
+    assert not any(p.get('type') == 'plan_snapshot' for p in plans)
     if follow_up == 'approve':
         model.script('approved', tool('write_file', path='must-wait.txt', content='APPROVED_PLAN'), {'text': 'Done.'})
         await engine.prompt(session, 'approved', planApproval={'decision': 'approved'})

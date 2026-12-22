@@ -19,7 +19,6 @@ import re
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import aclosing
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from itertools import count as step_counter
 from pathlib import Path
 from time import perf_counter
@@ -48,7 +47,6 @@ from ..events import (
     LogFileEvent,
     MemoryProposalEvent,
     MemoryPromotionCandidate,
-    PlanSnapshotEvent,
     ProgressEvent,
     StepEnd,
     StepStart,
@@ -253,19 +251,12 @@ async def _stream_with_activity(
         async for event in events:
             yield event
 from ..schema import LLMResponse, Message, StreamEvent
-from ..tools.base import (
-    current_tool_cancel_checker, current_tool_run_control,
-    Tool,
-    ToolResult,
-)
+from ..tools.base import current_tool_cancel_checker, current_tool_run_control
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
 from ..tools.background_delegation import batch_checks_enabled, wait_instruction
-from ..turn_policy import (
-    text_is_short_non_task_reply,
-    text_requests_plan_start,
-)
+from ..turn_policy import text_is_short_non_task_reply
 
 # Type alias — consumers supply a zero-arg callable that returns True
 # when the execution should be cancelled.
@@ -297,35 +288,14 @@ _OUTPUT_LENGTH_WRITE_FILE_RECOVERY = (
 )
 
 
-_FORCED_PLAN_GUIDANCE = (
-    "Host UI requires a structured execution plan for this turn. "
-    "Before giving the substantive answer, call `plan_write` with action `set` "
-    "to publish the task objective, scope, steps, verification, risks, and assumptions. "
-    "Keep the plan concise and relevant to the user's latest request."
-)
-
-_FORCED_PLAN_RETRY_GUIDANCE = (
-    "The host is still waiting for the structured plan card. "
-    "Call `plan_write` with action `set` now before continuing the answer."
-)
-
+_FORCED_PLAN_GUIDANCE = "Present a concise written plan before executing the task."
 _FORCED_PLAN_APPROVAL_GUIDANCE = (
-    "Host UI requires an explicit user approval before execution. "
-    "Call `plan_write` with action `set` to publish the task objective, scope, "
-    "steps, verification, risks, and assumptions. Do not call execution tools "
-    "such as file, bash, code, or sub-agent tools in this turn. After publishing "
-    "the plan, stop and wait for the host to approve it. Do not publish a new "
-    "plan when the latest user message is only a greeting, acknowledgement, "
-    "thanks, or approval such as ok, continue, confirmed, 好的, 收到, or 继续 "
-    "without a concrete task."
+    "Present the proposed steps and verification in your reply and ask the user to confirm. "
+    "Do not execute tools until the user approves."
 )
-
 _PLAN_APPROVAL_SKIP_MESSAGE = (
-    "Execution is paused until the user approves the published plan. "
-    "Do not retry this tool yet; publish or revise the plan first."
+    "Execution needs confirmation. Present the proposed steps in your reply and ask the user to approve."
 )
-
-_PLAN_APPROVAL_DONE_CONTENT = "计划已生成，等待用户确认后再执行。"
 _WAITING_FOR_USER_DONE_CONTENT = "Waiting for the user's response."
 
 def empty_final_answer_retry_text(tool_call_count: int) -> str:
@@ -388,18 +358,6 @@ def _is_unrequested_ellipsis(response: LLMResponse, messages: list[Message]) -> 
     return True
 
 
-def _should_emit_plan_start(
-    messages: list[Message],
-    tools: dict[str, Tool],
-    *,
-    plan_start_text: str | None = None,
-) -> bool:
-    if "plan_write" not in tools:
-        return False
-    candidate = _latest_user_text(messages) if plan_start_text is None else plan_start_text
-    return text_requests_plan_start(candidate)
-
-
 def _plan_approval_is_approved(plan_approval: dict[str, Any] | None) -> bool:
     if not isinstance(plan_approval, dict):
         return False
@@ -415,95 +373,6 @@ def _plan_approval_is_approved(plan_approval: dict[str, Any] | None) -> bool:
         "proceed",
         "yes",
     }
-
-
-def _plan_approval_payload(
-    *,
-    request_id: str,
-    state: str,
-    plan_id: str | None = None,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "required": True,
-        "state": state,
-        "request_id": request_id,
-    }
-    if plan_id:
-        payload["plan_id"] = plan_id
-    return payload
-
-
-def _attach_plan_approval_payload(
-    raw_output: dict[str, Any] | None,
-    *,
-    request_id: str,
-    state: str = "pending",
-) -> dict[str, Any]:
-    output = dict(raw_output or {})
-    if output.get("type") != "plan_snapshot":
-        output = {
-            "type": "plan_snapshot",
-            "version": 1,
-            "action": "set",
-            "plan": None,
-            "summary": {
-                "steps": 0,
-                "verification": 0,
-                "risks": 0,
-                "assumptions": 0,
-            },
-        }
-
-    plan = output.get("plan")
-    plan_id: str | None = None
-    if isinstance(plan, dict):
-        plan = dict(plan)
-        plan["status"] = "draft" if state == "pending" else str(plan.get("status") or "active")
-        output["plan"] = plan
-        raw_plan_id = plan.get("id")
-        if raw_plan_id is not None:
-            plan_id = str(raw_plan_id)
-
-    output["approval"] = _plan_approval_payload(
-        request_id=request_id,
-        state=state,
-        plan_id=plan_id,
-    )
-    return output
-
-
-def _plan_start_payload(approval: dict[str, Any] | None = None) -> dict[str, Any]:
-    now = datetime.now(timezone.utc).isoformat()
-    plan = {
-        "id": "pending",
-        "title": "正在制定执行方案",
-        "objective": "根据当前请求梳理目标、范围、步骤、验证方式和风险。",
-        "scope": "",
-        "status": "draft",
-        "steps": [],
-        "verification": [],
-        "risks": [],
-        "assumptions": [],
-        "created_at": now,
-        "updated_at": now,
-    }
-    payload = {
-        "type": "plan_snapshot",
-        "version": 1,
-        "action": "start",
-        "plan": plan,
-        "summary": {
-            "steps": 0,
-            "verification": 0,
-            "risks": 0,
-            "assumptions": 0,
-        },
-    }
-    if approval is not None:
-        payload["approval"] = approval
-    return payload
-
-
 
 
 async def _auto_match_memory_for_latest_prompt(
@@ -712,7 +581,6 @@ async def _run_agent_loop_impl(
     require_plan_approval: bool = False,
     plan_approval: dict[str, Any] | None = None,
     plan_start_text: str | None = None,
-    pause_after_plan_write: bool = False,
     no_progress_limit: int | None = None,
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
@@ -761,16 +629,10 @@ async def _run_agent_loop_impl(
             When present, queued user messages are drained at each
             step boundary and appended to the conversation before
             the next LLM call.
-        require_plan_approval: If True, the loop must publish a plan and
-            stop before executing non-plan tools unless ``plan_approval``
-            carries an approved decision.
-        plan_approval: Host-supplied decision metadata for a previously
-            published plan.
-        plan_start_text: Optional host-sanitized latest user request for
-            plan-start detection. When omitted, the latest user message is used.
-        pause_after_plan_write: If True, an organic ``plan_write`` call also
-            becomes an approval boundary: the plan is published with pending
-            approval and the turn ends before sibling or later tools execute.
+        require_plan_approval: Present the plan in text and defer tool execution
+            to a later turn unless the user has approved.
+        plan_approval: Host-supplied approval decision.
+        plan_start_text: Optional host-sanitized latest user request.
         parallel_tool_timeout_seconds: Wall-clock cap for one batch of
             parallel_safe tool calls. When exceeded, completed results are kept
             and unfinished calls receive synthetic timeout failures so the
@@ -1052,7 +914,6 @@ async def _run_agent_loop_impl(
     stream_recovery = StreamInterruptionRecovery()
     repetitive_recovery = RepetitiveStreamRecovery()
 
-    plan_write_succeeded = False
     # Suspected-truncation continuation (opt-in via
     # ``truncation_continuation_enabled``). Bounds how many times the loop
     # may re-prompt the model to finish a reply that ended mid-sentence
@@ -1238,15 +1099,9 @@ async def _run_agent_loop_impl(
     receipt_tool_exposed = False
     empty_final_answer_retry_injected = False
     verified_evidence_urls: set[str] = set()
-    plan_start_emitted = False
     forced_plan_guidance_injected = False
-    forced_plan_retry_injected = False
     collection_reminder_sent = False
     plan_approval_approved = _plan_approval_is_approved(plan_approval)
-    plan_approval_gate_completed = False
-    plan_approval_request_id = "plan-" + hashlib.sha1(
-        f"{run_start}:{_latest_user_text(messages)}".encode("utf-8", errors="ignore")
-    ).hexdigest()[:10]
 
     async def cancellation_done_event() -> DoneEvent:
         if hook_mgr.hooks:
@@ -1568,44 +1423,17 @@ async def _run_agent_loop_impl(
                     expose_gate_tools()
                 yield injected_event
 
-        has_plan_tool = "plan_write" in tools
-        latest_user_text = _latest_user_text(messages)
-        latest_user_is_short_non_task = text_is_short_non_task_reply(latest_user_text)
         plan_approval_gate_enabled = (
             require_plan_approval
             and not plan_approval_approved
-            and has_plan_tool
-            and not latest_user_is_short_non_task
+            and not text_is_short_non_task_reply(
+                _latest_user_text(messages) if plan_start_text is None else plan_start_text
+            )
         )
-        force_plan_for_turn = (force_plan_start or plan_approval_gate_enabled) and has_plan_tool
-        if force_plan_for_turn and not forced_plan_guidance_injected:
+        if (force_plan_start or plan_approval_gate_enabled) and not forced_plan_guidance_injected:
             forced_plan_guidance_injected = True
-            guidance = (
-                _FORCED_PLAN_APPROVAL_GUIDANCE
-                if plan_approval_gate_enabled
-                else _FORCED_PLAN_GUIDANCE
-            )
-            if getattr(tool_exposure_manager, "stable_prefix", False):
-                guidance += " Invoke plan_write through call_tool using its delivered tool_ref."
-            yield MessageInjection(
-                InjectionKind.PLAN, guidance,
-            ).apply(messages)
-
-        if not plan_start_emitted and (
-            force_plan_for_turn
-            or _should_emit_plan_start(messages, tools, plan_start_text=plan_start_text)
-        ):
-            plan_start_emitted = True
-            approval = (
-                _plan_approval_payload(
-                    request_id=plan_approval_request_id,
-                    state="drafting",
-                    plan_id="pending",
-                )
-                if plan_approval_gate_enabled
-                else None
-            )
-            yield PlanSnapshotEvent(payload=_plan_start_payload(approval))
+            guidance = _FORCED_PLAN_APPROVAL_GUIDANCE if plan_approval_gate_enabled else _FORCED_PLAN_GUIDANCE
+            yield MessageInjection(InjectionKind.PLAN, guidance).apply(messages)
 
         for guidance in tool_engine.budget_guidance():
             yield MessageInjection(
@@ -2122,7 +1950,7 @@ async def _run_agent_loop_impl(
             )
             try:
                 # Stream thinking and visible text deltas as soon as the provider
-                # yields them. Structured progress surfaces such as plan/todo are
+                # yields them. Structured progress surfaces such as Todo are
                 # emitted as separate events, so visible text does not need a
                 # leading buffer to protect host UI ordering.
                 text_content = ""
@@ -3133,20 +2961,7 @@ async def _run_agent_loop_impl(
         if not response.tool_calls:
             pending = getattr(tools.get("sub_agent"), "has_uncollected_jobs", None)
             reminder = None
-            if (
-                force_plan_for_turn
-                and not step_budget_exhausted
-                and not plan_write_succeeded
-                and not forced_plan_retry_injected
-            ):
-                forced_plan_retry_injected = True
-                reminder = MessageInjection(
-                    InjectionKind.PLAN, _FORCED_PLAN_RETRY_GUIDANCE + (
-                        " Invoke plan_write through call_tool using its delivered tool_ref."
-                        if getattr(tool_exposure_manager, "stable_prefix", False) else ""
-                    ),
-                )
-            elif (not step_budget_exhausted and not collection_reminder_sent
+            if (not step_budget_exhausted and not collection_reminder_sent
                   and callable(pending) and pending() is True):
                 collection_reminder_sent = True
                 reminder = MessageInjection(
@@ -3299,7 +3114,12 @@ async def _run_agent_loop_impl(
             # Capability checks are deterministic and cannot be waived by a
             # completion claim or a serialized tool result.
             # A budget wrap-up reports partial work; it does not claim completion.
-            completion_issues = [] if step_budget_exhausted else await completion_checks.check()
+            if plan_approval_gate_enabled and not step_budget_exhausted:
+                # A proposal is not a completed delivery. Resume checks after consent.
+                await run_session_write(session_log, completion_checks.suspend)
+            completion_issues = (
+                [] if step_budget_exhausted or plan_approval_gate_enabled else await completion_checks.check()
+            )
             async for event in apply_local_replies(step):
                 yield event
             if cancelled() or (inject_queue is not None and not inject_queue.empty()):
@@ -3382,30 +3202,14 @@ async def _run_agent_loop_impl(
         # ── Execute tool calls ──────────────────────────────
         # The kernel decides the conversation boundary. The engine owns all
         # per-call preparation, scheduling, permission continuation and results.
-        step_contains_plan_write = any(tc.function.name == "plan_write" for tc in execution_tool_calls)
-        organic_plan_approval_gate_enabled = (
-            pause_after_plan_write and not plan_approval_approved
-            and not plan_approval_gate_enabled and has_plan_tool and step_contains_plan_write
-        )
-        plan_approval_gate_active = plan_approval_gate_enabled or organic_plan_approval_gate_enabled
-
-        def decorate_control_result(name: str, result: ToolResult) -> ToolResult:
-            if plan_approval_gate_active and name == "plan_write" and result.success:
-                return result.model_copy(update={"raw_output": _attach_plan_approval_payload(
-                    result.raw_output, request_id=plan_approval_request_id,
-                )})
-            return result
-
         control = ToolStepControl(
             step=step + 1,
-            allowed_names=(frozenset() if step_budget_exhausted else
-                           frozenset({"plan_write"}) if plan_approval_gate_active else None),
+            allowed_names=frozenset() if step_budget_exhausted or plan_approval_gate_enabled else None,
             blocked_reason=(
                 near_limit_wrapup_text(step, max_steps)
                 if max_steps is not None and step_budget_exhausted
                 else _PLAN_APPROVAL_SKIP_MESSAGE
             ),
-            result_transform=decorate_control_result,
             pending_followup_tokens=pending_transient_followup_tokens,
         )
         tool_summary: ToolStepSummary | None = None
@@ -3438,10 +3242,6 @@ async def _run_agent_loop_impl(
                 require_triggered(triggered)
         visible_tool_call_total += tool_summary.visible_calls
         completed_turn_ending_tool = tool_summary.completed_turn_ending_tool
-        plan_write_succeeded = plan_write_succeeded or "plan_write" in tool_summary.successful_tools
-        plan_approval_gate_completed = plan_approval_gate_completed or (
-            plan_approval_gate_active and "plan_write" in tool_summary.successful_tools
-        )
         pending_transient_followup_blocks.extend(tool_summary.transient_blocks)
         pending_transient_followup_tokens += tool_summary.transient_tokens
         if tool_summary.repair_guidance:
@@ -3471,27 +3271,6 @@ async def _run_agent_loop_impl(
             yield DoneEvent(
                 stop_reason=StopReason.WAITING_FOR_USER,
                 final_content=_WAITING_FOR_USER_DONE_CONTENT,
-            )
-            return
-
-        if plan_approval_gate_completed:
-            await run_session_write(session_log, completion_checks.suspend)
-            elapsed = perf_counter() - step_start
-            total = perf_counter() - run_start
-            if hook_mgr.hooks:
-                await hook_mgr.fire_step_end(
-                    step=step + 1,
-                    elapsed_seconds=elapsed,
-                    total_elapsed_seconds=total,
-                )
-                await hook_mgr.fire_done(
-                    stop_reason=StopReason.END_TURN,
-                    final_content=_PLAN_APPROVAL_DONE_CONTENT,
-                )
-            yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-            yield DoneEvent(
-                stop_reason=StopReason.END_TURN,
-                final_content=_PLAN_APPROVAL_DONE_CONTENT,
             )
             return
 
@@ -3724,7 +3503,6 @@ async def run_agent_loop(
     require_plan_approval: bool = False,
     plan_approval: dict[str, Any] | None = None,
     plan_start_text: str | None = None,
-    pause_after_plan_write: bool = False,
     no_progress_limit: int | None = None,
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,

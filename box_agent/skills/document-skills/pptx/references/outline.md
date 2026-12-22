@@ -64,8 +64,7 @@ Typical cases that benefit from an outline:
 - Page count, slide order, audience, evidence, or key claims are unclear.
 - The prompt asks for "帮我规划", "大纲", "结构", "storyline", or equivalent.
 
-Do not create a second outline, and do not use `plan_write` as a substitute for
-this artifact.
+Keep a single outline artifact.
 
 ## Research and narrative framing
 

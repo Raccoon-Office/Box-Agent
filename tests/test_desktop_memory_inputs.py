@@ -81,22 +81,22 @@ async def wire_session(tmp_path, host, llm=None, tools=(), *, include_memory_too
 
 
 async def test_acp_finishes_after_reading_core_memory_and_writing_a_todo(tmp_path, host):
-    actions = [
-        ("memory_read", {"path": "memory.md"}),
-        ("todo_write", {"action": "set", "todos": [{"task": "Check result", "status": "in_progress"}]}),
-    ]
-
     class ReadThenTodo(DoneLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
             self.calls += 1
+            assert "todo_write" in {tool.name for tool in tools}
             if self.calls == 1:
-                call = FunctionCall(name="tool_search", arguments={"tool_names": [name for name, _ in actions]})
-            elif self.calls in (2, 3):
-                name, arguments = actions[self.calls - 2]
+                call = FunctionCall(name="tool_search", arguments={"tool_names": ["memory_read", "todo_write"]})
+            elif self.calls == 2:
                 search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "step-1")
-                hit = next(hit for hit in json.loads(search.content)["activated"] if hit["name"] == name)
+                hit, = json.loads(search.content)["activated"]
+                assert hit["name"] == "memory_read"
                 call = FunctionCall(name="call_tool", arguments={
-                    "tool_ref": hit["tool_ref"], "arguments_json": json.dumps(arguments),
+                    "tool_ref": hit["tool_ref"], "arguments_json": json.dumps({"path": "memory.md"}),
+                })
+            elif self.calls == 3:
+                call = FunctionCall(name="todo_write", arguments={
+                    "action": "create", "todos": [{"task": "Check result", "status": "in_progress"}],
                 })
             else:
                 yield StreamEvent(type="text", delta="Finished")

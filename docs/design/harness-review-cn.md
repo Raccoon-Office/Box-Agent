@@ -259,15 +259,15 @@ flowchart TD
 
 **验收：** 无验证成功证据不产生强纠错规则；版本改变后不过度注入旧规则；不相关经验不污染新任务；禁用配置确实阻止读写。入口：`tests/test_memory.py`、`tests/test_verified_corrections.py`。
 
-### 5.16 Goal、计划、续跑与完成判定
+### 5.16 Goal、任务跟踪、续跑与完成判定
 
-**证据：** [goal_runtime.py](../../box_agent/goal_runtime.py)、[turn_continuation.py](../../box_agent/turn_continuation.py)、[turn_runtime.py](../../box_agent/turn_runtime.py)、[tools/plan_tool.py](../../box_agent/tools/plan_tool.py)。
+**证据：** [goal_runtime.py](../../box_agent/goal_runtime.py)、[kernel/loop.py](../../box_agent/kernel/loop.py)、[turn_runtime.py](../../box_agent/turn_runtime.py)、[tools/todo_tool.py](../../box_agent/tools/todo_tool.py)。
 
 **现状与评语：** Goal 控制有轮数/时间/无进展保护；continuation judge 使用隔离 transcript、不给工具、可被新用户输入中断。judge 的 Provider/client timeout 已有明确权威，应保持。CLI/ACP 仍拥有外层回合执行，不能说所有续跑编排都已经统一。
 
 **建议（P1）：** 将通用续跑编排逐步集中到共享 Session/Service；区分“建议继续”和“允许继续”。硬预算、用户暂停和权限等待优先于模型判定；领域完成证据由 Skill/plugin 提供。评估误停、无益续跑与真实完成率，同时核算 judge 延迟和费用。不能简单再加一层更短 timeout 来掩盖慢响应。
 
-**验收：** 模型自称完成但验收失败；judge 无效响应；新输入在 judge 返回同 tick 抵达；续跑达预算；等待用户不自动循环。入口：`tests/test_turn_continuation.py`、`tests/test_goal_runtime.py`、`tests/test_waiting_for_user.py`。
+**验收：** 模型自称完成但验收失败；judge 无效响应；新输入在 judge 返回同 tick 抵达；续跑达预算；等待用户不自动循环。入口：`tests/test_todo_tool.py`、`tests/test_goal_runtime.py`、`tests/test_waiting_for_user.py`。
 
 ### 5.17 观测、用量与评估
 
