@@ -170,6 +170,18 @@ method only, `get_skill(skill_name=..., not_needed_reason=...)` explicitly defer
 for this turn without recording a read. Current selections, dependencies and
 methods named by the current user input cannot be deferred. A new turn or user
 supplement reopens the decision; an interactive pause preserves its checkpoint.
+Start a read with just `skill_name`. The OpenAI function explicitly keeps optional
+fields optional (`strict: false`). If a provider fills every field, the complete
+page tuple (`offset`, `limit`, `revision`) takes precedence over a deferral reason.
+The read still checks access, page bounds and revision. An empty revision is
+treated as absent only at offset zero. A deferral alone still needs a checkpoint.
+
+After two consecutive steps containing only skipped Skill retries or repeats
+of the same pages, the next model request offers other tools and omits
+`get_skill` if alternatives exist. The session tool set stays intact. A new
+user instruction clears the streak. Different pages and independent work
+also reset it.
+
 A partially read method needs its previously delivered pages again, not unread pages.
 Partial rereads cannot recover a previously complete method; summaries never count
 as reads. Required deliverables,

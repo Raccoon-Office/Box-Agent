@@ -21,6 +21,7 @@ from ...loop_guards import (
 )
 from ..base import ToolInvocationRejected, ToolResult
 from ..execution_result_tool import ExecutionReview, ReportExecutionResultTool
+from ..skill_tool import GetSkillTool
 from .call_contracts import ToolCallRecord
 from .delivery_review import PublicationDrafts
 from .convergence import (
@@ -132,6 +133,8 @@ class ToolBudgetState:
     input_file_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
     generated_paths: set[str] = field(default_factory=set)
     _seen_user_message_ids: set[int] = field(default_factory=set)
+    _stalled_skill_steps: int = 0
+    _last_skill_pages: tuple = ()
     _completion_failures: int = 0
     _last_receipt: bytes | None = None
     _failed_operations: dict[bytes, tuple[bytes, int]] = field(default_factory=dict)
@@ -258,6 +261,8 @@ class ToolBudgetState:
             for msg in unseen
         ):
             self._failed_operations.clear()
+            self._stalled_skill_steps = 0
+            self._last_skill_pages = ()
             self._reset_receipts()
             self._inspections.clear()
             self.last_previews = frozenset()
@@ -286,6 +291,38 @@ class ToolBudgetState:
             self.observe_completed_call(name, {"url": url}, result, workspace_dir=workspace_dir)
         finally:
             self.browser_on_local_url, self.last_local_browser_url = previous
+
+    def observe_skill_step(self, calls: list[ToolCallRecord]) -> None:
+        """Count only entire steps spent on skipped retries or unchanged pages."""
+        pages = []
+        for call in calls:
+            if not isinstance(call.target, GetSkillTool) or call.execution_result is None:
+                break
+            raw = call.execution_result.raw_output or {}
+            if raw.get("code") == "REPEATED_TOOL_FAILURE":
+                continue
+            page = raw.get("skill_reference")
+            if (not call.execution_result.success or not isinstance(page, dict)
+                    or not {"name", "revision", "offset", "end_offset"} <= page.keys()):
+                break
+            pages.append((page["name"], page["revision"], page["offset"], page["end_offset"]))
+        else:
+            current = tuple(pages)
+            unchanged = not current or current == self._last_skill_pages
+            self._stalled_skill_steps = self._stalled_skill_steps + 1 if calls and unchanged else 0
+            self._last_skill_pages = current
+            return
+        self._stalled_skill_steps = 0
+        self._last_skill_pages = ()
+
+    def take_skill_pause(self, messages: Iterable[Any], workspace_dir: str | None) -> bool:
+        if self._stalled_skill_steps < 2:
+            return False
+        # A supplement reopens retries before the next request is prepared.
+        self.sync_user_messages(messages, workspace_dir=workspace_dir)
+        pause = self._stalled_skill_steps >= 2
+        self._stalled_skill_steps = 0
+        return pause
 
     def _reset_receipts(self) -> None:
         self._completion_failures = 0
