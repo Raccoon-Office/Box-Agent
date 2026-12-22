@@ -51,10 +51,7 @@ def media(tmp_path, monkeypatch):
         if args[0] == "ffprobe":
             return json.dumps(metadata).encode(), b""
         destination = Path(args[-1])
-        if destination.suffix == ".pcm":
-            seconds = float(args[args.index("-t") + 1])
-            destination.write_bytes(b"\0\0" * int(seconds * 16000))
-            return b"", b""
+        assert destination.suffix == ".jpg"
         destination.write_bytes(PNG)
         target = float(args[args.index("-ss") + 1])
         return b"", f"[showinfo] n: 0 pts: 123 pts_time:{target} duration:1".encode()
@@ -78,7 +75,7 @@ async def test_video_uses_native_images_with_actual_timestamps_and_explicit_audi
     assert len([b for b in result.image_content if b["type"] == "input_image"]) == 6
     assert result.raw_output["frames"] == [{"timestamp_seconds": t} for t in (1, 3, 5, 7, 9, 11)]
     assert result.raw_output["visual"]["status"] == "native_frames"
-    assert result.raw_output["audio"]["status"] == "unavailable"
+    assert result.raw_output["audio"]["status"] == "disabled"
     assert "do not" in str(result.image_content).lower()
     assert media.source.read_bytes() == b"video input"
     assert set(tmp_path.iterdir()) == {media.source}
@@ -171,30 +168,22 @@ async def test_video_frames_reach_next_model_request_and_survive_session_restore
         restored_log.close()
 
 
-async def test_segment_reads_only_requested_range_and_transcription_uses_desktop_env(tmp_path, media, monkeypatch):
-    transcriptions = []
+@pytest.mark.parametrize("legacy", [{}, {"transcribe": True}, {"transcribe": False}])
+async def test_segment_reads_only_frames_even_with_voice_configuration(tmp_path, media, monkeypatch, legacy):
+    def unexpected(*args, **kwargs):
+        pytest.fail("read_video must not start a speech connection")
 
-    async def transcribe(path, *, config, start_seconds, duration, on_progress=None):
-        transcriptions.append((path, config, start_seconds, duration))
-        return {"status": "transcribed", "text": "测试语音", "segments": [
-            {"start_seconds": start_seconds + 0.2, "end_seconds": start_seconds + 0.8, "text": "测试语音"}]}
-
-    monkeypatch.setattr(module, "transcribe_pcm", transcribe)
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", unexpected)
     tool = make_tool(tmp_path)
-    tool._runtime_env = {"VOLC_ASR_API_KEY": "private-test-key"}
+    tool._runtime_env = {"VOLC_ASR_API_KEY": "fixture", "VOLC_ASR_WS_URL": "wss://localhost.invalid"}
     result = await tool.invoke({"path": "clip.mp4", "instruction": "What happens?",
                                 "start_seconds": 4, "end_seconds": 8, "frame_count": 2,
-                                "strategy": "proxy"})
+                                "strategy": "proxy", **legacy})
     assert result.success
     assert result.raw_output["frames"] == [{"timestamp_seconds": 5}, {"timestamp_seconds": 7}]
-    assert result.raw_output["audio"]["segments"][0]["start_seconds"] == 4.2
-    assert transcriptions[0][2:] == (4, 4)
-    assert transcriptions[0][1].api_key == "private-test-key"
-    pcm_call = next(args for args in media.calls if args[-1].endswith("speech.pcm"))
-    assert pcm_call[pcm_call.index("-ss") + 1] == "4"
-    assert pcm_call[pcm_call.index("-t") + 1] == "4"
-    assert "aresample=async=1:first_pts=0,apad" in pcm_call
-    assert "private-test-key" not in result.model_dump_json()
+    assert result.raw_output["audio"] == {"status": "disabled"}
+    assert "transcribe" not in tool.parameters["properties"]
+    assert not any("0:a:0" in args or args[-1].endswith(".pcm") for args in media.calls)
     assert tool.llm.calls[0][1]["call_kind"] == "utility"
 
 
@@ -209,63 +198,32 @@ async def test_text_main_model_uses_vision_proxy_without_claiming_native_pixels(
     assert result.image_context_eligible is False
 
 
-async def test_cached_media_rechecks_source_and_permissions_and_reuses_successful_transcript(tmp_path, media, monkeypatch):
-    count = 0
-
-    async def transcribe(*args, **kwargs):
-        nonlocal count
-        count += 1
-        return {"status": "transcribed", "text": "hello", "segments": []}
-
-    monkeypatch.setattr(module, "transcribe_pcm", transcribe)
+async def test_cached_media_rechecks_source_and_reuses_frames(tmp_path, media):
     tool = make_tool(tmp_path)
-    tool._runtime_env = {"VOLC_ASR_API_KEY": "test"}
     args = {"path": "clip.mp4", "instruction": "Read"}
     await tool.invoke(args)
     before = len(media.calls)
     result = await tool.invoke({**args, "instruction": "What color?"})
     assert result.raw_output["media_cache_hit"] is True
     assert len(media.calls) == before + 1  # metadata probe only
-    assert count == 1
     media.source.write_bytes(b"changed video")
     result = await tool.invoke(args)
     assert not result.raw_output["media_cache_hit"]
-    assert count == 2
+    assert len(media.calls) == 2 * before + 1
 
 
-@pytest.mark.parametrize("status", ["no_audio", "disabled"])
-async def test_silent_or_disabled_audio_never_calls_asr(tmp_path, media, monkeypatch, status):
-    async def unexpected(*args, **kwargs):
-        pytest.fail("ASR must not run")
-
-    monkeypatch.setattr(module, "transcribe_pcm", unexpected)
-    if status == "no_audio":
-        media.metadata["streams"] = media.metadata["streams"][:1]
+async def test_silent_video_reports_no_audio(tmp_path, media):
+    media.metadata["streams"] = media.metadata["streams"][:1]
     result = await make_tool(tmp_path).invoke({"path": "clip.mp4", "instruction": "Read",
-                                              "transcribe": status != "disabled"})
-    assert result.success
-    assert result.raw_output["audio"]["status"] == status
-    assert not any(args[-1].endswith(".pcm") for args in media.calls)
+                                              "transcribe": True})
+    assert result.success and result.raw_output["audio"]["status"] == "no_audio"
 
 
-async def test_asr_failure_is_partial_and_retryable_without_reextracting_frames(tmp_path, media, monkeypatch):
-    async def fail(*args, **kwargs):
-        raise module.TranscriptionError("Volc ASR timed out")
-
-    monkeypatch.setattr(module, "transcribe_pcm", fail)
-    tool = make_tool(tmp_path)
-    tool._runtime_env = {"VOLC_ASR_API_KEY": "test"}
-    args = {"path": "clip.mp4", "instruction": "Read"}
-    result = await tool.invoke(args)
-    assert result.success and result.raw_output["audio"]["status"] == "failed"
-
-    async def succeed(*args, **kwargs):
-        return {"status": "transcribed", "text": "Recovered"}
-
-    monkeypatch.setattr(module, "transcribe_pcm", succeed)
-    result = await tool.invoke(args)
-    assert result.raw_output["media_cache_hit"]
-    assert result.raw_output["audio"]["text"] == "Recovered"
+@pytest.mark.parametrize("invalid", [None, {"path": "clip.mp4", "instruction": "Read", "transcribe": "yes"}])
+async def test_invalid_arguments_still_go_through_validation(tmp_path, media, invalid):
+    result = await make_tool(tmp_path).invoke(invalid)
+    assert not result.success and result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert not media.calls
 
 
 async def test_long_video_returns_explicit_continuation_without_claiming_full_coverage(tmp_path, media):
@@ -333,12 +291,12 @@ async def test_decoder_failure_and_empty_frames_never_claim_visual_success(tmp_p
     assert result.image_content is None
 
 
-async def test_missing_vision_and_asr_report_unavailable(tmp_path, media):
+async def test_missing_vision_fails_even_with_an_audio_track(tmp_path, media):
     result = await make_tool(tmp_path, proxy_llm_resolver=lambda: None).invoke(
         {"path": "clip.mp4", "instruction": "Read"})
     assert not result.success
     assert result.raw_output["visual"]["status"] == "unavailable"
-    assert result.raw_output["audio"]["status"] == "unavailable"
+    assert result.raw_output["audio"]["status"] == "disabled"
 
 
 async def test_read_video_emits_progress_and_honors_cancellation_before_io(tmp_path, media):
@@ -392,7 +350,7 @@ def test_shared_workspace_setup_registers_video_without_bash_or_sandbox(tmp_path
     assert isinstance(next(t for t in tools if t.name == "read_video"), ReadVideoTool)
 
 
-async def test_shared_workspace_video_inherits_desktop_asr_and_media_paths(tmp_path, media, monkeypatch):
+async def test_shared_workspace_video_uses_only_media_paths(tmp_path, media, monkeypatch):
     for name in tuple(os.environ):
         if name.startswith(("VOLC_ASR_", "DOUBAO_ASR_")):
             monkeypatch.delenv(name)
@@ -401,18 +359,11 @@ async def test_shared_workspace_video_inherits_desktop_asr_and_media_paths(tmp_p
     monkeypatch.setenv("VOLC_ASR_RESOURCE_ID", "desktop-test-resource")
     monkeypatch.setenv("HYPERFRAMES_FFMPEG_PATH", "/desktop/ffmpeg")
     monkeypatch.setenv("HYPERFRAMES_FFPROBE_PATH", "/desktop/ffprobe")
-    received = []
-
     def executable(name, env):
         assert env[f"HYPERFRAMES_{name.upper()}_PATH"] == f"/desktop/{name}"
         return name
 
-    async def transcribe(path, *, config, **kwargs):
-        received.append(config)
-        return {"status": "transcribed", "text": "desktop speech", "segments": []}
-
     monkeypatch.setattr(module, "_executable", executable)
-    monkeypatch.setattr(module, "transcribe_pcm", transcribe)
     config = SimpleNamespace(tools=SimpleNamespace(enable_bash=False, enable_file_tools=False,
                                                    enable_todo=False, enable_sub_agent=False))
     tools = []
@@ -420,40 +371,30 @@ async def test_shared_workspace_video_inherits_desktop_asr_and_media_paths(tmp_p
     video = next(tool for tool in tools if tool.name == "read_video")
     result = await video.invoke({"path": "clip.mp4", "instruction": "Describe"})
     assert result.success, result.error
-    assert result.raw_output["audio"]["status"] == "transcribed"
+    assert result.raw_output["audio"]["status"] == "disabled"
     assert result.raw_output["visual"]["status"] == "native_frames"
-    assert received[0].app_id == "desktop-test-app"
-    assert received[0].access_key == "desktop-test-token"
-    assert received[0].resource_id == "desktop-test-resource"
     assert "desktop-test-token" not in result.model_dump_json()
 
 
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="ffmpeg/ffprobe unavailable")
-async def test_real_video_frames_and_clipped_pcm_reach_existing_vision_chain(tmp_path, monkeypatch):
+async def test_real_video_only_sends_frames_to_vision(tmp_path):
     source = tmp_path / "real video.mp4"
     await _run_process([shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi", "-i",
                         "testsrc2=size=160x90:rate=5:duration=4", "-f", "lavfi", "-i",
                         "sine=frequency=440:sample_rate=16000:duration=4", "-c:v", "mpeg4",
                         "-c:a", "aac", "-shortest", str(source)])
     original = source.read_bytes()
-    received = []
-
-    async def transcribe(path, **kwargs):
-        received.append((path.read_bytes(), kwargs))
-        return {"status": "transcribed", "text": "mock transcript", "segments": []}
-
-    monkeypatch.setattr(module, "transcribe_pcm", transcribe)
     llm = Vision()
     tool = ReadVideoTool(llm, workspace_dir=str(tmp_path), allow_full_access=False,
                          runtime_env={**os.environ, "VOLC_ASR_API_KEY": "test-only"})
     result = await tool.invoke({"path": source.name, "instruction": "Describe the frames",
                                 "start_seconds": 1.1, "end_seconds": 2.5,
-                                "frame_count": 3, "strategy": "proxy"})
+                                "frame_count": 3, "strategy": "proxy", "transcribe": True})
     assert result.success, result.error
     assert result.raw_output["visual"]["status"] == "analyzed"
     assert [f["timestamp_seconds"] for f in result.raw_output["frames"]] == [1.4, 1.8, 2.4]
-    assert len(received[0][0]) == round(1.4 * 32000)
-    assert received[0][1]["start_seconds"] == 1.1
+    assert result.raw_output["has_audio"] and result.raw_output["audio"]["status"] == "disabled"
+    assert not list(Path(next(iter(tool._cache.values())).directory.name).glob("*.pcm"))
     assert llm.calls and llm.calls[0][1]["call_kind"] == "utility"
     assert source.read_bytes() == original
 
@@ -494,17 +435,15 @@ async def test_video_proxy_tracks_agent_thinking_choice(tmp_path, media):
         assert llm.calls[-1][1]["thinking_enabled"] is enabled
 
 
-async def test_long_transcript_is_preserved_but_context_is_explicitly_bounded(tmp_path, media, monkeypatch):
+async def test_long_visual_result_is_preserved_but_context_is_explicitly_bounded(tmp_path, media, monkeypatch):
     long_text = '"\\\n' * 20_000
 
-    async def transcribe(*args, **kwargs):
-        return {"status": "transcribed", "text": long_text, "segments": [{"text": long_text}]}
+    async def inspect(*args, **kwargs):
+        return module.ToolResult(success=True, content=long_text)
 
-    monkeypatch.setattr(module, "transcribe_pcm", transcribe)
-    tool = make_tool(tmp_path)
-    tool._runtime_env = {"VOLC_ASR_API_KEY": "test"}
-    result = await tool.invoke({"path": "clip.mp4", "instruction": "Read"})
-    assert result.raw_output["audio"]["text"] == long_text
+    monkeypatch.setattr(module.ImageInspectionTool, "inspect", inspect)
+    result = await make_tool(tmp_path).invoke({"path": "clip.mp4", "instruction": "Read"})
+    assert result.raw_output["visual"]["text"] == long_text
     assert len(result.model_context) <= module._MAX_MODEL_CONTEXT_CHARS
     assert json.loads(result.model_context)["model_context_truncated"]
     assert "shorter time range" in result.model_context
@@ -523,20 +462,18 @@ async def test_cache_evicts_old_generated_media(tmp_path, media):
 
 
 @pytest.mark.parametrize("same_range", [False, True])
-async def test_concurrent_reads_preserve_inflight_frames_and_do_not_duplicate_asr(tmp_path, media, monkeypatch, same_range):
+async def test_concurrent_reads_preserve_inflight_frames(tmp_path, media, monkeypatch, same_range):
     started, finish = asyncio.Event(), asyncio.Event()
-    transcriptions = 0
+    inspect = module.ImageInspectionTool.inspect
 
-    async def transcribe(*args, **kwargs):
-        nonlocal transcriptions
-        transcriptions += 1
-        started.set()
-        await finish.wait()
-        return {"status": "transcribed", "text": "Hello"}
+    async def delayed_inspect(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            await finish.wait()
+        return await inspect(*args, **kwargs)
 
-    monkeypatch.setattr(module, "transcribe_pcm", transcribe)
+    monkeypatch.setattr(module.ImageInspectionTool, "inspect", delayed_inspect)
     tool = make_tool(tmp_path)
-    tool._runtime_env = {"VOLC_ASR_API_KEY": "test"}
     args = {"path": "clip.mp4", "instruction": "Read"}
     first = asyncio.create_task(tool.invoke(args))
     await asyncio.wait_for(started.wait(), 3)
@@ -544,7 +481,7 @@ async def test_concurrent_reads_preserve_inflight_frames_and_do_not_duplicate_as
         second = asyncio.create_task(tool.invoke(args))
         await asyncio.sleep(0)
     else:
-        # Evict the first range while its transcript is still being received.
+        # Evict the first range while its frames are still in use.
         for start in (1, 2, 3):
             assert (await tool.invoke({**args, "start_seconds": start, "transcribe": False})).success
     finish.set()
@@ -552,8 +489,7 @@ async def test_concurrent_reads_preserve_inflight_frames_and_do_not_duplicate_as
     assert result.success and result.raw_output["visual"]["status"] == "native_frames"
     assert len(result.image_content) >= 6
     if same_range:
-        assert (await second).raw_output["audio"]["text"] == "Hello"
-    assert transcriptions == 1
+        assert (await second).raw_output["media_cache_hit"]
 
 
 def test_video_delegation_is_rejected_until_image_delivery_can_bind_to_child_model(tmp_path):

@@ -10,7 +10,7 @@ import re
 import shutil
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -23,7 +23,6 @@ from .image_inspection_tool import ImageInspectionTool
 from .process_cleanup import await_cleanup, start_cleanup
 from .runtime_components import runtime_component_required
 from .skill_scratch import SessionSkillScratch, SkillScratchUnavailable, _run_scratch_io
-from .video_transcription import TranscriptionError, VolcAsrConfig, transcribe_pcm
 
 
 _MAX_VIDEO_BYTES = 2 * 1024**3
@@ -111,9 +110,6 @@ async def _run_process(args: list[str]) -> tuple[bytes, bytes]:
 class _PreparedVideo:
     directory: TemporaryDirectory
     frames: list[dict[str, Any]]
-    audio_path: Path | None
-    transcript: dict[str, Any] | None = None
-    audio_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class _VideoSourceReader(ReadTool):
@@ -123,7 +119,7 @@ class _VideoSourceReader(ReadTool):
 
 
 class ReadVideoTool(EventEmittingTool):
-    """Read sampled frames and speech while leaving the source video unchanged."""
+    """Read sampled frames while leaving the source video unchanged."""
 
     def __init__(
         self, llm: Any = None, *, workspace_dir: str = ".", allow_full_access: bool = True,
@@ -151,13 +147,12 @@ class ReadVideoTool(EventEmittingTool):
     @property
     def description(self) -> str:
         return (
-            "Read a local video: automatically sample timestamped frames using inspect_images "
-            "and transcribe speech with the desktop Volc ASR service when configured. "
+            "Sample timestamped frames from a local video using inspect_images. "
+            "Only visuals are available. Audio is never extracted or transcribed. "
             "Specify start_seconds/end_seconds for a segment or a closer follow-up. "
             "Each call covers at most 600 seconds and 1-6 sampled frames, not every moment; "
             "longer videos return next_start_seconds for continuation. "
-            "Check audio.status and visual.status before claiming either was understood. "
-            "transcribe=false reads only frames. Native image pixels follow session retention; "
+            "Native image pixels follow session retention; "
             "a text-only main model can use the configured vision proxy. Never changes the source."
         )
 
@@ -169,28 +164,33 @@ class ReadVideoTool(EventEmittingTool):
                 "path": {"type": "string", "minLength": 1, "maxLength": 4096,
                          "description": "Local video path; relative to the session cwd"},
                 "instruction": {"type": "string", "minLength": 1, "maxLength": 6000,
-                                "description": "Question to answer from video frames and speech"},
+                                "description": "Question to answer from video frames"},
                 "start_seconds": {"type": "number", "minimum": 0, "default": 0},
                 "end_seconds": {"type": "number", "exclusiveMinimum": 0,
                                 "description": "Exclusive end, defaults to video end; paginated at 600 seconds"},
                 "frame_count": {"type": "integer", "minimum": 1, "maximum": _MAX_FRAMES, "default": 6},
-                "transcribe": {"type": "boolean", "default": True},
                 "strategy": {"type": "string", "enum": ["native", "proxy"],
                              "description": ("Native delivers video frames to a vision-capable main model; "
                                              "proxy returns text. Omit for automatic selection.")},
             }, "required": ["path", "instruction"],
         }
 
-    def _progress(self, code: str, message: str, **params: str) -> None:
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        # Old sessions may replay this boolean. It can no longer enable audio.
+        if isinstance(arguments, dict) and isinstance(arguments.get("transcribe"), bool):
+            return {k: v for k, v in arguments.items() if k != "transcribe"}
+        return arguments
+
+    def _progress(self, code: str, message: str) -> None:
         if self._event_queue is not None:
             self._event_queue.put_nowait(
-                ProgressEvent(step=0, content=message, activity={"code": code, **params})
+                ProgressEvent(step=0, content=message, activity={"code": code})
             )
 
     async def execute(
         self, path: str, instruction: str, start_seconds: float = 0,
         end_seconds: float | None = None, frame_count: int = 6,
-        transcribe: bool = True, strategy: str | None = None,
+        strategy: str | None = None,
     ) -> ToolResult:
         try:
             if (not instruction.strip() or not 1 <= frame_count <= _MAX_FRAMES
@@ -228,8 +228,6 @@ class ReadVideoTool(EventEmittingTool):
                     # away; another in-flight call may still be reading this entry.
                     self._cache.popitem(last=False)
             self._cache.move_to_end(key)
-            async with prepared.audio_lock:
-                audio = await self._audio(prepared, ffmpeg, source, metadata, start_seconds, end, transcribe, env)
             check_tool_cancellation()
             self._progress("videoAnalysis", "read_video：正在通过图片理解链路分析画面")
             image_llm = self._proxy_llm_resolver() if self._proxy_llm_resolver else self.llm
@@ -277,9 +275,9 @@ class ReadVideoTool(EventEmittingTool):
                 "frames": [{k: v for k, v in item.items() if k != "file"} for item in prepared.frames],
                 "visual": {"status": "native_frames" if native else "analyzed" if vision.success else "unavailable",
                            "text": visual_text},
-                "audio": audio,
+                "audio": {"status": "disabled" if metadata["has_audio"] else "no_audio"},
                 "limitations": ["Only sampled frames were read; unsampled events may be missed.",
-                                "Speech transcription does not analyze non-speech sounds."],
+                                "Audio was not processed."],
             }
             text = json.dumps(result, ensure_ascii=False)
             model_context = text
@@ -288,18 +286,14 @@ class ReadVideoTool(EventEmittingTool):
                 # as complete coverage. The caller can reread narrower time ranges.
                 projected = dict(result)
                 projected["model_context_truncated"] = True
-                projected["continuation_hint"] = "Read a shorter time range to recover omitted speech or visual findings."
-                projected["audio"] = {k: v for k, v in audio.items() if k not in {"text", "segments"}}
-                projected["audio"]["text_excerpt"] = audio.get("text", "")[:10_000]
+                projected["continuation_hint"] = "Read a shorter time range to recover omitted visual findings."
                 projected["visual"] = {**result["visual"], "text": (result["visual"]["text"] or "")[:10_000]}
                 model_context = json.dumps(projected, ensure_ascii=False)
                 while len(model_context) > _MAX_MODEL_CONTEXT_CHARS:
-                    projected["audio"]["text_excerpt"] = projected["audio"]["text_excerpt"][:len(projected["audio"]["text_excerpt"]) // 2]
                     projected["visual"]["text"] = projected["visual"]["text"][:len(projected["visual"]["text"]) // 2]
                     model_context = json.dumps(projected, ensure_ascii=False)
-            success = vision.success or audio["status"] == "transcribed"
-            return ToolResult(success=success, content=text,
-                              error=None if success else "VIDEO_UNDERSTANDING_UNAVAILABLE",
+            return ToolResult(success=vision.success, content=text,
+                              error=None if vision.success else "VIDEO_UNDERSTANDING_UNAVAILABLE",
                               raw_output=result, model_context=model_context,
                               image_content=vision.image_content,
                               image_source=vision.image_source,
@@ -361,7 +355,7 @@ class ReadVideoTool(EventEmittingTool):
             _run_scratch_io(TemporaryDirectory, prefix="read-video-", dir=scratch_dir),
             timeout=_PROCESS_CLEANUP_TIMEOUT,
         )
-        prepared = _PreparedVideo(directory, [], None)
+        prepared = _PreparedVideo(directory, [])
         try:
             for i in range(count):
                 # Sample the center of each equal interval; avoid seeking beyond the last frame.
@@ -415,43 +409,3 @@ class ReadVideoTool(EventEmittingTool):
         except BaseException:
             directory.cleanup()
             raise
-
-    async def _audio(
-        self, prepared: _PreparedVideo, ffmpeg: str, source: Path, metadata: dict,
-        start: float, end: float, enabled: bool, env: Mapping[str, str],
-    ) -> dict[str, Any]:
-        if not enabled:
-            return {"status": "disabled"}
-        if not metadata["has_audio"]:
-            return {"status": "no_audio"}
-        if prepared.transcript is not None:
-            return prepared.transcript
-        try:
-            config = VolcAsrConfig.from_env(env)
-            if config is None:
-                return {"status": "unavailable", "reason": "Desktop Volc ASR credentials are not configured (VOLC_ASR_API_KEY or legacy APP_ID/ACCESS_KEY)"}
-            if prepared.audio_path is None:
-                pcm = Path(prepared.directory.name) / "speech.pcm"
-                self._progress("videoAudio", "read_video：正在提取语音音轨")
-                await _run_process([
-                    ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", str(start),
-                    "-protocol_whitelist", "file,pipe", "-format_whitelist", _FORMATS,
-                    "-i", str(source), "-t", str(end - start), "-map", "0:a:0", "-vn",
-                    "-af", "aresample=async=1:first_pts=0,apad",
-                    "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", str(pcm),
-                ])
-                if not 0 < pcm.stat().st_size <= math.ceil(end - start) * 32000 + 32000:
-                    raise TranscriptionError("Decoded audio has an invalid size")
-                prepared.audio_path = pcm
-            self._progress("videoTranscription", "read_video：正在复用火山语音服务转写（按音频时长发送，可取消）")
-            prepared.transcript = await transcribe_pcm(
-                prepared.audio_path, config=config, start_seconds=start, duration=end - start,
-                on_progress=lambda seconds: self._progress(
-                    "videoSent",
-                    f"read_video：语音已发送 {seconds:.0f}/{end - start:.0f} 秒，等待最终转写",
-                    elapsed=f"{seconds:.0f}", total=f"{end - start:.0f}",
-                ),
-            )
-            return prepared.transcript
-        except (TranscriptionError, VideoReadError) as exc:
-            return {"status": "failed", "reason": str(exc)}

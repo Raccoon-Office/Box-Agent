@@ -2,7 +2,7 @@
   "aliases": [],
   "schema": {
     "name": "read_video",
-    "description": "Read a local video: automatically sample timestamped frames using inspect_images and transcribe speech with the desktop Volc ASR service when configured. Specify start_seconds/end_seconds for a segment or a closer follow-up. Each call covers at most 600 seconds and 1-6 sampled frames, not every moment; longer videos return next_start_seconds for continuation. Check audio.status and visual.status before claiming either was understood. transcribe=false reads only frames. Native image pixels follow session retention; a text-only main model can use the configured vision proxy. Never changes the source.",
+    "description": "Sample timestamped frames from a local video using inspect_images. Only visuals are available. Audio is never extracted or transcribed. Specify start_seconds/end_seconds for a segment or a closer follow-up. Each call covers at most 600 seconds and 1-6 sampled frames, not every moment; longer videos return next_start_seconds for continuation. Native image pixels follow session retention; a text-only main model can use the configured vision proxy. Never changes the source.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -17,7 +17,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 6000,
-          "description": "Question to answer from video frames and speech"
+          "description": "Question to answer from video frames"
         },
         "start_seconds": {
           "type": "number",
@@ -34,10 +34,6 @@
           "minimum": 1,
           "maximum": 6,
           "default": 6
-        },
-        "transcribe": {
-          "type": "boolean",
-          "default": true
         },
         "strategy": {
           "type": "string",

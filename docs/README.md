@@ -34,7 +34,7 @@ contracts.
 | Persistent memory integration | [Memory Integration](MEMORY_INTEGRATION.md) | Same document |
 | Hosted login recovery | [Hosted login recovery](hosted-auth-recovery.md) | Same document |
 | Hosted web image search | [Web Image Search](WEB_SEARCH_IMAGE_SEARCH.md) | [联网文搜图](WEB_SEARCH_IMAGE_SEARCH_CN.md) |
-| Local video reading and desktop speech transcription | [Video Reading](VIDEO_READING.md) | Same document |
+| Local video frame analysis | [Video Reading](VIDEO_READING.md) | Same document |
 | Controlled HTML PPTX compiler | [PPTX Architecture](PPTX_CONTROLLED_HTML_ARCHITECTURE.md) | [PPTX 架构](PPTX_CONTROLLED_HTML_ARCHITECTURE_CN.md) |
 | Controlled HTML PPTX development and extension | [PPTX Development Guide](PPTX_CONTROLLED_HTML_DEVELOPMENT.md) | [PPTX 开发与扩展手册](PPTX_CONTROLLED_HTML_DEVELOPMENT_CN.md) |
 | PPT Skill browser preflight and CLI export fallback (`pptx/scripts`, `BOX_AGENT_SKILL_ENTRY`) | [PPT Skill](../box_agent/skills/document-skills/pptx/SKILL.md), [editable export](../box_agent/skills/document-skills/pptx/references/html-editable.md), [HTML authoring](../box_agent/skills/document-skills/pptx/references/html-first.md), [host runtime](../box_agent/skills/document-skills/pptx/references/runtime-office-raccoon.md) | Same documents |
