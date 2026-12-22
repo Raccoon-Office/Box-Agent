@@ -1,6 +1,7 @@
 """Agent-managed installations are the sole source of enabled local package resources."""
 import asyncio
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -173,6 +174,50 @@ async def test_only_enabled_declared_resources_are_loaded(home, monkeypatch):
     await loader.areload()
     assert set(loader.list_skills()) == {"standard-echo", "desktop-method"}
     assert not resolve_mcp_sources(sources(home)).servers
+
+
+async def test_broken_installation_retains_its_live_server_without_blocking_peers(home, monkeypatch):
+    monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", mcp_tool_catalog.MCPToolCatalog())
+    monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    primary = home / "mcp.json"
+    primary.write_text("{}", encoding="utf-8")
+    package = shutil.copytree(ECHO, home.parent / "echo")
+    config_path = package / ".mcp.json"
+    config_path.write_text(config_path.read_text().replace("standard-echo", "echo-alias"), encoding="utf-8")
+    row = enable(home, install(home, package))
+    index = home / "plugins/installed.json"
+
+    async def refresh(name):
+        return await mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({name}))
+
+    try:
+        await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+        first, = mcp_loader.get_mcp_tools_for_server("echo-alias")
+        peer = enable(home, install(home, ECHO.parent / "standard-view"))
+        registry = json.loads(index.read_text(encoding="utf-8"))
+        original = registry["packages"][row["id"]]
+        registry["packages"][row["id"]] = {**original, "plan": {**original["plan"], "id": peer["id"]}}
+        index.write_text(json.dumps(registry), encoding="utf-8")
+
+        failed = await refresh("echo-alias")
+        assert not failed["success"] and "unreadable installation" in failed["error"]
+        assert not (await mcp_loader.reconnect_mcp_server("echo-alias"))["success"]
+        assert (await refresh("standard-view"))["success"]
+        assert mcp_loader.get_mcp_tools_for_server("standard-view")
+        disable(home, peer)
+        assert not (await mcp_loader.reconcile_mcp_sources())["success"]
+        assert not mcp_loader.get_mcp_tools_for_server("standard-view")
+        assert list(mcp_loader.get_mcp_tools_for_server("echo-alias")) == [first]
+        assert (await asyncio.wait_for(first.execute(text="still-live"), 5)).success
+
+        registry = json.loads(index.read_text(encoding="utf-8"))
+        registry["packages"][row["id"]] = original
+        index.write_text(json.dumps(registry), encoding="utf-8")
+        disable(home, row)
+        assert (await refresh("echo-alias"))["success"]
+        assert not mcp_loader.get_mcp_tools_for_server("echo-alias")
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
 
 
 def test_broken_registry_is_not_an_authorized_withdrawal(home):

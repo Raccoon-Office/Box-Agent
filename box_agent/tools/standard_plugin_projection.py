@@ -148,29 +148,34 @@ def standard_plugin_resource(name: Literal["skills", "mcp.json"]) -> Path | None
         return None
 
 
-def enabled_installations(root: Path, *, strict_mcp: bool = False, servers: set[str] | None = None) -> list[dict]:
-    """Read one registry snapshot for both loaders, never walking package data."""
+def enabled_installations(
+    root: Path, *, strict_mcp: bool = False, servers: set[str] | None = None,
+) -> tuple[list[dict], frozenset[str]]:
+    """Return enabled rows and unreadable package IDs from the same registry snapshot."""
     index = root / "installed.json"
     if standard_plugin_resource("mcp.json") != index:
         raise OSError("Standard plugin registry is unavailable")
     try:
         index.lstat()
     except FileNotFoundError:
-        return []
+        return [], frozenset()
     from box_agent.plugins.installed import list_installed
 
     try:
         result = []
+        unavailable = set()
         for row in list_installed(root.parent):
-            if row.get("source") != "extension" or not row["enabled"]:
+            if row.get("source") != "extension":
                 continue
             if row["state"] == "enabled":
                 result.append(row)
-            elif strict_mcp and any(servers is None or name.casefold() in servers
-                                    for name in row["plan"]["mcpServers"]):
-                # An unreadable active package is not evidence of withdrawal.
-                raise OSError("Active plugin is unavailable")
-        return result
+            elif row["enabled"] or row.get("invalid_record"):
+                # A damaged record may have lost every name. Keep its registry key.
+                unavailable.add(row["id"])
+                if strict_mcp and any(servers is None or name.casefold() in servers
+                                      for name in row["plan"]["mcpServers"]):
+                    raise OSError("Active plugin is unavailable")
+        return result, frozenset(unavailable)
     except (ValueError, RecursionError) as error:
         raise OSError("Standard plugin registry is invalid") from error
 
@@ -217,9 +222,10 @@ def projected_skill_files(directory: Path) -> list[Path]:
     if directory.name == "packages":
         # Only the declared skill entries are public. A package may also contain
         # templates, nested examples, disabled versions and private data files.
+        rows, _ = enabled_installations(directory.parent)
         return [
             directory / row["id"] / "root" / skill["path"] / "SKILL.md"
-            for row in enabled_installations(directory.parent)
+            for row in rows
             for skill in row["plan"]["skills"]
         ]
     pending = [directory]

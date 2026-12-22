@@ -367,7 +367,7 @@ def list_installed(home: Path, *, builtins_only: bool = False) -> list[dict]:
             result.append({"id": name, "source": "extension", "version": "unknown", "state": "unavailable",
                            "reason": "PACKAGE_CHANGED", "enabled": False, "activation": None,
                            "plan": {"id": name, "version": "unknown", "skills": [], "mcpServers": {}},
-                           "digest": "", "limited": False})
+                           "digest": "", "limited": False, "invalid_record": True})
     return result
 
 
