@@ -17,7 +17,9 @@ from .mcp_bootstrap import (
     MANAGED_SEARCH_DEFAULT_KEY,
     is_managed_search_default,
 )
-from .standard_plugin_projection import PluginFileReader, standard_plugin_resource, standard_plugins_enabled
+from .standard_plugin_projection import (
+    PluginFileReader, enabled_installations, standard_plugin_resource, standard_plugins_enabled,
+)
 
 
 McpOwner = Literal["system", "connector", "user", "standard-plugin"]
@@ -71,6 +73,12 @@ class ResolvedMcpSources:
     explicit_disables: frozenset[str] = frozenset()
     # A rejected declaration is absent from discovery, but is not a withdrawal.
     invalid_cloud_projections: frozenset[str] = frozenset()
+    unavailable_installations: frozenset[str] = frozenset()
+
+    def installation_unavailable(self, server: ResolvedMcpServer | None) -> bool:
+        # Server names need not match their package. Use the last verified binding.
+        return (server is not None and server.owner == "standard-plugin" and server.standard_package is not None
+                and server.standard_package["id"] in self.unavailable_installations)
 
 
 plugin_mcp_io = PluginFileReader(limit=4, timeout=1.0)
@@ -383,10 +391,45 @@ def mcp_credential_key(owner: str, reference: str) -> str | tuple[str, str]:
     return (owner, reference) if owner == "user" else reference
 
 
-def _read_projection(source: McpConfigSource, names: frozenset[str] | None) -> dict[str, dict]:
+def _installed_servers(
+    index: Path, names: frozenset[str] | None, *, strict: bool,
+) -> tuple[dict[str, dict], frozenset[str]]:
+    """Bind portable declarations in memory. No executable config is published separately."""
+    selected = None if names is None else {name.casefold() for name in names}
+    result = {}
+    rows, unavailable = enabled_installations(index.parent, strict_mcp=strict, servers=selected)
+    for row in rows:
+        plan = row["plan"]
+        directory = index.parent / "packages" / row["id"]
+        variables = {"PLUGIN_ROOT": str(directory / "root"), "PLUGIN_DATA": str(directory / "data")}
+
+        def bind(value: str) -> str:
+            # Substitute once, even if the user's profile path itself contains a token.
+            return re.sub(r"\$\{(PLUGIN_ROOT|PLUGIN_DATA)\}", lambda m: variables[m[1]], value)
+
+        for name, server in plan["mcpServers"].items():
+            if selected is not None and name.casefold() not in selected:
+                continue
+            result[name] = {
+                **server,
+                "command": str(Path(bind(server["command"]))),
+                "cwd": str(Path(bind(server.get("cwd", "${PLUGIN_ROOT}")))),
+                **({"args": [bind(arg) for arg in server["args"]]} if "args" in server else {}),
+                "env": {**{k: bind(v) for k, v in server.get("env", {}).items()}, **variables},
+                _ACTIVATION_KEY: row["activation"],
+                _PACKAGE_KEY: {"id": row["id"], "version": row["version"], "slots": plan.get("slots", [])},
+            }
+    return result, unavailable
+
+
+def _read_projection(
+    source: McpConfigSource, names: frozenset[str] | None, *, strict: bool,
+) -> tuple[dict[str, dict], frozenset[str]]:
     if source.path != standard_plugin_resource("mcp.json"):
         raise ValueError("Projection path is unavailable")
-    return _read_servers(source, projection_names=names)[0]
+    if source.path.name == "installed.json":
+        return _installed_servers(source.path, names, strict=strict)
+    return _read_servers(source, projection_names=names)[0], frozenset()
 
 
 def resolve_mcp_sources(
@@ -405,6 +448,7 @@ def resolve_mcp_sources(
     conflicts: list[str] = []
     explicit_disables: set[str] = set()
     invalid_cloud_projections: set[str] = set()
+    unavailable_installations: frozenset[str] = frozenset()
     cloud_plans: dict[Path, dict] = {}
     # The pre-handshake CUA/web policy read must not inspect plugin packages.
     plugins_enabled = not policy_only and standard_plugins_enabled()
@@ -416,7 +460,9 @@ def resolve_mcp_sources(
             if not plugins_enabled:
                 continue
             try:
-                servers = plugin_mcp_io.read(lambda source=source: _read_projection(source, projection_names))
+                servers, unavailable_installations = plugin_mcp_io.read(
+                    lambda source=source: _read_projection(source, projection_names, strict=strict_projection)
+                )
             except (OSError, ValueError, RecursionError):
                 # Discovery can skip this source. A live update must not mistake
                 # a failed read for the empty snapshot returned on FileNotFoundError.
@@ -519,4 +565,5 @@ def resolve_mcp_sources(
             )
     return ResolvedMcpSources(
         sources, resolved, tuple(conflicts), frozenset(explicit_disables), frozenset(invalid_cloud_projections),
+        unavailable_installations,
     )

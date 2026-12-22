@@ -4208,6 +4208,8 @@ async def reconnect_mcp_server(
                 )
                 if name in snapshot.invalid_cloud_projections and (previous is None or previous.owner == "user"):
                     return {"success": False, "error": "standard-plugin: invalid cloud projection"}
+                if snapshot.installation_unavailable(previous):
+                    return {"success": False, "error": "standard-plugin: unreadable installation"}
                 projection = _runtime_servers(snapshot, publish_policy=not any(
                     d and d.binds_standard_apps for d in (previous, snapshot.servers.get(name))
                 ))
@@ -4516,7 +4518,7 @@ async def _retire_mcp_server_locked(name: str, before: ResolvedMcpServer | None,
 async def _plan_mcp_source_update(
     source: str | None, connector_ids: list[str] | None,
     plugin_update: _PluginReconcile, servers: dict[str, dict] | None,
-) -> tuple[list[asyncio.Task], bool] | dict:
+) -> tuple[list[asyncio.Task], str | None] | dict:
     """Validate a snapshot and enqueue its changes before the next update can merge."""
     server_names = plugin_update.names
     if source is not None and source not in {"system", "connector", "user", "standard-plugin"}:
@@ -4637,6 +4639,7 @@ async def _plan_mcp_source_update(
     # Only a missing declaration revokes a cloud service. A rejected declaration
     # must neither retire it nor suppress explicit withdrawals of other names.
     invalid = snapshot.invalid_cloud_projections if source in (None, "user") else frozenset()
+    error = "standard-plugin: invalid cloud projection" if invalid else None
     operations = []
     all_names = sorted(set(previous) | set(current))
     for name in all_names:
@@ -4645,6 +4648,9 @@ async def _plan_mcp_source_update(
             continue
         before = previous.get(name)
         if name in invalid and before is not None and before.owner == "user":
+            continue
+        if source in (None, "standard-plugin") and snapshot.installation_unavailable(before):
+            error = "standard-plugin: unreadable installation"
             continue
         after = current.get(name)
         before_in_scope, after_in_scope = in_scope(before), in_scope(after)
@@ -4682,10 +4688,10 @@ async def _plan_mcp_source_update(
         _mcp_pending_source_servers[task] = (name, target)
         task.add_done_callback(finished)
         operations.append(task)
-    return operations, bool(invalid)
+    return operations, error
 
 
-async def _finish_mcp_source_update(source: str | None, operations: list[asyncio.Task], invalid: bool) -> dict:
+async def _finish_mcp_source_update(source: str | None, operations: list[asyncio.Task], error: str | None) -> dict:
     # Keep the operation registered until all its queued writes have finished,
     # even when a peer fails. Otherwise a later withdrawal cannot fence them.
     results = []
@@ -4698,8 +4704,8 @@ async def _finish_mcp_source_update(source: str | None, operations: list[asyncio
     # their original live connection and must not be advertised as disconnected.
     busy = next((result for result in results if result.get("busy")), None)
     return {
-        "success": not invalid and all(result.get("success", False) for result in results),
-        **({"error": "standard-plugin: invalid cloud projection"} if invalid else {}),
+        "success": not error and all(result.get("success", False) for result in results),
+        **({"error": error} if error else {}),
         **({"busy": True, "error": busy["error"]} if busy else {}),
         "source": source,
         "results": [result for result in results if not result.get("busy")],

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Set
 from dataclasses import dataclass
+import hashlib
 import re
 
 
@@ -12,6 +13,34 @@ _STRING_FIELDS = {"name", "version", "description", "homepage", "repository", "l
 _METADATA = _STRING_FIELDS | {"author", "keywords"}
 _UNSUPPORTED_DIRS = {"hooks", "agents", "commands", "rules", "sidecars"}
 _UNSUPPORTED = _UNSUPPORTED_DIRS | {"outputStyles", "lspServers", "scripts", "themes"}
+
+IMPORT_EXTENSION = "com.raccoon.import"
+
+
+def _native_name(name: str) -> bool:
+    return (len(name) <= 64 and bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", name))
+            and "--" not in name and ".." not in name)
+
+
+def portable_id(name: str) -> str:
+    """Generate a portable name for an already validated legacy identifier."""
+    if _native_name(name):
+        return name
+    prefix = re.sub("[^a-z0-9]+", "-", name.lower())[:47].rstrip("-")
+    return f"{prefix}-{hashlib.sha256(name.encode()).hexdigest()[:16]}"
+
+
+def matches_identity(manifest: dict, expected: object) -> bool:
+    """An alias can verify an existing grant, never supply an identity to a new installation."""
+    if not isinstance(expected, str) or not expected:
+        return False
+    if manifest.get("name") == expected:
+        return True
+    extensions = manifest.get("extensions")
+    imported = extensions.get(IMPORT_EXTENSION) if isinstance(extensions, dict) else None
+    return (isinstance(imported, dict) and imported.get("originalName") == expected
+            and manifest.get("$schema") == PLUGIN_SCHEMA
+            and manifest.get("name") == portable_id(expected))
 
 
 def _declares_agent_plugins(document: dict) -> bool:
@@ -24,9 +53,7 @@ def _native_manifest(manifest: dict, warnings: set[str]) -> dict:
     if manifest["$schema"] != PLUGIN_SCHEMA:
         raise ValueError("Unsupported Agent Plugins schema")
     name = manifest.get("name")
-    if (not isinstance(name, str) or not 1 <= len(name) <= 64
-            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", name)
-            or "--" in name or ".." in name):
+    if not isinstance(name, str) or not _native_name(name):
         raise ValueError("Invalid Agent Plugins name")
     author = manifest.get("author", {})
     keywords = manifest.get("keywords", [])
