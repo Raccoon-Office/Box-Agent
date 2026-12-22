@@ -374,7 +374,7 @@ tokenUsage为promptTokens/completionTokens/totalTokens/calls，缓存报告有�
 
 - `retryRepeatedOutput`、`resizeImageBatch`、`reduceImageCount`、`recoverConnection`、`subAgentWrappingUp` 表示运行状态。
 - `searchScanning` 的 `name` 是搜索路径。
-- `videoMetadata`、`videoFrames`、`videoAnalysis`、`videoAudio`、`videoTranscription` 表示视频处理阶段。`videoSent` 的 `elapsed`、`total` 是已发送和总音频秒数。
+- `videoMetadata`、`videoFrames`、`videoAnalysis` 表示视频画面处理阶段。旧记录还可能包含 `videoAudio`、`videoTranscription` 和 `videoSent`。`videoSent` 的 `elapsed`、`total` 是已发送和总音频秒数。
 
 sub_agent_progress.event 已知：step_start(step,max_steps)、tool_start(tool_name)、tool_result(tool_name,success,可选file_changes)、artifact(artifact完整对象)、error(message)、agent_progress(step,content,可选activity)、llm_output(模型快照字段)。其他内部事件可用类名兜底，宿主保留未知详情，不能因未识别而丢失父工具终态。
 
