@@ -78,7 +78,7 @@ from box_agent import __version__
 from box_agent.auth import current_request_org, normalize_request_org, scoped_request_org
 from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
-from box_agent.cloud_handoff import cloud_handoff_instruction, validate_cloud_handoff
+from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
 from box_agent.acp.message_display import MessageDisplay
 from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
 from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
@@ -4153,6 +4153,11 @@ class BoxACPAgent:
             if cancelled.is_set():
                 return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
             state = binding.result()
+            handoff_template = None
+            if meta.get("cloudHandoff") is True:
+                handoff_template = await asyncio.to_thread(
+                    cloud_handoff_template, _meta_string(meta, "ui_language").lower(),
+                )
         finally:
             cancellation.cancel()
             try:
@@ -4202,11 +4207,18 @@ class BoxACPAgent:
         # Validate input and identity before cancelling an edited turn, revising
         # history, binding its ID, or running any tool. Local replies prepare only
         # text; accepted requests also validate their resources before mutation.
-        if meta.get("cloudHandoff") is True:
-            params.prompt = [text_block(cloud_handoff_instruction(
-                "", state.agent.workspace_dir,
-                ui_language=_meta_string(meta, "ui_language").lower(),
-            )), *params.prompt]
+        if handoff_template is not None:
+            instruction = cloud_handoff_instruction(handoff_template, state.agent.workspace_dir)
+            # Older desktops sent the action as the first text block. Preserve
+            # host facts appended afterwards (including scheduled task outputs).
+            source = context.get("input_context", {})
+            if params.prompt and params.prompt[0].type == "text" and (
+                params.prompt[0].text == source.get("userRequest")
+                or (not source and len(params.prompt) == 1)
+            ):
+                params.prompt = params.prompt[1:]
+            context["input_context"] = {"schemaVersion": 1, **source, "userRequest": ""}
+            params.prompt = [text_block(instruction), *params.prompt]
         requested_turn_id = _meta_string(meta, "turn_id")
         broker = state.device_delegations
         if broker is not None and wake_turn is None:

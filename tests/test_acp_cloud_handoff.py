@@ -10,7 +10,7 @@ import pytest
 from acp import PromptRequest, text_block
 
 from box_agent.acp import BoxACPAgent
-from box_agent.cloud_handoff import validate_cloud_handoff
+from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.test_acp import DoneLLM, DummyConn
@@ -67,9 +67,9 @@ async def send(adapter, session_id, marker=True, text="Switch to cloud"):
 async def test_handoff_persists_instruction_in_chinese_or_english(
     handoff_session, key, language,
 ):
-    adapter, session_id, _ = handoff_session
+    adapter, session_id, llm = handoff_session
     response = await adapter.prompt(**acp_params(PromptRequest(
-        sessionId=session_id, prompt=[text_block("Switch to cloud")],
+        sessionId=session_id, prompt=[],
         field_meta={"cloudHandoff": True, key: language},
     )))
     assert response.field_meta["cloudHandoff"] is True
@@ -78,12 +78,37 @@ async def test_handoff_persists_instruction_in_chinese_or_english(
         if m.role == "user" and m.input_facts
     )
     if language.lower() in {"zh", "zh-tw"}:
-        assert user_text.startswith("请基于当前本地对话")
-        assert "目标、已有结论、约束、进度和后续工作" in user_text
+        assert "已完成" in user_text and "不调用工具" in user_text
+        assert "询问用户的下一步指令" in user_text and "可以给出建议" in user_text
+        assert "部分完成" in user_text and "只做剩余工作" in user_text
+        assert "等待用户" in user_text and "Complete." not in user_text
     else:
-        assert user_text.startswith("Prepare an independent cloud task")
+        assert "Complete." in user_text and "Do not call tools" in user_text
+        assert "ask the user what to do next" in user_text and "may suggest next steps" in user_text
+        assert "Partially complete." in user_text and "only the remaining work" in user_text
+        assert "Waiting for the user." in user_text and "已完成" not in user_text
     assert '"instruction":"...","dependency_paths":["..."]' in user_text
-    assert "Switch to cloud" in user_text
+    assert "{{" not in user_text and "## en" not in user_text and "## zh" not in user_text
+    assert repr(str(adapter._sessions[session_id].agent.workspace_dir)) in user_text
+    projected = [m.content for m in llm.last_messages if m.role == "user"]
+    assert sum(str(content).count(user_text) for content in projected) == 1
+    assert not any("Deliverable language:" in str(content) for content in projected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("button", ["", "Prepare an independent cloud task"])
+async def test_handoff_keeps_scheduled_outputs_without_sending_the_button_request(handoff_session, button):
+    adapter, session_id, llm = handoff_session
+    outputs = json.dumps({"task_output_files": ["report.xlsx"], "paths_relative_to": "current_workspace"})
+    blocks = [text_block(button)] if button else []
+    response = await adapter.prompt(
+        session_id=session_id, prompt=[*blocks, text_block(outputs)], cloudHandoff=True,
+        inputContext={"schemaVersion": 1, "userRequest": button},
+    )
+    assert response.field_meta["cloudHandoff"] is True
+    contents = [str(m.content) for m in llm.last_messages if m.role == "user"]
+    assert sum(content.count(outputs) for content in contents) == 1
+    assert not any("Prepare an independent cloud task" in content for content in contents)
 
 
 @pytest.mark.asyncio
@@ -94,8 +119,9 @@ async def test_handoff_persists_expanded_request_and_answer_and_local_chat_conti
     assert response.field_meta["ok"] is True
     state = adapter._sessions[session_id]
     messages = state.agent.messages
-    assert any(m.role == "user" and "Prepare an independent cloud task" in m.content
-               and "Switch to cloud" in m.content for m in messages)
+    expected_instruction = cloud_handoff_instruction(cloud_handoff_template("en"), state.agent.workspace_dir)
+    assert any(m.role == "user" and m.content == expected_instruction for m in messages)
+    assert not any("Switch to cloud" in str(m.content) for m in llm.last_messages)
     assert any(m.role == "assistant" and m.content == llm.output for m in messages)
     # Restore from the actual Session Log, not the adapter's in-memory messages.
     expected = [(m.role, m.content) for m in messages]
@@ -108,7 +134,7 @@ async def test_handoff_persists_expanded_request_and_answer_and_local_chat_conti
     response = await send(adapter, session_id, marker=False, text="Follow up locally")
     assert "cloudHandoff" not in response.field_meta
     assert response.field_meta["ok"] is True
-    assert "Prepare an independent cloud task" not in [
+    assert expected_instruction not in [
         m.content for m in adapter._sessions[session_id].agent.messages if m.role == "user"
     ][-1]
 
@@ -119,8 +145,8 @@ async def test_only_boolean_true_expands_handoff(handoff_session, marker):
     adapter, session_id, _ = handoff_session
     response = await send(adapter, session_id, marker)
     assert "cloudHandoff" not in response.field_meta
-    assert not any("Prepare an independent cloud task" in m.content
-                   for m in adapter._sessions[session_id].agent.messages if m.role == "user")
+    assert any(m.content == "Switch to cloud"
+               for m in adapter._sessions[session_id].agent.messages if m.role == "user")
 
 
 @pytest.mark.asyncio
@@ -143,10 +169,14 @@ async def test_handoff_preserves_ordered_attachments_and_projects_instruction(
     saved = next(message for _, message, _ in state.agent.session_log.history_messages()
                  if message.role == "user" and message.input_facts)
     assert saved.input_facts["blocks"][1:] == blocks
-    assert saved.input_facts["blocks"][0]["text"].startswith("Prepare an independent cloud task")
+    instruction = cloud_handoff_instruction(cloud_handoff_template("en"), state.agent.workspace_dir)
+    assert saved.input_facts["blocks"][0]["text"] == instruction
     assert saved.input_facts["id"] == "handoff-turn"
-    assert any(message.role == "user" and "Prepare an independent cloud task" in str(message.content)
-               for message in llm.last_messages)
+    assert any(
+        message.role == "user" and isinstance(message.content, list)
+        and {"type": "text", "text": instruction} in message.content
+        for message in llm.last_messages
+    )
     # The action is part of the accepted input identity, not only transient metadata.
     with pytest.raises(ValueError, match="TURN_IDEMPOTENCY_CONFLICT"):
         await adapter.prompt(session_id=session_id, prompt=blocks, turnId="handoff-turn")
