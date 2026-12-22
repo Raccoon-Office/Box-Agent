@@ -4321,6 +4321,57 @@ async def test_web_search_skips_duplicate_queries_and_dedupes_result_urls():
 
 
 @pytest.mark.asyncio
+async def test_web_search_keeps_distinct_subjects_across_batches_and_skips_rewrites():
+    template = " official video generation duration resolution audio API pricing"
+    queries = [
+        "Dreamina Seedance 2.5" + template,
+        "Artificial Analysis video leaderboard text to video with audio December 2026 top 3",
+        "MiniMax H3" + template,
+        "LTX-2.5" + template,
+        "Artificial Analysis image to video leaderboard with audio top 3 December 22 2026",
+        "Dreamina Seedance 2.5 Flash" + template,
+        "Dreamina Seedance 2.6" + template,
+        "MiniMax H3 Max (fal)" + template,
+    ]
+    rewrite = "verify pricing API audio resolution duration video generation LTX 2.5"
+    batches = [queries[:3], [*queries[3:], rewrite]]
+    llm = MockLLM([
+        LLMResponse(content="", finish_reason="tool", tool_calls=[
+            ToolCall(id=f"q-{i}-{j}", type="function", function=FunctionCall(
+                name="web_search", arguments={"query": query},
+            )) for j, query in enumerate(batch)
+        ]) for i, batch in enumerate(batches)
+    ] + [LLMResponse(content="done", finish_reason="stop")])
+    search = JsonWebSearchTool({q: f"https://example.org/{i}" for i, q in enumerate(queries)})
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={search.name: search}, max_steps=4,
+    ))
+    assert search.calls == queries
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert [result.success for result in results] == [True] * len(queries) + [False]
+    assert "Duplicate web_search" in results[-1].error
+    assert not results[-1].user_visible
+
+
+@pytest.mark.parametrize(("first", "second", "duplicate"), [
+    ("ltx-2.5 video pricing", "ltx-5.2 video pricing", False),
+    ("可灵 2.5 视频 生成 时长 分辨率 音频 API 价格 画幅 导出", "即梦 2.5 视频 生成 时长 分辨率 音频 API 价格 画幅 导出", False),
+    ("Orion release date", "Orion release date Europe", False),
+    ("site:example.org/news Orion release date", "site:example.org/docs Orion release date", False),
+    ("site:example.org/news Orion release date", "site:example.org Orion release date Europe", False),
+    ("site:example.org/news Orion release date", "site:example.org Orion release date news", True),
+    ("site:example.org Orion release date", "site:other.org Orion release date", False),
+    ("Orion release date", "official date of Orion release", True),
+    ("星光 公司 销量", "官方 星光 公司 销量 验证", True),
+])
+def test_search_query_rewrites_are_symmetric(first, second, duplicate):
+    from box_agent.tools.web_search_runtime import _web_search_queries_are_near_duplicates
+
+    assert _web_search_queries_are_near_duplicates(first, second) is duplicate
+    assert _web_search_queries_are_near_duplicates(second, first) is duplicate
+
+
+@pytest.mark.asyncio
 async def test_web_search_skips_high_overlap_query_rewrites_but_keeps_new_gaps():
     profile_query = (
         "site:fcbarcelona.com/en/football/first-team/players "
