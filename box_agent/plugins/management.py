@@ -88,6 +88,9 @@ def _select(home: Path, request: dict) -> dict:
     if selected not in choices:
         raise ValueError("OWNERSHIP_CHANGED")
     directory = Path(selected["path"])
+    activate = request.get("activate", False)
+    if type(activate) is not bool:
+        raise ValueError("INVALID_ARGUMENT")
     inspected = preview_install(home, directory)
     plan = inspected["plan"]
     report = _report(plan, directory, request)
@@ -95,7 +98,7 @@ def _select(home: Path, request: dict) -> dict:
     if previous:
         if previous.get("source") == "builtin" or previous["id"] != plan["id"]:
             raise ValueError("NAME_CONFLICT")
-        if previous["enabled"]:
+        if previous["enabled"] and not activate:
             raise ValueError("DISABLE_FIRST")
         old = previous["plan"]
         report["previous"] = {
@@ -107,11 +110,18 @@ def _select(home: Path, request: dict) -> dict:
     # Re-run selection, dependency checks and inspection after the user has reviewed the preview.
     # Bind even a reduced install to the exact subset and old installation that was shown.
     approved = [selected, inspected["digest"], previous and _ticket(previous), report]
+    if activate:
+        approved.extend([activate, previous and previous["activation"]])
     ticket = hashlib.sha256(json.dumps(approved, sort_keys=True).encode()).hexdigest()
     if request["action"] == "preview":
-        return {"selection": selected, "report": report, "ticket": ticket}
+        preview = {"selection": selected, "report": report, "ticket": ticket}
+        if activate and previous and previous["enabled"]:
+            preview["replacing"] = _public(home, previous)
+        return preview
     if request.get("ticket") != ticket:
         raise ValueError("OWNERSHIP_CHANGED")
+    if activate and request.get("confirmed") is not True:
+        raise ValueError("UNAUTHORIZED")
     choice = request.get("choice")
     if report["blocked"]:
         raise ValueError("CAPABILITY_UNAVAILABLE")
@@ -121,9 +131,12 @@ def _select(home: Path, request: dict) -> dict:
         raise ValueError("INVALID_ARGUMENT")
     if report.get("reserved") and choice != "available":
         raise ValueError("NAME_CONFLICT")
+    if activate and report["missing"] and choice != "available":
+        raise ValueError("MISSING_DEPENDENCY")
     return _public(home, install(
         home, directory, inspected["digest"],
         servers=report["servers"] if choice == "available" else None,
+        activate=activate, previous_activation=previous and previous["activation"],
         replace_digest=previous["digest"] if previous else None,
         expected_plan=previous["plan"] if previous else None,
     ))
