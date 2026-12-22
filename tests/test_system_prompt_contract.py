@@ -116,10 +116,12 @@ def test_system_prompt_distinguishes_missing_attachments_from_explicit_paths():
 
 
 def test_system_prompt_keeps_workflow_policy_without_duplicating_tool_schemas():
-    # Planning-tool guidance is capability-rendered; a full session gets all of it.
+    # Todo guidance is capability-rendered; a full session gets all of it.
     prompt = resolve_capability_placeholders(_prompt(), None)
 
-    assert "Plan 表达方法，Todo 只记录进度" in prompt
+    assert "主动使用 `todo_write` 跟踪进度" in prompt
+    assert "Todo 只记录进度" in prompt
+    assert "plan_write" not in prompt
     assert "不是事实证据或结论来源" in prompt
     assert "参数和状态转换以当前工具 schema 为准" in prompt
     assert "最终交付和验证由主 Agent 完成" in prompt

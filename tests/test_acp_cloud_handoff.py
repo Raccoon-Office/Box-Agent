@@ -234,6 +234,17 @@ async def test_cancel_notification_during_model_stream_never_acknowledges(handof
 
 
 @pytest.mark.asyncio
+async def test_handoff_preserves_pending_plan_on_resume(handoff_session, tmp_path):
+    adapter, session_id, _ = handoff_session
+    await send(adapter, session_id, marker=False, text="Please plan first.")
+    pending = adapter._sessions[session_id].pending_plan_approval
+    assert pending
+    assert (await send(adapter, session_id)).field_meta["cloudHandoff"] is True
+    await adapter.resume_session(str(tmp_path), session_id)
+    assert adapter._sessions[session_id].pending_plan_approval == pending
+
+
+@pytest.mark.asyncio
 async def test_handoff_preserves_pending_plan_without_requiring_approval(
     handoff_session, monkeypatch,
 ):

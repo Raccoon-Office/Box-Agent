@@ -202,6 +202,34 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
 
 
 @pytest.mark.asyncio
+async def test_pending_plan_survives_restart_and_revision_until_approved(lab):
+    root, model, create = lab
+    engine = await create()
+    workspace = root / 'workspace'
+    session = await engine.open(workspace, 'pending-plan')
+    model.script('proposal', {'text': 'Awaiting approval.'})
+    await engine.prompt(session, 'proposal', inputContext={
+        'schemaVersion': 1, 'userRequest': '请先出一个计划，确认后再执行。',
+    })
+    await engine.stop(kill=True)
+    await engine.start()
+    await engine.restore(session, workspace)
+    target = workspace / 'result.txt'
+    model.script('revise', tool('write_file', path=target.name, content='TOO_EARLY'),
+                 {'text': 'Revised plan.'})
+    await engine.prompt(session, 'revise', inputContext={
+        'schemaVersion': 1, 'userRequest': '请修改当前计划，把第二步删掉',
+    })
+    assert not target.exists()
+    assert 'Execution needs confirmation' in json.dumps(model.requests[-1]['messages'])
+    model.script('execute', tool('write_file', path=target.name, content='APPROVED'), {'text': 'Done.'})
+    await engine.prompt(session, 'execute', inputContext={
+        'schemaVersion': 1, 'userRequest': '继续执行',
+    })
+    assert target.read_text() == 'APPROVED'
+
+
+@pytest.mark.asyncio
 async def test_cross_workspace_read_is_denied_without_leaking_content(lab):
     root, model, create = lab
     engine = await create()

@@ -168,6 +168,7 @@ from box_agent.tools.browser_runtime_scope import (
 )
 from box_agent.config import Config, derive_context_token_limit
 from box_agent.turn_policy import (
+    text_declines_plan_execution,
     text_is_short_acknowledgement,
     text_requests_plan_revision,
     text_requests_plan_start,
@@ -1513,14 +1514,17 @@ def _bind_user_source_text(state: SessionState, user_request: str) -> None:
     )
 
 
-def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> str:
-    """Rebuild provenance from accepted user inputs, before model compaction."""
+def _restored_turn_state(
+    store: SessionLog, stop: Event | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Rebuild input provenance and pending consent from the active history."""
     def checkpoint() -> None:
         if stop is not None and stop.is_set():
             raise asyncio.CancelledError
 
     events = store._active_events(checkpoint=checkpoint)
     user_inputs = set()
+    pending = None
     bound = False
     awaiting_input = True
     for event in events:
@@ -1530,6 +1534,8 @@ def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> 
             bound, awaiting_input = True, True
         elif kind == "turn/end" and bound:
             awaiting_input = False
+            if "pending_plan_approval" in data:
+                pending = data["pending_plan_approval"]
         elif (kind == "user/message" and data.get("source", "user") == "user"
               and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
             if not bound or awaiting_input:
@@ -1555,7 +1561,11 @@ def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> 
         else:
             text = _user_source_text_for_binding(text)
         source = bind_user_source_text({}, source, text)
-    return source
+    return source, pending
+
+
+def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> str:
+    return _restored_turn_state(store, stop)[0]
 
 
 def _preview_input_grants(
@@ -3398,9 +3408,10 @@ class BoxACPAgent:
                 state.device_expert_device_id = sessions[-1]["data"].get("deviceId")
             if resumed:
                 replay = self._session_replays.get(session_id)
-                _bind_user_source_text(state, await run_session_io(
-                    _restored_user_source_text, session_log, replay.stop if replay is not None else None,
-                ))
+                source, state.pending_plan_approval = await run_session_io(
+                    _restored_turn_state, session_log, replay.stop if replay is not None else None,
+                )
+                _bind_user_source_text(state, source)
             session_skill_loader = state.skill_loader
             if device_enabled:
                 state.device_delegations = DeviceDelegations(
@@ -4722,8 +4733,8 @@ class BoxACPAgent:
                     async with session_write_lock(state.device_delegations.log):
                         state.device_delegations.reconcile_history()
             state.source_text = ""
-            _bind_user_source_text(state, await run_session_io(_restored_user_source_text, log_store))
-            state.pending_plan_approval = None
+            source, state.pending_plan_approval = await run_session_io(_restored_turn_state, log_store)
+            _bind_user_source_text(state, source)
             state.waiting_for_user_input = False
             state.preloaded_skill_names.clear()
             state.preloaded_skill_hashes.clear()
@@ -5141,8 +5152,20 @@ class BoxACPAgent:
                 state.pending_plan_approval,
                 plan_detection_text,
             )
+        holds_pending_plan = (
+            not cloud_handoff
+            and state.pending_plan_approval is not None
+            and (
+                text_declines_plan_execution(plan_detection_text)
+                or text_requests_plan_revision(plan_detection_text)
+                or str((plan_approval or {}).get("decision", "")).strip().lower()
+                in {"deny", "denied", "reject", "rejected", "cancel", "cancelled", "no"}
+            )
+        )
+        if holds_pending_plan:
+            plan_approval = None
         plan_approval_approved = _plan_approval_is_approved(plan_approval)
-        auto_approve_plan = not cloud_handoff and _meta_bool(
+        auto_approve_plan = not cloud_handoff and not holds_pending_plan and _meta_bool(
             prompt_meta,
             "auto_approve_plan",
             "skip_plan_approval",
@@ -5150,12 +5173,6 @@ class BoxACPAgent:
         session_force_plan_start = state.force_plan_start
         if session_force_plan_start and not cloud_handoff:
             state.force_plan_start = False
-        revises_pending_plan = (
-            not cloud_handoff
-            and not plan_approval_approved
-            and state.pending_plan_approval is not None
-            and text_requests_plan_revision(plan_detection_text)
-        )
         prompt_force_plan_hint = _meta_bool(
             prompt_meta,
             "force_plan_start",
@@ -5164,7 +5181,7 @@ class BoxACPAgent:
         force_plan_start = (
             not cloud_handoff
             and not plan_approval_approved
-            and (revises_pending_plan or text_requests_plan_start(plan_detection_text))
+            and (holds_pending_plan or text_requests_plan_start(plan_detection_text))
         )
         require_plan_approval = force_plan_start and not auto_approve_plan
         prompt_goal_request = _goal_request_from_meta(prompt_meta)
@@ -5416,7 +5433,7 @@ class BoxACPAgent:
                 self._start_session_title(session_id, state, pending_llm)
 
         if not cloud_handoff and state.pending_plan_approval is not None:
-            if not (plan_approval_approved or revises_pending_plan):
+            if not (plan_approval_approved or holds_pending_plan):
                 await run_session_write(
                     state.agent.session_log, CompletionChecks.close_pending, state.agent.tools,
                     CompletionContext(
@@ -5424,7 +5441,7 @@ class BoxACPAgent:
                         resume_scope=state.agent.messages,
                     ),
                 )
-            if not revises_pending_plan or auto_approve_plan:
+            if not holds_pending_plan:
                 state.pending_plan_approval = None
 
         # Drain any stale injections from a previous turn
@@ -7918,11 +7935,9 @@ class BoxACPAgent:
 
                         case DoneEvent(stop_reason=reason, final_content=final_content):
                             log.debug("done", session_id=session_id, stop_reason=reason.value)
-                            if require_plan_approval and reason == StopReason.END_TURN and final_content:
+                            if pending := run_options.pending_plan_approval(event):
                                 # A written proposal still waits for consent and suppresses goal autopilot.
-                                state.pending_plan_approval = {
-                                    "required": True, "state": "pending", "request_id": turn_id,
-                                }
+                                state.pending_plan_approval = pending
                             observer.trace(
                                 "turn.output",
                                 data={

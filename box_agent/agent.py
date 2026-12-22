@@ -128,6 +128,13 @@ class AgentRunOptions:
     completion_checks_enabled: bool = True
     user_stop_requested: Callable[[], bool] | None = None
 
+    def pending_plan_approval(self, event: DoneEvent) -> dict[str, Any] | None:
+        """A completed written proposal needs consent before execution."""
+        if (self.require_plan_approval and self.turn_id
+                and event.stop_reason is StopReason.END_TURN and event.final_content):
+            return {"required": True, "state": "pending", "request_id": self.turn_id}
+        return None
+
 
 @dataclass
 class GoalState:
@@ -1633,13 +1640,18 @@ class Agent:
                         {"turn": session_turn, "step": session_step},
                     )
                     session_step_open = False
-                self.session_log.append(
-                    "turn/end",
-                    {
-                        "turn": session_turn,
-                        "reason": self._session_turn_reason(event.stop_reason),
-                    },
-                )
+                end_data = {
+                    "turn": session_turn,
+                    "reason": self._session_turn_reason(event.stop_reason),
+                }
+                # Keep the previous checkpoint on a summary-only turn or an
+                # interrupted revision. A normal task or approval retires it.
+                pending = effective_options.pending_plan_approval(event)
+                if effective_options.completion_checks_enabled and (
+                    pending or not effective_options.require_plan_approval
+                ):
+                    end_data["pending_plan_approval"] = pending
+                self.session_log.append("turn/end", end_data)
                 self.session_log.flush()
                 session_turn_open = False
 

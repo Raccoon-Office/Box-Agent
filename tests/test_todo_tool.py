@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from box_agent.agent import Agent
 from box_agent.config import ToolsConfig
+from box_agent.session_history import revise_agent_history, revision_request
 from box_agent.session_log import SessionLog
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 
@@ -138,6 +140,34 @@ async def test_log_roundtrip_and_no_spurious_writes(tools, tmp_path):
         assert restored.list() == tools.store.list()
     finally:
         reopened.close()
+
+
+async def test_rewind_to_unreadable_snapshot_does_not_revive_discarded_tasks(tools, tmp_path):
+    log = SessionLog.create(tmp_path, session_id="rewind", cwd=tmp_path)
+    try:
+        incomplete = [{"id": "99", "task": "old", "status": "pending"}]
+        log.append("todo/write", {"todos": incomplete})
+        log.append("turn/binding", {"turn_id": "target"})
+        log.flush()
+        agent = Agent(
+            llm_client=SimpleNamespace(model="test", max_output_tokens=500),
+            system_prompt="system", tools=[tools.write, tools.read], workspace_dir=str(tmp_path),
+            deferred_mcp_loading_enabled=False, session_log=log,
+        )
+        assert (await create(tools, "in_progress")).success
+        revision = revision_request(
+            log.events, target_turn_id="target", turn_id="rewound",
+            expected_revision_id="initial", fingerprint="edit",
+        )
+        await revise_agent_history(agent, revision)
+        assert log.replay().todos == incomplete
+        assert tools.store.list() == []
+        assert (await tools.write.invoke({
+            "action": "create", "todos": [{"task": "replacement", "status": "pending"}],
+        })).success
+        assert [item["task"] for item in log.replay().todos] == ["replacement"]
+    finally:
+        log.close()
 
 
 async def test_concurrent_starts_commit_only_one_active_item(tools, tmp_path):

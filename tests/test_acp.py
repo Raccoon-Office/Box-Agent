@@ -9715,6 +9715,7 @@ async def test_acp_ordinary_task_executes_without_plan_tools(tmp_path, meta):
     "把这段文字简化",
     "把这份周计划总结成一句话",
     "修改计划.md 中的错别字",
+    "把“先不要执行”翻译成英文",
 ])
 async def test_acp_new_task_executes_while_previous_plan_was_pending(tmp_path, new_request):
     config = Config(
@@ -9782,6 +9783,38 @@ async def test_acp_explicit_plan_revision_waits_for_a_new_confirmation(tmp_path,
         and getattr(update.update, "status", None) == "completed"
         for update in conn.updates
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("resume", "reply", "meta"), [
+    (False, "不要执行", {}),
+    (False, "先不要执行，方案里的第二步删掉", {"autoApprovePlan": True}),
+    (True, "请修改当前计划，把第二步删掉", {}),
+    (True, "Do not execute the plan yet.", {}),
+    (True, "好的", {"planApproval": {"decision": "rejected"}}),
+])
+async def test_acp_pending_plan_blocks_execution_on_refusal_or_revision(tmp_path, resume, reply, meta):
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(tool_interface_version=1, max_steps=4, workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False),
+    )
+    agent = BoxACPAgent(DummyConn(), config, PlanApprovalThenEchoLLM(), [EchoTool()], "system")
+    try:
+        sid = (await agent.new_session(cwd=str(tmp_path), mcp_servers=[])).session_id
+        await agent.prompt(session_id=sid, prompt=[text_block("先出一个计划，确认后再执行。")])
+        pending = agent._sessions[sid].pending_plan_approval
+        assert pending
+        if resume:
+            await agent.resume_session(str(tmp_path), sid)
+            assert agent._sessions[sid].pending_plan_approval == pending
+        await agent.prompt(session_id=sid, prompt=[text_block(reply)], **meta)
+        state = agent._sessions[sid]
+        results = [m.content for m in state.agent.messages if m.name == "echo"]
+        assert len(results) == 1 and "Execution needs confirmation" in results[0]
+        assert state.pending_plan_approval
+    finally:
+        await agent.aclose()
 
 
 @pytest.mark.asyncio

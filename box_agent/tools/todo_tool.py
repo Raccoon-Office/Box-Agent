@@ -183,8 +183,8 @@ class TodoStore:
         try:
             self._items = _restored_items(items)
         except (TypeError, ValueError):
-            # An unreadable snapshot cannot replace a previously usable list.
-            return
+            # After a rewind the previous list may belong to the discarded future.
+            self._items = {}
 
     def set_change_sink(
         self,

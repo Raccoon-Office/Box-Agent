@@ -82,6 +82,27 @@ async def test_edit_keeps_session_and_jsonl_and_survives_restart(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_edit_restores_pending_consent_only_from_kept_turns(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        session = await host.new_session(cwd=str(tmp_path), mcp_servers=[])
+        state = host._sessions[session.sessionId]
+        await host.prompt(**acp_params(request(session, "先出一个计划", "t1")))
+        assert state.pending_plan_approval["request_id"] == "t1"
+        await host.prompt(**acp_params(request(session, "继续执行", "t2")))
+        assert state.pending_plan_approval is None
+        await host.resume_session(str(tmp_path), session.sessionId)
+        state = host._sessions[session.sessionId]
+        assert state.pending_plan_approval is None
+        await host.prompt(**acp_params(request(session, "修改当前计划", "t3", edit("t2"))))
+        assert state.pending_plan_approval["request_id"] == "t3"
+        await host.prompt(**acp_params(request(session, "总结这段话", "t4", edit("t1", "t3"))))
+        assert state.pending_plan_approval is None
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_first_turn_and_repeated_edits_use_exact_prefix(tmp_path):
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)

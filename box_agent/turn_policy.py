@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 __all__ = [
+    "text_declines_plan_execution",
     "text_is_short_acknowledgement",
     "text_is_short_non_task_reply",
     "text_requests_plan_revision",
@@ -51,6 +52,14 @@ _PLAN_REVISION_EN = re.compile(
     r"^(?:please\s+)?(?:revise|update|adjust|change)\s+"
     r"(?:this|the(?:\s+(?:current|previous|above))?)\s+(?:execution\s+)?"
     r"plan(?!\.\w)(?=$|[\s,.:!?;])"
+)
+
+_PLAN_REFUSAL = re.compile(
+    rf"(?:^|[，,。！？!?；;\n])\s*{_PLAN_REQUEST_PREFIX_ZH}"
+    r"(?:(?:暂时|现在|先)?(?:不要|别|不用|不必|不|暂停|停止|取消)\s*"
+    r"(?:再|继续|开始|直接)?(?:执行|实施|动手|开始|批准|同意|确认)"
+    r"|(?:please\s+)?(?:do\s+not|don['’]t|never)\s+(?:execute|run|start|proceed|implement)\b"
+    r"|(?:no|not yet|先等等|先别动)(?=$|[，,。.!！?？；;]))"
 )
 
 _PLAN_START_NEGATIONS = (
@@ -146,6 +155,11 @@ def text_requests_plan_start(text: str) -> bool:
         or bool(_PLAN_START_ZH.search(normalized))
         or bool(_PLAN_START_EN.search(normalized))
     )
+
+
+def text_declines_plan_execution(text: str) -> bool:
+    """Recognize an explicit hold on a pending proposal, excluding quoted text."""
+    return bool(_PLAN_REFUSAL.search(_PLAN_QUOTED_TEXT.sub("…", text.strip().lower())))
 
 
 def text_requests_plan_revision(text: str) -> bool:

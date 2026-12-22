@@ -1426,8 +1426,12 @@ async def _run_agent_loop_impl(
         plan_approval_gate_enabled = (
             require_plan_approval
             and not plan_approval_approved
-            and not text_is_short_non_task_reply(
-                _latest_user_text(messages) if plan_start_text is None else plan_start_text
+            # An explicit gate (e.g. a host rejection) outranks a short reply.
+            and (
+                force_plan_start
+                or not text_is_short_non_task_reply(
+                    _latest_user_text(messages) if plan_start_text is None else plan_start_text
+                )
             )
         )
         if (force_plan_start or plan_approval_gate_enabled) and not forced_plan_guidance_injected:
