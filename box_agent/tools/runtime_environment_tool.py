@@ -25,8 +25,8 @@ _ENV_KEYS = frozenset({
 })
 
 
-def _chromium_failure_summary(result: dict[str, Any]) -> str:
-    """Failed tool history retains error only: copy bounded host diagnostics, never env/data."""
+def _runtime_diagnostics(result: dict[str, Any], *, chromium: bool) -> dict[str, Any]:
+    """Select bounded installation facts for model replies, excluding private host fields."""
     def text(value: Any, limit: int, *, tail: bool = False) -> str:
         if not isinstance(value, str):
             return ""
@@ -49,12 +49,26 @@ def _chromium_failure_summary(result: dict[str, Any]) -> str:
               if isinstance(item, dict)] if isinstance(progress, list) else []
     phases = [phase for phase in phases if phase]
     phase = text(result.get("phase"), 80)
-    category = result.get("errorKind")
-    if not isinstance(category, str) or category not in {"request_rejected", "transport_error", "request_error", "invalid_response"}:
-        category = ("cancelled" if result.get("error") == "CHROMIUM_CANCELLED" or "cancelled" in phases
-                    or phase == "cancelled" else "timeout" if status == "timeout"
-                    else "installation_failed" if status == "failed" else status)
-    diagnostic: dict[str, Any] = {"status": status, "category": category}
+    diagnostic: dict[str, Any] = {"status": status}
+    if chromium:
+        category = result.get("errorKind")
+        if not isinstance(category, str) or category not in {"request_rejected", "transport_error", "request_error", "invalid_response"}:
+            category = ("cancelled" if result.get("error") == "CHROMIUM_CANCELLED" or "cancelled" in phases
+                        or phase == "cancelled" else "timeout" if status == "timeout"
+                        else "installation_failed" if status == "failed" else status)
+        diagnostic["category"] = category
+    elif isinstance(result.get("components"), list):
+        components = []
+        for item in result["components"]:
+            if not isinstance(item, dict):
+                continue
+            component: dict[str, Any] = {"id": text(item.get("id"), 100)}
+            if isinstance(item.get("ready"), bool):
+                component["ready"] = item["ready"]
+            if isinstance(item.get("missing"), list):
+                component["missing"] = [text(name, 100) for name in item["missing"]]
+            components.append(component)
+        diagnostic["components"] = components
     if type(result.get("rpcCode")) is int:
         diagnostic["rpcCode"] = result["rpcCode"]
     if type(result.get("installerRunning")) is bool:
@@ -67,7 +81,17 @@ def _chromium_failure_summary(result: dict[str, Any]) -> str:
         value = text(result.get(key), limit, tail=key == "logTail")
         if value:
             diagnostic[key] = value
-    return "Chromium runtime diagnostics: " + json.dumps(diagnostic, ensure_ascii=False)
+    return diagnostic
+
+
+class PythonRuntimeNotReady(RuntimeError):
+    """Keep the host status payload separate from the model-visible diagnostics."""
+
+    def __init__(self, result: dict[str, Any]):
+        super().__init__(json.dumps(result, ensure_ascii=False))
+        facts = _runtime_diagnostics(result, chromium=False)
+        facts["environments"] = result["environments"]
+        self.model_diagnostics = json.dumps(facts, ensure_ascii=False)
 
 
 class RuntimeEnvironmentTool(Tool):
@@ -187,7 +211,7 @@ class RuntimeEnvironmentTool(Tool):
         result = await self._request("python", "status")
         if result.get("status") != "ready":
             result["environments"] = python_candidates(self.runtime_env, self.workspace_dir)
-            raise RuntimeError(json.dumps(result, ensure_ascii=False))
+            raise PythonRuntimeNotReady(result)
 
     async def execute(self, capability: str, action: str = "status",
                       python_path: str | None = None, modules: list[str] | None = None) -> ToolResult:
@@ -242,9 +266,13 @@ class RuntimeEnvironmentTool(Tool):
                 result.pop(key, None)
         error = None if success else str(result.get("error") or "Runtime is not ready.")
         if capability == "chromium" and not success:
-            error = _chromium_failure_summary(result)
+            error = "Chromium runtime diagnostics: " + json.dumps(
+                _runtime_diagnostics(result, chromium=True), ensure_ascii=False,
+            )
         return ToolResult(
             success=success,
             content=json.dumps(result, ensure_ascii=False),
             error=error,
+            # Installer logs in the host payload can contain credentials.
+            model_context=f"Error: {error}" if error else None,
         )

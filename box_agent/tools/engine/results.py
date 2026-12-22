@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 from ...context_resources import ContextResourceLedger
 from ...correction import CorrectionNotice
@@ -143,6 +143,14 @@ def process_tool_result(
     result = pipeline_input.result
     visible_content = pipeline_input.visible_content
     visible_error = pipeline_input.visible_error
+    # The structured hook bus records an explicit choice even when a handler
+    # deliberately keeps one of the two fields unchanged. Legacy hooks do not.
+    hook_text_source: Literal["explicit", "legacy"] | None = None
+    if pipeline_input.hook_text_modified:
+        hook_text_source = "explicit"
+    elif visible_content != result.content or visible_error != result.error:
+        hook_text_source = "legacy"
+    hook_text_modified = hook_text_source is not None
     correction_notice: CorrectionNotice | None = None
     new_count = 0
     duplicate_count = 0
@@ -180,11 +188,9 @@ def process_tool_result(
         visible_content=visible_content,
         visible_error=visible_error,
         resource_receipt=resource_decision.receipt,
+        hook_text_source=hook_text_source,
     )
-    if pipeline_input.hook_text_modified:
-        # 已处理的可见文本进入历史，避免原 model_context 或资源回执覆盖修改。
-        model_content = visible_content if result.success else f"Error: {visible_error or visible_content}"
-    elif result.success and pipeline_input.server_name == "playwright":
+    if not hook_text_modified and result.success and pipeline_input.server_name == "playwright":
         model_content = _playwright_model_content(
             model_content, explicit_filename=bool(pipeline_input.arguments.get("filename")),
         )
@@ -193,7 +199,7 @@ def process_tool_result(
         result=result,
         visible_error=visible_error,
     )
-    if repeated is not None and pipeline_input.framework_error_counts is not None and not pipeline_input.hook_text_modified:
+    if repeated is not None and pipeline_input.framework_error_counts is not None and not hook_text_modified:
         signature, label = repeated
         count = pipeline_input.framework_error_counts.get(signature, 0) + 1
         pipeline_input.framework_error_counts[signature] = count
@@ -205,7 +211,7 @@ def process_tool_result(
             )
     # Persist a small, stable history entry at the first delivery. Replacing
     # previously sent messages every step would invalidate the cached prefix.
-    bounded_checks = (result.success and not pipeline_input.hook_text_modified
+    bounded_checks = (result.success and not hook_text_modified
                       and batch_checks_enabled() and isinstance(model_content, str)
                       and len(model_content) >= 3200)
     web_search_payload = None
@@ -248,6 +254,8 @@ def process_tool_result(
         tool_call_id=pipeline_input.tool_call_id,
         name=pipeline_input.tool_name,
         user_browser_tab=result._user_browser_tab,
+        # A failed call may carry an entire diagnostic, even for paginated tools.
+        tool_result_budget_exempt=None if result.success else False,
     )
     original_model_content = model_content
     try:
@@ -255,10 +263,12 @@ def process_tool_result(
             tool_message,
             tool=pipeline_input.tool,
             session_id=pipeline_input.session_id,
-            persistence_content=result.persistence_content,
+            persistence_content=None if hook_text_modified else result.persistence_content,
             content_already_processed=(
                 is_persisted_output(model_content)
-                or (result.success and result.model_context is not None
+                # Failure projections can be entire diagnostics. Apply both
+                # budgets to the visible reply, never the private host text.
+                or (result.success and not hook_text_modified and result.model_context is not None
                     and model_content == result.model_context)
             ),
         )
@@ -266,7 +276,8 @@ def process_tool_result(
         # Only output presentation/storage is best-effort. The durable result
         # commit below still retains its normal error semantics.
         note = f"\nOutput history preparation failed ({type(exc).__name__}); bounded output retained."
-        tool_message = tool_message.model_copy(update={"content": model_content + note})
+        retained = model_content if result.success else _failure_preview(model_content)
+        tool_message = tool_message.model_copy(update={"content": retained + note})
         visible_content += note
     event_metadata = dict(
         tool_call_id=pipeline_input.tool_call_id,
@@ -285,7 +296,7 @@ def process_tool_result(
             error=visible_error,
             raw_output=_trace_safe_tool_raw_output(result.raw_output),
             raw_output_preview=result.raw_output_preview,
-            raw_output_notice_in_model=result.raw_output_notice_in_model,
+            raw_output_notice_in_model=result.raw_output_notice_in_model and not hook_text_modified,
             model_content=tool_message.content,
             original_model_content=original_model_content,
             event_metadata=event_metadata,

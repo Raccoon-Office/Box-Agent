@@ -149,8 +149,8 @@ class Message(BaseModel):
     tool_call_id: str | None = None
     name: str | None = None  # For tool role
     usage: TokenUsage | None = None
-    # Semantic tool projections and delivery diagnostics have already been
-    # bounded. Preserve their first-send budget decision across Session Log replay.
+    # True freezes the projection, False explicitly budgets it (including a
+    # failure preview), None keeps the tool defaults and legacy receipt behavior.
     tool_result_budget_exempt: bool | None = None
     # Recovery data for the interval between a completed image read and
     # the end of its tool batch. Contains text and occurrence IDs only.

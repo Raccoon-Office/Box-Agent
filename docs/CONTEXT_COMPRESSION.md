@@ -240,13 +240,13 @@ and waiting for user input are not evidence of completed data processing.
 
 The minimum shared model-facing result limit is 20,000 characters and scales with the active model's safe input window as `max(20,000, context_token_limit * 0.25)`. Tools that do not declare `max_result_size_chars` use this contextual limit; a tool may still declare a lower explicit operational bound. Only ordinary results that have not already been processed enter this generic policy.
 
-The following results are not processed a second time:
+These successful results can skip the immediate size check.
 
-- a tool result whose `model_context` projection was selected carries its budget exemption on the message itself;
+- A successful result that uses its `model_context` carries a budget exemption on the message.
 - `read_file`, `query_jsonl`, and `search_files` declare infinity and rely on line/character pagination, cursor/structured summarization, and result-count/character pagination respectively;
 - `bash` and `bash_output` also declare infinity because they already apply one 50,000-character 40% head + 60% tail truncation inside the tool.
 
-Read-like tools are not externalized by the single-result check because persisting every normal page only to make the model read it again would create a loop. Infinity opts out of that immediate check, but a large parallel batch can still externalize its largest pages to satisfy the aggregate request budget. A tool can also request persistence of complete recoverable text through `ToolResult.persistence_content`.
+Successful pages from read-like tools are not externalized by the single-result check because persisting every normal page only to make the model read it again would create a loop. Infinity opts out of that immediate check, but a large parallel batch can still externalize its largest pages to satisfy the aggregate request budget. A tool can also request persistence of complete recoverable text through `ToolResult.persistence_content`.
 
 When an eligible result exceeds the limit:
 
@@ -255,11 +255,11 @@ When an eligible result exceeds the limit:
 - files live in the session's `tool-results/` directory, normally under `~/.box-agent/sessions/<session>/`;
 - a stable `<persisted-output>` head-and-tail preview replaces the model-facing content.
 
-The original result is preserved when it is below the limit, contains an image or any other non-text block, or cannot be persisted. Empty output is normalized to `(<Tool name> completed with no output)`; for Bash this is `(Bash completed with no output)`.
+A successful result is preserved when it is below the limit, contains an image or any other non-text block, or cannot be persisted. Empty output is normalized to `(<Tool name> completed with no output)`; for Bash this is `(Bash completed with no output)`.
 
 Each invocation starts with its own result, even when a provider reuses a tool call ID. The writer finishes a uniquely named file before publishing the usual `<tool_use_id>.<ext>` name. A collision with different bytes uses a content-hash suffix. If the filesystem cannot create the hard link, the preview points to the completed file under its unique name.
 
-Tools may still bound their own output for operational reasons. When they do, they pass the complete persistable text through `ToolResult.persistence_content`; only `ToolResultStorage` writes it. Bash uses this path for both successful and failed commands: the complete output is saved, while the model keeps the tool-generated head/tail plus the saved path instead of receiving a second generic 2,000-character head preview. Semantic `model_context` projections remain a separate tool concern; once selected, neither the immediate check nor the fresh aggregate budget processes them again.
+On failure, the host retains the status, partial results and error. The model receives the tool's `model_context` when provided. It may contain an entire diagnostic, so both limits apply even for tools that normally return unlimited pages. The store saves only model-visible text when shortening it. A tool that already supplies a preview can pass the full recoverable output through `ToolResult.persistence_content`. For example, Bash keeps the start and end of a failed command's log and the reason it exited. If storage fails, the model receives a preview and a warning.
 
 ### Preview format
 
@@ -302,20 +302,15 @@ round or close a pending tool batch. Refused user inputs remain auditable;
 their sanitized runtime projections are not task anchors for compaction and
 do not replace the accepted request used by tool authorization or discovery.
 
-The durable `tool_result_budget_exempt` flag preserves selected semantic
-projections, tool-bounded results supplied with a complete payload, and final
-delivery notices. It stays in message metadata and is omitted from provider
-payloads. Existing `<persisted-output>` receipts, including the
-`Error: <persisted-output>` form, are also recognized on restore. Older logs can lack the flag.
-An unmarked semantic result in their unsent tail may receive the same budget
-check as ordinary text.
+The Session Log retains `tool_result_budget_exempt` in message metadata and omits it from provider requests. A value of `true` protects an already processed result or final delivery notice. A value of `false` keeps a failed reply in the unsent batch budget, including previews of saved logs. Missing values retain the tool defaults. Older `<persisted-output>` and `Error: <persisted-output>` receipts without this field stay unchanged.
 
 The default aggregate budget is `max(50,000, context_token_limit * 0.50)`
 characters. A parallel batch can exceed it even when each page fits individually.
 The store takes the largest eligible text results first, persists their complete
 contents and counts each preview's actual length, including its recovery path.
+For a failure with a saved log, it shortens only the preview and keeps the original path and exit diagnostic.
 It stops when the batch fits or it exhausts the candidates. Multimedia results
-and results whose write fails retain their current content.
+and successful results whose write fails retain their current content.
 
 For a logged session, the Session Log is the source of durable model history.
 Each budget rewrite appends one derived `tool/result` before the request.
@@ -323,7 +318,7 @@ Its `surfaceOp` is `{"op":"replace","start":seq,"end":seq}` and
 `sourceEventSeqs` is `[seq]`, where `seq` identifies the active node at that
 message position. The event carries the new `data.message`, `data.surfaceDerived`
 set to `true`, and `data.edit.reason` set to `tool_result_budget`. The default
-store also records `persistedPath` and `originalChars` in `data.edit`.
+store records `originalChars` in `data.edit` and includes `persistedPath` when a file is available.
 After flushing the edit, the kernel updates the live message. Replay yields the
 preview, while host history displays the original committed tool message once.
 Existing duplicate records in older logs are retained. A third-party session

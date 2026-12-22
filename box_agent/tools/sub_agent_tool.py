@@ -1370,11 +1370,31 @@ class SubAgentTool(EventEmittingTool):
         if fatal_error is not None or stop_reason in {
             StopReason.ERROR, StopReason.CANCELLED, StopReason.INTERRUPTED,
         }:
+            error = (fatal_error.message if fatal_error is not None
+                     else f"Sub-agent stopped with {stop_reason.value}; output is incomplete.")
+            # The child loop can echo the failure itself as its final response.
+            partial = final_content.strip()
+            if (
+                not partial or partial == error.strip()
+                or (stop_reason == StopReason.CANCELLED and partial == "Task cancelled by user.")
+                or (fatal_error and fatal_error.error_category == "content_filter")
+            ):
+                return ToolResult(success=False, error=error, raw_output=raw_output)
+            from ..tool_result_storage import PREVIEW_SIZE_CHARS, generate_preview
+
+            # A tool-supplied model reply bypasses further shortening. Reserve
+            # room for the partial work even when the failure itself is long.
+            reason_preview, _ = generate_preview(error, max_chars=PREVIEW_SIZE_CHARS // 2)
+            if fatal_error:
+                reason_preview += "\nSub-agent output is incomplete."
+            prefix = f"Error: {reason_preview}\n\n"
+            preview, omitted = generate_preview(final_content, max_chars=PREVIEW_SIZE_CHARS - len(prefix))
             return ToolResult(
                 success=False,
                 content=final_content,
-                error=(fatal_error.message if fatal_error is not None
-                       else f"Sub-agent stopped with {stop_reason.value}; output is incomplete."),
+                error=error,
+                model_context=prefix + preview,
+                persistence_content=final_content if omitted else None,
                 raw_output=raw_output,
             )
         if not final_content:

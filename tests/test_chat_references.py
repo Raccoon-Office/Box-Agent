@@ -441,14 +441,19 @@ async def test_referenced_folder_outside_workspace_still_needs_filesystem_grant(
             requests.append(request["scope"])
             return False
 
+    llm = _Commands([f'rm -r "{folder}"'])
     events = [event async for event in run_agent_loop(
-        llm=_Commands([f'rm -r "{folder}"']),
+        llm=llm,
         tools={"bash": tool}, permission_negotiator=Decline(),
         messages=[Message(role="user", content=f"Check again [probe]({file.as_uri()})")],
         workspace_dir=str(work), max_steps=3,
     )]
     assert requests == ["safety"]
     assert file.read_text() == "probe"
+    reply, = llm.tool_replies
+    assert "No part of this command ran" in reply
+    assert "Do not retry these paths with other commands or tools" in reply
+    assert "Continue with independent work" in reply
     assert any(isinstance(e, DoneEvent) and e.stop_reason == StopReason.END_TURN for e in events)
 
 
@@ -475,8 +480,9 @@ async def test_refusing_external_read_does_not_refuse_independent_cleanup(tmp_pa
                 return False
             return True
 
+    llm = _Commands([f'cat "{external}" && rm probe.txt', "rm probe.txt"])
     events = [event async for event in run_agent_loop(
-        llm=_Commands([f'cat "{external}" && rm probe.txt', "rm probe.txt"]),
+        llm=llm,
         tools={"bash": BashTool(workspace_dir=str(work), allow_full_access=False, permission_engine=engine)},
         permission_negotiator=Approver(),
         messages=[Message(role="user", content=f"Check [probe]({local.as_uri()})")],
@@ -486,6 +492,9 @@ async def test_refusing_external_read_does_not_refuse_independent_cleanup(tmp_pa
     assert requests == ["safety", "filesystem", "safety"]
     assert not first.success
     assert str(external) in first.error
+    assert llm.tool_replies[0] == f"Error: {first.error}"
+    assert "Do not retry this path with another tool" in llm.tool_replies[0]
+    assert "Continue with independent work" in llm.tool_replies[0]
     assert cleanup.success and not local.exists()
     assert grants.prompt_path_denied(external.resolve())
     assert any(isinstance(e, DoneEvent) and e.stop_reason == StopReason.END_TURN for e in events)
@@ -494,8 +503,10 @@ async def test_refusing_external_read_does_not_refuse_independent_cleanup(tmp_pa
 class _Commands:
     def __init__(self, commands):
         self.commands = iter(commands)
+        self.tool_replies = []
 
     async def generate_stream(self, **kwargs):
+        self.tool_replies = [m.content for m in kwargs["messages"] if m.role == "tool"]
         command = next(self.commands, None)
         if command:
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(

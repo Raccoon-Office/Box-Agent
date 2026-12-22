@@ -1791,6 +1791,8 @@ async def test_empty_output_returns_error():
 
 async def test_llm_exception_returns_error():
     """If the LLM raises, ToolResult should contain the error info."""
+    from box_agent.tools.file_result_adapter import _tool_message_content_for_model
+
     llm = AsyncMock()
 
     async def boom(*, messages, tools, **kwargs):
@@ -1803,8 +1805,14 @@ async def test_llm_exception_returns_error():
     # The error is humanized via classify_llm_error: "API timeout" classifies as a
     # timeout, so the friendly Chinese message is surfaced rather than the raw string.
     assert result.success is False
-    assert "超时" in result.content
+    # No work was completed. The diagnostic belongs in error, once in model history.
+    assert result.content == ""
     assert "超时" in result.error
+    reply = _tool_message_content_for_model(
+        tool_name=tool.name, arguments={}, result=result,
+        visible_content=result.content, visible_error=result.error,
+    )
+    assert reply == f"Error: {result.error}"
     assert result.raw_output["stop_reason"] == "error"
 
 

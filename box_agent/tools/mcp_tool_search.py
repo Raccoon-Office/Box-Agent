@@ -601,10 +601,12 @@ class ToolSearchTool(Tool):
                 "missing": [],
                 "notice": "Provide query, queries, exact tool_names, server_name, or connector.",
             }
+            error = "Tool search input is empty."
             return ToolResult(
                 success=False,
                 content=json.dumps(payload, ensure_ascii=False),
-                error="Tool search input is empty.",
+                error=error,
+                model_context=f"Error: {error} {payload['notice']}",
             )
 
         local_tools = {
@@ -930,9 +932,10 @@ class ToolSearchTool(Tool):
                 ),
             )
             if not activated_results:
+                error = "MCP catalog is still loading; retry tool_search shortly."
                 return ToolResult(
                     success=False, content=json.dumps(payload, ensure_ascii=False),
-                    error="MCP catalog is still loading; retry tool_search shortly.",
+                    error=error, model_context=f"Error: {error}",
                 )
         self._add_tool_catalogs(payload, protected_names)
         if activated_mcp_tools:
@@ -950,13 +953,19 @@ class ToolSearchTool(Tool):
             )
         conflict_error = None
         if conflicts and not activated_results and not has_candidates and not has_actionable_user_mcp_statuses:
-            conflict_error = (
-                "MCP tool name conflict; adjust MCP configuration before activation."
+            reported = payload["conflicts"]
+            details = "\n".join(
+                f"- {item['name']!r} on server {item['server_name']!r} ({item['error']})"
+                for item in reported
             )
+            conflict_error = f"MCP tool name conflict. These tools could not be activated.\n{details}"
+            if len(reported) < len(conflicts):
+                conflict_error += f"\nShowing {len(reported)} of {len(conflicts)} conflicts."
         return ToolResult(
             success=conflict_error is None,
             content=json.dumps(payload, ensure_ascii=False),
             error=conflict_error,
+            model_context=f"Error: {conflict_error}" if conflict_error else None,
             raw_output=connector_receipt,
         )
 

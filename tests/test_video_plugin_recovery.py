@@ -38,6 +38,10 @@ async def test_installed_director_shares_runtime_setup_and_skip_policy(host, mon
     tool.skip_video_generation = True
     skipped = await tool.execute(director)
     assert not skipped.success and skipped.raw_output is None
+    for result in (blocked, skipped):
+        assert "Local video generation is unavailable" in result.model_context
+        assert "Continue the original task" in result.model_context
+        assert "Do not request setup again" in result.model_context
 
 
 @pytest.mark.asyncio
@@ -73,7 +77,9 @@ async def test_new_user_can_request_setup_and_load_plugin_in_same_reader_after_i
         "type": "runtime_component_required", "schema_version": 1,
         "component_id": "video-generation", "code": "VIDEO_GENERATION_SETUP_REQUIRED",
     }
-    assert "end this turn" in result.model_context
+    assert "end this turn" not in result.model_context
+    assert "Continue independent work" in result.model_context
+    assert "Do not install packages" in result.model_context
     directory = host / "hyperframes-video"
     directory.mkdir(parents=True)
     (directory / "SKILL.md").write_text(SKILL)

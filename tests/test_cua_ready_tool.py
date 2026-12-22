@@ -4,9 +4,21 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from box_agent.plugins.cua.ready_tool import CuaService, create_cua_service
+from box_agent.plugins.cua.ready_tool import CuaService, EnsureCuaReadyTool, create_cua_service
 from box_agent.plugins.cua.config import CuaConfig, CuaRuntimeConfig
 from box_agent.tools import mcp_loader as loader
+
+
+@pytest.mark.asyncio
+async def test_superseded_driver_reconnect_explains_why_readiness_is_unknown(monkeypatch):
+    monkeypatch.delenv("BOX_AGENT_CUA_RUNTIME_CONFIG", raising=False)
+    service = SimpleNamespace(check_mcp_policy=Mock(), uses_driver_tools=True, name="cua", mcp_disabled=False)
+    reply = {"success": False, "superseded": True}
+    monkeypatch.setattr(loader, "reconnect_mcp_server", AsyncMock(return_value=reply))
+    result = await EnsureCuaReadyTool(service).execute()
+    assert not result.success and json.loads(result.content) == reply
+    assert "superseded" in result.error
+    assert result.model_context == f"Error: {result.error}"
 
 
 @pytest.mark.asyncio

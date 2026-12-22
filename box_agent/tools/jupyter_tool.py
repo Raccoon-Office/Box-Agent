@@ -26,12 +26,14 @@ from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
 from .base import Tool, ToolResult, current_tool_run_control
+from .jupyter_output import _png_versions, _strip_plot_data
 from .kernel_attachment_guard import (
     ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
 )
 from .output_capture import CapturedOutput, OutputCapture, bound_output_text
 from .permissions import FILESYSTEM_READ, PermissionEngine
 from .python_environment import probe_python
+from .runtime_environment_tool import PythonRuntimeNotReady
 from .process_cleanup import await_cleanup, start_cleanup
 from .skill_scratch import (
     SKILL_SCRATCH_ENV,
@@ -2240,15 +2242,21 @@ If the user forbids installation, do not install packages or trigger environment
             except (asyncio.TimeoutError, TimeoutError):
                 return self._preparation_timeout_result()
             except RuntimeError as exc:
+                has_status = isinstance(exc, PythonRuntimeNotReady)
+                reason = "Managed Python is not ready." if has_status else str(exc)
+                error = (
+                    f"RUNTIME_NOT_READY: {reason}\n"
+                    "Report the current preparation state if relevant. Choose "
+                    "local_environment(capability='python', action='ensure') to wait/install, "
+                    "then retry with the managed Python. Do not duplicate an active installation. "
+                    "If preparation fails, use returned logs to retry or report the cause. "
+                    "Do not use or install alternate runtimes or ask the user to switch environments."
+                )
                 return ToolResult(
                     success=False,
-                    content=str(exc),
-                    error=f"RUNTIME_NOT_READY: {exc}\n"
-                          "Report the current preparation state if relevant. Choose "
-                          "local_environment(capability='python', action='ensure') to wait/install, "
-                          "then retry with the managed Python. Do not duplicate an active installation. "
-                          "If preparation fails, use returned logs to retry or report the cause. "
-                          "Do not use or install alternate runtimes or ask the user to switch environments.",
+                    content=str(exc) if has_status else "",
+                    error=error,
+                    model_context=f"{exc.model_diagnostics}\n\nError: {error}" if has_status else None,
                 )
         if self._skill_scratch_dir is not None:
             # Scratch is optional for Python code: an access error is logged and
@@ -2329,6 +2337,7 @@ If the user forbids installation, do not install packages or trigger environment
         # Snapshot files in workspace BEFORE execution to detect new ones
         workspace = session.workspace
         pre_files = set(workspace.iterdir()) if workspace.exists() else set()
+        pre_pngs = _png_versions(pre_files)
 
         # Execute code — run synchronous kernel execute in a thread to avoid
         # blocking the event loop (pip installs inside %pip or auto-install can
@@ -2370,12 +2379,8 @@ If the user forbids installation, do not install packages or trigger environment
                     error = self._simplify_error(error)
                 stdout = bound_output_text(stdout, workspace / ".box-agent" / "tool-results")
                 output = stdout.strip()
-                # Failed tool history uses error, not content. Keep diagnostics
-                # in both the visible output and the model's error message.
                 if install_notice:
                     error += f"\n\n{install_notice}"
-                if output:
-                    error += f"\n\nOutput before error:\n{output}"
                 return ToolResult(
                     success=False,
                     content=output,
@@ -2411,7 +2416,14 @@ If the user forbids installation, do not install packages or trigger environment
             content = bound_output_text(content, workspace / ".box-agent" / "tool-results", with_reference=True)
             if isinstance(content, CapturedOutput):
                 evidence_files.append(content.complete_path)
-            result = ToolResult(success=True, content=str(content), model_context=str(content))
+            model_context = str(content)
+            if "<!--PLOT_DATA:" in content:
+                generated_pngs = {
+                    name for name, version in _png_versions(post_files).items()
+                    if pre_pngs.get(name) != version
+                }
+                model_context = _strip_plot_data(model_context, generated_pngs=generated_pngs)
+            result = ToolResult(success=True, content=str(content), model_context=model_context)
             result._artifact_evidence_files = tuple(evidence_files)
             return result
 

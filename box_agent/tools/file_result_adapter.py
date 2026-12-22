@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from ..artifacts import artifact_scan_root as _artifact_scan_root
 from ..context_resources import ContextResourceLedger, ResourceDescriptor, build_resource_receipt
 from ..model_history import is_model_history_placeholder
 from ..schema import Message
 from .base import ToolResult
+
+# Historical imports exposed by kernel.tool_result_pipeline and core.
+from .jupyter_output import _PLOT_DATA_RE as _PLOT_DATA_RE, _strip_plot_data as _strip_plot_data
 
 _log = logging.getLogger("box_agent.core")
 
@@ -38,27 +40,6 @@ _MODEL_HISTORY_PLACEHOLDER_RECOVERY_REQUIRED = (
     "the unchanged target. For a rejected file mutation, either retry a file mutation "
     "with real content for the same target, using ordered write_file chunks when needed."
 )
-
-# Pattern to match <!--PLOT_DATA:...--> markers embedded by code execution.
-# These carry interactive chart payloads already sent to the frontend via SSE;
-# they must NOT be fed back into the model context.
-_PLOT_DATA_RE = re.compile(r"<!--PLOT_DATA:.+?-->", re.DOTALL)
-
-
-def _strip_plot_data(text: str) -> str:
-    """Remove ``<!--PLOT_DATA:...-->`` markers from code-execution stdout.
-
-    The markers contain chart data already delivered to the frontend through
-    SSE events.  Keeping them in the model context wastes tokens and can
-    cause context-length issues.
-
-    Returns a short placeholder when removing plot markers leaves no text.
-    """
-    without_markers, removed_count = _PLOT_DATA_RE.subn("", text)
-    cleaned = without_markers.strip()
-    if removed_count and not cleaned:
-        return "图表已生成"
-    return cleaned
 
 
 def _model_history_placeholder_argument(
@@ -204,24 +185,43 @@ def _tool_message_content_for_model(
     visible_content: str,
     visible_error: str | None,
     resource_receipt: str | None = None,
+    hook_text_source: Literal["explicit", "legacy"] | None = None,
 ) -> str:
     """Return the content stored in conversation history for a tool result.
 
     This path selects what future LLM calls receive in ``messages``. The shared
     delivery guard subsequently bounds both model and host output if needed.
     """
-    if not result.success:
-        return f"Error: {visible_error}"
-
-    if resource_receipt is not None:
-        return resource_receipt
-
-    # read_file now enforces bounded line pagination and rejects pages above
-    # its character safety limit. Preserve each successful page verbatim so
-    # offset/limit can reliably retrieve content instead of replacing the
-    # requested region with another history preview.
-    if tool_name == "read_file" and (result.raw_output or {}).get("truncated") is False:
-        content = visible_content
+    content = visible_content
+    if hook_text_source is not None:
+        # A failure projection can hide either host field. Compare each final
+        # field with the original, even in mixed structured/legacy hook chains.
+        content_changed = content != result.content
+        error_changed = visible_error != result.error
+        if not result.success and result.model_context is not None:
+            if not content_changed:
+                content = ""
+            if not error_changed:
+                visible_error = None
+        elif hook_text_source == "legacy":
+            if error_changed and not content_changed:
+                content = ""
+            elif result.model_context is not None and content_changed and not error_changed:
+                visible_error = None
+        # Suppression puts a single notice in both fields on failure.
+        if content == visible_error:
+            content = ""
+    elif (
+        result.model_context is not None
+        and (not result.success or tool_name != "read_file")
+        and visible_content == result.content
+        and visible_error == result.error
+    ):
+        return result.model_context
+    elif result.success and resource_receipt is not None:
+        content = resource_receipt
+    elif result.success and tool_name == "read_file" and (result.raw_output or {}).get("truncated") is False:
+        # Preserve bounded pages verbatim so offset/limit can retrieve the exact text.
         # Label parallel reads only in model history. The host scans the raw
         # result for artifact paths, and a source path is not evidence of output.
         path = arguments.get("path")
@@ -230,20 +230,21 @@ def _tool_message_content_for_model(
             content = f"File: {label}\n{content}"
         newline = (result.raw_output or {}).get("eof_newline")
         if isinstance(newline, str) and newline in {"", "\n", "\r\n", "\r"}:
-            return (
+            content = (
                 f"{content}\n\n[File EOF newline: {newline!r}; '' means none. "
                 "Numbered output normalizes line endings; use byte_offset=0 "
                 "to preserve original line endings when copying text.]"
             )
-        return content
 
-    if (
-        tool_name != "read_file"
-        and result.model_context is not None
-        and visible_content == result.content
-    ):
-        return result.model_context
-    return _strip_plot_data(visible_content)
+    # A failed call can still produce useful output. Only the tool knows
+    # whether its output needs a different presentation or redaction.
+    if visible_error and visible_error.strip():
+        diagnostic = f"Error: {visible_error}"
+    elif not result.success:
+        diagnostic = "Tool reported failure."
+    else:
+        return content
+    return f"{content}\n\n{diagnostic}" if content.strip() else diagnostic
 
 
 def _repeatable_framework_error(

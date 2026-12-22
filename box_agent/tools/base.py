@@ -40,6 +40,8 @@ class ToolResult(BaseModel):
     _inspection_keys: tuple[bytes, ...] = PrivateAttr(default=())
 
     success: bool
+    # By default the model sees both the acquired output (even if partial)
+    # and the failure reason. Keep independent information in these fields.
     content: str = ""
     error: str | None = None
     permission_request: dict | None = None  # capability request payload
@@ -49,7 +51,10 @@ class ToolResult(BaseModel):
     raw_output_preview: dict | None = Field(default=None, exclude=True, repr=False)
     # A tool that verifies its model reply verbatim can keep storage notices in the event only.
     raw_output_notice_in_model: bool = Field(default=True, exclude=True, repr=False)
-    model_context: str | None = None  # optional compact content for future LLM turns
+    # Optional complete model reply for success or failure, e.g. a redacted
+    # diagnostic. Include all relevant output and errors in this replacement.
+    # Failed replies still pass through the shared single-result and batch budgets.
+    model_context: str | None = None
     # Complete persistable text when ``content`` is intentionally bounded by
     # the tool. The shared result-storage seam consumes it before the
     # object leaves the execution loop; excluding it avoids duplicating a large

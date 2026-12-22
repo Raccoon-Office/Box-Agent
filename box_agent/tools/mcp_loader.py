@@ -252,13 +252,18 @@ def _replace_server_catalog(connection: "MCPServerConnection") -> None:
         )
 
 
-def _structured_mcp_error_message(content: str | dict[str, Any]) -> str | None:
-    """Recover error envelopes from servers that forget MCP ``isError=true``."""
+def _mcp_error_envelope(content: str | dict[str, Any]) -> dict[str, Any] | None:
     try:
         payload = content if isinstance(content, dict) else json.loads(content)
     except (json.JSONDecodeError, TypeError):
         return None
-    if not isinstance(payload, dict) or "error" not in payload:
+    return payload if isinstance(payload, dict) and "error" in payload else None
+
+
+def _structured_mcp_error_message(content: str | dict[str, Any]) -> str | None:
+    """Recover error envelopes from servers that forget MCP ``isError=true``."""
+    payload = _mcp_error_envelope(content)
+    if payload is None:
         return None
     error = payload["error"]
     if not error:
@@ -1299,11 +1304,12 @@ class MCPTool(Tool):
                 return result
             result = await super().invoke(arguments, context=context)
             if not result.success and result.error == "tab_mismatch":
-                # Model history and the REPL consume error, not the Gateway's full response.
+                # Replace the Gateway's stale instructions in both the REPL and model history.
                 result.error = (
                     "tab_mismatch: Return to the previously selected tab if available. "
                     "Do not replay input automatically."
                 )
+                result.model_context = f"Error: {result.error}"
             if result.success and not result.permission_request:
                 try:
                     policy.record_result(result, self.name, arguments, expected_tab)
@@ -1322,10 +1328,13 @@ class MCPTool(Tool):
                 "suggested_call": {"query": "your search terms"},
             }
             if result.error and "Use lowercase parameters:" not in result.error:
-                result.error += (
+                hint = (
                     "\nUse lowercase parameters: query, count, search_type, "
                     "time_range, auth_level."
                 )
+                result.error += hint
+                if result.model_context is not None:
+                    result.model_context += hint
         return result
 
     async def execute(self, **kwargs) -> ToolResult:
@@ -1541,7 +1550,9 @@ class MCPTool(Tool):
 
             content_str = "\n".join(content_parts)
             is_error = result.isError if hasattr(result, "isError") else False
-            structured_error = _structured_mcp_error_message(content_str)
+            envelope = _mcp_error_envelope(content_str)
+            text_error = _structured_mcp_error_message(envelope) if envelope else None
+            structured_error = text_error
             structured_content = getattr(result, "structuredContent", None)
             if not isinstance(structured_content, dict):
                 structured_content = None
@@ -1619,10 +1630,19 @@ class MCPTool(Tool):
                     self._server_name,
                     structured_error or content_str.strip() or "Tool returned error",
                 )
+                # Plain isError replies and error-only JSON carry one diagnostic.
+                # A separate structuredContent error can accompany real output.
+                failure_context = None
+                error_only = text_error and envelope and len(envelope) == 1 and not context and not image_references
+                if public_content.strip() == err_msg or error_only:
+                    failure_context = f"Error: {err_msg}"
+                elif text_error:
+                    failure_context = f"Error: {public_content}"
                 return ToolResult(
                     success=False,
                     content=public_content,
                     error=err_msg,
+                    model_context=failure_context,
                     raw_output=raw_output or None,
                 )
             release_browser_runtime_after_call = (

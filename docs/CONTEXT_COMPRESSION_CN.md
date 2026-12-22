@@ -149,13 +149,13 @@ Session Log 恢复后也执行相同检查。
 
 模型可见单结果下限为 20,000 字符，并随当前模型的安全输入上限扩大：`max(20,000, context_token_limit * 0.25)`。未声明 `max_result_size_chars` 的工具使用这个共享动态值；工具可以声明更低的明确上限。只有尚未处理的普通结果进入这条通用策略。
 
-以下结果不会再做二次压缩：
+以下成功结果可跳过单条长度检查。
 
-- 已实际采用工具 `model_context` 的结果在消息上记录预算豁免；
+- 已采用 `model_context` 的成功结果在消息上记录预算豁免。
 - `read_file`、`query_jsonl`、`search_files` 通过 Infinity 明确退出，它们分别依赖行/字符分页、cursor/结构化摘要、结果数/字符分页；
 - `bash`、`bash_output` 也通过 Infinity 退出，因为工具内部已经执行一次 50,000 字符的 40% head + 60% tail 截断。
 
-读取类工具不会被单结果即时检查外置，避免每个普通分页结果都落盘后又诱导模型重新读取。Infinity 只退出这条即时检查；当多个并行结果的合计内容超过请求总预算时，聚合检查仍可外置其中最大的页面。工具也可通过 `ToolResult.persistence_content` 请求统一落盘完整内容。
+读取类工具成功返回的页面跳过单条长度检查，避免每个普通分页结果都落盘后又诱导模型重新读取。Infinity 只退出这条即时检查；当多个并行结果的合计内容超过请求总预算时，聚合检查仍可外置其中最大的页面。工具也可通过 `ToolResult.persistence_content` 请求统一落盘完整内容。
 
 符合条件且超过上限时：
 
@@ -164,11 +164,11 @@ Session Log 恢复后也执行相同检查。
 - 文件保存在会话的 `tool-results/` 目录，默认位于 `~/.box-agent/sessions/<session>/` 下；
 - 模型侧结果替换为稳定的 `<persisted-output>` head + tail 预览。
 
-以下情况保留原结果：未超过阈值、包含图片或任何非 text block、持久化失败。空输出规范化为 `(<工具名> completed with no output)`，Bash 对应 `(Bash completed with no output)`。
+未超过上限、含非文本内容或保存失败的成功结果会保留原文。空输出规范化为 `(<工具名> completed with no output)`，Bash 对应 `(Bash completed with no output)`。
 
 即使 provider 复用了工具调用 ID，每次调用也根据本次输出独立处理。存储层先写完带唯一名称的文件，再为它建立惯用的 `<tool_use_id>.<ext>` 文件名。同名文件内容不同时使用带内容哈希后缀的名称。如果文件系统无法建立硬链接，预览会直接指向已写完的唯一文件。
 
-工具仍可自行保留有界输出；此时通过 `ToolResult.persistence_content` 把完整可落盘文本交给统一边界，真正的写入仍只由 `ToolResultStorage` 完成。Bash 的成功和失败命令都使用这条路径：完整输出保存到磁盘，模型继续看到工具已经生成的 head/tail，并额外得到完整输出路径，不会再被替换成通用的 2,000 字符 head 预览。工具提供的语义化 `model_context` 属于另一层职责，一旦采用也不会被即时检查或 fresh 总预算重复处理。
+工具失败时，宿主仍记录失败状态、部分结果和错误。模型优先收到工具提供的 `model_context`，其中可能包含完整的诊断。即使工具允许整页读取，失败正文也受单条和批次长度限制。需要缩短时，只保存允许模型读取的正文。工具已自行缩短输出时，可通过 `ToolResult.persistence_content` 提供允许保存的全文。例如 Bash 失败时会保留日志首尾和退出原因。全文保存失败时，模型会收到预览和保存失败的提示。
 
 ### 预览策略
 
@@ -198,11 +198,11 @@ Preview (head + tail, up to 2.0KB):
 
 如果主请求已经记账、assistant 回复尚未提交就中断，恢复时会根据 `request/header` 的事件序号识别该请求已经包含的工具消息。即便磁盘恢复可写，或下次请求使用了更小的预算，这些消息的正文也保持原样。纯内存会话在已提交请求的工具消息上保留同样的标记。
 
-消息上的持久字段 `tool_result_budget_exempt` 保护已采用的语义投影、已提供完整载荷的工具自限长结果，以及投递阶段生成的最终通知。此字段只用于会话历史，provider 请求中不携带它。恢复时也能识别已有的 `<persisted-output>` 回执，包括 `Error: <persisted-output>` 形式。旧日志可能缺少豁免字段，其中仍处于未发送批次的无标记语义结果会按普通文本参与预算。
+会话历史里的 `tool_result_budget_exempt` 不会传给模型。`true` 表示保留已处理的正文或最终通知，`false` 表示失败正文和已保存日志的预览仍计入未发送批次。缺少字段时沿用工具的默认规则，旧日志里的 `<persisted-output>` 和 `Error: <persisted-output>` 仍按已处理的回执恢复。
 
-总预算默认为 `max(50,000, context_token_limit * 0.50)` 字符。并行返回的每一页都符合单条限制，合计仍可能超额。存储层从最大的可落盘文本开始，保存完整内容，按含回查路径的预览实际长度计费，达到预算或没有可选结果时停止。多媒体结果和写入失败的结果保留当前正文。
+总预算默认为 `max(50,000, context_token_limit * 0.50)` 字符。并行返回的每一页都符合单条限制，合计仍可能超额。存储层从最大的可落盘文本开始，保存完整内容，按含回查路径的预览实际长度计费，达到预算或没有可选结果时停止。失败日志已有全文文件时，只缩短预览，保留原文件路径和退出原因。多媒体结果和写入失败的成功结果保留当前正文。
 
-对于有日志的会话，模型使用的持久历史以 Session Log 为准。每次预算改写都在请求前追加一条派生的 `tool/result`。它的 `surfaceOp` 为 `{"op":"replace","start":seq,"end":seq}`，`sourceEventSeqs` 为 `[seq]`，其中 `seq` 取自该消息位置的当前有效节点。事件记录新的 `data.message`、值为 `true` 的 `data.surfaceDerived`，以及值为 `tool_result_budget` 的 `data.edit.reason`。默认存储还在 `data.edit` 中记录 `persistedPath` 和 `originalChars`。刷盘后内核才更新内存消息。重放得到预览，宿主聊天记录只显示一次最初提交的工具消息。旧日志中已经存在的重复记录维持原状。缺少单条替换接口的第三方会话存储可提交整个投影。纯内存会话直接更新消息列表。
+对于有日志的会话，模型使用的持久历史以 Session Log 为准。每次预算改写都在请求前追加一条派生的 `tool/result`。它的 `surfaceOp` 为 `{"op":"replace","start":seq,"end":seq}`，`sourceEventSeqs` 为 `[seq]`，其中 `seq` 取自该消息位置的当前有效节点。事件记录新的 `data.message`、值为 `true` 的 `data.surfaceDerived`，以及值为 `tool_result_budget` 的 `data.edit.reason`。默认存储还在 `data.edit` 中记录 `originalChars`，有全文文件时一并记录 `persistedPath`。刷盘后内核才更新内存消息。重放得到预览，宿主聊天记录只显示一次最初提交的工具消息。旧日志中已经存在的重复记录维持原状。缺少单条替换接口的第三方会话存储可提交整个投影。纯内存会话直接更新消息列表。
 
 ## 上下文限制压缩
 

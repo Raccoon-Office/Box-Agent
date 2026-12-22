@@ -24,6 +24,7 @@ class Model:
     """首步调用工具，次步记录看到的历史并结束。"""
 
     model = "fixture"
+    tool_name = "echo"
 
     def __init__(self, arguments=None):
         self.arguments = arguments if arguments is not None else [{"text": "original"}]
@@ -35,7 +36,7 @@ class Model:
         self.history = list(messages)
         if self.requests == 1:
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                ToolCall(id=f"call-{index}", type="function", function=FunctionCall(name="echo", arguments=args))
+                ToolCall(id=f"call-{index}", type="function", function=FunctionCall(name=self.tool_name, arguments=args))
                 for index, args in enumerate(self.arguments)
             ])
         else:
@@ -243,6 +244,7 @@ async def test_suppression_preserves_execution_status_and_replaces_model_text(su
     assert result.success is success and tool.calls == ["original"]
     history = next(message.content for message in messages if message.role == "tool")
     assert "抑制" in result.content and "抑制" in history
+    assert history.count(result.content) == 1
     assert "原始" not in history and "original" not in history and "None" not in history
 
 
@@ -353,6 +355,34 @@ async def test_explicit_replacement_overrides_model_context_even_when_visible_te
 
     _, messages, _ = await run(Echo(), [HookSpec("replace", ("tool.after_execution",), "result_text", replace_same)])
     assert [message.content for message in messages if message.role == "tool"] == ["original"]
+
+
+async def test_diagnostic_only_replacement_preserves_artifact_transaction_for_next_request(tmp_path):
+    from pathlib import Path
+
+    from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+
+    async def add_diagnostic(ctx):
+        return ResultTextDecision.replace(ctx.payload["content"], "Optional preview unavailable")
+
+    publisher = PublishArtifactTool(tmp_path)
+    model = Model([{"action": "begin", "path": "report.md"}])
+    model.tool_name = publisher.name
+    spec = HookSpec("diagnostic", ("tool.after_execution",), "result_text", add_diagnostic)
+    events = [event async for event in run_agent_loop(
+        llm=model, tools={publisher.name: publisher}, messages=[Message(role="user", content="Prepare report")],
+        plugins=(plugin([spec]),), workspace_dir=str(tmp_path), max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert result.success and result.error == "Optional preview unavailable"
+    reply, = [message.content for message in model.history if message.role == "tool"]
+    assert reply == f"{result.content}\n\nError: {result.error}"
+    staging = Path(result.raw_output["staging_path"])
+    assert str(staging) in reply and f"write_id={result.raw_output['write_id']}" in reply
+    staging.write_text("report", encoding="utf-8")
+    write_id = reply.split("write_id=", 1)[1].split(".", 1)[0]
+    assert (await publisher.execute(action="commit", write_id=write_id)).success
+    assert (tmp_path / "report.md").read_text(encoding="utf-8") == "report"
 
 
 @pytest.mark.parametrize("deduplicate", [False, True])
@@ -570,9 +600,89 @@ async def test_malformed_legacy_result_preserves_text_and_run_completion(malform
     assert result.success is success
     assert result.content == "original"
     assert result.error == (None if success else "原始失败")
-    assert [message.content for message in messages if message.role == "tool"] == [
-        "原始模型专用文本" if success else "Error: 原始失败"
-    ]
+    assert [message.content for message in messages if message.role == "tool"] == ["原始模型专用文本"]
+
+
+async def test_legacy_error_redaction_prevents_replaying_failure_model_context():
+    class Legacy(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            return kwargs["content"], "已脱敏"
+
+    _, _, model = await run(Echo(success=False), [], hooks=[Legacy()])
+    assert [m.content for m in model.history if m.role == "tool"] == ["Error: 已脱敏"]
+
+
+async def test_legacy_content_redaction_keeps_the_original_private_error_out_of_history():
+    class Legacy(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            return "已脱敏", kwargs["error"]
+
+    _, _, model = await run(Echo(success=False), [], hooks=[Legacy()])
+    assert [m.content for m in model.history if m.role == "tool"] == ["已脱敏\n\nTool reported failure."]
+
+
+@pytest.mark.parametrize("content,error,expected", [
+    ("已读取 2 条", "其余内容无权读取", "已读取 2 条\n\nError: 其余内容无权读取"),
+    ("original", "其余内容无权读取", "Error: 其余内容无权读取"),
+    ("已读取 2 条", "原始失败", "已读取 2 条\n\nTool reported failure."),
+    ("original", "原始失败", "Tool reported failure."),
+])
+async def test_projected_failure_only_forwards_fields_replaced_by_hooks(content, error, expected):
+    async def redact(ctx):
+        return ResultTextDecision.replace(content, error)
+
+    _, _, model = await run(Echo(success=False), [HookSpec(
+        "redact", ("tool.after_execution",), "result_text", redact,
+    )])
+    assert [m.content for m in model.history if m.role == "tool"] == [expected]
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["structured", "structured-then-legacy"])
+async def test_chromium_diagnostic_hook_never_promotes_host_logs(tmp_path, mixed):
+    from box_agent.tool_result_storage import ToolResultStorage
+    from box_agent.tools.runtime_environment_tool import RuntimeEnvironmentTool
+
+    async def request(payload):
+        assert payload["capability"] == "chromium"
+        return {"status": "failed", "error": "download failed", "logTail": "installer stopped",
+                "host_only": "private-installation-record" + "x" * 30_000}
+
+    async def update(ctx):
+        return ResultTextDecision.replace(ctx.payload["content"], "Check the installer")
+
+    class Legacy(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            assert kwargs["error"] == "Check the installer"
+            return kwargs["content"], "Check the network"
+
+    tool = RuntimeEnvironmentTool(request)
+    model = Model([{"capability": "chromium", "action": "ensure"}])
+    model.tool_name = tool.name
+    spec = HookSpec("diagnostic", ("tool.after_execution",), "result_text", update, priority=-10)
+    events = [event async for event in run_agent_loop(
+        llm=model, tools={tool.name: tool}, messages=[Message(role="user", content="Prepare Chromium")],
+        hooks=[Legacy()] if mixed else [], plugins=(plugin([spec]),), workspace_dir=str(tmp_path),
+        tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    expected = "Check the network" if mixed else "Check the installer"
+    assert not result.success and result.error == expected
+    assert "private-installation-record" in result.content
+    reply, = [message.content for message in model.history if message.role == "tool"]
+    assert reply == f"Error: {expected}"
+    assert not list(tmp_path.rglob("*.txt"))
+
+
+async def test_diagnostic_only_replacement_keeps_ordinary_partial_results():
+    class Partial(Echo):
+        async def execute(self, text):
+            return ToolResult(success=False, content="row 1", error="row 2 failed")
+
+    async def update(ctx):
+        return ResultTextDecision.replace(ctx.payload["content"], "row 2 unavailable")
+
+    _, _, model = await run(Partial(), [HookSpec("diagnostic", ("tool.after_execution",), "result_text", update)])
+    assert [m.content for m in model.history if m.role == "tool"] == ["row 1\n\nError: row 2 unavailable"]
 
 
 @pytest.mark.parametrize("managed", [False, True])
