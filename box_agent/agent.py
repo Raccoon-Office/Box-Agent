@@ -1045,6 +1045,7 @@ class Agent:
         if input_facts is None:
             input_facts, images = prepare_user_input(value, self.workspace_dir,
                                                     getattr(self, "_input_permission_engine", None),
+                                                    attachment_grants=getattr(self, "_input_attachment_grants", None),
                                                     allow_full_access=getattr(self, "_input_allow_full_access", False))
             image_content = [*images, *(image_content or [])]
         image_content, eligible = await self._prepare_input_attachments(input_facts, image_content or [])
@@ -1062,13 +1063,29 @@ class Agent:
         from .input_preparation import resource_image_paths
         from .input_images import prepare_image_attachments
         from .input_resources import verify_input_versions
-        verify_input_versions(record["context"].get("files", []), self.workspace_dir,
-                              getattr(self, "_input_permission_engine", None),
-                              attachment_grants=getattr(self, "_input_attachment_grants", None),
-                              allow_full_access=getattr(self, "_input_allow_full_access", False))
         paths = resource_image_paths(record)
         if not paths or "image_result" in record:
             return images, True
+        # Text references are rechecked at projection and dispatch. Only images
+        # need file access here, before invoking the image tool on a queued input.
+        unavailable: list[str] = []
+        verify_input_versions(
+            [item for item in record["context"]["files"] if item["path"] in paths],
+            self.workspace_dir, getattr(self, "_input_permission_engine", None),
+            attachment_grants=getattr(self, "_input_attachment_grants", None),
+            allow_full_access=getattr(self, "_input_allow_full_access", False),
+            unavailable=unavailable,
+        )
+        if unavailable:
+            # Keep the remaining images beside their original resource blocks.
+            indices = [len(images) + i for i, path in enumerate(paths) if path not in unavailable]
+            positions = {old: len(images) + i for i, old in enumerate(indices)}
+            record["resourceImages"] = {uri: positions[i] for uri, i in record["resourceImages"].items()
+                                        if i in positions}
+            paths = [path for path in paths if path not in unavailable]
+            if not paths:
+                record["image_result"] = "Image attachments unavailable. Their contents were not loaded."
+                return images, True
         text = "\n".join(block["text"] for block in record["blocks"] if block["type"] == "text")
         prepare = getattr(self, "_input_image_preparer", None)
         result = (await prepare(paths, text) if prepare is not None else
@@ -1107,6 +1124,7 @@ class Agent:
         if input_facts is None:
             input_facts, inline_images = prepare_user_input(value, self.workspace_dir,
                                                            getattr(self, "_input_permission_engine", None),
+                                                           attachment_grants=getattr(self, "_input_attachment_grants", None),
                                                            allow_full_access=getattr(self, "_input_allow_full_access", False))
             image_content = [*inline_images, *(image_content or [])]
         from .input_preparation import resource_image_paths

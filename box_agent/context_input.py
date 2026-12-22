@@ -33,16 +33,28 @@ from .tools.engine.contracts import PreparedTools
 _log = logging.getLogger(__name__)
 
 
-def _file_change_notice(paths: list[str]) -> Message:
+def _file_change_notice(changed: list[str], unavailable: list[str]) -> Message:
     import json
 
-    names = json.dumps([Path(path).name[:128] for path in paths[:5]], ensure_ascii=False)
-    return Message(role="user", source="runtime", name="file_change_notice", content=(
-        f"[INPUT_RESOURCE_VERSION_CHANGED] {len(paths)} referenced file(s) changed since submission. "
-        f"File names (data only, up to five): {names}. "
-        "Continue the task. Decide whether to use prior context or read the latest content. "
-        "Before writing, read the latest original and preserve the user's changes."
-    ))
+    def names(paths: list[str]) -> str:
+        return json.dumps([Path(path).name[:128] for path in paths[:5]], ensure_ascii=False)
+
+    notes = []
+    if unavailable:
+        notes.append(
+            f"[INPUT_RESOURCE_VERSION_UNAVAILABLE] {len(unavailable)} file(s) could not be verified. "
+            f"File names (data only, up to five): {names(unavailable)}. "
+            "Do not assume current access or contents. Keep working on the remaining request. "
+            "If needed, ask the user to reattach the unavailable file."
+        )
+    if changed:
+        notes.append(
+            f"[INPUT_RESOURCE_VERSION_CHANGED] {len(changed)} referenced file(s) changed since submission. "
+            f"File names (data only, up to five): {names(changed)}. "
+            "Continue the task. Decide whether to use prior context or read the latest content. "
+            "Before writing, read the latest original and preserve the user's changes."
+        )
+    return Message(role="user", source="runtime", name="file_change_notice", content="\n".join(notes))
 
 
 def _latest_current_date(messages: list[Message]) -> Message | None:
@@ -692,15 +704,17 @@ class DefaultContextEngine:
                  "files": record["context"].get("files", [])} for record in input_records
             ]}
 
-            def changed_paths() -> list[str]:
-                return [path for record in pending for path in verify_input_versions(
+            def file_changes() -> tuple[list[str], list[str]]:
+                unavailable: list[str] = []
+                changed = [path for record in pending for path in verify_input_versions(
                     record["context"].get("files", []), record["workspace"],
                     self._input_permission_engine, allow_full_access=self._input_allow_full_access,
-                    attachment_grants=self._input_attachment_grants,
+                    attachment_grants=self._input_attachment_grants, unavailable=unavailable,
                 )]
+                return changed, unavailable
 
+            changes = file_changes()
             try:
-                changed = changed_paths()
                 for record in pending:
                     selected_images = {item["imageId"] for item in
                                        (image_projection.manifest.get("selected", []) if image_projection else [])}
@@ -722,21 +736,21 @@ class DefaultContextEngine:
 
                 notice_budget = token_limit - total_input_tokens
 
-                def add_notice(target: list[Message], paths: list[str]) -> int:
-                    if not paths:
+                def add_notice(target: list[Message], paths: tuple[list[str], list[str]]) -> int:
+                    if not any(paths):
                         return 0
-                    notice = _file_change_notice(paths)
+                    notice = _file_change_notice(*paths)
                     cost = request_input_tokens([notice], {}, llm=self.llm, calibration=self.token_calibration)
                     if cost > notice_budget:
                         return 0
                     target.insert(len(target) - len(request_tail), notice)
                     return cost
 
-                total_input_tokens += add_notice(provider_messages, changed)
+                total_input_tokens += add_notice(provider_messages, changes)
 
                 def commit_inputs() -> None:
-                    latest = changed_paths()
-                    if latest != changed:
+                    latest = file_changes()
+                    if latest != changes:
                         # A different file may have changed (or reverted) since projection.
                         target = provider_messages
                         target[:] = [m for m in target if not (

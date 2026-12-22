@@ -118,17 +118,22 @@ def normalize_file_inputs(
 
 
 def verify_input_versions(files: list[dict[str, Any]], workspace_dir: str | Path, permission_engine=None,
-                          *, allow_full_access: bool = False, attachment_grants=None) -> list[str]:
-    """Return changed paths without replacing accepted facts or granting write access."""
-    links = [{"type": "resource_link", **item} for item in files]
-    try:
-        current = normalize_file_inputs(links, workspace_dir, permission_engine,
-                                        allow_full_access=allow_full_access, attachment_grants=attachment_grants)
-    except ValueError as exc:
-        raise ValueError("INPUT_RESOURCE_VERSION_UNAVAILABLE") from exc
-    versions = {item["path"]: item["version"] for item in current}
-    return [
-        item["path"] for item in files
-        if versions.get(item["path"]) != item.get("version")
-        or item.get("version", {}).get("changedDuringRead")
-    ]
+                          *, allow_full_access: bool = False, attachment_grants=None,
+                          unavailable: list[str] | None = None) -> list[str]:
+    """Recheck accepted files independently. Callers collecting unavailable paths can continue."""
+    changed = []
+    for item in files:
+        try:
+            current, = normalize_file_inputs(
+                [{"type": "resource_link", **item}], workspace_dir, permission_engine,
+                allow_full_access=allow_full_access, attachment_grants=attachment_grants,
+            )
+        except (OSError, ValueError) as exc:
+            if unavailable is None:
+                raise ValueError("INPUT_RESOURCE_VERSION_UNAVAILABLE") from exc
+            unavailable.append(item["path"])
+            continue
+        if (current["path"] != item["path"] or current["version"] != item.get("version")
+                or item.get("version", {}).get("changedDuringRead")):
+            changed.append(item["path"])
+    return changed
