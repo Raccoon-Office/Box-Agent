@@ -9,6 +9,7 @@ import tracemalloc
 import pytest
 
 from box_agent.context_resources import ContextResourceLedger
+from box_agent.events import ArtifactEvent, ToolCallResult
 from box_agent.kernel.tool_result_pipeline import ToolResultPipelineInput, process_tool_result
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
@@ -40,7 +41,7 @@ async def test_model_read_view_identifies_original_eof_newline(tmp_path, monkeyp
         result_storage=ToolResultStorage(tmp_path / "results"),
     ))
     assert outcome.visible_content == result.content
-    assert outcome.model_content.startswith(result.content)
+    assert outcome.model_content.startswith(f"File: {path}\n{result.content}")
     assert f"File EOF newline: {ending!r}; '' means none." in outcome.model_content
     assert "byte_offset=0" in outcome.model_content
 
@@ -85,7 +86,7 @@ async def test_model_eof_metadata_keeps_repeated_read_coverage_and_receipts(tmp_
         assert ledger.source("first") is not None
         assert messages[-1].content == outcome.model_content
         if legacy_first_read and call_id == "first":
-            assert outcome.model_content == result.content
+            assert outcome.model_content == f"File: {path}\n{result.content}"
         else:
             assert "File EOF newline: '\\n';" in outcome.model_content
         outcomes.append(outcome)
@@ -400,10 +401,12 @@ async def test_agent_reads_every_fragment_without_suppressing_or_externalizing_i
             arguments = {"path": str(path), "limit": 1}
             if self.calls > 1:
                 message = next(m for m in reversed(messages) if m.role == "tool")
-                assert message.content.startswith("[File fragment:")
+                header, fragment = message.content.split("\n", 1)
+                assert header == f"File: {path}"
+                assert fragment.startswith("[File fragment:")
                 assert len(message.content) < 20_000
-                self.parts.append(fragment_text(message.content))
-                position = re.search(r'byte_offset=(\d+)', message.content)
+                self.parts.append(fragment_text(fragment))
+                position = re.search(r'byte_offset=(\d+)', fragment)
                 if position is None:
                     yield StreamEvent(type="text", delta="Finished reading")
                     yield StreamEvent(type="finish", finish_reason="stop")
@@ -472,3 +475,87 @@ async def test_script_usage_paging_is_limited_to_opted_in_installed_scripts(tmp_
     link.unlink()
     link.write_text(header + "print(42)\n")
     assert "print(42)" in (await read.execute(str(link))).content
+
+
+@pytest.mark.parametrize("parallel_safe", [False, True], ids=["serial", "parallel"])
+async def test_read_sources_identify_model_results_without_claiming_artifacts(tmp_path, parallel_safe):
+    files = {"shared.txt": "alpha", "note[out.png].txt": "beta [real.png]"}
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    for image in ("out.png", "real.png"):
+        (tmp_path / image).write_bytes(b"\x89PNG")
+
+    class Reader(ReadTool):
+        async def execute(self, path, **kwargs):
+            result = await super().execute(path, **kwargs)
+            if path == "shared.txt":
+                # A different task updates the file between workspace snapshots.
+                (tmp_path / path).write_text("unrelated revision")
+            return result
+
+    class Model:
+        replies = None
+
+        async def generate_stream(self, messages, **kwargs):
+            if self.replies is None:
+                self.replies = {}
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                    ToolCall(id=f"read-{i}", type="function", function=FunctionCall(
+                        name="read_file", arguments={"path": name},
+                    )) for i, name in enumerate(files)
+                ])
+            else:
+                self.replies = {m.tool_call_id: m.content for m in messages if m.role == "tool"}
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    tool, model = Reader(str(tmp_path)), Model()
+    tool.parallel_safe = parallel_safe
+    events = [event async for event in run_agent_loop(
+        llm=model, tools={tool.name: tool}, messages=[Message(role="user", content="Read both files")],
+        workspace_dir=str(tmp_path), max_steps=2,
+    )]
+    assert [(e.tool_call_id, e.filename) for e in events if isinstance(e, ArtifactEvent)] == [
+        ("read-1", "real.png"),
+    ]
+    visible = {e.tool_call_id: e.content for e in events if isinstance(e, ToolCallResult)}
+    for i, (name, text) in enumerate(files.items()):
+        assert visible[f"read-{i}"] == f"     1|{text}"
+        assert model.replies[f"read-{i}"].startswith(f"File: {name}\n     1|{text}\n")
+
+
+async def test_empty_file_stays_empty_during_sub_agent_prefetch(tmp_path):
+    from box_agent.tools.sub_agent_tool import _read_all_pages
+
+    (tmp_path / "empty.txt").touch()
+    result = await _read_all_pages(ReadTool(str(tmp_path)).invoke, "empty.txt")
+    assert result.success and result.content == ""
+
+
+async def test_read_source_label_stays_on_one_line(tmp_path):
+    result = ToolResult(success=True, content="     1|alpha", raw_output={"truncated": False})
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="read", tool_name="read_file", arguments={"path": "x\r\ny.txt"},
+        result=result, visible_content=result.content, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path / "results"),
+    ))
+    assert outcome.model_content == "File: x\\r\\ny.txt\n     1|alpha"
+    assert outcome.visible_content == result.content
+
+
+async def test_read_source_header_is_not_an_artifact_reference(tmp_path, monkeypatch):
+    # "[name.ext]" means an artifact. A bracketed header made every read scan the workspace.
+    from box_agent.tools.engine import artifact_results
+
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "a[out.png].txt").write_text("alpha\n")
+    content = (await ReadTool(str(tmp_path)).execute("logs/a[out.png].txt")).content
+    scans = []
+    real_scan_root = artifact_results._artifact_scan_root
+    monkeypatch.setattr(artifact_results, "_artifact_scan_root",
+                        lambda workspace: scans.append(workspace) or real_scan_root(workspace))
+    assert artifact_results._detect_artifacts("call", "read_file", content, str(tmp_path)) == []
+    assert scans == []
+    # A real reference still reaches the scan.
+    (tmp_path / "out.png").write_bytes(b"\x89PNG")
+    artifact_results._detect_artifacts("call", "write_file", "Saved [out.png]", str(tmp_path))
+    assert scans and set(scans) == {str(tmp_path)}

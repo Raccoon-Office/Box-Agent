@@ -222,6 +222,12 @@ def _tool_message_content_for_model(
     # requested region with another history preview.
     if tool_name == "read_file" and (result.raw_output or {}).get("truncated") is False:
         content = visible_content
+        # Label parallel reads only in model history. The host scans the raw
+        # result for artifact paths, and a source path is not evidence of output.
+        path = arguments.get("path")
+        if isinstance(path, str) and path:
+            label = path.replace("\r", "\\r").replace("\n", "\\n")
+            content = f"File: {label}\n{content}"
         newline = (result.raw_output or {}).get("eof_newline")
         if isinstance(newline, str) and newline in {"", "\n", "\r\n", "\r"}:
             return (
@@ -306,6 +312,7 @@ def _context_resource_history_decision(
 def _record_context_resource_history(
     *,
     tool_call_id: str,
+    arguments: dict[str, Any],
     decision: _ContextResourceHistoryDecision,
     result: ToolResult,
     visible_content: str,
@@ -335,7 +342,7 @@ def _record_context_resource_history(
     expected_content = visible_content
     if (result.raw_output or {}).get("truncated") is False:
         expected_content = _tool_message_content_for_model(
-            tool_name="read_file", arguments={}, result=result,
+            tool_name="read_file", arguments=arguments, result=result,
             visible_content=visible_content, visible_error=None,
         )
     if model_content != expected_content or visible_content != result.content:
