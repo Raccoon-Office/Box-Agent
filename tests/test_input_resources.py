@@ -21,11 +21,11 @@ def link(path: Path, **fields):
             "mimeType": "text/csv", **fields}
 
 
-def model_file_paths(messages):
+def model_file_context(messages):
     user = next(m.content for m in messages if m.role == "user")
     text = user if isinstance(user, str) else "".join(block["text"] for block in user if block["type"] == "text")
     facts, _ = json.JSONDecoder().raw_decode(text[text.index('{"files":'):])
-    return [item["path"] for item in facts["files"]]
+    return text, facts["files"]
 
 
 def test_all_files_keep_names_and_encoded_paths_without_duplicate_entries(tmp_path):
@@ -144,7 +144,9 @@ async def test_external_original_reaches_model_only_in_authorized_session(tmp_pa
             await host.prompt(session_id=denied.session_id, prompt=[link(source)], turnId="retry")
         assert not llm.requests
         await host.prompt(session_id=allowed.session_id, prompt=[link(source)], turnId="accepted")
-        assert model_file_paths(llm.requests[-1]) == [str(source.resolve())]
+        text, files = model_file_context(llm.requests[-1])
+        assert [item["path"] for item in files] == [str(source.resolve())]
+        assert "hardLinkCount" not in text
         assert source.read_text() == "source content"
         assert not (workspace / source.name).exists()
         await host.prompt(session_id=denied.session_id,
@@ -339,7 +341,11 @@ async def test_only_selected_hardlink_reaches_model_without_copy(tmp_path, mode)
         await host.prompt(sid, [link(selected, mimeType="application/pdf")], turnId="right",
                           attachment_file_grants=grants)
         assert len(llm.requests) == 1
-        assert model_file_paths(llm.requests[-1]) == grants
+        text, files = model_file_context(llm.requests[-1])
+        assert [item["path"] for item in files] == grants
+        assert files[0]["hardLinkCount"] == 2
+        assert "in-place" in text and "separate copy" in text
+        assert other.name not in text
         assert not (workspace / selected.name).exists()
         assert selected.samefile(other)
         state = host._sessions[sid]
@@ -350,6 +356,30 @@ async def test_only_selected_hardlink_reaches_model_without_copy(tmp_path, mode)
                           attachment_file_grants=[])
         assert len(llm.requests) == 2
         assert not state.grant_store.has_attachment_file_grant(selected)
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mixed_files_report_counts_only_for_shared_files_and_one_hint(tmp_path):
+    ordinary = tmp_path / "ordinary.txt"
+    ordinary.write_text("same content")
+    selected = tmp_path / "selected.txt"
+    selected.write_text("same content")
+    second = tmp_path / "second.txt"
+    second.hardlink_to(selected)
+    (tmp_path / "unselected.txt").hardlink_to(selected)
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        await host.prompt(sid, [link(ordinary), link(selected), link(second)], turnId="mixed",
+                          attachment_file_grants=[str(selected), str(second)])
+        text, files = model_file_context(llm.requests[-1])
+        assert "hardLinkCount" not in files[0]
+        assert [item["hardLinkCount"] for item in files[1:]] == [3, 3]
+        assert text.count("separate copy") == 1
+        assert "unselected.txt" not in text
     finally:
         await host.aclose()
 
