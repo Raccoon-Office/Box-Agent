@@ -108,6 +108,7 @@ def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_cred
     assert set(p.name for p in (runtime / "config").iterdir()) == build_runtime._RUNTIME_CONFIG_FILES
     assert copied["config/config-example.yaml"] == b"bundled config-example.yaml"
     assert copied["config/memory_block_default.md"] == b"bundled memory_block_default.md"
+    assert copied["config/cloud_handoff.md"] == b"bundled cloud_handoff.md"
     assert copied["config/memory_block_memsense.md"] == b"bundled memory_block_memsense.md"
     for name in build_runtime._RUNTIME_ASSET_FILES:
         assert copied[f"assets/{name}"] == (project / "box_agent/assets" / name).read_bytes()

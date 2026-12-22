@@ -74,7 +74,7 @@ BUILD_TOOLS_CACHE = Path.home() / ".cache" / "box-agent-build-tools"
 # Mutable per-user configuration is never part of a published runtime.
 _RUNTIME_CONFIG_FILES = frozenset({
     "config-example.yaml", "isolated-profile-example.yaml", "mcp-example.json",
-    "system_prompt.md", "analysis_prompt.md",
+    "system_prompt.md", "analysis_prompt.md", "cloud_handoff.md",
     "memory_block_default.md", "memory_block_memsense.md",
 })
 _RUNTIME_ASSET_FILES = (

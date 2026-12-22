@@ -2,9 +2,11 @@
 
 ## 触发与职责
 
-用户点击“切换到云端”后，客户端对当前本地会话发送一次普通 `session/prompt`，增加布尔值 `_meta.cloudHandoff: true`。等待当前请求结束后再发送；会话忙时沿用既有 busy 错误。其他值（包括字符串 `"true"` 和数字 `1`）不触发切云。
+用户点击“切换到云端”后，客户端在原会话空闲时发送一次普通 `session/prompt`，传入 `prompt: []` 和布尔值 `_meta.cloudHandoff: true`。显示文案只用于本地记录。会话忙时沿用既有 busy 错误。其他值（包括字符串 `"true"` 和数字 `1`）不触发切云。
 
-Box-Agent 在正常 user 消息写入 Session Log 前展开固定交接指令，基于当前会话生成独立任务说明和已知依赖文件列表。展开后的 user 指令及 assistant 回答沿原有路径持久化，可恢复并继续本地对话。切云生成轮不自动续跑已有 Goal。已有待审批计划保持原状，不阻止交接摘要生成，也不会因切云请求被批准；后续本地任务仍遵守原审批门禁。没有新 ACP 方法，也没有用于交接的工具调用。
+本地 Box-Agent 从 [cloud_handoff.md](../box_agent/config/cloud_handoff.md) 读取唯一的交接指令。模型根据实际进度生成云端首条消息和必要的依赖文件列表。已完成时要求云端简短确认、询问下一步，可给建议，不调用工具。部分完成时只继续明确的剩余工作。用户已停止、缺少必要信息或结果不明时先等待确认。云端按普通会话处理首条消息，这些约束由模型遵循。
+
+展开后的 user 指令及 assistant 回答沿原有路径持久化，可恢复并继续本地对话。切云生成轮不自动续跑已有 Goal，不批准已有待审批计划。后续本地任务仍遵守原审批门禁。
 
 切云生成轮通过现有 RunOptions 将模型工具调用额度设为 0；即使模型输出工具调用，执行入口也会拒绝，包括计划修改与普通业务工具。该限制只作用于本轮，不修改会话工具配置；后续本地任务沿用原额度及审批规则。
 
@@ -12,9 +14,9 @@ Box-Agent 在正常 user 消息写入 Session Log 前展开固定交接指令，
 
 `AgentRunOptions` 与共享 `run_agent_loop` 的 `completion_checks_enabled` 默认为 `True`，现有调用方无需修改。该选项由可信宿主按轮次设置，不是模型参数或新的客户端元数据；禁用时不改变 Session Log 格式，也不修改普通零工具额度轮次的校验规则。
 
-在当前有序输入链路中，固定指令作为第一个 text 块加入，后面保留客户端原有块及附件顺序；展开发生在 UserInput 校验、轮次指纹计算及历史编辑之前。Session Log 保存展开后的 input_facts，模型从这些事实派生输入；切云动作因此参与输入幂等判定。恢复沿用标准 session/load。
+固定指令作为第一个 text 块加入，兼容旧桌面按钮发来的请求文本，保留随后追加的定时任务产物清单和有序附件。展开在 UserInput 校验、轮次指纹计算和历史编辑之前完成。Session Log 保存展开后的 input_facts。恢复沿用标准 `session/load`。
 
-固定交接指令按本轮 `_meta.ui_language` 或 `_meta.uiLanguage` 选择：`zh` 使用中文，其他值（包括 `en`、`ja`）及未传时统一使用英文。沿用现有元数据大小写归一化。JSON 字段名保持英文；回答内容的语言仍遵循现有语言提示及用户明确要求。
+`_meta.uiLanguage` 为 `zh`、`zh-TW` 时使用中文模板，其他值及未传时使用英文。JSON 字段名保持英文，回答语言遵循现有语言提示及用户明确要求。
 
 ```json
 {
@@ -23,7 +25,7 @@ Box-Agent 在正常 user 消息写入 Session Log 前展开固定交接指令，
   "method": "session/prompt",
   "params": {
     "sessionId": "local-acp-session-id",
-    "prompt": [{"type": "text", "text": "切换到云端"}],
+    "prompt": [],
     "_meta": {"cloudHandoff": true}
   }
 }
@@ -35,7 +37,7 @@ Box-Agent 在正常 user 消息写入 Session Log 前展开固定交接指令，
 
 ```json
 {
-  "instruction": "目标：分析销量。已有结论：已确认字段含义。约束：保留原始数据。进度：完成清洗。后续：生成趋势图和报告。",
+  "instruction": "部分完成。请只用已清洗的数据生成趋势图和报告，不重复清洗。原任务为销量分析，数据字段已确认，保留原始文件。",
   "dependency_paths": ["E:\\work\\销量.xlsx"]
 }
 ```
@@ -91,12 +93,11 @@ Box-Agent 在正常 user 消息写入 Session Log 前展开固定交接指令，
 
 ## raccoon-lab 接入位置
 
-路径相对于 `raccoon-lab/apps/office-desktop/`，本次仅给出对接契约，未修改前端。
+路径相对于 `raccoon-lab/apps/office-desktop/`。
 
-1. 在切云按钮对应发送链路、IPC 请求类型中携带 `_meta.cloudHandoff: true`，保持当前本地 sessionId。`runtime/electron/main/agent/boxAgentManager.ts` 的 prompt 元数据合并及 `connection.prompt` 发送入口已能透传该字段；`stripReservedLocalAgentMeta` 不会删除它。
-2. 在同文件 `connection.prompt(...).then(...)` 中保留现有 cancelled、pause、failure 分支。成功分支当前只向 `kind: done` 事件透传 messageDisplay 等字段，需要增加 cloudHandoff 回执及相应类型，让消费端识别；不能把普通 done 视作切云成功。
-3. 消费端按本轮 promptId/sessionId 和最终消息归属取 JSON，严格解析并再次核对字段，再调用上传及远端任务入口。重复 done/重连不得重复创建任务；创建与上传的去重由现有业务链路负责。
-4. 取消和任何失败都留在本地；成功也保留本地会话。云端使用不同 session，不接续本地隐式上下文。
+1. `app/local-agent/conversation/run-turn.ts` 将界面记录与发送内容分开。`src/shared/conversation/agentSource.ts` 在没有附件时发送空块数组。
+2. `runtime/electron/main/client/agent/registerAgentBridge.ts` 校验转云资格后仅为转云放行空请求。普通消息仍需正文或附件。
+3. `app/local-agent/cloud-computer/controller.ts` 核对交接回执及上传结果，将 `instruction` 中的依赖路径替换为云端地址，附上文件引用发送给新会话。客户端不判断完成状态、不添加执行要求。失败保留本地会话，发送结果不明时不自动重发。
 
 ## 验证入口与边界
 
