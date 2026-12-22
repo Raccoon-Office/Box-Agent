@@ -9,6 +9,7 @@ from uuid import uuid4
 
 OUTPUT_PREVIEW_BYTES = 32 * 1024
 OUTPUT_REPLY_BYTES = 64 * 1024
+RAW_OUTPUT_NOTICE = "Structured output externalized. Full JSON saved to: "
 _CHUNK_CHARS = 8 * 1024
 _OMITTED = b"\n...[middle omitted from preview]...\n"
 

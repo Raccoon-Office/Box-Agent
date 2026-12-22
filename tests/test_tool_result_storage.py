@@ -165,6 +165,7 @@ def test_processed_model_context_is_not_persisted_or_reprocessed(
 
     assert immediate.content == processed.content
     assert aggregate.fresh_count == 0
+    assert aggregate.original_chars == aggregate.remaining_chars == len(processed.content)
     assert messages[0].content == "compact semantic context"
     assert not (tmp_path / "session-a" / "tool-results").exists()
 
@@ -336,6 +337,7 @@ def test_receipt_from_an_older_log_is_not_persisted_again(tmp_path: Path) -> Non
         reopened, tools={"bash": _Tool()}, session_id="s",
     )
     assert outcome.persisted_count == 0
+    assert outcome.original_chars == outcome.remaining_chars == len(receipt)
     assert reopened[0].content == receipt
 
 
@@ -506,6 +508,7 @@ def test_local_reply_preserves_pending_batch_and_submission_boundary(tmp_path, s
     outcome = storage.enforce_fresh_budget(messages, tools={"bash": _Tool()}, session_id="pending")
     if submitted:
         assert outcome.fresh_count == outcome.persisted_count == 0
+        assert outcome.original_chars == outcome.remaining_chars == 0
         assert messages[1:5] == results
     else:
         assert outcome.fresh_count == 4
@@ -516,3 +519,100 @@ def test_local_reply_preserves_pending_batch_and_submission_boundary(tmp_path, s
     # Equal wording alone never turns a real model response into a local reply.
     messages.append(Message(role="assistant", content="Local refusal"))
     assert storage.enforce_fresh_budget(messages, tools={}).fresh_count == 0
+
+
+def test_tiny_search_budget_preserves_all_signed_urls_and_reports_overage(tmp_path, caplog):
+    rows = [{"title": f"Result {i}", "url": f"https://example.org/{i}?sig=" + "x" * 700,
+             "reference_tag": f"ref_web_{i}", "snippet": "text " * 1000} for i in range(3)]
+    original = json.dumps({"results": rows})
+    messages = [_message(original, "search", "web_search")]
+    storage = ToolResultStorage(tmp_path, aggregate_budget=500)
+    with caplog.at_level("INFO", logger="box_agent.tool_result_storage"):
+        budget = storage.enforce_fresh_budget(messages, tools={})
+    data = json.loads(messages[0].content)
+    assert data["refs"] == [{k: v for k, v in row.items() if k != "snippet"} for row in rows]
+    assert Path(data["full_result_path"]).read_text() == original
+    assert 500 < budget.remaining_chars == len(messages[0].content) < len(original)
+    assert "exceeds budget" in caplog.text
+    assert not storage.enforce_fresh_budget(messages, tools={}).edits
+
+
+def test_failed_search_write_leaves_original_and_allows_other_tools_to_shrink(tmp_path, monkeypatch):
+    import box_agent.tool_result_storage as storage_module
+
+    save = storage_module._save_result_text
+
+    def fail_search(path, text, **kwargs):
+        if path.name == "search.txt":
+            raise OSError("search write failed")
+        return save(path, text, **kwargs)
+
+    monkeypatch.setattr(storage_module, "_save_result_text", fail_search)
+    storage = ToolResultStorage(tmp_path, aggregate_budget=6_000)
+    search = _message(json.dumps({"results": [{"url": "https://example.org", "snippet": "x" * 5_000}]}),
+                      "search", "web_search")
+    messages = [search, _message("y" * 4_000)]
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert budget.remaining_chars <= 6_000
+    assert messages[0] is search
+    assert set(budget.edits) == {1}
+    assert is_persisted_output(messages[1].content)
+
+
+@pytest.mark.parametrize("content", ["not JSON", '{"results":[]}', '{"results":[{"title":"no url"}]}'])
+def test_unstructured_search_uses_normal_budget_receipt(tmp_path, content):
+    messages = [_message(content + " " * 4_000, name="web_search")]
+    storage = ToolResultStorage(tmp_path, aggregate_budget=500)
+    storage.enforce_fresh_budget(messages, tools={})
+    assert is_persisted_output(messages[0].content)
+
+
+def test_last_search_write_failure_redistributes_budget_to_saved_search(tmp_path, monkeypatch):
+    import box_agent.tool_result_storage as storage_module
+
+    save = storage_module._save_result_text
+
+    def fail_last(path, text, **kwargs):
+        if path.name == "last.txt":
+            raise OSError("write failed")
+        return save(path, text, **kwargs)
+
+    monkeypatch.setattr(storage_module, "_save_result_text", fail_last)
+    storage = ToolResultStorage(tmp_path, aggregate_budget=7_000)
+    content = json.dumps({"results": [{
+        "url": "https://example.org", "snippet": " ".join(f"Reported figure {n}." for n in range(250)),
+    }]})
+    messages = [_message(content, key, "web_search") for key in ("first", "last")]
+    outcome = storage.enforce_fresh_budget(messages, tools={})
+    assert messages[1].content == content
+    assert set(outcome.edits) == {0}
+    assert outcome.remaining_chars == sum(len(m.content) for m in messages) <= 7_000
+    assert Path(json.loads(messages[0].content)["full_result_path"]).read_text() == content
+
+
+def test_unbound_search_array_on_replay_does_not_invent_positional_citations(tmp_path):
+    content = json.dumps([{"Url": "https://example.org", "Snippet": "Background. " * 500}])
+    messages = [_message(content, "legacy", "web_search")]
+    ToolResultStorage(tmp_path, aggregate_budget=500).enforce_fresh_budget(messages, tools={})
+    preview = json.loads(messages[0].content)
+    assert preview["refs"][0]["url"] == "https://example.org"
+    assert "reference_tag" not in preview["refs"][0]
+    assert "Cite" not in preview["notice"]
+
+
+@pytest.mark.parametrize("foreign", [True, False])
+def test_unavailable_search_original_does_not_redirect_to_an_excerpt_or_another_session(tmp_path, foreign):
+    from box_agent.tools.web_search_runtime import _compact_web_search_model_content
+
+    path = tmp_path / ("other" if foreign else "s") / "tool-results" / "search-full.json"
+    if foreign:
+        path.parent.mkdir(parents=True)
+        path.write_text("unrelated")
+    data = {"results": [{"Url": "https://example.org", "Snippet": "text " * 800, "Content": "x" * 500}]}
+    excerpt = _compact_web_search_model_content(json.dumps(data), save_full=lambda _: path)
+    messages = [_message(excerpt, "search", "web_search"), _message("z" * 3_000)]
+    storage = ToolResultStorage(tmp_path, aggregate_budget=len(excerpt) + 500)
+    budget = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert set(budget.edits) == {1}
+    assert messages[0].content == excerpt
+    assert not (tmp_path / "s" / "tool-results" / "search.txt").exists()

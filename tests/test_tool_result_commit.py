@@ -216,3 +216,135 @@ def test_budget_event_records_file_used_by_the_preview(tmp_path):
         assert Path(edit["persistedPath"]).read_text() == original.content
         assert edit["persistedPath"] in messages[1].content
         assert log.history_messages()[1][1] == original
+
+
+def test_reopened_search_batch_counts_protected_json_without_inferring_exemption_reason(tmp_path):
+    from contextlib import closing
+    import json
+
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+
+    calls = [ToolCall(id=key, type="function", function=FunctionCall(
+        name="web_search", arguments={"query": "revenue"},
+    )) for key in ("protected", "ordinary")]
+    content = json.dumps({"results": [{
+        "title": "Source", "url": "https://example.org", "summary": "Revenue increased. " + "x" * 5_000,
+        "reference_tag": "ref_web_test",
+    }]}) + "\n\nStructured output externalized. Full JSON saved to: /tmp/example.json"
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    for call in calls:
+        messages.append(Message(role="tool", tool_call_id=call.id, name="web_search", content=content,
+                                tool_result_budget_exempt=True if call.id == "protected" else None))
+    with closing(SessionLog.create(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        log.append("turn/start", {"turn": 1})
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        restored = log.replay().messages
+        storage = ToolResultStorage(tmp_path, aggregate_budget=6_000)
+        budget = storage.enforce_fresh_budget(restored, tools={}, session_id="search")
+        assert budget.original_chars == len(content) * 2
+        assert budget.remaining_chars <= 6_000
+        assert set(budget.edits) == {2}
+        assert restored[1].content == content
+        assert json.loads(restored[2].content)["refs"][0]["passage"] == "Revenue increased."
+
+
+@pytest.mark.parametrize("original_available", [True, False])
+def test_pending_search_draft_reuses_original_on_reopen(tmp_path, original_available):
+    import json
+    from contextlib import closing
+    from pathlib import Path
+
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+
+    storage = ToolResultStorage(tmp_path, default_result_limit=2_000, aggregate_budget=850)
+    call = ToolCall(id="lookup", type="function", function=FunctionCall(name="web_search", arguments={"query": "sales"}))
+    messages = [Message(role="assistant", content="", tool_calls=[call])]
+    text = json.dumps({"results": [{
+        "url": "https://example.org", "Content": "Original page. " * 500,
+        "Snippet": " ".join(f"Sales reached {i} units." for i in range(160)),
+    }]})
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id=call.id, tool_name="web_search", arguments=call.function.arguments,
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="search",
+    ))
+    draft = messages[1].content
+    path = Path(json.loads(draft)["full_result_path"])
+    assert path.name == "lookup-full.json"
+    original = path.read_bytes()
+    if not original_available:
+        path.rename(path.with_suffix(".moved"))
+    with closing(SessionLog.create(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        log.append("turn/start", {"turn": 1})
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        restored = log.replay().messages
+        outcome = storage.enforce_fresh_budget(restored, tools={}, session_id="search")
+        assert outcome.original_chars > 850
+        if original_available:
+            assert outcome.remaining_chars <= 850
+            assert json.loads(restored[1].content)["full_result_path"] == str(path)
+            assert path.read_bytes() == original
+        else:
+            assert not outcome.edits and restored[1].content == draft
+            assert not path.exists()
+
+
+@pytest.mark.parametrize("limit", [220, 420])
+def test_dropped_summary_does_not_expose_denied_snippet_after_replay(tmp_path, monkeypatch, limit):
+    import json
+    from contextlib import closing
+    from pathlib import Path
+
+    from box_agent.kernel.tool_messages import ToolMessageCommitter
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+
+    monkeypatch.setattr("box_agent.tools.engine.results.batch_checks_enabled", lambda: limit == 220)
+    storage = ToolResultStorage(tmp_path)
+    calls = [ToolCall(id=f"s{i}", type="function", function=FunctionCall(
+        name="web_search", arguments={"query": "Orion sales"},
+    )) for i in range(8)]
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    claim = "Orion sold 1,100 units."
+    summary = ("The audit found no evidence that Orion sold 1,100 units in "
+               + "the region of " * 40 + "Europe. " + "Further notes. " * 200)
+    for call in calls:
+        text = json.dumps({"results": [
+            {"url": f"https://example.org/{call.id}/{i}", "Summary": summary, "Extra": "x" * 650,
+             "Snippet": claim if i % 2 else [{"Text": claim}, {"Text": "Separate fact: 23 stores."}]}
+            for i in range(10)
+        ]})
+        process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=call.id, tool_name="web_search", arguments=call.function.arguments,
+            result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+            result_storage=storage, session_id="search", step=14,
+        ))
+    with closing(SessionLog.create(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        result = ToolMessageCommitter(messages, log, turn=1).apply_fresh_budget(
+            storage, tools={}, session_id="search", step=15,
+        )
+        assert result.original_chars > 50_000 >= result.remaining_chars
+        assert result.edits
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        restored = log.replay().messages
+        assert restored == messages
+        assert len(restored) == 9
+        for message in restored[1:]:
+            assert "1,100" not in message.content
+            assert "23 stores" in message.content
+            payload = json.loads(message.content)
+            if "full_result_path" in payload:
+                assert len(payload["refs"]) == 10
+                assert "[same as summary]" not in message.content
+                saved = json.loads(Path(payload["full_result_path"]).read_text())
+                assert saved["results"][0]["Summary"] == summary
+                assert saved["results"][1]["Snippet"] == claim
+            else:
+                assert len(payload["results"]) == 10 and "ExcerptNotice" in payload

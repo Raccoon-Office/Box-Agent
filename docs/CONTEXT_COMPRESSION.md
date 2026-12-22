@@ -5,7 +5,7 @@ Box-Agent controls durable context growth at two boundaries:
 1. Tool results are persisted before they can dominate a later model request.
 2. Conversation history is compacted when the next request reaches the effective input limit or the provider rejects its length.
 
-The two mechanisms are deliberately separate. Tool-result storage is lossless at the storage layer: the complete result remains on disk while the model keeps a bounded head-and-tail working preview plus the recovery path. Context summarization is lossy, so it runs later and preserves a bounded working set.
+The two mechanisms are deliberately separate. Tool-result storage is lossless at the storage layer: the complete result remains on disk while the model keeps a preview and the recovery path. Context summarization is lossy, so it runs later and preserves a bounded working set.
 
 Images use a session-owned attachment store and request-only projections.
 Uploads, native image inspection and persisted CUA screenshots share a 30 MB
@@ -253,7 +253,7 @@ When an eligible result exceeds the limit:
 - a string is saved as `.txt`;
 - an array containing only text blocks is serialized as formatted JSON and saved as `.json`;
 - files live in the session's `tool-results/` directory, normally under `~/.box-agent/sessions/<session>/`;
-- a stable `<persisted-output>` head-and-tail preview replaces the model-facing content.
+- ordinary text uses a `<persisted-output>` head-and-tail preview. Recognized structured `web_search` results use the source preview described below.
 
 A successful result is preserved when it is below the limit, contains an image or any other non-text block, or cannot be persisted. Empty output is normalized to `(<Tool name> completed with no output)`; for Bash this is `(Bash completed with no output)`.
 
@@ -302,7 +302,7 @@ round or close a pending tool batch. Refused user inputs remain auditable;
 their sanitized runtime projections are not task anchors for compaction and
 do not replace the accepted request used by tool authorization or discovery.
 
-The Session Log retains `tool_result_budget_exempt` in message metadata and omits it from provider requests. A value of `true` protects an already processed result or final delivery notice. A value of `false` keeps a failed reply in the unsent batch budget, including previews of saved logs. Missing values retain the tool defaults. Older `<persisted-output>` and `Error: <persisted-output>` receipts without this field stay unchanged.
+The Session Log retains `tool_result_budget_exempt` in message metadata and omits it from provider requests. A value of `true` protects an already processed result or final delivery notice. A value of `false` allows the batch to shorten failed replies, saved log previews and new search previews before their first submission. Missing values retain the tool defaults. Older `<persisted-output>` and `Error: <persisted-output>` receipts without this field stay unchanged. Unsent text and receipts count toward the budget even when protected. Appending a saved `raw_output` path preserves the prior exemption. The `model_context` equality check still runs after citation binding.
 
 The default aggregate budget is `max(50,000, context_token_limit * 0.50)`
 characters. A parallel batch can exceed it even when each page fits individually.
@@ -311,6 +311,60 @@ contents and counts each preview's actual length, including its recovery path.
 For a failure with a saved log, it shortens only the preview and keeps the original path and exit diagnostic.
 It stops when the batch fits or it exhausts the candidates. Multimedia results
 and successful results whose write fails retain their current content.
+
+When either limit requires shortening an eligible structured `web_search`
+result, storage saves the full text first. The model preview includes
+`full_result_path`, a source count and `refs`. It reserves titles, complete
+URLs and citation tags for every source. When present, `refs[].images` keeps
+the full image URLs, including signatures, separately from the source page.
+These URLs count toward the budget and remain available for signature recovery.
+For previews created at the single-result limit, only the passages may shrink.
+The original paths and all source records stay intact.
+Searches share the required reduction
+in proportion to the text that can be removed, including path and JSON escaping
+costs in the calculation. Top-level arrays remain arrays in client tool results.
+Client events remain unchanged. Previews retain existing citation tags and never
+assign new ones by position.
+
+If the page body was already excerpted, the preview points directly to the full
+file for this session. If that file is unavailable, the existing excerpt stays
+in place. When delivery also exposed a separate raw JSON file to the model,
+the preview keeps its `raw_output_path` and counts both paths in the budget.
+
+The call ID connects each result to its query. A `Snippet` can supplement
+a `Summary` when it matches more distinct query terms than any sentence in
+the summary or adds a new sequence of digits. An excerpt can end naturally
+without terminal punctuation. Skip supplements with visible cuts such as
+ellipses or trailing commas. Also skip fragments already contained in the
+summary after normalizing case and whitespace. Long runs compare against the
+original summary before excerpting it so a claim cannot outlive a dropped
+qualifier. Keep independent passages separate across budget passes.
+If neither field supplies
+evidence, fall back to `Content`, `passage` or `description`.
+
+The preview ranks sentences by the number of distinct query terms matched.
+For equal counts, prefer a new figure over a summary without numbers, then
+prefer terminal punctuation and more matched characters. The earlier
+220- or 420-character passage limit in long runs also selects whole sentences.
+If a sentence does not fit, try another and retain the path to the original.
+The preview keeps initials and common abbreviations such as `approx.`, `Sept.`, `Pvt. Ltd.`, `Rs.`
+and `et al.` with the text that follows across spaces or a single line break,
+even with closing quotes. This keeps qualifiers with the claims they modify
+during ranking and trimming. A single line break also stays inside the sentence
+when it follows text without terminal punctuation or when a period precedes
+a line starting with a lowercase English letter. A blank line separates paragraphs.
+Closing quotes stay with the preceding sentence when the preview reorders it.
+A lowercase English continuation or a Chinese qualifier such as “的说法”
+stays with the quoted claim. The punctuation inside the quotes counts when
+ranking complete sentences.
+For ASCII `.`, `?` or `!`, excerpting and splitting require whitespace after the
+punctuation or its closing quotes to avoid cutting decimals and URLs.
+In any evidence field, a single line break between digits can split a number or separate two
+values. The preview preserves the separator and ranks and budgets both sides
+together. It skips the whole passage if it cannot fit.
+Sources take turns contributing whole sentences that fit. No model call is needed. Unrecognized results use the
+ordinary preview. Protected text, required source metadata or failed saves may
+leave the batch above budget. Later conversation summarization is unchanged.
 
 For a logged session, the Session Log is the source of durable model history.
 Each budget rewrite appends one derived `tool/result` before the request.
