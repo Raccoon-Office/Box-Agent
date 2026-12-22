@@ -15,6 +15,7 @@ from box_agent.schema import FunctionCall, Message, StreamEvent, TokenUsage, Too
 from box_agent.session_log import SessionLog
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.engine.contracts import ToolDefinitionView
+from box_agent.tools.file.read_tool import ReadTool
 
 
 class _ContextOverflow(Exception):
@@ -532,9 +533,53 @@ async def test_output_limit_keeps_one_complete_summary_without_retry(content, fi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["length", "max_tokens"])
+@pytest.mark.parametrize("recover", [True, False])
+async def test_incomplete_summary_retries_once_with_bounded_tool_previews(finish, recover):
+    partial = ("<summary>incomplete" if finish == "length" else "incomplete</summary>", finish)
+    handoff = "Goal and evidence. Verify results."
+    provider = _Summary([partial, (f"<summary>{handoff}</summary>", "stop") if recover else partial])
+    provider.max_output_tokens = 8_192
+    history = _history(rounds=4, size=10)
+    body = "start " + "evidence " * 750 + " end"
+    history[3].content = body
+    image = {"type": "image", "text": "metadata", "source": {"type": "url", "url": "https://example.org/image"}}
+    history[6].content = [{"type": "text", "text": body}, image, {"type": "text", "text": "last block"}]
+    history[-2].content = body
+    original = [m.model_copy(deep=True) for m in history]
+    tools = (ToolDefinitionView.from_tool(ReadTool()),)
+    result = await context_engine._maybe_summarize(
+        provider, history, 50_000, 0, False, force=True, summary_tools=tools,
+    )
+    assert result.summary_calls == len(provider.requests) == 2
+    assert result.summary_retries == 1 and not result.head_truncated
+    assert result.summary_path == ("independent" if recover else "deterministic")
+    assert result.mode == ("summary" if recover else "fallback")
+    first, retry = provider.requests
+    assert first[:-1] == original == history
+    assert provider.request_options[0]["tools"] == list(tools)
+    assert provider.request_options[1]["tools"] is None
+    assert retry[0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
+    assert retry[-2] is history[-1]
+    assert "at most 1000 tokens" in retry[-1].content
+    assert "cut off at 8192" in retry[-1].content
+    assert "incomplete" not in retry[-1].content
+    assert [m.tool_call_id for m in retry[:-1]] == [m.tool_call_id for m in history]
+    assert retry[9] is history[9]
+    for preview in [retry[3].content, retry[6].content[0]["text"]]:
+        assert len(preview) <= 2_000 and preview.startswith("start ")
+        assert "content omitted" in preview
+    assert retry[3].content.endswith(" end")
+    assert retry[6].content[1:] == [image, {"type": "text", "text": "last block"}]
+    assert sum(len(b["text"]) for b in retry[6].content if b["type"] == "text") == 2_000
+    assert all("incomplete" not in str(m.content) for m in result.messages)
+    if recover:
+        assert result.plan.head.summary_body == handoff
+        assert any(m.tool_call_id == "read-3" and m.content == body for m in result.messages)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
-    ("<summary>partial", "length"),
-    ("partial</summary>", "max_tokens"),
     ("<summary>  </summary>", "length"),
     ("<summary>first</summary><summary>second</summary>", "max_tokens"),
     ("<summary>first</summary><summary>partial", "length"),
@@ -550,14 +595,31 @@ async def test_bad_summary_output_retries_by_failure_type_then_uses_independent_
     assert first[-1].content == context_engine._summary_request(2_048)
     for retry in retries:
         assert retry[:-1] == first[:-1]
-        if outcome[0] in ("<summary>partial", "partial</summary>"):
-            assert "max_tokens limit of 2048" in retry[-1].content and "within 2048 tokens" in retry[-1].content
-        else:
-            assert retry[-1].content.endswith(context_engine._SUMMARY_FORMAT_RETRY)
+        assert retry[-1].content.endswith(context_engine._SUMMARY_FORMAT_RETRY)
     assert independent[-1].content.endswith(context_engine._SUMMARY_FORMAT_RETRY)
     assert all(options["max_output_tokens"] == 2_048 for options in provider.request_options)
     assert independent[0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
     assert not result.head_truncated
+
+
+@pytest.mark.asyncio
+async def test_truncated_retry_preserves_prior_input_cuts_and_uses_last_task():
+    provider = _Summary([
+        _ContextOverflow("prompt too long"),
+        ("<summary>partial", "length"),
+        ("<summary>Continue.</summary>", "stop"),
+    ])
+    history = _history(rounds=4, size=1_200)
+    for i, message in enumerate(history):
+        message.__dict__["_surface_seq"] = i
+    result = await context_engine._maybe_summarize(provider, history, 50_000, 0, False, force=True)
+    assert result.mode == "summary" and result.summary_path == "independent"
+    assert result.summary_calls == 3 and result.summary_retries == 2
+    assert result.head_truncated and result.summary_omitted == [(2, 3)]
+    assert provider.requests[-1][-2] is history[-1]
+    assert [msg.tool_call_id for msg in provider.requests[-1] if msg.role == "tool"] == [
+        "read-1", "read-2", "read-3",
+    ]
 
 
 def test_summary_instruction_distinguishes_user_turns_and_preserves_security_rules():
@@ -571,6 +633,15 @@ def test_summary_instruction_distinguishes_user_turns_and_preserves_security_rul
     assert "Quote the recent conversation verbatim" in instruction
     assert instruction.endswith("REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block. "
                                 "Tool calls will be rejected and you will fail the task.")
+
+
+def test_truncated_summary_prompt_preserves_restrictions_and_reduces_the_target():
+    prompt = context_engine._summary_request(512, truncated_at=512)
+    assert "at most 128 tokens" in prompt
+    assert "within 512 tokens" in prompt
+    assert "security-sensitive restrictions verbatim" in prompt
+    assert "Never infer user approval" in prompt and "delegation" in prompt
+    assert "Do not call tools" in prompt and "<summary>...</summary>" in prompt
 
 
 @pytest.mark.asyncio

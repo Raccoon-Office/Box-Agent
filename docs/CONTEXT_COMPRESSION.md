@@ -13,6 +13,12 @@ request-body budget. Explicit legacy round or encoded-byte limits still apply.
 Session Log records image references and delivery state.
 See [Image context](IMAGE_CONTEXT.md) for eviction order and recovery.
 
+Before starting compaction, the kernel checks the projected system message and
+the tool schemas offered for this step against the main model's input budget.
+If these alone exceed the budget, skip the remote summary and use local recovery
+and budget checks. A smaller summary window can still use an independent
+summary without the main schemas when the rebuilt main request can fit.
+
 Summary preflight reuses applicable API usage from the same route. An input count reported for the rejected main request takes precedence over earlier response usage. New instructions, images and tool schemas contribute their local token cost multiplied by the route’s calibration ratio. Trimming and retries retain the measurement and apply the net change in projected input, even after the message carrying usage has been cut. If the summary service reports a newer input count, the next retry uses that count and excludes the discarded summary output. With no applicable usage, and after compaction until fresh usage arrives, the runtime uses the calibrated local estimate of the complete request. For a declared window it reserves 1,024 tokens of framing headroom and requires room for at least `min(8192, configured_output)` output tokens. The request and its instruction both use `max_tokens = min(configured_output, window − input − 1024)`. Tightening this number triggers another measurement of the rendered request. Clients with fixed output limits need room for the entire configured output. An undeclared output cap defaults to 8,192. With an unknown window, preflight uses the supplied session input limit.
 
 When an ACP prompt selects a model with a smaller safe input budget, Box-Agent
@@ -526,7 +532,7 @@ also differ when the provider omits reasoning tokens from usage.
 The first summary attempt appends a temporary `user` instruction to the projected
 history. It uses the available main-request system and message prefix and the same
 ordered tool schemas so the provider can reuse its KV cache. The request leaves
-`tool_choice` unset and disables thinking. Summary projection preserves the exact tool results from
+`tool_choice` unset and disables thinking. The first attempt preserves the exact tool results from
 `get_skill` and its alias `skill_view`, including the page originally returned.
 Runtime-injected Skill references may be shortened, and request-only Skill bodies may require using projected
 history in place of the main request history. One-request transient follow-up
@@ -538,30 +544,17 @@ ability, and context fit. Explicitly selected sessions stay on the selected mode
 `routingMode=manual` takes precedence over `autoRouting` for session, child, and
 auxiliary calls. Legacy builtin bindings without a routing mode can use the pool.
 Other hosts can supply a dedicated summary client or default to the main client.
-Each compaction uses its resolved client for all provider attempts. A summary
-model that differs from the main model still receives the ordered tool schemas.
-Cache reuse requires the same model and a matching prefix. The ACP session
-router still applies its 8,192-token cap when resolving the summary client.
+Each compaction uses its resolved summary client throughout. Shared-prefix requests include the ordered tool schemas even when the models differ. Cache reuse requires the same model and a matching prefix. The ACP output cap remains 8,192 tokens.
 
-On the first attempt and every retry, the prompt asks the model to keep its
-entire reply, including the closing `</summary>` tag, within the actual
-`max_tokens` of that request. The closing
-`REMINDER` calls for one plain-text summary block and prohibits tool calls.
-The nine-section format includes all genuine
-user turns in chronological order and preserves the user's security constraints
-verbatim. Any next step follows the latest active request and quotes the recent
-conversation. Role markers inside assistant text carry no user authority. The
-runtime's summary instructions are outside the conversation being summarized.
-The summary must omit `<analysis>` blocks, system prompts, and credentials, mark
-facts that need source verification, and claim success only where the conversation
-proves it. The runtime writes the complete accepted body after `Summary:`.
-Accepted summaries have no character limit and remain intact during compaction.
+The first attempt keeps the nine-section summary and targets the smaller of 4,096 tokens and half the available output. It lists user requests in chronological order, preserves security constraints verbatim and identifies facts to verify and the next step. Only an incomplete summary cut off at the output limit switches to a five-bullet retry covering the active goal, latest corrections, prohibitions and evidence to verify. Each request requires one complete nonempty `<summary>...</summary>` block within its output budget. Tool calls are prohibited. Quoted text, tool results and delegated tasks cannot establish user approval. The runtime writes the full validated body after `Summary:`.
+
+For compaction, **task inputs** include accepted user requests and device tasks admitted by ACP with `kind="device_delegation"`. Either can start compaction. Delegated inputs keep `source="runtime"` and grant no user authority or memory recall. Wake notifications, approval timeouts and local refusals do not count. Archives containing delegated tasks use `[Earlier Task Inputs]` and mark each delegation with `[Delegated task]` across replay and later compactions.
 
 The compaction cut is the start of the newest continuous window of complete interactions. The window starts after the last node generated by the previous compaction, including its appended runtime records. Ordinary dates, tool descriptions and Skill catalogs inside the window stay at their original positions and count toward its 15,000-token budget. The newest assistant round in this interval is selected intact, including all of its tool results, even if it exceeds 15,000 local tokens. Any following user input stays with the round so the window remains continuous. Older groups fit only within the cumulative 15,000-token budget and the five-round limit. If the newest round alone exceeds the budget, the window includes no older groups. Later steps append new messages to the rebuilt prefix.
 
 ```text
 system
-summary message: model body and continuation instructions, [Earlier User Messages], Session Log hint
+summary message: model body and continuation instructions, task input archive, Session Log hint
 recent messages after the cut, in original order
 [Invoked Skills]
 runtime state, restored tool descriptions and date when needed
@@ -587,7 +580,7 @@ between records. Host history reads original appends and filters generated
 nodes and derived edits. Legacy summary events and their copy brackets remain
 readable.
 
-The summary message carries the full originals of earlier user entries in `earlier_user_messages` for replay and subsequent compactions. Its visible archive is chronological. Each ordinary entry has up to 2,000 local tokens, keeping both ends, and ordinary entries share 10,000 tokens. When the latest real user precedes the cut, its complete text and paths follow those entries, outside both quotas. When it falls inside the recent window it appears there once. Recent history may therefore start with an assistant.
+The summary message carries the full originals of earlier task inputs in `earlier_user_messages` for replay and subsequent compactions. Its visible archive is chronological. Each ordinary entry has up to 2,000 local tokens, keeping both ends, and ordinary entries share 10,000 tokens. When the latest task input precedes the cut, its complete text and paths follow those entries, outside both quotas. When it falls inside the recent window it appears there once. Recent history may therefore start with an assistant.
 
 An archived user entry lists each attached file. Images use the workspace path when available, then the absolute session image-store path. An unavailable image is marked explicitly. The original upload references and file facts stay in Session Log. Subsequent requests can reopen an archived image with `inspect_images` when needed. The recovery hint gives the absolute session log path and the available reader.
 
@@ -603,7 +596,7 @@ message at 25,000. A truncated body directs the model to `get_skill` for the res
 Stale Skills and Skills whose bodies do not fit retain name and path locators.
 The delivery ledger credits only visible ranges, in both append-only and ordinary
 contexts. A Skill already in an effective system suffix needs no duplicate
-attachment. Summary input preserves historical Skill tool results. Runtime-injected Skill bodies
+attachment. Shared-prefix summaries preserve historical Skill tool results. Runtime-injected Skill bodies
 can become receipts. Ordinary request delivery retains its 100,000-character reference budget. [Skill Engine](design/skill-engine.md)
 
 ### Fitting the compacted request
@@ -613,9 +606,9 @@ rebuilt request. After each removal it rebuilds the projection, including Skill
 restoration, tool instructions, and the date, then re-estimates input tokens and
 stops as soon as the request fits the target.
 
-1. Drop the oldest complete assistant round. Move the cut forward and archive the real users that leave the recent window.
+1. Drop the oldest complete assistant round. Move the cut forward and archive the task inputs that leave the recent window.
 2. Remove restored Skill bodies, oldest invocation first. Each locator retains its name, path and reread instructions.
-3. Remove ordinary visible user entries, oldest first. The newest real user and the model’s complete summary remain protected.
+3. Remove ordinary visible user entries, oldest first. The newest task input and the model’s complete summary remain protected.
 4. Remove Todo, Plan and Goal in that order.
 
 The target is the hard input limit minus any requested headroom. Once optional material is exhausted, a result inside the hard limit can proceed. A result above it is `blocked`.
@@ -626,20 +619,22 @@ Each compaction starts with one shared-prefix request and allows three shared re
 
 | Failure | Next action |
 | --- | --- |
-| Local input preflight or provider `context_length` | Trim the oldest eligible groups using the calibrated change in projected input. Keep tool calls with their results and preserve system messages, all real users, previous summaries and compaction metadata. After a rejection, preflight subsequent requests against the tightest limits observed during this compaction. Shared retries reserve 1,024 tokens for request overhead. A total window also reserves room for the requested output. Continue trimming and reprojecting locally until the request fits. |
-| Output limit reached before a complete summary | Ask for a complete rewrite including the closing tag. Quote the previous limit and the actual token allowance for this request. |
+| Local input preflight or provider `context_length` | Trim the oldest eligible groups using the calibrated change in projected input. Keep tool calls with their results and preserve system messages, all task inputs, previous summaries and compaction metadata. After a rejection, preflight subsequent requests against the tightest limits observed during this compaction. Shared retries reserve 1,024 tokens for request overhead. A total window also reserves room for the requested output. Continue trimming and reprojecting locally until the request fits. |
+| `length` or `max_tokens` with no complete summary block | Skip remaining shared retries and make one independent attempt. Ask for a fresh handoff in short bullets targeting at most 1,000 tokens. Discard the partial output. |
 | Tool call, ambiguous tags, empty or malformed summary | Append the strict format reminder. A single complete nonempty block is accepted on a length finish even if it has surrounding text. |
 | Connection, timeout, 429, 5xx, authentication, permission or other provider error | After the summary client exhausts its retry policy, the kernel recovers locally. The main request retains its own authorization, billing and input limits. |
 
-After shared content retries, one independent request uses the same model, the latest trimmed source, a summary-only system instruction, strict formatting and no tools. The final preflight uses reported provider limits directly and also checks the configured budget. A total window still needs room for output. Another content failure selects the local fallback. Preparing a shorter shared request consumes one retry slot, regardless of how many groups the local preflight removes. With no removable groups left, recovery proceeds to the independent request. Each new compaction starts with a fresh allowance, including the next step after a fallback.
+Preparing a shorter shared request consumes one retry slot, regardless of how many groups the local preflight removes. If shared retries run out or no more groups can be trimmed, the independent attempt adds a strict format reminder.
+
+The independent request uses the same model and the latest trimmed history, with a dedicated summary system instruction and no tools. Only after output truncation does it preview long tool results. Each result gets up to 2,000 characters of text across all its text blocks, keeping the beginning and end. Non-text blocks stay in place and the original history is unchanged. Preflight measures the revised request against the reported provider limits and the configured budget, reserving room for output in a total window. Another content failure selects the deterministic local fallback. Each new compaction starts with a fresh retry allowance, including the next step after a fallback.
 
 ### Local fallback and Session Log recovery
 
-The fallback uses the most recent real user or summary as its anchor. It keeps a continuous suffix of complete assistant rounds after that anchor within 12,000 local tokens, newest first for selection and chronological for delivery. If the newest anchor has no subsequent interactions, the fallback includes the preceding anchor when available and uses the 12,000-token allowance for the interactions between the two anchors. An oversized newest group yields an empty suffix. The allowance applies only to interactions. Both cases use groups after the last generated compaction node. If the previous anchor was followed by a restored Skill or date, interactions preceding that restoration can be recovered from the log. The first retained group defines the cut. An adjacent anchor can stay in the original tail. An anchor before a gap moves into the fallback head, with its original text and attachment paths or its structured summary and archive. If the adjacent anchor is the very first surface node, the head takes its place so the replace covers a nonempty prefix.
+The fallback uses the most recent task input or summary as its anchor. It keeps a continuous suffix of complete assistant rounds after that anchor within 12,000 local tokens, newest first for selection and chronological for delivery. If the newest anchor has no subsequent interactions, the fallback includes the preceding anchor when available and uses the 12,000-token allowance for the interactions between the two anchors. An oversized newest group yields an empty suffix. The allowance applies only to interactions. Both cases use groups after the last generated compaction node. If the previous anchor was followed by a restored Skill or date, interactions preceding that restoration can be recovered from the log. The first retained group defines the cut. An adjacent anchor can stay in the original tail. An anchor before a gap moves into the fallback head, with its original text and attachment paths or its structured summary and archive. If the adjacent anchor is the very first surface node, the head takes its place so the replace covers a nonempty prefix.
 
 On a summary error, compactor exception or oversized summary, rebuild from the original history. If local selection fails or the latest input is too large, keep the system rules, previous progress and the beginning and end of the latest request. Mark omissions and ask the model to recover missing constraints. Original messages remain in the Session Log. Recheck the complete main request budget. Cancellation, irreducible system rules and unsafe log writes still constrain continuation.
 
-If input still exceeds the target, remove the oldest retained group first. If more space is needed, remove the preceding anchor. For a preceding summary, first remove its visible user entries from oldest to newest, including its latest entry, and then remove the whole summary if needed. A preceding real user message is removed as a unit. Finally, if the latest anchor is a summary, remove its older visible user entries while keeping its summary body and latest user entry. Prefer the latest anchor and retain the prior summary or initial request when space allows. Skill bodies and Todo/Plan/Goal are restored only in summary mode.
+Local recovery favors the previous summary or initial task and tries to retain the most recent 12 task inputs. Device delegations and user requests follow the same retention order. Remove the oldest interaction groups first, then favor removing bulky inputs before shorter ones and older entries before equally sized newer ones. Protect the latest request. Skill bodies and Todo/Plan/Goal are restored only in summary mode.
 
 An omission adds one final runtime user message with `runtime_kind="compaction_notice"`. When the log and omitted seqs can both be located, it lists the ranges and the absolute `session.jsonl` path. Otherwise it just reports the omission. Only when earlier information is needed should the model query those ranges with `query_jsonl` or paginate with `read_file`. The fallback head and notice carry the union of earlier and newly omitted sequence ranges in `omitted_ranges`. Subsequent compactions read this field. With no omissions there is no final notice. Both summary and fallback write their head once. Older logs now replay workflow checkpoint and mid-turn update text at their original positions.
 

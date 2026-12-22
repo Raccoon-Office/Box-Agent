@@ -1332,6 +1332,7 @@ async def _run_agent_loop_impl(
                 main_request = (*main_request, transient_message)
         else:
             main_request = tuple(main_projection.messages)
+
         # Request-only tool follow-ups and embedded Skill references are priced
         # in the main request, but must not be forwarded to the summary.
         share_prefix = transient_message is None and not getattr(main_projection, "input_tokens", 0)
@@ -1357,7 +1358,16 @@ async def _run_agent_loop_impl(
             rejected_request_input=rejected_request_input,
         )
         try:
-            result = await compact_engine.compact_if_needed(inputs)
+            # Independent summaries can omit the system prompt and tool schemas.
+            # If those alone exceed the main budget, use the local recovery path.
+            if (not skip_check and main_request and main_request[0].role == "system"
+                    and _calibrated_context_estimate(
+                        [main_request[0]], estimate_tools, llm=llm, calibration=calibration,
+                    ) > token_limit):
+                estimated = request_input_tokens(effective_messages, estimate_tools, llm=llm, calibration=calibration)
+                result = CompactionOutcome(None, estimated, estimated, mode="blocked")
+            else:
+                result = await compact_engine.compact_if_needed(inputs)
         except asyncio.CancelledError:
             await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
             raise
@@ -1877,7 +1887,7 @@ async def _run_agent_loop_impl(
                     "skillReferenceTokens": 0,
                 }
                 msg = (
-                    "Context remains above the safe context budget after bounded compaction "
+                    "Context exceeds the safe context budget "
                     f"({result.estimated_after} estimated history tokens; history limit {compaction_limit}; "
                     f"total input limit {token_limit}; extra input {extra_tokens}; transient input {transient_tokens}; "
                     "Skill references not yet projected). "
