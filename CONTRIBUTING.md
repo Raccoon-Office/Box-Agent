@@ -186,18 +186,16 @@ gates used for non-trivial changes.
      - `test`: Test-related changes
      - `chore`: Build or auxiliary tools
 
-5. **Rebase onto the Latest `main`**
-   - Before opening or updating a Pull Request, rebase your branch onto the
-     latest `main` from the base repository. Do not merge `main` into your
-     feature branch.
+5. **Rebase onto the designated release branch**
+   - Before opening or updating a PR, rebase onto the latest commit of the release branch designated by the maintainer. Do not merge it into your feature branch. Ask if the target is unclear.
    - For a fork-based contribution, add the base repository as `upstream` once,
      then rebase:
      ```bash
      git remote add upstream https://github.com/Raccoon-Office/Box-Agent.git  # once
-     git fetch upstream main
-     git rebase upstream/main
+     git fetch upstream "${RELEASE_BRANCH:?Set RELEASE_BRANCH to the designated branch name}"
+     git rebase "upstream/$RELEASE_BRANCH"
      ```
-   - Direct collaborators may use `origin/main` instead. If the branch was
+   - Direct collaborators may use `origin/$RELEASE_BRANCH` instead. If the branch was
      already pushed, coordinate before rewriting a shared branch and update it
      with `git push --force-with-lease`; never use `--force`.
 
@@ -207,7 +205,7 @@ gates used for non-trivial changes.
    ```
 
 7. **Create a Pull Request**
-   - Create a Pull Request on GitHub.
+   - Select the designated release branch as the PR base on GitHub and name it in the description.
    - Clearly describe your changes.
    - Reference any related Issues if applicable.
 
@@ -226,7 +224,7 @@ Before submitting a PR, please ensure:
 - [ ] Runtime rebuild/install/probe status is stated when packaged runtime behavior is affected.
 - [ ] No unrelated changes, local config, logs, workspace files, or generated Understand Anything graph/cache files are included.
 - [ ] The commit message is clear and follows the conventional style used in this repository.
-- [ ] The branch was rebased onto the latest base `main` before this PR was opened or updated; `main` was not merged into the feature branch.
+- [ ] The PR targets the designated release branch, names it in the description, and has been rebased onto its latest commit without merging it into the feature branch.
 
 Before merging, full Preflight (`bash general_review/ci/preflight.sh`) must pass
 for the current PR Head SHA. It includes locked dependency installation,
@@ -249,7 +247,7 @@ proof expectations:
 - For shared behavior, reviewers should confirm the change is not implemented separately in CLI and ACP unless there is a clear entry-point-specific reason.
 - For skill changes, reviewers should check `box_agent/skills/_manifest.json` and any officev3 recommendation-card impact.
 - For packaged runtime changes, reviewers should check whether source tests are enough or a runtime rebuild/install/probe is required.
-- Once approved, the PR will be merged into the main branch.
+- Approved PRs go into the designated release branch. The maintainer merges that branch into `main` and creates the next release branch after publication.
 
 ## Code Style Guide
 

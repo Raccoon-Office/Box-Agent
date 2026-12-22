@@ -1,3 +1,5 @@
+Target release branch: <!-- Enter the designated branch name -->
+
 ## TPR
 
 ### Task
@@ -48,6 +50,6 @@ local commit.
 - [ ] Built-in skill changes regenerated `box_agent/skills/_manifest.json`.
 - [ ] Packaged runtime impact is stated, including whether rebuild/install/probe was done.
 - [ ] No local config, logs, workspace files, or generated `.understand-anything` graph/cache files are included.
-- [ ] This branch was rebased onto the latest base `main` before this PR was opened or updated; `main` was not merged into the feature branch.
+- [ ] The PR targets the designated release branch, names it in the description, and has been rebased onto its latest commit without merging it into the feature branch.
 - [ ] Design and target-branch consistency evidence is included above.
 - [ ] `teamwork/local-ci` passed for the current Head SHA, or the missing status is explained.

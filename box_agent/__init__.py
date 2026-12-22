@@ -20,7 +20,7 @@ from .hooks import BaseHook, HookManager, load_hooks
 from .llm import LLMClient
 from .schema import FunctionCall, LLMProvider, LLMResponse, Message, ToolCall
 
-__version__ = "1.0.9"
+__version__ = "1.0.10"
 
 
 def _frozen_runtime_version(default: str) -> str:

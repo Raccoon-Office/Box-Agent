@@ -167,17 +167,16 @@ PR 还必须说明受影响的架构层，并记录是否检查了 merge base �
      - `test`: 测试相关
      - `chore`: 构建或辅助工具
 
-5. **Rebase 到最新 `main`**
-   - 创建或更新 Pull Request 前，必须将当前分支 rebase 到基础仓库最新的
-     `main`；不要把 `main` merge 进功能分支。
+5. **基于指定版本分支更新代码**
+   - 创建或更新 PR 前，将功能分支 rebase 到维护者指定的版本分支最新提交。不要将版本分支合入功能分支。未指定分支时先确认。
    - 通过 Fork 贡献时，先将基础仓库添加为 `upstream`（只需执行一次），再进行
      rebase：
      ```bash
      git remote add upstream https://github.com/Raccoon-Office/Box-Agent.git  # 仅首次需要
-     git fetch upstream main
-     git rebase upstream/main
+     git fetch upstream "${RELEASE_BRANCH:?Set RELEASE_BRANCH to the designated branch name}"
+     git rebase "upstream/$RELEASE_BRANCH"
      ```
-   - 直接协作者可以改用 `origin/main`。如果分支已经推送，改写共享分支前需要先
+   - 直接协作者可以改用 `origin/$RELEASE_BRANCH`。如果分支已经推送，改写共享分支前需要先
      协调，并使用 `git push --force-with-lease` 更新；禁止使用 `--force`。
 
 6. **推送到你的 fork**
@@ -186,7 +185,7 @@ PR 还必须说明受影响的架构层，并记录是否检查了 merge base �
    ```
 
 7. **创建 Pull Request**
-   - 在 GitHub 上创建 Pull Request
+   - 在 GitHub 上选择指定版本分支作为 PR 目标，并在描述中写明分支名
    - 清楚描述你的更改
    - 引用相关的 Issue（如果有）
 
@@ -205,7 +204,7 @@ PR 还必须说明受影响的架构层，并记录是否检查了 merge base �
 - [ ] 影响 packaged runtime 行为时，说明了 runtime rebuild/install/probe 状态。
 - [ ] 没有包含不相关改动、本地配置、日志、workspace 文件或 Understand Anything 生成图谱/cache。
 - [ ] 提交消息清晰，并遵循本仓库现有 conventional 风格。
-- [ ] 创建或更新 PR 前，当前分支已 rebase 到基础仓库最新的 `main`，且没有把 `main` merge 进功能分支。
+- [ ] PR 的目标和描述均为指定版本分支，功能分支已 rebase 到其最新提交，且未将版本分支合入功能分支。
 
 合并前，当前 PR Head SHA 必须通过完整预检（`bash general_review/ci/preflight.sh`），
 包括按锁文件安装依赖、全仓编译、全量测试和包构建。该结果由 PR 执行器提供，作者
@@ -226,7 +225,7 @@ proof 要求：
 - 对共享行为，Reviewer 需要确认改动没有在 CLI 和 ACP 中各自实现一份，除非有明确的入口特异性原因。
 - 对 skill 改动，Reviewer 需要检查 `box_agent/skills/_manifest.json` 以及是否影响 officev3 推荐卡片。
 - 对 packaged runtime 改动，Reviewer 需要判断源码测试是否足够，还是必须 rebuild/install/probe runtime。
-- 审查通过后会合并到主分支。
+- 审查通过后合入指定版本分支。由维护者统一将版本分支合入 `main`，发版后再创建下一条版本分支。
 
 ## 代码规范
 
