@@ -12,12 +12,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from .output_capture import RAW_OUTPUT_NOTICE
 from .web_search_runtime import (
+    _CLOSING_QUOTES,
     _DUPLICATE_SNIPPET,
     _WEB_SEARCH_PAGE_BODY_KEYS,
     _WEB_SEARCH_SNIPPET_KEYS,
     _WEB_SEARCH_SUMMARY_KEYS,
     _candidate_search_items,
     _evidence_score,
+    _normalize_search_title,
     _normalize_web_search_refs,
     _search_excerpt_path,
     _search_item_snippet,
@@ -27,6 +29,7 @@ from .web_search_runtime import (
 
 _INVALID_URL_CHAR = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 _FALLBACK_KEYS = (*_WEB_SEARCH_PAGE_BODY_KEYS, "passage", "description", "Description")
+_INCOMPLETE_ENDINGS = ("…", "...", ",", "，", "、", ":", "：", ";", "；", "—", "-")
 
 
 def _encode(value: Any) -> str:
@@ -118,22 +121,35 @@ def _evidence_sentences(item: dict[str, Any], links: set[str], keys: tuple[str, 
 
 def _sentence_choices(ref: dict[str, Any], terms: tuple[str, ...]) -> Iterator[str]:
     """Supplement the summary without reintroducing an abbreviated claim."""
-    def score(sentence: str) -> tuple[int, bool, int]:
-        return _evidence_score(sentence, terms)
-
     sentences = ref["sentences"]
+    preferred: set[str] = set()
     if ref["supplement"]:
         # A generic summary must not hide a more relevant excerpt or a new
         # figure. Never fill spare space with a shorter version of its claim.
-        best = max(score(sentence)[0] for sentence in sentences)
-        figures = set(re.findall(r"\d+", "\n".join(sentences)))
+        best = max(_evidence_score(sentence, terms)[0] for sentence in sentences)
+        summary = _normalize_search_title(" ".join(sentences))
+        figures = set(re.findall(r"\d+", summary))
         extra = []
         for sentence in ref["supplement"]:
-            hits, complete, _ = score(sentence)
-            if complete and (hits > best or set(re.findall(r"\d+", sentence)) - figures):
+            # A provider can end a field without a period. Use punctuation
+            # for ranking, but reject visible cuts and prefixes of longer facts.
+            if sentence.rstrip(_CLOSING_QUOTES).endswith(_INCOMPLETE_ENDINGS):
+                continue
+            hits, _, _ = _evidence_score(sentence, terms)
+            new_figures = set(re.findall(r"\d+", sentence)) - figures
+            if (hits > best or new_figures) and _normalize_search_title(sentence) not in summary:
                 extra.append(sentence)
+                if new_figures and not figures:
+                    preferred.add(sentence)
         if extra:
             sentences = sentences + extra if figures else extra + sentences
+
+    def score(sentence: str) -> tuple[int, bool, bool, int]:
+        hits, terminal, length = _evidence_score(sentence, terms)
+        # At equal relevance a figure outranks generic prose, even if only
+        # the prose has terminal punctuation and there is room for one.
+        return hits, sentence in preferred, terminal, length
+
     yield from sorted(sentences, key=score, reverse=True) if terms else sentences
 
 

@@ -1361,7 +1361,8 @@ def test_parallel_search_matches_queries_by_call_id_and_keeps_whole_sentences(tm
 
 
 @pytest.mark.parametrize("summary", [None, "本文列出了公司信息和行业背景。"])
-def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp_path, summary):
+@pytest.mark.parametrize("ending", ["。", ""])
+def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp_path, summary, ending):
     storage = ToolResultStorage(tmp_path)
     storage.set_context_token_limit(128_000)
     counts = (8, 8, 10, 9, 10)
@@ -1377,7 +1378,7 @@ def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp
                 "Title": f"Report {i}-{j}",
                 "Url": f"https://example.org/{i}/{j}?id={j}&sig=" + "k" * 60,
                 **({"Summary": summary} if summary else {}),
-                "Snippet": [{"Text": "背景资料" * 450 + "。"}, {"Text": f"第{j}项销量为 23.7 万辆。"}],
+                "Snippet": [{"Text": "背景资料" * 450 + "。"}, {"Text": f"第{j}项销量为 23.7 万辆{ending}"}],
             }
             for j in range(count)
         ]}}
@@ -1410,7 +1411,7 @@ def test_mixed_raw_search_batch_retains_all_45_sources_and_complete_evidence(tmp
         for ref, original in zip(preview["refs"], sources[i], strict=True):
             for key in ("url", "reference_tag", "title"):
                 assert ref[key] == original[key]
-            assert "销量为 23.7 万辆。" in ref["passage"].splitlines()[0]
+            assert ref["passage"].splitlines()[0].endswith(f"销量为 23.7 万辆{ending}")
     assert not storage.enforce_fresh_budget(messages, tools={}, session_id="s").edits
 
 
@@ -1573,6 +1574,14 @@ def test_search_preview_keeps_soft_wrapped_negation_with_its_sentence(field, val
 @pytest.mark.parametrize("separator", [" ", "  ", "\n", "\r\n", " \r\n  "])
 @pytest.mark.parametrize(("field", "subject", "tail"), [
     ("Summary", "Acme Inc.", "reduced costs."),
+    ("Summary", "Orion Pvt.", "Ltd. inflated sales."),
+    ("Snippet", "Orion Pte.", "Ltd. inflated sales."),
+    ("Summary", "Orion Pty.", "Ltd. inflated sales."),
+    ("Snippet", "Orion Sdn.", "Bhd. inflated sales."),
+    ("Summary", "Orion Sdn. Bhd.", "inflated sales."),
+    ("Summary", "Orion Mfg.", "inflated sales."),
+    ("Content", "the order cost Rs.", "850 million."),
+    ("Snippet", "the price was Rs.", "1,250.50 per unit."),
     ("Snippet", "Acme Ltd.", "reduced costs."),
     ("Content", "the U.S.", "reduced costs."),
     ("Summary", "Dr.", "Smith reported a benefit."),
@@ -1611,6 +1620,9 @@ def test_search_preview_keeps_qualifier_after_abbreviation(field, subject, tail,
     ("The trial ended. ", "iPhone sales rose."),
     ("The trial ended. ", "Orion reduced costs."),
     ("The trial ended. ", "35% of Orion users cancelled."),
+    ("The report was issued. ", "850 million units were ordered."),
+    ("The audit cleared IBM. ", "Orion inflated sales."),
+    ("Orion Pvt. Ltd.\n\n", "The auditor opened an inquiry."),
     ("The pilot was final. ", "reported figures vary."),
 ])
 def test_search_preview_preserves_sentence_and_paragraph_breaks(previous, fact):
@@ -1791,10 +1803,59 @@ def test_search_preview_keeps_distinct_snippet_evidence(tmp_path, immediate, sum
 
 
 @pytest.mark.parametrize("immediate", [True, False])
-def test_search_preview_does_not_repeat_a_denied_snippet_claim(tmp_path, immediate):
-    claim = "35% of Orion users cancelled."
-    summary = "There is no evidence that approx. " + claim
-    row = {"Url": "https://example.org", "Summary": summary, "Snippet": claim}
+@pytest.mark.parametrize("fact", [
+    "星光公司年度销量为1100辆",
+    "Orion sold 1,100 units",
+    "Orion completed the trial",
+])
+def test_search_preview_accepts_unpunctuated_field_end(tmp_path, immediate, fact):
+    row = {"Url": "https://example.org", "Summary": "Company overview.", "Snippet": fact}
+    message, client = _deliver_snippet_preview(tmp_path, row, immediate)
+    ref, = json.loads(message.content)["refs"]
+    assert fact in ref["passage"].splitlines()
+    assert ref["reference_tag"] == client["reference_tag"]
+    assert len(message.content) <= 1000
+
+
+@pytest.mark.parametrize("ending", ["。", ""])
+def test_search_preview_prefers_new_figure_over_generic_summary_at_same_relevance(ending):
+    from box_agent.tools.web_search_preview import SearchPreview
+
+    fact = "星光公司年度销量为1100辆" + ending
+    row = {"Url": "https://example.org", "Summary": "星光公司简介。", "Snippet": fact}
+    preview = SearchPreview.parse(json.dumps({"results": [row]}), "星光公司")
+    assert preview is not None
+    path = Path("result.json")
+    limit = preview.minimum_chars(path) + len(',"passage":""') + len(fact)
+    for size, expected in [(limit, fact), (limit - 1, row["Summary"])]:
+        rendered = preview.render(path, size)
+        assert len(rendered) <= size
+        assert json.loads(rendered)["refs"][0]["passage"] == expected
+
+
+@pytest.mark.parametrize("tail", ["…", "...", "…[excerpt]", "…[+900 chars omitted]", "，", ",", ":", "—", "-"])
+def test_search_preview_skips_visibly_cut_off_supplements(tmp_path, tail):
+    row = {"Url": "https://example.org", "Summary": "Company overview.", "Snippet": "Orion sold 1100" + tail}
+    message, _ = _deliver_snippet_preview(tmp_path, row, True)
+    ref, = json.loads(message.content)["refs"]
+    assert ref["passage"] == row["Summary"]
+
+
+@pytest.mark.parametrize("snippet", ["Orion sold 11", "orion sold 11", "Orion  sold 11"])
+def test_search_preview_does_not_promote_a_partial_number_from_a_longer_summary(tmp_path, snippet):
+    row = {"Url": "https://example.org", "Summary": "Orion sold 1100 units in Europe only.",
+           "Snippet": snippet}
+    message, _ = _deliver_snippet_preview(tmp_path, row, True)
+    ref, = json.loads(message.content)["refs"]
+    assert ref["passage"] == row["Summary"]
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+@pytest.mark.parametrize("ending", ["", "."])
+def test_search_preview_does_not_repeat_a_denied_snippet_claim(tmp_path, immediate, ending):
+    claim = "35% of Orion users cancelled"
+    summary = "There is no evidence that approx. " + claim + "."
+    row = {"Url": "https://example.org", "Summary": summary, "Snippet": claim + ending}
     message, _ = _deliver_snippet_preview(tmp_path, row, immediate)
     ref, = json.loads(message.content)["refs"]
     assert ref["passage"] == summary

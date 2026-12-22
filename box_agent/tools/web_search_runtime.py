@@ -314,8 +314,14 @@ _DUPLICATE_SNIPPET = "[same as summary]"
 _CLOSING_QUOTES = "”’」』\"'"
 _SINGLE_LINE_BREAK = r"[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*"
 _ABBREVIATION = (
-    r"(?ai:\b(?:inc|corp|co|ltd|mr|mrs|ms|dr|prof|jr|sr|vs|etc|et[^\S\r\n]+al|[a-z]|approx|est|avg|no|fig|vol|ca"
+    # Match each part of a company suffix (e.g. Pvt. Ltd.) and keep currency
+    # abbreviations with the amount, even across a soft line break.
+    r"(?ai:\b(?:inc|corp|co|ltd|pvt|pte|pty|sdn|bhd|rs|mr|mrs|ms|dr|prof|jr|sr|vs|etc|et[^\S\r\n]+al|[a-z]"
+    r"|approx|est|avg|no|fig|vol|ca"
     r"|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\.)"
+    # Other short contractions like Mfg. or Bldg. have lowercase consonants
+    # after the initial. Avoid joining a sentence ending in an acronym like IBM.
+    r"|(?a:\b[A-Z][b-df-hj-np-tv-xz]{1,4}\.)"
 )
 # Keep closing quotes on the preceding sentence. A single line break can
 # separate a negation from its verb, so only a blank line ends a paragraph.
@@ -325,7 +331,7 @@ _SENTENCE_BOUNDARY = re.compile(
     rf"(?P<numeric_wrap>(?<=\d)[.,]?{_SINGLE_LINE_BREAK}(?=[.,]?\d))"
     # Keep known abbreviations and initials with their continuation on either
     # side of a soft wrap. Only apply the lowercase heuristic across a wrap.
-    rf"|(?P<abbreviation_wrap>{_ABBREVIATION}[{_CLOSING_QUOTES}]*"
+    rf"|(?P<abbreviation_wrap>(?:{_ABBREVIATION})[{_CLOSING_QUOTES}]*"
     rf"(?:[^\S\r\n]+|{_SINGLE_LINE_BREAK})(?=\S)"
     rf"|\.[{_CLOSING_QUOTES}]*{_SINGLE_LINE_BREAK}(?=[a-z]))"
     rf"|(?<=[。！？])[{_CLOSING_QUOTES}]*|(?<=[.!?])[{_CLOSING_QUOTES}]*\s+"

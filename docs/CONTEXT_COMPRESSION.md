@@ -329,20 +329,20 @@ file for this session. If that file is unavailable, the existing excerpt stays
 in place. When delivery also exposed a separate raw JSON file to the model,
 the preview keeps its `raw_output_path` and counts both paths in the budget.
 
-The call ID connects each result to its query. When both a `Summary` and
-a `Snippet` are available, a complete snippet sentence can supplement the
-summary if it matches more distinct query terms than any summary sentence
-or contains digits in a sequence absent from the summary. If the summary has
-no figures, consider those extra sentences first on ties. A shorter restatement
-of a qualified figure in the summary does not qualify on its own. If neither
-field supplies evidence, fall back to `Content`, `passage` or `description`.
+The call ID connects each result to its query. A `Snippet` can supplement
+a `Summary` when it matches more distinct query terms than any sentence in
+the summary or adds a new sequence of digits. An excerpt can end naturally
+without terminal punctuation. Skip supplements with visible cuts such as
+ellipses or trailing commas. Also skip fragments already contained in the
+summary after normalizing case and whitespace. If neither field supplies
+evidence, fall back to `Content`, `passage` or `description`.
 
 The preview ranks sentences by the number of distinct query terms matched.
-For equal counts it prefers terminal punctuation, then more matched characters.
-The earlier 220- or 420-character passage limit in long runs uses the same
-sentence boundaries and ranking. If a sentence does not fit, try another
-whole sentence and retain the path to the original.
-The preview keeps initials and common abbreviations such as `approx.`, `Sept.`, `Inc.`, `U.S.`
+For equal counts, prefer a new figure over a summary without numbers, then
+prefer terminal punctuation and more matched characters. The earlier
+220- or 420-character passage limit in long runs also selects whole sentences.
+If a sentence does not fit, try another and retain the path to the original.
+The preview keeps initials and common abbreviations such as `approx.`, `Sept.`, `Pvt. Ltd.`, `Rs.`
 and `et al.` with the text that follows across spaces or a single line break,
 even with closing quotes. This keeps qualifiers with the claims they modify
 during ranking and trimming. A single line break also stays inside the sentence
