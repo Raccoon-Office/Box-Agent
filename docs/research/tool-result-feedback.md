@@ -23,11 +23,11 @@
 
 基线版本用执行状态决定保留哪个字段。遇到 `success=False` 就返回 `Error: {visible_error}`，导致已取得的结果和专用模型正文丢失。部分工具为弥补这个问题，把输出再复制进错误字段。
 
-现在[共享处理层](../../box_agent/tools/file_result_adapter.py#L180)优先使用工具提供的完整正文。没有专用正文时，保留可见的结果和错误。失败缺少原因时使用 `Tool reported failure.`，保留已取得的内容。[下一轮模型请求测试](../../tests/test_tool_result_pipeline.py#L283)同时核对宿主事件和模型消息。[Hook 改写的文本](../../tests/test_hook_plugins.py#L577)优先，已替换的结果不会再附带[原始完整输出的文件引用](../../tests/test_tool_result_pipeline.py#L305)。
+现在[共享处理层](../../box_agent/tools/file_result_adapter.py#L180)优先使用工具提供的完整正文。没有专用正文时，保留可见的结果和错误。失败缺少原因时使用 `Tool reported failure.`，保留已取得的内容。[下一轮模型请求测试](../../tests/test_tool_result_pipeline.py#L283)同时核对宿主事件和模型消息。结构化 Hook [明确保留正文、仅补充诊断](../../tests/test_hook_plugins.py#L360)时，模型仍能收到产物暂存路径和提交所需的 `write_id`。[旧式 Hook 的脱敏处理](../../tests/test_hook_plugins.py#L606)继续生效，已替换的结果不会再附带[原始完整输出的文件引用](../../tests/test_tool_result_pipeline.py#L305)。
 
 **失败消息的长度限制**　工具提供的 `model_context` 可能包含整份错误日志。[单条 MCP 报错](../../tests/test_tool_result_pipeline.py#L162)超过上限时，模型收到首尾预览和全文路径。保存失败时只显示预览并说明原因。[同批多条报错](../../tests/test_tool_result_pipeline.py#L196)也受总长度限制。缩短和保存这类诊断时，只使用允许模型看到的正文，避免带回已过滤的宿主信息。
 
-[同批 8 条 Bash 失败日志](../../tests/test_tool_result_pipeline.py#L358)分别覆盖原本直接显示和已经保存全文的输出。批次超限时，已有全文文件的消息只缩短预览，保留原路径和退出原因。恢复中断会话后仍检查尚未发送的消息，已经发给模型的历史保持原样。结果存储接口和旧会话格式不变。
+[同批 8 条 Bash 失败日志](../../tests/test_tool_result_pipeline.py#L359)分别覆盖原本直接显示和已经保存全文的输出。批次超限时，已有全文文件的消息只缩短预览，保留原路径和退出原因。保存失败的预览也计入同批长度，提示全文不可用。恢复中断会话后仍检查尚未发送的消息，已经发给模型的历史保持原样。结果存储接口和旧会话格式不变。
 
 | 场景与复现入口 | 修复前模型收到 | 修复后模型收到 |
 | --- | --- | --- |

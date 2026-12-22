@@ -276,9 +276,14 @@ def _bounded_diagnostic(content: str, limit: int = PREVIEW_SIZE_CHARS) -> str:
     return preview + diagnostic
 
 
-def _unsaved_preview(content: str) -> str:
-    preview = _bounded_diagnostic(content)
-    return f"Full output unavailable (storage failed). Only a preview follows.\n{preview}"
+_UNSAVED_NOTICE = "Full output unavailable (storage failed). Only a preview follows.\n"
+
+
+def _unsaved_preview(content: str, target_size: int | None = None) -> str:
+    limit = PREVIEW_SIZE_CHARS
+    if target_size is not None:
+        limit = min(limit, target_size - len(_UNSAVED_NOTICE))
+    return _UNSAVED_NOTICE + _bounded_diagnostic(content.removeprefix(_UNSAVED_NOTICE), limit)
 
 
 def _shorten_receipt(content: str, reduction: int) -> tuple[str, str] | None:
@@ -584,9 +589,7 @@ class ToolResultStorage:
             )
             if persisted is None:
                 if require_budget and isinstance(model_content, str):
-                    return message.model_copy(update={
-                        "content": _unsaved_preview(model_content), "tool_result_budget_exempt": True,
-                    })
+                    return message.model_copy(update={"content": _unsaved_preview(model_content)})
                 return message.model_copy(update={"tool_result_budget_exempt": True})
             replacement = build_persisted_output(
                 persisted, preview_label="Tool-bounded output" if _content_text(model_content) is not None else None,
@@ -617,9 +620,7 @@ class ToolResultStorage:
         if persisted is None:
             if require_budget and isinstance(model_content, str) and len(model_content) > PREVIEW_SIZE_CHARS:
                 # Returning a huge error here can prevent the next model call.
-                return message.model_copy(update={
-                    "content": _unsaved_preview(model_content), "tool_result_budget_exempt": True,
-                })
+                return message.model_copy(update={"content": _unsaved_preview(model_content)})
             return message
         replacement = build_persisted_output(persisted)
         return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": not require_budget})
@@ -689,13 +690,17 @@ class ToolResultStorage:
     ) -> tuple[str, str | None] | None:
         if isinstance(message.content, str) and is_persisted_output(message.content):
             return _shorten_receipt(message.content, len(message.content) - target_replacement_size)
+        failure_text = message.content if message.tool_result_budget_exempt is False else None
+        if isinstance(failure_text, str) and failure_text.startswith(_UNSAVED_NOTICE):
+            # Never save a previous preview as if it were the complete output.
+            return _unsaved_preview(failure_text, target_replacement_size), None
         persisted = self._persist_content(
             message.content, message.tool_call_id or "tool-result", session_id=session_id,
             pinned_field=pinned_field,
         )
         if persisted is None:
-            if message.tool_result_budget_exempt is False and isinstance(message.content, str):
-                return _unsaved_preview(message.content), None
+            if isinstance(failure_text, str):
+                return _unsaved_preview(failure_text, target_replacement_size), None
             return None
         recovery = ""
         if message.name == "read_file":

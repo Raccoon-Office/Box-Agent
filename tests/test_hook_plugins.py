@@ -24,6 +24,7 @@ class Model:
     """首步调用工具，次步记录看到的历史并结束。"""
 
     model = "fixture"
+    tool_name = "echo"
 
     def __init__(self, arguments=None):
         self.arguments = arguments if arguments is not None else [{"text": "original"}]
@@ -35,7 +36,7 @@ class Model:
         self.history = list(messages)
         if self.requests == 1:
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                ToolCall(id=f"call-{index}", type="function", function=FunctionCall(name="echo", arguments=args))
+                ToolCall(id=f"call-{index}", type="function", function=FunctionCall(name=self.tool_name, arguments=args))
                 for index, args in enumerate(self.arguments)
             ])
         else:
@@ -356,6 +357,34 @@ async def test_explicit_replacement_overrides_model_context_even_when_visible_te
     assert [message.content for message in messages if message.role == "tool"] == ["original"]
 
 
+async def test_diagnostic_only_replacement_preserves_artifact_transaction_for_next_request(tmp_path):
+    from pathlib import Path
+
+    from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+
+    async def add_diagnostic(ctx):
+        return ResultTextDecision.replace(ctx.payload["content"], "Optional preview unavailable")
+
+    publisher = PublishArtifactTool(tmp_path)
+    model = Model([{"action": "begin", "path": "report.md"}])
+    model.tool_name = publisher.name
+    spec = HookSpec("diagnostic", ("tool.after_execution",), "result_text", add_diagnostic)
+    events = [event async for event in run_agent_loop(
+        llm=model, tools={publisher.name: publisher}, messages=[Message(role="user", content="Prepare report")],
+        plugins=(plugin([spec]),), workspace_dir=str(tmp_path), max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert result.success and result.error == "Optional preview unavailable"
+    reply, = [message.content for message in model.history if message.role == "tool"]
+    assert reply == f"{result.content}\n\nError: {result.error}"
+    staging = Path(result.raw_output["staging_path"])
+    assert str(staging) in reply and f"write_id={result.raw_output['write_id']}" in reply
+    staging.write_text("report", encoding="utf-8")
+    write_id = reply.split("write_id=", 1)[1].split(".", 1)[0]
+    assert (await publisher.execute(action="commit", write_id=write_id)).success
+    assert (tmp_path / "report.md").read_text(encoding="utf-8") == "report"
+
+
 @pytest.mark.parametrize("deduplicate", [False, True])
 async def test_identical_calls_run_hooks_unless_explicitly_merged(deduplicate):
     seen, finished = [], []
@@ -592,14 +621,19 @@ async def test_legacy_content_redaction_keeps_the_original_private_error_out_of_
     assert [m.content for m in model.history if m.role == "tool"] == ["已脱敏\n\nTool reported failure."]
 
 
-async def test_failure_replacement_keeps_both_fields_after_redaction():
+@pytest.mark.parametrize("content,error", [
+    ("已读取 2 条", "其余内容无权读取"),
+    ("original", "其余内容无权读取"),
+    ("已读取 2 条", "原始失败"),
+])
+async def test_failure_replacement_keeps_both_explicit_fields(content, error):
     async def redact(ctx):
-        return ResultTextDecision.replace("已读取 2 条", "其余内容无权读取")
+        return ResultTextDecision.replace(content, error)
 
     _, _, model = await run(Echo(success=False), [HookSpec(
         "redact", ("tool.after_execution",), "result_text", redact,
     )])
-    assert [m.content for m in model.history if m.role == "tool"] == ["已读取 2 条\n\nError: 其余内容无权读取"]
+    assert [m.content for m in model.history if m.role == "tool"] == [f"{content}\n\nError: {error}"]
 
 
 @pytest.mark.parametrize("managed", [False, True])

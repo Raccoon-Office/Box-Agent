@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 from ...context_resources import ContextResourceLedger
 from ...correction import CorrectionNotice
@@ -143,13 +143,14 @@ def process_tool_result(
     result = pipeline_input.result
     visible_content = pipeline_input.visible_content
     visible_error = pipeline_input.visible_error
-    # Legacy hooks can change just the error, leaving the original host
-    # payload intact. Never restore that payload through a model or file reply.
-    hook_text_modified = (
-        pipeline_input.hook_text_modified
-        or visible_content != result.content
-        or visible_error != result.error
-    )
+    # The structured hook bus records an explicit choice even when a handler
+    # deliberately keeps one of the two fields unchanged. Legacy hooks do not.
+    hook_text_source: Literal["explicit", "legacy"] | None = None
+    if pipeline_input.hook_text_modified:
+        hook_text_source = "explicit"
+    elif visible_content != result.content or visible_error != result.error:
+        hook_text_source = "legacy"
+    hook_text_modified = hook_text_source is not None
     correction_notice: CorrectionNotice | None = None
     new_count = 0
     duplicate_count = 0
@@ -187,7 +188,7 @@ def process_tool_result(
         visible_content=visible_content,
         visible_error=visible_error,
         resource_receipt=resource_decision.receipt,
-        hook_text_modified=hook_text_modified,
+        hook_text_source=hook_text_source,
     )
     if not hook_text_modified and result.success and pipeline_input.server_name == "playwright":
         model_content = _playwright_model_content(

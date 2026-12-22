@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from ..artifacts import artifact_scan_root as _artifact_scan_root
 from ..context_resources import ContextResourceLedger, ResourceDescriptor, build_resource_receipt
@@ -185,7 +185,7 @@ def _tool_message_content_for_model(
     visible_content: str,
     visible_error: str | None,
     resource_receipt: str | None = None,
-    hook_text_modified: bool = False,
+    hook_text_source: Literal["explicit", "legacy"] | None = None,
 ) -> str:
     """Return the content stored in conversation history for a tool result.
 
@@ -193,9 +193,13 @@ def _tool_message_content_for_model(
     delivery guard subsequently bounds both model and host output if needed.
     """
     content = visible_content
-    if hook_text_modified:
-        # A suppression receipt occupies both fields. A legacy hook may
-        # also replace only the error and leave a private host payload.
+    if hook_text_source == "explicit":
+        # Respect both fields of replace(). Suppression uses the same
+        # notice in both fields on failure and must appear only once.
+        if content == visible_error:
+            content = ""
+    elif hook_text_source == "legacy":
+        # A legacy hook can redact only the error and leave a private host payload.
         if content == visible_error or (content == result.content and visible_error != result.error):
             content = ""
         elif result.model_context is not None and content != result.content and visible_error == result.error:

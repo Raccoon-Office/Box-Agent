@@ -355,7 +355,8 @@ async def test_failed_bash_delivers_both_streams_and_one_exit_status_to_the_next
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell command")
 @pytest.mark.parametrize("chunks", [1_900, 5_000], ids=["initially-inline", "already-saved"])
-async def test_batch_of_failed_bash_previews_fits_next_request_and_reuses_full_logs(tmp_path, chunks):
+@pytest.mark.parametrize("storage_available", [True, False])
+async def test_batch_of_failed_bash_previews_fits_next_request_and_reuses_full_logs(tmp_path, chunks, storage_available):
     from box_agent.tools.bash_tool import BashTool
 
     class BatchLLM(_OneToolCallLLM):
@@ -376,11 +377,16 @@ async def test_batch_of_failed_bash_previews_fits_next_request_and_reuses_full_l
         (tmp_path / f"report-{i}").write_text(report, encoding="utf-8")
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
     llm = BatchLLM(tool.name)
-    storage = ToolResultStorage(tmp_path)
+    if storage_available:
+        storage = ToolResultStorage(tmp_path)
+    else:
+        root = tmp_path / "blocked"
+        root.write_text("not a directory")
+        storage = ToolResultStorage(root, aggregate_budget=7_500)
     events = [event async for event in run_agent_loop(
         llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Check the reports")],
         tool_result_storage=storage, max_steps=2, artifact_detection_enabled=False,
-        token_limit=64_000, workspace_dir=str(tmp_path),
+        token_limit=64_000 if storage_available else 12_000, workspace_dir=str(tmp_path),
     )]
     results = [event for event in events if isinstance(event, ToolCallResult)]
     assert len(results) == 8 and all(not result.success for result in results)
@@ -391,6 +397,9 @@ async def test_batch_of_failed_bash_previews_fits_next_request_and_reuses_full_l
     for i, reply in enumerate(llm.tool_replies):
         assert f"FIRST-{i}" in reply and f"LAST-{i}" in reply
         assert reply.count(f"bad-{i}") == reply.count("exit code 7") == 1
+        if not storage_available and "Full output unavailable" in reply:
+            assert reply.count("Full output unavailable") == 1 and "Full output saved to:" not in reply
+            continue
         if "Full output saved to: " not in reply:
             assert reports[i] in reply
             continue
@@ -400,7 +409,9 @@ async def test_batch_of_failed_bash_previews_fits_next_request_and_reuses_full_l
         status = "[exit_code]:\n7" if chunks == 5_000 else "\nError: Command failed with exit code 7"
         assert path.read_text(encoding="utf-8") == f"{reports[i]}\n[stderr]:\nbad-{i}\n{status}"
     assert paths == set(tmp_path.rglob("*.txt"))
-    if chunks == 5_000:
+    if not storage_available:
+        assert not paths and any("Full output unavailable" in reply for reply in llm.tool_replies)
+    elif chunks == 5_000:
         assert len(paths) == 8
     else:
         assert 0 < len(paths) < 8
