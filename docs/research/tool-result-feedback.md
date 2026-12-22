@@ -32,7 +32,7 @@
 | [read_video 未取得视觉分析](../../tests/test_video_tool.py#L294) | 仅 `Error: VIDEO_UNDERSTANDING_UNAVAILABLE` | [模型正文](../../box_agent/tools/video_tool.py#L284)包含总错误、视频元数据、采样记录、视觉原因和音频状态，区分禁用和无音轨 |
 | [get_skill 加载 hyperframes-video](../../tests/test_video_plugin_recovery.py#L70) | 仅安装要求或能力不可用的错误 | [组件提示](../../box_agent/tools/runtime_components.py#L23)说明由宿主提供安装，安装前可以继续写脚本、分镜。已跳过安装时不再申请 |
 | 缺少媒体或桌面组件 | 只有组件错误 | `read_video`、`ensure_cua_ready` 和 `cua_repl_js` 返回[组件错误和已有恢复指引](../../box_agent/tools/runtime_components.py#L43) |
-| [Bash 进程以非零状态退出](../../tests/test_tool_result_pipeline.py#L254) | 错误字段最多附带约 8,000 字符的输出，较长结果中间部分丢失 | 使用工具已经取得的标准输出和标准错误，退出码只报告一次。超过工具上限时保留完整输出的文件引用 |
+| [Bash 进程以非零状态退出](../../tests/test_tool_result_pipeline.py#L254) | 错误字段最多附带约 8,000 字符的输出，较长结果中间部分丢失 | 标准输出、标准错误和退出原因共用 8,000 字符的预览，退出码只报告一次。预览省略内容时另存完整输出，附上读取路径 |
 | [Jupyter 单元格报错](../../tests/test_python_environment.py#L189)和[表格校验未完成](../../tests/test_validate_table_tool.py#L164) | 依靠错误字段中的输出副本获取结果 | 默认正文保留部分输出与失败原因，错误字段无需再复制结果 |
 | [Python 准备未完成](../../tests/test_runtime_environment_tool.py#L271) | 错误包含宿主状态和原始日志 | 宿主保留状态 JSON，模型只收到选取的诊断信息、脱敏日志和恢复指引 |
 | [MCP 返回文本与结构化错误](../../tests/test_mcp.py#L767) | 独立的文本结果丢失 | 保留独立结果，纯错误只报告一次 |

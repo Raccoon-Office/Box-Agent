@@ -253,21 +253,37 @@ def test_replaced_failure_cannot_reintroduce_original_output_through_storage(tmp
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell command")
-async def test_failed_bash_delivers_both_streams_and_one_exit_status_to_the_next_request(tmp_path):
+@pytest.mark.parametrize("chunk", ["abc", "a" * 6000, "构建" * 8990, "x" * 30_000],
+                         ids=["short", "long", "cjk", "host-truncated"])
+async def test_failed_bash_delivers_both_streams_and_one_exit_status_to_the_next_request(tmp_path, chunk):
     from box_agent.tools.bash_tool import BashTool
 
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
-    output = "a" * 6000 + "MIDDLE" + "b" * 6000
+    output = f"FIRST\n{chunk}MIDDLE{chunk}\nLAST"
     (tmp_path / "report").write_text(output)
     llm = _OneToolCallLLM(tool.name, {"command": "cat report; printf 'bad row' >&2; exit 7"})
     events = [event async for event in run_agent_loop(
         llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Check the report")],
         tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, artifact_detection_enabled=False,
+        token_limit=24_000, workspace_dir=str(tmp_path),
     )]
     result = next(event for event in events if isinstance(event, ToolCallResult))
     assert not result.success and result.error == "Command failed with exit code 7"
-    assert output in result.content and "[exit_code]:\n7" in result.content
-    assert llm.tool_replies == [f"{output}\n[stderr]:\nbad row\n\nError: {result.error}"]
+    assert "[exit_code]:\n7" in result.content
+    assert events[-1].stop_reason == "end_turn"
+    reply, = llm.tool_replies
+    assert reply.count("bad row") == reply.count("exit code 7") == 1
+    assert "[exit_code]" not in reply
+    assert "FIRST" in reply and "LAST" in reply
+    assert len(reply) < 10_000
+    if len(output) < 8_000:
+        assert reply == f"{output}\n[stderr]:\nbad row\n\nError: {result.error}"
+        assert not list(tmp_path.rglob("*.txt"))
+    else:
+        path = Path(reply.split("Full output saved to: ", 1)[1].splitlines()[0])
+        assert path.read_text(encoding="utf-8") == f"{output}\n[stderr]:\nbad row\n[exit_code]:\n7"
+    if len(output) < 50_000:
+        assert output in result.content
 
 
 @pytest.mark.asyncio

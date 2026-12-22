@@ -71,6 +71,7 @@ log = logging.getLogger(__name__)
 # context limit. The marker itself is intentionally additional to this payload
 # budget. This mirrors Hermes terminal's 50K, 40%-head/60%-tail policy.
 MAX_BASH_OUTPUT_CHARS = 50_000
+_BASH_FAILURE_PREVIEW_CHARS = 8_000
 _BACKGROUND_READ_CHUNK_BYTES = 64 * 1024
 _BACKGROUND_MEMORY_BYTES = 256 * 1024
 _MAX_BACKGROUND_WAIT_SECONDS = 300
@@ -786,13 +787,13 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
             shell.bash_id, dropped,
         )
     model_context = None
-    if shell.output_error and len(complete_content) + len(shell.output_error) > 8_000:
+    if shell.output_error and len(complete_content) + len(shell.output_error) > _BASH_FAILURE_PREVIEW_CHARS:
         from ..tool_result_storage import generate_preview
 
         # The batch was consumed. Keep both ends in history and save the full
         # batch, leaving room for the diagnostic and the storage receipt.
         diagnostic, shortened = generate_preview(shell.output_error, max_chars=1_000)
-        preview, _ = generate_preview(complete_content, max_chars=8_000 - len(diagnostic))
+        preview, _ = generate_preview(complete_content, max_chars=_BASH_FAILURE_PREVIEW_CHARS - len(diagnostic))
         model_context = f"{preview}\n\nError: {diagnostic}"
         if shortened:
             complete_content += f"\n\nError: {shell.output_error}"
@@ -2225,14 +2226,22 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                                 await asyncio.to_thread(self._perm.record_attachment_write, target)
                     error_msg = None
                     model_context = None
+                    preview_omitted = False
                     if not is_success:
                         error_msg = f"Command failed with exit code {process.returncode}"
                         # Keep the native exit-code field in the host receipt.
                         # The model already gets the code in the diagnostic.
                         model_context = f"Error: {error_msg}"
                         if stdout_text or stderr_text:
+                            from ..tool_result_storage import generate_preview
+
+                            # Reserve the exit diagnostic before a long log can
+                            # force the whole result out of a small context.
                             streams = _format_bash_result_content(stdout_text, stderr_text)
-                            model_context = f"{streams}\n\n{model_context}"
+                            preview, preview_omitted = generate_preview(
+                                streams, max_chars=_BASH_FAILURE_PREVIEW_CHARS - len(model_context) - 2,
+                            )
+                            model_context = f"{preview}\n\n{model_context}"
 
                     return BashOutputResult(
                         success=is_success,
@@ -2242,7 +2251,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         stderr=stderr_text,
                         exit_code=process.returncode or 0,
                         raw_output=raw_output,
-                        persistence_content=complete_content if dropped else None,
+                        persistence_content=complete_content if dropped or preview_omitted else None,
                     )
 
                 finally:
