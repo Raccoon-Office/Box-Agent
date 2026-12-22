@@ -289,6 +289,22 @@ advertises `_meta.capabilities.executionResultPartialVersions: [1]`). For other
 hosts the same receipt goes out as `outcome: "blocked"` with `partial: true`, so
 an older host still reads its changes, checks and known limitations.
 
+The tool accepts `outcome` and `summary` plus only the fields relevant to the
+outcome. For `completed`, include changes, passed checks and criterion evaluations
+with observed evidence. For `partial`, include changes and known limitations.
+For `needs_input`, include questions. Omitted arrays are sent as empty arrays.
+A missing change kind defaults to `other`. If a check's name already describes
+the check, its summary can be omitted and the host receives that name as its
+summary. The v1 result format and existing full inputs remain valid.
+
+After two rejected `completed` submissions, the agent can try completion again
+when the user adds input or another tool succeeds. Direct and deferred calls
+share this limit. A valid `partial`, `blocked` or `needs_input` can still replace
+an earlier completion if a later check fails. The engine skips an identical
+resubmission of the last accepted receipt or an unchanged request that failed
+twice. A correction with new arguments can still report an incomplete outcome.
+Reopening completion does not clear any unresolved required checks.
+
 CLI `--task --json` combines both, and the self-report can only downgrade:
 
 | Situation | `runStatus` | `completed` | Exit code |

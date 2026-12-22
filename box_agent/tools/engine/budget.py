@@ -20,7 +20,7 @@ from ...loop_guards import (
     total_tool_call_budget_message,
 )
 from ..base import ToolInvocationRejected, ToolResult
-from ..execution_result_tool import ExecutionReview
+from ..execution_result_tool import ExecutionReview, ReportExecutionResultTool
 from .call_contracts import ToolCallRecord
 from .delivery_review import PublicationDrafts
 from .convergence import (
@@ -45,6 +45,7 @@ from .convergence import (
 )
 
 _REPEATED_FAILURE_LIMIT = 3
+_RECEIPT_ATTEMPTS = 2  # Initial submission and one correction.
 _MAX_TRACKED_FAILURES = 64
 
 
@@ -131,6 +132,8 @@ class ToolBudgetState:
     input_file_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
     generated_paths: set[str] = field(default_factory=set)
     _seen_user_message_ids: set[int] = field(default_factory=set)
+    _completion_failures: int = 0
+    _last_receipt: bytes | None = None
     _failed_operations: dict[bytes, tuple[bytes, int]] = field(default_factory=dict)
     blocked_domain_counts: dict[str, int] = field(default_factory=dict)
     blocked_domain_notified: set[str] = field(default_factory=set)
@@ -255,6 +258,7 @@ class ToolBudgetState:
             for msg in unseen
         ):
             self._failed_operations.clear()
+            self._reset_receipts()
             self._inspections.clear()
             self.last_previews = frozenset()
             self.preview_rounds = 0
@@ -283,34 +287,63 @@ class ToolBudgetState:
         finally:
             self.browser_on_local_url, self.last_local_browser_url = previous
 
-    def record_outcome(self, call: ToolCallRecord, result: ToolResult) -> None:
-        """Only actual outcomes count. Fresh progress lets the model retry after a repair."""
+    def _reset_receipts(self) -> None:
+        self._completion_failures = 0
+        self._last_receipt = None
+
+    def record_outcome(self, call: ToolCallRecord, result: ToolResult) -> ToolResult:
+        """Count consecutive completion attempts separately from exact retries."""
+        receipt = isinstance(call.target, ReportExecutionResultTool)
         if result.success:
             self._failed_operations.clear()
-            return
+            if receipt:
+                self._last_receipt = _operation_key(call)
+            else:
+                # Any successful operation can supply new evidence, including
+                # a delegated or remote check. Required checks still stand.
+                self._reset_receipts()
+            return result
         key = _operation_key(call)
         error = sha256((result.error or result.content).encode("utf-8", "surrogatepass")).digest()
         previous, count = self._failed_operations.pop(key, (None, 0))
         self._failed_operations[key] = (error, count + 1 if previous == error else 1)
         if len(self._failed_operations) > _MAX_TRACKED_FAILURES:
             self._failed_operations.pop(next(iter(self._failed_operations)))
+        if receipt and call.arguments.get("outcome") == "completed":
+            self._completion_failures += 1
+            guidance = self._receipt_error(call, key) or "At most one correction."
+            return result.model_copy(update={"error": f"{result.error} {guidance}"})
+        return result
+
+    def _receipt_error(self, call: ToolCallRecord, key: bytes) -> str | None:
+        if self._last_receipt == key:
+            return "Result already reported. Continue without resubmitting it."
+        if call.arguments.get("outcome") == "completed" and self._completion_failures >= _RECEIPT_ATTEMPTS:
+            return ("Stop retrying completed until you have new evidence. "
+                    "Report partial, blocked or needs_input as appropriate, or explain the limitation.")
+        return None
 
     def reject_repeated_failure(self, call: ToolCallRecord) -> ToolResult | None:
         """Check final arguments after hooks and release the skipped call's reservation."""
-        if not self._failed_operations:
+        receipt = isinstance(call.target, ReportExecutionResultTool)
+        if not self._failed_operations and not receipt:
             return None
-        failure = self._failed_operations.get(_operation_key(call))
-        if failure is None or failure[1] < _REPEATED_FAILURE_LIMIT:
-            return None
+        key = _operation_key(call)
+        reason = self._receipt_error(call, key) if receipt else None
+        failure = self._failed_operations.get(key)
+        limit = _RECEIPT_ATTEMPTS if receipt else _REPEATED_FAILURE_LIMIT
+        if reason is None:
+            if failure is None or failure[1] < limit:
+                return None
+            reason = (
+                f"This operation failed {failure[1]} times with the same arguments and error. "
+                "This retry was skipped. Use the previous error to adjust the arguments, "
+                "try another approach, or ask for missing information. Other operations remain available."
+            )
         self.tool_call_total -= 1
         if call.name in self.tool_call_counts:
             self.tool_call_counts[call.name] -= 1
-        return ToolInvocationRejected(
-            "REPEATED_TOOL_FAILURE",
-            f"This operation failed {failure[1]} times with the same arguments and error. "
-            "This retry was skipped. Use the previous error to adjust the arguments, "
-            "try another approach, or ask for missing information. Other operations remain available.",
-        ).to_result()
+        return ToolInvocationRejected("REPEATED_TOOL_FAILURE", reason).to_result()
 
     def reserve(
         self,

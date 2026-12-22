@@ -36,6 +36,7 @@ from ...session_log import SessionLogDurabilityError, run_session_io, run_sessio
 from ...session_trace import emit_session_trace
 from ..background_delegation import batch_checks_enabled, current_jobs, wait_instruction
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
+from ..execution_result_tool import ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..bash_tool import BashTool
@@ -532,8 +533,13 @@ class DefaultToolEngine:
             and not result._invocation_rejected
             and (result.raw_output or {}).get("code") not in {"INVALID_TOOL_SCHEMA", "INVALID_TOOL_ARGUMENTS"}
         )
-        if call.executed:
-            self._budget.record_outcome(call, result)
+        # Invalid receipt arguments never reach execute(), but still consume
+        # a correction. Keep the original execution result for hooks and logs.
+        if call.executed or (
+            call.invoked and isinstance(call.target, ReportExecutionResultTool)
+            and (result.raw_output or {}).get("code") == "INVALID_TOOL_ARGUMENTS"
+        ):
+            result = self._budget.record_outcome(call, result)
         if control.result_transform is not None:
             result = control.result_transform(call.name, result)
         with bind_tool_cancellation(context.is_cancelled):

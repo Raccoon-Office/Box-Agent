@@ -660,14 +660,9 @@ and the existing source previews. Do not run image search or generation to fill
 optional slots or decorate the deck. Explicit image requests and image modes
 retain their required assets and authorization rules.
 
-When `report_execution_result` is available, finish the required work and checks
-before sending one final report. For `outcome: "completed"`, include nonempty
-`changes`, passed `checks`, and nonempty `criteria_evaluations`; checks alone
-are insufficient. Reuse host-supplied criterion indices, or enumerate the user's
-actual requirements in zero-based order when no indexed criteria are supplied.
-Every evaluation needs its status, factual summary and observed evidence such as
-the real output/QA report path. Do not send empty criterion evaluations as a
-preliminary completion report, and never invent a successful check or evidence.
+For `report_execution_result`, cite the final deck and actual QA evidence in
+`criteria_evaluations`. Use the supplied criterion indices or number the user's
+requirements from zero. Do not submit a preliminary report.
 
 ### Table inputs and speaker notes
 
