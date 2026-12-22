@@ -1,4 +1,5 @@
 """Prepared file links reach the model; bad references never consume a turn."""
+import asyncio
 from copy import deepcopy
 import json
 import os
@@ -175,10 +176,148 @@ def test_external_reference_rechecks_permission_at_model_adoption(tmp_path):
     assert projection.blocked_reason is None
     assert projection.on_committed is not None
     grants.clear_prompt_grants()
-    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_UNAVAILABLE"):
-        projection.on_committed()
-    denied = context.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
-    assert denied.blocked_reason == "INPUT_RESOURCE_VERSION_UNAVAILABLE"
+    projection.on_committed()
+    assert "INPUT_RESOURCE_VERSION_UNAVAILABLE" in str(projection.messages)
+    retry = context.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+    assert retry.blocked_reason is None
+    assert "INPUT_RESOURCE_VERSION_UNAVAILABLE" in str(retry.messages)
+    assert not permission.check("filesystem.read", {"path": str(source)}).allowed
+    retry.on_committed()
+    retry.on_response()
+    settled = context.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+    assert "INPUT_RESOURCE_VERSION_UNAVAILABLE" not in str(settled.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplement", [False, True])
+async def test_missing_accepted_file_keeps_text_and_other_file_changes(tmp_path, supplement):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "missing.txt"
+    source.write_text("original")
+    source.with_name("alias.txt").hardlink_to(source)
+    other = tmp_path / "other.txt"
+    other.write_text("one")
+    grants = [str(source), str(other)]
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    class PausedLLM(CaptureLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if not self.requests:
+                entered.set()
+                await resume.wait()
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                yield event
+
+    llm = PausedLLM()
+    host = adapter(workspace, llm)
+    try:
+        sid = (await host.new_session(str(workspace), permissionMode="default")).session_id
+        text = [{"type": "text", "text": "continue without the missing file"}]
+        files = [link(source), link(other)]
+        first = [{"type": "text", "text": "start"}]
+        task = asyncio.create_task(host.prompt(sid, first if supplement else first + files,
+                                               turnId="first", attachment_file_grants=grants))
+        await asyncio.wait_for(entered.wait(), 10)
+        if supplement:
+            receipt = await host.ext_method("inject", {
+                "sessionId": sid, "injectionId": "extra", "prompt": text + files,
+                "_meta": {"attachment_file_grants": grants},
+            })
+            assert receipt["status"] == "pending"
+        else:
+            await host.cancel(sid, cancelReason="user", turnId="first")
+        source.unlink()
+        other.write_text("two")
+        resume.set()
+        await asyncio.wait_for(task, 10)
+        if not supplement:
+            await host.prompt(sid, text, turnId="retry", attachment_file_grants=[str(other)])
+        request_messages = llm.requests[-1]
+        assert "continue without the missing file" in str(request_messages)
+        notices = [m.content for m in request_messages if m.name == "file_change_notice"]
+        assert len(notices) == 1
+        assert "INPUT_RESOURCE_VERSION_UNAVAILABLE" in notices[0] and "missing.txt" in notices[0]
+        assert "INPUT_RESOURCE_VERSION_CHANGED" in notices[0] and "other.txt" in notices[0]
+        calls = len(llm.requests)
+        await host.prompt(sid, text, turnId="next", attachment_file_grants=[str(other)])
+        assert len(llm.requests) == calls + 1
+        assert not any(m.name == "file_change_notice" for m in llm.requests[-1])
+    finally:
+        resume.set()
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_second", [True, False])
+async def test_queued_image_loss_does_not_load_missing_files_or_shift_other_images(tmp_path, keep_second):
+    from box_agent.agent import Agent
+    from box_agent.api import UserInput
+    from box_agent.input_images import ImageAttachmentContext
+    from box_agent.input_preparation import prepare_user_input
+    from tests.test_image_context import image_block
+
+    agent = Agent(llm_client=CaptureLLM(), system_prompt="system", tools=[], workspace_dir=str(tmp_path))
+    files = [tmp_path / "first.png", tmp_path / "second.png"]
+    for source in files:
+        source.write_bytes(b"fixture")
+    inline = image_block()
+    value = UserInput((
+        {"type": "image", "mimeType": inline["media_type"], "data": inline["data"]},
+        *(link(path, mimeType="image/png") for path in files),
+    ))
+    record, images = prepare_user_input(value, tmp_path)
+    files[0].unlink()
+    if not keep_second:
+        files[1].unlink()
+    requested = []
+
+    async def prepare(paths, text):
+        requested.extend(paths)
+        return ImageAttachmentContext("prepared", [inline])
+
+    agent._input_image_preparer = prepare
+    result, _ = await agent._prepare_input_attachments(record, images)
+    assert requested == ([str(files[1])] if keep_second else [])
+    assert record["resourceImages"] == ({files[1].as_uri(): 1} if keep_second else {})
+    assert len(result) == (2 if keep_second else 1)
+    assert len(record["context"]["files"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["sync", "async", "service"])
+async def test_direct_inputs_use_session_attachment_grants(tmp_path, entry):
+    from box_agent.agent import Agent
+    from box_agent.agent_service import AgentService
+    from box_agent.agent_session import AgentSession
+    from box_agent.api import RunRequest
+    from box_agent.api.input import UserInput
+
+    target = tmp_path / "selected.txt"
+    target.write_text("before")
+    alias = tmp_path / "alias.txt"
+    alias.hardlink_to(target)
+    grants = GrantStore()
+    grants.replace_attachment_files([str(target)])
+    llm = CaptureLLM()
+    agent = Agent(llm_client=llm, system_prompt="system", tools=[], workspace_dir=str(tmp_path))
+    session = AgentSession(agent, grant_store=grants)
+    try:
+        value = UserInput((link(target),), input_id="selected")
+        if entry == "service":
+            handle = await AgentService().start(RunRequest("run", "session", user_input=value), session=session)
+            await handle.result()
+            assert llm.requests and "INPUT_RESOURCE_VERSION_UNAVAILABLE" not in str(llm.requests)
+        elif entry == "async":
+            await agent.aadd_user_message(value)
+        else:
+            agent.add_user_message(value)
+        record = next(m.input_facts for m in agent.messages if m.input_facts)
+        assert record["context"]["files"][0]["path"] == str(target)
+        with pytest.raises(ValueError, match="not_a_regular_owned_file"):
+            agent.add_user_message(UserInput((link(alias),), input_id="unselected"))
+    finally:
+        await session.aclose()
 
 
 @pytest.mark.parametrize("mode", ["default", "unrestricted_filesystem", "full_access"])
