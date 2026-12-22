@@ -620,7 +620,7 @@ async def test_next_prompt_and_same_directory_peer_do_not_wait_for_cancelled_pro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["idle", "permission", "stream_wait"])
+@pytest.mark.parametrize("mode", ["idle", "background", "permission", "stream_wait"])
 @pytest.mark.parametrize("shutdown", ["eof", "sigterm", "eof_and_sigterm"])
 async def test_desktop_fixture_closes_resources_when_host_disconnects(mode, shutdown):
     if shutdown != "eof" and os.name == "nt":
@@ -642,6 +642,8 @@ async def test_desktop_fixture_closes_resources_when_host_disconnects(mode, shut
             if mode == "idle":
                 response = await probe.session_prompt(session, "fixture:normal")
                 assert response["stopReason"] == "end_turn"
+            elif mode == "background":
+                await probe.ext_request("fixture_start_jobs", {"sessionId": session})
             else:
                 await _send(process, probe._protocol, {
                     "jsonrpc": "2.0", "id": 900, "method": "session/prompt",
@@ -666,8 +668,12 @@ async def test_desktop_fixture_closes_resources_when_host_disconnects(mode, shut
             if shutdown in {"sigterm", "eof_and_sigterm"}:
                 process.send_signal(signal.SIGTERM)
             # Assert natural completion before probe.stop() can send TERM/KILL.
-            assert await asyncio.wait_for(process.wait(), 5) == 0
+            assert await asyncio.wait_for(process.wait(), 5) == 0, probe.stderr_text
             records = [json.loads(line) for line in (root / "lifecycle.jsonl").read_text().splitlines()]
+            if mode == "background":
+                assert sorted((r["label"], r["cause"]) for r in records if r["event"] == "job_cancelled") == [
+                    ("default", "shutdown"), ("session", "shutdown"),
+                ]
             assert [r for r in records if r["event"] == "adapter_closed"] == [{
                 "event": "adapter_closed", "remaining_sessions": 0,
                 "closed_sessions": True, "active_runs": 0,
