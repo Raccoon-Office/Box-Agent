@@ -100,6 +100,8 @@ def normalize_file_inputs(
             continue
         seen.add(path)
         item = {"name": name, "path": str(path), "uri": path.as_uri(), "size": info.st_size}
+        if info.st_nlink > 1:
+            item["hardLinkCount"] = info.st_nlink
         item["version"] = {"algorithm": "sha256", "digest": digest.hexdigest()}
         if changed:
             item["version"]["changedDuringRead"] = True
