@@ -176,8 +176,9 @@ page tuple (`offset`, `limit`, `revision`) takes precedence over a deferral reas
 The read still checks access, page bounds and revision. An empty revision is
 treated as absent only at offset zero. A deferral alone still needs a checkpoint.
 
-After two consecutive steps containing only skipped Skill retries or repeats
-of the same pages, the next model request offers other tools and omits
+A step makes no progress if it only skips Skill retries, repeats the same
+pages, or repeats invalid arguments or rejected deferrals for the same Skill.
+After two consecutive such steps, the next model request offers other tools and omits
 `get_skill` if alternatives exist. The session tool set stays intact. A new
 user instruction clears the streak. Different pages and independent work
 also reset it.

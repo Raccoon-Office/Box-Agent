@@ -89,6 +89,8 @@ class GetSkillTool(Tool):
         return schema
 
     def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            return arguments  # Leave malformed inputs to the schema validator.
         # Some providers populate the whole schema. A fully specified page
         # requests a real read, never permission to skip a missing method.
         page = {"offset", "limit", "revision"} <= arguments.keys()

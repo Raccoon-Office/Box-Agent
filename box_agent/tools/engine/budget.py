@@ -134,7 +134,7 @@ class ToolBudgetState:
     generated_paths: set[str] = field(default_factory=set)
     _seen_user_message_ids: set[int] = field(default_factory=set)
     _stalled_skill_steps: int = 0
-    _last_skill_pages: tuple = ()
+    _last_skill_step: tuple = ()
     _completion_failures: int = 0
     _last_receipt: bytes | None = None
     _failed_operations: dict[bytes, tuple[bytes, int]] = field(default_factory=dict)
@@ -262,7 +262,7 @@ class ToolBudgetState:
         ):
             self._failed_operations.clear()
             self._stalled_skill_steps = 0
-            self._last_skill_pages = ()
+            self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
             self.last_previews = frozenset()
@@ -293,27 +293,36 @@ class ToolBudgetState:
             self.browser_on_local_url, self.last_local_browser_url = previous
 
     def observe_skill_step(self, calls: list[ToolCallRecord]) -> None:
-        """Count only entire steps spent on skipped retries or unchanged pages."""
-        pages = []
+        """Count steps spent only on skipped retries or unchanged Skill results."""
+        observations = []
         for call in calls:
             if not isinstance(call.target, GetSkillTool) or call.execution_result is None:
                 break
-            raw = call.execution_result.raw_output or {}
+            result = call.execution_result
+            raw = result.raw_output or {}
             if raw.get("code") == "REPEATED_TOOL_FAILURE":
                 continue
-            page = raw.get("skill_reference")
-            if (not call.execution_result.success or not isinstance(page, dict)
-                    or not {"name", "revision", "offset", "end_offset"} <= page.keys()):
+            if not result.success:
+                # Invalid arguments never execute. Changing just the text of a
+                # rejected deferral also evades the ordinary exact-retry check.
+                invalid = raw.get("code") == "INVALID_TOOL_ARGUMENTS"
+                if call.invoked and (invalid or "not_needed_reason" in call.arguments):
+                    name = call.arguments.get("skill_name")
+                    observations.append(("invalid", name if isinstance(name, str) else None))
+                    continue
                 break
-            pages.append((page["name"], page["revision"], page["offset"], page["end_offset"]))
+            page = raw.get("skill_reference")
+            if not isinstance(page, dict) or not {"name", "revision", "offset", "end_offset"} <= page.keys():
+                break
+            observations.append((page["name"], page["revision"], page["offset"], page["end_offset"]))
         else:
-            current = tuple(pages)
-            unchanged = not current or current == self._last_skill_pages
+            current = tuple(observations)
+            unchanged = not current or current == self._last_skill_step
             self._stalled_skill_steps = self._stalled_skill_steps + 1 if calls and unchanged else 0
-            self._last_skill_pages = current
+            self._last_skill_step = current
             return
         self._stalled_skill_steps = 0
-        self._last_skill_pages = ()
+        self._last_skill_step = ()
 
     def take_skill_pause(self, messages: Iterable[Any], workspace_dir: str | None) -> bool:
         if self._stalled_skill_steps < 2:

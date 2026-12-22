@@ -494,6 +494,8 @@ async def test_skill_read_fallback_respects_scope_and_version(tmp_path):
     denied = await GetSkillTool(runtime.loader, allowed_skill_names=frozenset({'slides'})).invoke(args)
     assert not denied.success and 'scope' in denied.error
     reader = GetSkillTool(runtime.loader)
+    malformed = await reader.invoke(json.loads('[]'))
+    assert not malformed.success and malformed.raw_output['code'] == 'INVALID_TOOL_ARGUMENTS'
     stale = await reader.invoke(dict(args, revision='old'))
     assert not stale.success and 'changed' in stale.error
     assert (await reader.invoke(dict(skill_name='analysis', revision=''))).success
@@ -501,8 +503,13 @@ async def test_skill_read_fallback_respects_scope_and_version(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('name, limit, attempts', [('missing', 200, 5), ('analysis', 1, 3)])
-async def test_skill_retry_loop_yields_to_other_work_then_restores_reading(tmp_path, name, limit, attempts):
+@pytest.mark.parametrize('args, attempts, outcome', [
+    (dict(skill_name='missing', offset=0, limit=200, revision=''), 5, 'skipped'),
+    (dict(skill_name='analysis', offset=0, limit=1, revision=''), 3, 'page'),
+    (dict(skill_name='analysis', offset=0, limit=0, revision=''), 3, 'invalid'),
+    (dict(skill_name='analysis', offset=0), 3, 'conflict'),
+])
+async def test_skill_retry_loop_yields_to_other_work_then_restores_reading(tmp_path, args, attempts, outcome):
     from box_agent.agent import Agent
     from box_agent.events import DoneEvent, StopReason, ToolCallResult
     from box_agent.schema import LLMResponse
@@ -519,8 +526,7 @@ async def test_skill_retry_loop_yields_to_other_work_then_restores_reading(tmp_p
 
     def responses():
         for i in range(attempts):
-            yield scripted_call('get_skill', dict(skill_name=name, limit=limit, offset=0,
-                                                  revision='', not_needed_reason=f'placeholder {i}'), str(i))
+            yield scripted_call('get_skill', dict(args, not_needed_reason=f'placeholder {i}'), str(i))
         yield scripted_call('execute_code', {}, 'other')
         yield scripted_call('get_skill', dict(skill_name='analysis', offset=0, limit=200,
                                               revision='', not_needed_reason='x'), 'read')
@@ -533,10 +539,13 @@ async def test_skill_retry_loop_yields_to_other_work_then_restores_reading(tmp_p
     agent.add_user_message('Continue the task')
     events = [event async for event in agent.run_events()]
     results = {e.tool_call_id: e for e in events if isinstance(e, ToolCallResult)}
-    if name == 'missing':
+    if outcome == 'skipped':
         assert all('REPEATED_TOOL_FAILURE' in results[str(i)].error for i in (3, 4))
-    else:
+    elif outcome == 'page':
         assert all(results[str(i)].raw_output['skill_reference']['next_offset'] == 1 for i in range(attempts))
+    else:
+        expected = 'INVALID_TOOL_ARGUMENTS' if outcome == 'invalid' else 'skill_name alone'
+        assert all(not results[str(i)].success and expected in results[str(i)].error for i in range(attempts))
     assert all('get_skill' in offer for offer in offers[:attempts])
     assert 'get_skill' not in offers[attempts] and 'execute_code' in offers[attempts]
     assert offers[attempts + 1] == offers[0] and offers[0]['get_skill']['strict'] is False
