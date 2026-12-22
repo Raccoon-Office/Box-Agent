@@ -22,6 +22,7 @@ from box_agent.events import ErrorEvent, InjectedMessageEvent, ToolCallResult
 from box_agent.image_context import ImageContext
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
+from box_agent.tool_result_storage import ToolResultStorage
 from box_agent.tools.argument_limits import (
     RECOMMENDED_GENERATED_BODY_CHARS,
     RECOMMENDED_WRITE_FILE_CHUNK_CHARS,
@@ -160,11 +161,14 @@ async def test_repeated_waits_prompt_the_next_request_once_and_allow_more_work(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [0, 12_000, 60_000])
-async def test_background_read_error_preserves_output_and_exit_code_for_next_request(tmp_path, monkeypatch, size):
+@pytest.mark.parametrize("size,error_size", [(0, 0), (12_000, 0), (60_000, 0), (12_000, 4_096)])
+async def test_background_read_error_preserves_output_and_exit_code_for_next_request(
+    tmp_path, monkeypatch, size, error_size,
+):
     shell = BackgroundShell("render", "render", SimpleNamespace(returncode=7), 0, owner_id="owner")
-    shell.add_output("preview saved\n" + "x" * size + "\nlast frame")
-    shell.output_error = "Failed to read background output: pipe closed"
+    output = "preview saved\n" + "x" * size + "\nlast frame"
+    shell.add_output(output)
+    shell.output_error = "Failed to read background output: " + "y" * error_size + "pipe closed"
     shell.update_status(False, 7)
     monkeypatch.setattr(BackgroundShellManager, "_shells", {shell.bash_id: shell})
     reader = BashOutputTool("owner")
@@ -174,12 +178,21 @@ async def test_background_read_error_preserves_output_and_exit_code_for_next_req
     llm = _ScriptedVisionLLM([call, "Use the saved preview."])
     events = [event async for event in run_agent_loop(
         llm=llm, tools={reader.name: reader}, messages=[Message(role="user", content="Check render.")],
-        workspace_dir=str(tmp_path), max_steps=3,
+        workspace_dir=str(tmp_path), tool_result_storage=ToolResultStorage(tmp_path), max_steps=3,
     )]
     message = next(m.content for m in llm.requests[1] if m.tool_call_id == "wait")
     assert "pipe closed" in message and "[status]:\nerror" in message
     assert "preview saved" in message and "last frame" in message and "[exit_code]:\n7" in message
     assert len(message) < 10_000
+    assert message.count("pipe closed") == 1
+    if size:
+        saved = Path(message.split("Full output saved to: ", 1)[1].splitlines()[0])
+        full = saved.read_text(encoding="utf-8")
+        assert output in full
+        if error_size:
+            assert shell.output_error in full
+    else:
+        assert "Full output saved to:" not in message
     assert not next(event for event in events if isinstance(event, ToolCallResult)).success
     assert events[-1].stop_reason == "end_turn"
     assert (await reader.execute(shell.bash_id)).stdout == ""

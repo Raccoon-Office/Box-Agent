@@ -77,7 +77,9 @@ async def test_new_user_can_request_setup_and_load_plugin_in_same_reader_after_i
         "type": "runtime_component_required", "schema_version": 1,
         "component_id": "video-generation", "code": "VIDEO_GENERATION_SETUP_REQUIRED",
     }
-    assert "end this turn" in result.model_context
+    assert "end this turn" not in result.model_context
+    assert "Continue independent work" in result.model_context
+    assert "Do not install packages" in result.model_context
     directory = host / "hyperframes-video"
     directory.mkdir(parents=True)
     (directory / "SKILL.md").write_text(SKILL)

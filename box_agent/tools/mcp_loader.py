@@ -1304,11 +1304,12 @@ class MCPTool(Tool):
                 return result
             result = await super().invoke(arguments, context=context)
             if not result.success and result.error == "tab_mismatch":
-                # Model history and the REPL consume error, not the Gateway's full response.
+                # Replace the Gateway's stale instructions in both the REPL and model history.
                 result.error = (
                     "tab_mismatch: Return to the previously selected tab if available. "
                     "Do not replay input automatically."
                 )
+                result.model_context = f"Error: {result.error}"
             if result.success and not result.permission_request:
                 try:
                     policy.record_result(result, self.name, arguments, expected_tab)
@@ -1327,10 +1328,13 @@ class MCPTool(Tool):
                 "suggested_call": {"query": "your search terms"},
             }
             if result.error and "Use lowercase parameters:" not in result.error:
-                result.error += (
+                hint = (
                     "\nUse lowercase parameters: query, count, search_type, "
                     "time_range, auth_level."
                 )
+                result.error += hint
+                if result.model_context is not None:
+                    result.model_context += hint
         return result
 
     async def execute(self, **kwargs) -> ToolResult:

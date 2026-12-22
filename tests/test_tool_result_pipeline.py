@@ -177,7 +177,9 @@ async def test_failed_skill_setup_delivers_guidance_once_and_keeps_host_error(tm
     reply, = llm.tool_replies
     assert reply.startswith(result.error + "\n")
     assert reply.count("VIDEO_GENERATION_SETUP_REQUIRED") == 1
-    assert "end this turn and wait" in reply
+    assert "end this turn" not in reply
+    assert "Continue independent work" in reply
+    assert "After the host confirms readiness" in reply
 
 
 class _EchoTool(Tool):

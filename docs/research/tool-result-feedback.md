@@ -23,20 +23,24 @@
 
 基线版本用执行状态决定保留哪个字段。遇到 `success=False` 就返回 `Error: {visible_error}`，导致已取得的结果和专用模型正文丢失。部分工具为弥补这个问题，把输出再复制进错误字段。
 
-现在[共享处理层](../../box_agent/tools/file_result_adapter.py#L180)优先使用工具提供的完整正文。没有专用正文时，保留可见的结果和错误。失败缺少原因时使用 `Tool reported failure.`，保留已取得的内容。[下一轮模型请求测试](../../tests/test_tool_result_pipeline.py#L215)同时核对宿主事件和模型消息。[Hook 改写的文本](../../tests/test_hook_plugins.py#L577)优先，已替换的结果不会再附带[原始完整输出的文件引用](../../tests/test_tool_result_pipeline.py#L237)。
+现在[共享处理层](../../box_agent/tools/file_result_adapter.py#L180)优先使用工具提供的完整正文。没有专用正文时，保留可见的结果和错误。失败缺少原因时使用 `Tool reported failure.`，保留已取得的内容。[下一轮模型请求测试](../../tests/test_tool_result_pipeline.py#L217)同时核对宿主事件和模型消息。[Hook 改写的文本](../../tests/test_hook_plugins.py#L577)优先，已替换的结果不会再附带[原始完整输出的文件引用](../../tests/test_tool_result_pipeline.py#L239)。
 
 | 场景与复现入口 | 修复前模型收到 | 修复后模型收到 |
 | --- | --- | --- |
 | [前台 sub_agent 报错或中断](../../tests/test_sub_agent_execution.py#L47) | 错误或中断提示 | 有有效的 [final_content](../../box_agent/tools/sub_agent_tool.py#L1373) 时保留文本并标明不完整。无有效内容时只返回错误，不推断任务进度 |
-| [tool_search 只有名称冲突](../../tests/test_mcp_tool_search.py#L1054) | 通用 MCP 重名错误 | [错误摘要](../../box_agent/tools/mcp_tool_search.py#L943)列出工具名、服务名和冲突原因，完整查询 JSON 留在 `content` |
+| [tool_search 只有名称冲突](../../tests/test_mcp_tool_search.py#L1054) | 通用 MCP 重名错误 | [错误摘要](../../box_agent/tools/mcp_tool_search.py#L954)列出工具名、服务名和冲突原因，完整查询 JSON 留在 `content` |
 | [read_video 未取得视觉分析](../../tests/test_video_tool.py#L294) | 仅 `Error: VIDEO_UNDERSTANDING_UNAVAILABLE` | [模型正文](../../box_agent/tools/video_tool.py#L284)包含总错误、视频元数据、采样记录、视觉原因和音频状态，区分禁用和无音轨 |
-| [get_skill 加载 hyperframes-video](../../tests/test_video_plugin_recovery.py#L70) | 仅安装要求或能力不可用的错误 | [组件提示](../../box_agent/tools/runtime_components.py#L23)区分等待宿主安装和本次跳过安装后继续独立工作 |
+| [get_skill 加载 hyperframes-video](../../tests/test_video_plugin_recovery.py#L70) | 仅安装要求或能力不可用的错误 | [组件提示](../../box_agent/tools/runtime_components.py#L23)说明由宿主提供安装，安装前可以继续写脚本、分镜。已跳过安装时不再申请 |
 | 缺少媒体或桌面组件 | 只有组件错误 | `read_video`、`ensure_cua_ready` 和 `cua_repl_js` 返回[组件错误和已有恢复指引](../../box_agent/tools/runtime_components.py#L43) |
 | [Bash 进程以非零状态退出](../../tests/test_tool_result_pipeline.py#L254) | 错误字段最多附带约 8,000 字符的输出，较长结果中间部分丢失 | 使用工具已经取得的标准输出和标准错误，退出码只报告一次。超过工具上限时保留完整输出的文件引用 |
 | [Jupyter 单元格报错](../../tests/test_python_environment.py#L189)和[表格校验未完成](../../tests/test_validate_table_tool.py#L164) | 依靠错误字段中的输出副本获取结果 | 默认正文保留部分输出与失败原因，错误字段无需再复制结果 |
 | [Python 准备未完成](../../tests/test_runtime_environment_tool.py#L271) | 错误包含宿主状态和原始日志 | 宿主保留状态 JSON，模型只收到选取的诊断信息、脱敏日志和恢复指引 |
-| [MCP 返回文本与结构化错误](../../tests/test_mcp.py#L753) | 独立的文本结果丢失 | 保留独立结果，纯错误只报告一次 |
+| [MCP 返回文本与结构化错误](../../tests/test_mcp.py#L767) | 独立的文本结果丢失 | 保留独立结果，纯错误只报告一次 |
 | [桌面工具重连被取代](../../tests/test_cua_ready_tool.py#L13) | `Error: None` | 说明已有更新的连接尝试，需要重新确认就绪状态 |
+
+**后续提示的优先级**　有些工具在请求授权或收到远端回复时已生成模型正文。遇到[授权被拒](../../tests/test_chat_references.py#L461)、[浏览器标签页不匹配](../../tests/test_browser_target_selection.py#L59)或[搜索参数需要修正](../../tests/test_mcp.py#L675)时，模型也要收到最新提示。拒绝访问后，本轮不得换工具重试同一路径，其他工作可以继续。标签页不匹配时不得自动重放输入。
+
+**后台输出读取失败**　[回归测试](../../tests/test_loop_convergence_guards.py#L165)核对下一轮消息中的输出首尾、错误、状态和退出码。输出和错误合计超过 8,000 字符时保留预览，将完整输出交给共享存储。错误本身被缩短时，保存的文件也包含完整错误。再次读取不会重复返回已取出的内容。
 
 **范围**　Bash 超时分支在构建工具结果之前就没有取回先前的输出，仍只返回超时原因。本轮不改变超时处理。
 
@@ -76,7 +80,7 @@
 
 第二次搜索曾与第三次返回相同的零匹配提示。现在[工具生成正文](../../box_agent/tools/file_tools.py#L634)时区分总匹配数与当前页返回数。按文件分页时报告匹配文件数。扫描超时且已有匹配时，只报告已知下限。
 
-**验收**　已核对上表三次调用的下一轮模型消息，并覆盖[正常分页](../../tests/test_tools.py#L727)、[空页与零匹配](../../tests/test_tools.py#L749)和[超时前已发现匹配](../../tests/test_tools.py#L908)。本轮未修改[空搜索判断](../../box_agent/loop_guards.py#L186)，空页仍会计入[连续空搜索次数](../../box_agent/tools/engine/engine.py#L571)。
+**验收**　已核对上表三次调用的下一轮模型消息，并覆盖[正常分页](../../tests/test_tools.py#L727)、[空页与零匹配](../../tests/test_tools.py#L749)和[超时前已发现匹配](../../tests/test_tools.py#L908)。本轮未修改[空搜索判断](../../box_agent/loop_guards.py#L186)，空页仍会计入[连续空搜索次数](../../box_agent/tools/engine/engine.py#L579)。
 
 ## 4. write_file 分块失败后缺少已保留的进度
 

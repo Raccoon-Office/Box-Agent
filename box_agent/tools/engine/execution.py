@@ -346,27 +346,29 @@ async def stream_tool_permission_chain(
             break
 
         if not granted:
+            denial = None
             if tool_name == "bash" and permission_request.get("scope") == "safety":
-                result = result.model_copy(update={"error": (
+                denial = (
                     f"{result.error or 'Approval required.'} Permission was declined. No part of this command ran. "
                     "Do not retry these paths with other commands or tools. Continue with independent work."
-                )})
+                )
             elif permission_request.get("scope") == "filesystem" and permission_request.get("path"):
-                result = result.model_copy(update={"error": (
+                denial = (
                     f"{result.error or 'Access denied'} Access was not granted for this prompt. "
                     "Do not retry this path with another tool or copy the file. "
                     "Continue with independent work if possible."
-                )})
+                )
             elif tool_name == "install_skillhub_skill" and permission_request.get("scope") == "skillhub":
-                result = result.model_copy(update={
-                    "error": (
-                        "INSTALL_NOT_APPROVED: Permission was not granted for this Skill installation. "
-                        "Do not retry or bypass it. Continue with independent work if possible."
-                    ),
-                    "raw_output": {
-                        **(result.raw_output or {}), "status": "failed", "code": "INSTALL_NOT_APPROVED",
-                    },
-                })
+                denial = (
+                    "INSTALL_NOT_APPROVED: Permission was not granted for this Skill installation. "
+                    "Do not retry or bypass it. Continue with independent work if possible."
+                )
+                result = result.model_copy(update={"raw_output": {
+                    **(result.raw_output or {}), "status": "failed", "code": "INSTALL_NOT_APPROVED",
+                }})
+            if denial:
+                # The pre-approval diagnostic no longer describes the user's decision.
+                result = result.model_copy(update={"error": denial, "model_context": f"Error: {denial}"})
             policy_decision = _policy_decision_payload(
                 tool_name=tool_name,
                 permission_request=permission_request,

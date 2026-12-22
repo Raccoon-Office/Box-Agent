@@ -672,6 +672,20 @@ class TestMCPToolExecution:
         assert session.calls == 0
 
     @pytest.mark.asyncio
+    async def test_hosted_search_error_keeps_parameter_hint_for_model(self):
+        class FakeSession:
+            async def call_tool(self, name, arguments):
+                return SimpleNamespace(
+                    content=[SimpleNamespace(text='{"error":"invalid query"}')],
+                    structuredContent={"error": "invalid query"}, isError=True,
+                )
+
+        result = await self.hosted_web_search(FakeSession()).invoke({"query": "example"})
+        assert not result.success
+        assert "Use lowercase parameters:" in result.error
+        assert result.model_context == f"Error: {result.error}"
+
+    @pytest.mark.asyncio
     async def test_hosted_web_search_rejects_conflicting_legacy_and_lowercase_values(self):
         class FakeSession:
             async def call_tool(self, name, arguments):

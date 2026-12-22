@@ -34,7 +34,7 @@ def plugin_skill_requirement(
         "video-generation", code="VIDEO_GENERATION_SETUP_REQUIRED",
         message="Video generation requires its host runtime and plugin-owned hyperframes-video Skill.",
         guidance=("The host will offer installation or repair of the video plugin after this turn. "
-                  "Explain the requirement briefly, end this turn and wait for the user to install it. "
+                  "Explain the requirement briefly. Continue independent work such as the script and storyboard. "
                   "Do not install packages, fetch replacement Skills, or render through another tool. "
                   "After the host confirms readiness, continue the original task using existing work."),
     )
@@ -47,7 +47,8 @@ def runtime_component_required(
     error = f"{code}: {message}"
     guidance = guidance or (
         "The host must offer installation of the required component. "
-        "Wait for the user to install it and retry. Do not install dependencies with other tools."
+        "Continue independent work. Retry this operation only after installation. "
+        "Do not install dependencies with other tools."
     )
     return ToolResult(
         success=False,

@@ -255,6 +255,27 @@ async def test_approval_is_bound_to_the_exact_candidate() -> None:
 
 
 @pytest.mark.asyncio
+async def test_declined_install_replaces_the_confirmation_request() -> None:
+    async def installer(payload):
+        pytest.fail("declined installation must not run")
+
+    class Decline:
+        async def negotiate(self, permission_request):
+            return False
+
+    result, decision = await invoke_tool_with_permissions(
+        SkillHubInstallTool(installer, candidate_provider=_candidate_provider),
+        {"skill_id": CANDIDATE["id"]}, permission_negotiator=Decline(),
+    )
+    assert decision["decision"] == "denied"
+    assert not result.success and result.raw_output["status"] == "failed"
+    assert result.raw_output["code"] == "INSTALL_NOT_APPROVED"
+    assert result.model_context == f"Error: {result.error}"
+    assert "Do not retry or bypass" in result.model_context
+    assert "USER_CONFIRMATION_REQUIRED" not in result.model_context
+
+
+@pytest.mark.asyncio
 async def test_shared_permission_chain_confirms_then_installs() -> None:
     install_calls = []
     permission_calls = []

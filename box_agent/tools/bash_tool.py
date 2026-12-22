@@ -785,6 +785,17 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
             "bash/background_output_truncated bash_id=%s stdout_dropped=%d",
             shell.bash_id, dropped,
         )
+    model_context = None
+    if shell.output_error and len(complete_content) + len(shell.output_error) > 8_000:
+        from ..tool_result_storage import generate_preview
+
+        # The batch was consumed. Keep both ends in history and save the full
+        # batch, leaving room for the diagnostic and the storage receipt.
+        diagnostic, shortened = generate_preview(shell.output_error, max_chars=1_000)
+        preview, _ = generate_preview(complete_content, max_chars=8_000 - len(diagnostic))
+        model_context = f"{preview}\n\nError: {diagnostic}"
+        if shortened:
+            complete_content += f"\n\nError: {shell.output_error}"
     return BashOutputResult(
         success=shell.output_error is None,
         error=shell.output_error,
@@ -795,7 +806,8 @@ def _background_output_result(shell: BackgroundShell, stdout: str) -> BashOutput
         bash_id=shell.bash_id,
         lifetime=shell.lifetime,
         raw_output=raw_output,
-        persistence_content=complete_content if dropped else None,
+        model_context=model_context,
+        persistence_content=complete_content if dropped or model_context is not None else None,
     )
 
 
