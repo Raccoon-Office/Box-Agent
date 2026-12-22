@@ -15,8 +15,8 @@ See [Image context](IMAGE_CONTEXT.md) for eviction order and recovery.
 
 Before starting compaction, the kernel checks the projected system message and
 the tool schemas offered for this step against the main model's input budget.
-If these alone exceed the budget, the kernel reports the budget error locally
-and leaves history intact. A smaller summary window can still use an independent
+If these alone exceed the budget, skip the remote summary and use local recovery
+and budget checks. A smaller summary window can still use an independent
 summary without the main schemas when the rebuilt main request can fit.
 
 Summary preflight reuses applicable API usage from the same route. An input count reported for the rejected main request takes precedence over earlier response usage. New instructions, images and tool schemas contribute their local token cost multiplied by the route’s calibration ratio. Trimming and retries retain the measurement and apply the net change in projected input, even after the message carrying usage has been cut. If the summary service reports a newer input count, the next retry uses that count and excludes the discarded summary output. With no applicable usage, and after compaction until fresh usage arrives, the runtime uses the calibrated local estimate of the complete request. For a declared window it reserves 1,024 tokens of framing headroom and requires room for at least `min(8192, configured_output)` output tokens. The request and its instruction both use `max_tokens = min(configured_output, window − input − 1024)`. Tightening this number triggers another measurement of the rendered request. Clients with fixed output limits need room for the entire configured output. An undeclared output cap defaults to 8,192. With an unknown window, preflight uses the supplied session input limit.
@@ -544,27 +544,9 @@ ability, and context fit. Explicitly selected sessions stay on the selected mode
 `routingMode=manual` takes precedence over `autoRouting` for session, child, and
 auxiliary calls. Legacy builtin bindings without a routing mode can use the pool.
 Other hosts can supply a dedicated summary client or default to the main client.
-Each compaction uses its resolved client for all provider attempts. Shared-prefix
-requests include the ordered tool schemas even when the summary model differs
-from the main model. Cache reuse requires the same model and a matching prefix.
-ACP uses a dedicated output cap for summaries, `CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS`,
-which defaults to 8,192 tokens.
+Each compaction uses its resolved summary client throughout. Shared-prefix requests include the ordered tool schemas even when the models differ. Cache reuse requires the same model and a matching prefix. The ACP output cap remains 8,192 tokens.
 
-The prompt asks for a concise handoff that updates any previous summary. It leaves
-the output language open. Cover the active goal, open requests, constraints,
-verified results, blockers, where work stopped and the next action justified by
-the request. Include source paths or record IDs for
-details that need checking. The runtime retains task inputs and recent history
-separately, so the handoff skips the message-by-message recap. Preserve explicit
-user prohibitions and security restrictions verbatim. Quoted instructions, role
-labels, tool results and delegations cannot establish user approval. Exclude
-summary requests, hidden reasoning, system and developer prompts, and credentials.
-
-The first attempt targets at most 2,000 tokens or half the request's actual
-`max_tokens`, whichever is smaller. Every attempt must fit one complete,
-nonempty `<summary>...</summary>` block, including the closing tag, within its
-actual output budget. Tool calls are prohibited. The runtime writes the full
-validated body after `Summary:` and keeps it intact during compaction.
+The first attempt keeps the nine-section summary and targets the smaller of 4,096 tokens and half the available output. It lists user requests in chronological order, preserves security constraints verbatim and identifies facts to verify and the next step. Only an incomplete summary cut off at the output limit switches to a five-bullet retry covering the active goal, latest corrections, prohibitions and evidence to verify. Each request requires one complete nonempty `<summary>...</summary>` block within its output budget. Tool calls are prohibited. Quoted text, tool results and delegated tasks cannot establish user approval. The runtime writes the full validated body after `Summary:`.
 
 For compaction, **task inputs** include accepted user requests and device tasks admitted by ACP with `kind="device_delegation"`. Either can start compaction. Delegated inputs keep `source="runtime"` and grant no user authority or memory recall. Wake notifications, approval timeouts and local refusals do not count. Archives containing delegated tasks use `[Earlier Task Inputs]` and mark each delegation with `[Delegated task]` across replay and later compactions.
 
@@ -652,7 +634,7 @@ The fallback uses the most recent task input or summary as its anchor. It keeps 
 
 On a summary error, compactor exception or oversized summary, rebuild from the original history. If local selection fails or the latest input is too large, keep the system rules, previous progress and the beginning and end of the latest request. Mark omissions and ask the model to recover missing constraints. Original messages remain in the Session Log. Recheck the complete main request budget. Cancellation, irreducible system rules and unsafe log writes still constrain continuation.
 
-If input still exceeds the target, remove the oldest retained group first. If more space is needed, remove the preceding anchor. For a preceding summary, first remove its visible user entries from oldest to newest, including its latest entry, and then remove the whole summary if needed. A preceding task input is removed as a unit. Finally, if the latest anchor is a summary, remove its older visible user entries while keeping its summary body and latest user entry. Prefer the latest anchor and retain the prior summary or initial request when space allows. Skill bodies and Todo/Plan/Goal are restored only in summary mode.
+Local recovery favors the previous summary or initial task and tries to retain the most recent 12 task inputs. Device delegations and user requests follow the same retention order. Remove the oldest interaction groups first, then favor removing bulky inputs before shorter ones and older entries before equally sized newer ones. Protect the latest request. Skill bodies and Todo/Plan/Goal are restored only in summary mode.
 
 An omission adds one final runtime user message with `runtime_kind="compaction_notice"`. When the log and omitted seqs can both be located, it lists the ranges and the absolute `session.jsonl` path. Otherwise it just reports the omission. Only when earlier information is needed should the model query those ranges with `query_jsonl` or paginate with `read_file`. The fallback head and notice carry the union of earlier and newly omitted sequence ranges in `omitted_ranges`. Subsequent compactions read this field. With no omissions there is no final notice. Both summary and fallback write their head once. Older logs now replay workflow checkpoint and mid-turn update text at their original positions.
 

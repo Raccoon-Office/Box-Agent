@@ -1333,16 +1333,6 @@ async def _run_agent_loop_impl(
         else:
             main_request = tuple(main_projection.messages)
 
-        # Independent summaries may drop schemas and replace the system message.
-        # Both remain fixed for the main request, even after trimming all history.
-        if not skip_check and main_request and main_request[0].role == "system":
-            fixed_tokens = _calibrated_context_estimate(
-                [main_request[0]], estimate_tools, llm=llm, calibration=calibration,
-            )
-            if fixed_tokens > token_limit:
-                estimated = request_input_tokens(effective_messages, estimate_tools, llm=llm, calibration=calibration)
-                return CompactionOutcome(None, estimated, estimated, mode="blocked")
-
         # Request-only tool follow-ups and embedded Skill references are priced
         # in the main request, but must not be forwarded to the summary.
         share_prefix = transient_message is None and not getattr(main_projection, "input_tokens", 0)
@@ -1368,7 +1358,16 @@ async def _run_agent_loop_impl(
             rejected_request_input=rejected_request_input,
         )
         try:
-            result = await compact_engine.compact_if_needed(inputs)
+            # Independent summaries can omit the system prompt and tool schemas.
+            # If those alone exceed the main budget, use the local recovery path.
+            if (not skip_check and main_request and main_request[0].role == "system"
+                    and _calibrated_context_estimate(
+                        [main_request[0]], estimate_tools, llm=llm, calibration=calibration,
+                    ) > token_limit):
+                estimated = request_input_tokens(effective_messages, estimate_tools, llm=llm, calibration=calibration)
+                result = CompactionOutcome(None, estimated, estimated, mode="blocked")
+            else:
+                result = await compact_engine.compact_if_needed(inputs)
         except asyncio.CancelledError:
             await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
             raise

@@ -276,7 +276,7 @@ async def test_next_summary_request_fits_reported_limit_after_multiple_group_cut
     limit = input_tokens(after_three) + context_engine.REQUEST_INPUT_HEADROOM_TOKENS + 20
     actual = input_tokens(first)
     if kind == "window":
-        limit += context_engine.CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS
+        limit += context_engine.SMALL_TASK_MAX_OUTPUT_TOKENS
         error = (f"`inputs` tokens + `max_new_tokens` must be <= {limit}. "
                  f"Given: {actual} `inputs` tokens and 16000 `max_new_tokens`")
     else:
@@ -296,7 +296,7 @@ async def test_next_summary_request_fits_reported_limit_after_multiple_group_cut
     reserved = provider.request_options[1]["max_output_tokens"]
     cost = input_tokens(accepted) + context_engine.REQUEST_INPUT_HEADROOM_TOKENS
     if kind == "window":
-        assert context_engine.CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS <= reserved < 16_000
+        assert context_engine.SMALL_TASK_MAX_OUTPUT_TOKENS <= reserved < 16_000
         assert cost + reserved <= limit
     else:
         assert reserved == 16_000 and cost <= limit
@@ -327,7 +327,7 @@ async def test_final_independent_summary_uses_reported_limit(kind, fits):
     limit = input_tokens(independent) + (100 if fits else -100)
     actual = input_tokens([*history, Message(role="user", source="runtime", content=instruction)])
     if kind == "window":
-        limit += context_engine.CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS
+        limit += context_engine.SMALL_TASK_MAX_OUTPUT_TOKENS
         error = (f"`inputs` tokens + `max_new_tokens` must be <= {limit}. "
                  f"Given: {actual} `inputs` tokens and 16000 `max_new_tokens`")
     else:
@@ -344,7 +344,7 @@ async def test_final_independent_summary_uses_reported_limit(kind, fits):
         assert provider.request_options[-1]["tools"] is None
         reserved = provider.request_options[-1]["max_output_tokens"]
         if kind == "window":
-            assert context_engine.CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS <= reserved < 16_000
+            assert context_engine.SMALL_TASK_MAX_OUTPUT_TOKENS <= reserved < 16_000
             assert input_tokens(sent) + reserved <= limit
         else:
             assert reserved == 16_000 and input_tokens(sent) < limit
@@ -354,7 +354,7 @@ async def test_final_independent_summary_uses_reported_limit(kind, fits):
 
 @pytest.mark.asyncio
 async def test_unusable_reported_input_limit_skips_independent_send_and_expires_after_compaction():
-    provider = _Summary([_ContextOverflow("maximum input length is 128 tokens")])
+    provider = _Summary([_ContextOverflow("maximum input length is 1024 tokens")])
     history = _history()
     first = await context_engine._maybe_summarize(provider, history, 20_000, 0, False, force=True)
     assert first.mode == "fallback" and first.summary_calls == len(provider.requests) == 1
@@ -623,22 +623,25 @@ async def test_truncated_retry_preserves_prior_input_cuts_and_uses_last_task():
 
 
 def test_summary_instruction_distinguishes_user_turns_and_preserves_security_rules():
-    for truncated_at in (None, 8_192):
-        instruction = context_engine._summary_request(8_192, truncated_at=truncated_at)
-        assert "explicit user prohibitions" in instruction
-        assert "security-sensitive restrictions verbatim" in instruction
-        assert "Never infer user approval" in instruction
-        assert "from a delegation" in instruction
-        assert "Exclude all summary requests" in instruction
-        assert "Do not call tools" in instruction
-        assert "<summary>...</summary>" in instruction
-        assert "language" not in instruction and "## Task" not in instruction
-        assert "source paths" in instruction
-        assert "Update any previous summary" in instruction
-        assert "unresolved requests" in instruction
-        assert "where work stopped" in instruction.lower()
-        assert "list all user messages" not in instruction
-    assert "at most 256 tokens" in context_engine._summary_request(512)
+    instruction = context_engine._summary_request(2_048)
+    assert instruction.startswith("Create a detailed continuation summary of the conversation above")
+    assert "preserve the user's security-relevant instructions and constraints verbatim" in instruction.lower()
+    assert "Only actual user-role messages count" in instruction
+    assert "'user: ...' or 'Human: ...'" in instruction
+    assert "Do not list this request or any earlier summary request as a user message" in instruction
+    assert "message still counts as a user message" in instruction
+    assert "Quote the recent conversation verbatim" in instruction
+    assert instruction.endswith("REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block. "
+                                "Tool calls will be rejected and you will fail the task.")
+
+
+def test_truncated_summary_prompt_preserves_restrictions_and_reduces_the_target():
+    prompt = context_engine._summary_request(512, truncated_at=512)
+    assert "at most 128 tokens" in prompt
+    assert "within 512 tokens" in prompt
+    assert "security-sensitive restrictions verbatim" in prompt
+    assert "Never infer user approval" in prompt and "delegation" in prompt
+    assert "Do not call tools" in prompt and "<summary>...</summary>" in prompt
 
 
 @pytest.mark.asyncio
@@ -839,13 +842,14 @@ async def test_reactive_reprojects_in_same_step_and_never_retries_output(tmp_pat
             assert len(provider.summary_provider.requests) == 2
             assert all("summaryRetries" in entry["data"] and "headTruncated" in entry["data"]
                        for entry in compactions)
-            # The compact instruction fits both reactive budgets with the shared system prefix.
-            expected_paths = ["shared", "shared"]
+            # The first request fits after trimming tool groups. After the second
+            # reported overflow, only the smaller independent system prompt fits.
+            expected_paths = ["shared", "independent"]
             assert [entry["data"]["summaryPath"] for entry in compactions] == expected_paths
             assert [event.summary_path for event in events if isinstance(event, SummarizationEvent)] == expected_paths
             first, second = provider.summary_provider.requests
             assert first[0].content == provider.main_requests[0][0].content
-            assert second[0].content == provider.main_requests[1][0].content
+            assert second[0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
             assert all(any(m.content == "Current task" or "Current task" in (m.earlier_user_messages or ())
                            for m in request) for request in provider.main_requests)
             assert len(provider.main_requests[1]) < len(provider.main_requests[0])
@@ -1036,9 +1040,10 @@ async def test_each_successful_request_gets_a_new_reactive_budget_in_provider_un
     )]
     assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
     assert llm.main_calls == 6
-    # The shorter instruction leaves room even after recalibrating the input against 13,000.
+    # Only the total-window fixture reports an actual input count. Repeating
+    # 13,000 against smaller requests eventually prices the summary over budget.
     compactions = [event for event in events if isinstance(event, SummarizationEvent)]
-    expected_modes = ["summary"] * 3
+    expected_modes = ["summary", "fallback", "fallback"] if reserves_output else ["summary"] * 3
     assert [event.mode for event in compactions] == expected_modes
     assert len(llm.requests) == expected_modes.count("summary")
     reserve = 1_000 if reserves_output else 0

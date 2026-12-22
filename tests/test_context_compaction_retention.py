@@ -171,6 +171,66 @@ async def test_delegated_task_survives_summary_retry_and_fallback(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_summary_outage_preserves_delegated_goal_and_revision_on_send_and_replay(tmp_path):
+    from box_agent.events import StopReason, SummarizationEvent
+    from box_agent.runtime import run_agent_loop
+    from tests.test_context_compaction_recovery import _Summary
+
+    goal = _delegated_task(tmp_path, "Review the report", "start")
+    revision = _delegated_task(tmp_path, "Budget 39260. Never send externally.", "update")
+    latest = _delegated_task(tmp_path, "Continue", "continue")
+    history = [
+        Message(role="system", content="system"), goal, *_tool_round(1),
+        revision, *_tool_round(2, "旧" * 16_000), latest, *_tool_round(3),
+    ]
+
+    class Offline(_Summary):
+        context_window = 64_000
+
+        async def generate(self, *args, **kwargs):
+            pytest.fail("Expected streaming summary")
+
+    main = _Summary([("OK", "stop")])
+    summary = Offline([ConnectionError("offline")])
+    log = SessionLog.create(tmp_path, session_id="delegated-offline", cwd=tmp_path)
+    try:
+        events = [event async for event in run_agent_loop(
+            llm=main, summary_llm=summary, messages=history, tools={}, token_limit=4_000,
+            session_log=log, session_turn=1, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert len(summary.requests) == 1
+        assert [e.mode for e in events if isinstance(e, SummarizationEvent)] == ["fallback"]
+        request, = main.requests
+        for view in (request, log.replay().messages):
+            visible = "\n".join(str(m.content) for m in view)
+            assert f"[Delegated task] {goal.content}" in visible
+            assert f"[Delegated task] {revision.content}" in visible
+            assert latest.content in visible
+            assert _latest_user_text(view) == ""
+    finally:
+        log.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_drops_bulky_delegation_before_short_constraints(tmp_path):
+    from tests.test_context_compaction_recovery import _FallbackCounter
+
+    revision = _delegated_task(tmp_path, "Do not publish", "update")
+    data = _delegated_task(tmp_path, "Data " + "x" * 6_000, "data")
+    latest = _delegated_task(tmp_path, "Continue", "continue")
+    history = [Message(role="system", content="system"), revision, data, latest, *_tool_round(1)]
+    compacted, tokens, *_ = await context_engine._fit_fallback(
+        history, llm=_FallbackCounter(), target=4_000, budget_tools=None,
+        calibration=None, session_log=None, log_hint="",
+    )
+    assert tokens <= 4_000
+    visible = "\n".join(str(m.content) for m in compacted)
+    assert revision.content in visible and latest.content in visible
+    assert data.content not in visible
+
+
+@pytest.mark.asyncio
 async def test_latest_delegation_keeps_full_text_when_budget_drops_earlier_user(tmp_path):
     direct = Message(role="user", content="Earlier request " + "文" * 2_000)
     task = _delegated_task(tmp_path, "Keep all of this " + "字" * 3_000, "send")
