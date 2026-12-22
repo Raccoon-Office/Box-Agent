@@ -290,13 +290,16 @@ class LLMClient:
             client._client._ephemeral_max_output_tokens = None
         return client
 
-    def for_raccoon_thinking_level(self, level: str) -> "LLMClient":
+    def for_raccoon_thinking_level(
+        self, level: str, *, explicit_hosted: bool = False,
+    ) -> "LLMClient":
         """Bind unified preference without mutating defaults or transient caps."""
         validated = parse_raccoon_thinking_level(level)
         client = copy(self)
         client._client = copy(self._client)
         client.raccoon_thinking_level = validated
         client._client.raccoon_thinking_level = validated
+        client._client.explicit_hosted_level = explicit_hosted
         if hasattr(client._client, "_ephemeral_max_output_tokens"):
             client._client._ephemeral_max_output_tokens = None
         return client
@@ -595,11 +598,10 @@ class SessionBoundLLM:
 
     def __init__(
         self, client: LLMClient, *, reasoning_effort: ReasoningEffort | None = None,
-        raccoon_thinking_level: str | None = None,
+        raccoon_thinking_level: str | None = None, explicit_hosted: bool = False,
     ):
-        self._raccoon_thinking_level = raccoon_thinking_level
-        self._reasoning_effort = parse_reasoning_effort(reasoning_effort)
-        self.bind(client)
+        self.bind_preferences(client, parse_reasoning_effort(reasoning_effort),
+                              raccoon_thinking_level, explicit_hosted=explicit_hosted)
         self._session_id = ""
         self._turn_id = ""
         self._title = "Box-Agent"
@@ -608,15 +610,24 @@ class SessionBoundLLM:
         self._auto_model_candidates: tuple[dict[str, Any], ...] = ()
 
     def bind(self, client: LLMClient) -> None:
-        self._delegate = (
-            client.for_reasoning_effort(self._reasoning_effort)
-            if self._reasoning_effort is not None else client
-        )
+        self.bind_preferences(client, self._reasoning_effort, self._raccoon_thinking_level)
 
-        if self._raccoon_thinking_level is not None:
-            self._delegate = self._delegate.for_raccoon_thinking_level(
-                self._raccoon_thinking_level,
-            )
+    @property
+    def base_client(self) -> LLMClient:
+        """Unmodified route for changing preferences without stacking provider views."""
+        return self._base_client
+
+    def bind_preferences(
+        self, client: LLMClient, effort: ReasoningEffort | None, level: str | None,
+        *, explicit_hosted: bool = False,
+    ) -> None:
+        delegate = client.for_reasoning_effort(effort) if effort is not None else client
+        if level is not None:
+            delegate = delegate.for_raccoon_thinking_level(level, explicit_hosted=explicit_hosted)
+        self._base_client = client
+        self._reasoning_effort = effort
+        self._raccoon_thinking_level = level
+        self._delegate = delegate
 
     @property
     def token_count_identity(self) -> tuple[str, str, str] | None:

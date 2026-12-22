@@ -1,5 +1,6 @@
 """Host protocol -> real SDK JSON, including disabled and auxiliary requests."""
 import asyncio
+import base64
 import json
 from contextlib import asynccontextmanager
 
@@ -46,7 +47,7 @@ async def protocol(tmp_path, llm):
             params = {"sessionId": session_id, "prompt": [{"type": "text", "text": "hello"}], "_meta": meta}
         else:
             params = {"cwd": str(cwd or tmp_path), "mcpServers": [], "_meta": meta}
-            if method == "session/resume":
+            if method in ("session/resume", "session/load"):
                 params["sessionId"] = session_id
         reader.feed_data((json.dumps({"jsonrpc": "2.0", "id": seq, "method": method, "params": params}) + "\n").encode())
         while True:
@@ -214,6 +215,9 @@ async def test_hosted_off_is_derived_without_mutating_session_preference(tmp_pat
         state = state_for(await request({"raccoonThinkingLevel": "off"}))
         await state.session_llm.generate([Message(role="user", content="hello")], thinking_enabled=state.thinking_enabled)
         assert calls[-1].get("raccoon_thinking_level") == expected
+        child = state.session_llm.for_model("opaque")
+        await child.generate([Message(role="user", content="hello")], thinking_enabled=True)
+        assert calls[-1].get("raccoon_thinking_level") == expected
         assert state.raccoon_thinking_level == "off"
 
 async def test_native_main_fast_and_auxiliary_false_are_distinct(tmp_path):
@@ -253,6 +257,9 @@ async def test_child_and_rebinding_derive_from_original_preference(
         messages = [Message(role="user", content="hello")]
         await state.session_llm.generate(messages, thinking_enabled=state.thinking_enabled)
         assert calls[-1].get("raccoon_thinking_level") == parent_expected
+        state.session_llm.bind(base.for_model("parent"))
+        await state.session_llm.generate(messages, thinking_enabled=True)
+        assert calls[-1].get("raccoon_thinking_level") == parent_expected
         child = state.session_llm.for_model("child")
         await child.generate(messages, thinking_enabled=state.thinking_enabled)
         assert calls[-1]["raccoon_thinking_level"] == child_expected
@@ -265,6 +272,7 @@ async def test_child_and_rebinding_derive_from_original_preference(
 async def test_initialize_advertises_unified_thinking_protocol(tmp_path):
     async with wire_client() as (base, _), protocol(tmp_path, base) as (request, _):
         reply = await request({}, method="initialize")
+        assert reply["result"]["_meta"]["promptThinking"] == {"protocolVersion": 1}
         assert reply["result"]["_meta"]["raccoonThinking"] == {"protocolVersion": 1}
 
 
@@ -355,7 +363,7 @@ async def test_switch_to_native_model_preserves_preference_and_respects_catalog(
     ("reasoning_effort", "max", "medium"),
     ("reasoning_effort", "max", None),
 ])
-async def test_smaller_model_restore_uses_new_preferences_before_and_after_binding(
+async def test_smaller_model_restore_commits_new_preferences_with_binding(
     tmp_path, preference_key, initial, next_value,
 ):
     async with wire_client(model="gpt-6-astra") as (base, calls):
@@ -381,7 +389,7 @@ async def test_smaller_model_restore_uses_new_preferences_before_and_after_bindi
             restored = state_for(created)
             assert restored.pending_llm_binding["model"] == "gpt-6-small"
             assert restored.session_llm.model == "gpt-6-astra"
-            assert getattr(restored.session_llm, "_" + preference_key) == next_value
+            assert getattr(restored.session_llm, "_" + preference_key) == initial
             assert getattr(first.session_llm, "_" + preference_key) == initial
             # A second restore without an explicit target must retain the pending
             # binding while keeping the newly supplied (or reset) preference.
@@ -389,7 +397,7 @@ async def test_smaller_model_restore_uses_new_preferences_before_and_after_bindi
             assert "result" in await request(meta, method="session/resume", session_id=session_id)
             restored = state_for(created)
             assert restored.pending_llm_binding["model"] == "gpt-6-small"
-            assert getattr(restored.session_llm, "_" + preference_key) == next_value
+            assert getattr(restored.session_llm, "_" + preference_key) == initial
             messages = [Message(role="user", content="hello")]
             for model in ("gpt-6-astra", "gpt-6-small"):
                 if model == "gpt-6-small":
@@ -399,12 +407,15 @@ async def test_smaller_model_restore_uses_new_preferences_before_and_after_bindi
                     assert restored.pending_llm_binding is None
                 await restored.session_llm.generate(messages, thinking_enabled=True)
                 assert calls[-1]["model"] == model
+                if model == "gpt-6-astra":
+                    assert calls[-1][preference_key] == initial
+                    continue
                 if preference_key == "raccoon_thinking_level":
                     assert calls[-1].get(preference_key) == next_value
                 elif next_value is not None:
                     assert calls[-1]["reasoning_effort"] == "medium"
                 else:
-                    assert calls[-1].get("reasoning_effort") != "xhigh"
+                    assert calls[-1].get("reasoning_effort") not in {"max", "xhigh"}
 
 
 @pytest.mark.parametrize("api_base", [
@@ -451,3 +462,944 @@ def test_gateway_unmanaged_catalog_model_keeps_native_wire():
         "managed": False, "supported": False, "can_disable": False, "display_levels": []}}
     body = client._request_body_params([], None, max_tokens=8192, thinking_enabled=False, stream=False)
     assert body["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("window", [48000, 400000])
+async def test_prompt_switches_model_and_level_together_without_catalog(tmp_path, window):
+    async with wire_client(model="old") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {}
+        created = await request({"executionProfile": "standard"})
+        state = state_for(created)
+        session_id = created["result"]["sessionId"]
+        binding = {"source": "builtin", "model": "new", "contextWindow": window, "maxTokens": 4000}
+        for meta, expected in [
+            ({"llmBinding": binding, "raccoonThinkingLevel": "level_4"}, "level_4"),
+            ({"raccoonThinkingLevel": "off"}, "off"),
+            ({}, "off"),
+        ]:
+            calls.clear()
+            reply = await request(meta, method="session/prompt", session_id=session_id)
+            assert "result" in reply, reply
+            body = next(call for call in calls if call.get("stream"))
+            assert body["model"] == "new"
+            assert body["raccoon_thinking_level"] == expected
+            assert "reasoning_effort" not in body
+            assert state.raccoon_thinking_level == expected
+            assert state.agent.thinking_enabled
+            assert state.resume_params.field_meta["raccoon_thinking_level"] == expected
+        assert not hasattr(base._client, "raccoon_thinking_level")
+
+
+async def test_missing_catalog_new_and_resume_use_explicit_hosted_level(tmp_path):
+    async with wire_client(model="opaque") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {}
+        created = await request({"raccoonThinkingLevel": "level_3"})
+        for level in ("level_3", "level_5"):
+            if level == "level_5":
+                reply = await request({"raccoonThinkingLevel": level}, method="session/resume",
+                                      session_id=created["result"]["sessionId"])
+                assert "result" in reply
+            state = state_for(created)
+            messages = [Message(role="user", content="hello")]
+            await state.session_llm.generate(messages, thinking_enabled=True)
+            assert calls[-1]["raccoon_thinking_level"] == level
+            await state.session_llm.generate(messages, thinking_enabled=False)
+            assert "raccoon_thinking_level" not in calls[-1]
+
+
+async def test_prompt_rejection_isolated_and_native_effort_persists(tmp_path):
+    async with wire_client(model="gpt-5") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        first = await request({"reasoningEffort": "medium"})
+        second = await request({})
+        state = state_for(first)
+        for invalid in ({"reasoningEffort": None}, {"reasoningEffort": "bad"},
+                        {"raccoonThinkingLevel": "level_2", "reasoningEffort": "high"},
+                        {"raccoonThinkingLevel": "level_2"}):
+            reply = await request({"llmBinding": {"source": "builtin", "model": "wrong",
+                                                  "contextWindow": 300000}, **invalid},
+                                  method="session/prompt", session_id=first["result"]["sessionId"])
+            assert reply["error"]["code"] == -32602, reply
+            assert state.session_llm.model == "gpt-5"
+            assert state.reasoning_effort == "medium"
+        assert not calls
+        for session, meta, expected in [(second, {"reasoningEffort": "high"}, "high"),
+                                        (first, {}, "medium"), (second, {}, "high")]:
+            calls.clear()
+            result = await request(meta, method="session/prompt", session_id=session["result"]["sessionId"])
+            assert "result" in result, result
+            body = next(call for call in calls if call.get("stream"))
+            assert body["reasoning_effort"] == expected
+            assert "raccoon_thinking_level" not in body
+
+
+async def test_deferred_resume_keeps_explicit_target_level_without_catalog(tmp_path):
+    async with wire_client(model="old") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {}
+        created = await request({})
+        session_id = created["result"]["sessionId"]
+        meta = {"llmBinding": {"source": "builtin", "model": "new", "contextWindow": 48000, "maxTokens": 4000},
+                "raccoonThinkingLevel": "level_5"}
+        assert "result" in await request(meta, method="session/resume", session_id=session_id)
+        assert state_for(created).pending_llm_binding["model"] == "new"
+        assert "result" in await request({}, method="session/prompt", session_id=session_id)
+        body = next(call for call in calls if call.get("stream"))
+        assert body["model"] == "new"
+        assert body["raccoon_thinking_level"] == "level_5"
+
+
+async def test_prompt_preference_replaces_other_protocol_on_rebind(tmp_path):
+    async with wire_client(model="gpt-5") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {"hosted": CAPABILITY, "gpt-5": {
+            "managed": False, "supported": False, "can_disable": False, "display_levels": []}}
+        created = await request({"reasoningEffort": "medium"})
+        for model, choice, key, value, absent in [
+            ("hosted", {"raccoonThinkingLevel": "level_3"}, "raccoon_thinking_level", "level_3", "reasoning_effort"),
+            ("gpt-5", {"reasoningEffort": "high"}, "reasoning_effort", "high", "raccoon_thinking_level"),
+        ]:
+            calls.clear()
+            meta = {"llmBinding": {"source": "builtin", "model": model, "contextWindow": 300000}, **choice}
+            result = await request(meta, method="session/prompt", session_id=created["result"]["sessionId"])
+            assert "result" in result
+            body = next(call for call in calls if call.get("stream"))
+            assert body[key] == value and absent not in body
+            saved = state_for(created).resume_params.field_meta
+            assert saved[key] == value and absent not in saved
+
+
+@pytest.mark.parametrize("preferred,expected", [("off", "level_1"), ("level_4", "level_4")])
+async def test_prompt_adapts_preference_without_overwriting_it(tmp_path, preferred, expected):
+    async with wire_client(model="original") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {
+            "original": CAPABILITY,
+            "required": {**CAPABILITY, "can_disable": False, "default_level": "level_1"},
+            "unsupported": {"supported": False, "can_disable": True, "default_level": "off", "display_levels": []},
+        }
+        created = await request({})
+        for model, choice, effective in [
+            ("required", {"raccoonThinkingLevel": preferred}, expected),
+            ("unsupported", {}, None),
+            ("original", {}, preferred),
+        ]:
+            calls.clear()
+            binding = {"source": "builtin", "model": model, "contextWindow": 300000}
+            reply = await request({"llmBinding": binding, **choice}, method="session/prompt",
+                                  session_id=created["result"]["sessionId"])
+            assert reply["result"]["_meta"]["ok"] is True
+            body = next(call for call in calls if call.get("stream"))
+            assert body["model"] == model
+            assert body.get("raccoon_thinking_level") == effective
+            assert "reasoning_effort" not in body
+            assert state_for(created).raccoon_thinking_level == preferred
+
+
+@pytest.mark.parametrize("target,explicit,expected", [
+    ("unknown", False, None),
+    ("unknown", True, "level_4"),
+    ("required", False, "level_4"),
+    ("native", False, None),
+])
+async def test_idle_wake_retains_preference_and_its_origin(tmp_path, target, explicit, expected):
+    from tests.test_acp_history_edit import adapter
+
+    async with wire_client(model="original") as (base, calls):
+        base._client.raccoon_thinking_models = {
+            "original": CAPABILITY,
+            "required": {**CAPABILITY, "can_disable": False, "default_level": "level_1"},
+            "native": {"managed": False, "supported": False, "can_disable": False, "display_levels": []},
+        }
+        host = adapter(tmp_path, base)
+        try:
+            created = await host.new_session(str(tmp_path), raccoonThinkingLevel="level_4")
+            handle = created.session_id
+            prompt = [{"type": "text", "text": "hello"}]
+            binding = {"source": "builtin", "model": target, "contextWindow": 300000}
+            choice = {"raccoonThinkingLevel": "level_4"} if explicit else {}
+            for meta in ({"llmBinding": binding, **choice}, {}):
+                if not meta:
+                    await host._start_retirement(handle, host._sessions[handle], idle=True)
+                    assert handle in host._dormant
+                calls.clear()
+                result = await host.prompt(handle, prompt, **meta)
+                assert result.field_meta["ok"] is True
+                body = next(call for call in calls if call.get("stream"))
+                assert body["model"] == target
+                assert body.get("raccoon_thinking_level") == expected
+                assert host._sessions[handle].raccoon_thinking_level == "level_4"
+                if target == "native":
+                    assert not host._sessions[handle].agent.thinking_enabled
+            calls.clear()
+            await host.prompt(handle, prompt, llmBinding={**binding, "model": "original"})
+            body = next(call for call in calls if call.get("stream"))
+            assert body["raccoon_thinking_level"] == "level_4"
+        finally:
+            await host.aclose()
+
+
+async def test_history_edit_reuses_session_model_and_effort(tmp_path):
+    async with wire_client(model="gpt-5") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        created = await request({"reasoningEffort": "medium"})
+        session_id = created["result"]["sessionId"]
+        await request({"turnId": "original"}, method="session/prompt", session_id=session_id)
+        calls.clear()
+        reply = await request({
+            "turnId": "replacement",
+            "historyEdit": {"targetTurnId": "original", "expectedRevisionId": "initial"},
+            "llmBinding": {"source": "builtin", "model": "stale", "contextWindow": 200000},
+            "raccoonThinkingLevel": "level_5",
+        }, method="session/prompt", session_id=session_id)
+        assert reply["result"]["_meta"]["historyRevisionId"] == "replacement"
+        body = next(call for call in calls if call.get("stream"))
+        assert body["model"] == "gpt-5" and body["reasoning_effort"] == "medium"
+        assert state_for(created).reasoning_effort == "medium"
+
+
+@pytest.mark.parametrize("managed", [True, False])
+async def test_protocol_conflict_rejects_before_turn_and_preserves_preferences(tmp_path, managed):
+    from copy import deepcopy
+
+    async with wire_client(model="sn-glm-5-3") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        unmanaged = {"managed": False, "supported": False, "can_disable": False, "display_levels": []}
+        base._client.raccoon_thinking_models = {base.model: CAPABILITY if managed else unmanaged}
+        original = {"raccoonThinkingLevel": "level_5"} if managed else {"reasoningEffort": "fast"}
+        conflict = {"reasoningEffort": "medium"} if managed else {"raccoonThinkingLevel": "off"}
+        assert (await request(conflict))["error"]["code"] == -32602
+        created = await request(original)
+        state = state_for(created)
+        handle = created["result"]["sessionId"]
+        saved = deepcopy(state.resume_params.field_meta)
+        resume = await request(conflict, method="session/resume", session_id=handle)
+        assert resume["error"]["code"] == -32602
+        assert state_for(created) is state
+        rejected = await request({
+            **conflict, "turnId": "retry-same-id", "selectedConnectorIds": ["review-test"],
+        }, method="session/prompt", session_id=handle)
+        assert rejected["error"]["code"] == -32602
+        assert not calls and not state.source_text and not state.selected_connector_ids
+        assert state.resume_params.field_meta == saved
+        assert not state.agent.session_log.has_turn_binding("retry-same-id")
+        assert state._last_prompt_turn_id == ""
+        reply = await request({"turnId": "retry-same-id"}, method="session/prompt", session_id=handle)
+        assert reply["result"]["_meta"]["ok"] is True
+        body = next(call for call in calls if call.get("stream"))
+        if managed:
+            assert body["raccoon_thinking_level"] == "level_5"
+        else:
+            assert body["reasoning_effort"] == "low"
+            assert "raccoon_thinking_level" not in body
+
+
+@pytest.mark.parametrize("change", [
+    {"contextWindow": 350000}, {"maxTokens": 8000}, {"contextWindow": 48000},
+    {"autoRouting": {"models": [
+        {"model": "unknown", "tags": ["general"], "abilityLevel": 1, "contextWindow": 300000},
+    ]}},
+])
+async def test_same_model_budget_change_retains_explicit_level(tmp_path, change):
+    async with wire_client(model="unknown") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {}
+        binding = {"source": "builtin", "model": base.model, "contextWindow": 300000, "maxTokens": 4000}
+        created = await request({"llmBinding": binding, "raccoonThinkingLevel": "level_4"})
+        for meta in ({"llmBinding": {**binding, **change}}, {}):
+            calls.clear()
+            result = await request(meta, method="session/prompt", session_id=created["result"]["sessionId"])
+            assert result["result"]["_meta"]["ok"] is True
+            body = next(call for call in calls if call.get("stream"))
+            assert body["raccoon_thinking_level"] == "level_4"
+            assert state_for(created).session_llm._delegate._client.explicit_hosted_level is True
+            assert state_for(created).llm_binding == {**binding, **change}
+
+
+async def test_rejected_native_route_does_not_bind_source_or_connectors(tmp_path):
+    async with wire_client(model="gpt-5") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        created = await request({"reasoningEffort": "medium"})
+        state = state_for(created)
+        rejected = await request({
+            "turnId": "not-accepted", "raccoonThinkingLevel": "level_3",
+            "selectedConnectorIds": ["review-test"],
+        }, method="session/prompt", session_id=created["result"]["sessionId"])
+        assert rejected["error"]["code"] == -32602
+        assert not state.source_text and not state.selected_connector_ids
+        assert "selected_connector_ids" not in state.resume_params.field_meta
+        assert not state.agent.session_log.has_turn_binding("not-accepted")
+        assert state._last_prompt_turn_id == ""
+        assert not calls
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_profile_revision_preserves_explicit_level_only_on_same_endpoint(tmp_path, monkeypatch, deferred):
+    async with wire_client(model="unknown") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {}
+
+        def profile(binding, *, fallback_client):
+            client = fallback_client.for_model(binding["model"])
+            if binding["profileRevision"] == "changed-endpoint":
+                client.api_base = "https://other.example/v1"
+            return client
+
+        monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+        binding = {"version": 2, "source": "profile", "profileId": "host", "routingMode": "manual",
+                   "model": base.model, "contextWindow": 300000, "profileRevision": "initial"}
+        if deferred:
+            created = await request({"llmBinding": {**binding, "profileRevision": "changed-endpoint"}})
+            binding = {**binding, "contextWindow": 48000}
+            resumed = await request({"llmBinding": binding, "raccoonThinkingLevel": "level_4"},
+                                    method="session/resume", session_id=created["result"]["sessionId"])
+            assert "result" in resumed and state_for(created).pending_llm_binding
+        else:
+            created = await request({"llmBinding": binding, "raccoonThinkingLevel": "level_4"})
+        for revision, inherited in [("refresh", False), ("changed-endpoint", True)]:
+            calls.clear()
+            result = await request({"llmBinding": {**binding, "profileRevision": revision}},
+                                   method="session/prompt", session_id=created["result"]["sessionId"])
+            assert result["result"]["_meta"]["ok"] is True
+            body = next(call for call in calls if call.get("stream"))
+            assert body.get("raccoon_thinking_level") == (None if inherited else "level_4")
+            assert state_for(created).session_llm._delegate._client.explicit_hosted_level is (not inherited)
+
+
+async def test_prompt_validates_against_new_target_before_switching(tmp_path):
+    async with wire_client(model="hosted") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {
+            "hosted": CAPABILITY,
+            "native": {"managed": False, "supported": False, "can_disable": False, "display_levels": []},
+        }
+        created = await request({"raccoonThinkingLevel": "level_3"})
+        handle = created["result"]["sessionId"]
+        state = state_for(created)
+        original = state.llm_binding
+        binding = {"source": "builtin", "model": "native", "contextWindow": 48000}
+        rejected = await request({"llmBinding": binding, "raccoonThinkingLevel": "off", "turnId": "switch"},
+                                 method="session/prompt", session_id=handle)
+        assert rejected["error"]["code"] == -32602
+        assert not calls and not state.agent.session_log.has_turn_binding("switch")
+        assert state.llm_binding == original and state.session_llm.model == "hosted"
+        assert state.raccoon_thinking_level == "level_3"
+        result = await request({"llmBinding": binding, "reasoningEffort": "medium", "turnId": "switch"},
+                               method="session/prompt", session_id=handle)
+        assert result["result"]["_meta"]["ok"] is True
+        assert state.session_llm.model == "native" and state.reasoning_effort == "medium"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_profile_lookup_reserves_only_its_session_until_settled(tmp_path, monkeypatch, cancel):
+    from threading import Event
+
+    from box_agent.acp import RequestError
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    entered, release = Event(), Event()
+
+    def profile(binding, *, fallback_client):
+        entered.set()
+        assert release.wait(10)
+        return fallback_client.for_model(binding["model"])
+
+    monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        binding = {"version": 2, "source": "profile", "profileId": "host", "routingMode": "manual",
+                   "model": "new", "contextWindow": 300000, "profileRevision": "r"}
+        handle = await new(rpc, tmp_path)
+        peer = await new(rpc, tmp_path)
+        original = host._sessions[handle]
+        restore = {"sessionId": handle, "cwd": str(tmp_path), "mcpServers": []}
+        running = asyncio.create_task(prompt(rpc, handle, llmBinding=binding, turnId="switch"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            if cancel:
+                await rpc("session/cancel", {"sessionId": handle, "_meta": {"turnId": "switch"}}, notify=True)
+                assert (await asyncio.wait_for(running, 2))["stopReason"] == "cancelled"
+            legacy = "acp-v1-" + base64.urlsafe_b64encode(handle.encode()).decode().rstrip("=")
+            for method in ("session/resume", "session/load"):
+                for alias in (handle, legacy):
+                    with pytest.raises(RequestError) as busy:
+                        await asyncio.wait_for(rpc(method, {**restore, "sessionId": alias}), 2)
+                    assert busy.value.code == -32010 and busy.value.data["code"] == "SESSION_BUSY"
+            assert host._sessions[handle] is original and not original._closed
+            assert (await asyncio.wait_for(prompt(rpc, peer), 3))["_meta"]["ok"]
+            release.set()
+            if not cancel:
+                assert (await asyncio.wait_for(running, 3))["_meta"]["ok"]
+            await asyncio.wait_for(asyncio.gather(*tuple(host._session_creation_tasks)), 3)
+            assert handle not in host._waking_prompts
+            assert original.agent.session_log.has_turn_binding("switch") is (not cancel)
+            bodies = [json.loads(request.content) for request in requests]
+            assert [body["model"] for body in bodies if body.get("stream")] == (["test"] if cancel else ["test", "new"])
+            await rpc("session/resume", {**restore, "sessionId": legacy})
+            assert legacy in host._sessions
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize("model,change,expected", [
+    ("new", {"contextWindow": 49000}, "level_5"),
+    ("new", {"maxTokens": 5000}, "level_5"),
+    ("old", {"contextWindow": 320000}, None),
+    ("old", {}, None),
+])
+async def test_deferred_resume_level_belongs_to_target_across_budget_changes_and_wake(
+    tmp_path, model, change, expected,
+):
+    from tests.test_acp_history_edit import adapter
+
+    async with wire_client(model="old") as (base, calls):
+        base._client.raccoon_thinking_models = {}
+        host = adapter(tmp_path, base)
+        old = {"source": "builtin", "model": "old", "contextWindow": 300000, "maxTokens": 4000}
+        target = {**old, "model": "new", "contextWindow": 48000}
+        try:
+            handle = (await host.new_session(str(tmp_path), llmBinding=old)).session_id
+            await host.resume_session(str(tmp_path), handle, llmBinding=target, raccoonThinkingLevel="level_5")
+            assert host._sessions[handle].pending_llm_binding == target
+            selected = {**(target if model == "new" else old), **change}
+            for meta in ({"llmBinding": selected}, {}):
+                if not meta:
+                    await host._start_retirement(handle, host._sessions[handle], idle=True)
+                calls.clear()
+                reply = await host.prompt(handle, [{"type": "text", "text": "hello"}], **meta)
+                assert reply.field_meta["ok"]
+                body = next(call for call in calls if call.get("stream"))
+                assert body["model"] == model
+                assert body.get("raccoon_thinking_level") == expected
+                state = host._sessions[handle]
+                assert state.llm_binding == selected and state.pending_llm_binding is None
+                assert state.raccoon_thinking_level == "level_5"
+                assert state.session_llm._delegate._client.explicit_hosted_level is (expected is not None)
+        finally:
+            await host.aclose()
+
+
+@pytest.mark.parametrize("reject_preflight,initial,restore_after_idle", [
+    (False, None, False), (True, None, False), (True, "max", False), (True, "max", True),
+])
+async def test_native_fallback_after_deferred_hosted_off(
+    tmp_path, monkeypatch, reject_preflight, initial, restore_after_idle,
+):
+    from box_agent.context_input import DefaultContextEngine, PreparedContext
+    from tests.test_acp_history_edit import adapter
+
+    async with wire_client(model="sn-glm-5-3") as (base, calls):
+        base._client.raccoon_thinking_models = {
+            base.model: {"managed": False, "supported": False, "can_disable": False, "display_levels": []},
+            "hosted": CAPABILITY,
+        }
+        host = adapter(tmp_path, base)
+        old = {"source": "builtin", "model": base.model, "contextWindow": 300000, "maxTokens": 4000}
+        target = {**old, "model": "hosted", "contextWindow": 48000}
+        try:
+            choice = {"reasoningEffort": initial} if initial else {}
+            handle = (await host.new_session(str(tmp_path), llmBinding=old, **choice)).session_id
+            await host.resume_session(str(tmp_path), handle, llmBinding=target, raccoonThinkingLevel="off")
+            if restore_after_idle:
+                await host._start_retirement(handle, host._sessions[handle], idle=True)
+                await host.resume_session(str(tmp_path), handle, raccoonThinkingLevel="off")
+            prompt = [{"type": "text", "text": "hello"}]
+            if reject_preflight:
+                async def blocked(self, messages, **kwargs):
+                    return PreparedContext(messages, messages, blocked_reason="does not fit")
+
+                monkeypatch.setattr(DefaultContextEngine, "apreview_request", blocked)
+                failed = await host.prompt(handle, prompt)
+                assert failed.field_meta["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+                assert not any(call.get("stream") for call in calls)
+            for wake in (False, True):
+                if wake:
+                    await host._start_retirement(handle, host._sessions[handle], idle=True)
+                calls.clear()
+                meta = {} if wake or reject_preflight else {"llmBinding": old}
+                await host.prompt(handle, prompt, **meta)
+                body = next(call for call in calls if call.get("stream"))
+                assert body["model"] == base.model and body["reasoning_effort"] == (initial or "low")
+                assert "raccoon_thinking_level" not in body
+                assert host._sessions[handle].agent.thinking_enabled is bool(initial)
+                if reject_preflight:
+                    assert host._sessions[handle].reasoning_effort == initial
+                    assert host._sessions[handle].raccoon_thinking_level is None
+        finally:
+            await host.aclose()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_unknown_gateway_rejects_prompt_effort_without_losing_preference(tmp_path, switch):
+    async with wire_client(model="old") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {"old": CAPABILITY} if switch else {}
+        created = await request({"raccoonThinkingLevel": "level_5"})
+        handle = created["result"]["sessionId"]
+        state = state_for(created)
+        meta = {"turnId": "retry", "reasoningEffort": "high"}
+        if switch:
+            meta["llmBinding"] = {"source": "builtin", "model": "unknown", "contextWindow": 48000}
+        rejected = await request(meta, method="session/prompt", session_id=handle)
+        assert rejected["error"]["code"] == -32602
+        assert not calls and not state.agent.session_log.has_turn_binding("retry")
+        assert state.resume_params.field_meta["raccoon_thinking_level"] == "level_5"
+        assert state.reasoning_effort is None
+        reply = await request({"turnId": "retry"}, method="session/prompt", session_id=handle)
+        assert reply["result"]["_meta"]["ok"]
+        body = next(call for call in calls if call.get("stream"))
+        assert body["model"] == "old" and body["raccoon_thinking_level"] == "level_5"
+
+
+async def test_unknown_gateway_keeps_legacy_session_effort(tmp_path):
+    async with wire_client(model="unknown") as (base, calls), protocol(tmp_path, base) as (request, state_for):
+        base._client.raccoon_thinking_models = {}
+        created = await request({"reasoningEffort": "medium"})
+        handle = created["result"]["sessionId"]
+        assert state_for(created).reasoning_effort == "medium"
+        for method in ("session/resume", "session/load"):
+            restored = await request({"reasoningEffort": "high"}, method=method, session_id=handle)
+            assert "result" in restored and state_for(created).reasoning_effort == "high"
+        assert (await request({}, method="session/prompt", session_id=handle))["result"]["_meta"]["ok"]
+        body = next(call for call in calls if call.get("stream"))
+        assert "reasoning_effort" not in body and "raccoon_thinking_level" not in body
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["general_loop", "batch_files"])
+@pytest.mark.parametrize("model,window,auto,parent,child", [
+    ("hosted", 48000, False, "level_5", "level_5"),
+    ("sn-glm-5-3", 48000, False, "low", "low"),
+    ("unknown", 350000, False, "level_5", None),
+    ("unknown", 350000, True, "level_5", None),
+])
+async def test_prompt_delegation_uses_committed_thinking_and_main_only_fallback(
+    tmp_path, batch, model, window, auto, parent, child,
+):
+    source = tmp_path / "input.txt"
+    source.write_text("Revenue is 42.")
+    task = {"task": "Summarize the assigned material"}
+    if batch:
+        task["files"] = [str(source)]
+        task["required_tools"] = ["read_file"]
+    tools = iter([("tool_search", {"tool_names": ["sub_agent"]}), ("sub_agent", task)])
+    requests = []
+
+    def respond(payload):
+        streaming = payload.get("stream")
+        message = {"role": "assistant", "content": "ok"}
+        choice = {"index": 0, "finish_reason": "stop"}
+        if streaming or (batch and len(requests) == 2):
+            requests.append(payload)
+            tool = next(tools, None)
+            if tool:
+                name, args = tool
+                message = {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": name, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }]}
+                choice["finish_reason"] = "tool_calls"
+        body = {"id": "reply", "created": 1, "model": model, "choices": [choice]}
+        if streaming:
+            choice["delta"] = message
+            body["object"] = "chat.completion.chunk"
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  text="data: " + json.dumps(body) + "\n\ndata: [DONE]\n\n")
+        choice["message"] = message
+        return httpx.Response(200, json={**body, "object": "chat.completion"})
+
+    async with wire_client(model="old", respond=respond) as (base, _), protocol(tmp_path, base) as (request, _):
+        base._client.raccoon_thinking_models = {
+            "old": CAPABILITY, "hosted": CAPABILITY,
+            "sn-glm-5-3": {"managed": False, "supported": False, "can_disable": False, "display_levels": []},
+        }
+        native = model == "sn-glm-5-3"
+        old = {"source": "builtin", "model": "old", "contextWindow": 300000, "maxTokens": 4000}
+        created = await request({"llmBinding": old, **({"raccoonThinkingLevel": "off"} if native else {})})
+        target = {**old, "model": model, "contextWindow": window}
+        if auto:
+            target["autoRouting"] = {"models": [{
+                "model": model, "tags": ["general", "analysis"], "abilityLevel": 5,
+                "maxTokens": 4000, "contextWindow": window,
+            }]}
+        meta = {"llmBinding": target, **({} if native else {"raccoonThinkingLevel": "level_5"})}
+        reply = await request(meta, method="session/prompt", session_id=created["result"]["sessionId"])
+        assert reply["result"]["_meta"]["ok"]
+        assert [body["model"] for body in requests] == [model] * 4
+        assert bool(requests[2].get("stream")) is not batch
+        key = "reasoning_effort" if native else "raccoon_thinking_level"
+        assert [body.get(key) for body in requests] == [parent, parent, child, parent]
+
+
+async def test_private_deployment_gateway_accepts_explicit_level_without_catalog(tmp_path, monkeypatch):
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://office.corp.internal")
+    async with wire_client(model="cloud-model") as (base, calls), protocol(tmp_path, base) as (request, _):
+        base.api_base = base._client.api_base = "https://office.corp.internal/api/web/llm/v2"
+        created = await request({"raccoonThinkingLevel": "level_3"})
+        assert "result" in created
+        handle = created["result"]["sessionId"]
+        reply = await request({
+            "llmBinding": {"source": "builtin", "model": "cloud-next", "contextWindow": 200000},
+            "raccoonThinkingLevel": "level_5",
+        }, method="session/prompt", session_id=handle)
+        assert reply["result"]["_meta"]["ok"]
+        body = next(call for call in calls if call.get("stream"))
+        assert body["model"] == "cloud-next" and body["raccoon_thinking_level"] == "level_5"
+
+
+async def test_trailing_slash_api_base_preserves_explicit_hosted_level(tmp_path, monkeypatch):
+    async with wire_client(model="opaque") as (base, calls), protocol(tmp_path, base) as (request, _):
+        base._client.raccoon_thinking_models = {}
+        base.api_base = base._client.api_base = "https://api.xiaohuanxiong.com/v1"
+
+        def profile(binding, *, fallback_client):
+            client = fallback_client.for_model(binding["model"])
+            url = (
+                "https://api.xiaohuanxiong.com/v1/"
+                if binding["profileRevision"] == "rev-b"
+                else "https://api.xiaohuanxiong.com/v1"
+            )
+            client.api_base = client._client.api_base = url
+            return client
+
+        monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+        bind_a = {
+            "source": "profile", "version": 2, "profileId": "p", "profileRevision": "rev-a",
+            "routingMode": "manual", "model": "opaque", "contextWindow": 200000,
+        }
+        created = await request({"llmBinding": bind_a, "raccoonThinkingLevel": "level_4"})
+        handle = created["result"]["sessionId"]
+        reply = await request(
+            {"llmBinding": {**bind_a, "profileRevision": "rev-b"}},
+            method="session/prompt", session_id=handle,
+        )
+        assert reply["result"]["_meta"]["ok"]
+        body = next(call for call in calls if call.get("stream"))
+        assert body["raccoon_thinking_level"] == "level_4"
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_history_edit_preserves_active_model_and_defers_switch_until_normal_prompt(tmp_path, native):
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = {
+            "large": CAPABILITY, "small": CAPABILITY,
+            "sn-glm-5-3": {"managed": False, "supported": False, "can_disable": False, "display_levels": []},
+        }
+        large = {"source": "builtin", "model": "sn-glm-5-3" if native else "large",
+                 "contextWindow": 300000, "maxTokens": 4000}
+        small = {**large, "model": "small", "contextWindow": 48000}
+        preference = {"reasoningEffort": "fast"} if native else {"raccoonThinkingLevel": "level_2"}
+        level = "off" if native else "level_5"
+        handle = await new(rpc, tmp_path, llmBinding=large, **preference)
+        assert (await prompt(rpc, handle, turnId="original"))["_meta"]["ok"]
+        await rpc("session/resume", {
+            "sessionId": handle, "cwd": str(tmp_path), "mcpServers": [],
+            "_meta": {"llmBinding": small, "raccoonThinkingLevel": level},
+        })
+        requests.clear()
+        reply = await prompt(rpc, handle, turnId="replacement",
+                             historyEdit={"targetTurnId": "original", "expectedRevisionId": "initial"})
+        assert reply["_meta"]["historyRevisionId"] == "replacement"
+        body = next(body for req in requests if (body := json.loads(req.content)).get("stream"))
+        assert body["model"] == large["model"]
+        assert body.get("reasoning_effort") == ("low" if native else None)
+        assert body.get("raccoon_thinking_level") == (None if native else "level_2")
+        assert host._sessions[handle].pending_llm_binding == small
+        for wake in (False, True):
+            if wake:
+                await host._start_retirement(handle, host._sessions[handle], idle=True)
+            requests.clear()
+            assert (await prompt(rpc, handle))["_meta"]["ok"]
+            body = next(body for req in requests if (body := json.loads(req.content)).get("stream"))
+            assert body["model"] == "small" and body["raccoon_thinking_level"] == level
+            assert "reasoning_effort" not in body
+            assert host._sessions[handle].pending_llm_binding is None
+
+
+@pytest.mark.parametrize("meta", [
+    {"raccoonThinkingLevel": "off"},
+    {"llmBinding": {"source": "builtin", "model": "other", "contextWindow": 300000},
+     "raccoonThinkingLevel": "level_1"},
+    {"llmBinding": {"source": "builtin", "model": "other", "contextWindow": -1}},
+])
+async def test_legacy_prompt_validates_before_creating_session(tmp_path, monkeypatch, meta):
+    from box_agent.acp import RequestError
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    root = tmp_path / "sessions"
+    monkeypatch.setattr("box_agent.acp._session_storage_root", lambda _: root)
+    async with wire_agent(tmp_path, api_base="https://inference.example/v1") as (rpc, host, requests, _):
+        peer = await new(rpc, tmp_path)
+        before = set(root.iterdir())
+        for _ in range(3):
+            with pytest.raises(RequestError) as invalid:
+                await prompt(rpc, "legacy", turnId="retry", **meta)
+            assert invalid.value.code == -32602
+            assert set(host._sessions) == {peer}
+            assert set(root.iterdir()) == before
+        assert not requests
+        assert (await prompt(rpc, peer))["_meta"]["ok"]
+        model = {"source": "builtin", "model": "gpt-5", "contextWindow": 300000}
+        corrected = await prompt(rpc, "legacy", turnId="retry", reasoningEffort="medium", llmBinding=model)
+        assert corrected["_meta"]["ok"]
+        assert len(host._sessions) == 2
+        body = next(body for req in reversed(requests) if (body := json.loads(req.content)).get("stream"))
+        assert body["model"] == "gpt-5" and body["reasoning_effort"] == "medium"
+
+
+async def test_legacy_prompt_keeps_stricter_effort_validation_on_unknown_gateway(tmp_path):
+    from box_agent.acp import RequestError
+    from tests.test_acp_org_billing import prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = {}
+        with pytest.raises(RequestError) as invalid:
+            await prompt(rpc, "legacy", turnId="retry", reasoningEffort="medium")
+        assert invalid.value.code == -32602
+        assert not host._sessions and not requests
+        reply = await prompt(rpc, "legacy", turnId="retry", raccoonThinkingLevel="level_3")
+        assert reply["_meta"]["ok"]
+        body = next(body for req in requests if (body := json.loads(req.content)).get("stream"))
+        assert body["raccoon_thinking_level"] == "level_3"
+
+
+@pytest.mark.parametrize("choice", ["new_small", "update_pending", "replace_pending"])
+async def test_local_reply_retains_latest_model_and_level(tmp_path, choice):
+    from box_agent.input_policy import InputPolicy
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small", "larger"), CAPABILITY)
+        old = {"source": "builtin", "model": "large", "contextWindow": 300000, "maxTokens": 4000}
+        small = {**old, "model": "small", "contextWindow": 48000}
+        larger = {**old, "model": "larger", "contextWindow": 350000}
+        handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
+        if choice != "new_small":
+            await rpc("session/resume", {
+                "sessionId": handle, "cwd": str(tmp_path), "mcpServers": [],
+                "_meta": {"llmBinding": small, "raccoonThinkingLevel": "level_5"},
+            })
+        target = larger if choice == "replace_pending" else small
+        meta = {"turnId": "local", "raccoonThinkingLevel": "off"}
+        if choice != "update_pending":
+            meta["llmBinding"] = target
+        reply = await rpc("session/prompt", {
+            "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}], "_meta": meta,
+        })
+        assert reply["stopReason"] == "end_turn" and not requests
+        state = host._sessions[handle]
+        if target == small:
+            assert state.llm_binding == old and state.raccoon_thinking_level == "level_2"
+            assert state.pending_llm_binding == small and state.pending_model.raccoon_thinking_level == "off"
+        else:
+            assert state.llm_binding == larger and state.pending_model is None
+        for wake in (False, True):
+            if wake:
+                await host._start_retirement(handle, host._sessions[handle], idle=True)
+            requests.clear()
+            assert (await prompt(rpc, handle))["_meta"]["ok"]
+            body = next(body for req in requests if (body := json.loads(req.content)).get("stream"))
+            assert body["model"] == target["model"] and body["raccoon_thinking_level"] == "off"
+            assert host._sessions[handle].pending_model is None
+
+
+@pytest.mark.parametrize("host_restores", [False, True])
+async def test_pending_local_choice_survives_idle_trim_and_history_edit(tmp_path, host_restores):
+    from box_agent.input_policy import InputPolicy
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._MAX_IDLE_SESSIONS = 2
+        host._llm._client.raccoon_thinking_models = {"large": CAPABILITY, "small": CAPABILITY}
+        host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
+        old = {"source": "builtin", "model": "large", "contextWindow": 300000, "maxTokens": 4000}
+        small = {**old, "model": "small", "contextWindow": 48000}
+        handles = []
+        for _ in range(5):
+            handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2",
+                               idleSessionResume=host_restores)
+            handles.append(handle)
+            if len(handles) == 1:
+                store = host._sessions[handle].agent.session_log
+                assert (await prompt(rpc, handle, turnId="first"))["_meta"]["ok"]
+            await rpc("session/prompt", {
+                "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}],
+                "_meta": {"turnId": "local", "llmBinding": small, "raccoonThinkingLevel": "off"},
+            })
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert len(host._sessions) == 2 and store._closed
+        handle = handles[0]
+        assert handle in host._dormant
+        requests.clear()
+        reply = await prompt(rpc, handle, turnId="replacement",
+                             historyEdit={"targetTurnId": "first", "expectedRevisionId": "initial"})
+        assert reply["_meta"]["historyRevisionId"] == "replacement"
+        assert host._sessions[handle].pending_llm_binding == small
+        assert (await prompt(rpc, handle))["_meta"]["ok"]
+        bodies = [json.loads(req.content) for req in requests]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in bodies if b.get("stream")] == [
+            ("large", "level_2"), ("small", "off"),
+        ]
+        assert host._sessions[handle].pending_model is None
+
+
+@pytest.mark.parametrize("method", ["session/resume", "session/load"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_cross_handle_restore_replaces_dormant_alias_only_on_success(tmp_path, method, reverse):
+    from box_agent.acp import RequestError
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = {"large": CAPABILITY, "small": CAPABILITY}
+        old = {"source": "builtin", "model": "large", "contextWindow": 300000, "maxTokens": 4000}
+        handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_5")
+        alias = "acp-v1-" + base64.urlsafe_b64encode(handle.encode()).decode().rstrip("=")
+        params = {"cwd": str(tmp_path), "mcpServers": []}
+        if reverse:
+            await rpc(method, {**params, "sessionId": alias, "_meta": {
+                "llmBinding": old, "raccoonThinkingLevel": "level_5",
+            }})
+            handle, alias = alias, handle
+        await host._start_retirement(handle, host._sessions[handle], idle=True)
+        dormant = host._dormant[handle]
+        restore = {**params, "sessionId": alias, "_meta": {
+            "llmBinding": {**old, "model": "small", "contextWindow": 48000}, "raccoonThinkingLevel": "off",
+        }}
+        with pytest.raises(RequestError):
+            await rpc(method, {**restore, "cwd": str(tmp_path / "wrong-workspace")})
+        assert host._dormant[handle] is dormant
+        await rpc(method, restore)
+        state = host._sessions[alias]
+        assert (await prompt(rpc, alias))["_meta"]["ok"]
+        requests.clear()
+        with pytest.raises(RequestError) as stale:
+            await prompt(rpc, handle)
+        assert stale.value.code == -32012 and not requests
+        assert host._sessions[alias] is state and handle not in host._dormant
+        assert (await prompt(rpc, alias))["_meta"]["ok"]
+        body = next(b for req in requests if (b := json.loads(req.content)).get("stream"))
+        assert body["model"] == "small" and body["raccoon_thinking_level"] == "off"
+
+
+@pytest.mark.parametrize("method", ["session/resume", "session/load"])
+@pytest.mark.parametrize("target", ["omitted", "repeat", "replace", "alternate_handle"])
+async def test_host_restore_after_idle_trim_keeps_pending_model_preflight(tmp_path, method, target):
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._MAX_IDLE_SESSIONS = 1
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small", "larger"), CAPABILITY)
+        old = {"source": "builtin", "model": "large", "contextWindow": 300000, "maxTokens": 4000}
+        small = {**old, "model": "small", "contextWindow": 48000}
+        larger = {**old, "model": "larger", "contextWindow": 350000}
+        handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
+        assert (await prompt(rpc, handle, turnId="first"))["_meta"]["ok"]
+        params = {"cwd": str(tmp_path), "mcpServers": []}
+        await rpc("session/resume", {**params, "sessionId": handle, "_meta": {
+            "llmBinding": small, "raccoonThinkingLevel": "off",
+        }})
+        await new(rpc, tmp_path)
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert host._dormant[handle].pending_model.llm_binding == small
+
+        meta = {"raccoonThinkingLevel": "level_3"}
+        if target == "alternate_handle":
+            handle = "acp-v1-" + base64.urlsafe_b64encode(handle.encode()).decode().rstrip("=")
+        elif target == "repeat":
+            meta["llmBinding"] = small
+        elif target == "replace":
+            meta["llmBinding"] = larger
+        await rpc(method, {**params, "sessionId": handle, "_meta": meta})
+        state = host._sessions[handle]
+        requests.clear()
+        if target == "replace":
+            assert state.llm_binding == larger and state.pending_model is None
+        else:
+            assert state.llm_binding == old and state.pending_llm_binding == small
+            await prompt(rpc, handle, turnId="edited",
+                         historyEdit={"targetTurnId": "first", "expectedRevisionId": "initial"})
+            assert state.pending_llm_binding == small
+        assert (await prompt(rpc, handle, turnId="next"))["_meta"]["ok"]
+        calls = [json.loads(req.content) for req in requests]
+        expected = [("larger", "level_3")] if target == "replace" else [("large", "level_2"), ("small", "level_3")]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in calls if b.get("stream")] == expected
+        assert state.pending_model is None
+
+
+@pytest.mark.parametrize("method", ["session/resume", "session/load"])
+async def test_cross_handle_restore_keeps_pending_target_and_accepts_new_preference(tmp_path, method):
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = {"large": CAPABILITY, "small": CAPABILITY}
+        old = {"source": "builtin", "model": "large", "contextWindow": 300000, "maxTokens": 4000}
+        small = {**old, "model": "small", "contextWindow": 48000}
+        handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
+        legacy = "acp-v1-" + base64.urlsafe_b64encode(handle.encode()).decode().rstrip("=")
+        params = {"cwd": str(tmp_path), "mcpServers": []}
+        for alias, meta in (
+            (legacy, {"llmBinding": small, "raccoonThinkingLevel": "level_5"}),
+            (handle, {"raccoonThinkingLevel": "level_3"}),
+        ):
+            await rpc(method, {**params, "sessionId": alias, "_meta": meta})
+            state = host._sessions[alias]
+            assert state.llm_binding == old and state.raccoon_thinking_level == "level_2"
+            assert state.pending_llm_binding == small
+        assert (await prompt(rpc, handle))["_meta"]["ok"]
+        body = next(body for req in requests if (body := json.loads(req.content)).get("stream"))
+        assert body["model"] == "small" and body["raccoon_thinking_level"] == "level_3"
+
+
+@pytest.mark.parametrize("target", ["omitted", "default", "other"])
+async def test_implicit_session_resolves_each_profile_once_off_loop(tmp_path, monkeypatch, target):
+    from threading import get_ident
+    from tests.test_acp_org_billing import prompt, wire_agent
+
+    loop_thread = get_ident()
+    reads = []
+
+    def profile(binding, *, fallback_client):
+        reads.append((binding["profileRevision"], get_ident() == loop_thread))
+        return fallback_client.for_model(binding["model"])
+
+    monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        default = {"version": 2, "source": "profile", "profileId": "host", "routingMode": "manual",
+                   "model": "default", "contextWindow": 300000, "profileRevision": "r1"}
+        host._default_llm_binding = default
+        meta = {"raccoonThinkingLevel": "level_3", "org": "team"}
+        if target == "default":
+            meta["llmBinding"] = default
+        elif target == "other":
+            meta["llmBinding"] = {**default, "model": "other", "profileRevision": "r2"}
+        assert (await prompt(rpc, "legacy", **meta))["_meta"]["ok"]
+        assert reads == ([("r2", False), ("r1", False)] if target == "other" else [("r1", False)])
+        req = next(req for req in requests if json.loads(req.content).get("stream"))
+        body = json.loads(req.content)
+        assert body["model"] == ("other" if target == "other" else "default")
+        assert body["raccoon_thinking_level"] == "level_3"
+        assert req.headers["X-Org-Code"] == "team"
+
+
+@pytest.mark.parametrize("implicit", [True, False])
+async def test_slow_profile_does_not_block_unrelated_session_creation(tmp_path, monkeypatch, implicit):
+    from threading import Event
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    entered, release = Event(), Event()
+
+    def profile(binding, *, fallback_client):
+        entered.set()
+        assert release.wait(8)
+        return fallback_client.for_model(binding["model"])
+
+    monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+    async with wire_agent(tmp_path) as (rpc, host, _, _):
+        binding = {"version": 2, "source": "profile", "profileId": "host", "routingMode": "manual",
+                   "model": "slow", "contextWindow": 300000, "profileRevision": "r1"}
+        action = (prompt(rpc, "legacy", llmBinding=binding) if implicit
+                  else new(rpc, tmp_path, llmBinding=binding))
+        running = asyncio.create_task(action)
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            if implicit:
+                assert "legacy" in host._waking_prompts
+            peer = await asyncio.wait_for(new(rpc, tmp_path), 3)
+            assert (await asyncio.wait_for(prompt(rpc, peer), 3))["_meta"]["ok"]
+            assert not running.done()
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+        assert running.result()

@@ -787,7 +787,7 @@ class OpenAIClient(LLMClientBase):
 
     def _request_body_params(
         self, api_messages: list[dict[str, Any]], tools: list[Any] | None, *,
-        max_tokens: int, thinking_enabled: bool, stream: bool,
+        max_tokens: int, thinking_enabled: bool, stream: bool, call_kind: str = "",
     ) -> dict[str, Any]:
         """Build the same body for read-only preflight and actual transport."""
         params: dict[str, Any] = {"messages": api_messages, "max_tokens": max_tokens}
@@ -800,7 +800,9 @@ class OpenAIClient(LLMClientBase):
         from .reasoning import (
             is_raccoon_gateway, normalize_raccoon_thinking, unified_thinking_params,
         )
-        unified = unified_thinking_params(self, thinking_enabled)
+        # Manual delegation can reuse the parent's client. Only the main
+        # call may forward an explicit level without a catalog entry.
+        unified = unified_thinking_params(self, thinking_enabled, main_chat=not call_kind)
         capability = normalize_raccoon_thinking(
             getattr(self, "raccoon_thinking_models", {}).get(self.model)
         )
@@ -931,7 +933,7 @@ class OpenAIClient(LLMClientBase):
         params = self._request_body_params(
             api_messages, tools,
             max_tokens=default_max_tokens if max_output_tokens is None else max_output_tokens,
-            thinking_enabled=thinking_enabled, stream=False,
+            thinking_enabled=thinking_enabled, stream=False, call_kind=call_kind,
         )
 
         async def _once():
@@ -1327,7 +1329,7 @@ class OpenAIClient(LLMClientBase):
         params = self._request_body_params(
             request_params["api_messages"], request_params["tools"],
             max_tokens=default_max_tokens if max_output_tokens is None else max_output_tokens,
-            thinking_enabled=thinking_enabled, stream=True,
+            thinking_enabled=thinking_enabled, stream=True, call_kind=call_kind,
         )
 
         should_buffer_sensenova_tool_markup = bool(

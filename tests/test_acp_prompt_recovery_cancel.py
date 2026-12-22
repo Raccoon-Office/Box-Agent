@@ -1,6 +1,7 @@
 """A new prompt can stop while an old cancelled runtime is being replaced."""
 
 import asyncio
+import base64
 import threading
 
 import pytest
@@ -13,6 +14,97 @@ from tests.test_acp_history_edit import CaptureLLM, adapter
 
 async def prompt(host, session, text, turn):
     return await host.prompt(session.session_id, [{"type": "text", "text": text}], turnId=turn)
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+@pytest.mark.parametrize("switch", [True, False])
+async def test_implicit_prompt_owns_legacy_handle_through_default_profile_lookup(
+    tmp_path, monkeypatch, cancel, switch,
+):
+    from tests.test_acp_org_billing import new, prompt as send, wire_agent
+
+    entered, release = threading.Event(), threading.Event()
+    reads = []
+
+    def profile(binding, *, fallback_client):
+        reads.append(binding["profileRevision"])
+        if len(reads) == 1:
+            entered.set()
+            assert release.wait(10)
+        return fallback_client.for_model(binding["model"])
+
+    monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        peer = await new(rpc, tmp_path)
+        host._default_llm_binding = {
+            "version": 2, "source": "profile", "profileId": "host", "routingMode": "manual",
+            "model": "default", "contextWindow": 300000, "profileRevision": "r1",
+        }
+        meta = {"turnId": "original"}
+        if switch:
+            meta.update(llmBinding={"source": "builtin", "model": "new", "contextWindow": 350000},
+                        raccoonThinkingLevel="off")
+        running = asyncio.create_task(send(rpc, "legacy", **meta))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            if cancel:
+                await rpc("session/cancel", {"sessionId": "legacy", "_meta": {
+                    "cancelReason": "user", "turnId": "original",
+                }}, notify=True)
+                assert (await asyncio.wait_for(asyncio.shield(running), 2))["stopReason"] == "cancelled"
+            with pytest.raises(RequestError) as busy:
+                await asyncio.wait_for(send(rpc, "legacy", **meta), 2)
+            assert busy.value.code == -32010
+            assert not requests
+            assert (await asyncio.wait_for(send(rpc, peer), 3))["_meta"]["ok"]
+            requests.clear()
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+            await asyncio.wait_for(asyncio.gather(*tuple(host._session_creation_tasks), return_exceptions=True), 5)
+        assert reads == ["r1"] and "legacy" not in host._waking_prompts
+        if cancel:
+            assert not requests and set(host._sessions) == {peer}
+            assert (await send(rpc, "legacy", **meta))["_meta"]["ok"]
+        else:
+            assert running.result()["_meta"]["ok"]
+        assert sum(s.agent.session_log.has_turn_binding("original") for s in host._sessions.values()) == 1
+
+
+@pytest.mark.parametrize("method", ["session/resume", "session/load"])
+async def test_waking_prompt_reserves_retired_session_across_handles(tmp_path, monkeypatch, method):
+    from tests.test_acp_org_billing import new, prompt as send, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        handle = await new(rpc, tmp_path)
+        legacy = "acp-v1-" + base64.urlsafe_b64encode(handle.encode()).decode().rstrip("=")
+        peer = await new(rpc, tmp_path)
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = host._new_session_with_binding
+
+        async def pause_internal_restore(params, *, session_id, **kwargs):
+            if session_id == handle and handle in host._dormant:
+                entered.set()
+                await release.wait()
+            return await original(params, session_id=session_id, **kwargs)
+
+        monkeypatch.setattr(host, "_new_session_with_binding", pause_internal_restore)
+        retirement = host._start_retirement(handle, host._sessions[handle], idle=True)
+        running = asyncio.create_task(send(rpc, handle, turnId="wake"))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await retirement
+            assert handle in host._waking_prompts and handle not in host._sessions
+            assert handle not in host._session_bindings_in_progress
+            with pytest.raises(RequestError) as busy:
+                await rpc(method, {"sessionId": legacy, "cwd": str(tmp_path), "mcpServers": []})
+            assert busy.value.code == -32010 and busy.value.data["code"] == "SESSION_BUSY"
+            assert (await send(rpc, peer))["_meta"]["ok"]
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+        assert running.result()["_meta"]["ok"]
+        assert host._sessions[handle].agent.session_log.has_turn_binding("wake")
 
 
 @pytest.mark.asyncio

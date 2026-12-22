@@ -838,9 +838,9 @@ class Agent:
     @thinking_enabled.setter
     def thinking_enabled(self, enabled: bool) -> None:
         self._thinking_enabled = enabled
-        # ACP can inspect attachments before run_events starts. Keep the proxy
-        # aligned when the session is created or its thinking choice changes.
-        for tool_name in ("inspect_images", "read_video"):
+        # A smaller model can commit after run_events has configured the
+        # child tool. Publish the new choice to it at the same commit point.
+        for tool_name in ("inspect_images", "read_video", "sub_agent"):
             set_thinking = getattr(self.tools.get(tool_name), "set_thinking_enabled", None)
             if callable(set_thinking):
                 set_thinking(enabled)
@@ -1532,6 +1532,9 @@ class Agent:
         if self._memory_browser_target is None and not hasattr(self.session_log, "user_browser_tab"):
             self._memory_browser_target = initial_browser_target(self.messages, self.session_log)
         transition = effective_options.initial_context_transition
+        thinking_enabled = self.thinking_enabled
+        if transition is not None and transition.thinking_enabled is not None:
+            thinking_enabled = transition.thinking_enabled
         run_arguments = dict(
             llm=effective_options.llm,
             summary_llm=effective_options.summary_llm,
@@ -1557,7 +1560,7 @@ class Agent:
             memory_promotion_hit_threshold=self.memory_promotion_hit_threshold,
             memory_promotion_cooldown_days=self.memory_promotion_cooldown_days,
             inject_queue=effective_options.inject_queue,
-            thinking_enabled=self.thinking_enabled,
+            thinking_enabled=thinking_enabled,
             session_id=effective_options.session_id,
             turn_id=effective_options.turn_id,
             title=effective_options.title,
@@ -1580,7 +1583,7 @@ class Agent:
             context_engine=DefaultContextEngine(system_prompt_projector=self._project_system_prompt,
                                                 image_context=self.image_context,
                                                 llm=effective_options.llm,
-                                                thinking_enabled=self.thinking_enabled,
+                                                thinking_enabled=thinking_enabled,
                                                 initial_context_transition=transition,
                                                 token_calibration=self._context_token_calibration,
                                                 compaction_state=self._context_compaction_state,

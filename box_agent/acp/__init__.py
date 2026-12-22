@@ -32,6 +32,7 @@ same session.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json as _json
 import logging
 import os
@@ -282,6 +283,7 @@ from box_agent.expert_dependencies import (
 from box_agent.expert_package_format import ExpertPackageError
 from box_agent.expert_packages import prepare_expert_meta
 from box_agent.llm.reasoning import (
+    is_raccoon_gateway,
     normalize_raccoon_thinking,
     parse_raccoon_thinking_level,
     parse_reasoning_effort,
@@ -1070,6 +1072,43 @@ def _validate_session_thinking_meta(meta: dict[str, Any]) -> None:
         raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
 
 
+def _thinking_protocol(client: LLMClient) -> str:
+    """Only a verified gateway may accept hosted levels without a catalog entry."""
+    provider = getattr(client, "_client", None)
+    if getattr(client, "provider", None) != LLMProvider.OPENAI or not is_raccoon_gateway(provider):
+        return "native"
+    capability = normalize_raccoon_thinking(
+        getattr(provider, "raccoon_thinking_models", {}).get(client.model)
+    )
+    if capability is None:
+        return "unknown"
+    return "managed" if capability.get("managed", True) else "native"
+
+
+def _validate_thinking_route(client: LLMClient, meta: dict[str, Any], *, prompt: bool = False) -> None:
+    if "raccoon_thinking_level" not in meta and "reasoning_effort" not in meta:
+        return
+    protocol = _thinking_protocol(client)
+    if "raccoon_thinking_level" in meta and protocol == "native":
+        detail = "raccoonThinkingLevel requires a hosted gateway model with managed thinking"
+    elif "reasoning_effort" in meta and protocol == "managed":
+        detail = "managed models require raccoonThinkingLevel instead of reasoningEffort"
+    elif prompt and "reasoning_effort" in meta and protocol == "unknown":
+        # Legacy session bindings may carry a saved native choice. A new
+        # prompt override would erase the working level without being sent.
+        detail = "gateway model has no native reasoning capability entry. Use raccoonThinkingLevel"
+    else:
+        return
+    raise RequestError(-32602, "Invalid params", {"detail": detail})
+
+
+def _hosted_target(client: LLMClient) -> tuple[LLMProvider, str, str] | None:
+    """Budget, routing pool and profile revision do not identify a model."""
+    if _thinking_protocol(client) == "native":
+        return None
+    return client.provider, client.api_base.rstrip("/"), client.model
+
+
 def _session_storage_error(error: OSError, operation: str) -> RequestError:
     cause = error.__cause__ if isinstance(error.__cause__, OSError) else error
     winerror = getattr(cause, "winerror", None)
@@ -1123,10 +1162,38 @@ class _SessionBinding:
 
 
 @dataclass(frozen=True)
+class _PendingModel:
+    """A model choice awaiting context preflight on the next ordinary prompt."""
+
+    llm_binding: dict[str, Any]
+    reasoning_effort: str | None
+    raccoon_thinking_level: str | None
+    thinking_enabled: bool
+    hosted_level_target: tuple[LLMProvider, str, str] | None
+
+
+@dataclass(frozen=True)
+class _PromptModel:
+    client: LLMClient
+    binding: dict[str, Any] | None
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    token_limit: int | None = None
+
+    @property
+    def switch_binding(self) -> dict[str, Any] | None:
+        # Preference-only changes resolve the current route without rebinding.
+        return self.binding if self.token_limit is not None else None
+
+
+@dataclass(frozen=True)
 class _DormantSession:
     params: NewSessionRequest
+    token_limit: int
     # None keeps device wakes disabled when reopening a replay-only session.
     device_wake_orgs: dict[str, str] | None = None
+    hosted_level_target: tuple[LLMProvider, str, str] | None = None
+    pending_model: _PendingModel | None = None
 
 
 @dataclass
@@ -1216,7 +1283,8 @@ class SessionState(AgentSession):
     trace_writer: SessionTraceWriter | None = None
     session_mode: str | None = None
     llm_binding: dict[str, Any] | None = None
-    pending_llm_binding: dict[str, Any] | None = None
+    pending_model: _PendingModel | None = None
+    hosted_level_target: tuple[LLMProvider, str, str] | None = None
     inject_queue: InjectionManager = field(default_factory=InjectionManager)
     wrap_up_requested: bool = False
     connector_skill_grants: set[str] = field(default_factory=set)
@@ -1234,6 +1302,23 @@ class SessionState(AgentSession):
     follow_up_suggestions_enabled: bool = False
     follow_up_suggestions_task: asyncio.Task[None] | None = None
     mcp_runtime_updates_requested: bool = False
+
+    @property
+    def pending_llm_binding(self) -> dict[str, Any] | None:
+        return self.pending_model.llm_binding if self.pending_model else None
+
+    def remember_model_binding(self) -> None:
+        """Keep the wake request aligned with the committed model and preferences."""
+        if self.resume_params is None:
+            return
+        meta = self.resume_params.field_meta
+        meta.pop("reasoning_effort", None)
+        meta.pop("raccoon_thinking_level", None)
+        if self.reasoning_effort is not None:
+            meta["reasoning_effort"] = self.reasoning_effort
+        if self.raccoon_thinking_level is not None:
+            meta["raccoon_thinking_level"] = self.raccoon_thinking_level
+        self.remember_binding_change(llm_binding=self.llm_binding, deep_think=self.thinking_enabled)
 
     def remember_binding_change(self, **values: Any) -> None:
         # Later prompts may revoke a connector or switch models after the initial
@@ -1804,6 +1889,11 @@ class BoxACPAgent:
             max_output_tokens=binding.get("maxTokens"),
         )
 
+    async def _resolve_session_client(self, binding: dict[str, Any] | None) -> LLMClient:
+        if binding is not None and binding["source"] == "profile":
+            return await run_session_io(self._llm_for_binding, binding)
+        return self._llm_for_binding(binding)
+
     def _config_for_session(self, state: SessionState) -> Config:
         """Bind adapter defaults once for legacy states wrapping an Agent."""
 
@@ -2142,6 +2232,7 @@ class BoxACPAgent:
         response_meta: dict[str, Any] = {
             "expert_package_download": 1,
             "raccoon_thinking": {"protocol_version": 1},
+            "prompt_thinking": {"protocol_version": 1},
             "user_decision_defaults": {"versions": [1]},
             "connector_discovery": {"versions": [1]},
             "session_replay": {"protocol_version": 1},
@@ -2218,7 +2309,7 @@ class BoxACPAgent:
             and not (state.agent.session_log and state.agent.session_log.failed)
             and not getattr(state.agent.tools.get("execute_code"), "has_live_kernel", False)
             and not (state.grant_store and state.grant_store.has_session_grants)
-            and not state.connector_skill_grants and state.pending_llm_binding is None
+            and not state.connector_skill_grants
             and not state.waiting_for_user_input and not state.pending_plan_approval
             and not (state.device_delegations and state.device_delegations.has_live_work())
             and not state._history_restore_failed and state.inject_queue.empty()
@@ -2257,7 +2348,10 @@ class BoxACPAgent:
                 has_device_receipts = broker is not None and bool(broker.operations)
                 if idle and (not state.host_can_resume or has_device_receipts) and state.resume_params is not None:
                     wake_orgs = broker.idle_wake_orgs() if broker is not None and state.device_auto_wake_enabled else None
-                    self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
+                    self._dormant[handle] = _DormantSession(
+                        state.resume_params, state.agent.token_limit, wake_orgs,
+                        state.hosted_level_target, state.pending_model,
+                    )
             finally:
                 self._retirements.pop(handle, None)
 
@@ -2525,7 +2619,10 @@ class BoxACPAgent:
                         broker = state.device_delegations
                         wake_orgs = (broker.idle_wake_orgs()
                                      if broker is not None and state.device_auto_wake_enabled else None)
-                        self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
+                        self._dormant[handle] = _DormantSession(
+                            state.resume_params, state.agent.token_limit, wake_orgs,
+                            state.hosted_level_target, state.pending_model,
+                        )
                 record.retired = True
                 self._failed_cancelled_cleanup.pop(id(state), None)
                 cleanup = asyncio.create_task(finish_resources(), name="acp-cancelled-session-cleanup")
@@ -2607,6 +2704,7 @@ class BoxACPAgent:
 
     async def _new_session_with_binding(
         self, params: NewSessionRequest, *, session_id: str, stored_id: str | None = None,
+        prepared_default: _PromptModel | None = None,
     ) -> NewSessionResponse:
         upstream_session_id = stored_id or session_id
         meta = getattr(params, "field_meta", None) or {}
@@ -2626,6 +2724,22 @@ class BoxACPAgent:
         # through close/open awaits too, so prompt cannot auto-create a session
         # while the original handle is temporarily absent from _sessions.
         binding = _SessionBinding(tuple(dict.fromkeys((*existing, session_id))))
+        # UUID and legacy handles can name the same writer. A prompt owns it
+        # through profile I/O, except for its own internal wake.
+        sleeping = self._dormant.get(session_id)
+        for handle in self._waking_prompts:
+            if handle == session_id and sleeping and sleeping.params is params:
+                continue
+            if handle not in binding.handles:
+                # Retirement can remove a handle before its prompt starts the
+                # internal restore. Its alternate handle still names this log.
+                try:
+                    if self._upstream_from_handle(handle) != upstream_session_id:
+                        continue
+                except RequestError:
+                    # Legacy prompts may use an arbitrary ID to request creation.
+                    continue
+            raise _session_busy_error(handle, rebinding=True)
         self._session_bindings_in_progress[upstream_session_id] = binding
         try:
             for handle in existing:
@@ -2639,7 +2753,10 @@ class BoxACPAgent:
                 if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
                         or state._history_edit_in_progress or state.extension_calls):
                     raise _session_busy_error(handle)
-            return await self._new_session(params, upstream_session_id, session_id, load_existing=stored_id is not None)
+            return await self._new_session(
+                params, upstream_session_id, session_id, load_existing=stored_id is not None,
+                prepared_default=prepared_default,
+            )
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
             binding.done.set()
@@ -2647,6 +2764,7 @@ class BoxACPAgent:
 
     async def _new_session(
         self, params: NewSessionRequest, upstream_session_id: str, session_id: str, *, load_existing=False,
+        prepared_default: _PromptModel | None = None,
     ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
         device_enabled = _device_enabled(meta)
@@ -2659,17 +2777,38 @@ class BoxACPAgent:
                     or meta.get("expert_team") is not None):
                 raise RequestError(-32602, "INVALID_DEVICE_EXPERT")
         previous = self._sessions.get(session_id)
-        llm_binding = (_normalize_llm_binding(meta)
-                       or (previous.pending_llm_binding if previous is not None else None)
-                       or self._default_llm_binding)
-        bound_client = self._llm_for_binding(llm_binding)
-        if "raccoon_thinking_level" in meta:
-            provider = getattr(bound_client, "_client", None)
-            capabilities = getattr(provider, "raccoon_thinking_models", {})
-            if normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None:
-                raise RequestError(-32602, "Invalid params", {
-                    "detail": "raccoon_thinking_level requires a hosted catalog capability",
-                })
+        if previous is None and load_existing:
+            previous = next((state for state in self._sessions.values()
+                             if state.upstream_session_id == upstream_session_id), None)
+        alias = None
+        sleeping = self._dormant.get(session_id)
+        if load_existing and self._dormant and not upstream_session_id.startswith("acp-v1-"):
+            alias = (self._legacy_handle(upstream_session_id) if session_id == upstream_session_id
+                     else upstream_session_id)
+            sleeping = sleeping or self._dormant.get(alias)
+        # Internal wakes reopen the committed route first. Host restores
+        # choose a target just as they would while this session was live.
+        internal_wake = sleeping is not None and sleeping.params is params
+        pending = previous.pending_model if previous is not None else None
+        if previous is None and sleeping is not None and not internal_wake:
+            pending = sleeping.pending_model
+        if prepared_default is not None:
+            # Use the exact default snapshot validated for this implicit
+            # creation, including the profile revision and context limits.
+            llm_binding = prepared_default.binding
+            bound_client = prepared_default.client
+        else:
+            llm_binding = (_normalize_llm_binding(meta)
+                           or (pending.llm_binding if pending is not None else None)
+                           or self._default_llm_binding)
+            bound_client = await self._resolve_session_client(llm_binding)
+        if not internal_wake:
+            _validate_thinking_route(bound_client, meta)
+        bound_target = _hosted_target(bound_client)
+        hosted_level_target = (
+            sleeping.hosted_level_target if internal_wake
+            else (bound_target if "raccoon_thinking_level" in meta else None)
+        )
         # Experts build a private catalog from the last publication and their
         # package. They need not wait for unrelated sources at cold start.
         if not (meta.get("expert") or meta.get("expert_team")):
@@ -2842,45 +2981,65 @@ class BoxACPAgent:
             if session_mode is None:
                 session_mode = "code_agent"
 
-        session_llm = SessionBoundLLM(
-            bound_client, reasoning_effort=reasoning_effort,
-            raccoon_thinking_level=raccoon_thinking_level,
-        )
         session_context_window, session_max_output_tokens = (
-            self._context_capabilities_for_binding(llm_binding, llm=session_llm)
+            self._context_capabilities_for_binding(llm_binding, llm=bound_client)
         )
-        session_llm.context_window = session_context_window
-        session_llm.max_output_tokens = session_max_output_tokens
         session_token_limit = derive_context_token_limit(
             session_context_window,
             session_max_output_tokens,
         )
-        pending_llm_binding = None
-        if (previous is not None and previous.session_llm is not None
-                and llm_binding is not None and llm_binding != previous.llm_binding
-                and session_token_limit < previous.agent.token_limit):
+        pending_model = None
+        accepted_binding, accepted_limit = None, None
+        if previous is not None and previous.session_llm is not None:
+            accepted_binding, accepted_limit = previous.llm_binding, previous.agent.token_limit
+        elif pending is not None and sleeping is not None:
+            accepted_binding = sleeping.params.field_meta.get("llm_binding")
+            accepted_limit = sleeping.token_limit
+        if (accepted_limit is not None and llm_binding is not None and llm_binding != accepted_binding
+                and session_token_limit < accepted_limit):
             # A host may resume/recreate the session to change execution settings
             # and its model together. Keep the accepted model through that rebind;
             # prompt uses the same transactional preflight as an in-place switch.
-            pending_llm_binding = llm_binding
-            llm_binding = previous.llm_binding
-            # Keep the accepted model, but bind the new session preferences to a
-            # fresh client so a changed/reset preference cannot inherit the old one.
-            session_llm = SessionBoundLLM(
-                self._llm_for_binding(previous.llm_binding).for_model(
-                    previous.session_llm.model,
-                    max_output_tokens=previous.session_llm.max_output_tokens,
-                ),
-                reasoning_effort=reasoning_effort,
-                raccoon_thinking_level=raccoon_thinking_level,
+            pending_model = _PendingModel(
+                llm_binding, reasoning_effort, raccoon_thinking_level, deep_think, hosted_level_target,
             )
-            session_context_window = previous.session_llm.context_window
-            session_max_output_tokens = previous.session_llm.max_output_tokens
-            session_token_limit = previous.agent.token_limit
-            session_llm.context_window = session_context_window
-            session_llm.max_output_tokens = session_max_output_tokens
+            llm_binding = accepted_binding
+            # Edits and failed switches must still see the committed pair.
+            if previous is not None:
+                reasoning_effort = previous.reasoning_effort
+                raccoon_thinking_level = previous.raccoon_thinking_level
+                deep_think = previous.thinking_enabled and not utility
+                hosted_level_target = previous.hosted_level_target
+                session_context_window = previous.session_llm.context_window
+                session_max_output_tokens = previous.session_llm.max_output_tokens
+                session_token_limit = previous.agent.token_limit
+                bound_client = previous.session_llm.base_client.for_model(
+                    previous.session_llm.model, max_output_tokens=session_max_output_tokens,
+                )
+            elif sleeping is not None:
+                saved = sleeping.params.field_meta
+                reasoning_effort = saved.get("reasoning_effort")
+                raccoon_thinking_level = saved.get("raccoon_thinking_level")
+                deep_think = saved.get("deep_think", False) and not utility
+                hosted_level_target = sleeping.hosted_level_target
+                bound_client = await self._resolve_session_client(llm_binding)
+                session_context_window, session_max_output_tokens = self._context_capabilities_for_binding(
+                    llm_binding, llm=bound_client,
+                )
+                session_token_limit = derive_context_token_limit(session_context_window, session_max_output_tokens)
+            bound_target = _hosted_target(bound_client)
+        if raccoon_thinking_level is not None and bound_target is None:
+            deep_think = False
+        session_llm = SessionBoundLLM(
+            bound_client, reasoning_effort=reasoning_effort,
+            raccoon_thinking_level=raccoon_thinking_level,
+            explicit_hosted=(raccoon_thinking_level is not None and bound_target is not None
+                             and hosted_level_target == bound_target),
+        )
+        session_llm.context_window = session_context_window
+        session_llm.max_output_tokens = session_max_output_tokens
         session_llm.set_auto_model_candidates(
-            previous.session_llm.auto_model_candidates if pending_llm_binding else
+            previous.session_llm.auto_model_candidates if pending_model and previous is not None else
             (llm_binding or {}).get("autoRouting", {}).get("models", [])
         )
         session_llm.set_request_context(
@@ -3204,12 +3363,10 @@ class BoxACPAgent:
 
         # Existing logs pin connector mode. Preflight before retiring their live
         # session; cold sessions use the real opened log below, including resume.
-        bound_state = next((state for handle, state in self._sessions.items()
-                            if state.upstream_session_id == upstream_session_id or handle == session_id), None)
-        expert_preflight_complete = expert_context is not None and bound_state is not None
+        expert_preflight_complete = expert_context is not None and previous is not None
         if expert_preflight_complete:
-            connector_discovery = prepare_connector_discovery(bound_state.agent.session_log, new_session=False)
-            saved_expert_id = await asyncio.to_thread(preflight_expert_dependencies, bound_state.agent.session_log)
+            connector_discovery = prepare_connector_discovery(previous.agent.session_log, new_session=False)
+            saved_expert_id = await asyncio.to_thread(preflight_expert_dependencies, previous.agent.session_log)
 
         recovery_storage = not load_existing and meta.get("recoverSessionStorage") is True
         recovery_prompt = _RECOVERY_PROMPT if recovery_storage or _RECOVERY_SESSION_ID.fullmatch(upstream_session_id) else None
@@ -3352,7 +3509,8 @@ class BoxACPAgent:
                 summary_llm=summary_llm,
                 session_mode=session_mode,
                 llm_binding=llm_binding,
-                pending_llm_binding=pending_llm_binding,
+                pending_model=pending_model,
+                hosted_level_target=hosted_level_target,
                 permission_engine=perm_engine, grant_store=grant_store,
                 thinking_enabled=deep_think,
                 reasoning_effort=reasoning_effort,
@@ -3364,7 +3522,7 @@ class BoxACPAgent:
                 current_task_id=initial_task_id,
                 upstream_title=upstream_title,
                 auto_title_pending=auto_title_pending, session_title=session_title,
-                title_delivered=bool(bound_state and bound_state.title_delivered and bound_state.session_title == session_title),
+                title_delivered=bool(previous and previous.title_delivered and previous.session_title == session_title),
                 force_plan_start=force_plan_start,
                 require_plan_approval=require_plan_approval,
                 follow_up_suggestions_enabled=follow_up_suggestions_enabled,
@@ -3590,8 +3748,18 @@ class BoxACPAgent:
             binding.pop(key, None)  # Creation actions must never be replayed.
         state.resume_params = params.model_copy(update={"field_meta": binding})
         state.host_can_resume = meta.get("idle_session_resume") is True
+        if pending_model is not None:
+            # Internal recovery may only reopen a model that passed preflight.
+            state.remember_model_binding()
         state.last_used = perf_counter()
+        # Only a successful bind supersedes the previous wake snapshot. A
+        # prompt on the former handle must never revive its old configuration.
         dormant = self._dormant.pop(session_id, None)
+        if alias is not None:
+            alternate = self._dormant.pop(alias, None)
+            dormant = dormant or alternate
+        if internal_wake:
+            state.pending_model = sleeping.pending_model
         # Load and resume both rebind an existing log. Neither may wake before
         # resume selects its org; load stays replay-only until an execution request.
         state.device_auto_wake_enabled = not load_existing
@@ -3609,15 +3777,18 @@ class BoxACPAgent:
         return response
 
     @staticmethod
-    def _upstream_from_handle(session_id: str) -> str:
-        import base64
+    def _legacy_handle(upstream: str) -> str:
+        return "acp-v1-" + base64.urlsafe_b64encode(upstream.encode()).decode().rstrip("=")
+
+    @classmethod
+    def _upstream_from_handle(cls, session_id: str) -> str:
         try:
             if session_id.startswith("acp-v1-"):
                 if len(session_id) > 4096:
                     raise ValueError("UNKNOWN_SESSION_ID")
                 encoded = session_id[len("acp-v1-"):]
                 upstream = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
-                if not upstream or base64.urlsafe_b64encode(upstream.encode()).decode().rstrip("=") != encoded:
+                if not upstream or cls._legacy_handle(upstream) != session_id:
                     raise ValueError("UNKNOWN_SESSION_ID")
             else:
                 parsed = UUID(session_id)
@@ -4049,12 +4220,52 @@ class BoxACPAgent:
                     error.data = data
             raise
 
+    async def _prepare_prompt_model(
+        self, state: SessionState | None, meta: dict[str, Any], session_id: str,
+    ) -> _PromptModel | None:
+        """Resolve once, before accepting the turn or mutating its session."""
+        if meta.get("history_edit") is not None:
+            return None
+        try:
+            current = state.llm_binding if state is not None else self._default_llm_binding
+            pending = state.pending_llm_binding if state is not None else None
+            binding = _normalize_llm_binding(meta) or pending
+            # Re-selecting the active model supersedes a deferred restore,
+            # including its saved wake binding, even with identical budgets.
+            rebind = binding is not None and (binding != current or pending is not None)
+            if not rebind and "reasoning_effort" not in meta and "raccoon_thinking_level" not in meta:
+                return None
+            if state is not None:
+                if state.turn_active:
+                    raise _session_busy_error(session_id)
+                if state.session_llm is None:
+                    raise RequestError(-32602, "Session LLM binding is unavailable")
+            target = binding or current
+            if state is not None and target == current:
+                client = state.session_llm.base_client
+            else:
+                client = await self._resolve_session_client(target)
+            _validate_thinking_route(client, meta, prompt=True)
+            if not rebind:
+                return _PromptModel(client, target)
+            config = state.config if state is not None else self._config
+            window, output = self._context_capabilities_for_binding(binding, config=config, llm=client)
+            return _PromptModel(client, binding, window, output, derive_context_token_limit(window, output))
+        except ValueError as exc:
+            raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
+
     async def _submit_prompt(
         self, session_id: str, prompt: list[Any], meta: dict[str, Any],
         *, wake_turn: str | None = None,
     ) -> PromptResponse:
         self._require_accepting_requests()
         meta = request_metadata(meta)
+        if meta.get("history_edit") is not None:
+            # Editing replays the current session configuration. Ignore stale
+            # composer selections before any history or cancellation side effect.
+            for key in ("llm_binding", "reasoning_effort", "raccoon_thinking_level"):
+                meta.pop(key, None)
+        _validate_session_thinking_meta(meta)
         provenance = None
         device_origin = None
         continuation_response = None
@@ -4106,7 +4317,40 @@ class BoxACPAgent:
         cancelled = asyncio.Event()
         waking = (_meta_string(meta, "turn_id", "turnId"), cancelled)
         self._waking_prompts[session_id] = waking
-        binding = asyncio.create_task(self._bound_session(session_id), name="acp-prompt-bind")
+        implicit_id: str | None = None
+
+        async def bind_prompt():
+            nonlocal implicit_id
+            bound = await self._bound_session(session_id)
+            if bound is None:
+                # Keep identity errors ahead of model lookup. Legacy clients
+                # skipping session/new must pass prompt validation before we
+                # allocate a session ID or create a log.
+                if self._is_session_handle(session_id) or (
+                    device_origin is not None and "continuationOfTurnId" in device_origin
+                ):
+                    return None, None
+            elif bound.device_expert_id and wake_turn is None:
+                return bound, None
+            prepared = await self._prepare_prompt_model(bound, meta, session_id)
+            if bound is None and not cancelled.is_set():
+                # Legacy clients can only cancel by the original handle. Keep
+                # that reservation through default profile I/O and publication.
+                self._require_accepting_requests()
+                log.warn("session/prompt", session_id=session_id, message="Session not found, auto-creating")
+                implicit_id = str(uuid7())
+                creation = NewSessionRequest(
+                    cwd=self._config.agent.workspace_dir or ".", mcp_servers=[],
+                    field_meta={"org": current_request_org() or None},
+                )
+                await self._new_session_with_binding(
+                    creation, session_id=implicit_id,
+                    prepared_default=prepared if prepared and prepared.switch_binding is None else None,
+                )
+                bound = self._sessions.get(implicit_id)
+            return bound, prepared
+
+        binding = asyncio.create_task(bind_prompt(), name="acp-prompt-bind")
         self._session_creation_tasks.add(binding)
         binding.add_done_callback(self._session_creation_tasks.discard)
         cancellation = asyncio.create_task(cancelled.wait())
@@ -4117,19 +4361,30 @@ class BoxACPAgent:
             if not done.cancelled():
                 done.exception()  # Observe failures after the prompt returned.
             if cancelled.is_set():
+                # Cancellation may have raced publication of an otherwise
+                # unclaimed session. Release its writer, never a restored one.
+                if implicit_id is not None and implicit_id in self._sessions and not self._closing:
+                    unused = self._sessions[implicit_id]
+                    if implicit_id not in self._retirements and not self._session_in_use(implicit_id, unused):
+                        self._start_retirement(implicit_id, unused)
                 self._trim_idle_sessions()
 
         try:
             await asyncio.wait({binding, cancellation}, return_when=asyncio.FIRST_COMPLETED)
             if cancelled.is_set():
                 return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
-            state = binding.result()
+            state, prepared_model = binding.result()
             handoff_template = None
             if meta.get("cloudHandoff") is True:
                 handoff_template = await asyncio.to_thread(
                     cloud_handoff_template, _meta_string(meta, "ui_language").lower(),
                 )
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         finally:
+            if cancelled.is_set() and implicit_id is not None and not binding.done():
+                binding.cancel()
             cancellation.cancel()
             try:
                 await asyncio.gather(cancellation, return_exceptions=True)
@@ -4143,24 +4398,18 @@ class BoxACPAgent:
         if cancelled.is_set():
             return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
         self._require_accepting_requests()
-        if any(session_id in binding.handles for binding in self._session_bindings_in_progress.values()):
+        if implicit_id is not None:
+            session_id = implicit_id
+        if (state is not self._sessions.get(session_id)
+                or any(session_id in binding.handles for binding in self._session_bindings_in_progress.values())):
             raise _session_busy_error(session_id, rebinding=True)
-        if state is None and self._is_session_handle(session_id):
+        if state is None and implicit_id is None and self._is_session_handle(session_id):
             raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
         if not state:
             if device_origin is not None and "continuationOfTurnId" in device_origin:
                 raise RequestError(-32602, "DEVICE_DELEGATION_CONTINUATION_MISMATCH")
-            # Auto-create session if not found (compatibility with clients that skip newSession)
-            log.warn("session/prompt", session_id=session_id, message="Session not found, auto-creating")
-            new_session = await self.new_session(
-                cwd=self._config.agent.workspace_dir or ".", mcp_servers=[],
-                org=current_request_org() or None,
-            )
-            session_id = new_session.session_id  # use the NEW session id from here on
-            state = self._sessions.get(session_id)
-            if not state:
-                log.error("session/prompt", session_id=session_id, message="Failed to auto-create session")
-                return PromptResponse(stop_reason="refusal")
+            log.error("session/prompt", session_id=session_id, message="Failed to auto-create session")
+            return PromptResponse(stop_reason="refusal")
 
         meta = getattr(params, "field_meta", None) or {}
         if state.device_expert_id and wake_turn is None and not _meta_string(meta, "sourceDeviceId"):
@@ -4349,6 +4598,7 @@ class BoxACPAgent:
                             async with self_evolve_turn(state, **experience_options):
                                 return await self._prompt_for_session(
                                     params, session_id, state, turn_id, context, prepared_input,
+                                    *((prepared_model,) if prepared_model is not None else ()),
                                 )
                         except Exception:
                             if state._retired_after_cancel:
@@ -4758,7 +5008,7 @@ class BoxACPAgent:
 
     async def _prompt_for_session(
         self, params: PromptRequest, session_id: str, state: SessionState, turn_id: str, context: dict[str, Any],
-        prepared_input: dict[str, Any],
+        prepared_input: dict[str, Any], prepared_model: _PromptModel | None = None,
     ) -> PromptResponse:
         self._config_for_session(state)
         device_wake = (prepared_input or {}).get("kind") == "device_wake"
@@ -4909,33 +5159,53 @@ class BoxACPAgent:
                             for message in reversed(state.agent.messages))):
                 host_connector_status = _UNAVAILABLE_CONNECTOR_STATUS
         pending_llm = None
-        requested_llm_binding = _normalize_llm_binding(prompt_meta) or state.pending_llm_binding
-        if requested_llm_binding is not None and requested_llm_binding != state.llm_binding:
-            if state.turn_active:
-                raise ValueError("cannot switch llm_binding while a turn is active")
-            if state.session_llm is None:
-                raise ValueError("session LLM binding is unavailable")
-            requested_llm = self._llm_for_binding(requested_llm_binding)
-            requested_context_window, requested_max_output_tokens = (
-                self._context_capabilities_for_binding(
-                    requested_llm_binding, config=state.config, llm=requested_llm,
+        if prepared_model is not None:
+            requested_llm_binding = prepared_model.switch_binding
+            requested_llm = prepared_model.client
+            preferences = state.pending_model or state
+            explicit = "reasoning_effort" in prompt_meta or "raccoon_thinking_level" in prompt_meta
+            effort = prompt_meta.get("reasoning_effort") if explicit else preferences.reasoning_effort
+            level = prompt_meta.get("raccoon_thinking_level") if explicit else preferences.raccoon_thinking_level
+            requested_target = _hosted_target(requested_llm)
+            next_hosted_target = (
+                (requested_target if level is not None else None) if explicit
+                else preferences.hosted_level_target
+            )
+            explicit_hosted = (
+                level is not None and requested_target is not None and next_hosted_target == requested_target
+            )
+            target_thinking = preferences.thinking_enabled
+            if explicit or level is not None:
+                target_thinking = not state.utility_session and (
+                    explicit_hosted or requested_target is not None or level is None
                 )
-            )
-            requested_token_limit = derive_context_token_limit(
-                requested_context_window,
-                requested_max_output_tokens,
-            )
+
+            def apply_preferences() -> None:
+                state.session_llm.bind_preferences(requested_llm, effort, level, explicit_hosted=explicit_hosted)
+                state.hosted_level_target = next_hosted_target
+                state.agent.thinking_enabled = state.thinking_enabled = target_thinking
+                state.reasoning_effort = effort
+                state.raccoon_thinking_level = level
+
+            if requested_llm_binding is None:
+                apply_preferences()
+                state.remember_model_binding()
+
+        if prepared_model is not None and prepared_model.switch_binding is not None:
+            requested_context_window = prepared_model.context_window
+            requested_max_output_tokens = prepared_model.max_output_tokens
+            requested_token_limit = prepared_model.token_limit
             candidates = requested_llm_binding.get("autoRouting", {}).get("models", [])
 
             def apply_model_binding() -> None:
-                state.session_llm.bind(requested_llm)
+                apply_preferences()
                 state.session_llm.context_window = requested_context_window
                 state.session_llm.max_output_tokens = requested_max_output_tokens
                 state.session_llm.set_auto_model_candidates(candidates)
                 state.agent.token_limit = requested_token_limit
-                if state.llm_binding != requested_llm_binding:
-                    state.remember_binding_change(llm_binding=requested_llm_binding)
                 state.llm_binding = requested_llm_binding
+                state.pending_model = None
+                state.remember_model_binding()
                 log.info(
                     "session/model_binding",
                     session_id=session_id,
@@ -4948,8 +5218,8 @@ class BoxACPAgent:
 
             if requested_token_limit < state.agent.token_limit:
                 pending_llm = SessionBoundLLM(
-                    requested_llm, reasoning_effort=state.reasoning_effort,
-                    raccoon_thinking_level=state.raccoon_thinking_level,
+                    requested_llm, reasoning_effort=effort,
+                    raccoon_thinking_level=level, explicit_hosted=explicit_hosted,
                 )
                 pending_llm.context_window = requested_context_window
                 pending_llm.max_output_tokens = requested_max_output_tokens
@@ -5037,6 +5307,13 @@ class BoxACPAgent:
             await run_session_write(
                 state.agent.session_log, record_input_reply, state.agent, prepared_input, policy_reply,
             )
+            if pending_llm is not None:
+                # Local replies never run context preflight. Keep the latest
+                # choice for the next model turn without changing the active route.
+                state.pending_model = _PendingModel(
+                    requested_llm_binding, effort, level, target_thinking, next_hosted_target,
+                )
+                state.remember_model_binding()
             state.current_turn_id = turn_id
             await self._send(session_id, turn_id, update_agent_message(text_block(policy_reply)))
             return PromptResponse(stop_reason="end_turn", field_meta={
@@ -5139,8 +5416,10 @@ class BoxACPAgent:
                 previous_token_limit=state.agent.token_limit,
                 summary_llm=state.summary_llm or state.session_llm,
                 commit=commit_model_switch,
+                thinking_enabled=target_thinking,
             )
-        state.pending_llm_binding = None
+            # Attempt a deferred switch once. History edits do not consume it.
+            state.pending_model = None
         if state.memory_extractor is not None and hasattr(state.memory_extractor, "set_turn_id"):
             state.memory_extractor.set_turn_id(turn_id)
         plan_approval = None if cloud_handoff else _plan_approval_from_meta(prompt_meta)

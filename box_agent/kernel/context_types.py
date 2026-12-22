@@ -59,6 +59,8 @@ class InitialContextTransition:
     previous_token_limit: int
     summary_llm: Any
     commit: Callable[[], None]
+    # The target request is prepared before the session binding commits.
+    thinking_enabled: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
