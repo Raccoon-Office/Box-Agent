@@ -260,10 +260,13 @@ def process_tool_result(
             tool_message,
             tool=pipeline_input.tool,
             session_id=pipeline_input.session_id,
+            is_failure=not result.success,
             persistence_content=None if hook_text_modified else result.persistence_content,
             content_already_processed=(
                 is_persisted_output(model_content)
-                or (not hook_text_modified and result.model_context is not None
+                # Failure projections can be entire diagnostics. Apply both
+                # budgets to the visible reply, never the private host text.
+                or (result.success and not hook_text_modified and result.model_context is not None
                     and model_content == result.model_context)
             ),
         )
@@ -271,7 +274,8 @@ def process_tool_result(
         # Only output presentation/storage is best-effort. The durable result
         # commit below still retains its normal error semantics.
         note = f"\nOutput history preparation failed ({type(exc).__name__}); bounded output retained."
-        tool_message = tool_message.model_copy(update={"content": model_content + note})
+        retained = model_content if result.success else _failure_preview(model_content)
+        tool_message = tool_message.model_copy(update={"content": retained + note})
         visible_content += note
     event_metadata = dict(
         tool_call_id=pipeline_input.tool_call_id,

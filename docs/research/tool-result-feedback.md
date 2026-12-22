@@ -23,7 +23,11 @@
 
 基线版本用执行状态决定保留哪个字段。遇到 `success=False` 就返回 `Error: {visible_error}`，导致已取得的结果和专用模型正文丢失。部分工具为弥补这个问题，把输出再复制进错误字段。
 
-现在[共享处理层](../../box_agent/tools/file_result_adapter.py#L180)优先使用工具提供的完整正文。没有专用正文时，保留可见的结果和错误。失败缺少原因时使用 `Tool reported failure.`，保留已取得的内容。[下一轮模型请求测试](../../tests/test_tool_result_pipeline.py#L217)同时核对宿主事件和模型消息。[Hook 改写的文本](../../tests/test_hook_plugins.py#L577)优先，已替换的结果不会再附带[原始完整输出的文件引用](../../tests/test_tool_result_pipeline.py#L239)。
+现在[共享处理层](../../box_agent/tools/file_result_adapter.py#L180)优先使用工具提供的完整正文。没有专用正文时，保留可见的结果和错误。失败缺少原因时使用 `Tool reported failure.`，保留已取得的内容。[下一轮模型请求测试](../../tests/test_tool_result_pipeline.py#L283)同时核对宿主事件和模型消息。[Hook 改写的文本](../../tests/test_hook_plugins.py#L577)优先，已替换的结果不会再附带[原始完整输出的文件引用](../../tests/test_tool_result_pipeline.py#L305)。
+
+**失败消息的长度限制**　工具提供的 `model_context` 可能包含整份错误日志。[单条 MCP 报错](../../tests/test_tool_result_pipeline.py#L162)超过上限时，模型收到首尾预览和全文路径。保存失败时只显示预览并说明原因。[同批多条报错](../../tests/test_tool_result_pipeline.py#L196)也受总长度限制。缩短和保存这类诊断时，只使用允许模型看到的正文，避免带回已过滤的宿主信息。
+
+自定义结果存储若实现了 `ToolResultStorePort.process_message`，需接受新增的关键字参数 `is_failure: bool = False`。失败时即使工具允许整页读取，诊断仍需限长。已有会话记录无需转换。
 
 | 场景与复现入口 | 修复前模型收到 | 修复后模型收到 |
 | --- | --- | --- |
@@ -32,7 +36,7 @@
 | [read_video 未取得视觉分析](../../tests/test_video_tool.py#L294) | 仅 `Error: VIDEO_UNDERSTANDING_UNAVAILABLE` | [模型正文](../../box_agent/tools/video_tool.py#L284)包含总错误、视频元数据、采样记录、视觉原因和音频状态，区分禁用和无音轨 |
 | [get_skill 加载 hyperframes-video](../../tests/test_video_plugin_recovery.py#L70) | 仅安装要求或能力不可用的错误 | [组件提示](../../box_agent/tools/runtime_components.py#L23)说明由宿主提供安装，安装前可以继续写脚本、分镜。已跳过安装时不再申请 |
 | 缺少媒体或桌面组件 | 只有组件错误 | `read_video`、`ensure_cua_ready` 和 `cua_repl_js` 返回[组件错误和已有恢复指引](../../box_agent/tools/runtime_components.py#L43) |
-| [Bash 进程以非零状态退出](../../tests/test_tool_result_pipeline.py#L254) | 错误字段最多附带约 8,000 字符的输出，较长结果中间部分丢失 | 标准输出、标准错误和退出原因共用 8,000 字符的预览，退出码只报告一次。预览省略内容时另存完整输出，附上读取路径 |
+| [Bash 进程以非零状态退出](../../tests/test_tool_result_pipeline.py#L324) | 错误字段最多附带约 8,000 字符的输出，较长结果中间部分丢失 | 标准输出、标准错误和退出原因共用 8,000 字符的预览，退出码只报告一次。预览省略内容时另存完整输出，附上读取路径 |
 | [Jupyter 单元格报错](../../tests/test_python_environment.py#L189)和[表格校验未完成](../../tests/test_validate_table_tool.py#L164) | 依靠错误字段中的输出副本获取结果 | 默认正文保留部分输出与失败原因，错误字段无需再复制结果 |
 | [Python 准备未完成](../../tests/test_runtime_environment_tool.py#L271) | 错误包含宿主状态和原始日志 | 宿主保留状态 JSON，模型只收到选取的诊断信息、脱敏日志和恢复指引 |
 | [MCP 返回文本与结构化错误](../../tests/test_mcp.py#L767) | 独立的文本结果丢失 | 保留独立结果，纯错误只报告一次 |

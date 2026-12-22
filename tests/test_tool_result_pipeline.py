@@ -158,7 +158,67 @@ async def test_next_request_preserves_literal_plot_markers_in_search_results(tmp
 
 
 @pytest.mark.asyncio
-async def test_failed_skill_setup_delivers_guidance_once_and_keeps_host_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize("storage_available", [True, False])
+async def test_long_mcp_failure_keeps_diagnostic_and_allows_next_request(tmp_path, storage_available):
+    from mcp.types import CallToolResult, TextContent
+
+    from box_agent.tools.mcp_loader import MCPTool
+
+    diagnostic = "validation started\n" + "line rejected\n" * 14_000 + "last failure"
+
+    class Session:
+        async def call_tool(self, name, arguments):
+            return CallToolResult(content=[TextContent(type="text", text=diagnostic)], isError=True)
+
+    tool = MCPTool(name="validate", description="Check rows", parameters={"type": "object"}, session=Session())
+    llm = _OneToolCallLLM(tool.name)
+    root = tmp_path / "results"
+    if not storage_available:
+        root.write_text("not a directory", encoding="utf-8")
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Validate these rows")],
+        tool_result_storage=ToolResultStorage(root), max_steps=2, token_limit=24_000,
+        workspace_dir=str(tmp_path), artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert not result.success and result.error == diagnostic
+    assert events[-1].stop_reason == "end_turn"
+    reply, = llm.tool_replies
+    assert len(reply) < 4_000
+    assert "Error: validation started" in reply and "last failure" in reply
+    if storage_available:
+        path = Path(reply.split("Full output saved to: ", 1)[1].splitlines()[0])
+        assert path.read_text(encoding="utf-8") == f"Error: {diagnostic}"
+    else:
+        assert "Full output unavailable" in reply and "Full output saved to:" not in reply
+
+
+def test_failure_projections_share_the_batch_budget_without_saving_private_output(tmp_path):
+    storage = ToolResultStorage(tmp_path, default_result_limit=20_000, aggregate_budget=50_000)
+    messages = []
+    for index in range(4):
+        result = ToolResult(
+            success=False, content="private host output", error="private host error",
+            model_context=f"Error: validation {index}\n" + "x" * 14_000 + "\nlast failure",
+        )
+        process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=f"check-{index}", tool_name="validate", arguments={},
+            result=result, visible_content=result.content, visible_error=result.error, result_storage=storage,
+        ))
+    budget = storage.enforce_fresh_budget(messages, tools={})
+    assert budget.fresh_count == 4 and budget.persisted_count > 0
+    assert sum(len(m.content) for m in messages) <= storage.aggregate_budget
+    for index, message in enumerate(messages):
+        assert f"Error: validation {index}" in message.content and "last failure" in message.content
+        assert "private host" not in message.content
+    for edit in budget.edits.values():
+        saved = Path(edit["persistedPath"]).read_text(encoding="utf-8")
+        assert "private host" not in saved and "last failure" in saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [64, 20_000])
+async def test_failed_skill_setup_delivers_guidance_once_and_keeps_host_error(tmp_path, monkeypatch, limit):
     from box_agent.tools.skill_loader import SkillLoader
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -167,7 +227,7 @@ async def test_failed_skill_setup_delivers_guidance_once_and_keeps_host_error(tm
     llm = _OneToolCallLLM(tool.name, {"skill_name": "hyperframes-video"})
     events = [event async for event in run_agent_loop(
         llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Load the video Skill")],
-        tool_result_storage=ToolResultStorage(tmp_path, default_result_limit=64),
+        tool_result_storage=ToolResultStorage(tmp_path, default_result_limit=limit),
         max_steps=2, artifact_detection_enabled=False,
     )]
     result = next(event for event in events if isinstance(event, ToolCallResult))
@@ -175,7 +235,13 @@ async def test_failed_skill_setup_delivers_guidance_once_and_keeps_host_error(tm
     assert result.error.startswith("VIDEO_GENERATION_SETUP_REQUIRED:")
     assert "end this turn" not in result.error
     reply, = llm.tool_replies
-    assert reply.startswith(result.error + "\n")
+    if limit == 64:
+        path = Path(reply.split("Full output saved to: ", 1)[1].splitlines()[0])
+        guidance = path.read_text(encoding="utf-8")
+        assert guidance.startswith(result.error + "\n") and guidance in reply
+    else:
+        assert reply.startswith(result.error + "\n")
+        assert not list(tmp_path.rglob("*.txt"))
     assert reply.count("VIDEO_GENERATION_SETUP_REQUIRED") == 1
     assert "end this turn" not in reply
     assert "Continue independent work" in reply

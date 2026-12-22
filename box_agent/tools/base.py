@@ -53,6 +53,7 @@ class ToolResult(BaseModel):
     raw_output_notice_in_model: bool = Field(default=True, exclude=True, repr=False)
     # Optional complete model reply for success or failure, e.g. a redacted
     # diagnostic. Include all relevant output and errors in this replacement.
+    # Failed replies still pass through the shared single-result and batch budgets.
     model_context: str | None = None
     # Complete persistable text when ``content`` is intentionally bounded by
     # the tool. The shared result-storage seam consumes it before the

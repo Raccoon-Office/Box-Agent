@@ -520,6 +520,7 @@ class ToolResultStorage:
         session_id: str = "",
         persistence_content: str | list[dict[str, Any]] | None = None,
         content_already_processed: bool = False,
+        is_failure: bool = False,
     ) -> Message:
         """Apply empty-result and immediate per-tool persistence policy.
 
@@ -527,9 +528,9 @@ class ToolResultStorage:
         while handing the complete text to this single persistence owner. It
         is never used as a second model-facing representation.
 
-        ``content_already_processed`` freezes a semantic ``model_context``
-        projection so neither the immediate limit nor the later fresh-result
-        budget replaces it again.
+        ``content_already_processed`` exempts an already bounded projection
+        from both limits. A failure's ``model_context`` can still be a full
+        diagnostic, even for tools that normally return unlimited pages.
         """
 
         if message.role != "tool" or not message.tool_call_id:
@@ -562,7 +563,10 @@ class ToolResultStorage:
 
         declared_limit = getattr(tool, "max_result_size_chars", None)
         if isinstance(declared_limit, (int, float)) and math.isinf(declared_limit):
-            return message
+            # An unbounded output page does not imply an unbounded diagnostic.
+            if not is_failure:
+                return message
+            declared_limit = None
         threshold = self.default_result_limit
         if isinstance(declared_limit, (int, float)):
             threshold = min(int(declared_limit), threshold)
@@ -576,6 +580,13 @@ class ToolResultStorage:
             pinned_field=getattr(tool, "preview_pinned_field", None),
         )
         if persisted is None:
+            if is_failure and isinstance(model_content, str) and len(model_content) > PREVIEW_SIZE_CHARS:
+                # Returning a huge error here can prevent the next model call.
+                preview, _ = generate_preview(model_content)
+                return message.model_copy(update={
+                    "content": f"Full output unavailable (storage failed). Only a preview follows.\n{preview}",
+                    "tool_result_budget_exempt": True,
+                })
             return message
         replacement = build_persisted_output(persisted)
         return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": True})

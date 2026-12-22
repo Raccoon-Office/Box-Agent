@@ -195,6 +195,19 @@ def test_read_is_infinite_and_empty_output_gets_marker(tmp_path: Path) -> None:
     assert storage.process_message(empty, tool=_Tool()).content == "(Bash completed with no output)"
 
 
+def test_unlimited_read_pages_still_bound_failure_diagnostics(tmp_path: Path) -> None:
+    storage = ToolResultStorage(tmp_path)
+    read = ReadTool(workspace_dir=str(tmp_path))
+    diagnostic = _message("Error: first\n" + "x" * 30_000 + "\nlast", name="read_file")
+
+    result = storage.process_message(diagnostic, tool=read, session_id="s", is_failure=True)
+
+    assert is_persisted_output(result.content)
+    assert "Error: first" in result.content and "last" in result.content
+    assert len(result.content) < 4_000
+    assert (tmp_path / "s" / "tool-results" / "call-1.txt").read_text(encoding="utf-8") == diagnostic.content
+
+
 def test_persistence_failure_keeps_original(tmp_path: Path) -> None:
     blocker = tmp_path / "not-a-directory"
     blocker.write_text("x", encoding="utf-8")
