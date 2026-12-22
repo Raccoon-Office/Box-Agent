@@ -225,6 +225,7 @@ def process_tool_result(
             # Client refs and the stored raw payload stay complete.
             model_content = _compact_web_search_model_content(
                 model_content,
+                query=_normalize_web_search_query(pipeline_input.arguments),
                 passage_chars=(220 if bounded_checks else
                                420 if _large_fresh_result(pipeline_input, model_content) else None),
                 save_full=lambda text: pipeline_input.result_storage.save_full_result(

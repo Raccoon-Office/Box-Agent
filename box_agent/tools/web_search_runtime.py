@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -300,11 +300,12 @@ def _bind_web_search_citations(visible_content: str, model_content: str) -> tupl
 # Providers may return each result's whole page body (``Content``) next to the
 # query-relevant ``Summary``/``Snippet`` passage. Kept verbatim, three searches
 # added ~100k tokens to every later request of a research turn. The model copy
-# keeps every row and its passage unchanged, and only shortens the page body
-# when such a passage exists; web_extract reads the full page. The
-# client-visible payload stays complete.
+# keeps every row and normally only shortens page bodies with a passage.
+# Long runs can also request a smaller passage. Client content stays complete.
 _WEB_SEARCH_PAGE_BODY_KEYS: Final[tuple[str, ...]] = ("Content", "content")
-_WEB_SEARCH_PASSAGE_KEYS: Final[tuple[str, ...]] = ("Summary", "summary", "Snippet", "snippet")
+_WEB_SEARCH_SUMMARY_KEYS: Final = ("Summary", "summary")
+_WEB_SEARCH_SNIPPET_KEYS: Final = ("Snippet", "snippet")
+_WEB_SEARCH_PASSAGE_KEYS: Final = _WEB_SEARCH_SUMMARY_KEYS + _WEB_SEARCH_SNIPPET_KEYS
 _WEB_SEARCH_MODEL_PAGE_BODY_CHARS: Final[int] = 300
 
 
@@ -312,13 +313,19 @@ _OMITTED_TAIL = re.compile(r"…\[(?:\+\d+ chars omitted|excerpt)\]$")
 _DUPLICATE_SNIPPET = "[same as summary]"
 _CLOSING_QUOTES = "”’」』\"'"
 _SINGLE_LINE_BREAK = r"[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*"
-_ABBREVIATION = r"(?ai:\b(?:inc|corp|co|ltd|mr|mrs|ms|dr|prof|jr|sr|vs|etc|et[^\S\r\n]+al|[a-z])\.)"
+_ABBREVIATION = (
+    r"(?ai:\b(?:inc|corp|co|ltd|mr|mrs|ms|dr|prof|jr|sr|vs|etc|et[^\S\r\n]+al|[a-z]|approx|est|avg|no|fig|vol|ca"
+    r"|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\.)"
+)
 # Keep closing quotes on the preceding sentence. A single line break can
 # separate a negation from its verb, so only a blank line ends a paragraph.
 _SENTENCE_BOUNDARY = re.compile(
+    # A wrapped number can occur in any evidence field. Preserve the original
+    # separator even when the two values could be independent.
+    rf"(?P<numeric_wrap>(?<=\d)[.,]?{_SINGLE_LINE_BREAK}(?=[.,]?\d))"
     # Keep known abbreviations and initials with their continuation on either
     # side of a soft wrap. Only apply the lowercase heuristic across a wrap.
-    rf"(?P<abbreviation_wrap>{_ABBREVIATION}[{_CLOSING_QUOTES}]*"
+    rf"|(?P<abbreviation_wrap>{_ABBREVIATION}[{_CLOSING_QUOTES}]*"
     rf"(?:[^\S\r\n]+|{_SINGLE_LINE_BREAK})(?=\S)"
     rf"|\.[{_CLOSING_QUOTES}]*{_SINGLE_LINE_BREAK}(?=[a-z]))"
     rf"|(?<=[。！？])[{_CLOSING_QUOTES}]*|(?<=[.!?])[{_CLOSING_QUOTES}]*\s+"
@@ -332,6 +339,41 @@ _SAVED_SUFFIX = (
     "fields you need from that file (search it or read a bounded range; do not print "
     "the whole file), or read the result URL with a page-read tool such as web_extract."
 )
+
+
+def _split_evidence(text: str) -> Iterator[str]:
+    start = 0
+    for match in _SENTENCE_BOUNDARY.finditer(text):
+        if match.lastgroup in {"numeric_wrap", "abbreviation_wrap"}:
+            continue
+        yield text[start:match.end()].strip()
+        start = match.end()
+    if not _OMITTED_TAIL.search(text):
+        yield text[start:].strip()
+
+
+def _evidence_score(sentence: str, terms: tuple[str, ...]) -> tuple[int, bool, int]:
+    folded = sentence.casefold()
+    complete = sentence.rstrip(_CLOSING_QUOTES).endswith(("。", "！", "？", ".", "!", "?"))
+    # A short, common pair extracted from a Chinese query can otherwise tie
+    # with a full entity name and crowd it out of a small excerpt.
+    matches = [term for term in terms if term in folded]
+    return len(matches), complete, sum(map(len, matches))
+
+
+def _excerpt_passage(text: str, limit: int, terms: tuple[str, ...]) -> str:
+    """Keep whole sentences during the earlier long-run passage limit too."""
+    marker = "…[excerpt]"[:limit]
+    remaining = limit - len(marker)
+    choices = dict.fromkeys(part for part in _split_evidence(text) if part and len(part) + 2 <= remaining)
+    ranked = sorted(choices, key=lambda part: _evidence_score(part, terms), reverse=True) if terms else choices
+    selected = []
+    for part in ranked:
+        if len(part) + 2 <= remaining:
+            selected.append(part)
+            remaining -= len(part) + 2
+    # Separate the marker so a second budget pass can keep the last sentence.
+    return "\n\n".join([*selected, marker])
 
 
 def _search_excerpt_path(payload: Any) -> Path | None:
@@ -349,6 +391,7 @@ def _compact_web_search_model_content(
     save_full: Callable[[str], Path | None] | None = None,
     *,
     passage_chars: int | None = None,
+    query: str = "",
 ) -> str:
     """Shorten per-result page bodies in the model's copy of a search result.
 
@@ -363,6 +406,7 @@ def _compact_web_search_model_content(
     items = _candidate_search_items(payload)
     if not items:
         return model_content
+    terms = _web_search_match_terms(query) if passage_chars else ()
     compacted: list[dict[str, Any]] = []
     trimmed = False
     excerpts = False
@@ -391,7 +435,7 @@ def _compact_web_search_model_content(
                     updated[key] = _DUPLICATE_SNIPPET
                     excerpts = trimmed = True
                 elif isinstance(passage, str) and len(passage) > passage_chars:
-                    updated[key] = passage[:passage_chars] + "…[excerpt]"
+                    updated[key] = _excerpt_passage(passage, passage_chars, terms)
                     excerpts = trimmed = True
         compacted.append(updated)
     if not trimmed:

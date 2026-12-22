@@ -12,25 +12,21 @@ from urllib.parse import parse_qs, urlsplit
 
 from .output_capture import RAW_OUTPUT_NOTICE
 from .web_search_runtime import (
-    _CLOSING_QUOTES,
     _DUPLICATE_SNIPPET,
-    _OMITTED_TAIL,
-    _SENTENCE_BOUNDARY,
     _WEB_SEARCH_PAGE_BODY_KEYS,
-    _WEB_SEARCH_PASSAGE_KEYS,
+    _WEB_SEARCH_SNIPPET_KEYS,
+    _WEB_SEARCH_SUMMARY_KEYS,
     _candidate_search_items,
+    _evidence_score,
     _normalize_web_search_refs,
     _search_excerpt_path,
     _search_item_snippet,
+    _split_evidence,
     _web_search_match_terms,
 )
 
 _INVALID_URL_CHAR = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
-# Numeric wraps may also separate independent values. Match them before a
-# sentence boundary so both sides keep their original separator and budget.
-_SNIPPET_BOUNDARY = re.compile(
-    r"(?P<numeric_wrap>(?<=\d)[.,]?[^\S\r\n]*[\r\n]\s*(?=[.,]?\d))|" + _SENTENCE_BOUNDARY.pattern
-)
+_FALLBACK_KEYS = (*_WEB_SEARCH_PAGE_BODY_KEYS, "passage", "description", "Description")
 
 
 def _encode(value: Any) -> str:
@@ -93,25 +89,15 @@ def _source(item: dict[str, Any]) -> dict[str, Any] | None:
     links = {url for url in images if not _INVALID_URL_CHAR.search(url)}
     links.add(ref["url"])
     ref.pop("passage", None)
-    ref["sentences"] = _evidence_sentences(item, links)
+    summary = _evidence_sentences(item, links, _WEB_SEARCH_SUMMARY_KEYS)
+    snippet = _evidence_sentences(item, links, _WEB_SEARCH_SNIPPET_KEYS)
+    ref["sentences"] = summary or snippet or _evidence_sentences(item, links, _FALLBACK_KEYS)
+    ref["supplement"] = snippet if summary else []
     return ref
 
 
-def _split_evidence(text: str, *, snippet: bool) -> Iterator[str]:
-    boundary = _SNIPPET_BOUNDARY if snippet else _SENTENCE_BOUNDARY
-    start = 0
-    for match in boundary.finditer(text):
-        if match.lastgroup in {"numeric_wrap", "abbreviation_wrap"}:
-            continue
-        yield text[start:match.end()].strip()
-        start = match.end()
-    if not _OMITTED_TAIL.search(text):
-        yield text[start:].strip()
-
-
-def _evidence_sentences(item: dict[str, Any], links: set[str]) -> list[str]:
-    """Choose one field per source before ranking sentences within it."""
-    for key in (*_WEB_SEARCH_PASSAGE_KEYS, *_WEB_SEARCH_PAGE_BODY_KEYS, "passage", "description", "Description"):
+def _evidence_sentences(item: dict[str, Any], links: set[str], keys: tuple[str, ...]) -> list[str]:
+    for key in keys:
         value = item.get(key)
         if not isinstance(value, (str, list, dict)):
             continue
@@ -124,20 +110,30 @@ def _evidence_sentences(item: dict[str, Any], links: set[str]) -> list[str]:
         text = _search_item_snippet({"snippet": value})
         if not text or text in links or text == _DUPLICATE_SNIPPET:
             continue
-        parts = _split_evidence(text, snippet=key.casefold() == "snippet")
-        sentences = list(dict.fromkeys(part for part in parts if part))
+        sentences = list(dict.fromkeys(part for part in _split_evidence(text) if part))
         if sentences:
             return sentences
     return []
 
 
-def _sentence_choices(sentences: list[str], terms: tuple[str, ...]) -> Iterator[str]:
-    """Prefer terminal punctuation on equal query scores, then keep source order."""
-    def score(sentence: str) -> tuple[int, bool]:
-        folded = sentence.casefold()
-        complete = sentence.rstrip(_CLOSING_QUOTES).endswith(("。", "！", "？", ".", "!", "?"))
-        return sum(term in folded for term in terms), complete
+def _sentence_choices(ref: dict[str, Any], terms: tuple[str, ...]) -> Iterator[str]:
+    """Supplement the summary without reintroducing an abbreviated claim."""
+    def score(sentence: str) -> tuple[int, bool, int]:
+        return _evidence_score(sentence, terms)
 
+    sentences = ref["sentences"]
+    if ref["supplement"]:
+        # A generic summary must not hide a more relevant excerpt or a new
+        # figure. Never fill spare space with a shorter version of its claim.
+        best = max(score(sentence)[0] for sentence in sentences)
+        figures = set(re.findall(r"\d+", "\n".join(sentences)))
+        extra = []
+        for sentence in ref["supplement"]:
+            hits, complete, _ = score(sentence)
+            if complete and (hits > best or set(re.findall(r"\d+", sentence)) - figures):
+                extra.append(sentence)
+        if extra:
+            sentences = sentences + extra if figures else extra + sentences
     yield from sorted(sentences, key=score, reverse=True) if terms else sentences
 
 
@@ -192,7 +188,7 @@ class SearchPreview:
             return _encode(preview)
 
         terms = _web_search_match_terms(self.query)
-        choices = [_sentence_choices(ref["sentences"], terms) for ref in self.refs]
+        choices = [_sentence_choices(ref, terms) for ref in self.refs]
         selected: list[list[str]] = [[] for _ in self.refs]
         # Take at most one sentence per source per pass. Only complete, encoded
         # sentences count against the remaining space, including JSON escapes.

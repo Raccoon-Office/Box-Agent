@@ -329,15 +329,20 @@ file for this session. If that file is unavailable, the existing excerpt stays
 in place. When delivery also exposed a separate raw JSON file to the model,
 the preview keeps its `raw_output_path` and counts both paths in the budget.
 
-The call ID connects each result to its query. Only when building an oversized
-result preview, select the first usable text field per source from
-`Summary`, `Snippet`, then `Content`. Legacy `passage` and `description` fields
-remain available as fallbacks. Rank sentences within the selected field by
-the number of distinct query terms matched. For equal scores, prefer sentences
-ending in a Chinese or English period, question mark or exclamation mark.
-Preserve source order for remaining ties and when there are no usable query terms.
-If a sentence is too long, try the next candidate. The source and file path remain available.
-The preview keeps initials and common abbreviations such as `Inc.`, `U.S.`
+The call ID connects each result to its query. When both a `Summary` and
+a `Snippet` are available, a complete snippet sentence can supplement the
+summary if it matches more distinct query terms than any summary sentence
+or contains digits in a sequence absent from the summary. If the summary has
+no figures, consider those extra sentences first on ties. A shorter restatement
+of a qualified figure in the summary does not qualify on its own. If neither
+field supplies evidence, fall back to `Content`, `passage` or `description`.
+
+The preview ranks sentences by the number of distinct query terms matched.
+For equal counts it prefers terminal punctuation, then more matched characters.
+The earlier 220- or 420-character passage limit in long runs uses the same
+sentence boundaries and ranking. If a sentence does not fit, try another
+whole sentence and retain the path to the original.
+The preview keeps initials and common abbreviations such as `approx.`, `Sept.`, `Inc.`, `U.S.`
 and `et al.` with the text that follows across spaces or a single line break,
 even with closing quotes. This keeps qualifiers with the claims they modify
 during ranking and trimming. A single line break also stays inside the sentence
@@ -347,7 +352,7 @@ Closing quotes stay with the preceding sentence when the preview reorders it.
 The punctuation inside the quotes counts when ranking complete sentences.
 For ASCII `.`, `?` or `!`, excerpting and splitting require whitespace after the
 punctuation or its closing quotes to avoid cutting decimals and URLs.
-In a `Snippet`, a line break between digits can split a number or separate two
+In any evidence field, a single line break between digits can split a number or separate two
 values. The preview preserves the separator and ranks and budgets both sides
 together. It skips the whole passage if it cannot fit.
 Sources take turns contributing whole sentences that fit. No model call is needed. Unrecognized results use the
