@@ -48,7 +48,7 @@ async def test_v2_desktop_tools_are_callable_after_discovery_without_growing_the
     agent.local_tool_exposure.require_tools(("query_jsonl",))
     first = engine.prepare_tools()
     names = {"query_jsonl", "create_scheduled_task", "read_video",
-             "read_email", "extract_email_attachment", "generate_image", "sub_agent", "request_user_input"}
+             "read_email", "extract_email_attachment", "generate_image", "sub_agent"}
     assert names.isdisjoint(first.targets)
     assert {"tool_search", "call_tool", "bash", "execute_code", "inspect_images", "request_user_decision"} <= first.targets.keys()
     assert all(json.loads(item).get("name") not in names for item in exposure.pending_bootstrap_descriptions())

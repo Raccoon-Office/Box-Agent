@@ -19,7 +19,7 @@ def visible(agent):
 
 
 @pytest.mark.parametrize("version,on_demand", [(1, True), (2, False), (2, True)])
-def test_workspace_on_demand_tool_exposure(tmp_path, version, on_demand):
+def test_workspace_image_and_delegation_exposure(tmp_path, version, on_demand):
     from box_agent.config import AgentConfig, Config, ImageGenerationConfig, LLMConfig, ToolsConfig
     from box_agent.tools.setup import add_workspace_tools
 
@@ -36,8 +36,8 @@ def test_workspace_on_demand_tool_exposure(tmp_path, version, on_demand):
     exposure = agent.mcp_tool_exposure
     prepared = DefaultToolEngine(tools=agent.tools, tool_exposure=exposure).prepare_tools()
     deferred = version == 2 and on_demand
-    assert "request_user_decision" in prepared.targets
-    for name in ("generate_image", "sub_agent", "request_user_input"):
+    assert {"request_user_input", "request_user_decision"} <= prepared.targets.keys()
+    for name in ("generate_image", "sub_agent"):
         assert name in agent.tools
         assert (name in prepared.targets) is not deferred
         assert (f"→ {name}" in agent.system_prompt) is deferred

@@ -15,11 +15,7 @@ assistant call in model history.
 
 Configured first-party `web_search` and `web_extract` have local, stable schemas and are included in the basic tool set before MCP connections are ready. An ordinary message can reach the model immediately. Only an actual web invocation waits for its backing server, then delegates to the current MCP tool with the existing argument validation, authentication and result handling. Each invocation resolves the current backend, so reconnecting it does not replace the model-facing tool definition.
 
-In version 2, use `tool_search` with `tool_names` to discover the built-in `generate_image`, `sub_agent` or `request_user_input` when available. Use the returned `tool_ref` with `call_tool`. Version 1 and sessions with `tools.on_demand_tool_exposure` set to `false` continue to offer these tools directly.
-
-Use `request_user_input` for missing facts that block the task. Discovery alone does not pause work. A successful request waits for the user's reply with no automatic default. For a choice among options, `request_user_decision` remains directly available.
-
-If a plugin enables background delegation during a turn, the runtime sends the updated `sub_agent` schema in a message so the model can wait for, read or cancel jobs. The reference for that schema expires when the controls are no longer available.
+In version 2, use `tool_search` with `tool_names` to discover the built-in `generate_image` or `sub_agent` when available. Use the returned `tool_ref` with `call_tool`. If a plugin enables background delegation during a turn, the runtime sends the updated `sub_agent` schema in a message so the model can wait for, read or cancel jobs. The reference for that schema expires when the controls are no longer available. Version 1 and sessions with `tools.on_demand_tool_exposure` set to `false` continue to offer these tools directly.
 
 Enabled `inspect_images`, `bash`, `bash_output`, `bash_kill`, and `execute_code` are directly callable from the first request. Background shell controls do not wait for the first shell to start and do not receive deferred `call_tool` descriptions. Reading or stopping a shell still requires a valid `bash_id` belonging to the session.
 

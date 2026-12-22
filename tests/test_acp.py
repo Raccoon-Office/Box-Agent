@@ -4390,27 +4390,32 @@ class CompleteDeckTool(Tool):
 class ClarifyThenResumePptLLM:
     def __init__(self):
         self.calls = 0
-        self.schemas = []
 
     async def generate_stream(self, messages, tools=None, **_):
         self.calls += 1
-        self.schemas.append([tool.to_schema() for tool in tools])
         if self.calls == 1:
-            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[discover_tool("request_user_input")])
-        elif self.calls == 2:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool",
-                tool_calls=[invoke_discovered_tool(
-                    messages, "request_user_input", "ask-market-size",
-                    question="请补充市场规模口径。", missing_fields=["TAM", "SAM", "SOM"],
-                    reason="融资路演不能虚构市场数据。",
-                )],
+                tool_calls=[
+                    ToolCall(
+                        id="ask-market-size",
+                        type="function",
+                        function=FunctionCall(
+                            name="request_user_input",
+                            arguments={
+                                "question": "请补充市场规模口径。",
+                                "missing_fields": ["TAM", "SAM", "SOM"],
+                                "reason": "融资路演不能虚构市场数据。",
+                            },
+                        ),
+                    )
+                ],
             )
-        elif self.calls == 3:
+        elif self.calls == 2:
             yield StreamEvent(type="text", delta="请补充 TAM、SAM 和 SOM。")
             yield StreamEvent(type="finish", finish_reason="stop")
-        elif self.calls == 4:
+        elif self.calls == 3:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool",
@@ -7406,10 +7411,6 @@ async def test_acp_waiting_turn_resumes_only_from_real_user_messages(tmp_path):
     assert first.field_meta["completed"] is False
     assert first.field_meta["paused"] is False
     assert "deliveryStatus" not in first.field_meta
-    names = {schema["name"] for schema in llm.schemas[0]}
-    assert "request_user_input" not in names
-    assert {"tool_search", "call_tool", "request_user_decision"} <= names
-    assert llm.calls == 2
 
     second = await agent.prompt(
         **acp_params(SimpleNamespace(
@@ -7419,7 +7420,7 @@ async def test_acp_waiting_turn_resumes_only_from_real_user_messages(tmp_path):
     )
 
     assert second.stopReason == "end_turn"
-    assert llm.calls == 3
+    assert llm.calls == 2
     assert completion_tool.calls == 0
     assert not (output_dir / "index.html").exists()
     assert second.field_meta["runStatus"] == "completed"
@@ -7432,8 +7433,7 @@ async def test_acp_waiting_turn_resumes_only_from_real_user_messages(tmp_path):
     )
 
     assert third.stopReason == "end_turn"
-    assert llm.calls == 5
-    assert all(schemas == llm.schemas[0] for schemas in llm.schemas)
+    assert llm.calls == 4
     assert completion_tool.calls == 1
     assert (output_dir / "index.html").is_file()
     assert third.field_meta["runStatus"] == "completed"

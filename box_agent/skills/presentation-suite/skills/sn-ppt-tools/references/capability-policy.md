@@ -5,11 +5,15 @@
 1. **Native**：查看当前 Agent 实际暴露的等价工具。工具注册只表示
    `present_unverified`；有 config/health 成功证据，或任务中的一次实际调用成功后，才算
    available 并优先使用。
-2. **Bundled**：原生工具不存在，或一次实际调用已经确认不可用时，解析同级
+   Box-Agent 会把部分原生工具按需提供：首轮工具列表里没有 `generate_image`
+   不代表原生工具不存在。当前有 `tool_search` 和 `call_tool` 时，先用
+   `{"tool_names":["generate_image"]}` 查找；返回 `activated` 就把其
+   `tool_ref` 交给 `call_tool` 调用，仍属 Native。
+2. **Bundled**：原生工具不存在（查找返回 `missing`，或没有直接定义也没有查找入口），或一次实际调用已经确认不可用时，解析同级
    `sn-ppt-tools`，检查对应脚本和环境变量后调用。
 3. **None**：内置工具未配置或调用失败时停止使用该能力，不伪造结果，不持续重试。
 
-“原生可用”指当前 runtime 确实暴露了对应工具并能完成配置检查或实际调用，不根据工具
+“原生可用”指当前 runtime 直接暴露或经查找激活了对应工具，并能完成配置检查或实际调用，不根据工具
 名称猜测。工具明确缺少配置时记为 `misconfigured`；没有检查手段时保持
 `present_unverified`，实际任务需要该能力时可以尝试一次，失败后转 Bundled。
 原生工具名称因 runtime 而异，例如普通/图片搜索可能是同一个带类型参数的工具。

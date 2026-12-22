@@ -16,7 +16,7 @@ from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
 from tests.acp_helpers import acp_params
 from tests.acp_host.probe import AcpHostProbe
-from tests.test_acp import DummyConn, EchoTool, discover_tool, invoke_discovered_tool
+from tests.test_acp import DummyConn, EchoTool
 
 
 class DecisionWorkflowLLM:
@@ -60,9 +60,9 @@ class DecisionWorkflowLLM:
         yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[invocation])
 
 
-def make_host(tmp_path, model=None, *, version=1):
+def make_host(tmp_path, model=None):
     config = Config(llm=LLMConfig(api_key="test-key"),
-        agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=6, tool_interface_version=version,
+        agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=6, tool_interface_version=1,
                           enable_memory=False, enable_memory_extraction=False),
         tools=ToolsConfig(enable_file_tools=False, enable_bash=False, enable_mcp=False,
                           enable_skills=False, enable_sub_agent=False, enable_plan=False))
@@ -319,22 +319,15 @@ async def test_rebinding_uses_auto_defaults_unless_interaction_is_requested(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [1, 2])
-async def test_auto_default_does_not_answer_missing_facts(tmp_path, version):
+async def test_auto_default_does_not_answer_missing_facts(tmp_path):
     class MissingInputLLM(DecisionWorkflowLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
-            name = "request_user_input"
-            arguments = {"question": "Which reporting year?", "missing_fields": ["year"]}
-            if version == 1:
-                call = ToolCall(id="missing-facts", type="function", function=FunctionCall(
-                    name=name, arguments=arguments))
-            elif any(m.role == "tool" and m.name == "tool_search" for m in messages):
-                call = invoke_discovered_tool(messages, name, "missing-facts", **arguments)
-            else:
-                call = discover_tool(name)
-            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                ToolCall(id="missing-facts", type="function", function=FunctionCall(
+                    name="request_user_input", arguments={"question": "Which reporting year?",
+                                                          "missing_fields": ["year"]}))])
 
-    host, conn, _ = make_host(tmp_path, MissingInputLLM(), version=version)
+    host, conn, _ = make_host(tmp_path, MissingInputLLM())
     try:
         session = await new_session(host, {})
         assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "waiting_for_user"
