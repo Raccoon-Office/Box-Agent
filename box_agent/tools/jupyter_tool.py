@@ -34,7 +34,7 @@ from .base import (
     current_tool_run_control,
     tool_cancellation_requested,
 )
-from .jobs import BackgroundJobRegistry, JOB_LIFETIME_TURN
+from .jobs import BackgroundJobRegistry, JOB_LIFETIME_TURN, format_promoted_notice
 from .jupyter_output import _png_versions, _strip_plot_data
 from .kernel_attachment_guard import (
     ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
@@ -2381,57 +2381,56 @@ If the user forbids installation, do not install packages or trigger environment
                 raw_output={"code": "KERNEL_BUSY", "session_id": session_id},
             )
         self._busy_kernels.add(session_key)
+        promoted = False
+        cell_task: asyncio.Task[ToolResult] | None = None
+        try:
+            # Snapshot files in workspace BEFORE execution to detect new ones
+            workspace = session.workspace
+            pre_files = set(workspace.iterdir()) if workspace.exists() else set()
 
-        # Snapshot files in workspace BEFORE execution to detect new ones
-        workspace = session.workspace
-        pre_files = set(workspace.iterdir()) if workspace.exists() else set()
-        pre_pngs = _png_versions(pre_files)
+            # Execute code — run synchronous kernel execute in a thread to avoid
+            # blocking the event loop (pip installs inside %pip or auto-install can
+            # take minutes).  Wrap with an overall timeout as a safety net.
+            execute_code = self._execute_session_code
 
-        # Execute code — run synchronous kernel execute in a thread to avoid
-        # blocking the event loop (pip installs inside %pip or auto-install can
-        # take minutes).  Wrap with an overall timeout as a safety net.
-        execute_code = self._execute_session_code
-
-        registry = (
-            _invocation_context.job_registry
-            if _invocation_context is not None and _invocation_context.job_registry is not None
-            else self.job_registry
-        )
-        can_promote = (
-            not run_in_background
-            and self.promote_on_timeout
-            and registry is not None
-            and registry.has_capacity()
-        )
-        cell_timeout = (
-            max(timeout, _BACKGROUND_CELL_MAX_TIMEOUT_SECONDS)
-            if (run_in_background or can_promote)
-            else timeout
-        )
-        cell_kwargs = dict(
-            session=session,
-            session_id=session_id,
-            session_key=session_key,
-            env=env,
-            workspace=workspace,
-            pre_files=pre_files,
-            execute_code=execute_code,
-            code=code,
-            timeout=cell_timeout,
-        )
-        if not can_promote:
-            return await self._execute_cell(**cell_kwargs)
-
-        assert registry is not None
-        cancel_scope = CancelScope(tool_cancellation_requested)
-
-        async def _run_scoped_cell() -> ToolResult:
-            with bind_tool_cancellation(cancel_scope):
+            registry = (
+                _invocation_context.job_registry
+                if _invocation_context is not None and _invocation_context.job_registry is not None
+                else self.job_registry
+            )
+            can_promote = (
+                not run_in_background
+                and self.promote_on_timeout
+                and registry is not None
+                and registry.has_capacity()
+            )
+            cell_timeout = (
+                max(timeout, _BACKGROUND_CELL_MAX_TIMEOUT_SECONDS)
+                if (run_in_background or can_promote)
+                else timeout
+            )
+            cell_kwargs = dict(
+                session=session,
+                session_id=session_id,
+                session_key=session_key,
+                env=env,
+                workspace=workspace,
+                pre_files=pre_files,
+                execute_code=execute_code,
+                code=code,
+                timeout=cell_timeout,
+            )
+            if not can_promote:
                 return await self._execute_cell(**cell_kwargs)
 
-        cell_task = asyncio.create_task(_run_scoped_cell())
-        promoted = False
-        try:
+            assert registry is not None
+            cancel_scope = CancelScope(tool_cancellation_requested)
+
+            async def _run_scoped_cell() -> ToolResult:
+                with bind_tool_cancellation(cancel_scope):
+                    return await self._execute_cell(**cell_kwargs)
+
+            cell_task = asyncio.create_task(_run_scoped_cell())
             try:
                 return await asyncio.wait_for(asyncio.shield(cell_task), timeout=timeout)
             except asyncio.TimeoutError:
@@ -2449,23 +2448,16 @@ If the user forbids installation, do not install packages or trigger environment
                 )
                 if job is not None:
                     promoted = True
-                    return ToolResult(
-                        success=True,
-                        content=(
-                            f"[Still running after {timeout}s; moved to background job {job.job_id} "
-                            f"(session '{session_id}' remains busy until it finishes; use a different "
-                            "session_id for concurrent cells). Do not re-run it; completion will be "
-                            "delivered automatically, or inspect/stop with job_output / job_kill.]"
+                    notice, raw_output = format_promoted_notice(
+                        job,
+                        timeout_seconds=timeout,
+                        detail=(
+                            f"(session '{session_id}' remains busy until it finishes; "
+                            "use a different session_id for concurrent cells)"
                         ),
-                        raw_output={
-                            "code": "BACKGROUND_JOB_PROMOTED",
-                            "job_id": job.job_id,
-                            "kind": self.name,
-                            "lifetime": JOB_LIFETIME_TURN,
-                            "session_id": session_id,
-                            "timeout_seconds": timeout,
-                        },
+                        extra_raw={"session_id": session_id},
                     )
+                    return ToolResult(success=True, content=notice, raw_output=raw_output)
                 cell_task.cancel()
                 await asyncio.gather(cell_task, return_exceptions=True)
                 return ToolResult(
@@ -2477,9 +2469,11 @@ If the user forbids installation, do not install packages or trigger environment
                     ),
                 )
         finally:
-            if not promoted and not cell_task.done():
-                cell_task.cancel()
-                await asyncio.gather(cell_task, return_exceptions=True)
+            if not promoted:
+                if cell_task is not None and not cell_task.done():
+                    cell_task.cancel()
+                    await asyncio.gather(cell_task, return_exceptions=True)
+                self._busy_kernels.discard(session_key)
 
     async def _execute_cell(
         self,
@@ -2494,6 +2488,7 @@ If the user forbids installation, do not install packages or trigger environment
         code: str,
         timeout: int,
     ) -> ToolResult:
+        pre_pngs = _png_versions(pre_files)
         _EXEC_TIMEOUT = timeout + 15  # write-guard setup (10s) and cleanup (5s)
         try:
             stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)

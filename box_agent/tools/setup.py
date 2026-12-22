@@ -782,7 +782,13 @@ def _workspace_tool_registrations(
         workspace_dir, permission_engine=permission_engine, builtin_skills_dir=builtin_skills_dir,
     )
 
-    session_job_registry = BackgroundJobRegistry(owner_id=process_owner_id)
+    session_job_registry: BackgroundJobRegistry | None = None
+
+    def get_job_registry() -> BackgroundJobRegistry:
+        nonlocal session_job_registry
+        if session_job_registry is None:
+            session_job_registry = BackgroundJobRegistry(owner_id=process_owner_id)
+        return session_job_registry
 
     if config.tools.enable_bash:
         def pptx_sync_scripts() -> tuple[Path, ...] | Path | None:
@@ -810,7 +816,7 @@ def _workspace_tool_registrations(
                 builtin_skills_dir=builtin_skills_dir,
                 pptx_sync_script_provider=pptx_sync_scripts if skill_loader is not None else None,
                 process_owner_id=process_owner_id,
-                job_registry=session_job_registry,
+                job_registry=get_job_registry(),
                 bypass_dangerous_command_approval=bypass_dangerous_command_approval,
                 default_timeout_seconds=config.tools.bash_default_timeout_seconds,
                 max_timeout_seconds=config.tools.bash_max_timeout_seconds,
@@ -822,13 +828,13 @@ def _workspace_tool_registrations(
     if config.tools.enable_bash or (config.tools.enable_sub_agent and llm is not None) or sandbox_mode:
         # Session-scoped job controls override process-global base instances.
         yield "job_output", lambda: JobOutputTool(
-            job_registry=session_job_registry, process_owner_id=process_owner_id,
+            job_registry=get_job_registry(), process_owner_id=process_owner_id,
         )
         yield "job_list", lambda: JobListTool(
-            job_registry=session_job_registry, process_owner_id=process_owner_id,
+            job_registry=get_job_registry(), process_owner_id=process_owner_id,
         )
         yield "job_kill", lambda: JobKillTool(
-            job_registry=session_job_registry, process_owner_id=process_owner_id,
+            job_registry=get_job_registry(), process_owner_id=process_owner_id,
         )
 
     # File tools retain workspace scope and resolve relative paths from cwd.
@@ -964,7 +970,7 @@ def _workspace_tool_registrations(
                 runtime_env=sandbox_runtime_env,
                 process_owner_id=process_owner_id,
                 skill_scratch_dir=skill_scratch_dir,
-                job_registry=session_job_registry,
+                job_registry=get_job_registry(),
             )
             return sandbox_tool
 

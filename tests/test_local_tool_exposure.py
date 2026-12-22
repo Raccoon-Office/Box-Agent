@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from box_agent.agent import Agent
-from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashTool
+from box_agent.tools.bash_tool import BashTool
 from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobListTool, JobOutputTool
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.todo_tool import TodoStore, TodoReadTool, TodoWriteTool
@@ -142,8 +142,7 @@ def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp
 
 
 @pytest.mark.parametrize("version", [1, 2])
-def test_background_shell_tools_are_offered_from_first_request_in_stable_order(tmp_path, monkeypatch, version):
-    monkeypatch.setattr(BackgroundShellManager, "_shells", {})
+def test_background_shell_tools_are_offered_from_first_request_in_stable_order(tmp_path, version):
     registry = BackgroundJobRegistry(owner_id="mine")
     tools = [
         BashTool(workspace_dir=str(tmp_path), process_owner_id="mine", job_registry=registry),
@@ -157,12 +156,12 @@ def test_background_shell_tools_are_offered_from_first_request_in_stable_order(t
     first = engine.prepare_tools()
     assert {"bash", "job_output", "job_list", "job_kill"} <= first.targets.keys()
 
-    shell = BackgroundShell("shell-1", "command", SimpleNamespace(), 0.0, owner_id="mine")
-    shell.status = "completed"
-    shell.add_output("unread result")
-    BackgroundShellManager.add(shell)
+    job = registry.register_job(kind="bash", label="command", owner_id="mine", job_id="shell-1")
+    job.append_output(b"unread result\n")
+    registry.settle("shell-1", status="completed", cause="producer", exit_code=0)
     assert engine.prepare_tools().definitions == first.definitions
-    BackgroundShellManager._remove(shell.bash_id)
+    job.take_new_lines()
+    registry._jobs.pop("shell-1", None)
     assert engine.prepare_tools().definitions == first.definitions
 
 

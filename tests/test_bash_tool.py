@@ -19,7 +19,6 @@ from box_agent.tools.bash_tool import (
     BASH_LIFETIME_RUNTIME,
     BASH_LIFETIME_TURN,
     MAX_BASH_OUTPUT_CHARS,
-    BackgroundShellManager,
     BashTool,
     _truncate_bash_output,
     _truncate_bash_streams,
@@ -1097,7 +1096,7 @@ async def test_background_processes_are_scoped_and_cleaned_by_owner():
 
         cleaned = await owner_a.cleanup_background_processes()
         assert cleaned == [started.bash_id]
-        assert BackgroundShellManager.get(started.bash_id) is None
+        assert not owner_a.job_registry.get(started.bash_id).is_live
         assert await owner_a.cleanup_background_processes() == []
     finally:
         await owner_a.cleanup_background_processes()
@@ -1141,8 +1140,8 @@ async def test_turn_cleanup_preserves_runtime_background_process():
         )
 
         assert cleaned == [turn_process.bash_id]
-        assert BackgroundShellManager.get(turn_process.bash_id) is None
-        assert BackgroundShellManager.get(runtime_process.bash_id) is not None
+        assert not tool.job_registry.get(turn_process.bash_id).is_live
+        assert tool.job_registry.get(runtime_process.bash_id).is_active
 
         output = await JobOutputTool(
             process_owner_id="session-lifetimes"
@@ -1185,12 +1184,12 @@ async def test_runtime_cleanup_terminates_all_background_lifetimes():
     )
 
     try:
-        terminated = await BackgroundShellManager.terminate_all()
+        terminated = await owner_a.job_registry.cancel_all(cause="shutdown")
 
-        assert set(terminated) == {first.bash_id, second.bash_id}
-        assert BackgroundShellManager.get_available_ids() == []
+        assert {first.bash_id, second.bash_id} <= set(terminated)
+        assert [j for j in owner_a.job_registry.list_jobs() if j.is_live] == []
     finally:
-        await BackgroundShellManager.terminate_all()
+        await owner_a.job_registry.cancel_all(cause="shutdown")
 
 
 @pytest.mark.asyncio
@@ -1199,9 +1198,9 @@ async def test_owner_cleanup_kills_grandchild_after_shell_wrapper_exits():
     tool = BashTool(process_owner_id="session-grandchild")
     started = await tool.execute(command="sleep 100 &", run_in_background=True)
     assert started.success
-    shell = BackgroundShellManager.get(started.bash_id)
-    assert shell is not None
-    process_group_id = shell.process.pid
+    job = tool.job_registry.get(started.bash_id)
+    assert job is not None
+    process_group_id = job.process.pid
 
     try:
         await asyncio.sleep(0.1)
@@ -1289,9 +1288,9 @@ async def test_job_kill():
 
     # Verify it's running
     await asyncio.sleep(0.5)
-    bg_shell = BackgroundShellManager.get(bash_id)
-    assert bg_shell is not None
-    assert bg_shell.status == "running"
+    job = bash_tool.job_registry.get(bash_id)
+    assert job is not None
+    assert job.status == "running"
 
     # Kill it
     job_kill_tool = JobKillTool()
@@ -1301,9 +1300,11 @@ async def test_job_kill():
     assert kill_result.raw_output["job"]["jobId"] == bash_id
     print(f"Kill result:\n{kill_result.content}")
 
-    # Verify it's removed from manager
-    bg_shell = BackgroundShellManager.get(bash_id)
-    assert bg_shell is None
+    # Verify it's stopped
+    job = bash_tool.job_registry.get(bash_id)
+    assert job is not None
+    assert job.status == "cancelled"
+    assert not job.is_live
 
 
 @pytest.mark.asyncio
@@ -2439,7 +2440,6 @@ async def test_background_output_truncated_when_oversize():
     """`bash_output` reads on a background shell that accumulated a large
     stream must also truncate — otherwise the incident just moves to the
     background path."""
-    bg_shell_cls = BackgroundShellManager  # for cleanup access
     bash_tool = BashTool()
 
     # A quick background command that emits a big single line then exits.
@@ -2457,8 +2457,8 @@ async def test_background_output_truncated_when_oversize():
     # Wait for the monitor to observe exit and drain the pipe. A bounded poll
     # avoids the fixed-sleep race that originally exposed the missing drain.
     for _ in range(100):
-        shell = BackgroundShellManager.get(bash_id)
-        if shell is not None and shell.status != "running":
+        job = bash_tool.job_registry.get(bash_id)
+        if job is not None and job.status != "running":
             break
         await asyncio.sleep(0.05)
 
@@ -2478,7 +2478,6 @@ async def test_background_output_truncated_when_oversize():
             await JobKillTool().execute(job_id=bash_id)
         except Exception:
             pass
-        _ = bg_shell_cls  # silence unused
 
 
 @pytest.mark.asyncio

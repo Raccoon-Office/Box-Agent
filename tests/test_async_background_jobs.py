@@ -28,23 +28,24 @@ from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.bash_tool import (
     BASH_LIFETIME_RUNTIME,
     BASH_LIFETIME_TURN,
-    BackgroundShellManager,
     BashTool,
 )
 from box_agent.tools.engine.engine import DefaultToolEngine
-
-
-@pytest.fixture(autouse=True)
-async def _cleanup_background_shells():
-    yield
-    await BackgroundShellManager.terminate_all()
-    BackgroundShellManager._shells.clear()
 from box_agent.tools.jobs import (
     BackgroundJobRegistry,
     JobKillTool,
     JobListTool,
     JobOutputTool,
+    default_job_registry,
 )
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup_background_shells():
+    yield
+    reg = default_job_registry()
+    await reg.cancel_all(cause="shutdown")
+    reg._jobs.clear()
 from box_agent.tools.jupyter_tool import JupyterSandboxTool
 from box_agent.tools.sub_agent_tool import SubAgentTool
 
@@ -706,7 +707,7 @@ async def test_pending_notice_withdrawn_by_job_output_without_losing_output():
     registry.bind_run(inject_queue=q)
 
     job = registry.register_job(kind="bash", label="echo hi", owner_id="sess-dedupe")
-    job.append_text("important-line")
+    job.append_output(b"important-line\n")
     registry.settle(job.job_id, status="completed", cause="producer", exit_code=0)
 
     # Notice was queued into InjectionManager.
@@ -967,6 +968,377 @@ async def test_execute_code_foreground_timeout_promotes_to_background_and_guards
         await registry.cancel_all(cause="shutdown")
         tool._busy_kernels.discard(session_key)
         tool._sessions.pop(session_key, None)
+
+
+@pytest.mark.asyncio
+async def test_turn_jobs_shares_background_job_registry_lifecycle():
+    """TurnJobs delegates job execution/cancellation to BackgroundJobRegistry without duplicate notices."""
+    import json
+    from box_agent.tools.background_delegation import TurnJobs
+
+    registry = BackgroundJobRegistry(owner_id="sess-unified")
+    inject_queue = InjectionManager()
+    registry.bind_run(inject_queue=inject_queue, turn_id="turn-unified")
+    turn_jobs = TurnJobs(registry=registry)
+    gate = asyncio.Event()
+
+    async def worker(_window):
+        await gate.wait()
+        return ToolResult(success=True, content="plugin-worker-done")
+
+    started = turn_jobs.start("worker-a", "ch-a", (), 30, worker)
+    assert started.success
+    job_id = json.loads(started.content)["job"]
+
+    # Visible in shared registry, but externally managed so it doesn't park or double-notify.
+    listed_ids = [job.job_id for job in registry.list_jobs()]
+    assert job_id in listed_ids
+    assert not registry.has_active_turn_jobs()
+
+    gate.set()
+    waited = await turn_jobs.wait("any")
+    assert waited.success
+    assert "plugin-worker-done" in waited.content
+    assert inject_queue.empty()
+    bg_job = registry.get(job_id)
+    assert bg_job is not None and bg_job.status == "completed"
+
+    # Cancellation through TurnJobs settles cleanly in the shared registry.
+    never = asyncio.Event()
+
+    async def stuck(_window):
+        await never.wait()
+        return ToolResult(success=True, content="never")
+
+    started2 = turn_jobs.start("worker-b", "ch-b", (), 30, stuck)
+    job_id2 = json.loads(started2.content)["job"]
+    cancelled = await turn_jobs.cancel(job_id2)
+    assert "cancelled" in cancelled.content
+    bg_job2 = registry.get(job_id2)
+    assert bg_job2 is not None and bg_job2.status == "cancelled"
+    await turn_jobs.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_background_validates_arguments_synchronously(tmp_path: Path):
+    """Invalid arguments with run_in_background=true fail synchronously without spawning a job."""
+    registry = BackgroundJobRegistry(owner_id="sess-validate")
+    slow = _SlowBackgroundTool(name="slow_bg")
+    tools: dict[str, Tool] = {
+        "slow_bg": slow,
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-validate"),
+    }
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="c-bad",
+                        # Missing required 'tag' parameter
+                        function=FunctionCall(name="slow_bg", arguments={"run_in_background": True}),
+                    )
+                ],
+            )
+        tool_msg = next(m for m in messages if m.role == "tool")
+        assert "BACKGROUND_JOB_STARTED" not in tool_msg.content
+        assert "tag" in tool_msg.content.lower()
+        return _reply(content="Caught invalid background args synchronously.")
+
+    llm = _ScriptedLLM(llm_handler)
+    events = await _collect_events(
+        run_agent_loop(
+            _services=_services_for(llm, tools),
+            messages=[Message(role="system", content="System"), Message(role="user", content="Go")],
+            workspace_dir=str(tmp_path),
+            max_steps=4,
+            completion_checks_enabled=False,
+        )
+    )
+    done = [e for e in events if isinstance(e, DoneEvent)][-1]
+    assert done.stop_reason == StopReason.END_TURN
+    assert registry.list_jobs() == []
+
+
+@pytest.mark.asyncio
+async def test_ends_turn_tool_rejected_while_turn_background_job_active(tmp_path: Path):
+    """Turn-ending interactive tools are rejected while a turn-scoped background job is running."""
+
+    class _AskUserTool(Tool):
+        ends_turn_on_success = True
+
+        @property
+        def name(self) -> str:
+            return "ask_user"
+
+        @property
+        def description(self) -> str:
+            return "Ask the user a question."
+
+        @property
+        def parameters(self) -> dict[str, Any]:
+            return {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+
+        async def execute(self, q: str) -> ToolResult:
+            return ToolResult(success=True, content=f"Asked: {q}")
+
+    registry = BackgroundJobRegistry(owner_id="sess-ask-guard")
+    gate = asyncio.Event()
+
+    class _GatedBgTool(_SlowBackgroundTool):
+        async def execute(self, tag: str, delay: float = 0.0, run_in_background: bool = False) -> ToolResult:
+            await gate.wait()
+            return ToolResult(success=True, content=f"done:{tag}")
+
+    tools: dict[str, Tool] = {
+        "gated_bg": _GatedBgTool(name="gated_bg"),
+        "ask_user": _AskUserTool(),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-ask-guard"),
+    }
+    rejected_ask: list[str] = []
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="c-start",
+                        function=FunctionCall(name="gated_bg", arguments={"tag": "w1", "run_in_background": True}),
+                    )
+                ],
+            )
+        if step == 2:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="c-ask",
+                        function=FunctionCall(name="ask_user", arguments={"q": "proceed?"}),
+                    )
+                ],
+            )
+        if step == 3:
+            ask_msg = next(m for m in messages if m.tool_call_id == "c-ask")
+            rejected_ask.append(str(ask_msg.content))
+            gate.set()
+            return _reply(content="Waiting for gated_bg.")
+        return _reply(content="All done.")
+
+    llm = _ScriptedLLM(llm_handler)
+    events = await _collect_events(
+        run_agent_loop(
+            _services=_services_for(llm, tools),
+            messages=[Message(role="system", content="System"), Message(role="user", content="Go")],
+            workspace_dir=str(tmp_path),
+            max_steps=6,
+            completion_checks_enabled=False,
+        )
+    )
+    done = [e for e in events if isinstance(e, DoneEvent)][-1]
+    assert done.stop_reason == StopReason.END_TURN
+    assert rejected_ask and "Question not sent" in rejected_ask[0]
+
+
+@pytest.mark.asyncio
+async def test_nested_subagent_with_parent_bash_does_not_unbind_parent_registry(tmp_path: Path):
+    """A subagent run inheriting parent BashTool must not overwrite or unbind the parent's job registry."""
+    registry = BackgroundJobRegistry(owner_id="sess-nested")
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-nested", job_registry=registry)
+    parent_tools: dict[str, Tool] = {
+        "bash": bash,
+        "job_output": JobOutputTool(job_registry=registry, process_owner_id="sess-nested"),
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-nested"),
+        "job_kill": JobKillTool(job_registry=registry, process_owner_id="sess-nested"),
+    }
+
+    child_called = asyncio.Event()
+    child_done = asyncio.Event()
+
+    class _InlineSubAgent(Tool):
+        @property
+        def name(self) -> str:
+            return "run_child"
+
+        @property
+        def description(self) -> str:
+            return "Run a nested subagent loop sharing the parent's BashTool instance."
+
+        @property
+        def parameters(self) -> dict[str, Any]:
+            return {"type": "object", "properties": {}}
+
+        async def execute(self) -> ToolResult:
+            child_called.set()
+
+            def child_llm(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+                if step == 1:
+                    return _reply(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                type="function",
+                                id="child-b1",
+                                function=FunctionCall(name="bash", arguments={"command": "echo child-ok"}),
+                            )
+                        ],
+                    )
+                return _reply(content="child finished")
+
+            child_events = await _collect_events(
+                run_agent_loop(
+                    _services=_services_for(_ScriptedLLM(child_llm), {"bash": bash}),
+                    messages=[Message(role="system", content="Child"), Message(role="user", content="Run")],
+                    workspace_dir=str(tmp_path),
+                    max_steps=4,
+                    call_kind="subagent_step",
+                    completion_checks_enabled=False,
+                )
+            )
+            child_done.set()
+            done_ev = [e for e in child_events if isinstance(e, DoneEvent)][-1]
+            return ToolResult(success=True, content=done_ev.content)
+
+    parent_tools["run_child"] = _InlineSubAgent()
+    observed_notices: list[str] = []
+
+    def parent_llm(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="p-bg",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={"command": "sleep 0.35 && echo parent-bg-done", "run_in_background": True},
+                        ),
+                    ),
+                    ToolCall(
+                        type="function",
+                        id="p-child",
+                        function=FunctionCall(name="run_child", arguments={}),
+                    ),
+                ],
+            )
+        if step == 2:
+            assert child_done.is_set()
+            assert registry.is_bound, "Parent registry binding was cleared by nested subagent!"
+            return _reply(content="Waiting for parent background bash.")
+        for m in messages:
+            if m.role == "user" and "<background_job_update>" in str(m.content):
+                observed_notices.append(str(m.content))
+        return _reply(content="Parent saw background completion.")
+
+    events = await _collect_events(
+        run_agent_loop(
+            _services=_services_for(_ScriptedLLM(parent_llm), parent_tools),
+            messages=[Message(role="system", content="Parent"), Message(role="user", content="Go")],
+            workspace_dir=str(tmp_path),
+            max_steps=6,
+            completion_checks_enabled=False,
+        )
+    )
+    done = [e for e in events if isinstance(e, DoneEvent)][-1]
+    assert done.stop_reason == StopReason.END_TURN
+    assert any("parent-bg-done" in notice for notice in observed_notices)
+
+
+@pytest.mark.asyncio
+async def test_job_output_filter_applies_when_withdrawing_pending_notice(tmp_path: Path):
+    """Withdrawing a pending completion notice preserves raw lines so filter_str still filters them."""
+    registry = BackgroundJobRegistry(owner_id="sess-filter")
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue, turn_id="t1")
+
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-filter", job_registry=registry)
+    job_output = JobOutputTool(job_registry=registry, process_owner_id="sess-filter")
+
+    started = await bash.execute(
+        command="printf 'INFO: ignore me\\nERROR: keep me\\n'",
+        run_in_background=True,
+    )
+    assert started.success and started.bash_id
+    job = registry.get(started.bash_id, "sess-filter")
+    assert job is not None
+    await asyncio.wait_for(job._finished.wait(), timeout=5.0)
+    assert not queue.empty()  # Notice is pending, not yet committed
+
+    filtered = await job_output.execute(job_id=job.job_id, filter_str="ERROR:")
+    assert filtered.success
+    assert "ERROR: keep me" in filtered.content
+    assert "INFO: ignore me" not in filtered.content
+    assert queue.empty()  # Pending notice was withdrawn
+
+    # Subsequent read has no leftover lines.
+    again = await job_output.execute(job_id=job.job_id)
+    assert "(no new output)" in again.content
+    registry.unbind_run()
+
+
+@pytest.mark.asyncio
+async def test_step_budget_exhausted_cleans_up_turn_jobs_but_keeps_runtime_jobs(tmp_path: Path):
+    """When a run ends via max_steps (not cancel), remaining turn jobs are cleaned up while runtime jobs survive."""
+    registry = BackgroundJobRegistry(owner_id="sess-budget")
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-budget", job_registry=registry)
+    tools: dict[str, Tool] = {
+        "bash": bash,
+        "job_list": JobListTool(job_registry=registry, process_owner_id="sess-budget"),
+    }
+    started_ids: dict[str, str] = {}
+
+    def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
+        if step == 1:
+            return _reply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        type="function",
+                        id="c-turn",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={"command": "sleep 30", "run_in_background": True, "lifetime": "turn"},
+                        ),
+                    ),
+                    ToolCall(
+                        type="function",
+                        id="c-runtime",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={"command": "sleep 30", "run_in_background": True, "lifetime": "runtime"},
+                        ),
+                    ),
+                ],
+            )
+        for m in messages:
+            if m.tool_call_id == "c-turn" and "c-turn" not in started_ids:
+                started_ids["c-turn"] = next(j.job_id for j in registry.list_jobs() if j.lifetime == "turn")
+            if m.tool_call_id == "c-runtime" and "c-runtime" not in started_ids:
+                started_ids["c-runtime"] = next(j.job_id for j in registry.list_jobs() if j.lifetime == "runtime")
+        return _reply(content="Stopping at max steps.")
+
+    try:
+        events = await _collect_events(
+            run_agent_loop(
+                _services=_services_for(_ScriptedLLM(llm_handler), tools),
+                messages=[Message(role="system", content="System"), Message(role="user", content="Go")],
+                workspace_dir=str(tmp_path),
+                max_steps=1,
+                completion_checks_enabled=False,
+            )
+        )
+        assert any(isinstance(e, DoneEvent) for e in events)
+        turn_job = registry.get(started_ids["c-turn"], "sess-budget")
+        runtime_job = registry.get(started_ids["c-runtime"], "sess-budget")
+        assert turn_job is not None and not turn_job.is_active
+        assert runtime_job is not None and runtime_job.is_active
+    finally:
+        await registry.cancel_all(cause="shutdown")
 
 
 async def _collect_events(aiter) -> list[Any]:

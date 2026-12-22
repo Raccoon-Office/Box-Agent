@@ -1866,9 +1866,12 @@ class SessionLog:
         )
         return closers
 
-    def unnotified_lost_jobs(self) -> list[dict[str, Any]]:
-        """Return crash-lost background jobs that have not yet been surfaced via job/notice."""
+    def _scan_job_events(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
+        """Collect unsettled jobs, crash-lost jobs, and already-notified job IDs."""
         registered: dict[str, dict[str, Any]] = {}
+        unsettled: dict[str, dict[str, Any]] = {}
         lost: dict[str, dict[str, Any]] = {}
         notified: set[str] = set()
         for event in self._active_events():
@@ -1877,10 +1880,13 @@ class SessionLog:
             if event_type == "job/registered":
                 jid = str(data.get("job_id") or "")
                 if jid:
-                    registered[jid] = dict(data)
+                    info = dict(data)
+                    registered[jid] = info
+                    unsettled[jid] = info
             elif event_type == "job/settled":
                 jid = str(data.get("job_id") or "")
                 if jid:
+                    unsettled.pop(jid, None)
                     if data.get("status") == "lost":
                         lost[jid] = {**registered.get(jid, {}), **data}
                     else:
@@ -1888,39 +1894,32 @@ class SessionLog:
             elif event_type == "job/notice":
                 for jid in data.get("job_ids") or ():
                     notified.add(str(jid))
+        return unsettled, lost, notified
+
+    def unnotified_lost_jobs(self) -> list[dict[str, Any]]:
+        """Return crash-lost background jobs that have not yet been surfaced via job/notice."""
+        _, lost, notified = self._scan_job_events()
         return [entry for jid, entry in lost.items() if jid not in notified]
 
     def repair_unsettled_jobs(self) -> list[dict[str, Any]]:
         """Mark any registered-but-unsettled background jobs as lost on resume."""
-        unsettled: dict[str, dict[str, Any]] = {}
-        for event in self._active_events():
-            event_type = event.get("type")
-            data = event.get("data", {})
-            if event_type == "job/registered":
-                jid = str(data.get("job_id") or "")
-                if jid:
-                    unsettled[jid] = dict(data)
-            elif event_type == "job/settled":
-                jid = str(data.get("job_id") or "")
-                unsettled.pop(jid, None)
-        closers: list[dict[str, Any]] = []
-        for jid, info in unsettled.items():
-            closers.append(
-                self.append(
-                    "job/settled",
-                    {
-                        "job_id": jid,
-                        "status": "lost",
-                        "cause": "interrupted",
-                        "exit_code": None,
-                        "finished_at": None,
-                        "awaited": False,
-                        "label": info.get("label", ""),
-                        "kind": info.get("kind", "job"),
-                    },
-                )
+        unsettled, _, _ = self._scan_job_events()
+        return [
+            self.append(
+                "job/settled",
+                {
+                    "job_id": jid,
+                    "status": "lost",
+                    "cause": "interrupted",
+                    "exit_code": None,
+                    "finished_at": None,
+                    "awaited": False,
+                    "label": info.get("label", ""),
+                    "kind": info.get("kind", "job"),
+                },
             )
-        return closers
+            for jid, info in unsettled.items()
+        ]
 
     def prepare_resume(self) -> list[dict[str, Any]]:
         """Close a crash-open lifecycle and durably delimit the loaded prefix."""

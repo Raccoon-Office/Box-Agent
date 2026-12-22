@@ -25,19 +25,40 @@ log = logging.getLogger("box_agent.jobs")
 
 JOB_LIFETIME_TURN = "turn"
 JOB_LIFETIME_RUNTIME = "runtime"
-VALID_JOB_LIFETIMES = frozenset({JOB_LIFETIME_TURN, JOB_LIFETIME_RUNTIME})
+MAX_JOB_OUTPUT_CHARS = 50_000
 
 _READ_CHUNK_BYTES = 64 * 1024
 _SPOOL_MEMORY_BYTES = 256 * 1024
 _INLINE_NOTICE_BYTES = 2048
 _EXIT_POLL_SECONDS = 0.05
 _MAX_WAIT_TIMEOUT_MS = 300_000
-_MIN_WAIT_TIMEOUT_MS = 1_000
+_MIN_WAIT_TIMEOUT_MS = 1
 _DEFAULT_WAIT_TIMEOUT_MS = 30_000
 _DEFAULT_MAX_CONCURRENT_JOBS = 8
 _DEFAULT_MAX_RETAINED_COMPLETED = 64
 _CANCEL_GRACE_SECONDS = 5.0
 _MAX_LABEL_CHARS = 120
+
+
+def truncate_middle_output(
+    text: str,
+    label: str = "output",
+    limit: int = MAX_JOB_OUTPUT_CHARS,
+    *,
+    tip: str = "",
+) -> tuple[str, int]:
+    """Bound text to ``limit`` payload chars using a 40%-head / 60%-tail split."""
+    if not text or len(text) <= limit:
+        return text, 0
+    head_n = limit * 2 // 5
+    tail_n = limit - head_n
+    dropped = len(text) - limit
+    suffix = f" {tip}" if tip else ""
+    marker = (
+        f"\n\n...[{label} truncated: dropped {dropped:,} chars "
+        f"(showing first {head_n:,} + last {tail_n:,} of {len(text):,}).{suffix}]...\n\n"
+    )
+    return text[:head_n] + marker + text[-tail_n:], dropped
 
 
 def format_job_label(text: str) -> str:
@@ -46,6 +67,34 @@ def format_job_label(text: str) -> str:
     if len(line) > _MAX_LABEL_CHARS:
         return line[: _MAX_LABEL_CHARS - 1].rstrip() + "…"
     return line or "(unnamed)"
+
+
+def format_promoted_notice(
+    job: BackgroundJob,
+    *,
+    timeout_seconds: int | float | None = None,
+    detail: str = "",
+    extra_raw: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build consistent model-facing notice text and raw_output for timeout promotion."""
+    when = f" after {timeout_seconds}s" if timeout_seconds is not None else ""
+    context_note = f" {detail}" if detail else ""
+    notice = (
+        f"[Still running{when}; moved to background job {job.job_id}{context_note}. "
+        "Do not re-run it; completion will be delivered automatically, or inspect/stop "
+        "with job_output / job_kill.]"
+    )
+    raw: dict[str, Any] = {
+        "code": "BACKGROUND_JOB_PROMOTED",
+        "job_id": job.job_id,
+        "kind": job.kind,
+        "lifetime": job.lifetime,
+    }
+    if timeout_seconds is not None:
+        raw["timeout_seconds"] = timeout_seconds
+    if extra_raw:
+        raw.update(extra_raw)
+    return notice, raw
 
 
 async def wait_first(coros: list[Any], timeout: float) -> set[asyncio.Task[Any]]:
@@ -64,6 +113,15 @@ async def wait_first(coros: list[Any], timeout: float) -> set[asyncio.Task[Any]]
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _append_session_event(target_log: Any, event_type: str, data: dict[str, Any]) -> None:
+    if target_log is None:
+        return
+    try:
+        target_log.append(event_type, data)
+    except Exception:
+        log.warning("jobs/session_log_append_failed type=%s", event_type, exc_info=True)
+
+
 def record_job_notice_committed(
     job_registry: BackgroundJobRegistry | None,
     session_log: Any,
@@ -75,21 +133,25 @@ def record_job_notice_committed(
     """Persist job/notice once a background job or lost-job injection commits."""
     if not injection_id:
         return
-    if job_registry is not None:
-        job_registry.mark_notice_committed(
-            injection_id, turn_id=turn_id, step=step, session_log=session_log,
-        )
+    if injection_id.startswith("job-notice:"):
+        job_id = injection_id[len("job-notice:") :]
+        if job_registry is not None:
+            job_registry.mark_notice_committed(job_id)
+        job_ids = [job_id]
+    elif injection_id.startswith("job-lost:"):
+        job_ids = [jid for jid in injection_id[len("job-lost:") :].split(",") if jid]
+        if not job_ids:
+            return
+    else:
         return
-    if session_log is not None and injection_id.startswith("job-lost:"):
-        lost_ids = [jid for jid in injection_id[len("job-lost:") :].split(",") if jid]
-        if lost_ids:
-            try:
-                session_log.append(
-                    "job/notice",
-                    {"job_ids": lost_ids, "delivered_turn_id": turn_id, "step": step},
-                )
-            except Exception:
-                log.warning("jobs/session_log_append_failed type=job/notice", exc_info=True)
+    target_log = session_log
+    if target_log is None and job_registry is not None:
+        target_log = job_registry.bound_session_log
+    _append_session_event(
+        target_log,
+        "job/notice",
+        {"job_ids": job_ids, "delivered_turn_id": turn_id, "step": step},
+    )
 
 
 def build_lost_jobs_injection(session_log: Any) -> MessageInjection | None:
@@ -146,7 +208,16 @@ class JobOutputBuffer:
         """Expose the final unterminated line once writing has stopped."""
         self._readable = self.size
 
-    def take_lines(self) -> list[str]:
+    def peek_text(self) -> str:
+        """Return currently readable text without consuming the buffer."""
+        if not self._readable or self._stream is None:
+            return ""
+        self._stream.seek(0)
+        data = self._stream.read(self._readable)
+        text = data.decode("utf-8", errors="replace")
+        return text[:-1] if text.endswith("\n") else text
+
+    def take_lines(self, filter_pattern: str | None = None) -> list[str]:
         if not self._readable or self._stream is None:
             return []
         stream = self._stream
@@ -170,7 +241,14 @@ class JobOutputBuffer:
         text = data.decode("utf-8", errors="replace")
         if text.endswith("\n"):
             text = text[:-1]
-        return text.split("\n")
+        lines = text.split("\n")
+        if filter_pattern:
+            try:
+                pattern = re.compile(filter_pattern)
+                lines = [line for line in lines if pattern.search(line)]
+            except re.error:
+                pass
+        return lines
 
     def close(self) -> None:
         if self._stream is not None:
@@ -200,9 +278,6 @@ class BackgroundJob:
     label: str
     owner_id: str | None = None
     lifetime: Literal["turn", "runtime"] = JOB_LIFETIME_TURN
-    entry: Literal["explicit", "handoff"] = "explicit"
-    origin_call_id: str = ""
-    origin_tool_name: str = ""
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     status: JobStatus = "running"
@@ -213,6 +288,8 @@ class BackgroundJob:
     output_error: str | None = None
     awaited: bool = False
     cancel_reason: str | None = None
+    externally_managed: bool = False
+    process: Any = field(default=None, repr=False)
     _output_ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _finished: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _waiters: int = field(default=0, repr=False)
@@ -221,14 +298,17 @@ class BackgroundJob:
     _is_alive_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _cancel_requested: bool = field(default=False, repr=False)
-    _producer: Any = field(default=None, repr=False)
+    _cancel_cause: JobCause | None = field(default=None, repr=False)
     _run_token: object | None = field(default=None, repr=False)
-    _held_notice_output: str | None = field(default=None, repr=False)
-    _notice_committed: bool = field(default=False, repr=False)
 
     @property
     def is_active(self) -> bool:
         return self.status in {"running", "stopping"}
+
+    @property
+    def is_live(self) -> bool:
+        """True while the job is active or still owns a live OS process / monitor."""
+        return self.is_active or (self._is_alive_fn is not None and self._is_alive_fn())
 
     def append_output(self, data: bytes) -> None:
         if not data:
@@ -237,21 +317,15 @@ class BackgroundJob:
         if b"\n" in data:
             self._output_ready.set()
 
-    def append_text(self, text: str) -> None:
-        if not text:
-            return
-        self.append_output((text if text.endswith("\n") else f"{text}\n").encode("utf-8"))
+    def finish_output(self) -> None:
+        """Expose any final unterminated line and wake output waiters."""
+        self.output.finish()
+        self._output_ready.set()
 
     def take_new_lines(self, filter_pattern: str | None = None) -> list[str]:
-        new_lines = self.output.take_lines()
+        new_lines = self.output.take_lines(filter_pattern)
         if self.is_active:
             self._output_ready.clear()
-        if filter_pattern:
-            try:
-                pattern = re.compile(filter_pattern)
-                new_lines = [line for line in new_lines if pattern.search(line)]
-            except re.error:
-                pass
         return new_lines
 
     def snapshot(self) -> dict[str, Any]:
@@ -288,8 +362,6 @@ class _RunBinding:
     inject_queue: asyncio.Queue[Any] | None = None
     turn_id: str = ""
     step_getter: Callable[[], int | None] | None = None
-    tool_result_store: Any = None
-    session_id: str = ""
     is_cancelled: Callable[[], bool] | None = None
     run_token: object = field(default_factory=object)
 
@@ -320,7 +392,7 @@ class BackgroundJobRegistry:
     ) -> None:
         self.default_owner_id = owner_id
         self.max_concurrent_jobs = max(1, max_concurrent_jobs)
-        self.max_retained_completed = max(1, max_retained_completed)
+        self.max_retained_completed = max(0, max_retained_completed)
         self.inline_output_bytes = max(256, inline_output_bytes)
         self._jobs: dict[str, BackgroundJob] = {}
         self._binding: _RunBinding | None = None
@@ -335,6 +407,14 @@ class BackgroundJobRegistry:
     def clear_change_event(self) -> None:
         self._change_event.clear()
 
+    @property
+    def is_bound(self) -> bool:
+        return self._binding is not None
+
+    @property
+    def bound_session_log(self) -> Any:
+        return self._binding.session_log if self._binding is not None else None
+
     def bind_run(
         self,
         *,
@@ -342,8 +422,6 @@ class BackgroundJobRegistry:
         inject_queue: asyncio.Queue[Any] | None = None,
         turn_id: str = "",
         step_getter: Callable[[], int | None] | None = None,
-        tool_result_store: Any = None,
-        session_id: str = "",
         is_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self._binding = _RunBinding(
@@ -351,8 +429,6 @@ class BackgroundJobRegistry:
             inject_queue=inject_queue,
             turn_id=turn_id,
             step_getter=step_getter,
-            tool_result_store=tool_result_store,
-            session_id=session_id,
             is_cancelled=is_cancelled,
         )
 
@@ -376,21 +452,20 @@ class BackgroundJobRegistry:
         *,
         lifetime: str | None = None,
     ) -> list[BackgroundJob]:
-        resolved_owner = self._effective_owner(owner_id)
-        return [
-            job
-            for job in self._jobs.values()
-            if job.is_active
-            and (resolved_owner is None or job.owner_id == resolved_owner)
-            and (lifetime is None or job.lifetime == lifetime)
-        ]
+        return self.list_jobs(owner_id, lifetime=lifetime, active_only=True)
 
-    def has_active_turn_jobs(self, owner_id: str | None = None) -> bool:
-        jobs = self.active_jobs(owner_id, lifetime=JOB_LIFETIME_TURN)
+    def active_turn_jobs(self, owner_id: str | None = None) -> list[BackgroundJob]:
+        jobs = [
+            job for job in self.active_jobs(owner_id, lifetime=JOB_LIFETIME_TURN)
+            if not job.externally_managed
+        ]
         if self._binding is not None:
             token = self._binding.run_token
             jobs = [job for job in jobs if job._run_token is token]
-        return bool(jobs)
+        return jobs
+
+    def has_active_turn_jobs(self, owner_id: str | None = None) -> bool:
+        return bool(self.active_turn_jobs(owner_id))
 
     def has_capacity(self, owner_id: str | None = None) -> bool:
         return len(self.active_jobs(owner_id)) < self.max_concurrent_jobs
@@ -404,7 +479,8 @@ class BackgroundJobRegistry:
 
     def get(self, job_id: str, owner_id: str | None = None) -> BackgroundJob | None:
         job = self._jobs.get(job_id)
-        if job is None or (owner_id is not None and job.owner_id != owner_id):
+        resolved_owner = self._effective_owner(owner_id)
+        if job is None or (resolved_owner is not None and job.owner_id != resolved_owner):
             return None
         return job
 
@@ -415,21 +491,14 @@ class BackgroundJobRegistry:
         lifetime: str | None = None,
         active_only: bool = False,
     ) -> list[BackgroundJob]:
+        resolved_owner = self._effective_owner(owner_id)
         return [
             job
             for job in self._jobs.values()
-            if (owner_id is None or job.owner_id == owner_id)
+            if (resolved_owner is None or job.owner_id == resolved_owner)
             and (lifetime is None or job.lifetime == lifetime)
             and (not active_only or job.is_active)
         ]
-
-    def get_available_ids(
-        self,
-        owner_id: str | None = None,
-        *,
-        lifetime: str | None = None,
-    ) -> list[str]:
-        return [job.job_id for job in self.list_jobs(owner_id, lifetime=lifetime)]
 
     def register_job(
         self,
@@ -440,39 +509,34 @@ class BackgroundJobRegistry:
         lifetime: Literal["turn", "runtime"] = JOB_LIFETIME_TURN,
         entry: Literal["explicit", "handoff"] = "explicit",
         job_id: str | None = None,
-        origin_turn_id: str = "",
-        origin_step: int | None = None,
         origin_call_id: str = "",
         origin_tool_name: str = "",
         cancel_fn: Callable[[str | None, bool], Awaitable[None]] | None = None,
         poll_returncode_fn: Callable[[], int | None] | None = None,
         is_alive_fn: Callable[[], bool] | None = None,
-        producer: Any = None,
+        process: Any = None,
+        output_max_memory_bytes: int | None = None,
         enforce_limit: bool = True,
+        externally_managed: bool = False,
     ) -> BackgroundJob:
         resolved_owner = self._effective_owner(owner_id)
         if enforce_limit:
             self.check_capacity(resolved_owner)
         binding = self._binding
-        resolved_turn_id = origin_turn_id or (binding.turn_id if binding else "")
-        resolved_step = (
-            origin_step
-            if origin_step is not None
-            else (binding.step_getter() if binding and binding.step_getter else None)
-        )
+        resolved_turn_id = binding.turn_id if binding else ""
+        resolved_step = binding.step_getter() if binding and binding.step_getter else None
         job = BackgroundJob(
             job_id=job_id or self._generate_id(kind),
             kind=kind,
             label=format_job_label(label),
             owner_id=resolved_owner,
             lifetime=lifetime,
-            entry=entry,
-            origin_call_id=origin_call_id,
-            origin_tool_name=origin_tool_name or kind,
+            output=JobOutputBuffer(max_memory_bytes=output_max_memory_bytes),
+            externally_managed=externally_managed,
+            process=process,
             _cancel_fn=cancel_fn,
             _poll_returncode_fn=poll_returncode_fn,
             _is_alive_fn=is_alive_fn,
-            _producer=producer,
             _run_token=binding.run_token if binding is not None else None,
         )
         self._jobs[job.job_id] = job
@@ -485,12 +549,12 @@ class BackgroundJobRegistry:
                 "label": job.label,
                 "lifetime": job.lifetime,
                 "owner": job.owner_id,
-                "entry": job.entry,
+                "entry": entry,
                 "origin": {
                     "turn_id": resolved_turn_id,
                     "step": resolved_step,
-                    "tool_call_id": job.origin_call_id,
-                    "tool_name": job.origin_tool_name,
+                    "tool_call_id": origin_call_id,
+                    "tool_name": origin_tool_name or kind,
                 },
                 "started_at": job.started_at,
             },
@@ -551,7 +615,7 @@ class BackgroundJobRegistry:
             self.settle(
                 job.job_id,
                 status="cancelled",
-                cause="model_kill" if job._cancel_requested else "turn_cancel",
+                cause=job._cancel_cause or ("model_kill" if job._cancel_requested else "turn_cancel"),
                 final_result=cancelled_result,
             )
             return
@@ -569,29 +633,19 @@ class BackgroundJobRegistry:
     def start_coroutine_job(
         self,
         *,
-        coro_factory: Callable[[asyncio.Queue[Any]], Awaitable[ToolResult]],
+        coro_factory: Callable[[], Awaitable[ToolResult]],
         **job_meta: Any,
     ) -> BackgroundJob:
         """Start an async tool coroutine as a tracked background job."""
         job, is_job_cancelled = self._register_task_job(**job_meta)
-        progress_queue: asyncio.Queue[Any] = asyncio.Queue()
 
         async def runner() -> None:
-            progress_task = asyncio.create_task(self._drain_progress_queue(job, progress_queue))
             try:
                 with bind_tool_cancellation(is_job_cancelled):
-                    result = await coro_factory(progress_queue)
+                    result = await coro_factory()
                 self._settle_task_result(job, result)
             except BaseException as exc:
                 self._settle_task_exception(job, exc)
-            finally:
-                progress_task.cancel()
-                await asyncio.gather(progress_task, return_exceptions=True)
-                while not progress_queue.empty():
-                    try:
-                        self._record_progress_event(job, progress_queue.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
 
         task = asyncio.create_task(runner(), name=f"bg-job-{job.job_id}")
         job._task = task
@@ -633,15 +687,6 @@ class BackgroundJobRegistry:
 
         self._retain_task(asyncio.create_task(watch_adopted(), name=f"bg-watch-{job.job_id}"))
         return job
-
-    async def _drain_progress_queue(self, job: BackgroundJob, queue: asyncio.Queue[Any]) -> None:
-        while True:
-            self._record_progress_event(job, await queue.get())
-
-    def _record_progress_event(self, job: BackgroundJob, event: Any) -> None:
-        message = getattr(event, "message", None) or getattr(event, "content", None)
-        if isinstance(message, str) and message.strip():
-            job.append_text(message.strip())
 
     def settle(
         self,
@@ -689,31 +734,43 @@ class BackgroundJobRegistry:
         self._prune_completed()
         return True
 
+    def _reconcile_exited(self, job: BackgroundJob) -> int | None:
+        """Poll a process returncode and settle if it has already exited."""
+        rc = job._poll_returncode_fn() if job._poll_returncode_fn is not None else None
+        if rc is None:
+            return None
+        if job.exit_code is None:
+            job.exit_code = rc
+        if job.is_active:
+            self.settle(
+                job.job_id,
+                status="completed" if rc == 0 else "failed",
+                cause="producer",
+                exit_code=rc,
+            )
+        return rc
+
     def _maybe_enqueue_notice(self, job: BackgroundJob) -> None:
         binding = self._binding
-        if binding is None or binding.inject_queue is None:
+        if binding is None or binding.inject_queue is None or job.externally_managed:
             return
         if job.awaited or job.cause in {"model_kill", "turn_cancel", "session_end", "shutdown"}:
             return
 
-        notice_text, consumed_output = self._render_completion_notice(job)
+        notice_text = self._render_completion_notice(job)
         injection_id = f"job-notice:{job.job_id}"
-        job._held_notice_output = consumed_output
         self._pending_notices[job.job_id] = injection_id
 
-        injection = MessageInjection(
-            kind=InjectionKind.BACKGROUND_JOB,
-            content=notice_text,
-            injection_id=injection_id,
-            user_visible=False,
+        binding.inject_queue.put_nowait(
+            MessageInjection(
+                kind=InjectionKind.BACKGROUND_JOB,
+                content=notice_text,
+                injection_id=injection_id,
+                user_visible=False,
+            )
         )
-        queue = binding.inject_queue
-        if isinstance(queue, InjectionManager):
-            queue.submit(injection)
-        else:
-            queue.put_nowait(injection)
 
-    def _render_completion_notice(self, job: BackgroundJob) -> tuple[str, str | None]:
+    def _render_completion_notice(self, job: BackgroundJob) -> str:
         elapsed = max(0.0, (job.finished_at or time.time()) - job.started_at)
         meta_parts = [f"status: {job.status}"]
         if job.cause == "user_kill":
@@ -724,14 +781,11 @@ class BackgroundJobRegistry:
         header = f"job {job.job_id} ({job.kind}: {job.label}) finished [{', '.join(meta_parts)}]"
 
         body = ""
-        consumed_stream: str | None = None
         if job.final_result is not None:
             result = job.final_result
-            raw_body = result.content if result.success else (result.error or result.content or "")
-            body = self._bound_with_result_store(job, raw_body, result)
+            body = result.content if result.success else (result.error or result.content or "")
         elif job.output.size <= self.inline_output_bytes:
-            consumed_stream = "\n".join(job.take_new_lines())
-            body = consumed_stream
+            body = job.output.peek_text()
 
         lines_out = ["<background_job_update>", header]
         if job.output_error:
@@ -754,76 +808,22 @@ class BackgroundJobRegistry:
         else:
             lines_out.append("No new output.")
         lines_out.append("</background_job_update>")
-        return "\n".join(lines_out), consumed_stream
+        return "\n".join(lines_out)
 
-    def _bound_with_result_store(self, job: BackgroundJob, text: str, result: ToolResult) -> str:
-        binding = self._binding
-        if binding is None or binding.tool_result_store is None:
-            return text
-        if len(text.encode("utf-8", errors="replace")) <= self.inline_output_bytes:
-            return text
-        try:
-            from ...schema import Message
+    def mark_notice_committed(self, job_id: str) -> None:
+        """Consume inline stream output once its completion notice has committed."""
+        self._pending_notices.pop(job_id, None)
+        job = self._jobs.get(job_id)
+        if job is not None and job.final_result is None and job.output.size <= self.inline_output_bytes:
+            job.take_new_lines()
+        self._prune_completed()
 
-            msg = Message(
-                role="tool",
-                content=text,
-                tool_call_id=job.origin_call_id or job.job_id,
-                name=job.origin_tool_name or job.kind,
-            )
-            processed = binding.tool_result_store.process_message(
-                msg,
-                tool=None,
-                session_id=binding.session_id,
-                persistence_content=result.persistence_content,
-            )
-            return str(processed.content or text)
-        except Exception:
-            return text
-
-    def mark_notice_committed(
-        self,
-        injection_id: str | None,
-        *,
-        turn_id: str = "",
-        step: int | None = None,
-        session_log: Any = None,
-    ) -> None:
-        if not injection_id:
-            return
-        if injection_id.startswith("job-notice:"):
-            job_id = injection_id[len("job-notice:") :]
-            job = self._jobs.get(job_id)
-            if job is not None:
-                job._notice_committed = True
-                job._held_notice_output = None
-            self._pending_notices.pop(job_id, None)
-            job_ids = [job_id]
-        elif injection_id.startswith("job-lost:"):
-            job_ids = [jid for jid in injection_id[len("job-lost:") :].split(",") if jid]
-            if not job_ids:
-                return
-        else:
-            return
-        self._record_session_event(
-            "job/notice",
-            {"job_ids": job_ids, "delivered_turn_id": turn_id, "step": step},
-            session_log=session_log,
-        )
-
-    def _withdraw_pending_notice(self, job: BackgroundJob) -> str:
-        held = ""
+    def _withdraw_pending_notice(self, job: BackgroundJob) -> None:
         notice_id = self._pending_notices.get(job.job_id)
         binding = self._binding
         if notice_id and binding is not None and isinstance(binding.inject_queue, InjectionManager):
             if binding.inject_queue.cancel(notice_id):
                 self._pending_notices.pop(job.job_id, None)
-                held = job._held_notice_output or ""
-                job._held_notice_output = None
-        elif not job._notice_committed and job._held_notice_output:
-            held = job._held_notice_output
-            job._held_notice_output = None
-        return held
 
     async def read_output(
         self,
@@ -834,24 +834,22 @@ class BackgroundJobRegistry:
         timeout_ms: int | float = _DEFAULT_WAIT_TIMEOUT_MS,
         wait_for: str = "output",
         filter_str: str | None = None,
-        steer_event: asyncio.Event | None = None,
     ) -> JobReadResult:
         job = self.get(job_id, owner_id)
         if job is None:
             raise KeyError(job_id)
 
-        if steer_event is None and self._binding is not None:
-            q = self._binding.inject_queue
-            if isinstance(q, InjectionManager):
-                steer_event = q.user_steer_event
+        steer_event: asyncio.Event | None = None
+        if self._binding is not None and isinstance(self._binding.inject_queue, InjectionManager):
+            steer_event = self._binding.inject_queue.user_steer_event
 
-        held = self._withdraw_pending_notice(job)
+        self._withdraw_pending_notice(job)
         user_steered = False
         timed_out = False
         matched_lines: list[str] = []
 
         if wait and job.is_active:
-            wait_seconds = min(max(float(timeout_ms), 1.0), float(_MAX_WAIT_TIMEOUT_MS)) / 1000.0
+            wait_seconds = min(max(float(timeout_ms), float(_MIN_WAIT_TIMEOUT_MS)), float(_MAX_WAIT_TIMEOUT_MS)) / 1000.0
             deadline = time.monotonic() + wait_seconds
             job._waiters += 1
             try:
@@ -859,8 +857,7 @@ class BackgroundJobRegistry:
                     if steer_event is not None and steer_event.is_set():
                         user_steered = True
                         break
-                    exited_rc = job._poll_returncode_fn() if job._poll_returncode_fn else None
-                    exited = exited_rc is not None
+                    exited = job._poll_returncode_fn is not None and job._poll_returncode_fn() is not None
                     if wait_for == "output" and not exited:
                         lines_now = job.take_new_lines(filter_str)
                         if lines_now:
@@ -879,35 +876,17 @@ class BackgroundJobRegistry:
                         user_steered = True
                         break
                     if not done and exited:
-                        if job.is_active:
-                            self.settle(
-                                job.job_id,
-                                status="completed" if exited_rc == 0 else "failed",
-                                cause="producer",
-                                exit_code=exited_rc,
-                            )
+                        self._reconcile_exited(job)
                         break
             finally:
                 job._waiters = max(0, job._waiters - 1)
-            extra_held = self._withdraw_pending_notice(job)
-            if extra_held:
-                held = f"{held}\n{extra_held}" if held else extra_held
+            self._withdraw_pending_notice(job)
 
-        if job.exit_code is None and job._poll_returncode_fn is not None:
-            rc = job._poll_returncode_fn()
-            if rc is not None:
-                job.exit_code = rc
-                if job.is_active:
-                    self.settle(
-                        job.job_id,
-                        status="completed" if rc == 0 else "failed",
-                        cause="producer",
-                        exit_code=rc,
-                    )
+        if job.exit_code is None:
+            self._reconcile_exited(job)
 
         extra_lines = job.take_new_lines(filter_str)
-        stream_text = "\n".join(matched_lines + extra_lines if matched_lines else extra_lines)
-        combined = f"{held}\n{stream_text}" if (held and stream_text) else (held or stream_text)
+        combined = "\n".join(matched_lines + extra_lines if matched_lines else extra_lines)
         if not job.is_active and job.final_result is not None and not combined:
             fr = job.final_result
             combined = fr.content if fr.success else (fr.error or fr.content or "")
@@ -919,17 +898,6 @@ class BackgroundJobRegistry:
             user_steered=user_steered,
             timed_out=timed_out,
         )
-
-    def _sync_producer_state(self, job: BackgroundJob) -> None:
-        if job._producer is None:
-            return
-        producer_err = getattr(job._producer, "output_error", None)
-        if producer_err and not job.output_error:
-            job.output_error = producer_err
-        if job.exit_code is None:
-            producer_rc = getattr(job._producer, "exit_code", None)
-            if producer_rc is not None:
-                job.exit_code = producer_rc
 
     async def kill(
         self,
@@ -944,22 +912,23 @@ class BackgroundJobRegistry:
         if job is None:
             raise KeyError(job_id)
 
-        held = self._withdraw_pending_notice(job)
+        self._withdraw_pending_notice(job)
         was_active = job.is_active
+        needs_cancel = job.is_live
         if was_active:
             job.status = "stopping"
             job.cancel_reason = reason
             job._cancel_requested = True
+            job._cancel_cause = cause
             self._change_event.set()
 
-        if job._cancel_fn is not None and (was_active or (job._is_alive_fn is not None and job._is_alive_fn())):
+        if job._cancel_fn is not None and needs_cancel:
             try:
                 await job._cancel_fn(reason, preserve_output)
             except Exception as exc:
                 log.warning("jobs/cancel_failed job_id=%s error=%s", job_id, exc)
                 job.output_error = job.output_error or f"Job cancellation encountered an error: {exc}"
 
-        self._sync_producer_state(job)
         if was_active:
             self.settle(
                 job_id,
@@ -972,8 +941,7 @@ class BackgroundJobRegistry:
         if not preserve_output:
             job.output.close()
         self._prune_completed()
-        combined = f"{held}\n{tail}".strip() if held and tail else (held or tail)
-        return job, combined
+        return job, tail
 
     async def _cancel_jobs(self, targets: list[BackgroundJob], *, cause: JobCause) -> list[str]:
         if not targets:
@@ -990,6 +958,17 @@ class BackgroundJobRegistry:
             cancelled.append(job.job_id)
         return cancelled
 
+    async def cancel_current_turn_jobs(self, *, cause: JobCause = "turn_cancel") -> list[str]:
+        """Cancel live turn-scoped jobs belonging to the currently bound run."""
+        token = self._binding.run_token if self._binding is not None else None
+        targets = [
+            job for job in self.list_jobs(lifetime=JOB_LIFETIME_TURN)
+            if job.is_live
+            and not job.externally_managed
+            and (token is None or job._run_token is token)
+        ]
+        return await self._cancel_jobs(targets, cause=cause)
+
     async def cancel_owner(
         self,
         owner_id: str | None,
@@ -997,20 +976,28 @@ class BackgroundJobRegistry:
         lifetime: str | None = None,
         cause: JobCause = "turn_cancel",
     ) -> list[str]:
-        return await self._cancel_jobs(self.active_jobs(owner_id, lifetime=lifetime), cause=cause)
+        targets = [job for job in self.list_jobs(owner_id, lifetime=lifetime) if job.is_live]
+        return await self._cancel_jobs(targets, cause=cause)
+
+    async def cancel_ids(self, job_ids: list[str], *, cause: JobCause = "turn_cancel") -> list[str]:
+        targets = [
+            job for jid in job_ids
+            if (job := self._jobs.get(jid)) is not None and job.is_live
+        ]
+        return await self._cancel_jobs(targets, cause=cause)
 
     async def cancel_all(self, *, cause: JobCause = "shutdown") -> list[str]:
-        return await self._cancel_jobs([job for job in self._jobs.values() if job.is_active], cause=cause)
+        return await self._cancel_jobs([job for job in self._jobs.values() if job.is_live], cause=cause)
 
     def _prune_completed(self) -> None:
         completed = sorted(
             (
                 job
                 for job in self._jobs.values()
-                if not job.is_active
+                if not job.is_live
                 and not job.output.size
+                and not job.output_error
                 and job.job_id not in self._pending_notices
-                and (job._is_alive_fn is None or not job._is_alive_fn())
             ),
             key=lambda item: item.finished_at or item.started_at,
         )
@@ -1019,22 +1006,9 @@ class BackgroundJobRegistry:
             job.output.close()
             self._jobs.pop(job.job_id, None)
 
-    def _record_session_event(
-        self,
-        event_type: str,
-        data: dict[str, Any],
-        *,
-        session_log: Any = None,
-    ) -> None:
-        target_log = session_log if session_log is not None else (
-            self._binding.session_log if self._binding is not None else None
-        )
-        if target_log is None:
-            return
-        try:
-            target_log.append(event_type, data)
-        except Exception:
-            log.warning("jobs/session_log_append_failed type=%s", event_type, exc_info=True)
+    def _record_session_event(self, event_type: str, data: dict[str, Any]) -> None:
+        target_log = self._binding.session_log if self._binding is not None else None
+        _append_session_event(target_log, event_type, data)
 
 
 _DEFAULT_REGISTRY = BackgroundJobRegistry()

@@ -330,9 +330,7 @@ class ToolEngine:
         async with self._own_invocations((task,), state) as (interrupted, cancelled):
             while not task.done() and not state.cancellation_observed:
                 progress = await self._wait_for_progress(
-                    queue,
-                    (task,),
-                    cancelled,
+                    queue, (task,), cancelled,
                     self._event_poll_interval_seconds if queue is not None else self._activity_interval_seconds,
                 )
                 if state.cancellation_observed:
@@ -405,14 +403,11 @@ class ToolEngine:
                         timeout_seconds,
                     )
 
-        cancel_scopes = tuple(
-            CancelScope(
-                lambda idx=idx: self._is_cancelled() or (
-                    idx in windows and windows[idx].seconds_remaining() <= 0
-                )
-            )
-            for idx in range(len(requests))
-        )
+        cancel_scopes: dict[int, CancelScope] = {
+            idx: CancelScope(self._is_cancelled)
+            for idx, req in enumerate(requests)
+            if self._can_adopt_handoff(req.tool_name)
+        }
 
         async def run_one(
             index: int,
@@ -443,14 +438,14 @@ class ToolEngine:
                                 request,
                                 event_queue,
                                 window,
-                                cancel_scope=cancel_scopes[index],
+                                cancel_scope=cancel_scopes.get(index),
                             )
                     else:
                         result = await self._invoke_with_optional_events(
                             request,
                             event_queue,
                             window,
-                            cancel_scope=cancel_scopes[index],
+                            cancel_scope=cancel_scopes.get(index),
                         )
             except asyncio.CancelledError:
                 raise

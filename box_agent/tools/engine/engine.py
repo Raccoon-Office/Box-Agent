@@ -43,7 +43,13 @@ from ..base import (
     ToolResult,
     bind_tool_cancellation,
 )
-from ..jobs import BackgroundJobLimitError, BackgroundJobRegistry, JOB_LIFETIME_TURN
+from ..jobs import (
+    BackgroundJobLimitError,
+    BackgroundJobRegistry,
+    JOB_LIFETIME_TURN,
+    format_promoted_notice,
+)
+from ..process_cleanup import await_cleanup, start_cleanup
 from ..execution_result_tool import ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
@@ -188,8 +194,6 @@ class DefaultToolEngine:
                 inject_queue=context.inject_queue,
                 turn_id=context.turn_id,
                 step_getter=context.step_getter,
-                tool_result_store=context.result_storage,
-                session_id=context.session_id,
                 is_cancelled=context.is_cancelled,
             )
         self._scheduler = ToolEngine(
@@ -212,21 +216,21 @@ class DefaultToolEngine:
             self._active_calls = None
         if self._job_registry is not None:
             try:
-                if self._context is not None and self._context.is_cancelled():
-                    cleanup_coro = self._job_registry.cancel_owner(
-                        None,
-                        lifetime=JOB_LIFETIME_TURN,
-                        cause="turn_cancel",
+                was_cancelled = self._context is not None and self._context.is_cancelled()
+                if was_cancelled or self._job_registry.has_active_turn_jobs():
+                    cleanup_task = start_cleanup(
+                        self._job_registry.cancel_current_turn_jobs(
+                            cause="turn_cancel" if was_cancelled else "session_end",
+                        ),
+                        name="background-jobs-cleanup",
+                        owner=("jobs", self._job_registry.default_owner_id),
+                        control=self._context.run_control if self._context is not None else None,
                     )
-                    cleanup_task = asyncio.create_task(cleanup_coro)
                     grace = self._options.cancel_grace_seconds if hasattr(self, "_options") else 2.0
-                    _done, pending = await asyncio.wait((cleanup_task,), timeout=grace)
-                    if pending:
-                        control = self._context.run_control
-                        if control is not None:
-                            control.retain_cleanup_task(
-                                cleanup_task, owner=("jobs", self._job_registry.default_owner_id),
-                            )
+                    try:
+                        await await_cleanup(cleanup_task, timeout=grace)
+                    except TimeoutError:
+                        pass
             finally:
                 self._job_registry.unbind_run()
                 self._job_registry = None
@@ -390,15 +394,24 @@ class DefaultToolEngine:
             call.rejection = path_error
         elif control.allowed_names is not None and call.name not in control.allowed_names:
             call.rejection = control.blocked_reason
-        elif (getattr(call.target, "ends_turn_on_success", False)
-              and (jobs := current_jobs()) is not None and jobs.pending):
+        elif getattr(call.target, "ends_turn_on_success", False) and (
+            (has_plugin_jobs := ((jobs := current_jobs()) is not None and bool(jobs.pending)))
+            or (self._job_registry is not None and self._job_registry.has_active_turn_jobs())
+        ):
             # A user reply starts a new turn. Never strand a worker or its result
             # on the far side of that boundary. No question has been sent yet.
-            call.rejection = (
-                "Question not sent. It would end the current turn and discard outstanding jobs. "
-                f"Collect outstanding results or cancel unneeded jobs. {wait_instruction('all')} "
-                "Verify and record results, then ask the same question before proceeding."
-            )
+            if has_plugin_jobs:
+                call.rejection = (
+                    "Question not sent. It would end the current turn and discard outstanding jobs. "
+                    f"Collect outstanding results or cancel unneeded jobs. {wait_instruction('all')} "
+                    "Verify and record results, then ask the same question before proceeding."
+                )
+            else:
+                call.rejection = (
+                    "Question not sent. It would end the current turn while turn-scoped background "
+                    "jobs are still running. Wait for them to finish or stop unneeded jobs with "
+                    "job_kill before asking the user."
+                )
         elif call.name == "web_search":
             call.allowed, call.rejection = self._search.reserve(call.arguments, search, self._budget)
         else:
@@ -490,11 +503,7 @@ class DefaultToolEngine:
     def _start_background_call(self, call: ToolCallRecord) -> ToolResult:
         tool = call.target
         assert tool is not None
-        if (
-            getattr(tool, "ends_turn_on_success", False)
-            or tool.invocation_may_require_user_input(call.arguments)
-            or getattr(tool, "transient_followup_allowed", False)
-        ):
+        if tool.invocation_may_require_user_input(call.arguments):
             return ToolResult(
                 success=False,
                 error=f"BACKGROUND_NOT_SUPPORTED: tool '{call.name}' cannot run in the background.",
@@ -507,13 +516,15 @@ class DefaultToolEngine:
                 error="BACKGROUND_UNAVAILABLE: background job registry is not configured.",
                 raw_output={"code": "BACKGROUND_UNAVAILABLE"},
             )
-        exec_args = dict(call.arguments)
+        exec_args, arg_error = tool.prepare_arguments(dict(call.arguments))
+        if arg_error is not None:
+            return arg_error
         base_context = self._invocation_context(call)
         label = self._background_job_label(call.name, exec_args)
 
-        async def _run_in_bg(progress_queue: asyncio.Queue[Any]) -> ToolResult:
-            ctx = replace(base_context, event_queue=progress_queue, job_registry=None)
-            result = await tool.invoke(exec_args, context=ctx)
+        async def _run_in_bg() -> ToolResult:
+            ctx = replace(base_context, event_queue=None, job_registry=None)
+            result = await tool.invoke_validated(exec_args, context=ctx)
             if result.permission_request is not None:
                 return ToolResult(
                     success=False,
@@ -585,19 +596,11 @@ class DefaultToolEngine:
         partial_text = ""
         if receipt.result is not None and receipt.result.content:
             partial_text = f"{receipt.result.content.rstrip()}\n\n"
+        notice, raw_output = format_promoted_notice(job, detail=f"({job.kind}: {job.label})")
         return ToolResult(
             success=True,
-            content=(
-                f"{partial_text}[Still running; moved to background job {job.job_id} "
-                f"({job.kind}: {job.label}). Do not re-run it; completion will be delivered "
-                "automatically, or inspect/stop with job_output / job_kill.]"
-            ),
-            raw_output={
-                "code": "BACKGROUND_JOB_PROMOTED",
-                "job_id": job.job_id,
-                "kind": job.kind,
-                "lifetime": job.lifetime,
-            },
+            content=f"{partial_text}{notice}",
+            raw_output=raw_output,
         )
 
     def _request(self, call: ToolCallRecord, prepared: PreparedTools) -> ToolInvocationRequest:
@@ -616,6 +619,7 @@ class DefaultToolEngine:
             and call.target is not None
             and getattr(call.target, "background_capable", False)
             and call.arguments.get("run_in_background") is True
+            and not (call.name == "sub_agent" and current_jobs() is not None)
         ):
             result = self._start_background_call(call)
         return ToolInvocationRequest(

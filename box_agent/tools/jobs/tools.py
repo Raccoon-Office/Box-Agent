@@ -5,29 +5,17 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from ..base import Tool, ToolResult
+from ..base import Tool, ToolInvocationContext, ToolResult
 from .registry import (
     BackgroundJob,
     BackgroundJobRegistry,
+    MAX_JOB_OUTPUT_CHARS,
     _DEFAULT_WAIT_TIMEOUT_MS,
     _MAX_WAIT_TIMEOUT_MS,
     _MIN_WAIT_TIMEOUT_MS,
     default_job_registry,
+    truncate_middle_output,
 )
-
-MAX_JOB_OUTPUT_CHARS = 50_000
-
-
-def _truncate_output(text: str, limit: int = MAX_JOB_OUTPUT_CHARS) -> tuple[str, int]:
-    if len(text) <= limit:
-        return text, 0
-    dropped = len(text) - limit
-    head = limit // 2
-    tail = limit - head
-    return (
-        f"{text[:head]}\n... [truncated {dropped} characters; complete output saved] ...\n{text[-tail:]}",
-        dropped,
-    )
 
 
 def _format_job_status_footer(job: BackgroundJob, *, user_steered: bool = False) -> str:
@@ -52,8 +40,21 @@ class _BaseJobTool(Tool):
         self.job_registry = job_registry or default_job_registry()
         self.process_owner_id = process_owner_id
 
-    def _not_found(self, job_id: str) -> ToolResult:
-        available = self.job_registry.get_available_ids(self.process_owner_id)
+    async def _invoke_validated(
+        self,
+        arguments: dict[str, Any],
+        *,
+        context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        return await self.execute(**arguments, _invocation_context=context)
+
+    def _resolve_registry(self, context: ToolInvocationContext | None) -> BackgroundJobRegistry:
+        if context is not None and context.job_registry is not None:
+            return context.job_registry
+        return self.job_registry
+
+    def _not_found(self, job_id: str, registry: BackgroundJobRegistry) -> ToolResult:
+        available = [job.job_id for job in registry.list_jobs(self.process_owner_id)]
         return ToolResult(
             success=False,
             error=f"Job not found: {job_id}. Available: {available or 'none'}",
@@ -70,7 +71,9 @@ class _BaseJobTool(Tool):
     ) -> ToolResult:
         footer = _format_job_status_footer(job, user_steered=user_steered)
         complete_content = f"{body}\n{footer}"
-        bounded_body, dropped = _truncate_output(body)
+        bounded_body, dropped = truncate_middle_output(
+            body, "job output", limit=MAX_JOB_OUTPUT_CHARS, tip="Complete output saved.",
+        )
         content = f"{bounded_body}\n{footer}"
         raw_output: dict[str, Any] = {"job": job.snapshot(), **(extra_raw or {})}
         if dropped:
@@ -78,7 +81,9 @@ class _BaseJobTool(Tool):
             raw_output["original_output_chars"] = len(body)
             raw_output["max_output_chars"] = MAX_JOB_OUTPUT_CHARS
         if job.output_error:
-            diagnostic, diagnostic_dropped = _truncate_output(complete_content, limit=8_000)
+            diagnostic, diagnostic_dropped = truncate_middle_output(
+                complete_content, "error context", limit=8_000,
+            )
             return ToolResult(
                 success=False,
                 content=content,
@@ -162,6 +167,8 @@ class JobOutputTool(_BaseJobTool):
         timeout_ms: int = _DEFAULT_WAIT_TIMEOUT_MS,
         wait_for: str = "output",
         filter_str: str | None = None,
+        *,
+        _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         if wait_for not in ("output", "completion"):
             return ToolResult(success=False, error="wait_for must be 'output' or 'completion'.")
@@ -169,15 +176,16 @@ class JobOutputTool(_BaseJobTool):
             isinstance(timeout_ms, bool)
             or not isinstance(timeout_ms, (int, float))
             or not math.isfinite(timeout_ms)
-            or timeout_ms <= 0
+            or timeout_ms < _MIN_WAIT_TIMEOUT_MS
             or timeout_ms > _MAX_WAIT_TIMEOUT_MS
         ):
             return ToolResult(
                 success=False,
-                error=f"timeout_ms must be a finite number between 1 and {_MAX_WAIT_TIMEOUT_MS}.",
+                error=f"timeout_ms must be a finite number between {_MIN_WAIT_TIMEOUT_MS} and {_MAX_WAIT_TIMEOUT_MS}.",
             )
+        registry = self._resolve_registry(_invocation_context)
         try:
-            read_result = await self.job_registry.read_output(
+            read_result = await registry.read_output(
                 job_id,
                 owner_id=self.process_owner_id,
                 wait=bool(wait),
@@ -186,7 +194,7 @@ class JobOutputTool(_BaseJobTool):
                 filter_str=filter_str,
             )
         except KeyError:
-            return self._not_found(job_id)
+            return self._not_found(job_id, registry)
 
         return self._format_result(
             read_result.job,
@@ -220,8 +228,13 @@ class JobListTool(_BaseJobTool):
             "additionalProperties": False,
         }
 
-    async def execute(self) -> ToolResult:
-        jobs = self.job_registry.list_jobs(self.process_owner_id)
+    async def execute(
+        self,
+        *,
+        _invocation_context: ToolInvocationContext | None = None,
+    ) -> ToolResult:
+        registry = self._resolve_registry(_invocation_context)
+        jobs = registry.list_jobs(self.process_owner_id)
         if not jobs:
             return ToolResult(success=True, content="(no background jobs)", raw_output={"jobs": []})
         lines = [
@@ -270,12 +283,19 @@ class JobKillTool(_BaseJobTool):
             "additionalProperties": False,
         }
 
-    async def execute(self, job_id: str, reason: str | None = None) -> ToolResult:
-        existing = self.job_registry.get(job_id, self.process_owner_id)
+    async def execute(
+        self,
+        job_id: str,
+        reason: str | None = None,
+        *,
+        _invocation_context: ToolInvocationContext | None = None,
+    ) -> ToolResult:
+        registry = self._resolve_registry(_invocation_context)
+        existing = registry.get(job_id, self.process_owner_id)
         if existing is None:
-            return self._not_found(job_id)
+            return self._not_found(job_id, registry)
         was_active = existing.is_active
-        job, remaining = await self.job_registry.kill(
+        job, remaining = await registry.kill(
             job_id,
             owner_id=self.process_owner_id,
             reason=reason,

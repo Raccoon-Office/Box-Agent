@@ -293,6 +293,32 @@ class Tool:
         """Map compatible historical call arguments to the current schema."""
         return arguments
 
+    def prepare_arguments(
+        self,
+        arguments: dict[str, Any],
+    ) -> tuple[dict[str, Any], ToolResult | None]:
+        """Normalize and validate call arguments, returning an error result on failure."""
+        normalized = self.normalize_arguments(arguments)
+        try:
+            issues = validate_tool_arguments(self.parameters, normalized)
+        except ToolSchemaValidationError:
+            return normalized, self._invalid_schema_result()
+        if issues:
+            return normalized, self._invalid_arguments_result(issues)
+        return normalized, None
+
+    async def invoke_validated(
+        self,
+        arguments: dict[str, Any],
+        *,
+        context: ToolInvocationContext | None = None,
+    ) -> ToolResult:
+        """Execute already-validated arguments while translating invocation rejections."""
+        try:
+            return await self._invoke_validated(arguments, context=context)
+        except ToolInvocationRejected as exc:
+            return exc.to_result()
+
     async def invoke(
         self,
         arguments: dict[str, Any],
@@ -301,17 +327,10 @@ class Tool:
     ) -> ToolResult:
         """Validate an invocation and execute the tool implementation."""
 
-        arguments = self.normalize_arguments(arguments)
-        try:
-            issues = validate_tool_arguments(self.parameters, arguments)
-        except ToolSchemaValidationError:
-            return self._invalid_schema_result()
-        if issues:
-            return self._invalid_arguments_result(issues)
-        try:
-            return await self._invoke_validated(arguments, context=context)
-        except ToolInvocationRejected as exc:
-            return exc.to_result()
+        normalized, error = self.prepare_arguments(arguments)
+        if error is not None:
+            return error
+        return await self.invoke_validated(normalized, context=context)
 
     def _invalid_schema_result(self) -> ToolResult:
         message = "tool parameter schema is invalid"

@@ -28,7 +28,7 @@ from box_agent.tools.argument_limits import (
     RECOMMENDED_WRITE_FILE_CHUNK_CHARS,
 )
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
-from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashOutputResult
+from box_agent.tools.bash_tool import BashOutputResult
 from box_agent.tools.jobs import BackgroundJobRegistry, JobOutputTool
 from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
@@ -169,7 +169,7 @@ async def test_background_read_error_preserves_output_and_exit_code_for_next_req
     registry = BackgroundJobRegistry(owner_id="owner")
     job = registry.register_job(kind="bash", label="render", owner_id="owner", job_id="render")
     output = "preview saved\n" + "x" * size + "\nlast frame"
-    job.append_text(output)
+    job.append_output((output + "\n").encode("utf-8"))
     registry.settle(
         job.job_id,
         status="failed",

@@ -135,7 +135,6 @@ from box_agent.tools.setup import (
 from box_agent.tools.skill_execution_env import bind_user_source_text
 from box_agent.tools.bash_tool import (
     BASH_LIFETIME_TURN,
-    BackgroundShellManager,
     BashTool,
 )
 from box_agent.tools.jobs import (
@@ -143,6 +142,7 @@ from box_agent.tools.jobs import (
     JobKillTool,
     JobListTool,
     JobOutputTool,
+    default_job_registry,
 )
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
@@ -1655,6 +1655,7 @@ class BoxACPAgent:
         # Background services belong to a product session within this adapter,
         # not its replaceable ACP handle. No per-session owner cache is needed.
         self._process_owner_namespace = uuid4()
+        self._job_registries: dict[str, BackgroundJobRegistry] = {}
         self._session_bindings_in_progress: dict[str, _SessionBinding] = {}
         self._session_creation_tasks: set[asyncio.Task[Any]] = set()
         self._session_title_tasks: dict[str, asyncio.Task[None]] = {}
@@ -3443,9 +3444,10 @@ class BoxACPAgent:
                         state.device_delegations, action, on_demand=self._config.tools.on_demand_tool_exposure,
                     )
                     agent.tools[tool.name] = tool
+            from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
             tools = list(agent.tools.values())
             if runtime_environment_tool is not None:
-                from box_agent.tools.jupyter_tool import JupyterSandboxTool
 
                 def _apply_runtime_environment(values: dict[str, str]) -> dict[str, str] | None:
                     shell = None
@@ -3469,10 +3471,6 @@ class BoxACPAgent:
                     if isinstance(runtime_tool, JupyterSandboxTool):
                         runtime_environment_tool.runtime_env.update(runtime_tool.runtime_env)
                         runtime_tool.runtime_preparer = runtime_environment_tool.ensure_python
-            from box_agent.tools.jupyter_tool import JupyterSandboxTool
-
-            if not hasattr(self, "_job_registries"):
-                self._job_registries: dict[str, BackgroundJobRegistry] = {}
             session_job_registry = self._job_registries.setdefault(
                 bash_process_owner_id,
                 BackgroundJobRegistry(owner_id=bash_process_owner_id),
@@ -9037,9 +9035,9 @@ async def run_acp_server(config: Config | None = None) -> None:
             await asyncio.gather(task, return_exceptions=True)
 
         async def stop_background_shells():
-            for reg in list(getattr(agent, "_job_registries", {}).values()):
-                await reg.cancel_all(cause="shutdown")
-            terminated_bash_ids = await BackgroundShellManager.terminate_all()
+            terminated_bash_ids: list[str] = []
+            for reg in [*getattr(agent, "_job_registries", {}).values(), default_job_registry()]:
+                terminated_bash_ids.extend(await reg.cancel_all(cause="shutdown"))
             if terminated_bash_ids:
                 log.info(
                     "bash/runtime_cleanup", count=len(terminated_bash_ids),
