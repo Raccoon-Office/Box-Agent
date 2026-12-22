@@ -9,7 +9,7 @@ from ..events import ArtifactEvent, SubAgentEvent, ToolCallResult
 from .base import Tool, build_tool_name_index
 
 
-DISCOVERABLE_LOCAL_NAMES = frozenset({
+_COMMON_DISCOVERABLE_LOCAL_NAMES = frozenset({
     "append_file", "query_jsonl", "sandbox_status",
     # device_list stays direct and points to these operations by exact name.
     "session_list", "session_read", "session_start", "session_send",
@@ -20,7 +20,7 @@ DISCOVERABLE_LOCAL_NAMES = frozenset({
     "mcp__computer-use__get_state", "mcp__computer-use__click", "mcp__computer-use__drag",
     "mcp__computer-use__scroll", "mcp__computer-use__set_value", "mcp__computer-use__type_text",
     "mcp__computer-use__paste", "mcp__computer-use__press_key",
-    "plan_read", "plan_write", "todo_read", "todo_write", "goal_read", "goal_write",
+    "goal_read", "goal_write",
     "memory_read", "memory_search", "memory_write", "memory_edit",
     "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction",
     "obsidian_create_note", "obsidian_update_note", "obsidian_daily_note",
@@ -29,6 +29,9 @@ DISCOVERABLE_LOCAL_NAMES = frozenset({
     # the same detection enforces validation, so exposure and gate cannot diverge.
     "validate_table",
 })
+
+# V1 discovers Todo until a list exists. V2 offers registered Todo tools from the first request.
+DISCOVERABLE_LOCAL_NAMES = _COMMON_DISCOVERABLE_LOCAL_NAMES | {"todo_read", "todo_write"}
 
 # Hints only apply to tools registered for the current session.
 V2_CAPABILITY_HINTS = {
@@ -40,7 +43,7 @@ V2_CAPABILITY_HINTS = {
 }
 
 # V2 routes these tools through call_tool. V1 sessions retain their direct names.
-V2_DISCOVERABLE_LOCAL_NAMES = DISCOVERABLE_LOCAL_NAMES | frozenset(V2_CAPABILITY_HINTS) | {
+V2_DISCOVERABLE_LOCAL_NAMES = _COMMON_DISCOVERABLE_LOCAL_NAMES | frozenset(V2_CAPABILITY_HINTS) | {
     "create_scheduled_task", "read_video",
     "read_email", "extract_email_attachment",
     "search_connectors", "suggest_connectors",
@@ -154,15 +157,11 @@ class LocalToolExposurePolicy:
         # was already enabled by setup; a standalone diagnostic remains findable.
         if "read_file" in tools:
             direct.add("query_jsonl")
-        for read_name, write_name, method in (
-            ("plan_read", "plan_write", "get"),
-            ("todo_read", "todo_write", "list"),
-        ):
-            for name in (read_name, write_name):
-                store = getattr(tools.get(name), "_store", None)
-                if store is not None and getattr(store, method)():
-                    direct.update((read_name, write_name))
-                    break
+        for name in ("todo_read", "todo_write"):
+            store = getattr(tools.get(name), "_store", None)
+            if store is not None and store.list():
+                direct.update(("todo_read", "todo_write"))
+                break
         if self._goal_provider() is not None:
             direct.update(("goal_read", "goal_write"))
         for skill_name in self._active_skills_provider():

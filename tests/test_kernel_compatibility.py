@@ -53,20 +53,14 @@ LEGACY_LOOP_SYMBOLS = (
     "_OUTPUT_LENGTH_TOOL_RECOVERY",
     "_OUTPUT_LENGTH_WRITE_FILE_RECOVERY",
     "_FORCED_PLAN_GUIDANCE",
-    "_FORCED_PLAN_RETRY_GUIDANCE",
     "_FORCED_PLAN_APPROVAL_GUIDANCE",
     "_PLAN_APPROVAL_SKIP_MESSAGE",
-    "_PLAN_APPROVAL_DONE_CONTENT",
     "_WAITING_FOR_USER_DONE_CONTENT",
     "empty_final_answer_retry_text",
     "_EMPTY_FINAL_ANSWER_ERROR",
     "_message_text",
     "_latest_user_text",
-    "_should_emit_plan_start",
     "_plan_approval_is_approved",
-    "_plan_approval_payload",
-    "_attach_plan_approval_payload",
-    "_plan_start_payload",
     "_auto_match_memory_for_latest_prompt",
 )
 
@@ -112,7 +106,6 @@ AGENT_RUN_EVENTS_SIGNATURE = (
     ("force_plan_start", inspect.Parameter.KEYWORD_ONLY, None),
     ("require_plan_approval", inspect.Parameter.KEYWORD_ONLY, None),
     ("plan_approval", inspect.Parameter.KEYWORD_ONLY, None),
-    ("pause_after_plan_write", inspect.Parameter.KEYWORD_ONLY, None),
     ("artifact_detection_enabled", inspect.Parameter.KEYWORD_ONLY, None),
 )
 
@@ -122,7 +115,6 @@ AGENT_RUN_SIGNATURE = (
     ("force_plan_start", inspect.Parameter.KEYWORD_ONLY, False),
     ("require_plan_approval", inspect.Parameter.KEYWORD_ONLY, False),
     ("plan_approval", inspect.Parameter.KEYWORD_ONLY, None),
-    ("pause_after_plan_write", inspect.Parameter.KEYWORD_ONLY, False),
     ("artifact_detection_enabled", inspect.Parameter.KEYWORD_ONLY, True),
     ("current_turn_text", inspect.Parameter.KEYWORD_ONLY, None),
 )
@@ -160,7 +152,6 @@ LOOP_SIGNATURE = (
     ("require_plan_approval", inspect.Parameter.KEYWORD_ONLY, False),
     ("plan_approval", inspect.Parameter.KEYWORD_ONLY, None),
     ("plan_start_text", inspect.Parameter.KEYWORD_ONLY, None),
-    ("pause_after_plan_write", inspect.Parameter.KEYWORD_ONLY, False),
     ("no_progress_limit", inspect.Parameter.KEYWORD_ONLY, None),
     ("max_parallel_tools", inspect.Parameter.KEYWORD_ONLY, 8),
     ("parallel_tool_timeout_seconds", inspect.Parameter.KEYWORD_ONLY, 900.0),
@@ -305,7 +296,6 @@ def test_kernel_exports_agent_loop_implementation_entrypoints() -> None:
         "require_plan_approval",
         "plan_approval",
         "plan_start_text",
-        "pause_after_plan_write",
         "no_progress_limit",
         "max_parallel_tools",
         "parallel_tool_timeout_seconds",

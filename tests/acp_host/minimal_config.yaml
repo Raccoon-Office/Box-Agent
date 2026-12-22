@@ -14,7 +14,6 @@ tools:
   enable_file_tools: true
   enable_bash: false
   enable_todo: false
-  enable_plan: false
   enable_sub_agent: false
   enable_skills: true
   enable_mcp: false

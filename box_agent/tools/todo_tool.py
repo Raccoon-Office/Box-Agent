@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -24,7 +23,7 @@ if TYPE_CHECKING:
     from ..session_log import SessionLog
 
 
-_VALID_STATUSES = ("pending", "in_progress", "completed")
+_VALID_STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled")
 _VALID_PRIORITIES = ("high", "medium", "low")
 _MAX_TODO_MODEL_CONTEXT_CHARS = 12_000
 
@@ -32,48 +31,17 @@ _MAX_TODO_MODEL_CONTEXT_CHARS = 12_000
 def _todo_snapshot(items: list[dict]) -> dict[str, Any]:
     """Return a host-friendly todo snapshot payload."""
     normalized = [dict(item) for item in items]
-    total = len(normalized)
-    completed = sum(1 for item in normalized if item.get("status") == "completed")
-    in_progress = sum(1 for item in normalized if item.get("status") == "in_progress")
-    pending = sum(1 for item in normalized if item.get("status") == "pending")
+    summary = {"total": len(normalized)}
+    for status in _VALID_STATUSES:
+        summary[status] = sum(item["status"] == status for item in normalized)
     return {
         "type": "todo_snapshot",
         "items": normalized,
-        "summary": {
-            "total": total,
-            "completed": completed,
-            "in_progress": in_progress,
-            "pending": pending,
-        },
+        "summary": summary,
     }
 
 
 # ── Shared store ────────────────────────────────────────────
-
-
-def _todo_state_error(items: list[dict]) -> str | None:
-    """Return an error when unfinished work has no unique active item."""
-    unfinished = [item for item in items if item.get("status") != "completed"]
-    if not unfinished:
-        return None
-    active = [item for item in unfinished if item.get("status") == "in_progress"]
-    if len(active) == 1:
-        return None
-    return (
-        "Todo list must contain exactly one in_progress item while unfinished "
-        f"work remains; found {len(active)}."
-    )
-
-
-def _activate_first_unfinished(items: list[dict]) -> bool:
-    """Activate the first unfinished item when no current item was supplied."""
-    unfinished = [item for item in items if item.get("status") != "completed"]
-    if not unfinished:
-        return False
-    if any(item.get("status") == "in_progress" for item in unfinished):
-        return False
-    unfinished[0]["status"] = "in_progress"
-    return True
 
 
 def _validate_todo_records(items: Any) -> None:
@@ -104,6 +72,10 @@ def _validate_todo_records(items: Any) -> None:
         status = item.get("status")
         if status not in _VALID_STATUSES:
             raise ValueError(f"Invalid status for todo #{todo_id}: {status}.")
+        if status in ("blocked", "cancelled") and not (
+            isinstance(item.get("reason"), str) and item["reason"].strip()
+        ):
+            raise ValueError(f"Todo #{todo_id} requires a reason for {status}.")
         priority = item.get("priority", "medium")
         if priority not in _VALID_PRIORITIES:
             raise ValueError(f"Invalid priority for todo #{todo_id}: {priority}.")
@@ -112,30 +84,16 @@ def _validate_todo_records(items: Any) -> None:
             raise ValueError(f"Todo #{todo_id} has no created_at timestamp.")
 
 
-def _validate_todo_items(items: Any) -> None:
-    """Validate persisted and in-memory todo records without mutating state."""
+def _restored_items(items: list[dict]) -> dict[str, dict]:
+    """Read historical snapshots without choosing a task or rewriting history."""
     _validate_todo_records(items)
-    state_error = _todo_state_error(items)
-    if state_error:
-        raise ValueError(state_error)
-
-
-def _migrate_legacy_todo_state(items: list[dict]) -> bool:
-    """Repair active-item counts accepted by the legacy persisted format."""
-    unfinished = [item for item in items if item["status"] != "completed"]
-    if not unfinished:
-        return False
-
-    active = [item for item in unfinished if item["status"] == "in_progress"]
-    if len(active) == 1:
-        return False
-    if not active:
-        unfinished[0]["status"] = "in_progress"
-        return True
-
-    for item in active[1:]:
-        item["status"] = "pending"
-    return True
+    restored = {item["id"]: dict(item) for item in items}
+    # Older snapshots could have multiple active rows. Retain their original
+    # order and the first active row, leaving any additional ones pending.
+    active = [row for row in restored.values() if row["status"] == "in_progress"]
+    for row in active[1:]:
+        row["status"] = "pending"
+    return restored
 
 
 def _context_item(item: dict) -> dict[str, Any]:
@@ -148,6 +106,7 @@ def _context_item(item: dict) -> dict[str, Any]:
         "task": task,
         "status": item.get("status"),
         "priority": item.get("priority", "medium"),
+        **({"reason": item["reason"][:500]} if item.get("reason") else {}),
     }
 
 
@@ -161,11 +120,7 @@ def _todo_snapshot_preview(snapshot: dict[str, Any]) -> dict[str, Any]:
     preview = {"type": "todo_snapshot", "summary": snapshot["summary"], "items": [], "preview": True}
     if "action" in snapshot:
         preview["action"] = snapshot["action"]
-    if "item" in snapshot:
-        preview["item"] = item_preview(snapshot["item"])
-    if "transition" in snapshot:
-        preview["transition"] = dict(snapshot["transition"])
-    for status in ("in_progress", "pending", "completed"):
+    for status in ("in_progress", "pending", "blocked", "completed", "cancelled"):
         for item in snapshot["items"]:
             if item["status"] != status:
                 continue
@@ -178,87 +133,15 @@ def _todo_snapshot_preview(snapshot: dict[str, Any]) -> dict[str, Any]:
     return preview
 
 
-def _todo_next_instruction(items: list[dict]) -> str:
-    unfinished = [item for item in items if item.get("status") != "completed"]
-    if not unfinished:
-        return "All todo items are completed. Do not assume unfinished work remains."
-    active = [item for item in unfinished if item.get("status") == "in_progress"]
-    if len(active) != 1:
-        return (
-            "The persisted todo state has no unique in_progress item. Repair it with "
-            "action='set' before continuing execution."
-        )
-    current = active[0]
-    has_pending = any(item.get("status") == "pending" for item in unfinished)
-    if not has_pending:
-        return (
-            f"Continue only with todo #{current.get('id')}. After completing and verifying "
-            "it, use action='transition' to complete the final unfinished item."
-        )
-    return (
-        f"Continue only with todo #{current.get('id')}. After completing and verifying "
-        "it, use action='transition' to complete it and automatically activate the first "
-        "pending item. Use action='set' only to initialize or materially rebuild the list."
-    )
-
-
-def _todo_model_context(
-    items: list[dict],
-    *,
-    action: str,
-    changed_items: list[dict] | None = None,
-) -> str:
-    """Return bounded, state-aware context for future model turns."""
-    if not items:
-        return (
-            f"Todo action '{action}' succeeded. The current todo list is empty. "
-            "Do not assume unfinished work remains from an older list."
-        )
-
-    summary = _todo_snapshot(items)["summary"]
-    instruction = _todo_next_instruction(items)
-    if action == "set":
-        current = [_context_item(item) for item in items]
-        full_context = (
-            "Todo action 'set' succeeded. This is the complete current todo list "
-            "and execution state:\n"
-            f"{json.dumps(current, indent=2, ensure_ascii=False)}\n"
-            f"Summary: {json.dumps(summary, ensure_ascii=False)}\n"
-            f"{instruction}"
-        )
-        if len(full_context) <= _MAX_TODO_MODEL_CONTEXT_CHARS:
-            return full_context
-
-        active = [item for item in items if item.get("status") == "in_progress"]
-        preview_source = active + [
-            item for item in items if item.get("status") == "pending"
-        ][:5]
-        preview = [_context_item(item) for item in preview_source]
-        return (
-            "Todo action 'set' succeeded. The complete list was omitted from model "
-            "context because it exceeds the context limit; use todo_read when the full "
-            "list is needed.\n"
-            f"Summary: {json.dumps(summary, ensure_ascii=False)}\n"
-            f"Active and next pending preview: "
-            f"{json.dumps(preview, ensure_ascii=False)}\n"
-            f"{instruction}"
-        )
-
-    changes = [_context_item(item) for item in (changed_items or [])[:3]]
-    return (
-        f"Todo action '{action}' succeeded.\n"
-        f"Summary: {json.dumps(summary, ensure_ascii=False)}\n"
-        f"Changed items: {json.dumps(changes, ensure_ascii=False)}\n"
-        f"{instruction}"
-    )
+class _MultipleInProgress(ValueError):
+    """The proposed batch would leave more than one active task."""
 
 
 class TodoStore:
-    """Lightweight todo list with validated, legacy-compatible persistence."""
+    """Store the model's task states, with at most one active task."""
 
     def __init__(self, persist_path: Path | None = None):
         self._items: dict[str, dict] = {}
-        self._counter = count(1)
         self._persist_path = persist_path
         self._change_sink: Callable[[list[dict]], None] | None = None
         if persist_path and persist_path.exists():
@@ -266,55 +149,42 @@ class TodoStore:
 
     # -- internal helpers --------------------------------------------------
 
-    def _next_id(self) -> str:
-        return str(next(self._counter))
-
-    def _save(self) -> None:
+    def _save(self, items: list[dict]) -> None:
         if self._persist_path is None:
             return
         self._persist_path.parent.mkdir(parents=True, exist_ok=True)
         self._persist_path.write_text(
-            json.dumps(list(self._items.values()), indent=2, ensure_ascii=False)
+            json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8"
         )
 
     def _load(self) -> None:
-        """Load a complete snapshot and migrate legacy active-item state."""
-        persist_path = self._persist_path
-        if persist_path is None:
+        if self._persist_path is None:
             return
         try:
-            loaded = json.loads(persist_path.read_text())
-            _validate_todo_records(loaded)
-            candidate_items = [dict(item) for item in loaded]
-            migrated = _migrate_legacy_todo_state(candidate_items)
-            _validate_todo_items(candidate_items)
-            max_id = max((int(item["id"]) for item in candidate_items), default=0)
+            self._items = _restored_items(json.loads(self._persist_path.read_text(encoding="utf-8")))
         except (OSError, UnicodeError, TypeError, ValueError) as exc:
-            raise ValueError(
-                f"Invalid persisted todo state in {persist_path}: {exc}"
-            ) from exc
-
-        self._items = {item["id"]: item for item in candidate_items}
-        self._counter = count(max_id + 1)
-        if migrated:
-            self._save()
+            raise ValueError(f"Invalid persisted todo state in {self._persist_path}: {exc}") from exc
 
     def _commit(self, items: list[dict]) -> None:
-        _validate_todo_items(items)
-        self._items = {str(item["id"]): dict(item) for item in items}
-        self._save()
+        _validate_todo_records(items)
+        active = [f"#{row['id']}" for row in items if row["status"] == "in_progress"]
+        if len(active) > 1:
+            raise _MultipleInProgress(
+                f"Tasks {active[0]} and {active[1]} would both be in_progress."
+                if len(active) == 2 else f"Tasks {', '.join(active)} would be in_progress."
+            )
+        # Publish the validated snapshot only after the persistence callback returns.
+        self._save(items)
         if self._change_sink is not None:
-            self._change_sink(self.list())
+            self._change_sink([dict(item) for item in items])
+        self._items = {str(item["id"]): dict(item) for item in items}
 
     def restore(self, items: list[dict]) -> None:
         try:
-            candidate = [dict(item) for item in items]
-            _validate_todo_items(candidate)
+            self._items = _restored_items(items)
         except (TypeError, ValueError):
-            candidate = []
-        self._items = {item["id"]: item for item in candidate}
-        max_id = max((int(item["id"]) for item in candidate), default=0)
-        self._counter = count(max_id + 1)
+            # After a rewind the previous list may belong to the discarded future.
+            self._items = {}
 
     def set_change_sink(
         self,
@@ -324,190 +194,60 @@ class TodoStore:
 
     # -- public API --------------------------------------------------------
 
-    def create(
-        self,
-        task: str,
-        priority: str = "medium",
-        status: str | None = None,
-    ) -> dict:
-        items = [dict(item) for item in self._items.values()]
-        if status is None:
-            has_unfinished = any(item["status"] != "completed" for item in items)
-            status = "pending" if has_unfinished else "in_progress"
-        new_item = {
-            "task": task.strip(),
-            "status": status,
-            "priority": priority,
-            "created_at": datetime.now().isoformat(),
-        }
-        state_error = _todo_state_error([*items, new_item])
-        if state_error:
-            raise ValueError(state_error)
-        todo_id = self._next_id()
-        item = {"id": todo_id, **new_item}
-        items.append(item)
-        self._commit(items)
-        return item
-
-    def replace(self, todos: list[dict[str, Any]]) -> list[dict]:
-        current = self._items
-        current_items = list(current.values())
-        supplied_ids = [
-            str(todo["id"]).strip()
-            for todo in todos
-            if todo.get("id") is not None
-        ]
-        seen_ids: set[str] = set()
-        for todo_id in supplied_ids:
-            if todo_id in seen_ids:
-                raise ValueError(f"Duplicate todo id: {todo_id}.")
-            seen_ids.add(todo_id)
-        unknown_ids = [todo_id for todo_id in supplied_ids if todo_id not in current]
-        if unknown_ids:
-            raise ValueError(
-                f"Todo #{unknown_ids[0]} does not exist; omit id for a new todo."
-            )
-
-        requested_tasks = [str(todo["task"]).strip() for todo in todos]
-        current_tasks = [str(item["task"]).strip() for item in current_items]
-        if current_items and requested_tasks == current_tasks:
-            requested_statuses = [
-                str(todo.get("status") or current_items[index]["status"])
-                for index, todo in enumerate(todos)
-            ]
-            current_statuses = [str(item["status"]) for item in current_items]
-            if requested_statuses != current_statuses:
-                raise ValueError(
-                    "Existing todo statuses must be advanced with action='transition'; "
-                    "call todo_read if canonical todo IDs are unavailable."
-                )
-
-        existing_ids_by_task: dict[str, list[str]] = {}
-        for item in current_items:
-            existing_ids_by_task.setdefault(str(item["task"]).strip(), []).append(
-                str(item["id"])
-            )
-        for todo in todos:
-            task = str(todo["task"]).strip()
-            matching_ids = existing_ids_by_task.get(task)
-            if not matching_ids:
-                continue
-            supplied_id = todo.get("id")
-            if supplied_id is None:
-                expected = ", ".join(f"#{todo_id}" for todo_id in matching_ids)
-                raise ValueError(
-                    f"Existing todo '{task}' must preserve its id ({expected}); "
-                    "call todo_read before rebuilding the list."
-                )
-            normalized_id = str(supplied_id).strip()
-            if normalized_id not in matching_ids:
-                expected = ", ".join(f"#{todo_id}" for todo_id in matching_ids)
-                raise ValueError(
-                    f"Existing todo '{task}' must preserve its original id "
-                    f"({expected}), not #{normalized_id}."
-                )
-
-        candidate_state = []
-        for todo in todos:
-            supplied_id = todo.get("id")
-            existing = current.get(str(supplied_id).strip()) if supplied_id is not None else None
-            candidate_state.append({
-                "status": str(
-                    todo.get("status")
-                    or (existing or {}).get("status")
-                    or "pending"
-                )
-            })
-        _activate_first_unfinished(candidate_state)
-        state_error = _todo_state_error(candidate_state)
-        if state_error:
-            raise ValueError(state_error)
-
-        items: list[dict] = []
-        for index, todo in enumerate(todos):
-            supplied_id = todo.get("id")
-            if supplied_id is None:
-                todo_id = self._next_id()
-                created_at = datetime.now().isoformat()
-                existing = None
+    def apply_batch(self, action: str, todos: list[dict]) -> list[dict]:
+        """Merge a model-directed batch on copies, then check the entire final state."""
+        if action not in ("create", "update") or not isinstance(todos, list) or not todos:
+            raise ValueError("Supply create or update and a non-empty todos array.")
+        candidate = {key: dict(row) for key, row in self._items.items()}
+        next_id = max(map(int, candidate), default=0) + 1
+        touched: set[str] = set()
+        now = datetime.now().isoformat()
+        for patch in todos:
+            if not isinstance(patch, dict) or not all(isinstance(v, str) for v in patch.values()):
+                raise ValueError("Each todo must be an object with string fields.")
+            if action == "create":
+                if "id" in patch or "task" not in patch or "status" not in patch:
+                    raise ValueError("Create requires task and status. Omit id.")
+                key = str(next_id)
+                next_id += 1
+                row = candidate[key] = {"id": key, "created_at": now}
             else:
-                todo_id = str(supplied_id).strip()
-                existing = current[todo_id]
-                created_at = existing.get("created_at") or datetime.now().isoformat()
-            items.append({
-                "id": todo_id,
-                "task": str(todo["task"]).strip(),
-                "status": str(
-                    candidate_state[index]["status"]
-                ),
-                "priority": str(
-                    todo.get("priority")
-                    or (existing or {}).get("priority")
-                    or "medium"
-                ),
-                "created_at": created_at,
-            })
-        self._commit(items)
+                key = patch.get("id", "").strip()
+                if key not in candidate:
+                    raise ValueError("Update requires an existing id. Use todo_read for IDs.")
+                if key in touched:
+                    raise ValueError(f"Duplicate todo id: {key}.")
+                if not ({"task", "status", "reason"} & patch.keys()):
+                    raise ValueError(f"No fields to update for #{key}.")
+                row = candidate[key]
+                if row["status"] in ("completed", "cancelled") and any(
+                    row.get(field) != patch[field].strip() for field in patch if field != "id"
+                ):
+                    raise ValueError(f"Todo #{key} is closed. Add a follow-up task if needed.")
+            touched.add(key)
+            if "task" in patch:
+                row["task"] = patch["task"].strip()
+            if "status" in patch:
+                if row.get("status") != patch["status"]:
+                    row.pop("reason", None)
+                row["status"] = patch["status"]
+            if "reason" in patch:
+                if row["status"] not in ("blocked", "cancelled"):
+                    raise ValueError("Only blocked or cancelled tasks accept a reason.")
+                row["reason"] = patch["reason"].strip()
+        items = list(candidate.values())
+        # Historical lists may have repeated labels. IDs still distinguish
+        # those rows, so a status-only update must not require renaming them.
+        changed_labels = {
+            candidate[key]["task"] for key in touched
+            if key not in self._items or self._items[key]["task"] != candidate[key]["task"]
+        }
+        labels = [item["task"] for item in items if item["task"] in changed_labels]
+        if len(labels) != len(set(labels)):
+            raise ValueError("Duplicate task description. Use todo_read to check existing tasks.")
+        if candidate != self._items:
+            self._commit(items)
         return self.list()
-
-    def update(self, todo_id: str, *, status: str | None = None, task: str | None = None) -> dict | None:
-        if todo_id not in self._items:
-            return None
-        items = [dict(item) for item in self._items.values()]
-        item = next(item for item in items if item["id"] == todo_id)
-        if status is not None:
-            item["status"] = status
-        if task is not None:
-            item["task"] = task.strip()
-        self._commit(items)
-        return item
-
-    def delete(self, todo_id: str) -> dict | None:
-        removed = self._items.get(todo_id)
-        if removed is None:
-            return None
-        items = [
-            dict(item) for item in self._items.values() if item["id"] != todo_id
-        ]
-        self._commit(items)
-        return removed
-
-    def transition(
-        self,
-        todo_id: str,
-        next_todo_id: str | None = None,
-    ) -> tuple[dict, dict | None] | None:
-        if todo_id not in self._items:
-            return None
-        if next_todo_id == todo_id:
-            raise ValueError("'next_todo_id' must differ from 'todo_id'.")
-
-        items = [dict(item) for item in self._items.values()]
-        current = next(item for item in items if item["id"] == todo_id)
-        if current["status"] != "in_progress":
-            raise ValueError(f"Todo #{todo_id} is not in_progress.")
-        current["status"] = "completed"
-
-        next_item = None
-        if next_todo_id is None:
-            next_item = next(
-                (item for item in items if item["status"] == "pending"),
-                None,
-            )
-        else:
-            next_item = next(
-                (item for item in items if item["id"] == next_todo_id),
-                None,
-            )
-            if next_item is None:
-                raise ValueError(f"Todo #{next_todo_id} not found.")
-            if next_item["status"] != "pending":
-                raise ValueError(f"Todo #{next_todo_id} is not pending.")
-        if next_item is not None:
-            next_item["status"] = "in_progress"
-
-        self._commit(items)
-        return current, next_item
 
     def get(self, todo_id: str) -> dict | None:
         item = self._items.get(todo_id)
@@ -523,7 +263,7 @@ class TodoStore:
 # ── Tools ───────────────────────────────────────────────────
 
 class TodoWriteTool(Tool):
-    """Initialize or transition todo items."""
+    """Append tasks or update existing tasks by ID in one validated batch."""
 
     def __init__(self, store: TodoStore):
         self._store = store
@@ -543,34 +283,6 @@ class TodoWriteTool(Tool):
 
         self._store.set_change_sink(persist)
 
-    def _result(
-        self,
-        *,
-        content: str,
-        action: str,
-        item: dict | None = None,
-        changed_items: list[dict] | None = None,
-        transition: dict[str, Any] | None = None,
-    ) -> ToolResult:
-        items = self._store.list()
-        snapshot = _todo_snapshot(items)
-        raw_output = {**snapshot, "action": action}
-        if item is not None:
-            raw_output["item"] = dict(item)
-        if transition is not None:
-            raw_output["transition"] = dict(transition)
-        return ToolResult(
-            success=True,
-            content=content,
-            raw_output=raw_output,
-            raw_output_preview=_todo_snapshot_preview(raw_output),
-            model_context=_todo_model_context(
-                items,
-                action=action,
-                changed_items=changed_items or ([item] if item is not None else None),
-            ),
-        )
-
     @property
     def name(self) -> str:
         return "todo_write"
@@ -578,224 +290,78 @@ class TodoWriteTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Manage a todo list for tracking multi-step tasks. "
-            "Actions: 'set' initializes or substantially revises the full current "
-            "list in one call, and 'transition' atomically completes the active item "
-            "and starts the next. "
-            "Use 'set' only for new or substantially revised multi-step work. Preserve "
-            "the id of unchanged existing items in the complete ordered todos array. "
-            "Status-only changes to the same ordered list are rejected; use "
-            "'transition' for progress. Existing tasks submitted without their canonical "
-            "ids are also rejected; call todo_read first if the ids are unavailable. "
-            "If a set payload has unfinished work but no in_progress item, the first "
-            "unfinished item is activated automatically. "
-            "When initializing an empty todo list, omit ids; any supplied ids are "
-            "ignored and canonical todo ids are assigned automatically. "
-            "Use 'transition' for normal progress instead of rebuilding the whole list. "
-            "If a current plan exists, call plan_read before setting todos. Derive the "
-            "todos from plan steps in order and keep the plan's objective, scope, and "
-            "verification requirements aligned. A plan step may be split into executable "
-            "subtasks, but do not omit plan steps, change their meaning, or add unrelated "
-            "work. Revise the plan with plan_write before materially changing execution. "
-            "Use this to decompose complex work into trackable steps "
-            "and mark progress as you go: keep exactly the current item in_progress, mark "
-            "finished items completed, and move the next item to in_progress before working "
-            "on it. This tool is only a progress tracker: it is not "
-            "factual evidence, a search strategy, or a source for final conclusions. Do not "
-            "narrow the user's request or lower verification standards because a todo exists."
+            "Create and update a user-visible task list for multi-step work.\n\n"
+            "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
+            "Mark a task in_progress before starting it and completed once verified. "
+            "Keep at most one task in_progress. You can complete the current task and start the next in one update. "
+            "Provide a reason for blocked or cancelled tasks. "
+            "Only call this tool when the list changes."
         )
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {
             "type": "object",
+            "additionalProperties": False,
+            "required": ["action", "todos"],
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["set", "transition"],
-                    "description": "Operation to perform.",
-                },
+                "action": {"type": "string", "enum": ["create", "update"]},
                 "todos": {
-                    "type": "array",
-                    "description": (
-                        "Complete ordered todo list for action='set'. This replaces the "
-                        "current list. Each item requires task and status, with optional "
-                        "priority. When unfinished work remains, zero in_progress items "
-                        "activates the first unfinished item automatically; more than one "
-                        "in_progress item is invalid. An empty or fully completed list "
-                        "must contain none."
-                    ),
+                    "type": "array", "minItems": 1,
                     "items": {
-                        "type": "object",
+                        "type": "object", "additionalProperties": False,
                         "properties": {
-                            "id": {
-                                "type": "string",
-                                "description": (
-                                    "Existing todo ID to preserve during action='set'. "
-                                    "Omit for a new todo and when initializing an empty "
-                                    "todo list; supplied ids are ignored during initialization."
-                                ),
-                            },
-                            "task": {"type": "string", "description": "Task description."},
+                            "id": {"type": "string", "description": "Omit on create. Required on update."},
+                            "task": {"type": "string", "description": "Required for create."},
                             "status": {
-                                "type": "string",
-                                "enum": list(_VALID_STATUSES),
-                                "description": (
-                                    "Required task status. If no unfinished item is marked "
-                                    "in_progress, the first unfinished item is activated "
-                                    "automatically."
-                                ),
+                                "type": "string", "enum": list(_VALID_STATUSES),
+                                "description": "Required for create.",
                             },
-                            "priority": {
-                                "type": "string",
-                                "enum": list(_VALID_PRIORITIES),
-                                "description": "Priority level. Default: medium.",
-                            },
+                            "reason": {"type": "string", "description": "Required for blocked or cancelled."},
                         },
-                        "required": ["task", "status"],
                     },
                 },
-                "todo_id": {
-                    "type": "string",
-                    "description": "ID of the active todo item for action='transition'.",
-                },
-                "next_todo_id": {
-                    "type": "string",
-                    "description": (
-                        "Pending todo to activate for action='transition'. Omit to "
-                        "activate the first pending item in list order automatically, "
-                        "or when completing the final unfinished todo."
-                    ),
-                },
             },
-            "required": ["action"],
         }
 
-    async def execute(
-        self,
-        action: str,
-        task: str | None = None,
-        todo_id: str | None = None,
-        status: str | None = None,
-        priority: str = "medium",
-        todos: list[dict[str, Any]] | None = None,
-        next_todo_id: str | None = None,
-    ) -> ToolResult:
+    async def execute(self, action: str, todos: list[dict]) -> ToolResult:
         try:
-            if action == "set":
-                normalized_todos = todos
-                if isinstance(todos, list) and not self._store.list():
-                    normalized_todos = [
-                        {key: value for key, value in todo.items() if key != "id"}
-                        if isinstance(todo, dict)
-                        else todo
-                        for todo in todos
-                    ]
-                validation_error = self._validate_todos(normalized_todos)
-                if validation_error:
-                    return ToolResult(success=False, error=validation_error)
-                items = await run_session_write(self._session_log, self._store.replace, normalized_todos or [])
-                return self._result(
-                    content=(
-                        f"Set todo list with {len(items)} "
-                        f"item{'s' if len(items) != 1 else ''}."
-                    ),
-                    action="set",
-                )
-
-            if action == "create":
-                if not task or not task.strip():
-                    return ToolResult(success=False, error="'task' is required for create.")
-                if status is not None and status not in _VALID_STATUSES:
-                    return ToolResult(success=False, error=f"Invalid status: {status}.")
-                if priority not in _VALID_PRIORITIES:
-                    return ToolResult(success=False, error=f"Invalid priority: {priority}.")
-                item = await run_session_write(self._session_log, self._store.create, task, priority, status)
-                return self._result(
-                    content=f"Created todo #{item['id']}: {item['task']}",
-                    action="create",
-                    item=item,
-                )
-
-            if action == "transition":
-                if not todo_id:
-                    return ToolResult(
-                        success=False,
-                        error="'todo_id' is required for transition.",
-                    )
-                changed = await run_session_write(self._session_log, self._store.transition, todo_id, next_todo_id)
-                if changed is None:
-                    return ToolResult(success=False, error=f"Todo #{todo_id} not found.")
-                completed, next_item = changed
-                transition = {
-                    "completed_id": completed["id"],
-                    "in_progress_id": next_item["id"] if next_item else None,
-                }
-                content = f"Completed todo #{completed['id']}."
-                if next_item is not None:
-                    content += f" Started todo #{next_item['id']}: {next_item['task']}"
-                return self._result(
-                    content=content,
-                    action="transition",
-                    changed_items=[item for item in changed if item is not None],
-                    transition=transition,
-                )
-
-            if action == "update":
-                if not todo_id:
-                    return ToolResult(success=False, error="'todo_id' is required for update.")
-                if status is not None and status not in _VALID_STATUSES:
-                    return ToolResult(success=False, error=f"Invalid status: {status}.")
-                if task is not None and not task.strip():
-                    return ToolResult(success=False, error="'task' must not be empty.")
-                item = await run_session_write(self._session_log, self._store.update, todo_id, status=status, task=task)
-                if item is None:
-                    return ToolResult(success=False, error=f"Todo #{todo_id} not found.")
-                return self._result(
-                    content=f"Updated todo #{todo_id}: [{item['status']}] {item['task']}",
-                    action="update",
-                    item=item,
-                )
-
-            if action == "delete":
-                if not todo_id:
-                    return ToolResult(success=False, error="'todo_id' is required for delete.")
-                removed = await run_session_write(self._session_log, self._store.delete, todo_id)
-                if removed is None:
-                    return ToolResult(success=False, error=f"Todo #{todo_id} not found.")
-                return self._result(
-                    content=f"Deleted todo #{todo_id}.",
-                    action="delete",
-                    changed_items=[removed],
-                )
-
-            return ToolResult(success=False, error=f"Unknown action: {action}")
+            items = await run_session_write(self._session_log, self._store.apply_batch, action, todos)
+        except _MultipleInProgress as exc:
+            retry = "Update them together." if action == "update" else "Retry create with the other tasks pending."
+            message = f"{exc} Keep at most one. No changes applied. {retry}"
+            return ToolResult(success=False, error=f"MULTIPLE_IN_PROGRESS: {message}", model_context=message)
         except ValueError as exc:
-            return ToolResult(success=False, error=str(exc))
-
-    @staticmethod
-    def _validate_todos(todos: list[dict[str, Any]] | None) -> str | None:
-        if todos is None:
-            return "'todos' is required for set."
-        if not isinstance(todos, list):
-            return "'todos' must be a list for set."
-        for index, todo in enumerate(todos, start=1):
-            if not isinstance(todo, dict):
-                return f"Todo #{index} must be an object."
-            task = str(todo.get("task") or "").strip()
-            if not task:
-                return f"'task' is required for todo #{index}."
-            if "id" in todo and not str(todo.get("id") or "").strip():
-                return f"Invalid id for todo #{index}."
-            if not str(todo.get("status") or "").strip():
-                return f"'status' is required for todo #{index}."
-            status = str(todo["status"])
-            if status not in _VALID_STATUSES:
-                return f"Invalid status for todo #{index}: {status}."
-            priority = str(todo.get("priority") or "medium")
-            if priority not in _VALID_PRIORITIES:
-                return f"Invalid priority for todo #{index}: {priority}."
-        return None
+            return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
+        snapshot = {**_todo_snapshot(items), "action": action}
+        summary = snapshot["summary"]
+        if summary["in_progress"]:
+            hint = "Verify actual work before completing it and select the next task."
+        elif summary["pending"]:
+            hint = "No task is in_progress. Mark the next task in_progress when you start it."
+        elif summary["blocked"]:
+            hint = "Only blocked work remains. Review alternatives or report what is needed."
+        else:
+            hint = "No open tasks. Check actual deliverables against the user's request."
+        preview = _todo_snapshot_preview(snapshot)
+        context = f"Todo {action} succeeded. {summary}\n{hint}\n"
+        omitted_hint = "Use todo_read for omitted tasks."
+        for item in preview["items"]:
+            line = json.dumps(item, ensure_ascii=False) + "\n"
+            if len(context) + len(line) + len(omitted_hint) > _MAX_TODO_MODEL_CONTEXT_CHARS:
+                context += omitted_hint
+                break
+            context += line
+        else:
+            if preview["omitted_items"]:
+                context += omitted_hint
+        return ToolResult(
+            success=True,
+            content=f"Todo {action} succeeded. {summary}",
+            raw_output=snapshot,
+            raw_output_preview=preview,
+            model_context=context,
+        )
 
 
 class TodoReadTool(Tool):
@@ -811,8 +377,8 @@ class TodoReadTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Read the current todo list. Returns all items or filtered by status. "
-            "Use this to review progress and decide what to work on next."
+            "Read the current task list and statuses. "
+            "Use when you need to recover task details or IDs."
         )
 
     @property
@@ -872,18 +438,24 @@ class TodoReadTool(Tool):
 
     @staticmethod
     def _format_items(items: list[dict]) -> str:
-        status_icon = {"pending": "○", "in_progress": "◑", "completed": "●"}
+        status_icon = {"pending": "○", "in_progress": "◑", "completed": "●",
+                       "blocked": "⊘ blocked", "cancelled": "× cancelled"}
         lines = []
         for item in items:
             icon = status_icon.get(item["status"], "?")
             pri = f" [{item['priority']}]" if item.get("priority", "medium") != "medium" else ""
-            lines.append(f"  {icon} #{item['id']} {item['task']}{pri}")
+            reason = f" ({item['reason']})" if item.get("reason") else ""
+            lines.append(f"  {icon} #{item['id']} {item['task']}{pri}{reason}")
 
         # Summary line
         total = len(items)
         done = sum(1 for i in items if i["status"] == "completed")
         active = sum(1 for i in items if i["status"] == "in_progress")
-        pending = total - done - active
+        pending = sum(1 for i in items if i["status"] == "pending")
         summary = f"Total: {total} | ● {done} done · ◑ {active} active · ○ {pending} pending"
+        for status in ("blocked", "cancelled"):
+            count = sum(i["status"] == status for i in items)
+            if count:
+                summary += f" · {count} {status}"
 
         return "\n".join(lines) + "\n" + summary

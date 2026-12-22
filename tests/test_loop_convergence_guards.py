@@ -1119,7 +1119,6 @@ async def test_deep_session_keeps_upload_across_supplement_and_later_turn_when_b
             enable_bash=False,
             enable_file_tools=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
         ),
     )

@@ -301,7 +301,7 @@ async def test_eager_mcp_tool_order_preserves_discovered_refs_until_replacement(
     assert catalog.get_by_model_name("z_tool").generation > generation
 
 
-def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_schema_changes():
+def test_host_required_local_tool_descriptions_follow_host_requirements_without_schema_changes():
     class Local(Tool):
         description = "Local capability"
         parameters = {"type": "object", "properties": {}}
@@ -313,7 +313,7 @@ def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_sche
         async def execute(self):
             return ToolResult(success=True, content="ok")
 
-    names = {"plan_write", "todo_write", "goal_write", "memory_search"}
+    names = {"append_file", "todo_write", "goal_write", "memory_search"}
     required = set()
     catalog = MCPToolCatalog()
     active = OrderedDict()
@@ -325,17 +325,18 @@ def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_sche
     engine = DefaultToolEngine(tools=tools, tool_exposure=manager)
     initial = engine.prepare_tools()
     baseline = [definition.to_schema() for definition in initial.definitions]
+    assert initial.validate_call("todo_write") is None
     assert manager.pending_bootstrap_descriptions() == ()
-    required.update({"plan_write", "todo_write"})
+    required.update({"append_file", "todo_write"})
     descriptions = manager.pending_bootstrap_descriptions()
-    assert {json.loads(text)["name"] for text in descriptions} == {"plan_write", "todo_write"}
-    plan = next(json.loads(text) for text in descriptions if json.loads(text)["name"] == "plan_write")
-    request = ToolCall(id="plan", type="function", function=FunctionCall(name="call_tool", arguments={"tool_ref": plan["tool_ref"], "arguments_json": "{}"}))
+    append, = map(json.loads, descriptions)
+    assert append["name"] == "append_file"
+    request = ToolCall(id="append", type="function", function=FunctionCall(name="call_tool", arguments={"tool_ref": append["tool_ref"], "arguments_json": "{}"}))
     assert engine.prepare_tools().resolve_call(request)[2]
     manager.ack_bootstrap_descriptions(descriptions)
     current = engine.prepare_tools()
     assert current.resolve_call(request)[2] is None
-    assert current.validate_call("plan_write") is not None
+    assert current.validate_call("append_file") is not None
     assert [definition.to_schema() for definition in current.definitions] == baseline
     required.add("goal_write")
     assert [json.loads(text)["name"] for text in manager.pending_bootstrap_descriptions()] == ["goal_write"]
@@ -344,23 +345,26 @@ def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_sche
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered", [True, False], ids=["registered", "unavailable"])
-async def test_image_generation_and_delegation_are_discoverable_only_when_registered(tmp_path, registered):
+async def test_registered_todos_are_direct_while_generation_and_delegation_are_discoverable(tmp_path, registered):
     from box_agent.tools.image_generation_tool import GenerateImageTool
     from box_agent.tools.image_inspection_tool import ImageInspectionTool
     from box_agent.tools.sub_agent_tool import SubAgentTool
+    from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 
     _, manager, search, engine = make()
+    todo = TodoStore()
     tools = [
         GenerateImageTool(workspace_dir=str(tmp_path)),
         ImageInspectionTool(llm=None, workspace_dir=str(tmp_path)),
         SubAgentTool(llm=None, parent_tools={}, workspace_dir=str(tmp_path)),
+        TodoReadTool(todo), TodoWriteTool(todo),
     ]
     if registered:
         engine._tools.update({tool.name: tool for tool in tools})
     initial = engine.prepare_tools()
     schemas = [definition.to_schema() for definition in initial.definitions]
     for tool in tools:
-        direct = registered and tool.name == "inspect_images"
+        direct = registered and tool.name in {"inspect_images", "todo_read", "todo_write"}
         assert (tool.to_schema() in schemas) is direct
         assert (initial.validate_call(tool.name) is None) is direct
         if direct:
@@ -465,13 +469,13 @@ def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():
             return ToolResult(success=True, content="ok")
     _, manager, search, engine = make()
     for tool in [Local("read_file"), Local("query_jsonl"), Local("bash_output"),
-                 Local("bash_kill"), Local("memory_search", explicit=True), Local("plan_write")]:
+                 Local("bash_kill"), Local("memory_search", explicit=True), Local("append_file")]:
         engine._tools[tool.name] = tool
     first = engine.prepare_tools()
     names = {definition.name for definition in first.definitions}
     assert {"read_file", "memory_search", "bash_output", "bash_kill"} <= names
-    assert names.isdisjoint({"query_jsonl", "plan_write"})
-    engine._tools["plan_write"]._model_exposure_direct = True
+    assert names.isdisjoint({"query_jsonl", "append_file"})
+    engine._tools["append_file"]._model_exposure_direct = True
     assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == [definition.to_schema() for definition in first.definitions]
 
 

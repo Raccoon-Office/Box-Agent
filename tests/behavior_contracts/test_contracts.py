@@ -180,8 +180,6 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
     workspace = root / 'workspace'
     session = await engine.open(workspace, 'plan-gate')
     model.script('plan', tool('write_file', path='must-wait.txt', content='TOO_EARLY'),
-                 tool('plan_write', action='set', title='Contract plan',
-                      steps=[{'title': 'Write the approved result'}], verification=['Read the file']),
                  {'text': 'Awaiting approval.'})
     await engine.prompt(session, 'plan', inputContext={
         'schemaVersion': 1, 'userRequest': 'Please plan first.',
@@ -189,8 +187,7 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
     assert not (workspace / 'must-wait.txt').exists()
     plans = [n['params']['update'].get('rawOutput', {}) for n in engine.notifications
              if 'update' in n.get('params', {})]
-    assert any(p.get('type') == 'plan_snapshot' and
-               p.get('approval', {}).get('state') == 'pending' for p in plans)
+    assert not any(p.get('type') == 'plan_snapshot' for p in plans)
     if follow_up == 'approve':
         model.script('approved', tool('write_file', path='must-wait.txt', content='APPROVED_PLAN'), {'text': 'Done.'})
         await engine.prompt(session, 'approved', planApproval={'decision': 'approved'})
@@ -202,6 +199,34 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
         })
         assert (workspace / 'summary.txt').read_text() == 'SUMMARY'
         assert not (workspace / 'must-wait.txt').exists()
+
+
+@pytest.mark.asyncio
+async def test_pending_plan_survives_restart_and_revision_until_approved(lab):
+    root, model, create = lab
+    engine = await create()
+    workspace = root / 'workspace'
+    session = await engine.open(workspace, 'pending-plan')
+    model.script('proposal', {'text': 'Awaiting approval.'})
+    await engine.prompt(session, 'proposal', inputContext={
+        'schemaVersion': 1, 'userRequest': '请先出一个计划，确认后再执行。',
+    })
+    await engine.stop(kill=True)
+    await engine.start()
+    await engine.restore(session, workspace)
+    target = workspace / 'result.txt'
+    model.script('revise', tool('write_file', path=target.name, content='TOO_EARLY'),
+                 {'text': 'Revised plan.'})
+    await engine.prompt(session, 'revise', inputContext={
+        'schemaVersion': 1, 'userRequest': '请修改当前计划，把第二步删掉',
+    })
+    assert not target.exists()
+    assert 'Execution needs confirmation' in json.dumps(model.requests[-1]['messages'])
+    model.script('execute', tool('write_file', path=target.name, content='APPROVED'), {'text': 'Done.'})
+    await engine.prompt(session, 'execute', inputContext={
+        'schemaVersion': 1, 'userRequest': '继续执行',
+    })
+    assert target.read_text() == 'APPROVED'
 
 
 @pytest.mark.asyncio

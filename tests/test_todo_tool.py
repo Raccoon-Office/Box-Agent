@@ -1,655 +1,219 @@
-"""Test cases for Todo Tool."""
+"""Todo write contract, session recovery, and read-only historical data."""
 
+import asyncio
 import json
-import tempfile
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from box_agent.agent import Agent
+from box_agent.config import ToolsConfig
+from box_agent.session_history import revise_agent_history, revision_request
+from box_agent.session_log import SessionLog
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 
 
-# ── Fixtures ────────────────────────────────────────────────
-
-
 @pytest.fixture
-def store():
-    return TodoStore()
+def tools():
+    store = TodoStore()
+    return SimpleNamespace(store=store, write=TodoWriteTool(store), read=TodoReadTool(store))
 
 
-@pytest.fixture
-def writer(store):
-    return TodoWriteTool(store)
+async def create(tools, *states):
+    rows = [{"task": f"Task {idx}", "status": s} for idx, s in enumerate(states)]
+    return await tools.write.invoke({"action": "create", "todos": rows})
 
 
-@pytest.fixture
-def reader(store):
-    return TodoReadTool(store)
+async def update(tools, *changes):
+    return await tools.write.invoke({"action": "update", "todos": list(changes)})
 
 
-# ── TodoWriteTool tests ─────────────────────────────────────
+def test_todo_contract_has_no_policy_switch(tools):
+    assert {"enable_plan", "todo_active_policy"}.isdisjoint(ToolsConfig.model_fields)
+    params = tools.write.to_schema()["input_schema"]
+    assert params == tools.write.to_openai_schema()["function"]["parameters"]
+    assert set(params["properties"]) == {"action", "todos"}
+    assert "Omit on create" in params["properties"]["todos"]["items"]["properties"]["id"]["description"]
+    description = tools.write.description
+    assert "plan_write" not in description
+    assert "user-visible task list" in description
+    assert "Use 'create' to append tasks and 'update' to modify existing tasks by ID" in description
+    assert "in_progress before starting it and completed once verified" in description
+    assert "Keep at most one task in_progress" in description
+    assert "Provide a reason for blocked or cancelled tasks" in description
+    assert "Only call this tool when the list changes" in description
+    assert "recover task details or IDs" in tools.read.description
+    properties = tools.write.parameters["properties"]
+    assert properties["action"]["enum"] == ["create", "update"]
+    assert properties["todos"]["items"]["properties"]["status"]["description"] == "Required for create."
 
 
-@pytest.mark.asyncio
-async def test_create(writer, reader):
-    result = await writer.execute(action="create", task="Implement feature A")
+async def test_first_zero_and_zero_during_handoff(tools):
+    reminder = "No task is in_progress. Mark the next task in_progress when you start it."
+    initial = await create(tools, "pending", "pending")
+    assert initial.success and reminder in initial.model_context
+    assert initial.raw_output["summary"]["in_progress"] == 0
+    assert (await update(tools, {"id": "1", "status": "in_progress"})).success
+    complete = {"id": "1", "status": "completed"}
+    activate = {"id": "2", "status": "in_progress"}
+    result = await update(tools, complete)
+    assert result.success and tools.store.get("2")["status"] == "pending"
+    assert reminder in result.model_context
+    assert (await update(tools, activate)).success
+    final = await update(tools, {"id": "2", "status": "completed"})
+    assert final.success and final.raw_output["summary"]["completed"] == 2
+    assert reminder not in final.model_context
+
+
+async def test_conflict_is_atomic_and_followup_still_works(tools):
+    invalid = await create(tools, "in_progress", "in_progress", "in_progress")
+    assert not invalid.success and "MULTIPLE_IN_PROGRESS" in invalid.error
+    assert "#1, #2, #3 would be in_progress" in invalid.model_context
+    assert "Retry create" in invalid.model_context and "todo_read" not in invalid.error
+    assert tools.store.list() == []
+    assert (await create(tools, "in_progress", "pending")).success
+    before = tools.store.list()
+    bad = await update(tools, {"id": "1", "task": "New name"}, {"id": "2", "status": "in_progress"})
+    assert not bad.success and tools.store.list() == before
+    ok = await update(tools, {"id": "2", "status": "in_progress"}, {"id": "1", "status": "pending"})
+    assert ok.success and ok.raw_output["items"][0]["status"] == "pending"
+    more = await tools.write.invoke({"action": "create", "todos": [{"task": "More", "status": "pending"}]})
+    assert more.success and more.raw_output["items"][-1]["id"] == "3"
+
+
+async def test_blocked_cancelled_resume_and_read(tools):
+    assert (await create(tools, "in_progress", "pending")).success
+    result = await update(tools, {"id": "1", "status": "blocked", "reason": "Need file"},
+                          {"id": "2", "status": "cancelled", "reason": "Out of scope"})
     assert result.success
-    assert "#1" in result.content
-    assert result.raw_output["type"] == "todo_snapshot"
-    assert result.raw_output["action"] == "create"
-    assert result.raw_output["items"][0]["task"] == "Implement feature A"
-    assert result.raw_output["summary"] == {
-        "total": 1,
-        "completed": 0,
-        "in_progress": 1,
-        "pending": 0,
-    }
-
-    result = await reader.execute()
-    assert result.success
-    assert "Implement feature A" in result.content
-    assert result.raw_output["type"] == "todo_snapshot"
-    assert result.raw_output["summary"]["in_progress"] == 1
+    assert result.raw_output["summary"] == dict(total=2, completed=0, pending=0, in_progress=0,
+                                                blocked=1, cancelled=1)
+    assert "Need file" in (await tools.read.invoke({"status": "blocked"})).content
+    assert "Out of scope" in tools.read.compaction_state()[1]
+    pending = await update(tools, {"id": "1", "status": "pending"})
+    assert pending.success
+    assert (await update(tools, {"id": "1", "status": "in_progress"})).success
+    assert "reason" not in tools.store.get("1")
+    assert not (await update(tools, {"id": "2", "status": "pending"})).success
 
 
-@pytest.mark.asyncio
-async def test_create_with_priority(writer, reader):
-    result = await writer.execute(action="create", task="Fix critical bug", priority="high")
-    assert result.success
-
-    result = await reader.execute()
-    assert "[high]" in result.content
-
-
-@pytest.mark.asyncio
-async def test_create_with_initial_status(writer, reader):
-    result = await writer.execute(action="create", task="Draft outline", status="in_progress")
-    assert result.success
-    assert result.raw_output["items"][0]["status"] == "in_progress"
-    assert result.raw_output["summary"] == {
-        "total": 1,
-        "completed": 0,
-        "in_progress": 1,
-        "pending": 0,
-    }
-
-    result = await reader.execute()
-    assert result.raw_output["summary"]["in_progress"] == 1
+@pytest.mark.parametrize("action,changes", [
+    ("set", [{"task": "Invalid", "status": "pending"}]),
+    ("transition", [{"id": "1", "status": "completed"}]),
+    ("create", [{"task": "Task 0", "status": "pending"}]),
+    ("create", [{"task": "New"}]),
+    ("create", [{"id": "9", "task": "New", "status": "pending"}]),
+    ("create", [{"task": " ", "status": "pending"}]),
+    ("update", []),
+    ("update", [{"status": "pending"}]),
+    ("update", [{"id": "1"}]),
+    ("update", [{"id": "1", "status": "blocked"}]),
+    ("update", [{"id": "1", "status": "cancelled", "reason": " "}]),
+    ("update", [{"id": "1", "status": "bad"}]),
+    ("update", [{"id": "1", "task": "New"}, {"id": "99", "status": "pending"}]),
+    ("update", [{"id": "1", "task": "New"}, {"id": "1", "status": "completed"}]),
+])
+async def test_bad_batch_does_not_mutate(tools, action, changes):
+    assert (await create(tools, "in_progress")).success
+    before = tools.store.list()
+    result = await tools.write.invoke({"action": action, "todos": changes})
+    assert not result.success and tools.store.list() == before
 
 
-@pytest.mark.asyncio
-async def test_create_rejects_explicit_pending_without_active_item(writer):
-    result = await writer.execute(action="create", task="Draft outline", status="pending")
-
-    assert not result.success
-    assert "exactly one in_progress" in result.error
-
-
-@pytest.mark.asyncio
-async def test_set_replaces_full_todo_list(writer, reader):
-    await writer.execute(action="create", task="Old task")
-
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "Inspect logs", "status": "completed", "priority": "high"},
-            {"task": "Compare opencode todo tool", "status": "in_progress", "priority": "high"},
-            {"task": "Adapt Box-Agent todo_write", "status": "pending", "priority": "medium"},
-        ],
-    )
-
-    assert result.success
-    assert result.raw_output["action"] == "set"
-    assert [
-        {
-            "id": item["id"],
-            "task": item["task"],
-            "status": item["status"],
-            "priority": item["priority"],
-        }
-        for item in result.raw_output["items"]
-    ] == [
-        {
-            "id": "2",
-            "task": "Inspect logs",
-            "status": "completed",
-            "priority": "high",
-        },
-        {
-            "id": "3",
-            "task": "Compare opencode todo tool",
-            "status": "in_progress",
-            "priority": "high",
-        },
-        {
-            "id": "4",
-            "task": "Adapt Box-Agent todo_write",
-            "status": "pending",
-            "priority": "medium",
-        },
-    ]
-    assert result.raw_output["summary"] == {
-        "total": 3,
-        "completed": 1,
-        "in_progress": 1,
-        "pending": 1,
-    }
-
-    result = await reader.execute()
-    assert "Old task" not in result.content
-    assert "Inspect logs" in result.content
-    assert "Compare opencode todo tool" in result.content
-    assert "Adapt Box-Agent todo_write" in result.content
+async def test_log_roundtrip_and_no_spurious_writes(tools, tmp_path):
+    root = tmp_path / "logs"
+    log = SessionLog.create(root, session_id="policy", cwd=tmp_path)
+    try:
+        tools.write.configure_session_persistence(log, [])
+        assert (await create(tools, "in_progress", "pending")).success
+        assert (await update(tools, {"id": "1", "status": "in_progress"})).success
+        assert not (await update(tools, {"id": "2", "status": "in_progress"})).success
+        patch = [{"id": "1", "status": "blocked", "reason": "Need input"}]
+        assert (await update(tools, *patch)).success
+        assert log.path.read_text().count('"todo/write"') == 2
+    finally:
+        log.close()
+    reopened = SessionLog.open(root, session_id="policy", cwd=tmp_path)
+    try:
+        restored = TodoStore()
+        TodoWriteTool(restored).configure_session_persistence(reopened, reopened.replay().todos)
+        assert restored.list() == tools.store.list()
+    finally:
+        reopened.close()
 
 
-@pytest.mark.asyncio
-async def test_set_initialization_ignores_supplied_ids(writer):
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {"id": "99", "task": "Inspect implementation", "status": "in_progress"},
-            {"id": "", "task": "Run verification", "status": "pending"},
-        ],
-    )
-
-    assert result.success
-    assert [item["id"] for item in result.raw_output["items"]] == ["1", "2"]
-    assert [item["status"] for item in result.raw_output["items"]] == [
-        "in_progress",
-        "pending",
-    ]
-    assert result.model_context is not None
-    assert '"id": "1"' in result.model_context
-    assert '"id": "2"' in result.model_context
-
-
-def test_store_replace_keeps_foreign_ids_strict_when_empty(store):
-    with pytest.raises(ValueError, match="Todo #99 does not exist"):
-        store.replace(
-            [
-                {"id": "99", "task": "Inspect implementation", "status": "in_progress"},
-            ]
+async def test_rewind_to_unreadable_snapshot_does_not_revive_discarded_tasks(tools, tmp_path):
+    log = SessionLog.create(tmp_path, session_id="rewind", cwd=tmp_path)
+    try:
+        incomplete = [{"id": "99", "task": "old", "status": "pending"}]
+        log.append("todo/write", {"todos": incomplete})
+        log.append("turn/binding", {"turn_id": "target"})
+        log.flush()
+        agent = Agent(
+            llm_client=SimpleNamespace(model="test", max_output_tokens=500),
+            system_prompt="system", tools=[tools.write, tools.read], workspace_dir=str(tmp_path),
+            deferred_mcp_loading_enabled=False, session_log=log,
         )
+        assert (await create(tools, "in_progress")).success
+        revision = revision_request(
+            log.events, target_turn_id="target", turn_id="rewound",
+            expected_revision_id="initial", fingerprint="edit",
+        )
+        await revise_agent_history(agent, revision)
+        assert log.replay().todos == incomplete
+        assert tools.store.list() == []
+        assert (await tools.write.invoke({
+            "action": "create", "todos": [{"task": "replacement", "status": "pending"}],
+        })).success
+        assert [item["task"] for item in log.replay().todos] == ["replacement"]
+    finally:
+        log.close()
 
 
-@pytest.mark.asyncio
-async def test_set_preserves_existing_identity_and_never_reuses_ids(writer):
-    initial = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "Old A", "status": "in_progress"},
-            {"task": "Old B", "status": "pending", "priority": "high"},
-        ],
-    )
-    old_b = initial.raw_output["items"][1]
-
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {
-                "id": old_b["id"],
-                "task": "Old B",
-                "status": "pending",
-            },
-            {"task": "Inserted", "status": "in_progress"},
-        ],
-    )
-
-    assert result.success
-    assert [item["id"] for item in result.raw_output["items"]] == ["2", "3"]
-    assert result.raw_output["items"][0]["status"] == "pending"
-    assert result.raw_output["items"][0]["priority"] == "high"
-    assert result.raw_output["items"][0]["created_at"] == old_b["created_at"]
-
-    follow_up = await writer.execute(action="create", task="Follow-up")
-    assert follow_up.success
-    assert follow_up.raw_output["item"]["id"] == "4"
+async def test_concurrent_starts_commit_only_one_active_item(tools, tmp_path):
+    log = SessionLog.create(tmp_path, session_id="concurrent", cwd=tmp_path)
+    try:
+        tools.write.configure_session_persistence(log, [])
+        assert (await create(tools, "pending", "pending")).success
+        results = await asyncio.gather(
+            update(tools, {"id": "1", "status": "in_progress"}),
+            update(tools, {"id": "2", "status": "in_progress"}),
+        )
+        assert sum(result.success for result in results) == 1
+        rejected = next(result for result in results if not result.success)
+        assert "MULTIPLE_IN_PROGRESS" in rejected.error
+        assert len(tools.store.list("in_progress")) == len(tools.store.list("pending")) == 1
+        assert log.replay().todos == tools.store.list()
+        assert [event["type"] for event in log.events].count("todo/write") == 2
+    finally:
+        log.close()
 
 
-@pytest.mark.asyncio
-async def test_set_rejects_status_only_progress_for_existing_list(writer):
-    initial = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "Implement feature", "status": "in_progress"},
-            {"task": "Run verification", "status": "pending"},
-        ],
-    )
-    current, next_item = initial.raw_output["items"]
+async def test_failed_save_does_not_publish_new_state(tools):
+    assert (await create(tools, "in_progress", "pending")).success
+    before = tools.store.list()
 
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {
-                "id": current["id"],
-                "task": current["task"],
-                "status": "completed",
-            },
-            {
-                "id": next_item["id"],
-                "task": next_item["task"],
-                "status": "in_progress",
-            },
-        ],
-    )
+    def unavailable(_candidate):
+        raise OSError("test sink unavailable")
 
-    assert not result.success
-    assert "action='transition'" in result.error
-    assert writer._store.list() == initial.raw_output["items"]
-
-    without_ids = await writer.execute(
-        action="set",
-        todos=[
-            {"task": current["task"], "status": "completed"},
-            {"task": next_item["task"], "status": "in_progress"},
-        ],
-    )
-
-    assert not without_ids.success
-    assert "action='transition'" in without_ids.error
-    assert writer._store.list() == initial.raw_output["items"]
+    tools.store.set_change_sink(unavailable)
+    patch = ({"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"})
+    with pytest.raises(OSError, match="test sink unavailable"):
+        await update(tools, *patch)
+    assert tools.store.list() == before
+    assert (await tools.read.invoke({})).success
 
 
-@pytest.mark.asyncio
-async def test_set_rejects_existing_task_without_canonical_id(writer):
-    initial = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "Keep identity", "status": "in_progress"},
-            {"task": "Add later", "status": "pending"},
-        ],
-    )
-
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "Keep identity", "status": "in_progress"},
-            {
-                "id": initial.raw_output["items"][1]["id"],
-                "task": "Add later",
-                "status": "pending",
-            },
-            {"task": "New task", "status": "pending"},
-        ],
-    )
-
-    assert not result.success
-    assert "must preserve its id (#1)" in result.error
-    assert "todo_read" in result.error
-    assert writer._store.list() == initial.raw_output["items"]
-
-
-@pytest.mark.asyncio
-async def test_set_rejects_existing_task_with_another_todo_id(writer):
-    initial = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "First", "status": "in_progress"},
-            {"task": "Second", "status": "pending"},
-        ],
-    )
-    first, second = initial.raw_output["items"]
-
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {"id": second["id"], "task": first["task"], "status": "in_progress"},
-            {"id": first["id"], "task": second["task"], "status": "pending"},
-        ],
-    )
-
-    assert not result.success
-    assert "must preserve its original id (#1), not #2" in result.error
-    assert writer._store.list() == initial.raw_output["items"]
-
-
-@pytest.mark.asyncio
-async def test_set_requires_valid_todos(writer):
-    result = await writer.execute(action="set")
-    assert not result.success
-    assert "'todos' is required" in result.error
-
-    result = await writer.execute(action="set", todos=[{"status": "pending"}])
-    assert not result.success
-    assert "'task' is required" in result.error
-
-    result = await writer.execute(action="set", todos=[{"task": "Missing status"}])
-    assert not result.success
-    assert "'status' is required" in result.error
-
-    result = await writer.execute(action="set", todos=[{"task": "Bad", "status": "cancelled"}])
-    assert not result.success
-    assert "Invalid status" in result.error
-
-
-@pytest.mark.asyncio
-async def test_set_activates_first_unfinished_when_all_items_are_pending(writer):
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "First", "status": "pending"},
-            {"task": "Second", "status": "pending"},
-        ],
-    )
-
-    assert result.success
-    assert [item["status"] for item in result.raw_output["items"]] == [
-        "in_progress",
-        "pending",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_set_rejects_multiple_active_items(writer):
-    result = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "Active A", "status": "in_progress"},
-            {"task": "Active B", "status": "in_progress"},
-        ],
-    )
-
-    assert not result.success
-    assert "found 2" in result.error
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "todos",
-    [
-        [],
-        [
-            {"task": "Done A", "status": "completed"},
-            {"task": "Done B", "status": "completed"},
-        ],
-    ],
-)
-async def test_set_allows_no_active_item_when_nothing_is_unfinished(writer, todos):
-    result = await writer.execute(action="set", todos=todos)
-
-    assert result.success
+async def test_no_active_when_last_available_task_blocks(tools):
+    assert (await create(tools, "in_progress", "pending")).success
+    block = {"id": "1", "status": "blocked", "reason": "Missing input"}
+    result = await update(tools, block)
+    assert result.success and result.raw_output["summary"]["in_progress"] == 0
+    result = await update(tools, block, {"id": "2", "status": "blocked", "reason": "Dependency"})
+    assert result.success and result.raw_output["summary"]["blocked"] == 2
     assert result.raw_output["summary"]["in_progress"] == 0
-
-
-@pytest.mark.asyncio
-async def test_failed_set_does_not_consume_ids_or_change_existing_state(writer):
-    initial = await writer.execute(action="create", task="Current")
-
-    failed = await writer.execute(
-        action="set",
-        todos=[
-            {"task": "Invalid active A", "status": "in_progress"},
-            {"task": "Invalid active B", "status": "in_progress"},
-        ],
-    )
-
-    assert not failed.success
-    assert writer._store.list() == initial.raw_output["items"]
-
-    created = await writer.execute(action="create", task="Next")
-    assert created.success
-    assert created.raw_output["item"]["id"] == "2"
-
-
-@pytest.mark.asyncio
-async def test_set_rejects_duplicate_and_unknown_existing_ids(writer):
-    initial = await writer.execute(action="create", task="Current")
-    current = initial.raw_output["items"][0]
-
-    duplicate = await writer.execute(
-        action="set",
-        todos=[
-            {"id": current["id"], "task": "Current", "status": "in_progress"},
-            {"id": current["id"], "task": "Duplicate", "status": "pending"},
-        ],
-    )
-    assert not duplicate.success
-    assert "Duplicate todo id" in duplicate.error
-
-    unknown = await writer.execute(
-        action="set",
-        todos=[
-            {"id": "999", "task": "Unknown", "status": "in_progress"},
-        ],
-    )
-    assert not unknown.success
-    assert "does not exist" in unknown.error
-    assert writer._store.list() == initial.raw_output["items"]
-
-
-@pytest.mark.asyncio
-async def test_create_requires_task(writer):
-    result = await writer.execute(action="create")
-    assert not result.success
-    assert "required" in result.error.lower()
-
-
-@pytest.mark.asyncio
-async def test_update_status(writer, reader):
-    await writer.execute(action="create", task="Do something")
-
-    result = await writer.execute(action="update", todo_id="1", status="in_progress")
-    assert result.success
-    assert "in_progress" in result.content
-
-    result = await writer.execute(action="update", todo_id="1", status="completed")
-    assert result.success
-    assert "completed" in result.content
-
-
-@pytest.mark.asyncio
-async def test_transition_atomically_advances_to_next_todo(writer):
-    await writer.execute(action="create", task="Inspect implementation", status="in_progress")
-    await writer.execute(action="create", task="Run verification")
-
-    result = await writer.execute(
-        action="transition",
-        todo_id="1",
-        next_todo_id="2",
-    )
-
-    assert result.success
-    assert result.raw_output["transition"] == {
-        "completed_id": "1",
-        "in_progress_id": "2",
-    }
-    assert [item["status"] for item in result.raw_output["items"]] == [
-        "completed",
-        "in_progress",
-    ]
-    assert result.model_context is not None
-    assert "Changed items" in result.model_context
-    assert "Inspect implementation" in result.model_context
-    assert "Run verification" in result.model_context
-    assert "action='transition'" in result.model_context
-    assert "complete the final unfinished item" in result.model_context
-    assert "complete current todo list" not in result.model_context
-
-
-@pytest.mark.asyncio
-async def test_transition_completes_final_todo_without_next_id(writer):
-    await writer.execute(action="create", task="Final task")
-
-    result = await writer.execute(action="transition", todo_id="1")
-
-    assert result.success
-    assert result.raw_output["summary"] == {
-        "total": 1,
-        "completed": 1,
-        "in_progress": 0,
-        "pending": 0,
-    }
-    assert result.raw_output["transition"]["in_progress_id"] is None
-    assert "All todo items are completed" in result.model_context
-
-
-@pytest.mark.asyncio
-async def test_transition_activates_first_pending_when_next_id_is_omitted(writer):
-    await writer.execute(action="create", task="Current")
-    await writer.execute(action="create", task="Next")
-
-    result = await writer.execute(action="transition", todo_id="1")
-
-    assert result.success
-    assert result.raw_output["transition"] == {
-        "completed_id": "1",
-        "in_progress_id": "2",
-    }
-    assert [item["status"] for item in result.raw_output["items"]] == [
-        "completed",
-        "in_progress",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_update_cannot_leave_pending_work_without_active_item(writer):
-    await writer.execute(action="create", task="Current")
-    await writer.execute(action="create", task="Next")
-
-    result = await writer.execute(action="update", todo_id="1", status="completed")
-
-    assert not result.success
-    assert "found 0" in result.error
-
-
-@pytest.mark.asyncio
-async def test_delete_cannot_remove_active_item_while_pending_work_remains(writer):
-    await writer.execute(action="create", task="Current")
-    await writer.execute(action="create", task="Next")
-
-    result = await writer.execute(action="delete", todo_id="1")
-
-    assert not result.success
-    assert "found 0" in result.error
-
-
-@pytest.mark.asyncio
-async def test_set_model_context_is_bounded_for_large_lists(writer):
-    todos = [
-        {
-            "task": f"Task {index}: " + "x" * 500,
-            "status": "in_progress" if index == 0 else "pending",
-        }
-        for index in range(100)
-    ]
-
-    result = await writer.execute(action="set", todos=todos)
-
-    assert result.success
-    assert len(result.model_context) <= 12_000
-    assert "complete list was omitted" in result.model_context
-    assert "todo_read" in result.model_context
-
-
-@pytest.mark.asyncio
-async def test_update_task_text(writer, reader):
-    await writer.execute(action="create", task="Old description")
-
-    result = await writer.execute(action="update", todo_id="1", task="New description")
-    assert result.success
-
-    result = await reader.execute(todo_id="1")
-    assert "New description" in result.content
-
-
-@pytest.mark.asyncio
-async def test_update_not_found(writer):
-    result = await writer.execute(action="update", todo_id="999", status="completed")
-    assert not result.success
-    assert "not found" in result.error.lower()
-
-
-@pytest.mark.asyncio
-async def test_update_requires_id(writer):
-    result = await writer.execute(action="update", status="completed")
-    assert not result.success
-    assert "required" in result.error.lower()
-
-
-@pytest.mark.asyncio
-async def test_delete(writer, reader):
-    await writer.execute(action="create", task="Temporary task")
-
-    result = await writer.execute(action="delete", todo_id="1")
-    assert result.success
-
-    result = await reader.execute()
-    assert "No todo items" in result.content
-
-
-@pytest.mark.asyncio
-async def test_delete_not_found(writer):
-    result = await writer.execute(action="delete", todo_id="999")
-    assert not result.success
-
-
-@pytest.mark.asyncio
-async def test_unknown_action(writer):
-    result = await writer.execute(action="explode")
-    assert not result.success
-    assert "Unknown action" in result.error
-
-
-# ── TodoReadTool tests ──────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_read_empty(reader):
-    result = await reader.execute()
-    assert result.success
-    assert "No todo items" in result.content
-
-
-@pytest.mark.asyncio
-async def test_read_single_by_id(writer, reader):
-    await writer.execute(action="create", task="Task A")
-    await writer.execute(action="create", task="Task B")
-
-    result = await reader.execute(todo_id="2")
-    assert result.success
-    assert "Task B" in result.content
-    assert "Task A" not in result.content
-    assert [item["task"] for item in result.raw_output["items"]] == ["Task A", "Task B"]
-    assert result.raw_output["summary"] == {
-        "total": 2,
-        "completed": 0,
-        "in_progress": 1,
-        "pending": 1,
-    }
-
-
-@pytest.mark.asyncio
-async def test_read_filter_by_status(writer, reader):
-    await writer.execute(action="create", task="Pending task")
-    await writer.execute(action="create", task="Done task")
-    await writer.execute(action="update", todo_id="2", status="completed")
-
-    result = await reader.execute(status="completed")
-    assert result.success
-    assert "Done task" in result.content
-    assert "Pending task" not in result.content
-    assert [item["task"] for item in result.raw_output["items"]] == [
-        "Pending task",
-        "Done task",
-    ]
-    assert result.raw_output["summary"]["total"] == 2
-
-
-@pytest.mark.asyncio
-async def test_read_summary_line(writer, reader):
-    await writer.execute(action="create", task="A")
-    await writer.execute(action="create", task="B")
-    await writer.execute(action="create", task="C")
-    await writer.execute(action="update", todo_id="1", status="in_progress")
-    await writer.execute(action="update", todo_id="2", status="completed")
-
-    result = await reader.execute()
-    assert "1 done" in result.content
-    assert "1 active" in result.content
-    assert "1 pending" in result.content
-
-
-# ── TodoStore persistence ───────────────────────────────────
+    assert "Only blocked work remains" in result.model_context
+    assert "Mark the next task" not in result.model_context
 
 
 def _persisted_item(
@@ -668,25 +232,60 @@ def _persisted_item(
 
 
 @pytest.mark.asyncio
-async def test_persistence():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        path = Path(tmpdir) / "todos.json"
+async def test_historical_log_reopens_without_rewriting_or_auto_start(tmp_path):
+    root = tmp_path / "logs"
+    items = [_persisted_item("2", status="completed"), _persisted_item("7", status="pending", priority="high")]
+    log = SessionLog.create(root, session_id="older", cwd=tmp_path)
+    try:
+        log.append("todo/write", {"todos": items})
+    finally:
+        log.close()
+    reopened = SessionLog.open(root, session_id="older", cwd=tmp_path)
+    try:
+        store = TodoStore()
+        writer = TodoWriteTool(store)
+        writer.configure_session_persistence(reopened, reopened.replay().todos)
+        reader = TodoReadTool(store)
+        assert store.list() == items
+        assert "[high]" in (await reader.invoke({"todo_id": "7"})).content
+        assert "○ #7" in reader.compaction_state()[1]
+        assert reopened.path.read_text().count('"todo/write"') == 1
+        assert (await writer.invoke({"action": "update", "todos": [{"id": "7", "status": "in_progress"}]})).success
+        result = await writer.invoke({"action": "create", "todos": [{"task": "Next", "status": "pending"}]})
+        assert result.success and result.raw_output["items"][-1]["id"] == "8"
+        assert reopened.replay().todos[1] == {**items[1], "status": "in_progress"}
+    finally:
+        reopened.close()
 
-        # First session: create items
-        store1 = TodoStore(persist_path=path)
-        store1.create("Persistent task", "high")
-        store1.create("Another task")
 
-        # Second session: reload from disk
-        store2 = TodoStore(persist_path=path)
-        items = store2.list()
-        assert len(items) == 2
-        assert items[0]["task"] == "Persistent task"
-        assert items[0]["priority"] == "high"
+@pytest.mark.asyncio
+async def test_read_filter_and_missing_id_preserve_snapshot(tools):
+    assert (await tools.read.invoke({})).raw_output["items"] == []
+    assert (await create(tools, "pending", "completed")).success
+    result = await tools.read.invoke({"status": "pending"})
+    assert "Task 0" in result.content and "Task 1" not in result.content
+    assert result.raw_output["items"] == tools.store.list()
+    assert not (await tools.read.invoke({"todo_id": "9"})).success
 
-        # Counter should resume (next id = 3)
-        item = store2.create("Third task")
-        assert item["id"] == "3"
+
+async def test_write_context_bounded_and_active_item_visible(tools):
+    tasks = [{"task": str(i) + "测" * 1500, "status": "in_progress" if i == 99 else "pending"}
+             for i in range(100)]
+    result = await tools.write.invoke({"action": "create", "todos": tasks})
+    assert result.success and len(result.model_context) <= 12000
+    assert '"id": "100"' in result.model_context and "todo_read" in result.model_context
+    assert len(result.raw_output["items"]) == 100
+
+
+def test_file_persistence_and_id_allocation(tmp_path):
+    path = tmp_path / "todos.json"
+    original = [_persisted_item("5", status="pending", priority="high")]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    store = TodoStore(persist_path=path)
+    created = store.apply_batch("create", [{"task": "Next", "status": "pending"}])
+    assert created[1]["id"] == "6" and created[1]["status"] == "pending"
+    assert TodoStore(persist_path=path).list() == created
+    assert created[0] == original[0]
 
 
 def test_persistence_load_does_not_rewrite_valid_file(tmp_path):
@@ -707,7 +306,7 @@ def test_persistence_load_does_not_rewrite_valid_file(tmp_path):
 @pytest.mark.parametrize(
     "statuses, expected_statuses",
     [
-        (["pending", "pending"], ["in_progress", "pending"]),
+        (["pending", "pending"], ["pending", "pending"]),
         (["in_progress", "in_progress"], ["in_progress", "pending"]),
     ],
 )
@@ -727,7 +326,11 @@ def test_persistence_migrates_legacy_active_item_count(
 
     assert [item["status"] for item in store.list()] == expected_statuses
     persisted = json.loads(path.read_text(encoding="utf-8"))
-    assert [item["status"] for item in persisted] == expected_statuses
+    assert persisted == items
+    recovered = TodoStore()
+    recovered.restore(items)
+    assert recovered.list() == store.list()
+    assert [item["status"] for item in items] == statuses
 
 
 @pytest.mark.parametrize(
@@ -742,9 +345,10 @@ def test_persistence_migrates_legacy_active_item_count(
             ],
             "Duplicate todo id",
         ),
+        ([_persisted_item("1", status="unknown")], "Invalid status"),
         ([_persisted_item("abc", status="in_progress")], "invalid id"),
         ([_persisted_item("01", status="in_progress")], "invalid id"),
-        ([_persisted_item("1", status="cancelled")], "Invalid status"),
+        ([_persisted_item("1", status="cancelled")], "requires a reason"),
         (
             [_persisted_item("1", status="in_progress", priority="urgent")],
             "Invalid priority",
@@ -783,7 +387,7 @@ def test_persistence_rejects_malformed_json(tmp_path):
 def test_failed_reload_keeps_previous_state_unchanged(tmp_path):
     path = tmp_path / "todos.json"
     store = TodoStore()
-    store.create("Existing task")
+    store.apply_batch("create", [{"task": "Existing task", "status": "pending"}])
     previous = store.list()
     path.write_text(
         json.dumps(
@@ -796,86 +400,32 @@ def test_failed_reload_keeps_previous_state_unchanged(tmp_path):
     )
     store._persist_path = path
 
-    with pytest.raises(ValueError, match="Invalid status"):
+    with pytest.raises(ValueError, match="requires a reason"):
         store._load()
 
     assert store.list() == previous
 
 
-@pytest.mark.parametrize(
-    "items, expected_next_id",
-    [
-        ([], "1"),
-        (
-            [
-                _persisted_item("2", status="completed"),
-                _persisted_item("5", status="completed"),
-            ],
-            "6",
-        ),
-    ],
-)
-def test_persistence_allows_state_without_unfinished_work(
-    tmp_path,
-    items,
-    expected_next_id,
-):
-    path = tmp_path / "todos.json"
-    path.write_text(json.dumps(items), encoding="utf-8")
-
-    store = TodoStore(persist_path=path)
-    created = store.create("New work")
-
-    assert created["id"] == expected_next_id
-    assert created["status"] == "in_progress"
+async def test_historical_repeated_labels_can_still_be_updated_by_id(tools):
+    original = [_persisted_item("1", status="completed"), _persisted_item("2", status="pending")]
+    original[1]["task"] = original[0]["task"]
+    tools.store.restore(original)
+    result = await update(tools, {"id": "2", "status": "in_progress"})
+    assert result.success
+    assert tools.store.list() == [original[0], {**original[1], "status": "in_progress"}]
+    assert not (await tools.write.invoke({"action": "create", "todos": [
+        {"task": original[0]["task"], "status": "pending"}
+    ]})).success
 
 
-# ── Schema tests ────────────────────────────────────────────
-
-
-def test_anthropic_schema(writer, reader):
-    schema = writer.to_schema()
-    assert schema["name"] == "todo_write"
-    assert "input_schema" in schema
-    properties = schema["input_schema"]["properties"]
-    assert properties["action"]["enum"] == ["set", "transition"]
-    assert "todos" in properties
-    assert "id" in properties["todos"]["items"]["properties"]
-    assert "task" not in properties
-    assert "status" not in properties
-    assert "priority" not in properties
-    todo_items_schema = properties["todos"]["items"]
-    assert todo_items_schema["required"] == ["task", "status"]
-    assert "activates the first unfinished item automatically" in properties["todos"]["description"]
-    assert "next_todo_id" in properties
-
-    schema = reader.to_schema()
-    assert schema["name"] == "todo_read"
-
-
-def test_openai_schema(writer, reader):
-    schema = writer.to_openai_schema()
-    assert schema["type"] == "function"
-    assert schema["function"]["name"] == "todo_write"
-
-    schema = reader.to_openai_schema()
-    assert schema["function"]["name"] == "todo_read"
-
-
-def test_todo_write_description_keeps_todo_as_progress_tracker(writer):
-    description = writer.description
-
-    assert "only a progress tracker" in description
-    assert "not factual evidence" in description
-    assert "not narrow the user's request" in description
-    assert "current item in_progress" in description
-    assert "finished items completed" in description
-    assert "call plan_read before setting todos" in description
-    assert "Derive the todos from plan steps in order" in description
-    assert "Revise the plan with plan_write" in description
-    assert "Use 'set' only" in description
-    assert "Use 'transition' for normal progress" in description
-    assert "Preserve the id" in description
-    assert "'create'" not in description
-    assert "'update'" not in description
-    assert "'delete'" not in description
+async def test_retired_actions_rejected_and_next_batch_can_continue(tools):
+    assert (await create(tools, "in_progress", "pending")).success
+    before = tools.store.list()
+    for args in [
+        {"action": "set", "todos": [{"task": "Replace", "status": "pending"}]},
+        {"action": "transition", "todo_id": "1", "next_todo_id": "2"},
+    ]:
+        result = await tools.write.invoke(args)
+        assert not result.success and tools.store.list() == before
+    assert (await update(tools, {"id": "1", "status": "completed"})).success
+    assert tools.store.get("2")["status"] == "pending"

@@ -554,7 +554,7 @@ def main():
                           memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),
         tools=ToolsConfig(enable_file_tools=os.environ.get("BOX_AGENT_DESKTOP_TEST_FILE_INPUTS") == "1",
                           enable_bash=os.environ.get("BOX_AGENT_DESKTOP_TEST_SHELL_EXIT") == "1", enable_todo=False,
-                          enable_plan=False, enable_sub_agent=True, enable_skills=False, enable_mcp=False),
+                          enable_sub_agent=True, enable_skills=False, enable_mcp=False),
     )
     config.tool_limits.general.max_delegated_tool_calls = 3
     asyncio.run(acp.run_acp_server(config))

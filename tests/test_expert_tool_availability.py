@@ -109,7 +109,6 @@ def test_private_explicit_custom_image_endpoint_keeps_existing_registration(monk
                     "execute_code",
                     "generate_image",
                     "inspect_images",
-                    "plan_write",
                     "read_file",
                     "sub_agent",
                     "todo_write"}},
@@ -139,12 +138,8 @@ def test_private_explicit_custom_image_endpoint_keeps_existing_registration(monk
         id="restricted-file-tools-remain-registered",
     ),
     pytest.param(
-        {"tools": {"enable_todo": True}, "present": {"todo_write", "todo_read"}},
-        id="todo-enabled",
-    ),
-    pytest.param(
-        {"tools": {"enable_plan": True}, "present": {"plan_read", "plan_write"}},
-        id="plan-enabled",
+        {"tools": {"enable_todo": True}, "present": {"todo_read", "todo_write"}, "absent": {"plan_read", "plan_write"}},
+        id="todo-without-plan",
     ),
     pytest.param(
         {"sandbox": True, "present": {"sandbox_status", "execute_code"}},
@@ -195,7 +190,6 @@ def test_private_explicit_custom_image_endpoint_keeps_existing_registration(monk
         {"tools": {"enable_bash": True,
                    "enable_file_tools": True,
                    "enable_todo": True,
-                   "enable_plan": True,
                    "enable_sub_agent": True},
          "vision": True,
          "image": True,
@@ -209,7 +203,6 @@ def test_private_explicit_custom_image_endpoint_keeps_existing_registration(monk
                      "glob",
                      "grep",
                      "inspect_images",
-                     "plan_write",
                      "read_file",
                      "sub_agent",
                      "todo_write"}},
@@ -225,7 +218,7 @@ def test_workspace_preflight_matches_real_registered_tools(tmp_path, monkeypatch
         agent=AgentConfig(enable_memory=False, enable_memory_extraction=False),
         tools=ToolsConfig(**{
             "enable_bash": False, "enable_file_tools": False,
-            "enable_todo": False, "enable_plan": False,
+            "enable_todo": False,
             "enable_sub_agent": False, "enable_mcp": False,
             "enable_skills": False, **scenario.get("tools", {}),
         }),
@@ -297,7 +290,7 @@ def test_workspace_preflight_does_not_construct_execution_resources(tmp_path, mo
 
     for name in (
         "SessionSkillScratch", "BashTool", "ReadTool",
-        "JupyterSandboxTool", "SandboxEnvironment", "TodoStore", "PlanStore",
+        "JupyterSandboxTool", "SandboxEnvironment", "TodoStore",
         "RequestUserInputTool", "RequestUserDecisionTool", "ReportExecutionResultTool",
     ):
         monkeypatch.setattr(tool_setup, name, unexpected)
@@ -318,7 +311,7 @@ async def test_one_workspace_registration_is_used_by_preflight_and_construction(
     settings = Config(
         llm=LLMConfig(api_key="test"),
         agent=AgentConfig(enable_memory=False, enable_memory_extraction=False),
-        tools=ToolsConfig(enable_bash=False, enable_plan=False),
+        tools=ToolsConfig(enable_bash=False),
     )
     settings.image_generation.endpoint = ""
     registrations = tool_setup._workspace_tool_registrations
@@ -362,7 +355,7 @@ def test_workspace_registration_preserves_shared_state_and_child_tool_order(tmp_
     settings = Config(
         llm=LLMConfig(api_key="test"),
         agent=AgentConfig(enable_memory=False, enable_memory_extraction=False),
-        tools=ToolsConfig(enable_bash=False, enable_todo=True, enable_plan=True, enable_sub_agent=True),
+        tools=ToolsConfig(enable_bash=False, enable_todo=True, enable_sub_agent=True),
     )
     settings.image_generation.endpoint = ""
     llm = SimpleNamespace(model="test-model", capabilities={"image_input": False})
@@ -374,7 +367,6 @@ def test_workspace_registration_preserves_shared_state_and_child_tool_order(tmp_
     try:
         actual = {tool.name: tool for tool in tools}
         assert actual["todo_write"]._store is actual["todo_read"]._store
-        assert actual["plan_write"]._store is actual["plan_read"]._store
         assert actual["sandbox_status"]._bound_sandbox_tool is actual["execute_code"]
         assert tools[-1] is actual["sub_agent"]
         assert actual["sub_agent"]._child_tools_snapshot == {

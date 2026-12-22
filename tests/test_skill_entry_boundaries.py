@@ -133,7 +133,7 @@ async def test_acp_without_loader_continues_without_rewriting_historical_skill_f
 
     provider = CapturingProvider()
     config = Config(llm=LLMConfig(api_key="offline"), agent=AgentConfig(max_steps=1, workspace_dir=str(tmp_path)),
-                    tools=ToolsConfig(enable_skills=skills_enabled, enable_todo=False, enable_plan=False,
+                    tools=ToolsConfig(enable_skills=skills_enabled, enable_todo=False,
                                       enable_sub_agent=False, enable_mcp=False))
     adapter = BoxACPAgent(Conn(), config, provider, [], "BASE", skill_loader=None)
     try:
@@ -170,7 +170,7 @@ async def test_acp_restore_borrows_real_tool_loader_when_separate_loader_is_omit
     provider = CapturingProvider()
     loader = loader_at(tmp_path / "skills")
     config = Config(llm=LLMConfig(api_key="offline"), agent=AgentConfig(max_steps=1, workspace_dir=str(tmp_path)),
-                    tools=ToolsConfig(enable_todo=False, enable_plan=False, enable_sub_agent=False, enable_mcp=False))
+                    tools=ToolsConfig(enable_todo=False, enable_sub_agent=False, enable_mcp=False))
     adapter = BoxACPAgent(Conn(), config, provider, [GetSkillTool(loader)], "BASE", skill_loader=None)
     session = await resume_created_session(adapter, "acp-v1-cmVzdG9yZS1za2lsbA", cwd=str(tmp_path), sessionMode="general")
     try:

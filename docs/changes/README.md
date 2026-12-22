@@ -6,6 +6,23 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-22 — Todo progress and written proposals
+
+- V2 exposes registered `todo_write` and `todo_read` directly. The write
+  actions are `create` and `update`. Omit IDs when creating tasks. When
+  updating, provide existing IDs and send the entire handoff in one batch.
+  Zero or one task may be active. No policy selection or automatic promotion
+  remains. See the [Todo examples and historical results](../research/todo-active-policy.md).
+- Remove the former policy and Plan switches from profiles. Retain
+  `tools.enable_todo` to control availability. Replace full-list and
+  transition calls with appends and ID-based updates. Existing task records
+  remain readable without rewriting the session log.
+- The built-in Plan tools, their exports and the post-write pause option
+  have been removed. Explicit proposals use assistant text. Approval still
+  gates execution, and hosts can display historical records.
+- See [host progress events](../integration/host-progress-events.md) and
+  `tests/test_todo_tool.py` for the current snapshot and write contracts.
+
 ## 2026-12-22 — Execution receipts
 
 - This extends the [final reply behavior](../AGENT_SESSION.md#task-status-and-exit-code)

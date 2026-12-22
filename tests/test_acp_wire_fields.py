@@ -378,14 +378,9 @@ def test_receipt_translates_owned_keys_and_preserves_tool_payload():
     assert _tool_result_raw_output(device_result, "", None, task_id="parent-task", turn_id="parent") == device_result
 
 
-def test_plan_and_activity_use_canonical_fields_only_at_owned_paths():
-    from box_agent.acp.wire_fields import activity_output, plan_snapshot, tool_receipt
+def test_activity_uses_canonical_fields_only_at_owned_paths():
+    from box_agent.acp.wire_fields import activity_output
 
-    plan = {"type": "plan_snapshot", "approval": {"plan_id": "p", "request_id": "r"},
-            "plan": {"updated_at": "now", "extension": {"created_at": "opaque"}}}
-    expected = {"type": "plan_snapshot", "approval": {"planId": "p", "requestId": "r"},
-                "plan": {"updatedAt": "now", "extension": {"created_at": "opaque"}}}
-    assert plan_snapshot(plan) == tool_receipt(plan) == expected
     assert activity_output({"tool_name": "write", "argument_chars": 2, "seconds_since_provider_chunk": 1}) == {
         "toolName": "write", "argumentChars": 2, "secondsSinceProviderChunk": 1,
     }

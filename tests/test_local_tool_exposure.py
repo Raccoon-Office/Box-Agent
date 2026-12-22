@@ -9,7 +9,6 @@ import pytest
 from box_agent.agent import Agent
 from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashTool, BashOutputTool, BashKillTool
 from box_agent.tools.engine.engine import DefaultToolEngine
-from box_agent.tools.plan_tool import PlanStore, PlanReadTool, PlanWriteTool
 from box_agent.tools.todo_tool import TodoStore, TodoReadTool, TodoWriteTool
 from tests.test_local_tool_search import LocalTool
 
@@ -91,17 +90,16 @@ async def test_agent_without_mcp_can_discover_local_tools_without_losing_child_c
 
 
 @pytest.mark.asyncio
-async def test_plan_and_todo_state_make_both_tools_direct_and_preserve_exact_stores(tmp_path):
-    plan, todo = PlanStore(), TodoStore()
-    tools = [PlanReadTool(plan), PlanWriteTool(plan), TodoReadTool(todo), TodoWriteTool(todo)]
+async def test_v1_todo_state_makes_both_tools_direct_and_preserves_store(tmp_path):
+    todo = TodoStore()
+    tools = [TodoReadTool(todo), TodoWriteTool(todo)]
     agent = Agent(llm_client=object(), system_prompt="test", tools=tools, workspace_dir=str(tmp_path))
     assert visible(agent) == frozenset({"tool_search"})
-    await agent.tools["plan_write"].invoke({"action": "set", "title": "Plan", "steps": [{"title": "Verify"}]})
-    result = await agent.tools["todo_write"].invoke({"action": "set", "todos": [{"task": "Verify", "status": "in_progress"}]})
+    result = await agent.tools["todo_write"].invoke({"action": "create", "todos": [{"task": "Verify", "status": "pending"}]})
     assert result.success
-    assert {"plan_read", "plan_write", "todo_read", "todo_write"} <= visible(agent)
-    assert agent.tools["plan_read"]._store is plan
+    assert {"todo_read", "todo_write"} <= visible(agent)
     assert agent.tools["todo_read"]._store is todo
+    assert todo.list()[0]["status"] == "pending"
 
 
 @pytest.mark.parametrize("status", ["active", "paused", "blocked", "completed"])
@@ -113,12 +111,12 @@ def test_any_restored_goal_status_keeps_goal_management_direct(tmp_path, status)
 
 
 def test_trusted_requirement_and_skill_hints_only_expose_allowed_real_tools(tmp_path):
-    tools = [LocalTool("mcp_config"), LocalTool("plan_write"), LocalTool("plan_read")]
+    tools = [LocalTool("mcp_config"), LocalTool("append_file"), LocalTool("sandbox_status")]
     agent = Agent(llm_client=object(), system_prompt="test", tools=tools, workspace_dir=str(tmp_path))
     assert visible(agent) == frozenset({"tool_search"})
-    agent.local_tool_exposure.require_tools(["plan_write", "plan_read", "not_allowed"])
+    agent.local_tool_exposure.require_tools(["append_file", "sandbox_status", "not_allowed"])
     agent.activate_skill_instructions("browser-use", "Original loaded guidance")
-    assert visible(agent) == frozenset({"tool_search", "mcp_config", "plan_write", "plan_read"})
+    assert visible(agent) == frozenset({"tool_search", "mcp_config", "append_file", "sandbox_status"})
     assert "not_allowed" not in agent.tools
 
 
@@ -131,7 +129,7 @@ def test_trusted_requirement_and_skill_hints_only_expose_allowed_real_tools(tmp_
 def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp_path, skill_name, expected):
     available = {
         "append_file", "obsidian_create_note", "obsidian_update_note", "obsidian_daily_note",
-        "plan_read", "plan_write", "todo_read", "todo_write",
+        "sandbox_status", "todo_read", "todo_write",
     }
     agent = Agent(llm_client=object(), system_prompt="test",
                   tools=[LocalTool(name) for name in sorted(available)], workspace_dir=str(tmp_path))

@@ -101,7 +101,8 @@ async def test_preparation_preserves_legacy_order_schemas_and_aliases(
     legacy_tools = [tool for tool in legacy_tools if visible(tool.name)]
     legacy_names = build_tool_name_index(legacy_tools)
     baseline = json.loads(_SCHEMA_FIXTURE.read_text(encoding="utf-8"))["tools"]
-    expected_names = _c5_names(set(baseline)) - _C5_DISCOVERABLE - {"obsidian_daily_note"}
+    # The frozen C1 inventory predates removal of the built-in Plan tools.
+    expected_names = _c5_names(set(baseline) - {"plan_read", "plan_write"}) - _C5_DISCOVERABLE
     expected_names.add("list_skills")
     expected_names.add("query_jsonl")  # The existing file configuration supplies JSONL directly.
     expected_names.add("apply_patch")

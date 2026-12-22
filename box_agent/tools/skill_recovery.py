@@ -17,7 +17,7 @@ class SkillRecoveryGate:
 
     _PREPARATION_TOOLS = frozenset({
         "get_skill", "skill_view", "list_skills", "tool_search", "read_file", "read",
-        "list_directory", "search_files", "search_content", "validate_table", "plan_write",
+        "list_directory", "search_files", "search_content", "validate_table",
         "request_user_decision",
     })
 

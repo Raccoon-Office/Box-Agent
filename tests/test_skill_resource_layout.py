@@ -47,7 +47,7 @@ def config_for(profile, skills_dir="./skills"):
         agent=AgentConfig(workspace_dir=str(profile / "workspace"), enable_memory=False),
         tools=ToolsConfig(
             enable_skills=True, skills_dir=skills_dir, enable_bash=False,
-            enable_todo=False, enable_plan=False, enable_sub_agent=False, enable_mcp=False,
+            enable_todo=False, enable_sub_agent=False, enable_mcp=False,
         ),
     )
 

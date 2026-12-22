@@ -58,7 +58,6 @@ def configured_adapter(tmp_path, monkeypatch, llm):
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_skills=False,
             enable_mcp=False,

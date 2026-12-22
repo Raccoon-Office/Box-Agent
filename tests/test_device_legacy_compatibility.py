@@ -46,7 +46,7 @@ def _start_fixture():
                           enable_memory=False, enable_memory_extraction=False,
                           memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),
         tools=ToolsConfig(enable_bash=False, enable_file_tools=False, enable_todo=False,
-                          enable_plan=False, enable_sub_agent=False, enable_skills=False, enable_mcp=False),
+                          enable_sub_agent=False, enable_skills=False, enable_mcp=False),
     )))
 
 

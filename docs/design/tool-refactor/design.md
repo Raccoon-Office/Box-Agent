@@ -112,7 +112,7 @@ flowchart TD
 | report_execution_result | 需要结构化执行回执的宿主流程直接提供，普通任务可发现 | 不能以自然语言 final 替代宿主需要的机器回执，也不能把模型报告当独立验证事实 |
 | create_scheduled_task | **保持原名、原 schema 和常驻提供方式**，本 PR 不做名称迁移 | 仍只发送预填草稿，用户保存结果未知；原工具描述和 Skill 继续说明保存边界 |
 | request_user_input、request_user_decision | 本 PR 保留两种语义和独立入口，交互场景按宿主支持直接提供 | 一个补缺失事实，一个给有限选项且可能有受限超时默认；合成一个入口会引入参数分支和宿主迁移，本次没有效果证据证明更简单 |
-| plan_read/write、todo_read/write、goal_read/write | 保留不同状态语义，改变提供条件，见下节 | 方案审批、执行进度、跨轮持久目标不是同一状态 |
+| todo_read/write、goal_read/write | 分别管理执行进度与跨轮目标 | 方案通过文字提交，审批由宿主处理 |
 | memory、Obsidian、SkillHub、普通 MCP | 有相应能力时进入目录；按场景直接提供或搜索追加 | 保留各自权限和配置条件。SkillHub 实际模型名是 search_skillhub / install_skillhub_skill |
 | get_skill、tool_search、sub_agent | 保留；tool_search 扩展到本地低频工具，sub_agent 仍按配置与父权限提供 | Skill 加载、能力发现、任务委派是不同动作，不能合成一个万能入口 |
 
@@ -120,15 +120,11 @@ flowchart TD
 
 **本次确定删除的，是普通模型面中无关的常驻说明；不新增重复 schema，也不未经验证删除底层能力。** 若实现中发现某入口的能力已由另一条路径完整覆盖，可以在同一 PR 的删改表中补充彻底移除，但必须先提供影响证据。不会为了显得重构彻底而预先凑删除数量。
 
-### 3.3 plan、todo、goal 怎样避免同时干扰模型
+### 3.3 Todo、Goal 和方案审批的分工
 
-| 组 | 实际用途 | 直接提供的条件 | 本 PR 不做的推断 |
-| --- | --- | --- | --- |
-| plan | 对用户发布方案，可作为审批边界 | 已有计划或待审批计划（含恢复），宿主要求方案/审批，或已加载的方法明确需要 | 不能完成 todo 就算方案获批 |
-| todo | 跟踪执行步骤，支持原子推进 | 当前有进度状态，或任务场景/方法需要进度管理 | 不能完成清单就终止持久目标 |
-| goal | 跨轮目标、证据、完成/阻塞与自动续跑 | 存在需查询/管理的目标（含恢复、暂停、阻塞或已完成），或用户明确管理目标 | 不能用一段进度摘要替代 goal/change 的恢复 |
-
-没有相关状态也没有明确需求时，相关工具进入可发现集合。loop 因 require_plan_approval / force_plan 要求调用 plan_write 之前，该工具必须已直接提供，不能一边要求调用、一边隐藏。原三套状态在本 PR 不合并；Engine 只从原所有者读取提供条件。goal_read/write 当前确实是 Agent 默认注册的模型工具，不能在盘点时遗漏。
+- Todo 跟踪执行进度。V2 启用后直接提供 `todo_read` 和 `todo_write`。`create` 追加任务，`update` 按 ID 更新。整批写入后允许零项或一项进行中，由模型决定何时切换任务。
+- Goal 记录跨轮目标、证据、完成或阻塞状态，支持自动续跑。完成清单不代表目标已经达成。
+- 宿主要求审批时，模型先用文字提出方案，等待确认后再执行工具。Todo 无法替代审批。
 
 ## 4. 暴露与加载：采用两档模型呈现，不做层层找工具
 
@@ -315,7 +311,7 @@ Engine 每 outer run 创建，借用原会话工具表、MCP activation/exposure
 | create_scheduled_task 保持原样 | 原工具实现、Python 类、schema、Skill 文本与子 Agent 分类保持主分支版本；仍常驻提供 | 对照固定 C1 schema；检查原名执行、officev3_schedule_draft、调用 ID、保存边界与历史不重复执行；本 PR 不再引入工具改名的前端联调 |
 | 本地工具从常驻改为可发现 | `tools/mcp_tool_search.py` 目前只有 MCP；Agent 提示、setup、CLI/ACP 模式；mcp-config/browser-use/PPT 等 Skill 引用 | MCP 关闭时仍能找到本地工具；显式 Skill 路径可达；原宿主要求的交互/回执直接可见 |
 | 后台辅助工具动态提供 | `bash_tool.py` 的 owner、output、turn/runtime 生命周期；setup 会话绑定；恢复日志里的 bash_id | 已结束未读输出仍可读；跨 turn 仍可用；跨 owner 拒绝；进程不存在时不重启命令冒充恢复 |
-| plan/todo/goal 提供条件变化 | Agent 状态与按名持久化、loop 审批、CLI 目标续跑、Session Log 三类记录、PPT 方法 | 方案审批不被跳过，todo 原子推进保持，goal 恢复与自动续跑正确 |
+| todo/goal 提供条件变化 | Agent 状态与按名持久化、loop 审批、CLI 目标续跑、Session Log、PPT 方法 | 方案审批不被跳过，todo 原子推进保持，goal 恢复与自动续跑正确 |
 | 用户交互合并候选 | 两个 Tool、system prompt、PPT references、ACP 两种 payload；本 PR 不实施合并 | 若以后合并，必须验证真实宿主卡片、等待/恢复、倒计时与禁止自动审批，不能仅看参数能合并 |
 
 **实际宿主版本仍是未验证项。** 本轮检索的本地 officev3 checkout 没找到这些新 payload 消费实现，不能据此断言没有消费者或改名无影响。必须在实现 PR 合并前定位实际运行宿主/版本并完成协议探针。2026-09-09 根据用户要求撤回定时任务改名；该工具的名称与提供方式均保持原样，不再要求改名迁移验收。其他共享执行变化的协议与宿主验证仍须如实报告。

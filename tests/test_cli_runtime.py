@@ -110,7 +110,6 @@ def test_cli_public_path_reaches_plugin_composition_and_agent_loop_kernel(
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=False,
@@ -359,7 +358,6 @@ def test_cli_resumes_messages_from_session_log(tmp_path: Path, monkeypatch) -> N
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=False,
@@ -543,7 +541,6 @@ def test_cli_ctrl_d_exits_without_empty_error(
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=False,
@@ -690,7 +687,6 @@ def test_interactive_cli_delivers_explicit_skill_as_ordinary_reference(
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=True,
@@ -868,7 +864,6 @@ def test_cli_uses_saved_code_workspace_mode(tmp_path: Path, monkeypatch) -> None
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=False,
@@ -971,7 +966,6 @@ def test_cli_task_reads_pptx_on_demand_without_automatic_fulltext(tmp_path: Path
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=True,
@@ -1039,7 +1033,6 @@ def test_cli_task_returns_failure_for_done_error(
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=False,
@@ -1100,7 +1093,6 @@ def test_cli_json_reports_waiting_for_user_without_completion(
             enable_file_tools=False,
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_mcp=False,
             enable_skills=False,
@@ -1170,7 +1162,7 @@ def _exercise_cli_source_binding(
         ),
         tools=ToolsConfig(
             enable_file_tools=False, enable_bash=False, enable_todo=False,
-            enable_plan=False, enable_sub_agent=False, enable_mcp=False,
+            enable_sub_agent=False, enable_mcp=False,
             enable_skills=False, allow_full_access=True,
         ),
     )
@@ -1332,7 +1324,7 @@ def test_cli_task_json_reflects_the_agents_own_execution_result(
             memory_promotion_proposal_enabled=False,
         ),
         tools=ToolsConfig(
-            enable_file_tools=False, enable_bash=False, enable_todo=False, enable_plan=False,
+            enable_file_tools=False, enable_bash=False, enable_todo=False,
             enable_sub_agent=False, enable_mcp=False, enable_skills=False, allow_full_access=True,
         ),
     )
@@ -1597,7 +1589,7 @@ def test_cli_task_unattended_decision_waits_only_when_a_person_must_answer(
             memory_promotion_proposal_enabled=False,
         ),
         tools=ToolsConfig(
-            enable_file_tools=False, enable_bash=False, enable_todo=False, enable_plan=False,
+            enable_file_tools=False, enable_bash=False, enable_todo=False,
             enable_sub_agent=False, enable_mcp=False, enable_skills=False, allow_full_access=True,
         ),
     )
@@ -1641,7 +1633,7 @@ def test_cli_task_json_reports_the_run_error_not_the_reply(tmp_path: Path, monke
             memory_promotion_proposal_enabled=False,
         ),
         tools=ToolsConfig(
-            enable_file_tools=False, enable_bash=False, enable_todo=False, enable_plan=False,
+            enable_file_tools=False, enable_bash=False, enable_todo=False,
             enable_sub_agent=False, enable_mcp=False, enable_skills=False, allow_full_access=True,
         ),
     )

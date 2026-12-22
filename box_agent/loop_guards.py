@@ -56,13 +56,12 @@ TOOL_CALL_LIMITS: Final[dict[str, int]] = {
 
 # Setup/bookkeeping tools that must NOT count toward the final-summary
 # wrap-up threshold. That threshold targets process-log answers after many
-# *substantive* tool calls; loading skills, publishing the plan/todos, or
+# *substantive* tool calls; loading skills, updating todos, or
 # touching memory are runtime scaffolding, not the activity it targets.
 # Counting them can trip the wrap-up nudge before real work begins.
 FINAL_SUMMARY_EXCLUDED_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "get_skill",
-        "plan_write",
         "todo_write",
         "todo_read",
         "memory_read",

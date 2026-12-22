@@ -604,7 +604,7 @@ Bash tool result; never work around a rejection by manually editing the
 manifest. Do not reread those files when their current contents are already in
 context. For a routine
 deck of roughly 12 slides or fewer, do not call
-`plan_write` or `todo_write`; avoid micro-turns that only update coordination.
+`todo_write`. Avoid turns that only update coordination.
 
 | Operation | Command convention |
 | --- | --- |

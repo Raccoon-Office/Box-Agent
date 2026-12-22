@@ -1057,7 +1057,6 @@ def test_workspace_tools_register_search_files(tmp_path):
         tools=ToolsConfig(
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_skills=False,
             enable_mcp=False,
@@ -1093,7 +1092,7 @@ async def test_workspace_reader_uses_the_env_managed_source_for_instruction_rete
     config = Config(
         llm=LLMConfig(api_key="test"), agent=AgentConfig(),
         tools=ToolsConfig(enable_skills=True, skills_dir="legacy-skills", enable_bash=False,
-                          enable_todo=False, enable_plan=False, enable_sub_agent=False, enable_mcp=False),
+                          enable_todo=False, enable_sub_agent=False, enable_mcp=False),
     )
     tools = []
     add_workspace_tools(tools, config, tmp_path / "workspace", output=lambda *_: None)
@@ -1116,7 +1115,6 @@ def test_code_workspace_registers_ripgrep_tools_without_removing_search_files(
         tools=ToolsConfig(
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_skills=False,
             enable_mcp=False,
@@ -1151,7 +1149,6 @@ def test_general_workspace_does_not_register_ripgrep_tools(tmp_path, monkeypatch
         tools=ToolsConfig(
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_skills=False,
             enable_mcp=False,
@@ -1189,7 +1186,6 @@ def test_code_workspace_falls_back_when_ripgrep_is_unavailable(tmp_path, monkeyp
         tools=ToolsConfig(
             enable_bash=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_skills=False,
             enable_mcp=False,
@@ -1228,7 +1224,6 @@ def test_add_workspace_tools_applies_configured_bash_timeouts(tmp_path):
             bash_max_timeout_seconds=1800,
             enable_file_tools=False,
             enable_todo=False,
-            enable_plan=False,
             enable_sub_agent=False,
             enable_skills=False,
             enable_mcp=False,

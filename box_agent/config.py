@@ -386,7 +386,6 @@ class ToolsConfig(BaseModel):
     enable_file_tools: bool = True
     enable_bash: bool = True
     enable_todo: bool = True  # Task tracking for multi-step workflows
-    enable_plan: bool = True  # Structured user-visible planning snapshots
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
     # Offer receipts and MCP App follow-ups on trigger, device operations beyond
     # device_list on search, and image generation and delegation on demand in v2.

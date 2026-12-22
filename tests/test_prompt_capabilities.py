@@ -11,6 +11,22 @@ from box_agent.tools.request_user_input_tool import RequestUserInputTool
 from box_agent.tools.setup import build_image_generation_prompt
 
 
+@pytest.mark.parametrize("plan", [False, True])
+def test_todo_guidance_follows_tool_availability(plan):
+    tools = {"plan_write"} if plan else set()
+    without = resolve_capability_placeholders("{PLANNING_TOOLS}", tools)
+    assert "todo_write" not in without and "补建" not in without
+
+    prompt = resolve_capability_placeholders("{PLANNING_TOOLS}", tools | {"todo_write"})
+    assert "plan_write" not in prompt and "plan_read" not in prompt
+    assert prompt.count("主动使用 `todo_write` 跟踪进度") == 1
+    assert "3 个及以上独立步骤的任务、用户提出的多项任务或明确的清单要求" in prompt
+    assert "执行中发现任务复杂时及时补建" in prompt
+    assert "开始一项工作前标记进行中，完成后立即更新，不要在最后集中补记" in prompt
+    assert "最终回复前核对清单与实际进度是否一致" in prompt
+    assert "Todo 只记录进度" in prompt
+
+
 @pytest.mark.parametrize("tools", [frozenset(), frozenset({"read_file"}),
                                    frozenset({"search_files"}), frozenset({"glob", "grep"})])
 def test_search_guidance_names_only_available_file_tools(tools):

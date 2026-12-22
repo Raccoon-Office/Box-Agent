@@ -617,7 +617,7 @@ def test_scaffold_normalizes_business_semantics_to_dedicated_layouts(
 def test_skill_avoids_public_research_permission_and_micro_todo_loops() -> None:
     skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     outline = (SKILL_DIR / "references/outline.md").read_text(encoding="utf-8")
-    assert "do not call\n`plan_write` or `todo_write`" in skill
+    assert "do not call\n`todo_write`" in skill
     assert "Do not\n  ask again for permission to use public sources" in skill
     assert "Do not replace that workflow with" in outline
     assert "a PPT-specific four-query scan" in outline
