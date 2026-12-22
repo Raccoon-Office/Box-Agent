@@ -6,6 +6,15 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-23 — Local plugin activation on install
+
+- Lab !1523 uses the [native management command](../integration/acp-sdk-0.12.md)
+  to install and enable a selected extension in one operation. Older callers
+  still install disabled. A replacement binds the active grant to the preview
+  and retains plugin data. See `tests/test_plugin_management.py`.
+- Ship the Agent with the matching desktop adapter. Rolling back the host
+  first restores the previous install flow without a catalog migration.
+
 ## 2026-12-22 — Todo progress and written proposals
 
 - V2 exposes registered `todo_write` and `todo_read` directly. The write

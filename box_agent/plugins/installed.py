@@ -526,6 +526,8 @@ def _publish(home: Path, rows: dict, name: str, record: dict | None,
         if stage is not None:
             stage.rename(root)
             moved = True
+            if record["activation"] and record["source"] == "extension":
+                _prepare_enable(home, name, record)
         if (stage is not None and record["activation"]) or (stage is None and updated != rows):
             _save(home, updated)
             changed_index = True
@@ -574,9 +576,9 @@ def _change(home: Path, name: str, *, source: str, stage: Path | None = None,
         if not builtin:
             if name.casefold() in BUILTIN_IDS and (enabled or stage):
                 raise ValueError("NAME_CONFLICT")
-            if old and (remove or (stage and not upgrade)) and old["activation"]:
+            if old and (remove or (stage and not upgrade and not enabled)) and old["activation"]:
                 raise ValueError("DISABLE_FIRST")
-            if old and (upgrade or (not stage and not remove)) and old["activation"] != activation:
+            if old and not remove and old["activation"] != activation:
                 raise ValueError("OWNERSHIP_CHANGED")
         current = old if old and not old.get("removed") else None
         if remove:
@@ -648,14 +650,16 @@ def _extension(stage: Path, plan: dict, digest: str, servers: list[str] | None) 
 
 
 def install(home: Path, source: Path, digest: str, *, servers: list[str] | None = None,
-            replace_digest: str | None = None, expected_plan: dict | None = None) -> dict:
-    """Install the approved source as a disabled portable package."""
+            replace_digest: str | None = None, expected_plan: dict | None = None,
+            activate: bool = False, previous_activation: str | None = None) -> dict:
+    """Publish the selected package with a fresh grant only on explicit activation."""
     with _stage(home, source) as (stage, inspected, actual):
         if actual != digest:
             raise ValueError("OWNERSHIP_CHANGED")
         publication = _extension(stage, inspected, digest, servers)
         with _change(home, inspected["id"], source="extension", stage=stage, publication=publication,
-                     enabled=False, expected_digest=replace_digest, expected_plan=expected_plan) as row:
+                     enabled=activate, activation=previous_activation, expected_digest=replace_digest,
+                     expected_plan=expected_plan) as row:
             return row
 
 

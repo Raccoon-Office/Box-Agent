@@ -103,3 +103,67 @@ def test_bad_declaration_is_isolated_to_one_row(tmp_path):
     valid, broken = manage(home, {"action": "list"})["items"]
     assert valid == row
     assert broken["reason"] == "PACKAGE_CHANGED" and not broken["enabled"]
+
+
+def test_install_and_activate_binds_consent_and_replaces_only_the_previewed_grant(tmp_path):
+    home = tmp_path / "profile"
+    params = {**source(ECHO), "activate": True}
+    preview = manage(home, {"action": "preview", **params})
+    request = {"action": "install", **params, "choice": "install", "ticket": preview["ticket"]}
+    with pytest.raises(ValueError, match="UNAUTHORIZED"):
+        manage(home, request)
+    with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+        manage(home, {**request, "activate": False})
+    active = manage(home, {**request, "confirmed": True})
+    assert active["enabled"] and active["activation"]
+    data = home / "plugins/packages/standard-echo/data/keep.txt"
+    data.write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="DISABLE_FIRST"):
+        manage(home, {"action": "preview", **source(ECHO)})
+    preview = manage(home, {"action": "preview", **params})
+    assert preview["replacing"] == active
+    replace = {**request, "confirmed": True, "ticket": preview["ticket"]}
+    replaced = manage(home, replace)
+    assert replaced["activation"] and replaced["activation"] != active["activation"]
+    with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+        manage(home, replace)
+    assert manage(home, {"action": "list"})["items"] == [replaced]
+    assert data.read_text(encoding="utf-8") == "keep"
+
+
+def test_failed_activation_restores_active_package_and_registry(tmp_path, monkeypatch):
+    from box_agent.plugins import installed
+
+    home = tmp_path / "profile"
+    row = add(home)
+    active = manage(home, {"action": "setEnabled", **identity(row), "enabled": True,
+                           "searchPath": SEARCH, "confirmed": True})
+    copy = shutil.copytree(ECHO, tmp_path / "replacement")
+    (copy / "echo_server.py").write_text("pass\n", encoding="utf-8")
+    params = {**source(copy), "activate": True}
+    preview = manage(home, {"action": "preview", **params})
+
+    def reject(*args):
+        raise ValueError("PACKAGE_CHANGED")
+
+    monkeypatch.setattr(installed, "_prepare_enable", reject)
+    with pytest.raises(ValueError, match="PACKAGE_CHANGED"):
+        manage(home, {"action": "install", **params, "choice": "install",
+                      "ticket": preview["ticket"], "confirmed": True})
+    assert manage(home, {"action": "list"})["items"] == [active]
+    assert (home / "plugins/packages/standard-echo/root/echo_server.py").read_bytes() == (
+        ECHO / "echo_server.py"
+    ).read_bytes()
+
+
+def test_activate_requires_available_subset_for_missing_dependencies(tmp_path):
+    home = tmp_path / "profile"
+    params = {**source(ECHO), "activate": True, "searchPath": ""}
+    preview = manage(home, {"action": "preview", **params})
+    assert preview["report"]["missing"]
+    request = {"action": "install", **params, "confirmed": True, "ticket": preview["ticket"]}
+    with pytest.raises(ValueError, match="MISSING_DEPENDENCY"):
+        manage(home, {**request, "choice": "install"})
+    assert manage(home, {"action": "list"})["items"] == []
+    active = manage(home, {**request, "choice": "available"})
+    assert active["enabled"] and not active["servers"] and active["skills"]
