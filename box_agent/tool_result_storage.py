@@ -21,6 +21,9 @@ from .tools.output_capture import OUTPUT_REPLY_BYTES, bound_output_text
 DEFAULT_MAX_RESULT_SIZE_CHARS = 20_000
 DEFAULT_TOOL_RESULTS_BUDGET_CHARS = 50_000
 PREVIEW_SIZE_CHARS = 2_000
+# Leave room for both the start of a log and the final failure/exit status.
+# A large aggregate overage can otherwise leave only the very last character.
+MIN_FAILURE_PREVIEW_CHARS = 512
 CONTEXT_RESULT_LIMIT_RATIO = 0.25
 CONTEXT_AGGREGATE_BUDGET_RATIO = 0.50
 PERSISTED_OUTPUT_TAG = "<persisted-output>"
@@ -261,6 +264,34 @@ def is_persisted_output(content: str | list[dict[str, Any]]) -> bool:
     prefix = PERSISTED_OUTPUT_TAG + "\nOutput too large ("
     return (content.startswith((prefix, "Error: " + prefix))
             and "\n" + PERSISTED_OUTPUT_CLOSING_TAG in content)
+
+
+def _bounded_diagnostic(content: str, limit: int = PREVIEW_SIZE_CHARS) -> str:
+    # Keep a short final diagnostic intact, even if it follows a long log.
+    output, separator, error = content.rpartition("\n\nError: ")
+    diagnostic = separator + error if separator and len(error) <= 1_000 else ""
+    preview, _ = generate_preview(
+        output if diagnostic else content, max(MIN_FAILURE_PREVIEW_CHARS, limit - len(diagnostic)),
+    )
+    return preview + diagnostic
+
+
+def _unsaved_preview(content: str) -> str:
+    preview = _bounded_diagnostic(content)
+    return f"Full output unavailable (storage failed). Only a preview follows.\n{preview}"
+
+
+def _shorten_receipt(content: str, reduction: int) -> tuple[str, str] | None:
+    """Shrink only the preview we emitted. Never save a receipt as a new log."""
+    header, _, body = content.partition("\n\n")
+    _, _, path = header.partition("Full output saved to: ")
+    label, _, body = body.partition("\n")
+    footer = "\n" + PERSISTED_OUTPUT_CLOSING_TAG
+    if not path or not body.endswith(footer):
+        return None
+    preview = body.removesuffix(footer)
+    shortened = _bounded_diagnostic(preview, min(PREVIEW_SIZE_CHARS, len(preview) - reduction))
+    return f"{header}\n\n{label}\n{shortened}{footer}", path
 
 
 def _content_is_empty(content: str | list[dict[str, Any]]) -> bool:
@@ -520,7 +551,6 @@ class ToolResultStorage:
         session_id: str = "",
         persistence_content: str | list[dict[str, Any]] | None = None,
         content_already_processed: bool = False,
-        is_failure: bool = False,
     ) -> Message:
         """Apply empty-result and immediate per-tool persistence policy.
 
@@ -544,6 +574,7 @@ class ToolResultStorage:
                 update={"content": f"({display_name} completed with no output)"}
             )
 
+        require_budget = message.tool_result_budget_exempt is False
         if persistence_content is not None:
             persisted = self._persist_content(
                 persistence_content,
@@ -552,11 +583,15 @@ class ToolResultStorage:
                 model_content=model_content,
             )
             if persisted is None:
+                if require_budget and isinstance(model_content, str):
+                    return message.model_copy(update={
+                        "content": _unsaved_preview(model_content), "tool_result_budget_exempt": True,
+                    })
                 return message.model_copy(update={"tool_result_budget_exempt": True})
             replacement = build_persisted_output(
                 persisted, preview_label="Tool-bounded output" if _content_text(model_content) is not None else None,
             )
-            return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": True})
+            return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": not require_budget})
 
         if content_already_processed:
             return message.model_copy(update={"tool_result_budget_exempt": True})
@@ -564,7 +599,7 @@ class ToolResultStorage:
         declared_limit = getattr(tool, "max_result_size_chars", None)
         if isinstance(declared_limit, (int, float)) and math.isinf(declared_limit):
             # An unbounded output page does not imply an unbounded diagnostic.
-            if not is_failure:
+            if not require_budget:
                 return message
             declared_limit = None
         threshold = self.default_result_limit
@@ -580,16 +615,14 @@ class ToolResultStorage:
             pinned_field=getattr(tool, "preview_pinned_field", None),
         )
         if persisted is None:
-            if is_failure and isinstance(model_content, str) and len(model_content) > PREVIEW_SIZE_CHARS:
+            if require_budget and isinstance(model_content, str) and len(model_content) > PREVIEW_SIZE_CHARS:
                 # Returning a huge error here can prevent the next model call.
-                preview, _ = generate_preview(model_content)
                 return message.model_copy(update={
-                    "content": f"Full output unavailable (storage failed). Only a preview follows.\n{preview}",
-                    "tool_result_budget_exempt": True,
+                    "content": _unsaved_preview(model_content), "tool_result_budget_exempt": True,
                 })
             return message
         replacement = build_persisted_output(persisted)
-        return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": True})
+        return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": not require_budget})
 
     def enforce_fresh_budget(
         self,
@@ -611,8 +644,9 @@ class ToolResultStorage:
             if (message.role != "tool" or not message.tool_call_id
                     or message.tool_result_budget_exempt or message._tool_result_submitted):
                 continue
-            # Older logs also carry self-describing receipts.
-            if is_persisted_output(message.content):
+            # Legacy receipts stay frozen. New failure previews still occupy
+            # the unsent batch, even after their full log has been saved.
+            if message.tool_result_budget_exempt is None and is_persisted_output(message.content):
                 continue
             size = _content_size(message.content)
             if size > 0:
@@ -626,50 +660,21 @@ class ToolResultStorage:
                 break
             required_reduction = remaining_chars - self.aggregate_budget
             target_replacement_size = max(1, size - required_reduction)
-            pinned_field = getattr(tools.get(message.name or ""), "preview_pinned_field", None)
-            persisted = self._persist_content(
-                message.content, message.tool_call_id or "tool-result", session_id=session_id,
-                pinned_field=pinned_field,
+            proposal = self._budget_replacement(
+                message, target_replacement_size, session_id=session_id,
+                pinned_field=getattr(tools.get(message.name or ""), "preview_pinned_field", None),
             )
-            if persisted is None:
+            if proposal is None:
                 continue
-            recovery = ""
-            if message.name == "read_file":
-                recovery = (
-                    "\nRe-read the original path from the matching read_file call with "
-                    "a smaller offset/limit to recover exact content."
-                )
-            elif message.name == "read_email":
-                recovery = (
-                    "\nThis email page is incomplete in this preview. Do not advance next_offset "
-                    "until the full page is recovered. Re-read the original email at the same "
-                    "offset with a smaller limit and expected_sha256 from the matching call/result, "
-                    "or read the complete persisted output."
-                )
-            replacement = build_persisted_output(persisted) + recovery
-            if len(replacement) > target_replacement_size:
-                preview_limit = max(
-                    1, len(persisted.preview) - (len(replacement) - target_replacement_size),
-                )
-                serialized = _content_text(message.content)
-                assert serialized is not None  # Persisted above.
-                # The pinned text counts toward this budget, not on top of it.
-                preview, has_more = generate_pinned_preview(
-                    serialized[0], preview_limit, field=pinned_field, total_limit=preview_limit,
-                )
-                replacement = build_persisted_output(
-                    replace(persisted, preview=preview, has_more=has_more),
-                    preview_label=f"Preview (head + tail, up to {_format_size(preview_limit)})",
-                ) + recovery
+            replacement, path = proposal
             replacement_size = len(replacement)
             if replacement_size >= size:
                 continue
             messages[index] = message.model_copy(update={"content": replacement, "tool_result_budget_exempt": True})
             remaining_chars += replacement_size - size
-            edits[index] = {
-                "reason": "tool_result_budget", "persistedPath": str(persisted.path),
-                "originalChars": size,
-            }
+            edits[index] = {"reason": "tool_result_budget", "originalChars": size}
+            if path is not None:
+                edits[index]["persistedPath"] = path
 
         return ToolResultBudgetOutcome(
             fresh_count=len(candidates),
@@ -678,6 +683,50 @@ class ToolResultStorage:
             remaining_chars=remaining_chars,
             edits=edits,
         )
+
+    def _budget_replacement(
+        self, message: Message, target_replacement_size: int, *, session_id: str, pinned_field: str | None,
+    ) -> tuple[str, str | None] | None:
+        if isinstance(message.content, str) and is_persisted_output(message.content):
+            return _shorten_receipt(message.content, len(message.content) - target_replacement_size)
+        persisted = self._persist_content(
+            message.content, message.tool_call_id or "tool-result", session_id=session_id,
+            pinned_field=pinned_field,
+        )
+        if persisted is None:
+            if message.tool_result_budget_exempt is False and isinstance(message.content, str):
+                return _unsaved_preview(message.content), None
+            return None
+        recovery = ""
+        if message.name == "read_file":
+            recovery = (
+                "\nRe-read the original path from the matching read_file call with "
+                "a smaller offset/limit to recover exact content."
+            )
+        elif message.name == "read_email":
+            recovery = (
+                "\nThis email page is incomplete in this preview. Do not advance next_offset "
+                "until the full page is recovered. Re-read the original email at the same "
+                "offset with a smaller limit and expected_sha256 from the matching call/result, "
+                "or read the complete persisted output."
+            )
+        replacement = build_persisted_output(persisted) + recovery
+        if len(replacement) > target_replacement_size:
+            preview_limit = max(
+                MIN_FAILURE_PREVIEW_CHARS if message.tool_result_budget_exempt is False else 1,
+                len(persisted.preview) - (len(replacement) - target_replacement_size),
+            )
+            serialized = _content_text(message.content)
+            assert serialized is not None  # Persisted above.
+            # The pinned text counts toward this budget, not on top of it.
+            preview, has_more = generate_pinned_preview(
+                serialized[0], preview_limit, field=pinned_field, total_limit=preview_limit,
+            )
+            replacement = build_persisted_output(
+                replace(persisted, preview=preview, has_more=has_more),
+                preview_label=f"Preview (head + tail, up to {_format_size(preview_limit)})",
+            ) + recovery
+        return replacement, str(persisted.path)
 
     def _persist_content(
         self,

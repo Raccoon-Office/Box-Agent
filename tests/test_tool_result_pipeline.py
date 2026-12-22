@@ -353,6 +353,81 @@ async def test_failed_bash_delivers_both_streams_and_one_exit_status_to_the_next
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell command")
+@pytest.mark.parametrize("chunks", [1_900, 5_000], ids=["initially-inline", "already-saved"])
+async def test_batch_of_failed_bash_previews_fits_next_request_and_reuses_full_logs(tmp_path, chunks):
+    from box_agent.tools.bash_tool import BashTool
+
+    class BatchLLM(_OneToolCallLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if self._calls:
+                async for event in super().generate_stream(messages, tools, **kwargs):
+                    yield event
+                return
+            self._calls += 1
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                ToolCall(id=f"check-{i}", type="function", function=FunctionCall(
+                    name=self._tool_name, arguments={"command": f"cat report-{i}; printf 'bad-{i}' >&2; exit 7"},
+                )) for i in range(8)
+            ])
+
+    reports = [f"FIRST-{i}\n" + "构建日志" * chunks + f"\nLAST-{i}" for i in range(8)]
+    for i, report in enumerate(reports):
+        (tmp_path / f"report-{i}").write_text(report, encoding="utf-8")
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
+    llm = BatchLLM(tool.name)
+    storage = ToolResultStorage(tmp_path)
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Check the reports")],
+        tool_result_storage=storage, max_steps=2, artifact_detection_enabled=False,
+        token_limit=64_000, workspace_dir=str(tmp_path),
+    )]
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert len(results) == 8 and all(not result.success for result in results)
+    assert events[-1].stop_reason == "end_turn"
+    assert len(llm.tool_replies) == 8
+    assert sum(map(len, llm.tool_replies)) <= storage.aggregate_budget
+    paths = set()
+    for i, reply in enumerate(llm.tool_replies):
+        assert f"FIRST-{i}" in reply and f"LAST-{i}" in reply
+        assert reply.count(f"bad-{i}") == reply.count("exit code 7") == 1
+        if "Full output saved to: " not in reply:
+            assert reports[i] in reply
+            continue
+        assert reply.count("Full output saved to: ") == 1
+        path = Path(reply.split("Full output saved to: ", 1)[1].splitlines()[0])
+        paths.add(path)
+        status = "[exit_code]:\n7" if chunks == 5_000 else "\nError: Command failed with exit code 7"
+        assert path.read_text(encoding="utf-8") == f"{reports[i]}\n[stderr]:\nbad-{i}\n{status}"
+    assert paths == set(tmp_path.rglob("*.txt"))
+    if chunks == 5_000:
+        assert len(paths) == 8
+    else:
+        assert 0 < len(paths) < 8
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_result_store_with_original_signature_still_limits_output(tmp_path, success):
+    class CustomStore(ToolResultStorage):
+        def process_message(self, message, *, tool, session_id="", persistence_content=None,
+                            content_already_processed=False):
+            return super().process_message(
+                message, tool=tool, session_id=session_id, persistence_content=persistence_content,
+                content_already_processed=content_already_processed,
+            )
+
+    result = ToolResult(success=success, content="x" * 30_000, error=None if success else "bad row")
+    messages = []
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="check", tool_name="validate", arguments={},
+        result=result, visible_content=result.content, visible_error=result.error, result_storage=CustomStore(tmp_path),
+    ))
+    reply = messages[0].content
+    assert "Full output saved to:" in reply and "TypeError" not in reply and len(reply) < 4_000
+    assert ("bad row" in reply) is (not success)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("link", ['<a href="/">Home</a>', '<base href="/">'])
 async def test_html_write_with_root_link_returns_success_and_artifact(tmp_path, link):
     from box_agent.tools.file_tools import WriteTool

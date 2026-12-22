@@ -253,6 +253,8 @@ def process_tool_result(
         tool_call_id=pipeline_input.tool_call_id,
         name=pipeline_input.tool_name,
         user_browser_tab=result._user_browser_tab,
+        # A failed call may carry an entire diagnostic, even for paginated tools.
+        tool_result_budget_exempt=None if result.success else False,
     )
     original_model_content = model_content
     try:
@@ -260,7 +262,6 @@ def process_tool_result(
             tool_message,
             tool=pipeline_input.tool,
             session_id=pipeline_input.session_id,
-            is_failure=not result.success,
             persistence_content=None if hook_text_modified else result.persistence_content,
             content_already_processed=(
                 is_persisted_output(model_content)

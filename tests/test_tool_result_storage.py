@@ -200,7 +200,8 @@ def test_unlimited_read_pages_still_bound_failure_diagnostics(tmp_path: Path) ->
     read = ReadTool(workspace_dir=str(tmp_path))
     diagnostic = _message("Error: first\n" + "x" * 30_000 + "\nlast", name="read_file")
 
-    result = storage.process_message(diagnostic, tool=read, session_id="s", is_failure=True)
+    diagnostic.tool_result_budget_exempt = False
+    result = storage.process_message(diagnostic, tool=read, session_id="s")
 
     assert is_persisted_output(result.content)
     assert "Error: first" in result.content and "last" in result.content
@@ -336,6 +337,47 @@ def test_receipt_from_an_older_log_is_not_persisted_again(tmp_path: Path) -> Non
     )
     assert outcome.persisted_count == 0
     assert reopened[0].content == receipt
+
+
+def test_reopened_failure_receipt_shrinks_without_rewriting_the_file_or_submitted_history(tmp_path):
+    storage = ToolResultStorage(tmp_path, aggregate_budget=3_000)
+    message = _message("HEAD\n" + "x" * 7_000 + "\nTAIL\n\nError: exit code 7")
+    message.tool_result_budget_exempt = False
+    original = storage.process_message(message, tool=_Tool(), session_id="s", persistence_content="full log")
+    path = tmp_path / "s" / "tool-results" / "call-1.txt"
+    assert str(path) in original.content
+    submitted = Message.model_validate_json(original.model_dump_json())
+    submitted._tool_result_submitted = True
+    messages = [submitted, Message.model_validate_json(original.model_dump_json())]
+
+    outcome = ToolResultStorage(tmp_path, aggregate_budget=3_000).enforce_fresh_budget(messages, tools={})
+
+    assert outcome.fresh_count == 1 and outcome.remaining_chars == len(messages[1].content) <= 3_000
+    assert messages[0].content == original.content
+    assert "HEAD" in messages[1].content and "TAIL" in messages[1].content and "exit code 7" in messages[1].content
+    assert outcome.edits[1]["persistedPath"] == str(path)
+    assert str(path) in messages[1].content and path.read_text() == "full log"
+    assert list(tmp_path.rglob("*.txt")) == [path]
+
+
+@pytest.mark.parametrize("already_bounded", [True, False])
+def test_failed_batch_without_storage_keeps_diagnostics_and_never_claims_a_path(tmp_path, already_bounded):
+    root = tmp_path / "not-a-directory"
+    root.write_text("blocked")
+    storage = ToolResultStorage(root, aggregate_budget=5_000)
+    messages = []
+    for i in range(2):
+        message = _message(f"HEAD-{i}\n" + "x" * 6_000 + f"\nTAIL-{i}\n\nError: exit code 7", str(i))
+        message.tool_result_budget_exempt = False
+        messages.append(storage.process_message(
+            message, tool=_Tool(), persistence_content="full" if already_bounded else None,
+        ))
+    outcome = storage.enforce_fresh_budget(messages, tools={})
+    assert all("persistedPath" not in edit for edit in outcome.edits.values())
+    assert sum(len(m.content) for m in messages) <= storage.aggregate_budget
+    for i, message in enumerate(messages):
+        assert "Full output unavailable" in message.content and "Full output saved to:" not in message.content
+        assert f"HEAD-{i}" in message.content and f"TAIL-{i}" in message.content and "exit code 7" in message.content
 
 
 def test_literal_storage_tag_in_raw_output_does_not_exempt_it_from_the_budget(tmp_path):

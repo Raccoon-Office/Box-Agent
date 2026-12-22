@@ -290,7 +290,6 @@ class ToolResultStorePort(Protocol):
         session_id: str = "",
         persistence_content: str | list[dict[str, Any]] | None = None,
         content_already_processed: bool = False,
-        is_failure: bool = False,
     ) -> Message: ...
 
     def enforce_fresh_budget(
