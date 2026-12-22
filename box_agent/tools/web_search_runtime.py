@@ -548,7 +548,7 @@ _WEB_SEARCH_RESULT_KEYS: Final[tuple[str, ...]] = (
 )
 
 _SITE_QUERY_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:^|\s)site:([a-z0-9.-]+)",
+    r"(?:^|\s)site:([a-z0-9.-]+)(/\S*)?",
     re.IGNORECASE,
 )
 
@@ -620,13 +620,15 @@ def _web_search_query_terms(query: str) -> set[str]:
         for term in _SEARCH_QUERY_TERM_RE.findall(without_site_path)
         if term.casefold() not in _SEARCH_QUERY_STOPWORDS
     }
+    # Keep 2.5 distinct from 5.2 without changing result ranking or excerpt selection.
+    terms.update(re.findall(r"\d+(?:\.\d+)+", without_site_path))
     if site_term:
         terms.add(site_term)
     return terms
 
 
 def _web_search_queries_are_near_duplicates(first: str, second: str) -> bool:
-    """Detect only high-overlap rewrites while preserving distinct research gaps."""
+    """Skip rewrites only when the search terms still describe the same request."""
     if not first or not second:
         return False
     if first == second:
@@ -641,10 +643,18 @@ def _web_search_queries_are_near_duplicates(first: str, second: str) -> bool:
     second_terms = _web_search_query_terms(second)
     if min(len(first_terms), len(second_terms)) < 3:
         return False
-    overlap = len(first_terms & second_terms)
-    containment = overlap / min(len(first_terms), len(second_terms))
-    coverage = overlap / max(len(first_terms), len(second_terms))
-    return containment >= 0.9 and coverage >= 0.65
+    first_path = (first_site.group(2) or "").rstrip("/") if first_site else ""
+    second_path = (second_site.group(2) or "").rstrip("/") if second_site else ""
+    if first_path == second_path:
+        # A single different term can be the model, edition, or leaderboard.
+        # Shared boilerplate must never outweigh it.
+        return first_terms == second_terms
+    if first_path and second_path:
+        return False
+    # A site-scoped rewrite may move words from the path into the query
+    # (e.g. site:example.org/first-team -> site:example.org first team).
+    scoped, broader = (first_terms, second_terms) if first_path else (second_terms, first_terms)
+    return scoped < broader and (broader - scoped) <= _web_search_query_terms(first_path or second_path)
 
 
 def _requested_site_domain(arguments: dict[str, Any]) -> str:
