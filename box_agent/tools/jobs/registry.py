@@ -37,6 +37,7 @@ _DEFAULT_WAIT_TIMEOUT_MS = 30_000
 _DEFAULT_MAX_CONCURRENT_JOBS = 8
 _DEFAULT_MAX_RETAINED_COMPLETED = 64
 _CANCEL_GRACE_SECONDS = 5.0
+_TEARDOWN_CAUSES = {"turn_cancel", "session_end", "shutdown"}
 _MAX_LABEL_CHARS = 120
 
 
@@ -216,6 +217,7 @@ class BackgroundJob:
     _is_alive_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _cancel_cause: JobCause | None = field(default=None, repr=False)
+    _discard_on_cancel: bool = field(default=False, repr=False)
     _run_token: object | None = field(default=None, repr=False)
 
     @property
@@ -346,23 +348,17 @@ class BackgroundJobRegistry:
         self.change_event = asyncio.Event()
 
     @classmethod
-    def for_run(
-        cls, registry: BackgroundJobRegistry | None, tools: Mapping[str, Tool], *, nested: bool,
-    ) -> BackgroundJobRegistry | None:
-        """Use the session registry when available, isolating nested runs."""
-        if registry is None:
-            # Standalone SDK callers can supply a partial toolset.
-            for tool in tools.values():
-                candidate = getattr(tool, "job_registry", None)
-                if candidate is not None:
-                    registry = candidate
-                    if candidate is not _DEFAULT_REGISTRY:
-                        break
-                elif getattr(tool, "background_capable", False) or getattr(tool, "supports_parallel_handoff", False):
-                    registry = _DEFAULT_REGISTRY
-            if registry is None:
-                return None
-        return cls() if nested or registry is _DEFAULT_REGISTRY or registry.is_bound else registry
+    def for_run(cls, tools: Mapping[str, Tool], *, nested: bool) -> BackgroundJobRegistry | None:
+        """Reuse the toolset's registry, isolating nested runs and standalone tools."""
+        needs_registry = False
+        for tool in tools.values():
+            registry = getattr(tool, "job_registry", None)
+            if registry is not None and registry is not _DEFAULT_REGISTRY:
+                return cls() if nested or registry.is_bound else registry
+            if (registry is not None or getattr(tool, "background_capable", False)
+                    or getattr(tool, "supports_parallel_handoff", False)):
+                needs_registry = True
+        return cls() if needs_registry else None
 
     @property
     def is_bound(self) -> bool:
@@ -671,7 +667,7 @@ class BackgroundJobRegistry:
             job.exit_code = exit_code
         if final_result is not None:
             job.final_result = final_result
-            if not job.externally_managed:
+            if not job.externally_managed and cause not in _TEARDOWN_CAUSES:
                 size = utf8_size(_result_text(final_result))
                 if size > self.inline_output_bytes:
                     job._unread_result_bytes = size
@@ -683,6 +679,8 @@ class BackgroundJobRegistry:
 
         self._record_session_event("job/settled", job.settlement())
         self._maybe_enqueue_notice(job)
+        if status == "cancelled" and job._discard_on_cancel:
+            job._unread_result_bytes = 0
         job._finished.set()
         job._output_ready.set()
         self.change_event.set()
@@ -711,7 +709,7 @@ class BackgroundJobRegistry:
             return
         if job.lifetime == JOB_LIFETIME_TURN and job._run_token is not binding.run_token:
             return
-        if job.awaited or job.cause in {"model_kill", "turn_cancel", "session_end", "shutdown"}:
+        if job.awaited or job.cause == "model_kill" or job.cause in _TEARDOWN_CAUSES:
             return
 
         notice_text = self._render_completion_notice(job)
@@ -878,6 +876,10 @@ class BackgroundJobRegistry:
             raise KeyError(job_id)
 
         self._withdraw_pending_notice(job)
+        if not preserve_output:
+            # The producer may acknowledge cancellation after kill() stops waiting.
+            job._discard_on_cancel = True
+            job._unread_result_bytes = 0
         was_active = job.is_active
         needs_cancel = job.is_live
         first_stop = job.status == "running"

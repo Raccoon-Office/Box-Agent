@@ -144,7 +144,6 @@ def _run_services(context: PluginFactoryContext) -> KernelServices:
         tool_catalog=agent.tools,
         tool_exposure=agent.mcp_tool_exposure,
         tool_result_store=agent.tool_result_storage,
-        job_registry=getattr(agent.tools.get("job_list"), "job_registry", None),
     )
 
 
