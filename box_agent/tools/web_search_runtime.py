@@ -305,6 +305,7 @@ def _bind_web_search_citations(visible_content: str, model_content: str) -> tupl
 _WEB_SEARCH_PAGE_BODY_KEYS: Final[tuple[str, ...]] = ("Content", "content")
 _WEB_SEARCH_SUMMARY_KEYS: Final = ("Summary", "summary")
 _WEB_SEARCH_SNIPPET_KEYS: Final = ("Snippet", "snippet")
+_WEB_SEARCH_FALLBACK_KEYS: Final = (*_WEB_SEARCH_PAGE_BODY_KEYS, "passage", "description", "Description")
 _WEB_SEARCH_PASSAGE_KEYS: Final = _WEB_SEARCH_SUMMARY_KEYS + _WEB_SEARCH_SNIPPET_KEYS
 _WEB_SEARCH_MODEL_PAGE_BODY_CHARS: Final[int] = 300
 
@@ -395,6 +396,29 @@ def _search_excerpt_path(payload: Any) -> Path | None:
     return None
 
 
+def _repeats_summary(sentence: str, summary: str) -> bool:
+    # The provider can end a snippet with a period where the original claim
+    # continues with a qualification. Compare before the summary is shortened.
+    claim = _normalize_search_title(sentence).rstrip(_CLOSING_QUOTES + ".!?。！？…")
+    return bool(claim) and claim in summary
+
+
+def _omit_summary_repeats(value: Any, summary: str, *, empty: str = _DUPLICATE_SNIPPET) -> Any:
+    """Remove only overlapping text from the model copy, retaining image metadata."""
+    if isinstance(value, list):
+        return [_omit_summary_repeats(part, summary, empty="") for part in value]
+    if isinstance(value, dict):
+        return {k: _omit_summary_repeats(v, summary, empty="") if k in ("Text", "text") else v
+                for k, v in value.items()}
+    if not isinstance(value, str) or value.startswith(("https://", "http://")):
+        return value
+    parts = [part for part in _split_evidence(value) if part]
+    kept = [part for part in parts if not _repeats_summary(part, summary)]
+    if len(kept) == len(parts):
+        return value
+    return "\n\n".join(kept) or empty
+
+
 def _compact_web_search_model_content(
     model_content: str,
     save_full: Callable[[str], Path | None] | None = None,
@@ -437,6 +461,16 @@ def _compact_web_search_model_content(
                 updated[key] = prefix + f"…[+{len(value) - limit} chars omitted]"
                 trimmed = True
         if passage_chars and save_full:
+            # A later preview cannot compare against a sentence already lost
+            # here. Protect both snippets and page text used as a fallback.
+            summary = _normalize_search_title(" ".join(
+                value for key in _WEB_SEARCH_SUMMARY_KEYS
+                if isinstance((value := item.get(key)), str) and len(value) > passage_chars
+            ))
+            if summary:
+                for key in (*_WEB_SEARCH_SNIPPET_KEYS, *_WEB_SEARCH_FALLBACK_KEYS):
+                    if key in updated:
+                        updated[key] = _omit_summary_repeats(updated[key], summary)
             for key in _WEB_SEARCH_PASSAGE_KEYS:
                 passage = updated.get(key)
                 if (isinstance(passage, str) and passage_chars < _WEB_SEARCH_MODEL_PAGE_BODY_CHARS

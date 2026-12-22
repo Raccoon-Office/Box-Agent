@@ -293,3 +293,58 @@ def test_pending_search_draft_reuses_original_on_reopen(tmp_path, original_avail
         else:
             assert not outcome.edits and restored[1].content == draft
             assert not path.exists()
+
+
+@pytest.mark.parametrize("limit", [220, 420])
+def test_dropped_summary_does_not_expose_denied_snippet_after_replay(tmp_path, monkeypatch, limit):
+    import json
+    from contextlib import closing
+    from pathlib import Path
+
+    from box_agent.kernel.tool_messages import ToolMessageCommitter
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+
+    monkeypatch.setattr("box_agent.tools.engine.results.batch_checks_enabled", lambda: limit == 220)
+    storage = ToolResultStorage(tmp_path)
+    calls = [ToolCall(id=f"s{i}", type="function", function=FunctionCall(
+        name="web_search", arguments={"query": "Orion sales"},
+    )) for i in range(8)]
+    messages = [Message(role="assistant", content="", tool_calls=calls)]
+    claim = "Orion sold 1,100 units."
+    summary = ("The audit found no evidence that Orion sold 1,100 units in "
+               + "the region of " * 40 + "Europe. " + "Further notes. " * 200)
+    for call in calls:
+        text = json.dumps({"results": [
+            {"url": f"https://example.org/{call.id}/{i}", "Summary": summary, "Extra": "x" * 650,
+             "Snippet": claim if i % 2 else [{"Text": claim}, {"Text": "Separate fact: 23 stores."}]}
+            for i in range(10)
+        ]})
+        process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=call.id, tool_name="web_search", arguments=call.function.arguments,
+            result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+            result_storage=storage, session_id="search", step=14,
+        ))
+    with closing(SessionLog.create(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        result = ToolMessageCommitter(messages, log, turn=1).apply_fresh_budget(
+            storage, tools={}, session_id="search", step=15,
+        )
+        assert result.original_chars > 50_000 >= result.remaining_chars
+        assert result.edits
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        restored = log.replay().messages
+        assert restored == messages
+        assert len(restored) == 9
+        for message in restored[1:]:
+            assert "1,100" not in message.content
+            assert "23 stores" in message.content
+            payload = json.loads(message.content)
+            if "full_result_path" in payload:
+                assert len(payload["refs"]) == 10
+                assert "[same as summary]" not in message.content
+                saved = json.loads(Path(payload["full_result_path"]).read_text())
+                assert saved["results"][0]["Summary"] == summary
+                assert saved["results"][1]["Snippet"] == claim
+            else:
+                assert len(payload["results"]) == 10 and "ExcerptNotice" in payload

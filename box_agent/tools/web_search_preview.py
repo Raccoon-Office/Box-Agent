@@ -14,13 +14,14 @@ from .output_capture import RAW_OUTPUT_NOTICE
 from .web_search_runtime import (
     _CLOSING_QUOTES,
     _DUPLICATE_SNIPPET,
-    _WEB_SEARCH_PAGE_BODY_KEYS,
+    _WEB_SEARCH_FALLBACK_KEYS,
     _WEB_SEARCH_SNIPPET_KEYS,
     _WEB_SEARCH_SUMMARY_KEYS,
     _candidate_search_items,
     _evidence_score,
     _normalize_search_title,
     _normalize_web_search_refs,
+    _repeats_summary,
     _search_excerpt_path,
     _search_item_snippet,
     _split_evidence,
@@ -28,7 +29,6 @@ from .web_search_runtime import (
 )
 
 _INVALID_URL_CHAR = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
-_FALLBACK_KEYS = (*_WEB_SEARCH_PAGE_BODY_KEYS, "passage", "description", "Description")
 _INCOMPLETE_ENDINGS = ("…", "...", ",", "，", "、", ":", "：", ";", "；", "—", "-")
 
 
@@ -94,7 +94,7 @@ def _source(item: dict[str, Any]) -> dict[str, Any] | None:
     ref.pop("passage", None)
     summary = _evidence_sentences(item, links, _WEB_SEARCH_SUMMARY_KEYS)
     snippet = _evidence_sentences(item, links, _WEB_SEARCH_SNIPPET_KEYS)
-    ref["sentences"] = summary or snippet or _evidence_sentences(item, links, _FALLBACK_KEYS)
+    ref["sentences"] = summary or snippet or _evidence_sentences(item, links, _WEB_SEARCH_FALLBACK_KEYS)
     ref["supplement"] = snippet if summary else []
     return ref
 
@@ -137,7 +137,7 @@ def _sentence_choices(ref: dict[str, Any], terms: tuple[str, ...]) -> Iterator[s
                 continue
             hits, _, _ = _evidence_score(sentence, terms)
             new_figures = set(re.findall(r"\d+", sentence)) - figures
-            if (hits > best or new_figures) and _normalize_search_title(sentence) not in summary:
+            if (hits > best or new_figures) and not _repeats_summary(sentence, summary):
                 extra.append(sentence)
                 if new_figures and not figures:
                     preferred.add(sentence)
@@ -235,11 +235,20 @@ class SearchPreview:
         while active and remaining > 0:
             next_round = []
             for i in active:
-                overhead = 2 if selected[i] else len(',"passage":""')
                 for sentence in choices[i]:
+                    if len(sentence) > remaining:
+                        continue
+                    separator = ""
+                    if selected[i]:
+                        # Keep an explicit paragraph boundary when a single
+                        # newline would merge two facts on a second budget pass.
+                        previous = selected[i][-1].lstrip("\n")
+                        joined = previous + "\n" + sentence
+                        separator = "\n" if next(_split_evidence(joined), None) == previous else "\n\n"
+                    overhead = len(separator) * 2 if separator else len(',"passage":""')
                     cost = overhead + len(_encode(sentence)) - 2
                     if cost <= remaining:
-                        selected[i].append(sentence)
+                        selected[i].append(separator + sentence)
                         remaining -= cost
                         next_round.append(i)
                         break
@@ -247,7 +256,7 @@ class SearchPreview:
 
         for row, sentences in zip(preview["refs"], selected, strict=True):
             if sentences:
-                row["passage"] = "\n".join(sentences)
+                row["passage"] = "".join(sentences)
         return _encode(preview)
 
 

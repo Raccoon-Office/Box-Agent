@@ -336,7 +336,10 @@ a `Summary` when it matches more distinct query terms than any sentence in
 the summary or adds a new sequence of digits. An excerpt can end naturally
 without terminal punctuation. Skip supplements with visible cuts such as
 ellipses or trailing commas. Also skip fragments already contained in the
-summary after normalizing case and whitespace. If neither field supplies
+summary after normalizing case and whitespace. Long runs compare against the
+original summary before excerpting it so a claim cannot outlive a dropped
+qualifier. Keep independent passages separate across budget passes.
+If neither field supplies
 evidence, fall back to `Content`, `passage` or `description`.
 
 The preview ranks sentences by the number of distinct query terms matched.

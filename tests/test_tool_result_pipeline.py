@@ -2267,3 +2267,17 @@ def test_quoted_claim_keeps_its_denial_in_search_excerpts(quoted, continuation):
     limit = preview.minimum_chars(path) + len(',"passage":') + len(json.dumps(quoted, ensure_ascii=False))
     assert quoted not in json.loads(preview.render(path, limit))["refs"][0].get("passage", "")
     assert sentence in json.loads(preview.render(path, limit + 150))["refs"][0]["passage"]
+
+
+def test_single_search_draft_retains_evidence_boundary_during_batch_reduction(tmp_path):
+    fact = "Orion sold 1,100 units"
+    background = "Background " * 47 + "information."
+    draft, _ = _deliver_snippet_preview(tmp_path, {
+        "Url": "https://example.org", "Summary": fact + "\n\n" + background,
+    }, True)
+    assert fact in draft.content and background in draft.content
+    messages = [Message.model_validate_json(draft.model_dump_json())]
+    storage = ToolResultStorage(tmp_path, aggregate_budget=len(draft.content) - len(background))
+    outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+    assert outcome.remaining_chars <= storage.aggregate_budget
+    assert json.loads(messages[0].content)["refs"][0]["passage"] == fact
