@@ -193,17 +193,24 @@ def _tool_message_content_for_model(
     delivery guard subsequently bounds both model and host output if needed.
     """
     content = visible_content
-    if hook_text_source == "explicit":
-        # Respect both fields of replace(). Suppression uses the same
-        # notice in both fields on failure and must appear only once.
+    if hook_text_source is not None:
+        # A failure projection can hide either host field. Compare each final
+        # field with the original, even in mixed structured/legacy hook chains.
+        content_changed = content != result.content
+        error_changed = visible_error != result.error
+        if not result.success and result.model_context is not None:
+            if not content_changed:
+                content = ""
+            if not error_changed:
+                visible_error = None
+        elif hook_text_source == "legacy":
+            if error_changed and not content_changed:
+                content = ""
+            elif result.model_context is not None and content_changed and not error_changed:
+                visible_error = None
+        # Suppression puts a single notice in both fields on failure.
         if content == visible_error:
             content = ""
-    elif hook_text_source == "legacy":
-        # A legacy hook can redact only the error and leave a private host payload.
-        if content == visible_error or (content == result.content and visible_error != result.error):
-            content = ""
-        elif result.model_context is not None and content != result.content and visible_error == result.error:
-            visible_error = None
     elif (
         result.model_context is not None
         and (not result.success or tool_name != "read_file")

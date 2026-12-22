@@ -105,6 +105,8 @@ Handler 可以是异步函数，也可以是提供异步 `handle(context)` 的�
 
 `replace()` 和 `suppress()` 影响可见的 content/error，处理结果进入模型历史和宿主结果事件。总线保留整条链的 `modified` 标识，使显式替换的文本优先于工具原来的 model_context 或历史资源回执。工具的 success、原始输出、独立持久化内容和产物引用仍属于各自的数据出口；文本处理不会撤销已经发生的操作。
 
+工具失败且已提供专门的 `model_context` 时，宿主的 `content` 和 `error` 可能包含未脱敏的日志。引擎分别比较最终正文和错误与原始值，只向模型传递已改写的字段。插件若需要传递部分成果，应给出允许模型读取的新正文。这个规则也适用于新旧 Hook 混用的情况。成功回执和没有单独模型正文的普通失败结果仍可通过 `replace()` 原样保留正文、只更新提示。
+
 结果文本 Hook 不是所有模型输入的统一审查屏障。在仍使用 `SkillResultAdapter` 的旧 Skill
 管线中，`get_skill` 可以在结果 Handler 前激活 system 指导；抑制工具文本不会撤销该状态。
 Skill 正文和 Context 输入的策略由其所属模块负责，不能仅靠 `result_text` 推断它们已被清除。

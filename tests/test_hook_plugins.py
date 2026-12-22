@@ -621,19 +621,68 @@ async def test_legacy_content_redaction_keeps_the_original_private_error_out_of_
     assert [m.content for m in model.history if m.role == "tool"] == ["已脱敏\n\nTool reported failure."]
 
 
-@pytest.mark.parametrize("content,error", [
-    ("已读取 2 条", "其余内容无权读取"),
-    ("original", "其余内容无权读取"),
-    ("已读取 2 条", "原始失败"),
+@pytest.mark.parametrize("content,error,expected", [
+    ("已读取 2 条", "其余内容无权读取", "已读取 2 条\n\nError: 其余内容无权读取"),
+    ("original", "其余内容无权读取", "Error: 其余内容无权读取"),
+    ("已读取 2 条", "原始失败", "已读取 2 条\n\nTool reported failure."),
+    ("original", "原始失败", "Tool reported failure."),
 ])
-async def test_failure_replacement_keeps_both_explicit_fields(content, error):
+async def test_projected_failure_only_forwards_fields_replaced_by_hooks(content, error, expected):
     async def redact(ctx):
         return ResultTextDecision.replace(content, error)
 
     _, _, model = await run(Echo(success=False), [HookSpec(
         "redact", ("tool.after_execution",), "result_text", redact,
     )])
-    assert [m.content for m in model.history if m.role == "tool"] == [f"{content}\n\nError: {error}"]
+    assert [m.content for m in model.history if m.role == "tool"] == [expected]
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["structured", "structured-then-legacy"])
+async def test_chromium_diagnostic_hook_never_promotes_host_logs(tmp_path, mixed):
+    from box_agent.tool_result_storage import ToolResultStorage
+    from box_agent.tools.runtime_environment_tool import RuntimeEnvironmentTool
+
+    async def request(payload):
+        assert payload["capability"] == "chromium"
+        return {"status": "failed", "error": "download failed", "logTail": "installer stopped",
+                "host_only": "private-installation-record" + "x" * 30_000}
+
+    async def update(ctx):
+        return ResultTextDecision.replace(ctx.payload["content"], "Check the installer")
+
+    class Legacy(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            assert kwargs["error"] == "Check the installer"
+            return kwargs["content"], "Check the network"
+
+    tool = RuntimeEnvironmentTool(request)
+    model = Model([{"capability": "chromium", "action": "ensure"}])
+    model.tool_name = tool.name
+    spec = HookSpec("diagnostic", ("tool.after_execution",), "result_text", update, priority=-10)
+    events = [event async for event in run_agent_loop(
+        llm=model, tools={tool.name: tool}, messages=[Message(role="user", content="Prepare Chromium")],
+        hooks=[Legacy()] if mixed else [], plugins=(plugin([spec]),), workspace_dir=str(tmp_path),
+        tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, artifact_detection_enabled=False,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    expected = "Check the network" if mixed else "Check the installer"
+    assert not result.success and result.error == expected
+    assert "private-installation-record" in result.content
+    reply, = [message.content for message in model.history if message.role == "tool"]
+    assert reply == f"Error: {expected}"
+    assert not list(tmp_path.rglob("*.txt"))
+
+
+async def test_diagnostic_only_replacement_keeps_ordinary_partial_results():
+    class Partial(Echo):
+        async def execute(self, text):
+            return ToolResult(success=False, content="row 1", error="row 2 failed")
+
+    async def update(ctx):
+        return ResultTextDecision.replace(ctx.payload["content"], "row 2 unavailable")
+
+    _, _, model = await run(Partial(), [HookSpec("diagnostic", ("tool.after_execution",), "result_text", update)])
+    assert [m.content for m in model.history if m.role == "tool"] == ["row 1\n\nError: row 2 unavailable"]
 
 
 @pytest.mark.parametrize("managed", [False, True])
