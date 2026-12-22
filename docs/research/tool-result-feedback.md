@@ -27,7 +27,7 @@
 
 | 场景与复现入口 | 修复前模型收到 | 修复后模型收到 |
 | --- | --- | --- |
-| [前台 sub_agent 报错或中断](../../tests/test_sub_agent_execution.py#L47) | 错误或中断提示 | 有有效的 [final_content](../../box_agent/tools/sub_agent_tool.py#L1373) 时保留文本并标明不完整。无有效内容时只返回错误，不推断任务进度 |
+| [前台 sub_agent 报错或中断](../../tests/test_sub_agent_execution.py#L47) | 错误或中断提示 | 保留已有的[部分结果](../../box_agent/tools/sub_agent_tool.py#L1373)，标明不完整。[长结果](../../tests/test_sub_agent_execution.py#L61)保留首尾和失败原因，全文另存供读取。无有效内容时只返回错误 |
 | [tool_search 只有名称冲突](../../tests/test_mcp_tool_search.py#L1054) | 通用 MCP 重名错误 | [错误摘要](../../box_agent/tools/mcp_tool_search.py#L954)列出工具名、服务名和冲突原因，完整查询 JSON 留在 `content` |
 | [read_video 未取得视觉分析](../../tests/test_video_tool.py#L294) | 仅 `Error: VIDEO_UNDERSTANDING_UNAVAILABLE` | [模型正文](../../box_agent/tools/video_tool.py#L284)包含总错误、视频元数据、采样记录、视觉原因和音频状态，区分禁用和无音轨 |
 | [get_skill 加载 hyperframes-video](../../tests/test_video_plugin_recovery.py#L70) | 仅安装要求或能力不可用的错误 | [组件提示](../../box_agent/tools/runtime_components.py#L23)说明由宿主提供安装，安装前可以继续写脚本、分镜。已跳过安装时不再申请 |

@@ -55,6 +55,49 @@ async def test_child_error_or_interruption_keeps_partial_output_without_reportin
     assert result.error in result.model_context
     assert "incomplete" in result.model_context.lower()
     assert "partial work" in result.model_context
+    assert result.persistence_content is None
+
+
+@pytest.mark.parametrize("reason,size,count", [
+    (StopReason.INTERRUPTED, 112_000, 1),
+    (StopReason.CANCELLED, 18_000, 8),
+    (StopReason.ERROR, 112_000, 1),
+])
+async def test_partial_child_output_is_bounded_and_recoverable(monkeypatch, tmp_path, reason, size, count):
+    from pathlib import Path
+
+    from box_agent.kernel.tool_result_pipeline import ToolResultPipelineInput, process_tool_result
+    from box_agent.tool_result_storage import PREVIEW_SIZE_CHARS, ToolResultStorage
+
+    storage = ToolResultStorage(tmp_path, default_result_limit=20_000, aggregate_budget=50_000)
+    tool = SubAgentTool(llm=None, parent_tools={})
+    messages = []
+    for index in range(count):
+        output = f"first {index}\n" + "x" * size + f"\nlast {index}"
+        events = [DoneEvent(stop_reason=reason, final_content=output)]
+        if reason == StopReason.ERROR:
+            events.insert(0, ErrorEvent(message="upstream error " + "y" * 25_000 + " timeout", is_fatal=True))
+        result = await _run_child_loop_events(monkeypatch, events)
+        assert not result.success and result.content == output
+        assert len(result.model_context) <= PREVIEW_SIZE_CHARS
+        process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=f"child-{index}", tool_name=tool.name, tool=tool,
+            arguments={}, result=result, visible_content=result.content, visible_error=result.error,
+            result_storage=storage,
+        ))
+    storage.enforce_fresh_budget(messages, tools={tool.name: tool})
+    assert len(messages) == count
+    assert sum(len(m.content) for m in messages) <= storage.aggregate_budget
+    for index, message in enumerate(messages):
+        reply = message.content
+        assert len(reply) <= storage.default_result_limit
+        assert "incomplete" in reply and f"first {index}" in reply and f"last {index}" in reply
+        if reason == StopReason.ERROR:
+            assert "upstream error" in reply and "timeout" in reply
+        else:
+            assert reason.value in reply
+        path = Path(reply.split("Full output saved to: ", 1)[1].splitlines()[0])
+        assert path.read_text(encoding="utf-8") == f"first {index}\n" + "x" * size + f"\nlast {index}"
 
 
 @pytest.mark.parametrize("stop_reason", [StopReason.END_TURN, StopReason.MAX_TOKENS, None])
@@ -97,6 +140,7 @@ async def test_child_cancellation_notice_and_filtered_text_are_not_partial_work(
     assert not result.success and result.error
     assert result.content == ""
     assert result.model_context is None
+    assert result.persistence_content is None
 
 
 @pytest.mark.parametrize("stop_reason", [

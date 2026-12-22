@@ -1380,12 +1380,21 @@ class SubAgentTool(EventEmittingTool):
                 or (fatal_error and fatal_error.error_category == "content_filter")
             ):
                 return ToolResult(success=False, error=error, raw_output=raw_output)
-            diagnostic = f"{error}\nSub-agent output is incomplete." if fatal_error else error
+            from ..tool_result_storage import PREVIEW_SIZE_CHARS, generate_preview
+
+            # A tool-supplied model reply bypasses further shortening. Reserve
+            # room for the partial work even when the failure itself is long.
+            reason_preview, _ = generate_preview(error, max_chars=PREVIEW_SIZE_CHARS // 2)
+            if fatal_error:
+                reason_preview += "\nSub-agent output is incomplete."
+            prefix = f"Error: {reason_preview}\n\n"
+            preview, omitted = generate_preview(final_content, max_chars=PREVIEW_SIZE_CHARS - len(prefix))
             return ToolResult(
                 success=False,
                 content=final_content,
                 error=error,
-                model_context=f"Error: {diagnostic}\n\n{final_content}",
+                model_context=prefix + preview,
+                persistence_content=final_content if omitted else None,
                 raw_output=raw_output,
             )
         if not final_content:
