@@ -21,6 +21,17 @@ of every commit.
   measurement. Roll back the tool and its prompts together to restore the
   previous required fields. No session migration is needed.
 
+## 2026-12-22 — Video frame analysis
+
+- Commit `089018de` removes speech recognition from [video reading](../VIDEO_READING.md).
+  The tool ignores legacy boolean `transcribe` arguments. It still reports
+  whether the file has an audio track. A failed visual analysis fails the call.
+- Ship the updated Agent runtime and have the desktop host withhold voice input
+  credentials from child processes. Keep that host restriction on rollback.
+  An older runtime can still transcribe if given credentials independently.
+- Verify with `tests/test_video_tool.py` and `tests/test_tool_engine_compatibility.py`.
+  Check the host's launch environment separately when testing a packaged build.
+
 ## 2026-12-20 — Local plugin progress and per-card reads
 
 - The [local plugin contract](../integration/mcp-apps.md#本机插件的子任务进度与卡片资源)
@@ -624,6 +635,7 @@ decision, read those entries together.
 | Tool Engine and local discovery | `tools/engine/`, `ToolEnginePort`, `local_tool_exposure.py`, `tool_messages.py`, `create_scheduled_task` | One execution/result chain, kernel-owned final replies and stable local/MCP discovery; the schedule tool stays unchanged. | Reorganizes the kernel tool helpers and extends PR #31; subsequent Skill behavior is recorded separately below. | [2026-09-09 Tool Engine](#2026-09-09--tool-engine-ownership-and-local-discovery) |
 | Skill discovery and ordinary references | `skill_runtime.py`, `skill_context.py`, `context_input.py`, `get_skill`, `list_skills`, `skill/change`, `skillReferences` | Skill 管来源快照与会话事实；Context 管普通资料、真实覆盖和预算，接收 Tool 已准备的完整工具集合；Kernel 保留真实历史。 | 替代原固定全文预加载及 system 激活；经现有 factory 装配 Context，借用最终 Skill/Store，保持旧日志、Tool 权限与调度工具合同。Tool 默认装配仍为独立后续。 | [2026-09-09 Skill Engine](#2026-09-09--skill-engine-ordinary-references-and-session-facts) |
 | Tool invocation | `box_agent/tools/base.py`, `schema_validation.py`, `Tool.invoke` | Tool schemas and arguments fail closed before `execute()` is called. | Current at this baseline. | [PR #33](#2026-08-17--validate-tool-arguments-before-execution-pr-33) |
+| Video reading | `read_video`, `video_tool.py`, `transcribe` | Analyze frames only. | Retains image inspection and retires speech recognition. | [Video frame analysis](#2026-12-22--video-frame-analysis) |
 | Image inspection | `inspect_images`, `vision_review`, canonical image blocks, structured image attachments, transient follow-up | Call `inspect_images(image_paths, question)`. The runtime selects image delivery based on the active model’s capabilities. | PR #62 introduced read-only image inspection. PR #76 added direct image delivery. | [PR #62](#2026-08-21--instruction-driven-image-inspection-pr-62), [PR #76](#2026-08-23--request-only-native-image-inspection-pr-76) |
 | Shell safety inspection | `shell_inspection.py`, `safety.py`, `bash_tool.py`, dangerous commands, DWS | Policy checks inspect shell structure and executable invocations while treating embedded-language bodies as data; bounded parsing fails closed for policy-relevant ambiguity. | Pending PR #63; must be reviewed as a security-boundary change. | [PR #63](#2026-08-21--structure-aware-shell-policy-inspection-pr-63) |
 | Compaction display notice | `SummarizationEvent`, ACP `context_compaction` | Committed compaction emits bounded optional metadata; hosts own display snapshots. | Adds to existing compression contracts; no replay backfill or data migration. | [2026-11-27 notice](#2026-11-27--context-compaction-display-notice) |
