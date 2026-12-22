@@ -14,6 +14,20 @@ NEEDS_INPUT = {
     "questions": ["Which region should the report cover?"],
 }
 INVALID = {**NEEDS_INPUT, "questions": []}  # needs_input without a question is rejected
+MISSING_EVIDENCE = {
+    "outcome": "completed", "summary": "Saved draft.",
+    "changes": [{"reference": "draft.md", "summary": "Created"}],
+    "checks": [{"name": "readback", "status": "passed"}],
+}
+COMPLETED = {
+    **MISSING_EVIDENCE,
+    "criteria_evaluations": [{"criterion_index": 0, "status": "passed",
+                              "summary": "Draft saved.", "evidence": ["draft.md"]}],
+}
+PARTIAL = {
+    "outcome": "partial", "summary": "Draft only.", "changes": COMPLETED["changes"],
+    "known_limitations": ["Check failed."],
+}
 
 
 class ScriptedLLM:
@@ -100,6 +114,53 @@ async def test_rejected_receipt_without_text_lets_the_model_retry(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [PARTIAL, NEEDS_INPUT, {"outcome": "blocked", "summary": "Access denied."}])
+async def test_two_bad_completions_do_not_block_incomplete_outcomes(tmp_path, fallback):
+    llm = ScriptedLLM([
+        reply_with_receipt("", MISSING_EVIDENCE),
+        reply_with_receipt("", MISSING_EVIDENCE, "r2"),
+        reply_with_receipt("", fallback, "r3"),
+        LLMResponse(content="No receipt", finish_reason="stop"),
+    ])
+    events = await run(llm, tmp_path)
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [r.success for r in results] == [False, False, True]
+    assert results[-1].raw_output["outcome"] == fallback["outcome"]
+    assert llm.calls == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("downgrade", [True, False])
+async def test_later_checks_can_change_the_reported_outcome(tmp_path, downgrade):
+    from box_agent.tools.bash_tool import BashTool
+
+    (tmp_path / "draft.md").write_text("draft")
+    check = LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCall(
+        id="check", type="function", function=FunctionCall(
+            name="bash", arguments={"command": "exit 1" if downgrade else "echo checked"},
+        ),
+    )])
+    if downgrade:
+        first = reply_with_receipt("", COMPLETED)
+        first.tool_calls.extend(check.tool_calls)
+        steps = [first, reply_with_receipt("", PARTIAL, "r2")]
+    else:
+        steps = [reply_with_receipt("", MISSING_EVIDENCE), reply_with_receipt("", MISSING_EVIDENCE, "r2"),
+                 check, reply_with_receipt("", COMPLETED, "r3")]
+    llm = ScriptedLLM([*steps, LLMResponse(content="No receipt", finish_reason="stop")])
+    receipt = ReportExecutionResultTool()
+    events = [e async for e in run_agent_loop(
+        llm=llm, messages=[Message(role="user", content="Check the draft")],
+        tools={receipt.name: receipt, "bash": BashTool(workspace_dir=str(tmp_path))},
+        workspace_dir=str(tmp_path), max_steps=6,
+    )]
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [r.success for r in results] == ([True, False, True] if downgrade else [False, False, True, True])
+    assert results[-1].raw_output["outcome"] == ("partial" if downgrade else "completed")
+    assert llm.calls == len(steps)
+
+
+@pytest.mark.asyncio
 async def test_failed_submissions_stop_before_another_invocation_but_work_can_continue(tmp_path):
     from box_agent.tools.file_tools import WriteTool
 
@@ -113,15 +174,15 @@ async def test_failed_submissions_stop_before_another_invocation_but_work_can_co
     receipt = CountingReceipt()
     write = WriteTool(workspace_dir=str(tmp_path))
     llm = ScriptedLLM([
-        reply_with_receipt("", {"summary": "missing outcome"}),
-        reply_with_receipt("", INVALID, "r2"),
-        reply_with_receipt("", NEEDS_INPUT, "r3"),
+        reply_with_receipt("", MISSING_EVIDENCE),
+        reply_with_receipt("", {**MISSING_EVIDENCE, "summary": "Changed wording"}, "r2"),
+        reply_with_receipt("", COMPLETED, "r3"),
         LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCall(
             id="w", type="function", function=FunctionCall(
                 name="write_file", arguments={"path": "draft.md", "content": "draft"},
             ),
         )]),
-        reply_with_receipt("Which region?", NEEDS_INPUT, "r4"),
+        reply_with_receipt("Draft ready.", COMPLETED, "r4"),
     ])
     events = [e async for e in run_agent_loop(
         llm=llm, messages=[Message(role="user", content="Prepare the report")],
@@ -130,54 +191,56 @@ async def test_failed_submissions_stop_before_another_invocation_but_work_can_co
     results = [e for e in events if isinstance(e, ToolCallResult)]
     assert [e.success for e in results] == [False, False, False, True, True]
     assert "one correction" in results[0].error
-    assert "without" in results[1].error and "without" in results[2].error
+    assert all("Stop retrying completed" in r.error for r in results[1:3])
     assert receipt.calls == 3
     assert (tmp_path / "draft.md").read_text() == "draft"
-    assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "Which region?"
+    assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "Draft ready."
 
 
-def test_only_new_input_or_progress_reopens_a_paused_receipt(tmp_path):
+@pytest.mark.parametrize("name", [
+    "staged_file_write", "generate_image", "sub_agent", "obsidian_write", "mcp_check", "publish_artifact",
+])
+def test_successful_operations_or_user_input_reopen_completion_without_erasing_failed_checks(tmp_path, name):
     from box_agent.tools.base import ToolResult
     from box_agent.tools.engine.budget import ToolBudgetState
+    from box_agent.tools.engine.call_contracts import ToolCallRecord
 
     budget = ToolBudgetState({}, None, None, 3)
-    review = budget.execution_review
+    budget.execution_review.pending["readback"] = {"draft.md"}
     user = Message(role="user", content="Prepare the report")
     budget.sync_user_messages([user], workspace_dir=str(tmp_path))
+    receipt = ReportExecutionResultTool()
+    submission = ToolCallRecord("r", receipt.name, receipt.name, MISSING_EVIDENCE, receipt)
+    other = ToolCallRecord("op", name, name, {}, None)
     failure = ToolResult(success=False, error="Missing evidence")
-    success = ToolResult(success=True)
-    review.record_submission(failure)
-    review.record_submission(failure)
 
-    # A missing workspace snapshot is not proof of an edit.
-    review.observe("bash", {"command": "pwd"}, success, str(tmp_path), unchanged=False)
-    review.observe("write_file", {}, failure, str(tmp_path), unchanged=False)
-    review.observe("publish_artifact", {"action": "begin"}, success, str(tmp_path), unchanged=False)
-    budget.sync_user_messages([user], workspace_dir=str(tmp_path))
-    assert review.reporting_paused
-    budget.sync_user_messages([user, Message(role="user", content="Use Europe")], workspace_dir=str(tmp_path))
-    assert not review.reporting_paused
+    def retry_blocked():
+        budget.reserve(receipt.name, workspace_dir=str(tmp_path))
+        return budget.reject_repeated_failure(submission) is not None
 
-    review.record_submission(success)
-    assert review.reporting_paused
-    published = ToolResult(success=True, raw_output={"type": "artifact"})
-    review.observe("publish_artifact", {"action": "commit"}, published, str(tmp_path), unchanged=False)
-    assert not review.reporting_paused
+    for new_input in (False, True):
+        budget.record_outcome(submission, failure)
+        budget.record_outcome(submission, failure)
+        budget.record_outcome(other, failure)
+        budget.sync_user_messages([user], workspace_dir=str(tmp_path))
+        assert retry_blocked()
+        if new_input:
+            budget.sync_user_messages([user, Message(role="user", content="Use Europe")], workspace_dir=str(tmp_path))
+        else:
+            budget.record_outcome(other, ToolResult(success=True))
+        assert not retry_blocked()
+        assert budget.execution_review.pending == {"readback": {"draft.md"}}
 
 
-def test_unresolved_check_allows_only_one_fallback_and_stays_unresolved():
-    from box_agent.tools.base import ToolResult
-    from box_agent.tools.execution_result_tool import ExecutionReview
-
-    review = ExecutionReview(pending={"readback": {"draft.md"}})
-    failure = ToolResult(success=False, error="Missing evidence")
-    review.record_submission(failure)
-    review.record_submission(failure)
-    assert review.submission_error("completed")
-    assert review.submission_error("partial") is None
-    review.record_submission(failure)
-    assert review.reporting_paused and review.submission_error("partial")
-    assert review.pending == {"readback": {"draft.md"}}
+@pytest.mark.asyncio
+async def test_repeated_invalid_question_is_limited_but_a_correction_can_still_pass(tmp_path):
+    llm = ScriptedLLM([
+        reply_with_receipt("", INVALID), reply_with_receipt("", INVALID, "r2"),
+        reply_with_receipt("", INVALID, "r3"), reply_with_receipt("", NEEDS_INPUT, "r4"),
+    ])
+    results = [e for e in await run(llm, tmp_path) if isinstance(e, ToolCallResult)]
+    assert [r.success for r in results] == [False, False, False, True]
+    assert "questions" in results[1].error and "skipped" in results[2].error
 
 
 @pytest.mark.asyncio
@@ -231,13 +294,13 @@ async def test_on_demand_receipt_shares_retry_limit_and_recovers_next_turn(tmp_p
         )]
 
     events = await turn(
-        routed(INVALID, "a"), reply_with_receipt("", INVALID, "b"), routed(NEEDS_INPUT, "c"),
-        LLMResponse(content="I still need the region.", finish_reason="stop"),
+        routed(MISSING_EVIDENCE, "a"), reply_with_receipt("", MISSING_EVIDENCE, "b"),
+        routed(COMPLETED, "c"), routed(PARTIAL, "d"),
     )
     results = [e for e in events if isinstance(e, ToolCallResult)]
-    assert len(results) == 3 and not any(e.success for e in results)
-    assert "questions" in results[0].error and "without" in results[-1].error
-    assert not json.loads((await search.execute(tool_names=[receipt.name])).content)["activated"]
-    assert next(e for e in events if isinstance(e, DoneEvent)).final_content == "I still need the region."
-    events = await turn(routed(NEEDS_INPUT, "d"))
+    assert [r.success for r in results] == [False, False, False, True]
+    assert "criteria_evaluations" in results[0].error and "Stop retrying completed" in results[2].error
+    assert results[-1].raw_output["outcome"] == "partial"
+    assert json.loads((await search.execute(tool_names=[receipt.name])).content)["activated"]
+    events = await turn(routed(COMPLETED, "e"))
     assert next(e for e in events if isinstance(e, ToolCallResult)).success

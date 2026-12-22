@@ -26,7 +26,6 @@ def _valid_text(value: Any, max_length: int) -> bool:
 
 
 EXECUTION_RESULT_TOOL_NAME = "report_execution_result"
-_REPORT_ATTEMPTS = 2  # Initial submission and one correction.
 
 
 def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
@@ -73,38 +72,6 @@ class ExecutionReview:
     # Next line expected from a paged read of each output.
     _read_to: dict[str, int] = field(default_factory=dict)
 
-    # Per run, not on the tool instance shared by sessions. The engine records
-    # attempts here even when argument validation prevents execute() from running.
-    _rejections: int = 0
-    _reported: bool = False
-
-    def reopen_reporting(self) -> None:
-        self._rejections = 0
-        self._reported = False
-
-    @property
-    def reporting_paused(self) -> bool:
-        # Preserve one way to report a draft honestly after a required check fails.
-        limit = _REPORT_ATTEMPTS + 1 if self.pending else _REPORT_ATTEMPTS
-        return self._reported or self._rejections >= limit
-
-    def submission_error(self, outcome: object) -> str | None:
-        if self._reported:
-            return "Result already reported. Continue without resubmitting it."
-        if self.reporting_paused:
-            return "Stop retrying this report. Continue other work or reply without it and disclose the limitation."
-        if self._rejections >= _REPORT_ATTEMPTS and outcome not in ("partial", "blocked", "needs_input"):
-            return "Recheck before claiming completion. Otherwise report remaining limitations once or reply without a receipt."
-        return None
-
-    def record_submission(self, result: ToolResult) -> ToolResult:
-        if result.success:
-            self._reported = True
-            return result
-        self._rejections += 1
-        guidance = self.submission_error("completed") or "At most one correction."
-        return result.model_copy(update={"error": f"{result.error} {guidance}"})
-
     def _invalidate(self) -> None:
         """A possible edit makes earlier inspections and passing reruns stale."""
         self.verified.clear()
@@ -126,10 +93,6 @@ class ExecutionReview:
         """Record inspections of reported outputs and reruns of failed commands."""
         if name in {"write_file", "edit_file", "apply_patch", "append_file"}:
             self._invalidate()
-            if result.success:
-                self.reopen_reporting()
-        elif name == "publish_artifact" and result.success and (result.raw_output or {}).get("type") == "artifact":
-            self.reopen_reporting()
         elif name in {"bash", "execute_code"}:
             self._observe_command(args, result, workspace, unchanged)
         elif name in {"read_file", "validate_table", "inspect_images"}:
@@ -140,7 +103,7 @@ class ExecutionReview:
             elif name == "read_file":
                 self._observe_read(refs, args, meta)
             elif not any(meta.get(k) for k in ("has_more", "partial", "truncated")):
-                self._verify(refs)
+                self.verified |= refs
 
     def _observe_command(
         self, args: Mapping[str, Any], result: ToolResult, workspace: str | None, unchanged: bool,
@@ -159,7 +122,6 @@ class ExecutionReview:
             elif unchanged and command in self.failing and not args.get("run_in_background"):
                 self.failing.discard(command)
                 self.recovered.add(command)
-                self.reopen_reporting()
         if not unchanged or not result.success:
             return
         path = report.get("file") or report.get("path")
@@ -170,11 +132,6 @@ class ExecutionReview:
             else:
                 self.verified.clear()
         elif report.get("ok") is True or report.get("status") == "valid":
-            self._verify(refs)
-
-    def _verify(self, refs: set[str]) -> None:
-        if refs - self.verified:
-            self.reopen_reporting()
             self.verified |= refs
 
     def _observe_read(self, refs: set[str], args: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
@@ -190,7 +147,7 @@ class ExecutionReview:
                 if isinstance(following, int):
                     self._read_to[ref] = max(following, self._read_to.get(ref, 1))
             else:
-                self._verify({ref})
+                self.verified.add(ref)
 
     def review(self, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
         checks = arguments.get("checks") or []
@@ -226,7 +183,7 @@ class ExecutionReview:
                 f"Required check still unresolved: {unresolved[0]}. "
                 "After the last edit, rerun the same failed command in the foreground, "
                 "inspect the full output, or validate it with JSON file and ok. "
-                "Keep the same required check. For a usable draft report partial with known_limitations."
+                "Do not omit failed checks or mark them advisory. For a usable draft report partial with known_limitations."
             ))
         if result.success:
             self.pending.clear()
@@ -267,8 +224,8 @@ class ReportExecutionResultTool(Tool):
         return (
             "Report observed results with the final reply (summary if no text). "
             "completed requires changes, passed checks and criteria_evaluations with evidence. "
-            "partial requires a usable change and known_limitations. "
-            "Use blocked for external obstacles, needs_input with questions. "
+            "Use partial for a usable draft with known_limitations, blocked for an external obstacle "
+            "preventing delivery, needs_input for questions. "
             "This does not authorize or submit external work."
         )
 

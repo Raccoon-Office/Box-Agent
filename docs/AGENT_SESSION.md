@@ -297,11 +297,13 @@ A missing change kind defaults to `other`. If a check's name already describes
 the check, its summary can be omitted and the host receives that name as its
 summary. The v1 result format and existing full inputs remain valid.
 
-The agent can correct a rejected receipt once. After two rejections, it can
-continue other work or explain the limitation in its reply. If a required
-check is still unresolved, one non-completed report remains available.
-New user input, a new delivery or a relevant recheck can reopen reporting.
-This does not clear unresolved checks or turn a rejected report into success.
+After two rejected `completed` submissions, the agent can try completion again
+when the user adds input or another tool succeeds. Direct and deferred calls
+share this limit. A valid `partial`, `blocked` or `needs_input` can still replace
+an earlier completion if a later check fails. The engine skips an identical
+resubmission of the last accepted receipt or an unchanged request that failed
+twice. A correction with new arguments can still report an incomplete outcome.
+Reopening completion does not clear any unresolved required checks.
 
 CLI `--task --json` combines both, and the self-report can only downgrade:
 

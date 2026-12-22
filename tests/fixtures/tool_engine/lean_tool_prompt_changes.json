@@ -24,7 +24,7 @@
         "description"
       ],
       "before": "Report the final, machine-readable result of the current execution to the host after the work and verification are finished. Report only observed changes, checks, limitations, and questions. A completed result requires nonempty changes, passed checks, and criteria_evaluations with observed evidence. Checks alone do not replace criteria_evaluations. Use partial when the requested deliverables exist and are usable but some quality checks still fail after repair: it requires at least one change and a known limitation naming what remains. Use blocked only when the work cannot continue without something outside the agent's control (missing environment, permission, data, or a required output that could not be produced). needs_input requires at least one question. This result does not submit, accept, or authorize work in any external team system: the host owns workflow identity, task versions, context, and submission.",
-      "after": "Report observed results with the final reply (summary if no text). completed requires changes, passed checks and criteria_evaluations with evidence. partial requires a usable change and known_limitations. Use blocked for external obstacles, needs_input with questions. This does not authorize or submit external work."
+      "after": "Report observed results with the final reply (summary if no text). completed requires changes, passed checks and criteria_evaluations with evidence. Use partial for a usable draft with known_limitations, blocked for an external obstacle preventing delivery, needs_input for questions. This does not authorize or submit external work."
     }
   ],
   "execute_code": [

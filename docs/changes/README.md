@@ -12,9 +12,10 @@ of every commit.
   from `363ba212`. Models may omit unused fields in `report_execution_result`.
   Existing full inputs and the v1 host result remain valid. Reporting completion
   still requires changes, passing checks and evidence for each criterion.
-- Direct and deferred submissions share one correction per run until new work,
-  a relevant recheck or new user input. An unresolved required check allows
-  one further report of an incomplete outcome. Rejection does not end a turn.
+- Direct and deferred `completed` submissions share one correction until
+  another operation succeeds or the user adds input. A valid incomplete
+  outcome can supersede an earlier completion even after a failed check.
+  Rejection does not end a turn or hide the tool.
 - Verify with `tests/test_execution_result_schema_evidence.py` and
   `tests/test_receipt_with_final_reply.py`. Live model cost needs separate
   measurement. Roll back the tool and its prompts together to restore the
