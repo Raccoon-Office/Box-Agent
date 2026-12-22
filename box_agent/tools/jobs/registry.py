@@ -3,32 +3,32 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
-import os
+from pathlib import Path
 import re
-import tempfile
 import time
 from typing import Any, Literal
 from uuid import uuid4
 
 from ...injections import InjectionKind, InjectionManager, MessageInjection
+from ...session_log import SessionLog, run_session_io
+from ..output_capture import JobOutputBuffer, OUTPUT_REPLY_BYTES, bound_output_text, utf8_size
 from ..base import (
     CancelScope,
+    Tool,
     ToolInterruptionReceipt,
     ToolResult,
     bind_tool_cancellation,
+    current_tool_run_control,
 )
 
 log = logging.getLogger("box_agent.jobs")
 
 JOB_LIFETIME_TURN = "turn"
 JOB_LIFETIME_RUNTIME = "runtime"
-MAX_JOB_OUTPUT_CHARS = 50_000
-
-_READ_CHUNK_BYTES = 64 * 1024
-_SPOOL_MEMORY_BYTES = 256 * 1024
 _INLINE_NOTICE_BYTES = 2048
 _EXIT_POLL_SECONDS = 0.05
 _MAX_WAIT_TIMEOUT_MS = 300_000
@@ -40,25 +40,12 @@ _CANCEL_GRACE_SECONDS = 5.0
 _MAX_LABEL_CHARS = 120
 
 
-def truncate_middle_output(
-    text: str,
-    label: str = "output",
-    limit: int = MAX_JOB_OUTPUT_CHARS,
-    *,
-    tip: str = "",
-) -> tuple[str, int]:
-    """Bound text to ``limit`` payload chars using a 40%-head / 60%-tail split."""
-    if not text or len(text) <= limit:
-        return text, 0
-    head_n = limit * 2 // 5
-    tail_n = limit - head_n
-    dropped = len(text) - limit
-    suffix = f" {tip}" if tip else ""
-    marker = (
-        f"\n\n...[{label} truncated: dropped {dropped:,} chars "
-        f"(showing first {head_n:,} + last {tail_n:,} of {len(text):,}).{suffix}]...\n\n"
-    )
-    return text[:head_n] + marker + text[-tail_n:], dropped
+def _result_text(result: ToolResult | None) -> str:
+    if result is None:
+        return ""
+    if not result.success and result.error:
+        return result.error
+    return result.persistence_content or result.content
 
 
 def format_job_label(text: str) -> str:
@@ -117,7 +104,10 @@ def _append_session_event(target_log: Any, event_type: str, data: dict[str, Any]
     if target_log is None:
         return
     try:
-        target_log.append(event_type, data)
+        if isinstance(target_log, SessionLog):
+            target_log.stage_event(event_type, data)
+        else:
+            target_log.append(event_type, data)
     except Exception:
         log.warning("jobs/session_log_append_failed type=%s", event_type, exc_info=True)
 
@@ -183,80 +173,6 @@ def build_lost_jobs_injection(session_log: Any) -> MessageInjection | None:
     )
 
 
-class JobOutputBuffer:
-    """Unread bytes, spilling to a private temporary file above the RAM budget."""
-
-    def __init__(self, *, max_memory_bytes: int | None = None) -> None:
-        self._max_memory_bytes = _SPOOL_MEMORY_BYTES if max_memory_bytes is None else max_memory_bytes
-        self._stream: tempfile.SpooledTemporaryFile | None = None
-        self.size = 0
-        self._readable = 0
-
-    def append(self, data: bytes) -> None:
-        if not data:
-            return
-        if self._stream is None:
-            self._stream = tempfile.SpooledTemporaryFile(max_size=self._max_memory_bytes)
-        self._stream.seek(0, os.SEEK_END)
-        self._stream.write(data)
-        last_newline = data.rfind(b"\n")
-        if last_newline >= 0:
-            self._readable = self.size + last_newline + 1
-        self.size += len(data)
-
-    def finish(self) -> None:
-        """Expose the final unterminated line once writing has stopped."""
-        self._readable = self.size
-
-    def peek_text(self) -> str:
-        """Return currently readable text without consuming the buffer."""
-        if not self._readable or self._stream is None:
-            return ""
-        self._stream.seek(0)
-        data = self._stream.read(self._readable)
-        text = data.decode("utf-8", errors="replace")
-        return text[:-1] if text.endswith("\n") else text
-
-    def take_lines(self, filter_pattern: str | None = None) -> list[str]:
-        if not self._readable or self._stream is None:
-            return []
-        stream = self._stream
-        stream.seek(0)
-        data = stream.read(self._readable)
-        remaining = self.size - self._readable
-        replacement = None
-        try:
-            if remaining:
-                replacement = tempfile.SpooledTemporaryFile(max_size=self._max_memory_bytes)
-                while chunk := stream.read(_READ_CHUNK_BYTES):
-                    replacement.write(chunk)
-        except BaseException:
-            if replacement is not None:
-                replacement.close()
-            raise
-        stream.close()
-        self._stream = replacement
-        self.size = remaining
-        self._readable = 0
-        text = data.decode("utf-8", errors="replace")
-        if text.endswith("\n"):
-            text = text[:-1]
-        lines = text.split("\n")
-        if filter_pattern:
-            try:
-                pattern = re.compile(filter_pattern)
-                lines = [line for line in lines if pattern.search(line)]
-            except re.error:
-                pass
-        return lines
-
-    def close(self) -> None:
-        if self._stream is not None:
-            self._stream.close()
-        self._stream = None
-        self.size = self._readable = 0
-
-
 JobStatus = Literal["running", "stopping", "completed", "failed", "cancelled", "lost"]
 JobCause = Literal[
     "producer",
@@ -285,6 +201,8 @@ class BackgroundJob:
     exit_code: int | None = None
     output: JobOutputBuffer = field(default_factory=JobOutputBuffer)
     final_result: ToolResult | None = None
+    _unread_result_bytes: int = 0
+    notice_pending: bool = False
     output_error: str | None = None
     awaited: bool = False
     cancel_reason: str | None = None
@@ -297,9 +215,12 @@ class BackgroundJob:
     _poll_returncode_fn: Callable[[], int | None] | None = field(default=None, repr=False)
     _is_alive_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _task: asyncio.Task[Any] | None = field(default=None, repr=False)
-    _cancel_requested: bool = field(default=False, repr=False)
     _cancel_cause: JobCause | None = field(default=None, repr=False)
     _run_token: object | None = field(default=None, repr=False)
+
+    @property
+    def unread_bytes(self) -> int:
+        return self.output.size + self._unread_result_bytes
 
     @property
     def is_active(self) -> bool:
@@ -309,6 +230,14 @@ class BackgroundJob:
     def is_live(self) -> bool:
         """True while the job is active or still owns a live OS process / monitor."""
         return self.is_active or (self._is_alive_fn is not None and self._is_alive_fn())
+
+    @property
+    def task(self) -> asyncio.Task[Any] | None:
+        return self._task
+
+    @property
+    def cancel_cause(self) -> JobCause | None:
+        return self._cancel_cause
 
     def append_output(self, data: bytes) -> None:
         if not data:
@@ -327,6 +256,13 @@ class BackgroundJob:
         if self.is_active:
             self._output_ready.clear()
         return new_lines
+
+    def settlement(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id, "status": self.status, "cause": self.cause,
+            "exit_code": self.exit_code, "finished_at": self.finished_at,
+            "awaited": self.awaited, "cancel_reason": self.cancel_reason,
+        }
 
     def snapshot(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -358,10 +294,10 @@ class JobReadResult:
 
 @dataclass(slots=True)
 class _RunBinding:
-    session_log: Any = None
     inject_queue: asyncio.Queue[Any] | None = None
     turn_id: str = ""
     step_getter: Callable[[], int | None] | None = None
+    run_control: Any = None
     is_cancelled: Callable[[], bool] | None = None
     run_token: object = field(default_factory=object)
 
@@ -369,13 +305,19 @@ class _RunBinding:
 class BackgroundJobLimitError(RuntimeError):
     """Raised when an owner reaches the concurrent background job limit."""
 
-    def __init__(self, limit: int, active_ids: list[str]) -> None:
+    def __init__(self, limit: int, active_ids: list[str], *, unread: bool = False) -> None:
         self.limit = limit
         self.active_ids = active_ids
         listed = ", ".join(active_ids) if active_ids else "none"
+        if unread:
+            super().__init__(
+                f"BACKGROUND_JOB_LIMIT: unread results are at capacity. Read with job_output before "
+                f"starting more jobs: {listed}."
+            )
+            return
         super().__init__(
             f"BACKGROUND_JOB_LIMIT: background job limit reached ({limit} active). "
-            f"Active jobs: {listed}. Use job_kill to stop an unneeded job or wait for one to finish."
+            f"Jobs available to job_kill: {listed}. Wait for a job to finish or collect plugin work with wait_for."
         )
 
 
@@ -389,23 +331,38 @@ class BackgroundJobRegistry:
         max_concurrent_jobs: int = _DEFAULT_MAX_CONCURRENT_JOBS,
         max_retained_completed: int = _DEFAULT_MAX_RETAINED_COMPLETED,
         inline_output_bytes: int = _INLINE_NOTICE_BYTES,
+        max_unread_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self.default_owner_id = owner_id
         self.max_concurrent_jobs = max(1, max_concurrent_jobs)
         self.max_retained_completed = max(0, max_retained_completed)
         self.inline_output_bytes = max(256, inline_output_bytes)
+        self.max_unread_bytes = max(1, max_unread_bytes)
         self._jobs: dict[str, BackgroundJob] = {}
+        self._starting: list[str | None] = []
         self._binding: _RunBinding | None = None
-        self._change_event = asyncio.Event()
-        self._pending_notices: dict[str, str] = {}  # job_id -> injection_id
-        self._retained_tasks: set[asyncio.Task[Any]] = set()
+        self._session_log: Any = None
+        self._output_dir: Path | None = None
+        self.change_event = asyncio.Event()
 
-    @property
-    def change_event(self) -> asyncio.Event:
-        return self._change_event
-
-    def clear_change_event(self) -> None:
-        self._change_event.clear()
+    @classmethod
+    def for_run(
+        cls, registry: BackgroundJobRegistry | None, tools: Mapping[str, Tool], *, nested: bool,
+    ) -> BackgroundJobRegistry | None:
+        """Use the session registry when available, isolating nested runs."""
+        if registry is None:
+            # Standalone SDK callers can supply a partial toolset.
+            for tool in tools.values():
+                candidate = getattr(tool, "job_registry", None)
+                if candidate is not None:
+                    registry = candidate
+                    if candidate is not _DEFAULT_REGISTRY:
+                        break
+                elif getattr(tool, "background_capable", False) or getattr(tool, "supports_parallel_handoff", False):
+                    registry = _DEFAULT_REGISTRY
+            if registry is None:
+                return None
+        return cls() if nested or registry is _DEFAULT_REGISTRY or registry.is_bound else registry
 
     @property
     def is_bound(self) -> bool:
@@ -413,7 +370,14 @@ class BackgroundJobRegistry:
 
     @property
     def bound_session_log(self) -> Any:
-        return self._binding.session_log if self._binding is not None else None
+        return self._session_log
+
+    def attach_session_log(self, session_log: Any) -> None:
+        """The session writer outlives a single turn, but not a closed ACP handle."""
+        self._session_log = session_log
+
+    def recovery_snapshot(self) -> dict[str, dict[str, Any] | None]:
+        return {job.job_id: None if job.is_active else job.settlement() for job in self._jobs.values()}
 
     def bind_run(
         self,
@@ -423,28 +387,39 @@ class BackgroundJobRegistry:
         turn_id: str = "",
         step_getter: Callable[[], int | None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        run_control: Any = None,
+        output_dir: Path | None = None,
     ) -> None:
+        self.attach_session_log(session_log)
+        self._output_dir = output_dir
         self._binding = _RunBinding(
-            session_log=session_log,
             inject_queue=inject_queue,
             turn_id=turn_id,
             step_getter=step_getter,
             is_cancelled=is_cancelled,
+            run_control=run_control,
         )
 
     def unbind_run(self) -> None:
         self._binding = None
+        # Notices left in an ended turn can no longer be committed.
+        for job in self._jobs.values():
+            job.notice_pending = False
+        self._prune_completed()
+
+    def has_live_jobs(self) -> bool:
+        return any(job.is_live for job in self._jobs.values())
+
+    def release_completed(self, job_ids: list[str] | None = None) -> None:
+        """Release only jobs whose producers have stopped, including their spool files."""
+        for key in list(self._jobs) if job_ids is None else job_ids:
+            job = self._jobs.get(key)
+            if job is not None and not job.is_live:
+                job.output.close()
+                del self._jobs[key]
 
     def _effective_owner(self, owner_id: str | None) -> str | None:
         return self.default_owner_id if owner_id is None else owner_id
-
-    def _generate_id(self, kind: str) -> str:
-        prefix = re.sub(r"[^a-z0-9_]+", "-", kind.lower()).strip("-") or "job"
-        for _ in range(16):
-            candidate = f"{prefix}-{uuid4().hex[:12]}"
-            if candidate not in self._jobs:
-                return candidate
-        return f"{prefix}-{uuid4().hex}"
 
     def active_jobs(
         self,
@@ -468,13 +443,36 @@ class BackgroundJobRegistry:
         return bool(self.active_turn_jobs(owner_id))
 
     def has_capacity(self, owner_id: str | None = None) -> bool:
-        return len(self.active_jobs(owner_id)) < self.max_concurrent_jobs
+        try:
+            self.check_capacity(owner_id)
+        except BackgroundJobLimitError:
+            return False
+        return True
+
+    @contextmanager
+    def reserve_start(self, owner_id: str | None = None) -> Iterator[None]:
+        """Count a subprocess while its asynchronous spawn has no job ID yet."""
+        owner = self._effective_owner(owner_id)
+        self.check_capacity(owner)
+        self._starting.append(owner)
+        try:
+            yield
+        finally:
+            self._starting.remove(owner)
 
     def check_capacity(self, owner_id: str | None = None) -> None:
-        active = self.active_jobs(owner_id)
-        if len(active) >= self.max_concurrent_jobs:
+        owner = self._effective_owner(owner_id)
+        jobs = self.list_jobs(owner)
+        # Preserve unread bytes. Apply backpressure to new work, never to a live writer.
+        unread = [job for job in jobs if job.unread_bytes]
+        if (sum(job.unread_bytes for job in unread) >= self.max_unread_bytes
+                or sum(not job.is_active for job in unread) >= max(1, self.max_retained_completed)):
+            raise BackgroundJobLimitError(self.max_retained_completed, [job.job_id for job in unread], unread=True)
+        active = [job for job in jobs if job.is_active]
+        starting = len(self._starting) if owner is None else self._starting.count(owner)
+        if len(active) + starting >= self.max_concurrent_jobs:
             raise BackgroundJobLimitError(
-                self.max_concurrent_jobs, [job.job_id for job in active]
+                self.max_concurrent_jobs, [job.job_id for job in active if not job.externally_managed]
             )
 
     def get(self, job_id: str, owner_id: str | None = None) -> BackgroundJob | None:
@@ -525,8 +523,11 @@ class BackgroundJobRegistry:
         binding = self._binding
         resolved_turn_id = binding.turn_id if binding else ""
         resolved_step = binding.step_getter() if binding and binding.step_getter else None
+        if not job_id:
+            prefix = re.sub(r"[^a-z0-9_]+", "-", kind.lower()).strip("-") or "job"
+            job_id = f"{prefix}-{uuid4().hex}"
         job = BackgroundJob(
-            job_id=job_id or self._generate_id(kind),
+            job_id=job_id,
             kind=kind,
             label=format_job_label(label),
             owner_id=resolved_owner,
@@ -559,133 +560,94 @@ class BackgroundJobRegistry:
                 "started_at": job.started_at,
             },
         )
-        self._change_event.set()
+        self.change_event.set()
         return job
 
-    def _register_task_job(
-        self,
-        *,
-        lifetime: Literal["turn", "runtime"] = JOB_LIFETIME_TURN,
-        **job_meta: Any,
-    ) -> tuple[BackgroundJob, Callable[[], bool]]:
-        holder: list[BackgroundJob] = []
+    def track_monitor(self, job: BackgroundJob, task: asyncio.Task[Any]) -> None:
+        """Keep the pipe reader alive until it drains, even after the leader exits."""
+        job._task = task
 
-        def is_job_cancelled() -> bool:
-            if holder and holder[0]._cancel_requested:
-                return True
-            checker = self._binding.is_cancelled if self._binding is not None else None
-            return lifetime == JOB_LIFETIME_TURN and bool(checker and checker())
+        def drained(done: asyncio.Task[Any]) -> None:
+            job._task = None
+            self._prune_completed()
 
-        async def cancel_task(_reason: str | None, _preserve_output: bool) -> None:
-            job = holder[0]
-            job._cancel_requested = True
-            task = job._task
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=_CANCEL_GRACE_SECONDS)
-                except (asyncio.TimeoutError, asyncio.CancelledError, BaseException):
-                    pass
+        task.add_done_callback(drained)
 
-        job = self.register_job(lifetime=lifetime, cancel_fn=cancel_task, **job_meta)
-        holder.append(job)
-        return job, is_job_cancelled
-
-    def _retain_task(self, task: asyncio.Task[Any]) -> None:
-        self._retained_tasks.add(task)
-        task.add_done_callback(self._retained_tasks.discard)
-
-    def _settle_task_result(self, job: BackgroundJob, outcome: Any) -> None:
-        result = outcome if isinstance(outcome, ToolResult) else ToolResult(success=True, content=str(outcome))
-        self.settle(
-            job.job_id,
-            status="completed" if result.success else "failed",
-            cause="producer",
-            final_result=result,
-        )
-
-    def _settle_task_exception(
-        self,
-        job: BackgroundJob,
-        exc: BaseException,
-        *,
-        cancelled_result: ToolResult | None = None,
+    def _track_invocation(
+        self, job: BackgroundJob, task: asyncio.Task[Any], *,
+        receipt: ToolInterruptionReceipt | None = None,
+        result_extractor: Callable[[Any], ToolResult] | None = None,
     ) -> None:
-        if isinstance(exc, asyncio.CancelledError):
-            self.settle(
-                job.job_id,
-                status="cancelled",
-                cause=job._cancel_cause or ("model_kill" if job._cancel_requested else "turn_cancel"),
-                final_result=cancelled_result,
+        """The producer's actual exit is the only terminal transition, even on late cancellation."""
+        job._task = task
+
+        def finished(done: asyncio.Task[Any]) -> None:
+            if not job.externally_managed:
+                job._task = None  # Do not keep the entire invocation via Task.result().
+            if done.cancelled():
+                self.settle(job.job_id, status="cancelled", cause=job.cancel_cause or "turn_cancel",
+                            final_result=receipt.result if receipt else None)
+                return
+            try:
+                outcome = done.result()
+                result = result_extractor(outcome) if result_extractor else outcome
+                if not isinstance(result, ToolResult):
+                    result = ToolResult(success=True, content=str(result))
+            except Exception as exc:
+                result = ToolResult(success=False, error=f"Background job failed: {type(exc).__name__}: {exc}")
+            status = "completed" if result.success else "failed"
+            text = _result_text(result)
+            if not job.externally_managed and self._output_dir and len(text) > OUTPUT_REPLY_BYTES // 4:
+                # The producer has exited. Keep its result until the worker returns a bounded receipt.
+                save = asyncio.create_task(run_session_io(bound_output_text, text, self._output_dir, "job"))
+                job._task = save
+
+                def saved(worker: asyncio.Task[str]) -> None:
+                    job._task = None
+                    output = text if worker.cancelled() or worker.exception() else worker.result()
+                    self.settle(job.job_id, status=status, cause="producer",
+                                final_result=ToolResult(success=result.success, content=output))
+
+                save.add_done_callback(saved)
+            else:
+                self.settle(job.job_id, status=status, cause="producer", final_result=result)
+
+        task.add_done_callback(finished)
+
+    def _register_task_job(self, **job_meta: Any) -> tuple[BackgroundJob, Callable[[], bool]]:
+        job = self.register_job(**job_meta)
+        checker = self._binding.is_cancelled if self._binding else None
+
+        def cancelled() -> bool:
+            return job.cancel_cause is not None or (
+                job.lifetime == JOB_LIFETIME_TURN and bool(checker and checker())
             )
-            return
-        self.settle(
-            job.job_id,
-            status="failed",
-            cause="producer",
-            final_result=ToolResult(
-                success=False,
-                content="",
-                error=f"Background job failed: {type(exc).__name__}: {exc}",
-            ),
-        )
+
+        return job, cancelled
 
     def start_coroutine_job(
-        self,
-        *,
-        coro_factory: Callable[[], Awaitable[ToolResult]],
-        **job_meta: Any,
+        self, *, coro_factory: Callable[[], Awaitable[ToolResult]], **job_meta: Any,
     ) -> BackgroundJob:
-        """Start an async tool coroutine as a tracked background job."""
-        job, is_job_cancelled = self._register_task_job(**job_meta)
+        job, cancelled = self._register_task_job(**job_meta)
 
-        async def runner() -> None:
-            try:
-                with bind_tool_cancellation(is_job_cancelled):
-                    result = await coro_factory()
-                self._settle_task_result(job, result)
-            except BaseException as exc:
-                self._settle_task_exception(job, exc)
+        async def runner() -> ToolResult:
+            with bind_tool_cancellation(cancelled):
+                return await coro_factory()
 
-        task = asyncio.create_task(runner(), name=f"bg-job-{job.job_id}")
-        job._task = task
-        self._retain_task(task)
+        self._track_invocation(job, asyncio.create_task(runner(), name=f"bg-job-{job.job_id}"))
         return job
 
     def adopt_task_job(
-        self,
-        *,
-        task: asyncio.Task[Any],
-        cancel_scope: CancelScope,
-        receipt: ToolInterruptionReceipt | None = None,
-        owner_id: str | None = None,
-        result_extractor: Callable[[Any], ToolResult] | None = None,
-        **job_meta: Any,
+        self, *, task: asyncio.Task[Any], cancel_scope: CancelScope,
+        receipt: ToolInterruptionReceipt | None = None, owner_id: str | None = None,
+        result_extractor: Callable[[Any], ToolResult] | None = None, **job_meta: Any,
     ) -> BackgroundJob | None:
-        """Adopt an already-running foreground asyncio.Task into the background registry."""
-        resolved_owner = self._effective_owner(owner_id)
-        if not self.has_capacity(resolved_owner):
+        try:
+            job, cancelled = self._register_task_job(owner_id=owner_id, entry="handoff", **job_meta)
+        except BackgroundJobLimitError:
             return None
-
-        job, is_job_cancelled = self._register_task_job(
-            owner_id=resolved_owner, entry="handoff", enforce_limit=False, **job_meta,
-        )
-        job._task = task
-        cancel_scope.rebind(is_job_cancelled)
-
-        async def watch_adopted() -> None:
-            try:
-                outcome = await task
-                result = result_extractor(outcome) if result_extractor is not None else outcome
-                self._settle_task_result(job, result)
-            except BaseException as exc:
-                self._settle_task_exception(
-                    job,
-                    exc,
-                    cancelled_result=receipt.result if receipt is not None else None,
-                )
-
-        self._retain_task(asyncio.create_task(watch_adopted(), name=f"bg-watch-{job.job_id}"))
+        cancel_scope.rebind(cancelled)
+        self._track_invocation(job, task, receipt=receipt, result_extractor=result_extractor)
         return job
 
     def settle(
@@ -709,28 +671,21 @@ class BackgroundJobRegistry:
             job.exit_code = exit_code
         if final_result is not None:
             job.final_result = final_result
+            if not job.externally_managed:
+                size = utf8_size(_result_text(final_result))
+                if size > self.inline_output_bytes:
+                    job._unread_result_bytes = size
         if output_error is not None:
             job.output_error = output_error
         job.finished_at = time.time()
         job.awaited = job._waiters > 0
         job.output.finish()
 
-        self._record_session_event(
-            "job/settled",
-            {
-                "job_id": job.job_id,
-                "status": job.status,
-                "cause": job.cause,
-                "exit_code": job.exit_code,
-                "finished_at": job.finished_at,
-                "awaited": job.awaited,
-                "cancel_reason": job.cancel_reason,
-            },
-        )
+        self._record_session_event("job/settled", job.settlement())
         self._maybe_enqueue_notice(job)
         job._finished.set()
         job._output_ready.set()
-        self._change_event.set()
+        self.change_event.set()
         self._prune_completed()
         return True
 
@@ -754,12 +709,14 @@ class BackgroundJobRegistry:
         binding = self._binding
         if binding is None or binding.inject_queue is None or job.externally_managed:
             return
+        if job.lifetime == JOB_LIFETIME_TURN and job._run_token is not binding.run_token:
+            return
         if job.awaited or job.cause in {"model_kill", "turn_cancel", "session_end", "shutdown"}:
             return
 
         notice_text = self._render_completion_notice(job)
         injection_id = f"job-notice:{job.job_id}"
-        self._pending_notices[job.job_id] = injection_id
+        job.notice_pending = True
 
         binding.inject_queue.put_nowait(
             MessageInjection(
@@ -780,22 +737,19 @@ class BackgroundJobRegistry:
         meta_parts.append(f"elapsed: {elapsed:.1f}s")
         header = f"job {job.job_id} ({job.kind}: {job.label}) finished [{', '.join(meta_parts)}]"
 
-        body = ""
-        if job.final_result is not None:
-            result = job.final_result
-            body = result.content if result.success else (result.error or result.content or "")
-        elif job.output.size <= self.inline_output_bytes:
+        body = _result_text(job.final_result)
+        if job.final_result is None and job.output.size <= self.inline_output_bytes:
             body = job.output.peek_text()
 
         lines_out = ["<background_job_update>", header]
         if job.output_error:
             lines_out.append(f"Error: {job.output_error}")
         if body:
-            encoded = body.encode("utf-8", errors="replace")
-            if len(encoded) <= self.inline_output_bytes or "<persisted-output>" in body:
+            if not job._unread_result_bytes:
                 lines_out.extend(["Output:", body])
             else:
-                preview = encoded[: self.inline_output_bytes].decode("utf-8", errors="ignore")
+                encoded = body[:self.inline_output_bytes].encode("utf-8", errors="replace")
+                preview = encoded[:self.inline_output_bytes].decode("utf-8", errors="ignore")
                 lines_out.extend([
                     "Output (preview):",
                     preview,
@@ -812,18 +766,28 @@ class BackgroundJobRegistry:
 
     def mark_notice_committed(self, job_id: str) -> None:
         """Consume inline stream output once its completion notice has committed."""
-        self._pending_notices.pop(job_id, None)
         job = self._jobs.get(job_id)
-        if job is not None and job.final_result is None and job.output.size <= self.inline_output_bytes:
-            job.take_new_lines()
+        if job is not None:
+            job.notice_pending = False
+            if job.final_result is None and job.output.size <= self.inline_output_bytes:
+                job.take_new_lines()
         self._prune_completed()
 
     def _withdraw_pending_notice(self, job: BackgroundJob) -> None:
-        notice_id = self._pending_notices.get(job.job_id)
-        binding = self._binding
-        if notice_id and binding is not None and isinstance(binding.inject_queue, InjectionManager):
-            if binding.inject_queue.cancel(notice_id):
-                self._pending_notices.pop(job.job_id, None)
+        queue = self._binding.inject_queue if self._binding else None
+        if job.notice_pending and isinstance(queue, InjectionManager) and queue.cancel(f"job-notice:{job.job_id}"):
+            job.notice_pending = False
+
+    async def _take_output(self, job: BackgroundJob, pattern: str | None = None) -> list[str]:
+        if not job.output.spilled or self._output_dir is None:
+            return job.take_new_lines(pattern)
+        # Swap buffers before yielding so the monitor can continue appending.
+        snapshot = job.output.detach_readable()
+        if job.is_active:
+            job._output_ready.clear()
+        if snapshot is None:
+            return []
+        return await run_session_io(snapshot.consume, pattern, self._output_dir)
 
     async def read_output(
         self,
@@ -836,7 +800,7 @@ class BackgroundJobRegistry:
         filter_str: str | None = None,
     ) -> JobReadResult:
         job = self.get(job_id, owner_id)
-        if job is None:
+        if job is None or job.externally_managed:
             raise KeyError(job_id)
 
         steer_event: asyncio.Event | None = None
@@ -859,7 +823,7 @@ class BackgroundJobRegistry:
                         break
                     exited = job._poll_returncode_fn is not None and job._poll_returncode_fn() is not None
                     if wait_for == "output" and not exited:
-                        lines_now = job.take_new_lines(filter_str)
+                        lines_now = await self._take_output(job, filter_str)
                         if lines_now:
                             matched_lines.extend(lines_now)
                             break
@@ -871,7 +835,8 @@ class BackgroundJobRegistry:
                     waitables: list[Any] = [target_event.wait()]
                     if steer_event is not None:
                         waitables.append(steer_event.wait())
-                    done = await wait_first(waitables, min(remaining, _EXIT_POLL_SECONDS))
+                    timeout = min(remaining, _EXIT_POLL_SECONDS) if job._poll_returncode_fn else remaining
+                    done = await wait_first(waitables, timeout)
                     if steer_event is not None and steer_event.is_set():
                         user_steered = True
                         break
@@ -885,11 +850,11 @@ class BackgroundJobRegistry:
         if job.exit_code is None:
             self._reconcile_exited(job)
 
-        extra_lines = job.take_new_lines(filter_str)
+        extra_lines = await self._take_output(job, filter_str)
         combined = "\n".join(matched_lines + extra_lines if matched_lines else extra_lines)
         if not job.is_active and job.final_result is not None and not combined:
-            fr = job.final_result
-            combined = fr.content if fr.success else (fr.error or fr.content or "")
+            combined = _result_text(job.final_result)
+            job._unread_result_bytes = 0
 
         self._prune_completed()
         return JobReadResult(
@@ -915,12 +880,25 @@ class BackgroundJobRegistry:
         self._withdraw_pending_notice(job)
         was_active = job.is_active
         needs_cancel = job.is_live
-        if was_active:
+        first_stop = job.status == "running"
+        if first_stop:
             job.status = "stopping"
             job.cancel_reason = reason
-            job._cancel_requested = True
             job._cancel_cause = cause
-            self._change_event.set()
+            self.change_event.set()
+
+        if job._cancel_fn is None and job.task is not None and was_active:
+            task = job.task
+            if not task.done() and first_stop:
+                control = current_tool_run_control() or (self._binding.run_control if self._binding else None)
+                if control is not None:
+                    control.cancel_task(task)
+                    control.retain_cleanup_task(task, owner=("job", job_id))
+                else:
+                    task.cancel()
+            await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+            # Even if cancelled before its first await, the done callback owns settlement.
+            return job, ""
 
         if job._cancel_fn is not None and needs_cancel:
             try:
@@ -928,6 +906,7 @@ class BackgroundJobRegistry:
             except Exception as exc:
                 log.warning("jobs/cancel_failed job_id=%s error=%s", job_id, exc)
                 job.output_error = job.output_error or f"Job cancellation encountered an error: {exc}"
+                return job, ""
 
         if was_active:
             self.settle(
@@ -937,7 +916,7 @@ class BackgroundJobRegistry:
                 exit_code=job.exit_code,
                 output_error=job.output_error,
             )
-        tail = "\n".join(job.take_new_lines()) if preserve_output else ""
+        tail = "\n".join(await self._take_output(job)) if preserve_output else ""
         if not preserve_output:
             job.output.close()
         self._prune_completed()
@@ -955,7 +934,8 @@ class BackgroundJobRegistry:
             if isinstance(result, BaseException):
                 log.warning("jobs/cleanup_failed cause=%s job_id=%s error=%s", cause, job.job_id, result)
                 continue
-            cancelled.append(job.job_id)
+            if not job.is_active:
+                cancelled.append(job.job_id)
         return cancelled
 
     async def cancel_current_turn_jobs(self, *, cause: JobCause = "turn_cancel") -> list[str]:
@@ -990,25 +970,19 @@ class BackgroundJobRegistry:
         return await self._cancel_jobs([job for job in self._jobs.values() if job.is_live], cause=cause)
 
     def _prune_completed(self) -> None:
-        completed = sorted(
-            (
-                job
-                for job in self._jobs.values()
-                if not job.is_live
-                and not job.output.size
-                and not job.output_error
-                and job.job_id not in self._pending_notices
-            ),
-            key=lambda item: item.finished_at or item.started_at,
+        history = [job for job in self._jobs.values() if not job.externally_managed and not job.is_live]
+        excess = len(history) - self.max_retained_completed
+        if excess <= 0:
+            return
+        # Unread results and notices still count against the history budget.
+        evictable = sorted(
+            (job for job in history if not job._waiters and not job.unread_bytes and not job.notice_pending),
+            key=lambda job: job.finished_at or job.started_at,
         )
-        excess = len(completed) - self.max_retained_completed
-        for job in completed[: max(0, excess)]:
-            job.output.close()
-            self._jobs.pop(job.job_id, None)
+        self.release_completed([job.job_id for job in evictable[:excess]])
 
     def _record_session_event(self, event_type: str, data: dict[str, Any]) -> None:
-        target_log = self._binding.session_log if self._binding is not None else None
-        _append_session_event(target_log, event_type, data)
+        _append_session_event(self._session_log, event_type, data)
 
 
 _DEFAULT_REGISTRY = BackgroundJobRegistry()

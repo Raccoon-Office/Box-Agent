@@ -1,63 +1,124 @@
 {
-  "bash": [
-    {
-      "path": [
-        "input_schema",
-        "properties",
-        "lifetime",
-        "description"
-      ],
-      "before": "Optional background-process lifetime. 'turn' (default) is automatically reclaimed when the current turn ends. Use 'runtime' only when the user explicitly asks for a service or command to remain available after the final response; it remains manageable with bash_output/bash_kill until Box-Agent exits.",
-      "after": "Optional background-process lifetime. 'turn' (default) is automatically reclaimed when the current turn ends. Use 'runtime' only when the user explicitly asks for a service or command to remain available after the final response; it remains manageable with bash_output/bash_kill until Box-Agent exits. Fully consumed, completed shell history is limited to the most recent 128 records per runtime."
-    }
-  ],
-  "bash_output": [
-    {
-      "path": [
-        "description"
-      ],
-      "before": "Retrieves output from a running or completed background bash shell.\n\n        - Takes a bash_id parameter identifying the shell\n        - Always returns only new output since the last check\n        - Returns stdout and stderr output along with shell status\n        - Supports optional regex filtering to show only lines matching a pattern\n        - Use this tool when you need to monitor or check the output of a long-running shell\n        - Shell IDs can be found using the bash tool with run_in_background=true\n        - A `turn` shell is reclaimed when its turn ends; a `runtime` shell remains available until bash_kill or Box-Agent exit\n\n        Process status values:\n          - \"running\": Still executing\n          - \"completed\": Finished successfully\n          - \"failed\": Finished with error\n          - \"terminated\": Was terminated\n          - \"error\": Error occurred\n\n        Example: bash_output(bash_id=\"abc12345\")",
-      "after": "Read new combined stdout/stderr and status from background bash. Status is running, completed (exit 0), failed (nonzero exit), terminated, or error (read failure). Check status even when the read succeeded.\nFinish independent work first. If still waiting, call bash_output alone with wait_seconds=60 instead of sleep or polling. Both modes return on shell exit. Children may write more later.\nReads consume output. Unread lines are retained. Turn shells expire at turn end. Active or unread runtime shells survive until bash_kill or runtime exit. Only 128 drained, completed records are kept per runtime."
-    },
-    {
-      "path": [
-        "input_schema",
-        "properties"
-      ],
-      "before": {
-        "bash_id": {
-          "type": "string",
-          "description": "The ID of the background shell to retrieve output from. Shell IDs are returned when starting a command with run_in_background=true."
-        },
-        "filter_str": {
-          "type": "string",
-          "description": "Optional regular expression to filter the output lines. Only lines matching this regex will be included in the result. Any lines that do not match will no longer be available to read."
+  "controls": {
+    "job_list": {
+      "aliases": [],
+      "schema": {
+        "name": "job_list",
+        "description": "List background jobs in the current session with their IDs, kinds, statuses, lifetimes, and labels.",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
         }
-      },
-      "after": {
-        "bash_id": {
-          "type": "string",
-          "description": "ID from bash(run_in_background=true)."
-        },
-        "filter_str": {
-          "type": "string",
-          "description": "Optional regex. Nonmatching lines are consumed and discarded."
-        },
-        "wait_seconds": {
-          "type": "number",
-          "minimum": 0,
-          "maximum": 300,
-          "description": "Maximum wait in seconds (default 0). Timeout reads current status and output without stopping the process."
-        },
-        "wait_for": {
-          "type": "string",
-          "enum": [
-            "output",
-            "completion"
+      }
+    },
+    "job_output": {
+      "aliases": [],
+      "schema": {
+        "name": "job_output",
+        "description": "Read a background job: incremental output since the last read, or the final result of a finished job. Completions are delivered automatically when turn-scoped jobs finish; do not busy-poll or sleep on them. Finish independent work first, and only set wait=true when genuinely blocked on a running job or checking a long-running runtime service.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "job_id": {
+              "type": "string",
+              "description": "Background job ID returned when the job started or was promoted."
+            },
+            "wait": {
+              "type": "boolean",
+              "default": false,
+              "description": "Optional: block until new output or completion (or timeout_ms). A timeout leaves the job running and is not an error; user input releases the wait early."
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 300000,
+              "default": 30000,
+              "description": "Optional wait timeout in milliseconds when wait=true (default 30000, range 1-300000)."
+            },
+            "wait_for": {
+              "type": "string",
+              "enum": [
+                "output",
+                "completion"
+              ],
+              "default": "output",
+              "description": "When wait=true, return on new matching output (default) or only on completion."
+            },
+            "filter_str": {
+              "type": "string",
+              "description": "Optional regex pattern to filter output lines. Non-matching lines are consumed."
+            }
+          },
+          "required": [
+            "job_id"
           ],
-          "description": "With wait_seconds, wait for new matching lines (output, default) or exit only (completion)."
+          "additionalProperties": false
+        }
+      }
+    },
+    "job_kill": {
+      "aliases": [],
+      "schema": {
+        "name": "job_kill",
+        "description": "Stop a running background job by its job_id and clean up its resources. Works for both turn-scoped jobs and runtime services, returning final status and any remaining output.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "job_id": {
+              "type": "string",
+              "description": "The ID of the background job to stop."
+            },
+            "reason": {
+              "type": "string",
+              "description": "Optional short reason recorded in logs."
+            }
+          },
+          "required": [
+            "job_id"
+          ],
+          "additionalProperties": false
         }
       }
     }
-  ]
+  },
+  "parameters": {
+    "bash": {
+      "lifetime": {
+        "type": "string",
+        "enum": [
+          "turn",
+          "runtime"
+        ],
+        "description": "Optional background-job lifetime. 'turn' (default) is for bounded work and checks that belong to this turn: the turn stays open until turn-scoped jobs finish or are stopped with job_kill, and completions are delivered automatically. Use 'runtime' only for long-lived services that should keep running after the final response (e.g. a dev/preview server the user wants to inspect): 'runtime' jobs do not block turn completion and stay alive until job_kill, a restart, or client exit.",
+        "default": "turn"
+      },
+      "timeout": {
+        "type": "integer",
+        "description": "Optional: Foreground wait threshold in seconds (default: 300, max: 1200). On expiry the command moves to a background job instead of being killed. Only applies to foreground commands.",
+        "minimum": 1,
+        "maximum": 1200,
+        "default": 300
+      },
+      "run_in_background": {
+        "type": "boolean",
+        "description": "Optional: Set to true to run the command in the background and return a job_id immediately. Use job_output, job_list, and job_kill to inspect or stop it.",
+        "default": false
+      }
+    },
+    "sub_agent": {
+      "run_in_background": {
+        "type": "boolean",
+        "default": false,
+        "description": "Optional: set true to run this sub-agent asynchronously as a turn-scoped background job and return a job_id immediately. Completion is delivered automatically before the turn ends."
+      }
+    },
+    "execute_code": {
+      "run_in_background": {
+        "type": "boolean",
+        "default": false,
+        "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Use a distinct session_id if running another cell concurrently."
+      }
+    }
+  }
 }

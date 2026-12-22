@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import codecs
+import os
+import re
+import tempfile
 from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
@@ -114,20 +118,144 @@ class OutputCapture:
         return reply
 
 
+def utf8_size(text: str) -> int:
+    """Count bytes without allocating a second full copy of a large result."""
+    return sum(
+        len(text[offset:offset + _CHUNK_CHARS].encode("utf-8", errors="replace"))
+        for offset in range(0, len(text), _CHUNK_CHARS)
+    )
+
+
 def bound_output_text(
     text: str, directory: Path, label: str = "result", *, inline_limit: int = OUTPUT_REPLY_BYTES,
     with_reference: bool = False,
 ) -> str:
     """Last defense for final text, including custom kernels and result hooks."""
-    if len(text) <= inline_limit // 4:
+    if len(text) <= inline_limit // 4 or (len(text) <= inline_limit and utf8_size(text) <= inline_limit):
         return text.encode("utf-8", errors="replace").decode("utf-8")
-    if len(text) <= inline_limit:
-        size = sum(
-            len(text[offset:offset + _CHUNK_CHARS].encode("utf-8", errors="replace"))
-            for offset in range(0, len(text), _CHUNK_CHARS)
-        )
-        if size <= inline_limit:
-            return text.encode("utf-8", errors="replace").decode("utf-8")
     capture = OutputCapture(directory, label)
     capture.append(text)
     return capture.finish(with_reference=with_reference)
+
+
+MAX_JOB_OUTPUT_CHARS = 50_000
+READ_CHUNK_BYTES = 64 * 1024
+SPOOL_MEMORY_BYTES = 256 * 1024
+
+
+def truncate_middle_output(
+    text: str,
+    label: str = "output",
+    limit: int = MAX_JOB_OUTPUT_CHARS,
+    *,
+    tip: str = "",
+) -> tuple[str, int]:
+    """Bound text to ``limit`` payload chars using a 40%-head / 60%-tail split."""
+    if not text or len(text) <= limit:
+        return text, 0
+    head_n = limit * 2 // 5
+    tail_n = limit - head_n
+    dropped = len(text) - limit
+    suffix = f" {tip}" if tip else ""
+    marker = (
+        f"\n\n...[{label} truncated: dropped {dropped:,} chars "
+        f"(showing first {head_n:,} + last {tail_n:,} of {len(text):,}).{suffix}]...\n\n"
+    )
+    return text[:head_n] + marker + text[-tail_n:], dropped
+
+
+class JobOutputBuffer:
+    """Unread bytes, spilling to a private temporary file above the RAM budget."""
+
+    def __init__(self, *, max_memory_bytes: int | None = None) -> None:
+        self._max_memory_bytes = SPOOL_MEMORY_BYTES if max_memory_bytes is None else max_memory_bytes
+        self._stream: tempfile.SpooledTemporaryFile | None = None
+        self.size = 0
+        self._readable = 0
+
+    def append(self, data: bytes) -> None:
+        if not data:
+            return
+        if self._stream is None:
+            self._stream = tempfile.SpooledTemporaryFile(max_size=self._max_memory_bytes)
+        self._stream.seek(0, os.SEEK_END)
+        self._stream.write(data)
+        last_newline = data.rfind(b"\n")
+        if last_newline >= 0:
+            self._readable = self.size + last_newline + 1
+        self.size += len(data)
+
+    def finish(self) -> None:
+        """Expose the final unterminated line once writing has stopped."""
+        self._readable = self.size
+
+    def peek_text(self) -> str:
+        """Return currently readable text without consuming the buffer."""
+        if not self._readable or self._stream is None:
+            return ""
+        self._stream.seek(0)
+        data = self._stream.read(self._readable)
+        text = data.decode("utf-8", errors="replace")
+        return text[:-1] if text.endswith("\n") else text
+
+    @property
+    def spilled(self) -> bool:
+        return self._readable > self._max_memory_bytes
+
+    def detach_readable(self) -> JobOutputBuffer | None:
+        """Transfer complete lines to a reader, leaving any partial line with the producer."""
+        if not self._readable or self._stream is None:
+            return None
+        snapshot = JobOutputBuffer(max_memory_bytes=self._max_memory_bytes)
+        tail = JobOutputBuffer(max_memory_bytes=self._max_memory_bytes)
+        if self.size > self._readable:
+            self._stream.seek(self._readable)
+            try:
+                while chunk := self._stream.read(READ_CHUNK_BYTES):
+                    tail.append(chunk)
+                self._stream.truncate(self._readable)
+            except BaseException:
+                tail.close()
+                raise
+        snapshot._stream, snapshot.size = self._stream, self._readable
+        self._stream, self.size, self._readable = tail._stream, tail.size, 0
+        return snapshot
+
+    def take_lines(self, filter_pattern: str | None = None) -> list[str]:
+        snapshot = self.detach_readable()
+        return snapshot.consume(filter_pattern) if snapshot else []
+
+    def consume(self, filter_pattern: str | None, directory: Path | None = None) -> list[str]:
+        """Read a detached stream. Regex matching requires at most one whole line at a time."""
+        assert self._stream is not None
+        try:
+            pattern = re.compile(filter_pattern) if filter_pattern else None
+        except re.error:
+            pattern = None
+        try:
+            self._stream.seek(0)
+            raw_lines = iter(self._stream.readline, b"")
+            if directory is None:
+                lines = (line.decode("utf-8", errors="replace").removesuffix("\n") for line in raw_lines)
+                return [line for line in lines if pattern is None or pattern.search(line)]
+            capture = OutputCapture(directory, "job")
+            if pattern is None:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                while chunk := self._stream.read(READ_CHUNK_BYTES):
+                    capture.append(decoder.decode(chunk))
+                capture.append(decoder.decode(b"", final=True))
+            else:
+                for raw in raw_lines:
+                    line = raw.decode("utf-8", errors="replace")
+                    if pattern.search(line.removesuffix("\n")):
+                        capture.append(line)
+            text = capture.finish()
+            return [text.removesuffix("\n")] if text else []
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        if self._stream is not None:
+            self._stream.close()
+        self._stream = None
+        self.size = self._readable = 0

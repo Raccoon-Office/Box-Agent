@@ -5099,13 +5099,13 @@ async def test_acp_binds_cumulative_real_user_text_to_bash_env(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_prompt_reclaims_background_bash_at_turn_end(tmp_path):
+async def test_acp_prompt_waits_for_background_bash_at_turn_end(tmp_path):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
         tools=ToolsConfig(enable_sub_agent=False),
     )
-    agent = BoxACPAgent(DummyConn(), config, BackgroundBashLLM(), [], "system")
+    agent = BoxACPAgent(DummyConn(), config, BackgroundBashLLM(command="echo finished"), [], "system")
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -5116,7 +5116,8 @@ async def test_acp_prompt_reclaims_background_bash_at_turn_end(tmp_path):
         )
 
         assert response.stopReason == "end_turn"
-        assert bash_tool.job_registry.active_jobs(bash_tool.process_owner_id) == []
+        jobs = bash_tool.job_registry.list_jobs(bash_tool.process_owner_id)
+        assert len(jobs) == 1 and jobs[0].status == "completed" and jobs[0].exit_code == 0
     finally:
         await bash_tool.cleanup_background_processes()
         await agent.aclose()
@@ -5252,6 +5253,8 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
             await agent.resume_session(str(tmp_path), first.sessionId)
             state = agent._sessions[first.sessionId]
             tools = state.agent.tools
+            assert tools["bash"].job_registry is original_tools["bash"].job_registry
+            assert state.agent.session_log.unnotified_lost_jobs() == []
             # Exercise the model-facing exposure as well as direct execution.
             offered = state.agent.mcp_tool_exposure.prepare_tools(
                 list(tools.values())
@@ -5283,10 +5286,23 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
         assert stopped.success
         assert service_job.process.returncode is not None
         assert not service_job.is_live
+
+        # Even when there is no longer a live service, a replacement handle
+        # can consume output that arrived just before rebinding.
+        finished = await tools["bash"].execute(
+            command="echo final-line", run_in_background=True, lifetime="runtime",
+        )
+        job = state.job_registry.get(finished.bash_id)
+        await asyncio.wait_for(job.task, 3)
+        await agent.resume_session(str(tmp_path), first.sessionId)
+        rebound = agent._sessions[first.sessionId].agent.tools
+        output = await rebound["job_output"].execute(job_id=finished.bash_id)
+        assert output.success and "final-line" in output.content
     finally:
         await original_tools["bash"].cleanup_background_processes()
         await peer_tools["bash"].cleanup_background_processes()
         await agent.aclose()
+    assert not agent._job_registries
 
 
 @pytest.mark.asyncio

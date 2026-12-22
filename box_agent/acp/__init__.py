@@ -139,9 +139,6 @@ from box_agent.tools.bash_tool import (
 )
 from box_agent.tools.jobs import (
     BackgroundJobRegistry,
-    JobKillTool,
-    JobListTool,
-    JobOutputTool,
     default_job_registry,
 )
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
@@ -1186,6 +1183,7 @@ def _prompt_blocks_for_trace(prompt: list[Any]) -> list[Any]:
 class SessionState(AgentSession):
     """ACP metadata layered over the independent Agent session state."""
 
+    job_registry: BackgroundJobRegistry | None = field(default=None, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
@@ -1771,6 +1769,7 @@ class BoxACPAgent:
             except BaseException as error:
                 errors.append(error)
             if state._closed:
+                self._detach_jobs(state)
                 if state.agent.session_log is not None:
                     await run_session_write(state.agent.session_log, state.agent.session_log.close)
                 self._sessions.pop(handle, None)
@@ -2234,13 +2233,27 @@ class BoxACPAgent:
         for handle, state in idle[:-self._MAX_IDLE_SESSIONS]:
             self._start_retirement(handle, state, idle=True)
 
-    async def _release_session(self, handle: str, state: SessionState, *, close_browser: bool) -> None:
+    def _detach_jobs(self, state: SessionState, *, rebinding: bool = False) -> None:
+        registry = state.job_registry
+        if registry is None:
+            return
+        registry.attach_session_log(None)
+        # Preserve unread output across a handle replacement, including when
+        # the service finishes just before the new writer is attached.
+        if not rebinding and not registry.has_live_jobs():
+            self._job_registries.pop(registry.default_owner_id, None)
+            registry.release_completed()
+
+    async def _release_session(
+        self, handle: str, state: SessionState, *, close_browser: bool, rebinding: bool = False,
+    ) -> None:
         await self._mcp_apps.close_session(handle)
         await state.aclose()
         for tool in state.agent.tools.values():
             shutdown = getattr(tool, "shutdown_owned_sessions", None)
             if callable(shutdown) and getattr(tool, "process_owner_id", ""):
                 await shutdown()
+        self._detach_jobs(state, rebinding=rebinding)
         store = state.agent.session_log
         if store is not None:
             try:
@@ -2507,6 +2520,7 @@ class BoxACPAgent:
 
         async def retire() -> None:
             try:
+                self._detach_jobs(state)
                 store = state.agent.session_log
                 if store is not None and not store._closed:
                     def seal_history() -> None:
@@ -3241,6 +3255,9 @@ class BoxACPAgent:
         session_log_restored = False
         auto_title_pending, session_title = not utility, None
         resumed = False
+        session_jobs = self._job_registries.get(bash_process_owner_id) or BackgroundJobRegistry(
+            owner_id=bash_process_owner_id,
+        )
         if upstream_session_id:
             for existing_handle, existing_state in list(self._sessions.items()):
                 if existing_state.upstream_session_id != upstream_session_id and existing_handle != session_id:
@@ -3248,7 +3265,7 @@ class BoxACPAgent:
                 existing_log = existing_state.agent.session_log
                 if existing_log is not None:
                     existing_log.assert_workspace(workspace)
-                await self._release_session(existing_handle, existing_state, close_browser=True)
+                await self._release_session(existing_handle, existing_state, close_browser=True, rebinding=True)
 
             def open_log():
                 # Retain ownership even if cancellation arrives before the
@@ -3285,12 +3302,16 @@ class BoxACPAgent:
                     await SkillRuntime(restore_loader, allow_partial_restore=True).arestore_records(session_projection.skills)
                     session_log_restored = session_projection.has_messages
                     try:
+                        session_jobs.attach_session_log(session_log)
+                        owned_jobs = session_jobs.recovery_snapshot()
                         session_projection = await run_session_write(
                             session_log, session_log.prepare_resume_projection, session_projection,
+                            **({"owned_jobs": owned_jobs} if owned_jobs else {}),
                         )
                     except OSError as exc:
                         raise _session_storage_error(exc, "restore") from exc
             except BaseException as error:
+                session_jobs.attach_session_log(None)
                 if session_log is not None:
                     try:
                         await run_session_write(session_log, session_log.close)
@@ -3345,7 +3366,7 @@ class BoxACPAgent:
                     memory_manager=self._memory, hooks=self._hooks,
                     skill_loader=session_skill_loader, mcp_task=self._mcp_task,
                     skill_task=self._skill_task, session_log=session_log,
-                    workspace_tools_factory=add_workspace_tools,
+                    workspace_tools_factory=partial(add_workspace_tools, job_registry=session_jobs),
                     capability_state_provider=self._sub_agent_capability_state,
                     skill_access_filter=skill_access_filter,
                     skill_catalog_filter=lambda skill: _connector_skill_is_available(
@@ -3471,18 +3492,7 @@ class BoxACPAgent:
                     if isinstance(runtime_tool, JupyterSandboxTool):
                         runtime_environment_tool.runtime_env.update(runtime_tool.runtime_env)
                         runtime_tool.runtime_preparer = runtime_environment_tool.ensure_python
-            session_job_registry = self._job_registries.setdefault(
-                bash_process_owner_id,
-                BackgroundJobRegistry(owner_id=bash_process_owner_id),
-            )
             for tool in tools:
-                # Keep Bash and background job ownership across a rebind while other
-                # process-backed tools (notably Python kernels) remain handle-scoped.
-                if isinstance(tool, (BashTool, JobOutputTool, JobListTool, JobKillTool)):
-                    tool.process_owner_id = bash_process_owner_id
-                    tool.job_registry = session_job_registry
-                elif isinstance(tool, JupyterSandboxTool):
-                    tool.job_registry = session_job_registry
                 if isinstance(tool, SkillHubInstallTool):
                     tool._skill_loader = session_skill_loader
 
@@ -3593,6 +3603,7 @@ class BoxACPAgent:
             response = NewSessionResponse(**kwargs)
             state.session_capabilities = response.field_meta["capabilities"].copy()
         except BaseException as error:
+            session_jobs.attach_session_log(None)
             from box_agent.session_assembly import attach_cleanup_error
 
             # Until publication, this initializer owns both the managed session
@@ -3629,6 +3640,9 @@ class BoxACPAgent:
         if dormant is not None and dormant.device_wake_orgs is not None and state.device_delegations is not None:
             for turn, org in dormant.device_wake_orgs.items():
                 state.device_delegations.bind_turn_org(turn, org)
+        session_jobs.attach_session_log(session_log)
+        state.job_registry = session_jobs
+        self._job_registries[bash_process_owner_id] = session_jobs
         self._sessions[session_id] = state
         if not load_existing:
             self._start_session_title(session_id, state)
@@ -3984,6 +3998,7 @@ class BoxACPAgent:
                     await state.aclose()
                 finally:
                     try:
+                        self._detach_jobs(state)
                         await run_session_write(state.agent.session_log, state.agent.session_log.close)
                     finally:
                         self._sessions.pop(session_id, None)

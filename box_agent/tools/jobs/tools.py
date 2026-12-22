@@ -5,17 +5,16 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from ..base import Tool, ToolInvocationContext, ToolResult
+from ..base import JobAwareTool, ToolInvocationContext, ToolResult
 from .registry import (
     BackgroundJob,
     BackgroundJobRegistry,
-    MAX_JOB_OUTPUT_CHARS,
     _DEFAULT_WAIT_TIMEOUT_MS,
     _MAX_WAIT_TIMEOUT_MS,
     _MIN_WAIT_TIMEOUT_MS,
     default_job_registry,
-    truncate_middle_output,
 )
+from ..output_capture import MAX_JOB_OUTPUT_CHARS, truncate_middle_output
 
 
 def _format_job_status_footer(job: BackgroundJob, *, user_steered: bool = False) -> str:
@@ -28,7 +27,7 @@ def _format_job_status_footer(job: BackgroundJob, *, user_steered: bool = False)
     return f"[{', '.join(parts)}]"
 
 
-class _BaseJobTool(Tool):
+class _BaseJobTool(JobAwareTool):
     """Shared registry/owner wiring and bounded result formatting for job controls."""
 
     def __init__(
@@ -40,21 +39,12 @@ class _BaseJobTool(Tool):
         self.job_registry = job_registry or default_job_registry()
         self.process_owner_id = process_owner_id
 
-    async def _invoke_validated(
-        self,
-        arguments: dict[str, Any],
-        *,
-        context: ToolInvocationContext | None,
-    ) -> ToolResult:
-        return await self.execute(**arguments, _invocation_context=context)
-
-    def _resolve_registry(self, context: ToolInvocationContext | None) -> BackgroundJobRegistry:
-        if context is not None and context.job_registry is not None:
-            return context.job_registry
-        return self.job_registry
+    def _public_jobs(self, registry: BackgroundJobRegistry) -> list[BackgroundJob]:
+        # Plugin channels have a separate collection protocol and write-scope receipts.
+        return [job for job in registry.list_jobs(self.process_owner_id) if not job.externally_managed]
 
     def _not_found(self, job_id: str, registry: BackgroundJobRegistry) -> ToolResult:
-        available = [job.job_id for job in registry.list_jobs(self.process_owner_id)]
+        available = [job.job_id for job in self._public_jobs(registry)]
         return ToolResult(
             success=False,
             error=f"Job not found: {job_id}. Available: {available or 'none'}",
@@ -234,7 +224,7 @@ class JobListTool(_BaseJobTool):
         _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         registry = self._resolve_registry(_invocation_context)
-        jobs = registry.list_jobs(self.process_owner_id)
+        jobs = self._public_jobs(registry)
         if not jobs:
             return ToolResult(success=True, content="(no background jobs)", raw_output={"jobs": []})
         lines = [
@@ -292,7 +282,7 @@ class JobKillTool(_BaseJobTool):
     ) -> ToolResult:
         registry = self._resolve_registry(_invocation_context)
         existing = registry.get(job_id, self.process_owner_id)
-        if existing is None:
+        if existing is None or existing.externally_managed:
             return self._not_found(job_id, registry)
         was_active = existing.is_active
         job, remaining = await registry.kill(
@@ -302,6 +292,11 @@ class JobKillTool(_BaseJobTool):
             cause="model_kill",
             preserve_output=True,
         )
-        summary = f"Stopped job {job.job_id}." if was_active else f"Job {job.job_id} had already finished."
+        if job.status == "stopping":
+            summary = f"Stop requested for {job.job_id}. Cleanup is pending. Verify its outcome before retrying."
+        elif was_active and job.status == "cancelled":
+            summary = f"Stopped job {job.job_id}."
+        else:
+            summary = f"Job {job.job_id} had already finished."
         body = f"{summary}\n{remaining}".strip() if remaining else summary
         return self._format_result(job, body, extra_raw={"was_active": was_active})

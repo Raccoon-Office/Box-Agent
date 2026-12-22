@@ -121,11 +121,7 @@ def bind_tool_cancellation(
     """Carry cancellation through ordinary and delegated invocation wrappers."""
     parent = _cancel_checker.get()
     scope = _turn_control.set(control) if control is not None else None
-    if isinstance(is_cancelled, CancelScope):
-        checker: Callable[[], bool] = is_cancelled
-    else:
-        checker = lambda: is_cancelled() or (parent is not None and parent())
-    token = _cancel_checker.set(checker)
+    token = _cancel_checker.set(lambda: is_cancelled() or (parent is not None and parent()))
     try:
         yield
     finally:
@@ -393,6 +389,20 @@ class Tool:
                 "parameters": self.parameters,
             },
         }
+
+
+class JobAwareTool(Tool):
+    """Prefer a nested run's registry over the session default."""
+
+    uses_invocation_context = True
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        return await self.execute(**arguments, _invocation_context=context)
+
+    def _resolve_registry(self, context: ToolInvocationContext | None):
+        return getattr(context, "job_registry", None) or self.job_registry
 
 
 def tool_call_name_variants(name: str) -> tuple[str, ...]:

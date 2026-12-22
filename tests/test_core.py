@@ -5398,12 +5398,13 @@ async def test_max_parallel_tools_caps_concurrency():
 
 
 @pytest.mark.asyncio
-async def test_parallel_tool_timeout_keeps_completed_siblings():
+async def test_parallel_tool_timeout_keeps_completed_siblings(monkeypatch):
     class PartlyHangingTool(Tool):
         parallel_safe = True
 
         def __init__(self):
             self.cancelled = False
+            self.fast_completed = False
 
         @property
         def name(self):
@@ -5424,9 +5425,14 @@ async def test_parallel_tool_timeout_keeps_completed_siblings():
                 finally:
                     self.cancelled = True
             await asyncio.sleep(0.01)
+            self.fast_completed = True
             return ToolResult(success=True, content=f"ok:{task}")
 
     probe = PartlyHangingTool()
+    # The timeout must occur after the fast sibling finishes, regardless of event-loop load.
+    monkeypatch.setattr(
+        "box_agent.tools.engine.scheduler.perf_counter", lambda: 0.04 if probe.fast_completed else 0.0,
+    )
     responses = [
         LLMResponse(
             content="",

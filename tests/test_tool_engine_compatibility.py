@@ -212,15 +212,6 @@ _EMAIL_SCHEMAS = json.loads(
 _VIDEO_SCHEMA = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/video_schema.json").read_text(encoding="utf-8")
 )
-_BASH_LIFETIME_PARAMETER = (
-    "Optional background-process lifetime. 'turn' (default) is for the agent's own checks, such as "
-    "previewing a page it built: bash_kill it as soon as the check is done; anything left is reclaimed "
-    "when the turn ends. Use 'runtime' only when the user explicitly wants to use the service or command "
-    "after the final response (e.g. 'start it so I can look'): after validating, close only the automation "
-    "browser and keep the shell running; the final response gives the URL and bash_id and says it runs "
-    "until bash_kill, a Box-Agent restart or client exit. Fully consumed, completed shell history is "
-    "limited to the most recent 128 records per runtime."
-)
 _COMPACT_EXECUTOR_DESCRIPTIONS = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/compact_executor_descriptions.json").read_text(encoding="utf-8")
 )
@@ -487,12 +478,10 @@ def _assert_schema_contract(tools, profile):
         "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines for a bounded page."},
         "revision": {"type": "string", "description": "Version returned by a previous page; restart if it changed."},
     })
+    expected.update(deepcopy(_BACKGROUND_OUTPUT_SCHEMA_CHANGES["controls"]))
     index = build_tool_name_index(tools)
     expected_call_names = set()
     for tool in tools:
-        if tool.name in _JOB_CONTROLS:
-            expected_call_names.update((tool.name, tool.name.replace("_", "-")))
-            continue
         baseline_name = next(
             (old for old, new in _C5_SCHEMA_CHANGES["renames"].items() if new == tool.name),
             tool.name,
@@ -510,7 +499,6 @@ def _assert_schema_contract(tools, profile):
             *_BROWSER_MODE_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_CONTEXT_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_LABEL_SCHEMA_CHANGES.get(tool.name, ()),
-            *_BACKGROUND_OUTPUT_SCHEMA_CHANGES.get(tool.name, ()),
             *_JSONL_DESCRIPTION_CHANGES.get(tool.name, ()),
         ):
             target = entry["schema"]
@@ -703,15 +691,9 @@ def _assert_schema_contract(tools, profile):
                     "was intentionally abandoned; pass content=''."
                 ),
             }
-        if tool.name == "bash":
-            lifetime = entry["schema"]["input_schema"]["properties"]["lifetime"]
-            assert lifetime["description"].startswith("Optional background-process lifetime. 'turn' (default) is automatically")
-            lifetime["description"] = tool.parameters["properties"]["lifetime"]["description"]
-            entry["schema"]["input_schema"]["properties"]["timeout"]["description"] = tool.parameters["properties"]["timeout"]["description"]
-            entry["schema"]["input_schema"]["properties"]["run_in_background"]["description"] = tool.parameters["properties"]["run_in_background"]["description"]
-        if tool.name == "sub_agent":
-            entry["schema"]["input_schema"]["properties"]["run_in_background"] = deepcopy(
-                tool.parameters["properties"]["run_in_background"]
+        if tool.name in _BACKGROUND_OUTPUT_SCHEMA_CHANGES["parameters"]:
+            entry["schema"]["input_schema"]["properties"].update(
+                _BACKGROUND_OUTPUT_SCHEMA_CHANGES["parameters"][tool.name]
             )
         if tool.name == "execute_code":
             properties = entry["schema"]["input_schema"]["properties"]
@@ -725,13 +707,8 @@ def _assert_schema_contract(tools, profile):
                     "this kernel session; a path change requires a new session_id."
                 ),
             }
-            properties["run_in_background"] = deepcopy(
-                tool.parameters["properties"]["run_in_background"]
-            )
         if tool.name in _COMPACT_EXECUTOR_DESCRIPTIONS:
-            entry["schema"]["description"] = (
-                tool.description if tool.name == "bash" else _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
-            )
+            entry["schema"]["description"] = _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
         if tool.name == "execute_code":
             anchor = "Use only application-managed Python."
             assert entry["schema"]["description"].count(anchor) == 1
@@ -923,11 +900,10 @@ async def test_setup_preserves_shared_resources_and_session_owners(isolated_setu
     assert tools["sandbox_status"]._bound_sandbox_tool is tools["execute_code"]
     assert tools["execute_code"].process_owner_id == "session-a"
     for name in ("job_output", "job_list", "job_kill"):
-        base = next(tool for tool in assembly.base_tools if tool.name == name)
-        assert base.process_owner_id is None
-        assert tools[name] is not base
+        assert all(tool.name != name for tool in assembly.base_tools)
         assert tools[name].process_owner_id == tools["bash"].process_owner_id == "session-a"
-        assert sum(tool.name == name for tool in assembly.tools) == 2
+        assert tools[name].job_registry is tools["bash"].job_registry is tools["execute_code"].job_registry
+        assert sum(tool.name == name for tool in assembly.tools) == 1
 
     other = await _assemble(
         isolated_setup, flags={"enable_bash": True, "enable_todo": True},

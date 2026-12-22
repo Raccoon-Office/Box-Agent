@@ -189,12 +189,15 @@ class DefaultToolEngine:
         self._execution_targets: dict[str, Tool] = {}
         self._job_registry = context.job_registry
         if self._job_registry is not None:
+            output_directory = getattr(context.result_storage, "output_directory", None)
             self._job_registry.bind_run(
+                output_dir=output_directory(context.session_id) if callable(output_directory) else None,
                 session_log=context.session_log,
                 inject_queue=context.inject_queue,
                 turn_id=context.turn_id,
                 step_getter=context.step_getter,
                 is_cancelled=context.is_cancelled,
+                run_control=context.run_control,
             )
         self._scheduler = ToolEngine(
             tools=self._execution_targets, is_cancelled=context.is_cancelled,
@@ -207,7 +210,9 @@ class DefaultToolEngine:
             web_search_concurrency=options.web_search_concurrency,
             web_search_tool_name="web_search",
             passthrough_exceptions=(SessionLogDurabilityError,),
-            adopt_job=self._adopt_background_job if self._job_registry is not None else None,
+            # A bare SDK toolset without job controls must retain checkpoint handoff.
+            adopt_job=self._adopt_background_job if self._job_registry is not None
+            and "job_output" in self._tools else None,
         )
 
     async def aclose(self) -> None:
@@ -500,7 +505,7 @@ class DefaultToolEngine:
                 return value
         return tool_name
 
-    def _start_background_call(self, call: ToolCallRecord) -> ToolResult:
+    def _start_background_call(self, call: ToolCallRecord, request: ToolInvocationRequest) -> ToolResult:
         tool = call.target
         assert tool is not None
         if tool.invocation_may_require_user_input(call.arguments):
@@ -519,12 +524,10 @@ class DefaultToolEngine:
         exec_args, arg_error = tool.prepare_arguments(dict(call.arguments))
         if arg_error is not None:
             return arg_error
-        base_context = self._invocation_context(call)
         label = self._background_job_label(call.name, exec_args)
 
         async def _run_in_bg() -> ToolResult:
-            ctx = replace(base_context, event_queue=None, job_registry=None)
-            result = await tool.invoke_validated(exec_args, context=ctx)
+            result = await self._scheduler.invoke_background(replace(request, arguments=exec_args), tool)
             if result.permission_request is not None:
                 return ToolResult(
                     success=False,
@@ -553,7 +556,6 @@ class DefaultToolEngine:
                 error=str(exc),
                 raw_output={"code": "BACKGROUND_JOB_LIMIT", "active_jobs": exc.active_ids},
             )
-        call.invoked = True
         return ToolResult(
             success=True,
             content=(
@@ -613,6 +615,13 @@ class DefaultToolEngine:
             result = ToolResult(
                 success=False, content="", error=error or "", raw_output=call.hook_rejection,
             ) if not call.allowed or error else None
+        request = ToolInvocationRequest(
+            call.call_id, call.name, call.arguments, immediate_result=result,
+            on_invoke=lambda: setattr(call, "invoked", True),
+            invocation_context=self._invocation_context(call),
+            admission_check=(lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or self._context.policy_error(call.name, call.arguments)) if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
+        )
+
         if (
             result is None
             and call.allowed
@@ -621,13 +630,8 @@ class DefaultToolEngine:
             and call.arguments.get("run_in_background") is True
             and not (call.name == "sub_agent" and current_jobs() is not None)
         ):
-            result = self._start_background_call(call)
-        return ToolInvocationRequest(
-            call.call_id, call.name, call.arguments, immediate_result=result,
-            on_invoke=lambda: setattr(call, "invoked", True),
-            invocation_context=self._invocation_context(call),
-            admission_check=(lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or self._context.policy_error(call.name, call.arguments)) if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
-        )
+            return replace(request, immediate_result=self._start_background_call(call, request))
+        return request
 
     def _invocation_context(self, call: ToolCallRecord) -> ToolInvocationContext:
         return ToolInvocationContext(

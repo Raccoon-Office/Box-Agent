@@ -1062,33 +1062,9 @@ async def _run_agent_loop_impl(
             skill_subjects=tuple(s for s in subjects if s.kind == "skill"), workspace=workspace_dir or "",
         )
 
-    # Resolve session-scoped background job registry from offered tools when present.
-    # Never share the process-wide fallback singleton or an already-bound parent registry
-    # (e.g. a sub-agent inheriting parent BashTool) so nested/concurrent runs cannot overwrite _binding.
-    from ..tools.jobs import BackgroundJobRegistry, default_job_registry
+    from ..tools.jobs import BackgroundJobRegistry
 
-    fallback_registry = default_job_registry()
-    job_registry = (
-        None
-        if call_kind == "subagent_step"
-        else next(
-            (
-                reg
-                for tool in tools.values()
-                if (reg := getattr(tool, "job_registry", None)) is not None
-                and reg is not fallback_registry
-                and not reg.is_bound
-            ),
-            None,
-        )
-    )
-    if job_registry is None and any(
-        getattr(tool, "job_registry", None) is not None
-        or getattr(tool, "background_capable", False)
-        or getattr(tool, "supports_parallel_handoff", False)
-        for tool in tools.values()
-    ):
-        job_registry = BackgroundJobRegistry()
+    job_registry = BackgroundJobRegistry.for_run(_services.job_registry, tools, nested=call_kind == "subagent_step")
     if job_registry is not None and inject_queue is None:
         inject_queue = InjectionManager()
     if job_registry is not None and call_kind != "subagent_step":
@@ -1442,7 +1418,7 @@ async def _run_agent_loop_impl(
         last_activity = perf_counter()
         has_wait_cancel = run_control is not None and hasattr(run_control, "wait_cancelled")
         while not cancelled() and job_registry.has_active_turn_jobs() and not _has_queued_injections():
-            job_registry.clear_change_event()
+            job_registry.change_event.clear()
             if cancelled() or not job_registry.has_active_turn_jobs() or _has_queued_injections():
                 break
             waitables: list[Any] = [job_registry.change_event.wait()]

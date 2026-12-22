@@ -406,12 +406,15 @@ class ToolResultStorage:
     def initialize_history(self, messages: list[Message]) -> None:
         """Compatibility hook for store plugins. Freshness follows the message order."""
 
+    def output_directory(self, session_id: str) -> Path:
+        """Private result directory shared by direct and streaming capture."""
+        return self.root_dir / _safe_path_segment(session_id or self._default_session_id, "local") / "tool-results"
+
     def save_full_result(self, text: str, tool_call_id: str, *, session_id: str, label: str) -> Path | None:
         """Save a complete result whose model copy omits parts, for on-demand reads."""
-        session = _safe_path_segment(session_id or self._default_session_id, "local")
         identifier = _safe_path_segment(f"{tool_call_id}-{label}", "tool-result")
         try:
-            return _save_result_text(self.root_dir / session / "tool-results" / f"{identifier}.json", text)
+            return _save_result_text(self.output_directory(session_id) / f"{identifier}.json", text)
         except OSError:
             return None
 
@@ -451,10 +454,7 @@ class ToolResultStorage:
         raw_output_notice_in_model: bool = True,
     ) -> ToolResultDelivery:
         """Bound all tool results without changing execution/commit semantics."""
-        directory = (
-            self.root_dir / _safe_path_segment(session_id or self._default_session_id, "local")
-            / "tool-results"
-        )
+        directory = self.output_directory(session_id)
         label = _safe_path_segment(tool_call_id, "result")
         # Reuse an existing model-side file instead of persisting stdout twice.
         if (

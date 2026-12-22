@@ -414,13 +414,6 @@ async def initialize_base_tools(
             f"{Colors.RESET}"
         )
 
-    # 1. Background job control tools (static surface for background-capable tools)
-    if config.tools.enable_bash:
-        tools.append(JobOutputTool())
-        tools.append(JobListTool())
-        tools.append(JobKillTool())
-        _out(f"{Colors.GREEN}✅ Loaded Background Job tools (job_output, job_list, job_kill){Colors.RESET}")
-
     # 1b. Scheduled-task draft tool (workspace-independent).
     # Pops a pre-filled "create scheduled task" window on the desktop host via
     # ToolResult.raw_output → tool_call_update.rawOutput. Does not persist anything
@@ -769,6 +762,7 @@ def _workspace_tool_registrations(
     auto_resolve_decisions: bool = False,
     skill_entry: str | None = None,
     tools: List[Tool] | None = None,
+    job_registry: BackgroundJobRegistry | None = None,
 ) -> Iterator[tuple[str, Callable[[], Tool]]]:
     """One ordered declaration for both preflight and actual registration.
 
@@ -782,13 +776,10 @@ def _workspace_tool_registrations(
         workspace_dir, permission_engine=permission_engine, builtin_skills_dir=builtin_skills_dir,
     )
 
-    session_job_registry: BackgroundJobRegistry | None = None
-
-    def get_job_registry() -> BackgroundJobRegistry:
-        nonlocal session_job_registry
-        if session_job_registry is None:
-            session_job_registry = BackgroundJobRegistry(owner_id=process_owner_id)
-        return session_job_registry
+    # Preflight enumerates names only. Build the shared registry during assembly.
+    if tools is not None and job_registry is None:
+        job_registry = BackgroundJobRegistry(owner_id=process_owner_id)
+    job_owner = job_registry.default_owner_id if job_registry is not None else process_owner_id
 
     if config.tools.enable_bash:
         def pptx_sync_scripts() -> tuple[Path, ...] | Path | None:
@@ -815,8 +806,8 @@ def _workspace_tool_registrations(
                 skill_scratch_dir=skill_scratch_dir,
                 builtin_skills_dir=builtin_skills_dir,
                 pptx_sync_script_provider=pptx_sync_scripts if skill_loader is not None else None,
-                process_owner_id=process_owner_id,
-                job_registry=get_job_registry(),
+                process_owner_id=job_owner,
+                job_registry=job_registry,
                 bypass_dangerous_command_approval=bypass_dangerous_command_approval,
                 default_timeout_seconds=config.tools.bash_default_timeout_seconds,
                 max_timeout_seconds=config.tools.bash_max_timeout_seconds,
@@ -826,16 +817,8 @@ def _workspace_tool_registrations(
         _out(f"{Colors.GREEN}✅ Loaded Bash tool (cwd: {relative_root}){Colors.RESET}")
 
     if config.tools.enable_bash or (config.tools.enable_sub_agent and llm is not None) or sandbox_mode:
-        # Session-scoped job controls override process-global base instances.
-        yield "job_output", lambda: JobOutputTool(
-            job_registry=get_job_registry(), process_owner_id=process_owner_id,
-        )
-        yield "job_list", lambda: JobListTool(
-            job_registry=get_job_registry(), process_owner_id=process_owner_id,
-        )
-        yield "job_kill", lambda: JobKillTool(
-            job_registry=get_job_registry(), process_owner_id=process_owner_id,
-        )
+        for name, control in (("job_output", JobOutputTool), ("job_list", JobListTool), ("job_kill", JobKillTool)):
+            yield name, lambda cls=control: cls(job_registry=job_registry, process_owner_id=job_owner)
 
     # File tools retain workspace scope and resolve relative paths from cwd.
     if config.tools.enable_file_tools:
@@ -970,7 +953,7 @@ def _workspace_tool_registrations(
                 runtime_env=sandbox_runtime_env,
                 process_owner_id=process_owner_id,
                 skill_scratch_dir=skill_scratch_dir,
-                job_registry=get_job_registry(),
+                job_registry=job_registry,
             )
             return sandbox_tool
 
@@ -1064,7 +1047,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                         session_mode: str | None = None,
                         auto_resolve_decisions: bool = False,
                         skill_entry: str | None = None, session_dir: Path | None = None,
-                        session_id: str | None = None):
+                        session_id: str | None = None, job_registry: BackgroundJobRegistry | None = None):
     """Add workspace-dependent tools
 
     These tools need to know the workspace directory.
@@ -1117,7 +1100,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         permission_engine = permission_engine.with_session_scratch(skill_scratch_dir.path, session_id=session_id)
     for name, create in _workspace_tool_registrations(
         config, sandbox_mode=sandbox_mode, session_mode=session_mode, llm=llm,
-        runtime_env=runtime_env, process_owner_id=process_owner_id,
+        runtime_env=runtime_env, process_owner_id=process_owner_id, job_registry=job_registry,
         workspace_dir=workspace_dir, allow_full_access=allow_full_access,
         non_interactive=non_interactive, output=output or print,
         permission_engine=permission_engine, runtime_context=runtime_context,

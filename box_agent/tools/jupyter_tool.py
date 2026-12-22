@@ -27,12 +27,12 @@ from typing import Any, Mapping, Optional
 from ._win_job import assign_pid_to_job
 from .base import (
     CancelScope,
+    JobAwareTool,
     Tool,
     ToolInvocationContext,
     ToolResult,
     bind_tool_cancellation,
     current_tool_run_control,
-    tool_cancellation_requested,
 )
 from .jobs import BackgroundJobRegistry, JOB_LIFETIME_TURN, format_promoted_notice
 from .jupyter_output import _png_versions, _strip_plot_data
@@ -1812,7 +1812,7 @@ except ImportError:
             self._km = None
 
 
-class JupyterSandboxTool(Tool):
+class JupyterSandboxTool(JobAwareTool):
     """Execute Python code in a persistent Jupyter kernel sandbox.
 
     This tool provides:
@@ -1866,14 +1866,6 @@ class JupyterSandboxTool(Tool):
         self._requires_subprocess = False
         # Optional ACP host binding. CLI and older hosts retain their existing behavior.
         self.runtime_preparer: Callable[[], Awaitable[None]] | None = None
-
-    async def _invoke_validated(
-        self,
-        arguments: dict[str, Any],
-        *,
-        context: ToolInvocationContext | None,
-    ) -> ToolResult:
-        return await self.execute(**arguments, _invocation_context=context)
 
     def fork_for_child(self, child_id: str) -> "JupyterSandboxTool":
         """Reuse runtime settings while isolating a trusted child's kernels."""
@@ -2332,43 +2324,6 @@ If the user forbids installation, do not install packages or trigger environment
         self._session_id = session_id
         session_key = self._session_key(session_id)
 
-        # Check kernel health if session already exists
-        existing_session = self._sessions.get(session_key)
-        if existing_session and not existing_session.is_alive():
-            old_session_id = self._session_id
-            # A dead kernel may still own living descendants. Retire its tree
-            # before replacing the execution slot; failed cleanup stays owned.
-            await self._discard_session(session_id)
-            existing_session = None
-            session_id = str(uuid.uuid4())[:8]
-            self._session_id = session_id
-            session_key = self._session_key(session_id)
-            workspace = self._get_workspace(session_key)
-            try:
-                await self._start_session(session_key, workspace, env)
-            except RuntimeError as e:
-                return ToolResult(success=False, error=f"KERNEL_START_FAILED: {e}",
-                                  raw_output={"phase": "kernel_start"})
-            return ToolResult(
-                success=False,
-                content="",
-                error=f"KERNEL_DIED: Sandbox kernel died (old session={old_session_id}). Auto-restarted with new session={session_id}. Please retry your code.",
-            )
-
-        # Get or create kernel session
-        if session_key not in self._sessions:
-            workspace = self._get_workspace(session_key)
-            try:
-                await self._start_session(session_key, workspace, env)
-            except RuntimeError as e:
-                return ToolResult(
-                    success=False,
-                    content="",
-                    error=f"KERNEL_START_FAILED: {e}",
-                    raw_output={"phase": "kernel_start"},
-                )
-
-        session = self._sessions[session_key]
         if session_key in self._busy_kernels:
             return ToolResult(
                 success=False,
@@ -2384,6 +2339,33 @@ If the user forbids installation, do not install packages or trigger environment
         promoted = False
         cell_task: asyncio.Task[ToolResult] | None = None
         try:
+            session = self._sessions.get(session_key)
+            restart = session is not None and not session.is_alive()
+            if restart:
+                # Retire the old tree before starting a replacement. Keep the
+                # reserved ID as the default until the new kernel is ready.
+                await self._discard_session(session_id)
+                session = None
+
+            if session is None:
+                new_id = str(uuid.uuid4())[:8] if restart else session_id
+                key = self._session_key(new_id)
+                try:
+                    session = await self._start_session(key, self._get_workspace(key), env)
+                except RuntimeError as e:
+                    return ToolResult(
+                        success=False,
+                        error=f"KERNEL_START_FAILED: {e}",
+                        raw_output={"phase": "kernel_start"},
+                    )
+                if restart:
+                    self._session_id = new_id
+                    return ToolResult(
+                        success=False,
+                        error=f"KERNEL_DIED: Sandbox kernel died (old session={session_id}). "
+                              f"Auto-restarted with new session={new_id}. Please retry your code.",
+                    )
+
             # Snapshot files in workspace BEFORE execution to detect new ones
             workspace = session.workspace
             pre_files = set(workspace.iterdir()) if workspace.exists() else set()
@@ -2393,11 +2375,7 @@ If the user forbids installation, do not install packages or trigger environment
             # take minutes).  Wrap with an overall timeout as a safety net.
             execute_code = self._execute_session_code
 
-            registry = (
-                _invocation_context.job_registry
-                if _invocation_context is not None and _invocation_context.job_registry is not None
-                else self.job_registry
-            )
+            registry = self._resolve_registry(_invocation_context)
             can_promote = (
                 not run_in_background
                 and self.promote_on_timeout
@@ -2412,7 +2390,6 @@ If the user forbids installation, do not install packages or trigger environment
             cell_kwargs = dict(
                 session=session,
                 session_id=session_id,
-                session_key=session_key,
                 env=env,
                 workspace=workspace,
                 pre_files=pre_files,
@@ -2424,7 +2401,7 @@ If the user forbids installation, do not install packages or trigger environment
                 return await self._execute_cell(**cell_kwargs)
 
             assert registry is not None
-            cancel_scope = CancelScope(tool_cancellation_requested)
+            cancel_scope = CancelScope(lambda: False)  # Parent cancellation is inherited by the binding.
 
             async def _run_scoped_cell() -> ToolResult:
                 with bind_tool_cancellation(cancel_scope):
@@ -2448,6 +2425,7 @@ If the user forbids installation, do not install packages or trigger environment
                 )
                 if job is not None:
                     promoted = True
+                    cell_task.add_done_callback(lambda _: self._busy_kernels.discard(session_key))
                     notice, raw_output = format_promoted_notice(
                         job,
                         timeout_seconds=timeout,
@@ -2480,7 +2458,6 @@ If the user forbids installation, do not install packages or trigger environment
         *,
         session: "JupyterKernelSession | InProcessKernelSession",
         session_id: str,
-        session_key: str,
         env: SandboxEnvironment,
         workspace: Path,
         pre_files: set[Path],
@@ -2594,8 +2571,7 @@ If the user forbids installation, do not install packages or trigger environment
                 content="",
                 error=f"Execution failed: {str(e)}",
             )
-        finally:
-            self._busy_kernels.discard(session_key)
+
     _MODULE_TO_PIP = {
         "sklearn": "scikit-learn",
         "cv2": "opencv-python",
