@@ -83,7 +83,7 @@ with sync_playwright() as p:
 ✅ **Do** wait for `page.wait_for_load_state('networkidle')` before inspection
 
 ❌ **Don't** open local pages with `file://` or reserve a fixed preview port
-✅ **Do** start `${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 --bind 127.0.0.1 --directory <dir>` with the background bash tool and read the selected port with `job_output`. For agent-only validation, use `lifetime="turn"`, open `http://127.0.0.1:<port>/...`, and stop the job with `job_kill` in the same turn. When the user explicitly asks to open or inspect the service after the final response, use `lifetime="runtime"`, close only the automation browser after validation, keep the job running, and report its URL, `job_id`, and runtime-exit lifetime accurately.
+✅ **Do** start `${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 --bind 127.0.0.1 --directory <dir>` with the background bash tool and read the selected port with `job_output`. Open `http://127.0.0.1:<port>/...` and stop the service with `job_kill` after validation. The turn waits for background jobs.
 
 ## Best Practices
 

@@ -84,25 +84,9 @@
   },
   "parameters": {
     "bash": {
-      "lifetime": {
-        "type": "string",
-        "enum": [
-          "turn",
-          "runtime"
-        ],
-        "description": "Optional background-job lifetime. 'turn' (default) is for bounded work and checks that belong to this turn: the turn stays open until turn-scoped jobs finish or are stopped with job_kill, and completions are delivered automatically. Use 'runtime' only for long-lived services that should keep running after the final response (e.g. a dev/preview server the user wants to inspect): 'runtime' jobs do not block turn completion and stay alive until job_kill, a restart, or client exit.",
-        "default": "turn"
-      },
-      "timeout": {
-        "type": "integer",
-        "description": "Optional: Foreground wait threshold in seconds (default: 300, max: 1200). On expiry the command moves to a background job instead of being killed. Only applies to foreground commands.",
-        "minimum": 1,
-        "maximum": 1200,
-        "default": 300
-      },
       "run_in_background": {
         "type": "boolean",
-        "description": "Optional: Set to true to run the command in the background and return a job_id immediately. Use job_output, job_list, and job_kill to inspect or stop it.",
+        "description": "Start a job and return its job_id immediately. The turn waits for completion. Use job_output or job_list to inspect it and job_kill to stop services when done.",
         "default": false
       }
     },

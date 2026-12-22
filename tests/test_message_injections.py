@@ -75,7 +75,7 @@ def test_injection_type_selects_framing_source_and_visibility(kind):
         assert message.source == "runtime"
         assert "The user sent" not in message.content
         if kind in {
-            InjectionKind.STREAM_RECOVERY, InjectionKind.REQUEST_RECOVERY,
+            InjectionKind.BACKGROUND_JOB, InjectionKind.STREAM_RECOVERY, InjectionKind.REQUEST_RECOVERY,
             InjectionKind.TEXT_CONTINUATION, InjectionKind.TASK_CONTINUATION,
         }:
             assert message.content == content

@@ -185,7 +185,7 @@ async def test_foreground_cancel_reaps_orphan_that_keeps_pipe_open(tmp_path, mon
 
     monkeypatch.setattr(tool, "_create_subprocess", capture)
     command = f"& '{sys.executable}' '{script}'"
-    execution = asyncio.create_task(tool.execute(command=command, timeout=60))
+    execution = asyncio.create_task(tool.execute(command=command))
     child = None
     try:
         await _wait_until(lambda: captured and captured[0].returncode is not None)

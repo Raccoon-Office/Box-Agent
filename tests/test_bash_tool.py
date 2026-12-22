@@ -16,7 +16,6 @@ import pytest
 
 import box_agent.tools.bash_tool as bash_tool_module
 from box_agent.tools.bash_tool import (
-    BASH_LIFETIME_RUNTIME,
     BASH_LIFETIME_TURN,
     MAX_BASH_OUTPUT_CHARS,
     BashTool,
@@ -358,9 +357,9 @@ async def test_windows_bash_in_apostrophe_path_returns_real_output_and_exit_code
         tool = BashTool(workspace_dir=str(tmp_path), runtime_env={
             "BOX_AGENT_BUNDLED_BASH": str(link / "usr" / "bin" / "bash.exe"),
         })
-        failed = await tool.invoke({"command": "printf ran; exit 7", "timeout": 7})
+        failed = await tool.invoke({"command": "printf ran; exit 7"})
         assert not failed.success and failed.exit_code == 7 and failed.stdout == "ran"
-        ok = await tool.invoke({"command": "printf next", "timeout": 7})
+        ok = await tool.invoke({"command": "printf next"})
         assert ok.success and ok.stdout == "next"
     finally:
         link.rmdir()
@@ -1036,8 +1035,8 @@ async def test_command_timeout():
     """Test command timeout when background promotion is disabled."""
     print("\n=== Testing Command Timeout ===")
 
-    bash_tool = BashTool(promote_on_timeout=False)
-    result = await bash_tool.execute(command="sleep 10", timeout=1)
+    bash_tool = BashTool(default_timeout_seconds=1, promote_on_timeout=False)
+    result = await bash_tool.execute(command="sleep 10")
 
     assert not result.success
     assert "timed out" in result.error.lower()
@@ -1117,66 +1116,24 @@ async def test_job_kill_missing_job_lists_only_callers_available_ids(owner):
 
 
 @pytest.mark.asyncio
-async def test_turn_cleanup_preserves_runtime_background_process():
+async def test_bash_cleanup_owns_turn_jobs_only():
     tool = BashTool(process_owner_id="session-lifetimes")
-    turn_process = await tool.execute(
-        command="sleep 100",
-        run_in_background=True,
-    )
-    runtime_process = await tool.execute(
-        command="sleep 100",
-        run_in_background=True,
-        lifetime=BASH_LIFETIME_RUNTIME,
-    )
-
+    started = await tool.execute("sleep 100", run_in_background=True)
     try:
-        assert turn_process.lifetime == BASH_LIFETIME_TURN
-        assert runtime_process.lifetime == BASH_LIFETIME_RUNTIME
-        assert "[will_survive_turn_end]:\nfalse" in turn_process.content
-        assert "[will_survive_turn_end]:\ntrue" in runtime_process.content
-
-        cleaned = await tool.cleanup_background_processes(
-            lifetime=BASH_LIFETIME_TURN
-        )
-
-        assert cleaned == [turn_process.bash_id]
-        assert not tool.job_registry.get(turn_process.bash_id).is_live
-        assert tool.job_registry.get(runtime_process.bash_id).is_active
-
-        output = await JobOutputTool(
-            process_owner_id="session-lifetimes"
-        ).execute(job_id=runtime_process.bash_id)
-        assert output.success is True
-        assert output.raw_output["job"]["lifetime"] == BASH_LIFETIME_RUNTIME
+        assert started.lifetime == BASH_LIFETIME_TURN
+        assert await tool.cleanup_background_processes(lifetime=BASH_LIFETIME_TURN) == [started.bash_id]
+        assert not tool.job_registry.get(started.bash_id).is_live
     finally:
         await tool.cleanup_background_processes()
 
 
 @pytest.mark.asyncio
-async def test_runtime_lifetime_requires_background_execution():
-    tool = BashTool()
-
-    result = await tool.execute(
-        command="echo no",
-        lifetime=BASH_LIFETIME_RUNTIME,
-    )
-
-    assert result.success is False
-    assert "requires run_in_background=true" in result.error
-    assert tool.parameters["properties"]["lifetime"]["enum"] == [
-        BASH_LIFETIME_TURN,
-        BASH_LIFETIME_RUNTIME,
-    ]
-
-
-@pytest.mark.asyncio
-async def test_runtime_cleanup_terminates_all_background_lifetimes():
+async def test_runtime_cleanup_terminates_all_background_owners():
     owner_a = BashTool(process_owner_id="runtime-owner-a")
     owner_b = BashTool(process_owner_id="runtime-owner-b")
     first = await owner_a.execute(
         command="sleep 100",
         run_in_background=True,
-        lifetime=BASH_LIFETIME_RUNTIME,
     )
     second = await owner_b.execute(
         command="sleep 100",
@@ -1368,31 +1325,13 @@ async def test_multiple_background_commands():
 
 
 @pytest.mark.asyncio
-async def test_timeout_validation():
-    """Test timeout parameter validation."""
-    print("\n=== Testing Timeout Validation ===")
-
-    bash_tool = BashTool(default_timeout_seconds=300, max_timeout_seconds=1200)
-
-    # Test with timeout above the configured maximum (should be capped).
-    result = await bash_tool.execute(command="echo 'test'", timeout=5000)
-    assert result.success
-    print("Timeout above configured maximum handled correctly")
-
-    # Test with timeout < 1 (should use the configured default).
-    result = await bash_tool.execute(command="echo 'test'", timeout=0)
-    assert result.success
-    print("Timeout < 1 handled correctly")
-
-
-def test_timeout_schema_uses_configured_bounds():
-    bash_tool = BashTool(default_timeout_seconds=450, max_timeout_seconds=1800)
-
-    timeout_schema = bash_tool.parameters["properties"]["timeout"]
-    assert timeout_schema["default"] == 450
-    assert timeout_schema["minimum"] == 1
-    assert timeout_schema["maximum"] == 1800
-    assert "default: 450, max: 1800" in bash_tool.description
+@pytest.mark.parametrize("extra", [{"timeout": 1}, {"lifetime": "runtime"}])
+async def test_bash_rejects_removed_options_before_launch(tmp_path, extra):
+    tool = BashTool(workspace_dir=str(tmp_path))
+    assert set(tool.parameters["properties"]) == {"command", "run_in_background", "temporary_files"}
+    result = await tool.invoke({"command": "echo bad > unexpected", "run_in_background": True, **extra})
+    assert not result.success and not (tmp_path / "unexpected").exists()
+    assert (await tool.execute("echo ok")).success
 
 
 def test_timeout_constructor_rejects_inverted_bounds():
@@ -2122,8 +2061,8 @@ async def test_foreground_timeout_kills_grandchild_process(tmp_path):
         "wait"
     )
 
-    bash_tool = BashTool(promote_on_timeout=False)
-    result = await bash_tool.execute(command=command, timeout=1)
+    bash_tool = BashTool(default_timeout_seconds=1, promote_on_timeout=False)
+    result = await bash_tool.execute(command=command)
 
     assert not result.success
     assert "timed out" in result.error.lower()
@@ -2141,13 +2080,7 @@ async def test_foreground_timeout_kills_grandchild_process(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_foreground_timeout_kills_grandchild_when_shell_already_exited(tmp_path):
-    """B4 regression (shell-exited form): a foreground command backgrounds a
-    grandchild and the shell itself returns immediately, but ``communicate()``
-    still blocks because the grandchild inherits the stdout pipe. At timeout the
-    shell's returncode is already set; the cleanup must STILL kill the process
-    group (not bail out early), or the grandchild keeps running.
-    """
+async def test_foreground_shell_exit_collects_output_and_reaps_surviving_group(tmp_path):
     import platform
 
     if platform.system() == "Windows":
@@ -2159,11 +2092,9 @@ async def test_foreground_timeout_kills_grandchild_when_shell_already_exited(tmp
         f"( for i in $(seq 1 100); do echo tick >> {sentinel}; sleep 0.2; done ) &"
     )
 
-    bash_tool = BashTool(promote_on_timeout=False)
-    result = await bash_tool.execute(command=command, timeout=1)
-
-    assert not result.success
-    assert "timed out" in result.error.lower()
+    bash_tool = BashTool(default_timeout_seconds=1)
+    result = await asyncio.wait_for(bash_tool.execute(command=command), 2)
+    assert result.success and result.exit_code == 0 and not result.bash_id
 
     await asyncio.sleep(1.0)
     count_after_kill = len(sentinel.read_text().splitlines()) if sentinel.exists() else 0
@@ -2180,7 +2111,7 @@ async def test_foreground_timeout_kills_grandchild_when_shell_already_exited(tmp
 async def test_foreground_timeout_reaps_process_no_zombie():
     """B4 regression: after a timeout the process must be reaped (returncode set),
     not left as a zombie."""
-    bash_tool = BashTool(promote_on_timeout=False)
+    bash_tool = BashTool(default_timeout_seconds=1, promote_on_timeout=False)
     # Wrap _create_subprocess to capture the process object.
     captured = {}
     orig = bash_tool._create_subprocess
@@ -2191,7 +2122,7 @@ async def test_foreground_timeout_reaps_process_no_zombie():
         return proc
 
     bash_tool._create_subprocess = _capture
-    result = await bash_tool.execute(command="sleep 10", timeout=1)
+    result = await bash_tool.execute(command="sleep 10")
 
     assert not result.success
     proc = captured.get("proc")
@@ -2209,7 +2140,7 @@ async def test_foreground_resource_limit_stops_process_tree_and_allows_fallback(
         lambda process: 3 * 1024 * 1024 * 1024,
     )
 
-    result = await bash_tool.execute(command="sleep 10", timeout=30)
+    result = await bash_tool.execute(command="sleep 10")
 
     assert not result.success
     assert "BASH_RESOURCE_LIMIT" in result.error
@@ -2249,12 +2180,12 @@ async def test_foreground_timeout_kills_grandchild_windows(tmp_path):
         f"Wait-Job $job"
     )
 
-    bash_tool = BashTool()
-    permission = await bash_tool.execute(command=command, timeout=5)
+    bash_tool = BashTool(default_timeout_seconds=5, promote_on_timeout=False)
+    permission = await bash_tool.execute(command=command)
     assert permission.permission_request is not None
     bash_tool.approve_permission_request(permission.permission_request)
     start = _time.monotonic()
-    result = await bash_tool.execute(command=command, timeout=5)
+    result = await bash_tool.execute(command=command)
     elapsed = _time.monotonic() - start
 
     assert not result.success

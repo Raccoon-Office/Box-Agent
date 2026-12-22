@@ -69,8 +69,9 @@ result = await client.run(RunRequest(
 Bash 结果的 `bash_id` 保留相同的值。插件委派仍用 `wait_for` 和
 `read_result` 收取结果，避免同一任务被重复消费。
 
-- `lifetime=turn` 的任务完成后会通知模型。正常结束这一轮前，运行时会等待仍在执行的任务。用户取消时会请求停止这些任务。
-- `lifetime=runtime` 的 Bash 服务可跨轮运行，直到服务退出、显式停止或运行时关闭。同一个 ACP adapter 内，使用相同的产品会话 ID（`_meta.session_id`）和工作目录重新绑定后，仍可用原 ID 管理在运行的服务。不同 adapter 和无产品会话 ID 的会话相互隔离。Python 内核按 ACP 句柄隔离。
+- Bash 调用只接受 `command`、`run_in_background` 和 `temporary_files`。旧调用请移除 `timeout` 和 `lifetime`。前台等待时间由 `bash_default_timeout_seconds` 配置。超时转入后台时，使用返回的 `job_id` 查询进度，避免重复执行。
+- Bash 后台任务只在当前轮次运行。正常结束前会等待任务完成并通知模型。预览服务用完后请调用 `job_kill`，用户取消时运行时会请求停止本轮任务。
+- Bash 以主进程退出码为准，退出后最多再收集 500ms 的标准输出和错误输出。需要等子进程时，请在命令中显式等待，例如 `bash(command="build & wait $!")`。
 - 运行时重启后不会自动重跑任务。若日志只有启动记录且找不到原任务，会标记为 `lost`。重试可能有副作用的操作前，应先检查实际结果。
 
 例如，`job_output(job_id="bash-123", wait=true, timeout_ms=5000)` 最多等 5 秒，

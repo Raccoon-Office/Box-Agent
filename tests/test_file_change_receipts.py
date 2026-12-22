@@ -73,8 +73,8 @@ async def test_script_reads_never_adopt_peer_outputs_and_scripts_remain_parallel
     a = BashTool(workspace_dir=str(tmp_path), allow_full_access=True)
     b = BashTool(workspace_dir=str(tmp_path), allow_full_access=True)
     read, write = await asyncio.wait_for(asyncio.gather(
-        a.invoke({'command': 'touch ready; while [ ! -f peer.txt ]; do sleep 0.01; done; cat peer.txt', 'timeout': 5}),
-        b.invoke({'command': 'while [ ! -f ready ]; do sleep 0.01; done; printf peer > peer.txt', 'timeout': 5}),
+        a.invoke({'command': 'touch ready; while [ ! -f peer.txt ]; do sleep 0.01; done; cat peer.txt'}),
+        b.invoke({'command': 'while [ ! -f ready ]; do sleep 0.01; done; printf peer > peer.txt'}),
     ), 10)
     assert read.success and write.success
     assert not (read.raw_output or {}).get('file_changes')
@@ -101,7 +101,7 @@ async def test_bash_can_call_a_nested_sdk_writer(tmp_path, monkeypatch, disjoint
     script.write_text(source, encoding='utf-8')
     command = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
     result = await asyncio.wait_for(BashTool(workspace_dir=str(tmp_path), allow_full_access=True).invoke({
-        'command': command, 'timeout': 15,
+        'command': command,
     }), 20)
     assert result.success, result.error
     assert 'nested committed' in result.content

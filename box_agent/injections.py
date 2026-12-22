@@ -44,7 +44,7 @@ def _self_contained(content: str) -> str:
 _PROMPT_FORMATTERS = {
     InjectionKind.USER_SUPPLEMENT: format_injected_message,
     InjectionKind.RUNTIME_STATE: format_runtime_context_update,
-    InjectionKind.BACKGROUND_JOB: format_runtime_context_update,
+    InjectionKind.BACKGROUND_JOB: _self_contained,
     InjectionKind.REQUEST_INSTRUCTION: format_runtime_context_update,
     InjectionKind.PLAN: format_runtime_context_update,
     InjectionKind.BUDGET: format_runtime_context_update,

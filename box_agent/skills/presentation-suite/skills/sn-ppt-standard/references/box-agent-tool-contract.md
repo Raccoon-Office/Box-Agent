@@ -33,7 +33,7 @@
 
 | 旧 harness 写法 | Box-Agent 写法 |
 | --- | --- |
-| `terminal(command, ...)` | 父级 `bash(command, timeout)`；不用旧 `workdir/background` 参数 |
+| `terminal(command, ...)` | 父级 `bash(command)`；不用旧 `workdir/background` 参数 |
 | `vision_analyze(image_url, question)` | `inspect_images(image_paths=[...], question=...)` |
 | `image_generate(prompt, aspect_ratio)` | `generate_image(prompt, output_path, size, watermark=false)` |
 | `delegate_task(...)` | `sub_agent(title, task, required_tools, files, write_scope, budget)` |
