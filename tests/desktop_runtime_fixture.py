@@ -19,6 +19,7 @@ from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, TokenUsage,
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets, current_budgets
 from box_agent.tools.engine.execution import invoke_tool_once
+from box_agent.tools.jobs import default_job_registry
 
 
 scenario = ContextVar("desktop_test_scenario", default="normal")
@@ -440,6 +441,16 @@ def install_fixture(acp, root):
                 return {"sent": sent}
             if method == "fixture_host_request":
                 return await self._conn.ext_method(params["method"], params["params"])
+            if method == "fixture_start_jobs":
+                def start(registry, label):
+                    async def cancel(reason, preserve_output):
+                        record_lifecycle("job_cancelled", label=label, cause=job.cancel_cause)
+
+                    job = registry.register_job(kind="service", label=label, lifetime="runtime", cancel_fn=cancel)
+
+                start(self._sessions[params["sessionId"]].job_registry, "session")
+                start(default_job_registry(), "default")
+                return {}
             if method == "fixture_rpc_state":
                 connection = self._conn._conn
                 return {

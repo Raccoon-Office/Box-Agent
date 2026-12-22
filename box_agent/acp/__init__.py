@@ -9051,7 +9051,8 @@ async def run_acp_server(config: Config | None = None) -> None:
 
         async def stop_background_shells():
             terminated_bash_ids: list[str] = []
-            for reg in [*getattr(agent, "_job_registries", {}).values(), default_job_registry()]:
+            registries = server_adapter._job_registries.values() if server_adapter is not None else ()
+            for reg in [*registries, default_job_registry()]:
                 terminated_bash_ids.extend(await reg.cancel_all(cause="shutdown"))
             if terminated_bash_ids:
                 log.info(
