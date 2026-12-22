@@ -329,6 +329,9 @@ _SENTENCE_BOUNDARY = re.compile(
     # A wrapped number can occur in any evidence field. Preserve the original
     # separator even when the two values could be independent.
     rf"(?P<numeric_wrap>(?<=\d)[.,]?{_SINGLE_LINE_BREAK}(?=[.,]?\d))"
+    # Punctuation inside a quote can precede the outer sentence's denial.
+    rf"|(?P<quoted_clause>(?<=[.!?。！？])[{_CLOSING_QUOTES}]+"
+    rf"(?:[^\S\r\n]+|{_SINGLE_LINE_BREAK})?(?=[a-z,，、]|的|是|被|并非|不|未|却|但|这[一项种]))"
     # Keep known abbreviations and initials with their continuation on either
     # side of a soft wrap. Only apply the lowercase heuristic across a wrap.
     rf"|(?P<abbreviation_wrap>(?:{_ABBREVIATION})[{_CLOSING_QUOTES}]*"
@@ -350,7 +353,7 @@ _SAVED_SUFFIX = (
 def _split_evidence(text: str) -> Iterator[str]:
     start = 0
     for match in _SENTENCE_BOUNDARY.finditer(text):
-        if match.lastgroup in {"numeric_wrap", "abbreviation_wrap"}:
+        if match.lastgroup is not None:
             continue
         yield text[start:match.end()].strip()
         start = match.end()

@@ -337,3 +337,52 @@ async def test_workflow_text_in_midturn_updates_survives_fresh_edits_compaction_
         original = [m for _, m, _ in log.history_messages()]
         assert injected in original and runtime in original and original[-1].content == "A" * 6_000
     assert "surface_diverged" not in caplog.text
+
+
+async def test_oversized_search_drafts_fit_first_request_and_replay(tmp_path):
+    class Search(Tool):
+        name = "web_search"
+        description = "Search reports."
+        parallel_safe = True
+        parameters = {"type": "object", "properties": {"query": {"type": "string"}}}
+
+        async def execute(self, query):
+            rows = [{
+                "title": f"Report {query}-{i}",
+                "url": f"https://example.org/{query}/{i}/" + "a" * 365,
+                "snippet": "".join(f"第{j}项报告中的数据，以及详细说明。" for j in range(160)),
+            } for i in range(10)]
+            return ToolResult(success=True, content=json.dumps({"results": rows}, ensure_ascii=False),
+                              raw_output={"body": query * 70_000})
+
+    batch = [ToolCall(id=f"s{i}", type="function", function=FunctionCall(
+        name="web_search", arguments={"query": str(i)},
+    )) for i in range(8)]
+    history = initial_history()
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(38_000)
+    with closing(SessionLog.create(tmp_path, session_id="reports", cwd=tmp_path)) as log:
+        model = RecordingModel(batch, log=log)
+        events = [event async for event in run(model, history, Search(), storage, log, token_limit=38_000)]
+        assert_done(events)
+        assert not any(isinstance(event, SummarizationEvent) for event in events)
+        sent = [tool_bodies(model.requests[1], call.id)[0] for call in batch]
+        assert sum(map(len, sent)) <= storage.aggregate_budget == 50_000
+        drafts = [m.content for _, m, _ in log.history_messages() if m.role == "tool"]
+        assert sum(map(len, drafts)) > storage.aggregate_budget
+        for body, original in zip(sent, drafts, strict=True):
+            reduced, draft = json.loads(body), json.loads(original)
+            assert len(reduced["refs"]) == 10
+            assert all(ref["reference_tag"] and ref["url"] for ref in reduced["refs"])
+            assert any(ref.get("passage") for ref in reduced["refs"])
+            for item in (reduced, draft):
+                for ref in item["refs"]:
+                    ref.pop("passage", None)
+            assert reduced == draft
+            assert len(json.loads(Path(draft["full_result_path"]).read_text())["results"]) == 10
+            assert len(json.loads(Path(draft["raw_output_path"]).read_text())["body"]) == 70_000
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="reports", cwd=tmp_path)) as log:
+        replayed = log.replay().messages
+        assert [m.content for m in replayed if m.role == "tool"] == sent
+        assert not storage.enforce_fresh_budget(replayed, tools={}, session_id="reports").edits

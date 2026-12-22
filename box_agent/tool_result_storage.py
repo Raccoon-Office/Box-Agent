@@ -649,7 +649,7 @@ class ToolResultStorage:
                     search_context.path = saved
                     search_context.limit = limit
                 return message.model_copy(update={
-                    "content": search.render(saved, limit), "tool_result_budget_exempt": True,
+                    "content": search.render(saved, limit), "tool_result_budget_exempt": False,
                 })
 
         persisted = self._persist_content(
@@ -680,9 +680,12 @@ class ToolResultStorage:
             return path
         # Only reuse the full-result writer's in-session paths, including its
         # collision fallbacks. Never publish an excerpt as the missing original.
-        stem = re.escape(_safe_path_segment(f"{call_id}-full", "tool-result"))
+        expected = path if search.is_draft and full.suffix == ".txt" else self._result_path(
+            session_id, f"{call_id}-full", is_json=True,
+        )
         if full.parent != path.parent or not re.fullmatch(
-            rf"(?:{stem}(?:-[0-9a-f]{{12}})?|\.[0-9a-f]{{32}})\.json", full.name,
+            rf"(?:{re.escape(expected.stem)}(?:-[0-9a-f]{{12}})?|\.[0-9a-f]{{32}}){re.escape(expected.suffix)}",
+            full.name,
         ):
             return None
         try:
@@ -749,7 +752,9 @@ class ToolResultStorage:
                 if message.name != "web_search" or not isinstance(message.content, str):
                     continue
                 query = queries.get(message.tool_call_id or "", "")
-                search = SearchPreview.parse(message.content, query)
+                search = SearchPreview.parse(
+                    message.content, query, allow_draft=message.tool_result_budget_exempt is False,
+                )
                 if search is not None:
                     path = self._search_path(message, session_id, search)
                     capacity = max(0, size - search.minimum_chars(path)) if path is not None else 0

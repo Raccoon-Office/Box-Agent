@@ -161,15 +161,18 @@ class SearchPreview:
     query: str
     full_path: Path | None
     raw_output_path: str | None
+    is_draft: bool = False
 
     @classmethod
-    def parse(cls, content: str, query: str) -> SearchPreview | None:
+    def parse(cls, content: str, query: str, *, allow_draft: bool = False) -> SearchPreview | None:
         try:
             text = content.lstrip()
             payload, end = json.JSONDecoder().raw_decode(text)
             suffix = text[end:].strip()
             if suffix and not suffix.startswith(RAW_OUTPUT_NOTICE):
                 return None
+            if allow_draft and not suffix and isinstance(payload, dict) and payload.get("type") == "web_search":
+                return cls._from_draft(payload, query)
             raw_path = suffix.removeprefix(RAW_OUTPUT_NOTICE).partition("\n")[0] or None
             refs = [ref for item in _candidate_search_items(payload) if (ref := _source(item))]
         except (ValueError, RecursionError, OverflowError):
@@ -177,6 +180,26 @@ class SearchPreview:
         if not refs:
             return None
         return cls(refs, query, _search_excerpt_path(payload), raw_path)
+
+    @classmethod
+    def _from_draft(cls, payload: dict[str, Any], query: str) -> SearchPreview | None:
+        """Reopen only our own projection, including after a pre-send restart."""
+        full = payload.get("full_result_path")
+        rows = payload.get("refs")
+        if not isinstance(full, str) or not isinstance(rows, list) or not rows:
+            return None
+        refs = []
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            passage = row.pop("passage", "")
+            if not isinstance(passage, str):
+                return None
+            sentences = [part for part in _split_evidence(passage) if part]
+            refs.append(dict(row, sentences=sentences, supplement=[]))
+        path = Path(full)
+        draft = cls(refs, query, path, payload.get("raw_output_path"), is_draft=True)
+        return draft if draft._base(path) == payload else None
 
     def _base(self, path: Path) -> dict[str, Any]:
         notice = "Read the saved result for omitted evidence."

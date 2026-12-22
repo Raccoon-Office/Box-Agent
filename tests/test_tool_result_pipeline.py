@@ -1334,7 +1334,7 @@ def test_single_oversized_search_keeps_query_evidence_and_client_sources(tmp_pat
     assert ref["url"] == url and ref["title"] == "Source"
     assert ref["reference_tag"] == outcome.events[1].payload["refs"][0]["reference_tag"]
     assert Path(reply["full_result_path"]).read_text() == outcome.events[0].content
-    assert outcome.tool_message.tool_result_budget_exempt
+    assert outcome.tool_message.tool_result_budget_exempt is False
 
 
 def test_parallel_search_matches_queries_by_call_id_and_keeps_whole_sentences(tmp_path):
@@ -2248,3 +2248,22 @@ def test_preview_stream_repair_uses_image_fields_not_ranked_passages(tmp_path):
     assert photo["url"] == url and photo["images"] == [other] and "title" not in photo
     assert "caption." in page["passage"] and "images" not in page
     assert _signed_web_image_url_map(messages) == {url.split("?")[0]: other}
+
+
+@pytest.mark.parametrize(("quoted", "continuation"), [
+    ("“Orion reduced costs by 35%!”", " was a claim that the audit explicitly rejected."),
+    ('"Orion reduced costs by 35%."', "\r\nis false, according to the audit."),
+    ("「Orion 成本降低了 35%！」", "的说法被审计否定。"),
+])
+def test_quoted_claim_keeps_its_denial_in_search_excerpts(quoted, continuation):
+    from box_agent.tools.web_search_preview import SearchPreview
+    from box_agent.tools.web_search_runtime import _excerpt_passage
+
+    sentence = quoted + continuation
+    text = sentence + " " + "Other details. " * 50
+    assert sentence in _excerpt_passage(text, 420, ("orion",))
+    preview = SearchPreview.parse(json.dumps({"results": [{"url": "https://example.org", "summary": text}]}), "Orion")
+    path = Path("full.json")
+    limit = preview.minimum_chars(path) + len(',"passage":') + len(json.dumps(quoted, ensure_ascii=False))
+    assert quoted not in json.loads(preview.render(path, limit))["refs"][0].get("passage", "")
+    assert sentence in json.loads(preview.render(path, limit + 150))["refs"][0]["passage"]

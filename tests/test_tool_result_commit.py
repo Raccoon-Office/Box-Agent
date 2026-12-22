@@ -249,3 +249,47 @@ def test_reopened_search_batch_counts_protected_json_without_inferring_exemption
         assert set(budget.edits) == {2}
         assert restored[1].content == content
         assert json.loads(restored[2].content)["refs"][0]["passage"] == "Revenue increased."
+
+
+@pytest.mark.parametrize("original_available", [True, False])
+def test_pending_search_draft_reuses_original_on_reopen(tmp_path, original_available):
+    import json
+    from contextlib import closing
+    from pathlib import Path
+
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+
+    storage = ToolResultStorage(tmp_path, default_result_limit=2_000, aggregate_budget=850)
+    call = ToolCall(id="lookup", type="function", function=FunctionCall(name="web_search", arguments={"query": "sales"}))
+    messages = [Message(role="assistant", content="", tool_calls=[call])]
+    text = json.dumps({"results": [{
+        "url": "https://example.org", "Content": "Original page. " * 500,
+        "Snippet": " ".join(f"Sales reached {i} units." for i in range(160)),
+    }]})
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id=call.id, tool_name="web_search", arguments=call.function.arguments,
+        result=ToolResult(success=True, content=text), visible_content=text, visible_error=None,
+        result_storage=storage, session_id="search",
+    ))
+    draft = messages[1].content
+    path = Path(json.loads(draft)["full_result_path"])
+    assert path.name == "lookup-full.json"
+    original = path.read_bytes()
+    if not original_available:
+        path.rename(path.with_suffix(".moved"))
+    with closing(SessionLog.create(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        log.append("turn/start", {"turn": 1})
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="search", cwd=tmp_path)) as log:
+        restored = log.replay().messages
+        outcome = storage.enforce_fresh_budget(restored, tools={}, session_id="search")
+        assert outcome.original_chars > 850
+        if original_available:
+            assert outcome.remaining_chars <= 850
+            assert json.loads(restored[1].content)["full_result_path"] == str(path)
+            assert path.read_bytes() == original
+        else:
+            assert not outcome.edits and restored[1].content == draft
+            assert not path.exists()

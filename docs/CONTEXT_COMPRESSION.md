@@ -302,7 +302,7 @@ round or close a pending tool batch. Refused user inputs remain auditable;
 their sanitized runtime projections are not task anchors for compaction and
 do not replace the accepted request used by tool authorization or discovery.
 
-The Session Log retains `tool_result_budget_exempt` in message metadata and omits it from provider requests. A value of `true` protects an already processed result or final delivery notice. A value of `false` keeps a failed reply in the unsent batch budget, including previews of saved logs. Missing values retain the tool defaults. Older `<persisted-output>` and `Error: <persisted-output>` receipts without this field stay unchanged. Unsent text and receipts count toward the budget even when protected. Appending a saved `raw_output` path preserves the prior exemption. The `model_context` equality check still runs after citation binding.
+The Session Log retains `tool_result_budget_exempt` in message metadata and omits it from provider requests. A value of `true` protects an already processed result or final delivery notice. A value of `false` allows the batch to shorten failed replies, saved log previews and new search previews before their first submission. Missing values retain the tool defaults. Older `<persisted-output>` and `Error: <persisted-output>` receipts without this field stay unchanged. Unsent text and receipts count toward the budget even when protected. Appending a saved `raw_output` path preserves the prior exemption. The `model_context` equality check still runs after citation binding.
 
 The default aggregate budget is `max(50,000, context_token_limit * 0.50)`
 characters. A parallel batch can exceed it even when each page fits individually.
@@ -318,6 +318,8 @@ result, storage saves the full text first. The model preview includes
 URLs and citation tags for every source. When present, `refs[].images` keeps
 the full image URLs, including signatures, separately from the source page.
 These URLs count toward the budget and remain available for signature recovery.
+For previews created at the single-result limit, only the passages may shrink.
+The original paths and all source records stay intact.
 Searches share the required reduction
 in proportion to the text that can be removed, including path and JSON escaping
 costs in the calculation. Top-level arrays remain arrays in client tool results.
@@ -349,7 +351,9 @@ during ranking and trimming. A single line break also stays inside the sentence
 when it follows text without terminal punctuation or when a period precedes
 a line starting with a lowercase English letter. A blank line separates paragraphs.
 Closing quotes stay with the preceding sentence when the preview reorders it.
-The punctuation inside the quotes counts when ranking complete sentences.
+A lowercase English continuation or a Chinese qualifier such as “的说法”
+stays with the quoted claim. The punctuation inside the quotes counts when
+ranking complete sentences.
 For ASCII `.`, `?` or `!`, excerpting and splitting require whitespace after the
 punctuation or its closing quotes to avoid cutting decimals and URLs.
 In any evidence field, a single line break between digits can split a number or separate two
