@@ -37,7 +37,7 @@ from .base import (
     bind_tool_cancellation,
     current_tool_run_control,
 )
-from .jobs import BackgroundJobRegistry, JOB_LIFETIME_TURN, format_promoted_notice
+from .jobs import BackgroundJobRegistry, format_promoted_notice
 from .jupyter_output import _png_versions, _strip_plot_data
 from .kernel_attachment_guard import (
     ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
@@ -2214,26 +2214,9 @@ necessary inputs from files. Code is never automatically replayed."""
                 )
         return None
 
-    async def execute(
-        self,
-        code: str,
-        session_id: Optional[str] = None,
-        timeout: int = DEFAULT_EXECUTE_CODE_TIMEOUT,
-        python_path: str | None = None,
-        run_in_background: bool = False,
-        *,
-        _invocation_context: ToolInvocationContext | None = None,
-    ) -> ToolResult:
-        # Guard setup, cell execution, cleanup and result collection form one
-        # transaction on the same kernel channels, including during cold start.
-        async with self._execution_lock:
-            return await self._execute(code, session_id, timeout, python_path)
-
-    async def _execute(
-        self, code: str, session_id: str | None, timeout: int, python_path: str | None,
-    ) -> ToolResult:
-        timeout = min(max(1, timeout), MAX_EXECUTE_CODE_TIMEOUT)
-
+    async def _prepare_environment(
+        self, code: str, session_id: str, python_path: str | None,
+    ) -> SandboxEnvironment | ToolResult:
         if not self._is_valid_code(code):
             return ToolResult(
                 success=False,
@@ -2292,11 +2275,7 @@ necessary inputs from files. Code is never automatically replayed."""
 
         # A live session owns its interpreter. Never silently migrate variables
         # or switch a user-selected environment back to the host default.
-        requested_session_id = session_id or self._session_id
-        previous = (
-            self._sessions.get(self._session_key(requested_session_id))
-            if requested_session_id else None
-        )
+        previous = self._sessions.get(self._session_key(session_id))
         previous_env = getattr(previous, "sandbox_env", None)
         selected_env = previous_env
         candidate = None
@@ -2365,13 +2344,13 @@ necessary inputs from files. Code is never automatically replayed."""
                 content="",
                 error=f"SANDBOX_INIT_FAILED: {e}",
             )
+        return env
 
-        # Create or get session
-        if not session_id:
+    def reserve_kernel(self, session_id: str | None) -> str | ToolResult:
+        """Claim the session before permission checks or runtime preparation can yield."""
+        if session_id is None:
             session_id = self._session_id or str(uuid.uuid4())[:8]
-        self._session_id = session_id
         session_key = self._session_key(session_id)
-
         if session_key in self._busy_kernels:
             return ToolResult(
                 success=False,
@@ -2384,9 +2363,50 @@ necessary inputs from files. Code is never automatically replayed."""
                 raw_output={"code": "KERNEL_BUSY", "session_id": session_id},
             )
         self._busy_kernels.add(session_key)
+        # Pin the first default immediately. A rejected switch must not replace a live default.
+        if self._session_id is None:
+            self._session_id = session_id
+        return session_id
+
+    def release_kernel(self, session_id: str) -> None:
+        self._busy_kernels.discard(self._session_key(session_id))
+
+    async def execute(
+        self,
+        code: str,
+        session_id: Optional[str] = None,
+        timeout: int = 60,
+        python_path: str | None = None,
+        run_in_background: bool = False,
+        *,
+        _invocation_context: ToolInvocationContext | None = None,
+    ) -> ToolResult:
+        """Execute Python code in sandbox with persistent kernel.
+
+        Args:
+            code: Python code to execute
+            session_id: Session ID for persistent kernel
+            timeout: Execution timeout in seconds
+            python_path: Optional absolute interpreter path for this kernel session
+
+        Returns:
+            ToolResult with execution output, images, or errors
+        """
+        timeout = min(max(1, timeout), 300)
+
+        reserved = _invocation_context.reserved_kernel_id if _invocation_context else None
+        kernel = reserved if reserved is not None else self.reserve_kernel(session_id)
+        if isinstance(kernel, ToolResult):
+            return kernel
+        session_id = kernel
+        session_key = self._session_key(session_id)
         promoted = False
         cell_task: asyncio.Task[ToolResult] | None = None
         try:
+            env = await self._prepare_environment(code, session_id, python_path)
+            if isinstance(env, ToolResult):
+                return env
+            self._session_id = session_id
             session = self._sessions.get(session_key)
             restart = session is not None and not session.is_alive()
             if restart:
@@ -2464,13 +2484,12 @@ necessary inputs from files. Code is never automatically replayed."""
                     label=code,
                     task=cell_task,
                     cancel_scope=cancel_scope,
-                    lifetime=JOB_LIFETIME_TURN,
                     invocation_context=_invocation_context,
                     origin_tool_name=self.name,
                 )
                 if job is not None:
                     promoted = True
-                    cell_task.add_done_callback(lambda _: self._busy_kernels.discard(session_key))
+                    cell_task.add_done_callback(lambda _: self.release_kernel(session_id))
                     notice, raw_output = format_promoted_notice(
                         job,
                         timeout_seconds=timeout,
@@ -2492,11 +2511,11 @@ necessary inputs from files. Code is never automatically replayed."""
                     ),
                 )
         finally:
-            if not promoted:
+            if not promoted and reserved is None:
                 if cell_task is not None and not cell_task.done():
                     cell_task.cancel()
                     await asyncio.gather(cell_task, return_exceptions=True)
-                self._busy_kernels.discard(session_key)
+                self.release_kernel(session_id)
 
     async def _execute_cell(
         self,

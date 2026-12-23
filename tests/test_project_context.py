@@ -268,7 +268,6 @@ def test_bash_description_does_not_model_unrequested_git_writes() -> None:
     for is_windows in (True, False):
         tool = BashTool.__new__(BashTool)
         tool.default_timeout_seconds = 120
-        tool.max_timeout_seconds = 600
         tool.is_windows = is_windows
         tool.shell_name = "PowerShell" if is_windows else "bash"
         tool._bundled_win_bash = None

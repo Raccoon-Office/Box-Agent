@@ -140,7 +140,6 @@ def _format_bash_result_content(
     stderr: str,
     *,
     bash_id: str | None = None,
-    lifetime: str | None = None,
     status: str | None = None,
     exit_code: int | None = 0,
 ) -> str:
@@ -151,12 +150,6 @@ def _format_bash_result_content(
         output += f"\n[stderr]:\n{stderr}"
     if bash_id:
         output += f"\n[bash_id]:\n{bash_id}"
-    if lifetime:
-        output += f"\n[lifetime]:\n{lifetime}"
-        output += (
-            "\n[will_survive_turn_end]:\n"
-            f"{'true' if lifetime == BASH_LIFETIME_RUNTIME else 'false'}"
-        )
     if status:
         output += f"\n[status]:\n{status}"
     if exit_code is not None and (status or exit_code):
@@ -553,10 +546,6 @@ class BashOutputResult(ToolResult):
     exit_code: int | None = Field(description="The command's exit code, if known")
     status: str | None = Field(default=None, description="Background shell status")
     bash_id: str | None = Field(default=None, description="Shell process ID (only when run_in_background=True)")
-    lifetime: str | None = Field(
-        default=None,
-        description="Background process lifetime: turn or runtime",
-    )
 
     @model_validator(mode="after")
     def format_content(self) -> "BashOutputResult":
@@ -565,7 +554,6 @@ class BashOutputResult(ToolResult):
             self.stdout,
             self.stderr,
             bash_id=self.bash_id,
-            lifetime=self.lifetime,
             status=self.status,
             exit_code=self.exit_code,
         )
@@ -850,7 +838,6 @@ class BashTool(JobAwareTool):
         default_timeout_seconds: int = (
             _DEFAULT_TOOLS_CONFIG.bash_default_timeout_seconds
         ),
-        max_timeout_seconds: int = _DEFAULT_TOOLS_CONFIG.bash_max_timeout_seconds,
         pptx_sync_script_provider: Callable[[], Path | tuple[Path, ...] | None] | None = None,
         builtin_skills_dir: Path | None = None,
         skill_scratch_dir: SessionSkillScratch | None = None,
@@ -874,20 +861,14 @@ class BashTool(JobAwareTool):
             runtime_env: Extra runtime environment variables exposed to commands.
             bypass_dangerous_command_approval: If True, skip approval for dangerous
                                                 commands in a trusted session.
-            default_timeout_seconds: Foreground timeout when the caller omits it.
-            max_timeout_seconds: Maximum accepted foreground timeout.
+            default_timeout_seconds: Foreground wait before automatic background promotion.
         """
         if default_timeout_seconds < 1:
             raise ValueError("default_timeout_seconds must be positive")
-        if max_timeout_seconds < default_timeout_seconds:
-            raise ValueError(
-                "max_timeout_seconds cannot be lower than default_timeout_seconds"
-            )
         self._pptx_sync_script_provider = pptx_sync_script_provider
         self._builtin_skills_dir = builtin_skills_dir
         self._skill_scratch_dir = skill_scratch_dir
         self.default_timeout_seconds = default_timeout_seconds
-        self.max_timeout_seconds = max_timeout_seconds
         self.is_windows = platform.system() == "Windows"
         self.shell_name = "PowerShell" if self.is_windows else "bash"
         # Win-only: prefer the PortableGit ``bash.exe`` shipped inside the
@@ -1824,12 +1805,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     status=job.status,
                     exit_code=job.exit_code,
                     bash_id=job.job_id,
-                    lifetime=job.lifetime,
                     raw_output={
                         "code": "BACKGROUND_JOB_STARTED",
                         "job_id": job.job_id,
                         "kind": "bash",
-                        "lifetime": job.lifetime,
                     },
                 )
 
@@ -1908,7 +1887,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             process=process,
                             command=command,
                             owner_id=self.process_owner_id,
-                            lifetime=BASH_LIFETIME_TURN,
                             entry="handoff",
                             invocation_context=invocation_context,
                             origin_tool_name=self.name,
@@ -1931,13 +1909,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             stderr=stderr_display,
                             persistence_content=(
                                 _format_bash_result_content(partial_out, partial_err, bash_id=job.job_id,
-                                                            lifetime=job.lifetime, status=job.status, exit_code=None)
+                                                            status=job.status, exit_code=None)
                                 if dropped else None
                             ),
                             status=job.status,
                             exit_code=None,
                             bash_id=job.job_id,
-                            lifetime=BASH_LIFETIME_TURN,
                             raw_output=raw_output,
                         )
 

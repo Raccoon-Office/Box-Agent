@@ -21,7 +21,6 @@ def _format_job_status_footer(job: BackgroundJob, *, user_steered: bool = False)
     parts = [f"status: {job.status}"]
     if job.exit_code is not None:
         parts.append(f"exit_code: {job.exit_code}")
-    parts.append(f"lifetime: {job.lifetime}")
     if user_steered:
         parts.append("user steered")
     return f"[{', '.join(parts)}]"
@@ -234,7 +233,7 @@ class JobKillTool(_BaseJobTool):
     def description(self) -> str:
         return (
             "Stop a running background job by its job_id and clean up its resources. "
-            "Works for both turn-scoped jobs and runtime services, returning final status and any remaining output."
+            "Returns the current status and any remaining output."
         )
 
     @property
@@ -278,6 +277,8 @@ class JobKillTool(_BaseJobTool):
             summary = f"Stop requested for {job.job_id}. Cleanup is pending. Verify its outcome before retrying."
         elif was_active and job.status == "cancelled":
             summary = f"Stopped job {job.job_id}."
+        elif was_active:
+            summary = f"Job {job.job_id} finished while stopping."
         else:
             summary = f"Job {job.job_id} had already finished."
         body = f"{summary}\n{remaining}".strip() if remaining else summary

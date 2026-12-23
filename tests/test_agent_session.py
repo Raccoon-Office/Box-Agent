@@ -55,6 +55,29 @@ def session_config(tmp_path, *, max_steps=2):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["python", "cli"])
+async def test_session_close_stops_jobs_and_releases_unread_spools(tmp_path, profile):
+    from box_agent.agent_session import AgentSession
+    from box_agent.session_context import HostBindings, SessionOptions
+
+    config = session_config(tmp_path)
+    config.tools.enable_bash = True
+    session = await AgentSession.open(
+        config=config, host=HostBindings(llm_client=ToolThenAnswerLLM(), system_prompt="system"),
+        options=SessionOptions(profile=profile, workspace_dir=tmp_path, sandbox_mode=False),
+    )
+    registry = session.agent.tools["job_list"].job_registry
+    job = registry.register_job(kind="bash", label="unread", output_max_memory_bytes=1)
+    job.append_output(b"unread")
+    registry.settle(job.job_id, status="completed", cause="producer")
+    stream = job.output._stream
+    active = registry.start_coroutine_job(kind="test", label="live", coro_factory=asyncio.Event().wait)
+    await session.aclose()
+    assert active.status == "cancelled" and active.cause == "session_end"
+    assert stream.closed and not registry.list_jobs()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "max_steps, expected_reason, expected_calls",
     [(1, StopReason.MAX_STEPS, 2), (2, StopReason.END_TURN, 2)],

@@ -24,7 +24,10 @@
 | `bash_kill` → `job_kill` | `job_id: string` | `reason: string` | 请求停止任务，返回当前状态和可用的剩余输出。适合在预览结束后关闭服务器。 |
 
 迁移时，Bash 调用去掉 `timeout`、`lifetime` 和 `temporary_files`，`job_output` 去掉 `wait_for` 和 `filter_str`。
-`job_list` 的文本和结构化结果都不再包含 `lifetime` 和 `cause`。
+后台任务的工具结果去掉了 `lifetime` 和 `will_survive_turn_end`，`job_list` 也去掉了 `cause`。
+`tools.bash_default_timeout_seconds` 决定 Bash 在前台等待多久才转入后台，默认 300 秒。
+旧配置中的 `tools.bash_max_timeout_seconds` 会被忽略，可以删除。
+
 例如，等待任务结束最多 5 秒的调用从第一行改为第二行。
 
 ```text

@@ -1120,7 +1120,9 @@ async def test_bash_cleanup_owns_turn_jobs_only():
     tool = BashTool(process_owner_id="session-lifetimes")
     started = await tool.execute("sleep 100", run_in_background=True)
     try:
-        assert started.lifetime == BASH_LIFETIME_TURN
+        assert tool.job_registry.get(started.bash_id).lifetime == BASH_LIFETIME_TURN
+        assert "lifetime" not in started.raw_output and "lifetime" not in started.model_dump()
+        assert "lifetime" not in started.content and "will_survive_turn_end" not in started.content
         assert await tool.cleanup_background_processes(lifetime=BASH_LIFETIME_TURN) == [started.bash_id]
         assert not tool.job_registry.get(started.bash_id).is_live
     finally:
@@ -1305,12 +1307,9 @@ async def test_bash_rejects_removed_options_before_launch(tmp_path, extra):
     assert (await tool.execute("echo ok")).success
 
 
-def test_timeout_constructor_rejects_inverted_bounds():
-    with pytest.raises(
-        ValueError,
-        match="max_timeout_seconds cannot be lower than default_timeout_seconds",
-    ):
-        BashTool(default_timeout_seconds=600, max_timeout_seconds=300)
+def test_timeout_constructor_requires_positive_foreground_wait():
+    with pytest.raises(ValueError, match="default_timeout_seconds must be positive"):
+        BashTool(default_timeout_seconds=0)
 
 
 @pytest.mark.asyncio

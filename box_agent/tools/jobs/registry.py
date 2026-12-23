@@ -13,6 +13,7 @@ import time
 from typing import Any, Literal
 from uuid import uuid4
 
+from ...events import StopReason
 from ...injections import InjectionKind, InjectionManager, InjectionStatus, MessageInjection
 from ...session_log import SessionLog, run_session_io
 from ..output_capture import JobOutputBuffer, OUTPUT_REPLY_BYTES, bound_output_text, utf8_size
@@ -41,12 +42,16 @@ _TEARDOWN_CAUSES = {"turn_cancel", "session_end", "shutdown"}
 _MAX_LABEL_CHARS = 120
 
 
-def _result_text(result: ToolResult | None) -> str:
+def _result_text(job: BackgroundJob) -> str:
+    result = job.final_result
     if result is None:
         return ""
+    content = result.persistence_content or result.content
     if not result.success and result.error:
+        if job.status == "cancelled" and content and content != result.error:
+            return f"{result.error}\n{content}"
         return result.error
-    return result.persistence_content or result.content
+    return content
 
 
 def format_job_label(text: str) -> str:
@@ -76,7 +81,6 @@ def format_promoted_notice(
         "code": "BACKGROUND_JOB_PROMOTED",
         "job_id": job.job_id,
         "kind": job.kind,
-        "lifetime": job.lifetime,
     }
     if timeout_seconds is not None:
         raw["timeout_seconds"] = timeout_seconds
@@ -214,8 +218,10 @@ class BackgroundJob:
     _waiters: int = field(default=0, repr=False)
     _cancel_fn: Callable[[str | None, bool], Awaitable[None]] | None = field(default=None, repr=False)
     _result_hook: Callable[[ToolResult], Awaitable[ToolResult]] | None = field(default=None, repr=False)
+    _on_finished: Callable[[ToolResult, Iterator[str] | None], Awaitable[None]] | None = field(default=None, repr=False)
     _is_alive_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    _preparing_result: bool = field(default=False, repr=False)
     _cancel_cause: JobCause | None = field(default=None, repr=False)
     _discard_on_cancel: bool = field(default=False, repr=False)
     _run_token: object | None = field(default=None, repr=False)
@@ -249,6 +255,21 @@ class BackgroundJob:
     def take_new_lines(self) -> list[str]:
         return self.output.take_lines()
 
+    async def wait(
+        self, timeout: float, *, deliver_output: bool, steer: asyncio.Event | None = None,
+    ) -> bool:
+        """Suppress the notice only while a caller is waiting to deliver this result."""
+        waitables = [self._finished.wait()]
+        if steer is not None:
+            waitables.append(steer.wait())
+        if deliver_output:
+            self._waiters += 1
+        try:
+            return bool(await wait_first(waitables, timeout))
+        finally:
+            if deliver_output:
+                self._waiters -= 1
+
     def restore_notice(self) -> None:
         self.notice_pending = False
         if self._notice_output is not None:
@@ -263,7 +284,6 @@ class BackgroundJob:
 
     def snapshot(self) -> dict[str, Any]:
         payload = self.summary()
-        payload["lifetime"] = self.lifetime
         if self.cause is not None:
             payload["cause"] = self.cause
         return payload
@@ -340,6 +360,7 @@ class BackgroundJobRegistry:
         self.inline_output_bytes = max(256, inline_output_bytes)
         self.max_unread_bytes = max(1, max_unread_bytes)
         self._jobs: dict[str, BackgroundJob] = {}
+        self._closed = False
         self._starting: list[str | None] = []
         self._binding: _RunBinding | None = None
         self._session_log: Any = None
@@ -410,6 +431,7 @@ class BackgroundJobRegistry:
         for key in list(self._jobs) if job_ids is None else job_ids:
             job = self._jobs.get(key)
             if job is not None and not job.is_live:
+                job.restore_notice()
                 job.output.close()
                 del self._jobs[key]
 
@@ -534,6 +556,7 @@ class BackgroundJobRegistry:
             process=process,
             _cancel_fn=cancel_fn,
             _result_hook=invocation_context.background_result_hook if invocation_context else None,
+            _on_finished=invocation_context.background_finished if invocation_context else None,
             _is_alive_fn=is_alive_fn,
             _run_token=binding.run_token if binding is not None else None,
         )
@@ -570,14 +593,39 @@ class BackgroundJobRegistry:
 
         task.add_done_callback(drained)
 
+    async def _finish_result(
+        self, job: BackgroundJob, result: ToolResult, staged: JobOutputBuffer | None = None,
+    ) -> ToolResult:
+        visible = await job._result_hook(result) if job._result_hook else result
+        if job._on_finished and not job.cancel_cause:
+            try:
+                # A replaced result cannot use evidence from the original stream.
+                chunks = staged.text_chunks() if visible is result and staged and staged.spilled else None
+                await job._on_finished(visible, chunks)
+            except Exception:
+                log.exception("jobs/observe_result_failed job_id=%s", job.job_id)
+        return visible
+
     async def _prepare_result(self, job: BackgroundJob, result: ToolResult) -> ToolResult:
-        if job._result_hook:
-            result = await job._result_hook(result)
-        text = _result_text(result)
-        if self._output_dir and len(text) > OUTPUT_REPLY_BYTES // 4:
+        result = await self._finish_result(job, result)
+        if not self._output_dir:
+            return result
+        updates: dict[str, str | None] = {}
+        content = result.persistence_content or result.content
+        for field, text in (("content", content), ("error", result.error)):
+            if not text or len(text) <= OUTPUT_REPLY_BYTES // 4:
+                continue
+            if text == content and "content" in updates:
+                updates[field] = updates["content"]
+                continue
             output = await run_session_io(bound_output_text, text, self._output_dir, "job")
-            return ToolResult(success=result.success, content=output)
-        return result
+            if output != text:
+                updates[field] = output
+                if result.persistence_content == text:
+                    updates["persistence_content"] = None
+                if result.model_context == text:
+                    updates["model_context"] = output
+        return result.model_copy(update=updates) if updates else result
 
     def _track_invocation(
         self, job: BackgroundJob, task: asyncio.Task[Any], *,
@@ -587,32 +635,43 @@ class BackgroundJobRegistry:
         """The producer's actual exit is the only terminal transition, even on late cancellation."""
         job._task = task
 
-        def finished(done: asyncio.Task[Any]) -> None:
+        def finished(done: asyncio.Task[Any], cancelled: bool = False) -> None:
             if not job.externally_managed:
                 job._task = None  # Do not keep the entire invocation via Task.result().
-            if done.cancelled():
-                self.settle(job.job_id, status="cancelled", cause=job.cancel_cause or "turn_cancel",
-                            final_result=receipt.result if receipt else None)
-                return
             try:
                 outcome = done.result()
                 result = result_extractor(outcome) if done is task and result_extractor else outcome
                 if not isinstance(result, ToolResult):
                     result = ToolResult(success=True, content=str(result))
+            except asyncio.CancelledError:
+                if done is not task or receipt is None or receipt.result is None:
+                    self.settle(job.job_id, status="cancelled", cause=job.cancel_cause or "turn_cancel")
+                    return
+                result = receipt.result
+                cancelled = True
             except Exception as exc:
                 if done is not task:
                     self.settle(job.job_id, status="failed", cause="producer", output_error="Job result processing failed.")
                     return
                 result = ToolResult(success=False, error=f"Background job failed: {type(exc).__name__}: {exc}")
 
+            if done is task and not cancelled and not result.success:
+                # A cooperative producer may return its partial work instead of raising.
+                raw = result.raw_output or {}
+                cancelled = (raw.get("stop_reason") == StopReason.CANCELLED.value
+                             or raw.get("code") == "TOOL_EXECUTION_CANCELLED")
             if done is task and not job.externally_managed and (
-                job._result_hook or (self._output_dir and len(_result_text(result)) > OUTPUT_REPLY_BYTES // 4)
+                job._result_hook or job._on_finished or self._output_dir
             ):
+                job._preparing_result = True
                 job._task = asyncio.create_task(self._prepare_result(job, result))
-                job._task.add_done_callback(finished)
+                job._task.add_done_callback(lambda prepared: finished(prepared, cancelled))
                 return
-            self.settle(job.job_id, status="completed" if result.success else "failed",
-                        cause="producer", final_result=result)
+            if cancelled:
+                self.settle(job.job_id, status="cancelled", cause=job.cancel_cause or "turn_cancel", final_result=result)
+            else:
+                self.settle(job.job_id, status="completed" if result.success else "failed",
+                            cause="producer", final_result=result)
 
         task.add_done_callback(finished)
 
@@ -668,6 +727,8 @@ class BackgroundJobRegistry:
             return False
 
         job._result_hook = None
+        job._on_finished = None
+        job._preparing_result = False
         job.status = status
         job.cause = cause
         if exit_code is not None:
@@ -675,7 +736,7 @@ class BackgroundJobRegistry:
         if final_result is not None:
             job.final_result = final_result
             if not job.externally_managed and cause not in _TEARDOWN_CAUSES:
-                size = utf8_size(_result_text(final_result))
+                size = utf8_size(_result_text(job))
                 if size > self.inline_output_bytes:
                     job._unread_result_bytes = size
         if output_error is not None:
@@ -729,7 +790,7 @@ class BackgroundJobRegistry:
         meta_parts.append(f"elapsed: {elapsed:.1f}s")
         header = f"job {job.job_id} ({job.kind}: {job.label}) finished [{', '.join(meta_parts)}]"
 
-        body = _result_text(job.final_result)
+        body = _result_text(job)
         if job.final_result is None and job.output.size <= self.inline_output_bytes:
             body = job.output.peek_text()
 
@@ -775,7 +836,7 @@ class BackgroundJobRegistry:
 
     async def prepare_stream_result(self, job: BackgroundJob, returncode: int) -> None:
         """Keep the tail private until the original tool's result hook completes."""
-        if not job._result_hook or job.cancel_cause in _TEARDOWN_CAUSES:
+        if not (job._result_hook or job._on_finished) or job.cancel_cause in _TEARDOWN_CAUSES:
             return
         staged, job.output = job.output, JobOutputBuffer()
         try:
@@ -784,7 +845,7 @@ class BackgroundJobRegistry:
             else:
                 content = staged.peek_text()
             result = ToolResult(success=returncode == 0, content=content, error=job.output_error)
-            visible = await job._result_hook(result)
+            visible = await self._finish_result(job, result, staged)
             if visible is result:
                 job.output = staged
                 return
@@ -796,7 +857,10 @@ class BackgroundJobRegistry:
             if job.output is not staged:
                 staged.close()
 
-    async def _take_output(self, job: BackgroundJob) -> list[str]:
+    async def _take_output(self, job: BackgroundJob) -> str:
+        if job.final_result is not None and not job.output.size:
+            job._unread_result_bytes = 0
+            return _result_text(job)
         hook = job._result_hook
         if job.output.spilled and self._output_dir is not None:
             # Swap buffers before yielding so the monitor can continue appending.
@@ -805,11 +869,10 @@ class BackgroundJobRegistry:
             lines = await run_session_io(snapshot.consume, self._output_dir)
         else:
             lines = job.take_new_lines()
-        if not hook or not lines:
-            return lines
-        result = ToolResult(success=True, content="\n".join(lines))
-        visible = await hook(result)
-        return lines if visible is result else [visible.content]
+        text = "\n".join(lines)
+        if hook and lines:
+            return (await hook(ToolResult(success=True, content=text))).content
+        return text
 
     async def read_output(
         self,
@@ -826,24 +889,16 @@ class BackgroundJobRegistry:
         self._withdraw_pending_notice(job)
         user_steered = timed_out = False
         if wait and job.is_active:
-            waitables = [job._finished.wait()]
             queue = self._binding.inject_queue if self._binding else None
-            if isinstance(queue, InjectionManager):
-                waitables.append(queue.user_steer_event.wait())
             timeout_ms = min(max(timeout_ms, _MIN_WAIT_TIMEOUT_MS), _MAX_WAIT_TIMEOUT_MS)
-            job._waiters += 1
-            try:
-                done = await wait_first(waitables, timeout=timeout_ms / 1000)
-                timed_out = job.is_active and not done
-                user_steered = job.is_active and bool(done)
-            finally:
-                job._waiters -= 1
+            done = await job.wait(
+                timeout_ms / 1000, deliver_output=True,
+                steer=queue.user_steer_event if isinstance(queue, InjectionManager) else None,
+            )
+            timed_out = job.is_active and not done
+            user_steered = job.is_active and done
 
-        combined = "\n".join(await self._take_output(job))
-        if not job.is_active and job.final_result is not None and not combined:
-            combined = _result_text(job.final_result)
-            job._unread_result_bytes = 0
-
+        combined = await self._take_output(job)
         self._prune_completed()
         return JobReadResult(
             job=job,
@@ -881,18 +936,18 @@ class BackgroundJobRegistry:
 
         if job._cancel_fn is None and job.task is not None and was_active:
             task = job.task
-            if not task.done() and first_stop:
+            if not task.done() and first_stop and not job._preparing_result:
                 control = current_tool_run_control() or (self._binding.run_control if self._binding else None)
                 if control is not None:
                     control.cancel_task(task)
                     control.retain_cleanup_task(task, owner=("job", job_id))
                 else:
                     task.cancel()
-            await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
-            # Even if cancelled before its first await, the done callback owns settlement.
-            return job, ""
-
-        if job._cancel_fn is not None and needs_cancel:
+            # The done callback also owns asynchronous result processing.
+            await job.wait(_CANCEL_GRACE_SECONDS, deliver_output=preserve_output and cause == "model_kill")
+            if job.is_active:
+                return job, ""
+        elif job._cancel_fn is not None and needs_cancel:
             try:
                 await job._cancel_fn(reason, preserve_output)
             except Exception as exc:
@@ -900,7 +955,7 @@ class BackgroundJobRegistry:
                 job.output_error = job.output_error or f"Job cancellation encountered an error: {exc}"
                 return job, ""
 
-        if was_active:
+        if job.is_active:
             self.settle(
                 job_id,
                 status="cancelled",
@@ -908,7 +963,7 @@ class BackgroundJobRegistry:
                 exit_code=job.exit_code,
                 output_error=job.output_error,
             )
-        tail = "\n".join(await self._take_output(job)) if preserve_output else ""
+        tail = await self._take_output(job) if preserve_output else ""
         if not preserve_output:
             job.output.close()
         self._prune_completed()
@@ -961,7 +1016,18 @@ class BackgroundJobRegistry:
     async def cancel_all(self, *, cause: JobCause = "shutdown") -> list[str]:
         return await self._cancel_jobs([job for job in self._jobs.values() if job.is_live], cause=cause)
 
+    async def aclose(self) -> None:
+        try:
+            await self.cancel_all(cause="session_end")
+        finally:
+            self._closed = True
+            self.release_completed()
+
     def _prune_completed(self) -> None:
+        if self._closed:
+            # A producer may finish after the session's cancellation grace period.
+            self.release_completed()
+            return
         history = [job for job in self._jobs.values() if not job.externally_managed and not job.is_live]
         excess = len(history) - self.max_retained_completed
         if excess <= 0:
