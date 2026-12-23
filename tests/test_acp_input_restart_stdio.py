@@ -94,6 +94,12 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
                 return [json.loads(line) for line in (root / 'lifecycle.jsonl').read_text().splitlines()
                         if json.loads(line)['event'] in {'file_model_input', 'file_read_result'}]
             before = calls()
+            listed = await second.request("session/list", {"cwd": str(cwd)})
+            assert [item["sessionId"] for item in listed["sessions"]] == [identifier]
+            page = await second.request("_session/history", {"sessionId": identifier})
+            assert [turn["turnId"] for turn in page["turns"]] == ["earlier-turn", "original-turn"]
+            assert not page["hasMore"] and not second.drain_notifications()
+            assert calls() == before
             for _ in range(2):
                 result = await second.request(method, {
                     'sessionId': identifier, 'cwd': str(cwd), 'mcpServers': [], '_meta': replay_meta,
