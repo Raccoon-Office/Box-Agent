@@ -172,6 +172,16 @@ def test_reserved_space_is_released_after_bulk_failure_before_terminal_json(tmp_
     assert read_json(attempt / "completeness.json")["status"] != "complete"
 
 
+@pytest.mark.parametrize("stop_reason, run_status, expected", [
+    ("cancelled", "cancelled", "cancelled"),
+    ("end_turn", "waiting_for_user", "incomplete"),
+    ("end_turn", "error", "error"),
+])
+def test_response_status_for_unfinished_turns(stop_reason, run_status, expected):
+    result = {"stopReason": stop_reason, "_meta": {"runStatus": run_status, "completed": False}}
+    assert case_runner_module._response_status({"result": result}) == expected
+
+
 @pytest.mark.parametrize("mode, statuses, completeness", [
     ("multi-turn", ["completed"] * 3, "complete"),
     ("multi-turn-error", ["completed", "error"], "complete"),
