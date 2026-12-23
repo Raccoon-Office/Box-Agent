@@ -2537,16 +2537,68 @@ necessary inputs from files. Code is never automatically replayed."""
             cleanup_error = getattr(session, "cleanup_error", None)
             if cleanup_error or result.status not in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED):
                 await self._discard_session(session_id)
-                if result.status is ExecutionStatus.NOT_STARTED:
-                    error = f"Code not started. {error or 'Kernel unavailable.'}"
-                elif result.status is ExecutionStatus.TIMED_OUT:
-                    detail = f"{error}\n" if error else ""
-                    error = f"{detail}Code execution timed out ({timeout}s). File changes may have occurred."
-                elif result.status is ExecutionStatus.UNKNOWN:
-                    error = f"{error or 'Kernel unavailable.'} Execution outcome unknown. Check effects before retrying."
-                if cleanup_error:
-                    notices.append(f"Warning: Kernel cleanup failed: {cleanup_error}. File changes unconfirmed.")
-                notices.append("Kernel retired. In-memory state unavailable.")
+                error = (
+                    f"Code execution timed out ({timeout}s). The kernel was "
+                    "reset. If installing packages, run %pip install "
+                    "separately first, or raise the timeout."
+                )
+
+            if error:
+                # Keep an already-bounded file receipt intact, including the
+                # distinction between complete output and persistence failure.
+                error = bound_output_text(error, workspace / ".box-agent" / "tool-results", "error")
+                if not error.startswith("<persisted-output>"):
+                    error = self._simplify_error(error)
+                stdout = bound_output_text(stdout, workspace / ".box-agent" / "tool-results")
+                output = stdout.strip()
+                if install_notice:
+                    error += f"\n\n{install_notice}"
+                return ToolResult(
+                    success=False,
+                    content=output,
+                    error=error,
+                )
+
+            # Detect NEW files created during execution
+            evidence_files = []
+            if isinstance(stdout, CapturedOutput):
+                evidence_files.append(stdout.complete_path)
+            post_files = set(workspace.iterdir()) if workspace.exists() else set()
+            new_files = post_files - pre_files
+            artifact_exts = {
+                ".png", ".jpg", ".jpeg", ".gif", ".svg",
+                ".pdf", ".csv", ".xlsx", ".xls", ".html",
+                ".json", ".txt", ".md", ".zip",
+                ".docx", ".pptx",
+            }
+            for f in sorted(new_files):
+                if f.is_file() and f.suffix.lower() in artifact_exts:
+                    tag = f"[{f.name}]"
+                    if tag not in stdout and not any(tag in image for image in images):
+                        images.append(tag)
+
+            content_parts = []
+            if stdout.strip():
+                content_parts.append(stdout.strip())
+            if images:
+                content_parts.append("\n".join(images))
+
+            content = "\n".join(content_parts) if content_parts else "(No output)"
+            # Also covers custom kernels and many generated file references.
+            content = bound_output_text(content, workspace / ".box-agent" / "tool-results", with_reference=True)
+            if isinstance(content, CapturedOutput):
+                evidence_files.append(content.complete_path)
+            model_context = str(content)
+            if "<!--PLOT_DATA:" in content:
+                generated_pngs = {
+                    name for name, version in _png_versions(post_files).items()
+                    if pre_pngs.get(name) != version
+                }
+                model_context = _strip_plot_data(model_context, generated_pngs=generated_pngs)
+            result = ToolResult(success=True, content=str(content), model_context=model_context)
+            result._artifact_evidence_files = tuple(evidence_files)
+            return result
+
         except asyncio.CancelledError:
             await self._discard_session(session_id)
             raise

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 
 import httpx
 import pytest
@@ -14,6 +15,31 @@ from tests.test_acp_history_edit import CaptureLLM, adapter
 
 async def _prompt(host, session, text, turn, **meta):
     return await host.prompt(session.session_id, [{"type": "text", "text": text}], turnId=turn, **meta)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_settles_running_task_before_closing_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    host = adapter(tmp_path, CaptureLLM())
+    entered = asyncio.Event()
+
+    async def running_turn(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host, "_run_turn", running_turn)
+    session = await host.new_session(str(tmp_path), session_id="disconnect")
+    pending = asyncio.create_task(_prompt(host, session, "work", "active"))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        record, = (tmp_path / ".box-agent/task-registry/tasks").glob("*.json")
+        assert json.loads(record.read_text())["execution_status"] == "running"
+    finally:
+        await host.aclose()
+    response = await asyncio.wait_for(pending, 2)
+    assert json.loads(record.read_text())["execution_status"] == "cancelled"
+    assert response.stop_reason == response.field_meta["runStatus"] == "cancelled"
+    assert response.field_meta["completed"] is False
 
 
 @pytest.mark.asyncio
