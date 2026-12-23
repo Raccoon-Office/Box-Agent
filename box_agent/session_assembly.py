@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import os
 from contextlib import AbstractAsyncContextManager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -327,6 +328,13 @@ async def prepare_tools(resources: SessionResources) -> None:
             for tool in resources.tools
         ]
     workspace_tools_factory = host.workspace_tools_factory or add_workspace_tools
+    if workspace_tools_factory is add_workspace_tools:
+        # A host-supplied factory (notably ACP) owns its registry across rebinds.
+        from .tools.jobs import BackgroundJobRegistry
+
+        jobs = BackgroundJobRegistry()
+        resources.cleanup.push_async_callback(jobs.aclose)
+        workspace_tools_factory = partial(add_workspace_tools, job_registry=jobs)
     log_path = getattr(host.session_log, "path", None)
     log_header = getattr(host.session_log, "header", None)
     log_id = log_header.get("id") if isinstance(log_header, dict) else None

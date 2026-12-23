@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import os
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
@@ -230,21 +231,28 @@ class JobOutputBuffer:
         snapshot = self.detach_readable()
         return snapshot.consume() if snapshot else []
 
+    def text_chunks(self) -> Iterator[str]:
+        """Read a staged buffer without consuming its unread output."""
+        assert self._stream is not None
+        self._stream.seek(0)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while chunk := self._stream.read(READ_CHUNK_BYTES):
+            yield decoder.decode(chunk)
+        yield decoder.decode(b"", final=True)
+
     def consume(self, directory: Path | None = None) -> list[str]:
         """Consume a detached buffer, streaming large results to the session store."""
         assert self._stream is not None
         try:
-            self._stream.seek(0)
             if directory is None:
+                self._stream.seek(0)
                 return [
                     line.decode("utf-8", errors="replace").removesuffix("\n")
                     for line in iter(self._stream.readline, b"")
                 ]
             capture = OutputCapture(directory, "job")
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            while chunk := self._stream.read(READ_CHUNK_BYTES):
-                capture.append(decoder.decode(chunk))
-            capture.append(decoder.decode(b"", final=True))
+            for chunk in self.text_chunks():
+                capture.append(chunk)
             return [capture.finish().removesuffix("\n")]
         finally:
             self.close()

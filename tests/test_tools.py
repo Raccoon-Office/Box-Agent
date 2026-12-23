@@ -1214,14 +1214,13 @@ def test_code_workspace_falls_back_when_ripgrep_is_unavailable(tmp_path, monkeyp
     assert "glob" not in tool_names
 
 
-def test_add_workspace_tools_applies_configured_bash_timeouts(tmp_path):
+def test_add_workspace_tools_applies_configured_bash_timeout(tmp_path):
     config = Config(
         llm=LLMConfig(api_key="test"),
         agent=AgentConfig(workspace_dir=str(tmp_path)),
         tools=ToolsConfig(
             enable_bash=True,
             bash_default_timeout_seconds=450,
-            bash_max_timeout_seconds=1800,
             enable_file_tools=False,
             enable_todo=False,
             enable_sub_agent=False,

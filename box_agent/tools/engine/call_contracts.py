@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from ...context_resources import ContextResourceLedger
     from ...run_control import RunControl
     from ...correction import CorrectionNotice
-    from ...events import ToolCallResult
+    from ...events import ArtifactEvent, ToolCallResult
     from ...kernel.ports import HookBusPort, HookDispatchPort
     from ...kernel.hook_types import HookContext
     from ...logger import AgentLogger
@@ -76,6 +76,7 @@ class ToolRunContext:
     nested: bool = False
     inject_queue: Any = None
     step_getter: Callable[[], int | None] | None = None
+    background_artifacts: list[ArtifactEvent] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)

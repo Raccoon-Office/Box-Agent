@@ -1,4 +1,4 @@
-"""Regression tests for P0/P1 asynchronous background tool execution."""
+"""Regression tests for asynchronous background tool execution."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from box_agent.events import (
+    ArtifactEvent,
     DoneEvent,
     InjectedMessageEvent,
     LLMActivityEvent,
@@ -28,7 +29,9 @@ from box_agent.run_control import RunControl
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog, run_session_write
 from box_agent.tools import bash_tool
-from box_agent.tools.base import CancelScope, Tool, ToolInterruptionReceipt, ToolResult, tool_cancellation_requested
+from box_agent.tools.base import (
+    CancelScope, Tool, ToolInterruptionReceipt, ToolInvocationContext, ToolResult, tool_cancellation_requested,
+)
 from box_agent.tools.bash_tool import (
     BASH_LIFETIME_RUNTIME,
     BASH_LIFETIME_TURN,
@@ -279,12 +282,13 @@ async def test_bash_background_lifecycle_with_job_tools_and_owner_fence(tmp_path
         assert set(summary) == {"jobId", "kind", "label", "status", "startedAt", "finishedAt", "exitCode"}
         assert summary["status"] == "completed" and summary["exitCode"] == 0
         assert out.raw_output["job"]["cause"] == "producer"
-        assert out.raw_output["job"]["lifetime"] == "turn"
 
         # Killing an already finished job succeeds cleanly.
         killed = await job_kill.execute(job_id=job_id)
         assert killed.success
         assert "already finished" in killed.content
+        for result in (out, killed):
+            assert "lifetime" not in result.content and "lifetime" not in result.raw_output["job"]
     finally:
         await registry.cancel_all(cause="shutdown")
 
@@ -306,6 +310,7 @@ async def test_bash_foreground_timeout_promotes_to_background_job(tmp_path: Path
         )
         assert res.success
         assert res.raw_output["code"] == "BACKGROUND_JOB_PROMOTED"
+        assert "lifetime" not in res.raw_output and "lifetime" not in res.content
         job_id = res.raw_output["job_id"]
         assert "part1" in res.stdout
 
@@ -319,7 +324,10 @@ async def test_bash_foreground_timeout_promotes_to_background_job(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_path: Path):
+@pytest.mark.parametrize("waiting", [
+    "Waiting for the background job to finish.", "", "Still waiting for the output " * 24,
+], ids=["text", "empty", "suspected-truncation"])
+async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_path: Path, waiting):
     registry = BackgroundJobRegistry(owner_id="sess-park")
     bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-park", job_registry=registry)
     tools: dict[str, Tool] = {
@@ -351,7 +359,7 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
         if step == 2:
             # Model returns plain text while the turn-scoped job is still running.
             # Loop must park rather than ending the turn!
-            return _reply(content="Waiting for the background job to finish.")
+            return _reply(content=waiting)
         assert step == 3
         notices = [
             m.content for m in messages
@@ -385,6 +393,70 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
     # Internal job notice must never leak into user-visible terminal receipts.
     inject_queue.end_run()
     assert inject_queue.terminal_receipts() == []
+
+
+@pytest.mark.parametrize("mode", ["bash", "promoted", "python", "spilled"])
+@pytest.mark.parametrize("wait", [False, True])
+async def test_background_script_reports_artifact_and_observes_result_once(tmp_path, monkeypatch, mode, wait):
+    from box_agent.tools.engine.budget import ToolBudgetState
+    from box_agent.tool_result_storage import ToolResultStorage
+
+    registry = BackgroundJobRegistry()
+    if mode == "python":
+        tool = JupyterSandboxTool(workspace_dir=str(tmp_path), job_registry=registry)
+        monkeypatch.setitem(tool._sessions, "artifact", SimpleNamespace(is_alive=lambda: True, workspace=tmp_path))
+        monkeypatch.setattr(tool, "_get_sandbox_env", lambda: SimpleNamespace(ensure_ready=lambda **kw: asyncio.sleep(0)))
+
+        async def execute(*args):
+            (tmp_path / "out.csv").write_text("data")
+            return "", [], None
+
+        monkeypatch.setattr(tool, "_execute_owned_code", execute)
+        arguments = {"code": "save()", "session_id": "artifact", "run_in_background": True}
+    else:
+        tool = BashTool(workspace_dir=str(tmp_path), job_registry=registry)
+        if mode == "promoted":
+            tool.default_timeout_seconds = .05
+        code = "import time; time.sleep(.2); open('out.csv','w').write('data'); print('[out.csv]')"
+        if mode == "spilled":
+            code = f"print('a'*150000); {code}; print('b'*150000)"
+        arguments = {"command": f'"{sys.executable}" -c "{code}"', "run_in_background": mode != "promoted"}
+    tools = {tool.name: tool, "job_output": JobOutputTool(job_registry=registry)}
+    observed = []
+    observe = ToolBudgetState.observe_completed_call
+
+    def record(self, name, arguments, result, **kwargs):
+        if name == tool.name:
+            observed.append(result.content)
+        return observe(self, name, arguments, result, **kwargs)
+
+    monkeypatch.setattr(ToolBudgetState, "observe_completed_call", record)
+
+    def respond(step, messages, _tools):
+        if step == 1:
+            return _reply(tool_calls=[ToolCall(type="function", id="producer",
+                                               function=FunctionCall(name=tool.name, arguments=arguments))])
+        if wait and step in (2, 3):
+            return _reply(tool_calls=[ToolCall(type="function", id=f"read-{step}", function=FunctionCall(
+                name="job_output", arguments={"job_id": registry.list_jobs()[0].job_id, "wait": True},
+            ))])
+        return _reply(content="Done.")
+
+    services = replace(_services_for(_ScriptedLLM(respond), tools), tool_result_store=ToolResultStorage(tmp_path))
+    events = await _collect_events(run_agent_loop(
+        _services=services, messages=[Message(role="user", content="Create CSV")],
+        workspace_dir=str(tmp_path), max_steps=5, completion_checks_enabled=False, artifact_detection_enabled=True,
+    ))
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert registry.list_jobs()[0].status == "completed"
+    assert [(e.tool_call_id, e.filename) for e in events if isinstance(e, ArtifactEvent)] == [("producer", "out.csv")]
+    if mode == "spilled":
+        assert len(observed) == 1 and "[out.csv]" not in observed[0]
+        if wait:
+            assert next(tmp_path.rglob("job-*.txt")).read_text().count("[out.csv]") == 1
+    else:
+        assert observed == ["[out.csv]"]
+    registry.release_completed()
 
 
 @pytest.mark.asyncio
@@ -1497,6 +1569,70 @@ async def test_background_invocation_enforces_shared_gate_and_continues(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kill", [True, False])
+async def test_cooperative_cancellation_returns_partial_result_once(kill):
+    registry = BackgroundJobRegistry()
+    queue = InjectionManager()
+    started = asyncio.Event()
+    registry.bind_run(inject_queue=queue, is_cancelled=lambda: not kill)
+
+    async def child():
+        started.set()
+        if not tool_cancellation_requested():
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.Event().wait()
+        assert tool_cancellation_requested()
+        return ToolResult(success=False, content="private draft", error="Stopped",
+                          raw_output={"stop_reason": StopReason.CANCELLED.value})
+
+    async def redact(result):
+        await asyncio.sleep(0)
+        return ToolResult(success=False, content="filtered draft", error=result.error)
+
+    job = registry.start_coroutine_job(
+        kind="sub_agent", label="partial", coro_factory=child,
+        invocation_context=ToolInvocationContext(background_result_hook=redact),
+    )
+    await asyncio.wait_for(started.wait(), 1)
+    if kill:
+        response = await JobKillTool(job_registry=registry).execute(job.job_id)
+        assert "Stopped job" in response.content and "private" not in response.content
+        assert response.content.count("filtered draft") == 1
+    else:
+        assert await job.wait(1, deliver_output=False)
+    assert job.status == "cancelled" and job.cause == ("model_kill" if kill else "turn_cancel")
+    assert queue.empty() and not job.unread_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_kill_during_result_processing_preserves_outcome_without_notice(success):
+    registry = BackgroundJobRegistry()
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    processing, release = asyncio.Event(), asyncio.Event()
+
+    async def worker():
+        return ToolResult(success=success, content="written" if success else "", error=None if success else "failed write")
+
+    async def delayed(result):
+        processing.set()
+        await release.wait()
+        return result
+
+    job = registry.start_coroutine_job(
+        kind="test", label="write", coro_factory=worker,
+        invocation_context=ToolInvocationContext(background_result_hook=delayed),
+    )
+    await asyncio.wait_for(processing.wait(), 1)
+    asyncio.get_running_loop().call_soon(release.set)
+    response = await JobKillTool(job_registry=registry).execute(job.job_id)
+    assert job.status == ("completed" if success else "failed") and job.cause == "producer"
+    assert ("written" if success else "failed write") in response.content
+    assert "already finished" not in response.content and queue.empty()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cause", ["turn_cancel", "session_end", "shutdown", "model_kill"])
 async def test_cancelled_handoff_does_not_pin_interruption_receipt(cause):
     registry = BackgroundJobRegistry(max_retained_completed=1)
@@ -1516,7 +1652,8 @@ async def test_cancelled_handoff_does_not_pin_interruption_receipt(cause):
 
 
 @pytest.mark.asyncio
-async def test_late_cancel_retains_ownership_and_result(monkeypatch):
+@pytest.mark.parametrize("close_session", [False, True])
+async def test_late_cancel_retains_ownership_and_result(monkeypatch, close_session):
     from box_agent.tools.jobs import registry as jobs
 
     monkeypatch.setattr(jobs, "_CANCEL_GRACE_SECONDS", 0.01)
@@ -1540,12 +1677,19 @@ async def test_late_cancel_retains_ownership_and_result(monkeypatch):
             response = await JobKillTool(job_registry=registry).execute(job.job_id)
             assert "pending" in response.content and job.status == "stopping"
             assert control.has_pending_cleanup and not registry.has_capacity()
-        await registry.cancel_current_turn_jobs()
+        if close_session:
+            await registry.aclose()
+            assert registry.get(job.job_id) is job
+        else:
+            await registry.cancel_current_turn_jobs()
     finally:
         release.set()
         await asyncio.wait_for(job.task, 1)
     assert await control.wait_cleanup(1)
     assert registry.has_capacity() and job.status == "completed"
+    if close_session:
+        assert registry.get(job.job_id) is None
+        return
     assert job.unread_bytes > 0
     assert (await registry.read_output(job.job_id)).output == "write completed" * 200
 
@@ -1585,6 +1729,52 @@ async def test_runtime_settlement_is_serialized_with_session_writer_between_turn
         assert reopened.unnotified_lost_jobs() == []
     finally:
         reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["cancel", "prepare_error"])
+async def test_background_python_reserves_default_kernel_before_preparation(tmp_path, monkeypatch, stop):
+    registry = BackgroundJobRegistry(max_concurrent_jobs=1)
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), job_registry=registry)
+    tools = {tool.name: tool, "job_list": JobListTool(job_registry=registry)}
+    preparing, release = asyncio.Event(), asyncio.Event()
+
+    async def prepare(**kwargs):
+        if not preparing.is_set():
+            preparing.set()
+            await release.wait()
+        raise RuntimeError("test preparation failure")
+
+    monkeypatch.setattr(tool, "_get_sandbox_env", lambda: SimpleNamespace(ensure_ready=prepare))
+
+    async def respond(step, messages, _tools):
+        if step == 1:
+            return _reply(tool_calls=[
+                ToolCall(type="function", id=name, function=FunctionCall(
+                    name=tool.name, arguments={"code": f"print('{name}')", **options},
+                )) for name, options in [
+                    ("first", {"run_in_background": True}), ("same", {}),
+                    ("other", {"run_in_background": True, "session_id": "other"}),
+                ]
+            ])
+        if step == 2:
+            await asyncio.wait_for(preparing.wait(), 1)
+            if stop == "cancel":
+                await registry.kill(registry.list_jobs()[0].job_id)
+            release.set()
+        return _reply(content="Done.")
+
+    events = await _collect_events(run_agent_loop(
+        _services=_services_for(_ScriptedLLM(respond), tools), messages=[Message(role="user", content="Run")],
+        workspace_dir=str(tmp_path), max_steps=5, completion_checks_enabled=False,
+    ))
+    assert events[-1].stop_reason == StopReason.END_TURN
+    results = {e.tool_call_id: e for e in events if isinstance(e, ToolCallResult)}
+    assert results["first"].success and "KERNEL_BUSY" in results["same"].error
+    assert "BACKGROUND_JOB_LIMIT" in results["other"].error
+    assert tool.session_id != "other" and "other" not in tool._busy_kernels
+    assert registry.list_jobs()[0].status == ("cancelled" if stop == "cancel" else "failed")
+    assert "SANDBOX_INIT_FAILED" in (await tool.execute("print(3)")).error
 
 
 @pytest.mark.asyncio
@@ -1759,6 +1949,36 @@ async def test_sub_agent_timeout_preserves_artifact_or_detaches_progress(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("length", [17_000, 70_000])
+@pytest.mark.parametrize("success", [True, False])
+async def test_large_job_result_keeps_metadata(tmp_path, length, success):
+    registry = BackgroundJobRegistry()
+    registry.bind_run(output_dir=tmp_path)
+    text = "x" * length
+    result = ToolResult(
+        success=success, content=text if success else "partial", error=None if success else text,
+        raw_output={"usage": 42}, model_context="context", image_content=[{"type": "image"}],
+    )
+    result._artifact_evidence_files = (tmp_path / "artifact",)
+
+    async def work():
+        return result
+
+    job = registry.start_coroutine_job(kind="test", label="large", coro_factory=work)
+    read = await registry.read_output(job.job_id, wait=True)
+    final = job.final_result
+    assert final.raw_output == result.raw_output and final.model_context == "context"
+    assert final.image_content == result.image_content and final._artifact_evidence_files == result._artifact_evidence_files
+    assert read.output == (final.content if success else final.error)
+    if length == 17_000:
+        assert final == result and not list(tmp_path.iterdir())
+    else:
+        saved, = tmp_path.glob("job-*.txt")
+        assert str(saved) in read.output and saved.read_text() == text
+        assert len(read.output) < 35_000
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [False, True])
 async def test_unread_final_result_survives_preview_and_history_pressure(tmp_path, persist):
     registry = BackgroundJobRegistry(max_retained_completed=1)
@@ -1782,6 +2002,7 @@ async def test_unread_final_result_survives_preview_and_history_pressure(tmp_pat
         saved, = tmp_path.glob("job-*.txt")
         assert str(saved) in read.output and saved.read_text() == text
         assert len(job.final_result.content) < 35000
+        assert job.final_result.persistence_content is None
     else:
         assert read.output == text
     assert registry.has_capacity() and job.task is None

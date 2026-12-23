@@ -429,7 +429,6 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             "enable_todo": config.tools.enable_todo,
             "enable_sub_agent": config.tools.enable_sub_agent,
             "bash_default_timeout_seconds": config.tools.bash_default_timeout_seconds,
-            "bash_max_timeout_seconds": config.tools.bash_max_timeout_seconds,
             "allow_full_access": config.tools.allow_full_access,
             "enable_skills": config.tools.enable_skills,
             "skills_dir": config.tools.skills_dir,
@@ -495,8 +494,7 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     print(f"  file_tools        : {tools['enable_file_tools']}")
     print(
         f"  bash              : {tools['enable_bash']} "
-        f"({tools['bash_default_timeout_seconds']}s default / "
-        f"{tools['bash_max_timeout_seconds']}s max)"
+        f"({tools['bash_default_timeout_seconds']}s before background)"
     )
     print(f"  todo              : {tools['enable_todo']}")
     print(f"  sub_agent         : {tools['enable_sub_agent']}")

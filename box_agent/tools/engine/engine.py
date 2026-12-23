@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -46,7 +46,6 @@ from ..base import (
 from ..jobs import (
     BackgroundJobLimitError,
     BackgroundJobRegistry,
-    JOB_LIFETIME_TURN,
     format_promoted_notice,
 )
 from ..process_cleanup import await_cleanup, start_cleanup
@@ -56,6 +55,7 @@ from ..delegated_budget import DelegatedBudget, current_budgets
 from ..local_tool_exposure import PLANNING_TOOL_NAMES
 from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
 from ..bash_tool import BashTool
+from ..jupyter_tool import JupyterSandboxTool
 from ..file_tools import ReadTool, WriteTool
 from ..image_generation_tool import GenerateImageTool
 from ..browser_result_adapter import (
@@ -73,7 +73,7 @@ from ..file_result_adapter import (
 from ..skill_tool import GetSkillTool
 from ..web_search_policy import SearchBatch, WebSearchPolicy
 from .artifact_results import (
-    _snapshot_workspace_signatures, _detect_tool_artifacts,
+    _snapshot_workspace_signatures, _detect_tool_artifacts, _detect_artifacts_in_chunks,
     _detect_regex_artifacts, _detect_changed_files, _detect_file_artifacts, _detect_text_artifacts,
 )
 from .budget import ToolBudgetState
@@ -570,22 +570,31 @@ class DefaultToolEngine:
                 )
             return result
 
+        if isinstance(tool, JupyterSandboxTool):
+            kernel = tool.reserve_kernel(exec_args.get("session_id"))
+            if isinstance(kernel, ToolResult):
+                return kernel
+            request = replace(request, invocation_context=replace(request.invocation_context, reserved_kernel_id=kernel))
         try:
             job = registry.start_coroutine_job(
                 kind=call.name,
                 label=label,
                 coro_factory=_run_in_bg,
-                lifetime=JOB_LIFETIME_TURN,
                 entry="explicit",
                 invocation_context=request.invocation_context,
                 origin_tool_name=call.name,
             )
         except BackgroundJobLimitError as exc:
+            if isinstance(tool, JupyterSandboxTool):
+                tool.release_kernel(kernel)
             return ToolResult(
                 success=False,
                 error=str(exc),
                 raw_output={"code": "BACKGROUND_JOB_LIMIT", "active_jobs": exc.active_ids},
             )
+        if isinstance(tool, JupyterSandboxTool):
+            # Includes cancellation before the first instruction of the coroutine.
+            job.task.add_done_callback(lambda _: tool.release_kernel(kernel))
         return ToolResult(
             success=True,
             content=(
@@ -597,7 +606,6 @@ class DefaultToolEngine:
                 "code": "BACKGROUND_JOB_STARTED",
                 "job_id": job.job_id,
                 "kind": job.kind,
-                "lifetime": job.lifetime,
             },
         )
 
@@ -618,7 +626,6 @@ class DefaultToolEngine:
             task=task,
             cancel_scope=cancel_scope,
             receipt=receipt,
-            lifetime=JOB_LIFETIME_TURN,
             invocation_context=request.invocation_context,
             origin_call_id=request.call_id,
             origin_tool_name=request.tool_name,
@@ -674,7 +681,25 @@ class DefaultToolEngine:
             # Replaced text must also take precedence over any raw persistence copy.
             return ToolResult(success=result.success, content=resolution.text.content, error=resolution.text.error)
 
+        async def background_finished(result: ToolResult, chunks: Iterator[str] | None) -> None:
+            if context.is_cancelled() or not call.invoked or result._invocation_rejected:
+                return
+            # A fast job may finish before its startup receipt has been committed.
+            producer = replace(call, executed=True, parallel=False)
+            self._budget.record_outcome(producer, result)
+            artifacts, after = await run_session_io(
+                self._collect_artifacts, producer, result, result.content, result.content, set(), chunks,
+            )
+            context.background_artifacts.extend(artifacts)
+            if call.name in {"bash", "execute_code"}:
+                self._observe_script_result(
+                    producer, result, {Path(a.abs_path) for a in artifacts}, call.before_files, after,
+                )
+            else:
+                self._budget.observe_completed_call(call.name, call.arguments, result, workspace_dir=context.workspace_dir)
+
         return ToolInvocationContext(
+            background_finished=background_finished,
             background_result_hook=background_result if context.hook_dispatch or context.hooks.hooks else None,
             parent_tool_call_id=call.call_id, skill_reader=self._context.skill_reader,
             batch_token=self._batch_token,
@@ -781,9 +806,10 @@ class DefaultToolEngine:
             and not result._invocation_rejected
             and (result.raw_output or {}).get("code") not in {"INVALID_TOOL_SCHEMA", "INVALID_TOOL_ARGUMENTS"}
         )
+        deferred = (result.raw_output or {}).get("code") in {"BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"}
         # Invalid receipt arguments never reach execute(), but still consume
         # a correction. Keep the original execution result for hooks and logs.
-        if call.executed or (
+        if (call.executed and not deferred) or (
             call.invoked and isinstance(call.target, ReportExecutionResultTool)
             and (result.raw_output or {}).get("code") == "INVALID_TOOL_ARGUMENTS"
         ):
@@ -815,7 +841,7 @@ class DefaultToolEngine:
                 self._budget.record_generated_path(
                     str(call.screenshot_target.resolve(strict=False))
                 )
-            if call.name not in {"bash", "execute_code"}:
+            if not deferred and call.name not in {"bash", "execute_code"}:
                 self._budget.observe_completed_call(
                     call.name,
                     call.arguments,
@@ -899,31 +925,58 @@ class DefaultToolEngine:
             except asyncio.CancelledError:
                 if not preserve_result_on_cancel or not context.is_cancelled():
                     raise
+        artifacts, after = self._collect_artifacts(call, result, content, outcome.visible_content, emitted_paths)
+        if not call.parallel and not deferred:
+            self._observe_script_result(
+                call, result, {Path(artifact.abs_path) for artifact in artifacts},
+                call.before_files, after,
+            )
+        for event in outcome.events:
+            yield event
+        for artifact in artifacts:
+            yield artifact
+
+    def _collect_artifacts(
+        self, call: ToolCallRecord, result: ToolResult, content: str, visible_content: str, emitted_paths: set[str],
+        chunks: Iterator[str] | None = None,
+    ) -> tuple[list[ArtifactEvent], dict[Path, tuple[int, int]] | None]:
+        context = self._context
+        # A receipt can contain arbitrary source text. Terminal reads replay
+        # output already attributed to the producer, including repeat reads.
+        raw = result.raw_output or {}
+        if raw.get("code") == "BACKGROUND_JOB_STARTED" or (
+            call.name in {"job_output", "job_kill"} and (raw.get("job") or {}).get("status") == "completed"
+        ):
+            return [], None
         artifacts = []
         after = None
-        temporary = (result.raw_output or {}).get("temporary") is True
+        temporary = raw.get("temporary") is True
         if self._options.artifact_detection_enabled and result.success and context.workspace_dir and not temporary:
             if content == result.content:
                 call.artifact_evidence_files = result._artifact_evidence_files
             # Shared delivery may bound a large tool result after hooks have
             # filtered it. Scan that already-existing text in bounded chunks.
             if (call.name != "web_search" and len(content) > 65536
-                    and len(outcome.visible_content) < len(content)):
+                    and len(visible_content) < len(content)):
                 call.artifact_evidence_text = content
             if call.parallel:
                 if call.user_visible:
                     artifacts, paths = _detect_regex_artifacts(
-                        call.call_id, call.name, outcome.visible_content, result.raw_output,
+                        call.call_id, call.name, visible_content, result.raw_output,
                         context.workspace_dir,
                     )
                     emitted_paths.update(paths)
             else:
                 after = _snapshot_workspace_signatures(context.workspace_dir)
+                if chunks is not None:
+                    return _detect_artifacts_in_chunks(
+                        call.call_id, call.name, chunks, context.workspace_dir, call.before_files, after,
+                    ), after
                 artifacts = _detect_tool_artifacts(
-                    call.call_id, call.name, outcome.visible_content, result.raw_output,
+                    call.call_id, call.name, visible_content, result.raw_output,
                     call.before_files, after, context.workspace_dir,
                 )
-                if (result.raw_output or {}).get("type") == "intermediate_asset":
+                if raw.get("type") == "intermediate_asset":
                     _, protected = _detect_regex_artifacts(
                         call.call_id, call.name, "", result.raw_output, context.workspace_dir,
                     )
@@ -950,15 +1003,7 @@ class DefaultToolEngine:
                 )
                 artifacts.extend(extra)
                 emitted_paths.update(artifact.abs_path for artifact in extra)
-        if not call.parallel:
-            self._observe_script_result(
-                call, result, {Path(artifact.abs_path) for artifact in artifacts},
-                call.before_files, after,
-            )
-        for event in outcome.events:
-            yield event
-        for artifact in artifacts:
-            yield artifact
+        return artifacts, after
 
     async def execute_calls(self, prepared: PreparedTools, calls: list[ToolCall],
                             control: ToolStepControl) -> AsyncIterator[AgentEvent | ToolStepSummary]:

@@ -179,8 +179,7 @@ tools:
   # Basic tool switches
   enable_file_tools: true # File read/write/append/edit tools (ReadTool, WriteTool, AppendTool, EditTool)
   enable_bash: true # Bash command execution tool
-  bash_default_timeout_seconds: 300 # Foreground command timeout when omitted
-  bash_max_timeout_seconds: 1200 # Maximum foreground command timeout
+  bash_default_timeout_seconds: 300 # Seconds before a foreground command moves to the background
   enable_todo: true # Task tracking tool (TodoWriteTool, TodoReadTool)
   # Offer report_execution_result and mcp_app_followup on trigger, device operations
   # beyond device_list on search, and generate_image and sub_agent on demand in v2.

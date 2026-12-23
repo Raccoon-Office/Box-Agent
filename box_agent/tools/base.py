@@ -228,6 +228,8 @@ class ToolInvocationContext:
     # Session-scoped background job registry when background execution is enabled.
     job_registry: Any = None
     background_result_hook: Callable[[ToolResult], Awaitable[ToolResult]] | None = None
+    background_finished: Callable[[ToolResult, Iterator[str] | None], Awaitable[None]] | None = None
+    reserved_kernel_id: str | None = None
 
 
 class Tool:

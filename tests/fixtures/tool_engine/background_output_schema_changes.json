@@ -48,7 +48,7 @@
       "aliases": [],
       "schema": {
         "name": "job_kill",
-        "description": "Stop a running background job by its job_id and clean up its resources. Works for both turn-scoped jobs and runtime services, returning final status and any remaining output.",
+        "description": "Stop a running background job by its job_id and clean up its resources. Returns the current status and any remaining output.",
         "input_schema": {
           "type": "object",
           "properties": {

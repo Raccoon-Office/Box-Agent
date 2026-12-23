@@ -491,12 +491,11 @@ def test_config_mcp_connect_timeout_defaults_and_overrides(tmp_path: Path) -> No
     assert cli.Config.from_yaml(override_path).tools.mcp.connect_timeout == 15.0
 
 
-def test_config_bash_timeouts_default_override_and_validate(tmp_path: Path) -> None:
+def test_config_bash_timeout_ignores_legacy_maximum(tmp_path: Path) -> None:
     default_path = tmp_path / "default.yaml"
     _write_config(default_path)
     defaults = cli.Config.from_yaml(default_path).tools
     assert defaults.bash_default_timeout_seconds == 300
-    assert defaults.bash_max_timeout_seconds == 1200
 
     override_path = tmp_path / "override.yaml"
     _write_config(override_path)
@@ -504,24 +503,19 @@ def test_config_bash_timeouts_default_override_and_validate(tmp_path: Path) -> N
         stream.write(
             "tools:\n"
             "  bash_default_timeout_seconds: 450\n"
-            "  bash_max_timeout_seconds: 1800\n"
+            "  bash_max_timeout_seconds: 300\n"
         )
-    overridden = cli.Config.from_yaml(override_path).tools
-    assert overridden.bash_default_timeout_seconds == 450
-    assert overridden.bash_max_timeout_seconds == 1800
+    overridden = cli.Config.from_yaml(override_path)
+    summary = cli._config_summary(overridden, override_path)["tools"]
+    assert summary["bash_default_timeout_seconds"] == 450
+    assert "bash_max_timeout_seconds" not in summary
+    assert "bash_max_timeout_seconds" not in overridden.tools.model_dump()
 
     invalid_path = tmp_path / "invalid.yaml"
     _write_config(invalid_path)
     with invalid_path.open("a", encoding="utf-8") as stream:
-        stream.write(
-            "tools:\n"
-            "  bash_default_timeout_seconds: 1200\n"
-            "  bash_max_timeout_seconds: 300\n"
-        )
-    with pytest.raises(
-        ValueError,
-        match="bash_default_timeout_seconds cannot exceed bash_max_timeout_seconds",
-    ):
+        stream.write("tools:\n  bash_default_timeout_seconds: 0\n")
+    with pytest.raises(ValueError, match="bash_default_timeout_seconds"):
         cli.Config.from_yaml(invalid_path)
 
 

@@ -1124,6 +1124,14 @@ async def _run_agent_loop_impl(
         tool_run_context_sink(tool_run_context)
     visible_tool_call_total = 0
     receipt_tool_exposed = False
+
+    def expose_receipt_tool() -> None:
+        nonlocal receipt_tool_exposed
+        receipt_tool_exposed = True
+        require_receipt = getattr(tool_exposure_manager, "require_local_tools", None)
+        if callable(require_receipt) and EXECUTION_RESULT_TOOL_NAME in tools:
+            require_receipt((EXECUTION_RESULT_TOOL_NAME,))
+
     empty_final_answer_retry_injected = False
     verified_evidence_urls: set[str] = set()
     forced_plan_guidance_injected = False
@@ -1523,6 +1531,13 @@ async def _run_agent_loop_impl(
                         turn_id=turn_id, step=step + 1,
                     )
                 yield injected_event
+
+        if tool_run_context.background_artifacts:
+            if not receipt_tool_exposed:
+                expose_receipt_tool()
+            for artifact in tool_run_context.background_artifacts:
+                yield artifact
+            tool_run_context.background_artifacts.clear()
 
         plan_approval_gate_enabled = (
             require_plan_approval
@@ -3091,11 +3106,19 @@ async def _run_agent_loop_impl(
                 )
                 continue
 
-            # Check inject queue — if messages are pending, continue
-            # the loop so the LLM sees them on the next iteration.
+            # While jobs are running, silence or partial text can mean "wait".
+            # Only evaluate final-answer retries after processing pending work.
             async for event in apply_local_replies(step):
                 yield event
-            if inject_queue and not inject_queue.empty():
+            if not cancelled() and not _has_queued_injections() and _has_pending_turn_jobs():
+                async for park_event in _park_for_background_jobs(step + 1):
+                    yield park_event
+                if not await run_checkpoint():
+                    yield await cancellation_done_event()
+                    return
+                async for event in apply_local_replies(step):
+                    yield event
+            if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 if hook_mgr.hooks:
@@ -3195,35 +3218,6 @@ async def _run_agent_loop_impl(
                 )
                 return
 
-            # A text-only reply ends the turn (Claude Code / Codex parity); no
-            # model judge is asked whether the answer stopped early.
-            # Re-enter the cancellation/queue handlers before ending the turn,
-            # so input that arrived with the final answer reaches the next step.
-            async for event in apply_local_replies(step):
-                yield event
-            if not cancelled() and not _has_queued_injections() and _has_pending_turn_jobs():
-                async for park_event in _park_for_background_jobs(step + 1):
-                    yield park_event
-                if not await run_checkpoint():
-                    yield await cancellation_done_event()
-                    return
-                async for event in apply_local_replies(step):
-                    yield event
-            if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
-                elapsed = perf_counter() - step_start
-                total = perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(
-                        step=step + 1,
-                        elapsed_seconds=elapsed,
-                        total_elapsed_seconds=total,
-                    )
-                yield StepEnd(
-                    step=step + 1,
-                    elapsed_seconds=elapsed,
-                    total_elapsed_seconds=total,
-                )
-                continue
             # Capability checks are deterministic and cannot be waived by a
             # completion claim or a serialized tool result.
             # A budget wrap-up reports partial work; it does not claim completion.
@@ -3332,12 +3326,7 @@ async def _run_agent_loop_impl(
                     tool_summary = record
                 else:
                     if not receipt_tool_exposed and event_reports_file_change(record):
-                        # A changed file (here or in a child agent) is when the prompt asks for
-                        # a receipt; make the deferred tool direct instead of a search away.
-                        receipt_tool_exposed = True
-                        require_receipt = getattr(tool_exposure_manager, "require_local_tools", None)
-                        if callable(require_receipt) and EXECUTION_RESULT_TOOL_NAME in tools:
-                            require_receipt((EXECUTION_RESULT_TOOL_NAME,))
+                        expose_receipt_tool()
                     yield record
         if cancelled():
             _cleanup_incomplete_messages(messages)

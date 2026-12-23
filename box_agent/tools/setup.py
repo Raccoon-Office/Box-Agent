@@ -806,7 +806,6 @@ def _workspace_tool_registrations(
                 job_registry=job_registry,
                 bypass_dangerous_command_approval=bypass_dangerous_command_approval,
                 default_timeout_seconds=config.tools.bash_default_timeout_seconds,
-                max_timeout_seconds=config.tools.bash_max_timeout_seconds,
             )
 
         yield "bash", create_bash

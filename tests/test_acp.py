@@ -5212,7 +5212,8 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
             assert {"job_output", "job_list", "job_kill"} <= offered
             output = await tools["job_output"].execute(job_id=service_job.job_id)
             assert output.success
-            assert output.raw_output["job"]["lifetime"] == "runtime"
+            assert service_job.lifetime == "runtime"
+            assert "lifetime" not in output.raw_output["job"]
             assert service_job.process.returncode is None
 
         # An ordinary turn on the replacement must still clean only turn tasks.

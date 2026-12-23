@@ -377,7 +377,6 @@ class ToolsConfig(BaseModel):
     # False always offers these tools.
     on_demand_tool_exposure: bool = True
     bash_default_timeout_seconds: int = Field(default=300, ge=1, le=3600)
-    bash_max_timeout_seconds: int = Field(default=1200, ge=1, le=7200)
 
     # Safety
     allow_full_access: bool = False  # When False, tools are restricted to workspace
@@ -390,14 +389,6 @@ class ToolsConfig(BaseModel):
     enable_mcp: bool = True
     mcp_config_path: str = "mcp.json"
     mcp: MCPConfig = Field(default_factory=MCPConfig)
-
-    @model_validator(mode="after")
-    def validate_bash_timeouts(self) -> "ToolsConfig":
-        if self.bash_default_timeout_seconds > self.bash_max_timeout_seconds:
-            raise ValueError(
-                "bash_default_timeout_seconds cannot exceed bash_max_timeout_seconds"
-            )
-        return self
 
 
 class FilesystemPermissions(BaseModel):
