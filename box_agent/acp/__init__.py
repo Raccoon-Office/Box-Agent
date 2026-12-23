@@ -223,7 +223,9 @@ from box_agent.session_log import (
 )
 from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
-from box_agent.input_preparation import combine_attachment_images, prepare_user_input, resource_image_paths
+from box_agent.input_preparation import (
+    combine_attachment_images, prepare_user_input, register_legacy_image_paths, resource_image_paths,
+)
 from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.acp.wire_fields import (
     activity_output, artifact_output, expert_progress, llm_usage, permission_input,
@@ -5235,10 +5237,18 @@ class BoxACPAgent:
         prompt_start = perf_counter()
         attachment_meter_token = start_token_meter()
         resource_paths = resource_image_paths(prepared_input) if prepared_input else []
-        if resource_paths:
-            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
-            prompt_meta = {**prompt_meta, "image_attachment_paths": list(dict.fromkeys([*legacy_paths, *resource_paths]))}
         try:
+            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
+            if legacy_paths and prepared_input is not None:
+                tool = state.agent.tools.get("inspect_images")
+                legacy_paths = await run_session_io(
+                    register_legacy_image_paths, prepared_input, legacy_paths, state.agent.workspace_dir,
+                    state.permission_engine, state.grant_store, getattr(state.agent, "_input_allow_full_access", False),
+                    resolve_image=getattr(tool, "_resolve_from_active_root", None),
+                )
+            if resource_paths or "image_attachment_paths" in prompt_meta:
+                paths = list(dict.fromkeys([*legacy_paths, *resource_paths]))[:MAX_INPUT_IMAGES]
+                prompt_meta = {**prompt_meta, "image_attachment_paths": paths}
             image_attachment_context = await self._run_image_attachment_tool(
                 state=state,
                 session_id=session_id,

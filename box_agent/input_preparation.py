@@ -74,6 +74,39 @@ def resource_image_paths(record: dict[str, Any]) -> list[str]:
             if item.get("mimeType", "").startswith("image/")]
 
 
+def register_legacy_image_paths(record, paths, workspace, permission_engine, grants, allow_full_access, *,
+                                resolve_image=None):
+    """Track legacy file sources without granting access or changing user blocks."""
+    known = set(resource_image_paths(record))
+    resolved = []
+    for raw in paths:
+        try:
+            path = Path(workspace) / raw
+            if callable(resolve_image) and not Path(raw).is_absolute():
+                candidate = resolve_image(raw)
+                if candidate.exists():
+                    path = candidate
+            path = path.resolve()
+            uri = path.as_uri()
+        except (ValueError, OSError, RuntimeError):
+            continue
+        resolved.append(str(path))
+        if str(path) in known:
+            continue
+        link = {"type": "resource_link", "name": path.name, "uri": uri, "mimeType": "image/*"}
+        try:
+            fact, = normalize_file_inputs(
+                [link], workspace, permission_engine, attachment_grants=grants, allow_full_access=allow_full_access,
+            )
+        except ValueError:
+            # The image tool may still negotiate access. Keep a reference for
+            # dispatch checks, without claiming to have read a version.
+            fact = {"name": path.name, "uri": uri, "mimeType": "image/*", "path": str(path)}
+        record["context"].setdefault("files", []).append(fact)
+        known.add(str(path))
+    return list(dict.fromkeys(resolved))
+
+
 def combine_attachment_images(record, prefix, attachments, paths, eligible):
     """Match file links to the occurrences that ImageContext will register."""
     start = sum(block.get("type") == "input_image" for block in prefix)

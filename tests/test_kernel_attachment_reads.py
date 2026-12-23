@@ -290,3 +290,56 @@ def test_kernel_writer_cleanup_failure_preserves_output_and_invalidates_version(
     assert 'ATTACHMENT_HANDLE_CLEANUP_FAILED' in result[2]
     assert len(calls) == 3  # failed cleanup is not automatically replayed
     assert not versions.observed
+
+
+@pytest.mark.asyncio
+async def test_kernel_shared_writer_respects_file_tool_lock_and_releases_after_cell(tmp_path):
+    import asyncio
+    from box_agent.tools.file_change_receipts import shared_file_locks
+    from box_agent.tools.jupyter_tool import _KERNEL_WRITE_GUARD_DISABLE_CODE
+
+    target, alias = tmp_path / "selected.txt", tmp_path / "other.txt"
+    target.write_text("original")
+    alias.hardlink_to(target)
+    versions = AttachmentVersions()
+    versions.replace([str(target)])
+    versions.observe(target)
+    setup = _kernel_write_guard_setup_code(tmp_path, attachment_versions=versions)
+    code = setup + f"""
+from pathlib import Path
+p = Path({str(target)!r})
+try:
+    p.write_text("stale")
+except PermissionError as exc:
+    assert 'ATTACHMENT_WRITE_IN_PROGRESS' in str(exc)
+else:
+    raise AssertionError("kernel ignored another process's active writer")
+""" + _KERNEL_WRITE_GUARD_DISABLE_CODE
+    async with shared_file_locks((alias,)):
+        result = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", code],
+                                         text=True, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "original"
+
+    code = setup + f"""
+from pathlib import Path
+p = Path({str(target)!r})
+handle = p.open("w")
+handle.write("saved")
+""" + _KERNEL_WRITE_GUARD_DISABLE_CODE + """
+assert handle.closed
+print("ready", flush=True)
+input()
+"""
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", code,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        assert await asyncio.wait_for(proc.stdout.readline(), timeout=10) == b"ready\n"
+        async def verify_unlocked():
+            async with shared_file_locks((alias,)):
+                assert alias.read_text() == "saved"
+
+        await asyncio.wait_for(verify_unlocked(), timeout=3)
+    finally:
+        await proc.communicate(b"done\n")
+    assert proc.returncode == 0

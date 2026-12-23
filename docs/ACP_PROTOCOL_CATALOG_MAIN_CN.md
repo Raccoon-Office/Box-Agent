@@ -61,7 +61,7 @@
 | U / 用户文字 | `type:"text",text:string`；有序块保存在 input_facts；纯文字视图以换行连接 text | `{"type":"text","text":"分析报表"}` | 保留 text 原文；统一有序块持久化，不将派生资料写回原文 |
 | U / 已准备文件 | `type:"resource_link",uri,name,mimeType?,title?,size?`；读取会话有权访问的普通文件，包括已授权的工作区外原件；最多 520 links；大小以实际 stat 为准 | `{"type":"resource_link","uri":"file:///workspace/sales.csv","name":"销售.csv","mimeType":"text/csv","size":128}` | 保留标准 link 和原路径，不复制原件；共享层生成 SHA-256 版本；云资源联调暂缓 |
 | U / 内联图片 | `type:"image",data:Base64,mimeType,uri?`；当前转换读取 data 与 MIME，不能将 uri-only 当作已支持 | `{"type":"image","mimeType":"image/png","data":"<替换为有效PNG的Base64>"}` | 保留标准 image，共享资源准备已实现；示例 data 是说明占位，不能直接发送 |
-| U / 旧图片路径 | `_meta.image_attachment_paths`，别名 `imageAttachmentPaths`，最多取 6 条 | `{"image_attachment_paths":["/workspace/a.png"]}` | 新生产者迁移到 image 或图片 resource_link，避免重复发送；图片 link 已复用共享视觉准备，Lab 每个图片附件仅发送一个 link |
+| U / 旧图片路径 | `_meta.image_attachment_paths`，别名 `imageAttachmentPaths`，最多取 6 条 | `{"image_attachment_paths":["/workspace/a.png"]}` | 旧路径与图片 resource_link 一样，在发送前复核授权。新宿主优先使用 image 或图片 resource_link，避免重复发送 |
 | U / 其他 SDK 内容 | `resource`、`audio` 等不是本实现已完成的业务输入 | 不提供可执行示例 | 本期不把它们列为支持能力，后续按需接入 |
 
 文件拒绝远程 authority、非 file scheme、query/fragment、非法编码、父目录及非普通文件。硬链接需要宿主明确授权所选路径。模型收到的文件元数据仅在附件登记时链接数大于 1 时包含 `hardLinkCount`，并提示原地编辑会影响仍指向该文件的其他名称，由模型按用户意图决定是否另存副本。受限会话按 PermissionEngine 检查真实目标路径，工作区外原件需要宿主单文件授权、已有目录授权或策略允许，符号链接不能绕过目标权限；明确启用 `unrestricted_filesystem` / `full_access` 的会话沿用现有文件系统访问模式。无权限引擎且未启用无限制访问时仍限于工作区。附件准备、补充输入、版本复核和模型采纳使用同一会话权限。已接收的文件发生变化或变得不可用时，复查会在上下文预算允许时提示模型，其他输入可继续处理。撤销授权后仍限制文件访问。URI/name 长度上限分别 16384/1024，title≤1024，MIME≤256。资源 link 本身不是上传指令或额外授权，不因选中一个文件自动授权其目录；工具写回仍受原有写权限检查。原始跨类型块顺序保存在 input_facts.blocks；模型投影是派生视图，不承诺与原始块一一同形。

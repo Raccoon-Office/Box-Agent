@@ -401,3 +401,22 @@ def test_rebranch_retains_original_tool_audit_links(logs, tmp_path):
         assert latest["toolCallId"] == ref["toolCallId"]
     finally:
         second.close()
+
+
+def test_continuation_excludes_withheld_picture_and_keeps_other_upload(logs):
+    source, target = logs
+    content = "Please inspect this image"
+    path = str(source.path.parent / "private.png")
+    facts = {"id": "mixed", "blocks": [{"type": "text", "text": content}],
+             "context": {"files": [{"mimeType": "image/png", "path": path}]}}
+    message = Message(role="user", content=content, input_facts=facts)
+    refs = ImageContext(source).register(message, [dict(_image(), attachment_path=path), _image("red")],
+                                         source="user_upload")
+    message.input_facts["images"] = refs
+    source.append_unlogged_messages([message], turn=1, step=1)
+    source.append("input/adopted", {"id": "mixed", "fingerprint": "f" * 64,
+                                    "files": facts["context"]["files"], "withheldImagePaths": [path]})
+    requested = [{"imageId": ref["imageId"]} for ref in refs]
+    imported = import_continuation_images(_continuation(source, requested), source_log=source, destination_log=target)
+    assert imported.messages[0].content == content
+    assert [ref["imageId"] for ref in imported.messages[0].image_refs] == [refs[1]["imageId"]]

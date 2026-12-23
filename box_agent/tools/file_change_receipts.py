@@ -436,6 +436,34 @@ def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Pa
     return result.model_copy(update={'raw_output': raw})
 
 
+def _commit_lock_path(key: str) -> Path:
+    records = state_path('file-commit-locks')
+    records.mkdir(parents=True, exist_ok=True)
+    return records / (hashlib.sha256(os.fsencode(key)).hexdigest() + '.lock')
+
+
+def _shared_key(info: os.stat_result) -> str:
+    return f"hardlink:{info.st_dev}:{info.st_ino}"
+
+
+def kernel_shared_locks(selected) -> dict[tuple[int, int], str]:
+    """Create lock files on the host. The guarded kernel only needs read access."""
+    locks = {}
+    for path in selected:
+        try:
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                lock = _commit_lock_path(_shared_key(info))
+                with lock.open("ab") as stream:
+                    if stream.tell() == 0:
+                        stream.write(b"\0")
+                locks[info.st_dev, info.st_ino] = str(lock)
+        except OSError:
+            # Missing lock records prevent writes, not ordinary reads.
+            continue
+    return locks
+
+
 @asynccontextmanager
 async def _stable_locks(current_keys: Callable[[], list[str]]):
     """Take a sorted set of cross-process locks and retry if it changed while waiting.
@@ -443,14 +471,12 @@ async def _stable_locks(current_keys: Callable[[], list[str]]):
     Lock files remain stable: unlinking a lock inode could let a third process
     bypass a waiter on the old inode. No profile/workspace writer barrier exists.
     """
-    records = state_path('file-commit-locks')
-    records.mkdir(parents=True, exist_ok=True)
     streams = []
     try:
         while True:
             keys = current_keys()
             for key in keys:
-                lock_path = records / (hashlib.sha256(os.fsencode(key)).hexdigest() + '.lock')
+                lock_path = _commit_lock_path(key)
                 stream = lock_path.open('a+b')
                 streams.append(stream)
                 if lock_path.stat().st_size == 0:
@@ -495,7 +521,7 @@ def shared_file_locks(targets: tuple[Path, ...]):
             except (FileNotFoundError, NotADirectoryError):
                 continue
             if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-                keys.add(f"hardlink:{info.st_dev}:{info.st_ino}")
+                keys.add(_shared_key(info))
         return sorted(keys)
 
     return _stable_locks(current_keys)

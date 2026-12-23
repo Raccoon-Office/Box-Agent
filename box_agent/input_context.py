@@ -177,6 +177,30 @@ def requires_input_contract(record: dict[str, Any]) -> bool:
                 or any(block["type"] != "text" for block in record.get("blocks", [])))
 
 
+def unavailable_image_indices(record: dict[str, Any], unavailable: set[str]) -> set[int]:
+    """Identify the same withheld occurrences during projection and continuation."""
+    inspected = record.get("image_tool", {}).get("arguments", {}).get("image_paths", [])
+    refs = record.get("images", [])
+    inline = sum(block["type"] == "image" for block in record["blocks"])
+    if any("attachmentPath" in ref for ref in refs):
+        # The path travels with the actual imageId, independent of any SDK
+        # sidecars, inline images, ACP legacy paths or skipped queued files.
+        removed = {i for i, ref in enumerate(refs) if "attachmentPath" in ref
+                   and (not ref["attachmentPath"] or ref["attachmentPath"] in unavailable)}
+    elif record.get("resourceImages") == {}:
+        # No file pixels were registered (e.g. a proxy returned only text).
+        removed = set()
+    else:
+        # Older records have no per-occurrence source. Only use their ordering
+        # when every non-inline image corresponds to one known file.
+        paths = inspected or [
+            item["path"] for item in record["context"]["files"] if item.get("mimeType", "").startswith("image/")
+        ]
+        removed = {i for i in range(inline, len(refs))
+                   if len(refs) - inline != len(paths) or paths[i - inline] in unavailable}
+    return removed
+
+
 def without_unavailable_images(message, unavailable: set[str]):
     """Remove only the affected file occurrences from a model-facing copy."""
     record = message.input_facts
@@ -194,24 +218,8 @@ def without_unavailable_images(message, unavailable: set[str]):
     safe.pop("image_tool", None)
     refs = record.get("images", [])
     positions = record.get("resourceImages", {})
-    inline = sum(block["type"] == "image" for block in record["blocks"])
     inspected = record.get("image_tool", {}).get("arguments", {}).get("image_paths", [])
-    if any("attachmentPath" in ref for ref in refs):
-        # The path travels with the actual imageId, independent of any SDK
-        # sidecars, inline images, ACP legacy paths or skipped queued files.
-        removed = {i for i, ref in enumerate(refs) if "attachmentPath" in ref
-                   and (not ref["attachmentPath"] or ref["attachmentPath"] in unavailable)}
-    elif record.get("resourceImages") == {}:
-        # No file pixels were registered (e.g. a proxy returned only text).
-        removed = set()
-    else:
-        # Older records have no per-occurrence source. Only use their ordering
-        # when every non-inline image corresponds to one known file.
-        paths = inspected or [
-            item["path"] for item in record["context"]["files"] if item.get("mimeType", "").startswith("image/")
-        ]
-        removed = {i for i in range(inline, len(refs))
-                   if len(refs) - inline != len(paths) or paths[i - inline] in unavailable}
+    removed = unavailable_image_indices(record, unavailable)
     if not removed and inspected and unavailable.isdisjoint(inspected):
         # A queued input may have skipped these files before inspection.
         return message

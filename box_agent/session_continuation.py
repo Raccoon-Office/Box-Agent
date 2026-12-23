@@ -174,6 +174,7 @@ def import_continuation_images(
     """
     from .image_store import SessionImageStore
     from .image_context import ImageContext
+    from .input_context import unavailable_image_indices
     from .session_history import effective_events
 
     if continuation.source_session_id != source_log.header.get("id"):
@@ -190,12 +191,15 @@ def import_continuation_images(
     latest_user: int | None = None
     call_owners: dict[tuple[Any, str], int] = {}
     user_owners: dict[int, int] = {}
+    withheld: dict[str, set[str]] = {}
     for event in events.values():
         event_type, data = event["type"], event["data"]
         if data.get("surfaceDerived"):
             # A targeted edit to an earlier user input does not begin a new turn.
             continue
-        if event_type == "surface/reset":
+        if event_type == "input/adopted" and "withheldImagePaths" in data:
+            withheld[data["id"]] = set(data["withheldImagePaths"])
+        elif event_type == "surface/reset":
             latest_user = None
             call_owners.clear()
         elif event_type == "user/message" and data.get("source", "user") == "user":
@@ -238,6 +242,12 @@ def import_continuation_images(
                     or owner_data.get("source", "user") != "user"
                     or not content_matches):
                 raise ValueError("CONTINUATION_IMAGE_MESSAGE_MISMATCH")
+            facts = owner_data.get("input_facts") or {}
+            if hidden := withheld.get(facts.get("id")):
+                excluded = unavailable_image_indices(facts, hidden)
+                if any(facts["images"][i]["imageId"] == image_id for i in excluded):
+                    seen.add(image_id)
+                    continue
             copied = deepcopy(ref)
             copied["sourceUserMessageSeq"] = user_owner_seq
             copied["sourceImageOrder"] = catalog_order[image_id]

@@ -45,7 +45,12 @@ def _box_attachment_version(path):
 def _box_attachment_has_writer(path):
     for fd, entry in tuple(_box_guard_sys._box_attachment_write_fds.items()):
         if entry[0] != path:
-            continue
+            try:
+                target = _box_guard_os.lstat(path)
+            except OSError:
+                continue
+            if (target.st_dev, target.st_ino) != entry[1:]:
+                continue
         try:
             info = _box_guard_os.fstat(fd)
         except OSError:
@@ -53,6 +58,36 @@ def _box_attachment_has_writer(path):
         if (info.st_dev, info.st_ino) == entry[1:]:
             return True
     return False
+
+def _box_attachment_lock_shared(path):
+    try:
+        info = _box_guard_os.lstat(path)
+    except OSError:
+        return  # The version check reports a missing original.
+    identity = (info.st_dev, info.st_ino)
+    held = _box_guard_sys._box_attachment_held_locks
+    if info.st_nlink <= 1 or identity in held:
+        return
+    lock = _box_guard_sys._box_attachment_lock_files.get(identity)
+    if lock is None:
+        raise PermissionError('ATTACHMENT_EXTERNAL_CHANGED: Shared original changed. Read it again in a new execute_code call.')
+    # The order of opens in arbitrary user code is unknown. Never wait while
+    # holding another original. Keep each lock until buffered writers close.
+    try:
+        fd = _box_guard_sys._box_attachment_original_os_open(lock, _box_guard_os.O_RDONLY)
+        try:
+            if _box_guard_os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held[identity] = fd
+        except BaseException:
+            _box_guard_sys._box_attachment_original_os_close(fd)
+            raise
+    except OSError as exc:
+        raise PermissionError('ATTACHMENT_WRITE_IN_PROGRESS: Cannot lock the original. Preserve it and read again before retrying.') from exc
 
 def _box_attachment_check_write(path):
     if not _box_guard_sys._box_attachment_selected:
@@ -68,6 +103,7 @@ def _box_attachment_check_write(path):
         raise PermissionError('ATTACHMENT_HANDLE_CLEANUP_FAILED: Preserve the original; a previous writer could not be finalized. Use another output path or a fresh kernel.')
     if _box_attachment_has_writer(resolved):
         raise PermissionError('ATTACHMENT_WRITE_IN_PROGRESS: Close the existing original writer, then read the completed content before opening another writer.')
+    _box_attachment_lock_shared(resolved)
     # A previous write does not authorize another open. Only a completed
     # content read establishes a new baseline; sampling at close could accept
     # an external edit that happened while our handle was open.
@@ -207,6 +243,14 @@ def _box_attachment_finalize_writers():
     """Finish buffered writes before returning control between cells."""
     if not _box_guard_sys._box_attachment_selected:
         return
+    try:
+        _box_attachment_close_writers()
+    finally:
+        held = _box_guard_sys._box_attachment_held_locks
+        while held:
+            _box_guard_sys._box_attachment_original_os_close(held.popitem()[1])
+
+def _box_attachment_close_writers():
     errors = []
     streams = _box_guard_sys._box_attachment_write_streams
     records = dict(streams)
@@ -321,6 +365,7 @@ def _box_attachment_restore_openers():
 def _box_attachment_track_handles():
     import builtins, io, pathlib, threading
     if not hasattr(_box_guard_sys, '_box_attachment_write_fds'):
+        _box_guard_sys._box_attachment_held_locks = {}
         _box_guard_sys._box_attachment_write_streams = {}
         _box_guard_sys._box_attachment_write_fds = {}
         _box_guard_sys._box_attachment_open_scope = threading.local()
@@ -362,6 +407,8 @@ for _box_path in _box_guard_sys._box_attachment_selected:
     setup += f'\n_box_guard_sys._box_attachment_versions = {observed!r}\n'
     setup += '_box_guard_sys._box_attachment_updates = {}\n'
     if selected:
+        from .file_change_receipts import kernel_shared_locks
+        setup += f'_box_guard_sys._box_attachment_lock_files = {kernel_shared_locks(selected)!r}\n'
         setup += '_box_attachment_track_handles()\n'
     return setup
 

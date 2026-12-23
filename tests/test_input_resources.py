@@ -288,7 +288,8 @@ async def test_mixed_sdk_images_withhold_only_revoked_file_at_dispatch(tmp_path,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("native", [True, False])
-async def test_revoked_image_does_not_reappear_in_model_or_replayed_history(tmp_path, monkeypatch, native):
+@pytest.mark.parametrize("source_type", ["link", "legacy", "mixed"])
+async def test_revoked_image_does_not_reappear_in_model_or_replayed_history(tmp_path, monkeypatch, native, source_type):
     import base64
 
     from box_agent.input_images import ImageAttachmentContext
@@ -316,8 +317,16 @@ async def test_revoked_image_does_not_reappear_in_model_or_replayed_history(tmp_
                                           native, result.tool_result)
 
         monkeypatch.setattr(host, "_run_image_attachment_tool", revoke_after_read)
-        await host.prompt(sid, [{"type": "text", "text": "please continue"}, link(source, mimeType="image/png")],
-                          turnId="photo", attachment_file_grants=[str(source)])
+        prompt = [{"type": "text", "text": "please continue"}]
+        if source_type == "link":
+            prompt.append(link(source, mimeType="image/png"))
+        kept = image_block("red")
+        if source_type == "mixed":
+            other = workspace / "other.png"
+            other.write_bytes(base64.b64decode(kept["data"]))
+            prompt.append(link(other, mimeType="image/png"))
+        legacy = {"imageAttachmentPaths": [str(source)]} if source_type != "link" else {}
+        await host.prompt(sid, prompt, turnId="photo", attachment_file_grants=[str(source)], **legacy)
         assert len(llm.requests) == 1
         assert "INPUT_RESOURCE_VERSION_UNAVAILABLE" in str(llm.requests[0])
         log = state.agent.session_log
@@ -335,7 +344,8 @@ async def test_revoked_image_does_not_reappear_in_model_or_replayed_history(tmp_
         assert len(llm.requests) == 2
         for messages in llm.requests:
             assert "please continue" in str(messages)
-            assert not image_blocks(messages)
+            expected = [kept["data"]] if source_type == "mixed" and native else []
+            assert [block["data"] for block in image_blocks(messages)] == expected
             assert "sensitive caption" not in str(messages)
     finally:
         await restored.aclose()
@@ -766,3 +776,36 @@ def test_save_during_version_scan_preserves_access_boundary(tmp_path, monkeypatc
             return
         files = normalize_file_inputs([link(path)], tmp_path)
     assert verify_input_versions(files, tmp_path) == [str(path)]
+
+
+@pytest.mark.asyncio
+async def test_same_route_compaction_rechecks_images_before_summary_and_retry(tmp_path):
+    from box_agent.api import UserInput
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.input_preparation import prepare_user_input
+    from box_agent.kernel.context_engine import _maybe_summarize
+    from box_agent.schema import Message
+    from tests.test_context_compaction_recovery import _Summary, _history
+    from tests.test_image_context import image_block, image_blocks
+
+    path = tmp_path / "photo.png"
+    path.write_bytes(b"fixture")
+    facts, _ = prepare_user_input(UserInput((link(path, mimeType="image/png"),)), tmp_path)
+    facts["image_result"] = "private caption"
+    provider = _Summary([("bad format", "stop"), ("<summary>Done</summary>", "stop")])
+    provider.capabilities = {"image_input": True}
+    context = DefaultContextEngine(llm=provider)
+    context.configure_run()
+    message = Message(role="user", content="photo", input_facts=facts)
+    message.input_facts["images"] = context.image_context.register(message, [image_block()], source="user_upload")
+    history = [*_history(), message]
+    prefix = context.preview_summary(history, provider)
+    assert image_blocks(prefix)
+    path.unlink()
+    await _maybe_summarize(provider, history, 20_000, 0, False, force=True,
+                           summary_projector=context.prepare_summary, summary_input_token_limit=30_000,
+                           summary_request_history=tuple(prefix))
+    assert len(provider.requests) == 2
+    for request in provider.requests:
+        assert not image_blocks(request)
+        assert "private caption" not in str([m.content for m in request])
