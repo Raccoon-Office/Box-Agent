@@ -1979,7 +1979,7 @@ async def test_large_job_result_keeps_metadata(tmp_path, length, success):
     final = job.final_result
     assert final.raw_output == result.raw_output and final.model_context == "context"
     assert final.image_content == result.image_content and final._artifact_evidence_files == result._artifact_evidence_files
-    assert read.output == (final.content if success else final.error)
+    assert read.output == (final.content if success else f"{final.error}\npartial")
     if length == 17_000:
         assert final == result and not list(tmp_path.iterdir())
     else:
@@ -1990,7 +1990,8 @@ async def test_large_job_result_keeps_metadata(tmp_path, length, success):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [False, True])
-async def test_unread_final_result_survives_preview_and_history_pressure(tmp_path, persist):
+@pytest.mark.parametrize("error", [None, "Child stopped early"])
+async def test_unread_final_result_survives_preview_and_history_pressure(tmp_path, persist, error):
     registry = BackgroundJobRegistry(max_retained_completed=1)
     queue = InjectionManager()
     registry.bind_run(inject_queue=queue, output_dir=tmp_path if persist else None)
@@ -1998,21 +1999,25 @@ async def test_unread_final_result_survives_preview_and_history_pressure(tmp_pat
 
     async def work():
         if persist:
-            return ToolResult(success=True, content="summary", persistence_content=text)
-        return ToolResult(success=True, content=text)
+            return ToolResult(success=not error, error=error, content="summary", persistence_content=text)
+        return ToolResult(success=not error, error=error, content=text)
 
     job = registry.start_coroutine_job(kind="sub_agent", label="large", coro_factory=work)
     notice = await asyncio.wait_for(queue.get(), 3)
     assert len(notice.content.encode()) < 2600 and "job_output" in notice.content
+    if error:
+        assert notice.content.count(error) == 1
     registry.mark_notice_committed(job.job_id)
     with pytest.raises(BackgroundJobLimitError, match="job_output"):
         registry.register_job(kind="bash", label="more")
     read = await registry.read_output(job.job_id)
+    if error:
+        assert read.output.count(error) == 1
     if persist:
         saved, = tmp_path.glob("job-*.txt")
         assert str(saved) in read.output and saved.read_text() == text
         assert len(job.final_result.content) < 35000
         assert job.final_result.persistence_content is None
     else:
-        assert read.output == text
+        assert read.output == (f"{error}\n{text}" if error else text)
     assert registry.has_capacity() and job.task is None

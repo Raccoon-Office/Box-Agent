@@ -170,22 +170,34 @@ async def test_kernel_propagates_parent_quota_to_builtin_child(tmp_path, monkeyp
 
 @pytest.mark.parametrize("version", [1, 2])
 async def test_foreground_and_background_share_default_turn_quota(tmp_path, version):
+    import json
+
     from box_agent.agent import Agent
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
+    from tests.test_acp import discover_tool, invoke_discovered_tool
 
     class Model:
         requests = 0
 
         async def generate_stream(self, messages, tools=None, **kwargs):
             self.requests += 1
-            schema = next(t.to_schema()["input_schema"] for t in tools if t.name == "sub_agent")
-            assert set(schema["properties"]) == {"task", "run_in_background"}
-            if self.requests == 1:
-                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                    ToolCall(id=kind, type="function", function=FunctionCall(
-                        name="sub_agent", arguments={"task": kind, "run_in_background": kind == "background"},
-                    )) for kind in ("background", "foreground")
-                ])
+            if version == 2 and self.requests == 1:
+                assert "sub_agent" not in {t.name for t in tools}
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("sub_agent")])
+            elif self.requests == 1 or messages[-1].name == "tool_search":
+                if version == 2:
+                    descriptor, = json.loads(messages[-1].content)["activated"]
+                    schema = descriptor["input_schema"]
+                else:
+                    schema = next(t.to_schema()["input_schema"] for t in tools if t.name == "sub_agent")
+                assert set(schema["properties"]) == {"task", "run_in_background"}
+                calls = []
+                for kind in ("background", "foreground"):
+                    args = {"task": kind, "run_in_background": kind == "background"}
+                    calls.append(invoke_discovered_tool(messages, "sub_agent", kind, **args) if version == 2
+                                 else ToolCall(id=kind, type="function", function=FunctionCall(
+                                     name="sub_agent", arguments=args)))
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=calls)
             else:
                 yield StreamEvent(type="text", delta="Done")
                 yield StreamEvent(type="finish", finish_reason="stop")

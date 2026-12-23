@@ -297,7 +297,8 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
     result = await asyncio.wait_for(pending, 1)
     assert not result.success
     assert "read failed" in result.error
-    assert "partial" in result.error and "exit_code: 7" in result.error
+    assert "partial" in result.content and "exit_code: 7" in result.content
+    assert "partial" not in result.error
     assert result.raw_output["job"]["status"] == "failed"
     assert result.raw_output["job"]["exitCode"] == 7
     assert registry.get(job.job_id) is job
@@ -306,7 +307,7 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
     job.process.returncode = 0
     later = await reader.execute(job.job_id)
     assert not later.success
-    assert later.raw_output["job"]["exitCode"] == 7 and "partial" not in later.error
+    assert later.raw_output["job"]["exitCode"] == 7 and "partial" not in later.content
 
 
 @pytest.mark.asyncio

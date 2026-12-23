@@ -44,8 +44,10 @@ def test_workspace_image_and_delegation_exposure(tmp_path, version, on_demand):
     assert not exposure.pending_bootstrap_descriptions()
 
 
-def test_background_delegation_delivers_current_controls_without_changing_prefix(tmp_path, monkeypatch):
+def test_background_delegation_delivers_current_controls_without_changing_prefix(tmp_path):
     from box_agent.tools.background_delegation import JOB_FIELDS, TurnJobs
+    from box_agent.tools.model_tool_context import reset_model_tool_context, set_model_tool_context
+    from box_agent.tools.plugin_progress import TurnActivity
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
     child = SubAgentTool(llm=None, parent_tools={}, workspace_dir=str(tmp_path))
@@ -56,19 +58,25 @@ def test_background_delegation_delivers_current_controls_without_changing_prefix
     initial = engine.prepare_tools()
     assert "sub_agent" not in initial.targets
     assert not manager.pending_bootstrap_descriptions()
-    with monkeypatch.context() as patch:
-        jobs = TurnJobs()
-        patch.setattr("box_agent.tools.sub_agent_tool.current_jobs", lambda: jobs)
+    activity = TurnActivity()
+    activity.has_progress_channels = True
+    activity.jobs = TurnJobs()
+    token = set_model_tool_context(model="test", max_output_tokens=512, activity=activity)
+    try:
+        assert engine.prepare_tools().definitions == initial.definitions
         pending = manager.pending_bootstrap_descriptions()
         item, = map(json.loads, pending)
-        assert item["name"] == "sub_agent"
+        assert item["name"] == "plugin_delegate"
+        assert set(child.parameters["properties"]) == {"task", "run_in_background"}
         assert JOB_FIELDS.keys() <= item["input_schema"]["properties"].keys()
         manager.ack_bootstrap_descriptions(pending)
         assert not manager.pending_bootstrap_descriptions()
         enabled = engine.prepare_tools()
-        assert enabled.route_refs[item["tool_ref"]] == "sub_agent"
-        assert enabled.validate_routed_call("sub_agent") is None
+        assert enabled.route_refs[item["tool_ref"]] == "plugin_delegate"
+        assert enabled.validate_routed_call("plugin_delegate") is None
         assert enabled.definitions == initial.definitions
+    finally:
+        reset_model_tool_context(token)
     expired = engine.prepare_tools()
     assert item["tool_ref"] not in expired.route_refs
     assert not manager.pending_bootstrap_descriptions()

@@ -48,6 +48,7 @@ from .jobs import (
     truncate_middle_output,
 )
 from .output_capture import (
+    FAILURE_PREVIEW_CHARS,
     READ_CHUNK_BYTES as _BACKGROUND_READ_CHUNK_BYTES,
     SPOOL_MEMORY_BYTES as _BACKGROUND_MEMORY_BYTES,
 )
@@ -92,7 +93,6 @@ log = logging.getLogger(__name__)
 # context limit. The marker itself is intentionally additional to this payload
 # budget. This mirrors Hermes terminal's 50K, 40%-head/60%-tail policy.
 MAX_BASH_OUTPUT_CHARS = MAX_JOB_OUTPUT_CHARS
-_BASH_FAILURE_PREVIEW_CHARS = 8_000
 _DEFAULT_TOOLS_CONFIG = ToolsConfig()
 BASH_LIFETIME_TURN = JOB_LIFETIME_TURN
 BASH_LIFETIME_RUNTIME = JOB_LIFETIME_RUNTIME
@@ -1990,7 +1990,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             # force the whole result out of a small context.
                             streams = _format_bash_result_content(stdout_text, stderr_text)
                             preview, preview_omitted = generate_preview(
-                                streams, max_chars=_BASH_FAILURE_PREVIEW_CHARS - len(model_context) - 2,
+                                streams, max_chars=FAILURE_PREVIEW_CHARS - len(model_context) - 2,
                             )
                             model_context = f"{preview}\n\n{model_context}"
 

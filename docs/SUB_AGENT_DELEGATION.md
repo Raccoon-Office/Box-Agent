@@ -4,6 +4,8 @@ Use `sub_agent` for one independently verifiable task. The child has its own mes
 
 ## Request
 
+By default, V2 sessions use `tool_search` with `{"tool_names":["sub_agent"]}`, then pass the returned `tool_ref` and the JSON-encoded arguments below to `call_tool` as `arguments_json`. V1 sessions and sessions with on-demand discovery disabled call `sub_agent` directly.
+
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `task` | Required nonempty string | Include the goal, necessary context, input and output paths, and acceptance criteria. |
@@ -26,7 +28,7 @@ Delegation is limited to one level. The parent at depth 0 can start multiple chi
 
 - Each call uses the session's currently available, delegable tools. Child calls use the parent’s before- and after-tool hooks and the existing permission checks. The parent handles approval. A grant retries the operation. A denial returns an error to the child so it can continue other work.
 - Children use the session's `list_skills` and `get_skill` when available. Identity and access restrictions still apply. Parent chat history and loaded Skill bodies stay with the parent.
-- The parent's plan, todo list and goal stay private. A separately restored child session uses its own state.
+- The parent's todo list and goal stay private. A separately restored child session uses its own state.
 - Each child has its own job registry and uses the same `job_list`, `job_output` and `job_kill` tools. For example, a child can use `job_output` to read more than 2 KiB from its background Bash command. The parent and siblings cannot see or stop that command.
 - Children cannot drive the user's browser or desktop or access arbitrary MCP tools. Managed browser operations require isolation and exclude file uploads.
 - Python variables and managed browser contexts are isolated and cleaned up per child. The Python environment and workspace files are shared. If a separate process kernel is unavailable, `execute_code` returns `ISOLATED_KERNEL_UNAVAILABLE`. Set `BOX_AGENT_SANDBOX_PYTHON` to a suitable interpreter.

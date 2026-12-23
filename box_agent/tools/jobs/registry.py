@@ -48,7 +48,7 @@ def _result_text(job: BackgroundJob) -> str:
         return ""
     content = result.persistence_content or result.content
     if not result.success and result.error:
-        if job.status == "cancelled" and content and content != result.error:
+        if content and content != result.error:
             return f"{result.error}\n{content}"
         return result.error
     return content

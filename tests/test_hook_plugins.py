@@ -114,6 +114,7 @@ async def test_plugin_parameters_and_text_reach_tools_model_and_host_once(parall
 async def test_child_uses_parent_tool_hooks_and_can_continue(tmp_path, version, background):
     from box_agent.tools.file_tools import ReadTool, WriteTool
     from box_agent.tools.sub_agent_tool import SubAgentTool
+    from tests.test_acp import discover_tool, invoke_discovered_tool
 
     (tmp_path / "allowed.txt").write_text("private data")
     seen = []
@@ -137,13 +138,16 @@ async def test_child_uses_parent_tool_hooks_and_can_continue(tmp_path, version, 
             self.history = list(messages)
             calls = [("write_file", {"path": "denied.txt", "content": "no"}), ("read_file", {"path": "other"})]
             if self is parent:
+                if version == 2 and not self.requests and messages[-1].name != "tool_search":
+                    yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[discover_tool("sub_agent")])
+                    return
                 calls = [("sub_agent", {"task": "Inspect", "run_in_background": background})]
             if self.requests < len(calls):
                 name, args = calls[self.requests]
                 self.requests += 1
-                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
-                    ToolCall(id=name, type="function", function=FunctionCall(name=name, arguments=args)),
-                ])
+                call = (invoke_discovered_tool(messages, name, name, **args) if self is parent and version == 2
+                        else ToolCall(id=name, type="function", function=FunctionCall(name=name, arguments=args)))
+                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[call])
             else:
                 yield StreamEvent(type="text", delta="done")
                 yield StreamEvent(type="finish", finish_reason="stop")
@@ -158,7 +162,8 @@ async def test_child_uses_parent_tool_hooks_and_can_continue(tmp_path, version, 
                   ]),))
     agent.add_user_message("Delegate")
     events = [event async for event in agent.run_events()]
-    assert [name for name, _ in seen] == ["sub_agent", "write_file", "read_file"]
+    search = ["tool_search"] if version == 2 else []
+    assert [name for name, _ in seen] == [*search, "sub_agent", "write_file", "read_file"]
     assert len({run_id for _, run_id in seen}) == 1
     assert not (tmp_path / "denied.txt").exists()
     denied, allowed = [str(m.content) for m in worker.history if m.role == "tool"]
