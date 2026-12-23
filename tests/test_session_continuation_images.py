@@ -403,7 +403,8 @@ def test_rebranch_retains_original_tool_audit_links(logs, tmp_path):
         second.close()
 
 
-def test_continuation_excludes_withheld_picture_and_keeps_other_upload(logs):
+@pytest.mark.parametrize("status", ["withheld", "cancelled", "delivered"])
+def test_continuation_excludes_withheld_picture_and_keeps_other_upload(logs, status):
     source, target = logs
     content = "Please inspect this image"
     path = str(source.path.parent / "private.png")
@@ -414,9 +415,16 @@ def test_continuation_excludes_withheld_picture_and_keeps_other_upload(logs):
                                          source="user_upload")
     message.input_facts["images"] = refs
     source.append_unlogged_messages([message], turn=1, step=1)
-    source.append("input/adopted", {"id": "mixed", "fingerprint": "f" * 64,
-                                    "files": facts["context"]["files"], "withheldImagePaths": [path]})
+    if status == "withheld":
+        source.append("input/adopted", {"id": "mixed", "fingerprint": "f" * 64,
+                                        "files": facts["context"]["files"], "withheldImagePaths": [path]})
+    elif status == "delivered":
+        source.append("request/context", {"imageContext": {"requestRound": 1, "selected": [refs[0]["imageId"]]}})
+        answer = Message(role="assistant", content="answer")
+        source.mark_model_response(answer, 1)
+        source.append_unlogged_messages([*source.replay().messages, answer], turn=1, step=1)
     requested = [{"imageId": ref["imageId"]} for ref in refs]
     imported = import_continuation_images(_continuation(source, requested), source_log=source, destination_log=target)
     assert imported.messages[0].content == content
-    assert [ref["imageId"] for ref in imported.messages[0].image_refs] == [refs[1]["imageId"]]
+    expected = refs if status == "delivered" else refs[1:]
+    assert [ref["imageId"] for ref in imported.messages[0].image_refs] == [ref["imageId"] for ref in expected]

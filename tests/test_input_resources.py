@@ -809,3 +809,20 @@ async def test_same_route_compaction_rechecks_images_before_summary_and_retry(tm
     for request in provider.requests:
         assert not image_blocks(request)
         assert "private caption" not in str([m.content for m in request])
+
+
+@pytest.mark.parametrize("revoked", [0, 1])
+def test_file_images_use_exact_grant_spelling_in_case_sensitive_windows_directories(monkeypatch, revoked):
+    import ntpath
+    from box_agent.input_preparation import combine_attachment_images
+    from box_agent.input_context import unavailable_image_indices
+
+    paths = [r"C:\photos\A.png", r"C:\photos\a.png"]
+    files = [{"path": path, "mimeType": "image/png"} for path in paths]
+    record = {"blocks": [], "context": {"files": files}, "resourceImages": {}}
+    images = [{"type": "input_image", "source_path": path} for path in paths]
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "normcase", ntpath.normcase)
+        tagged, _ = combine_attachment_images(record, [], images, paths, True)
+    record["images"] = [{"attachmentPath": block["attachment_path"]} for block in tagged]
+    assert unavailable_image_indices(record, {paths[revoked]}) == {revoked}

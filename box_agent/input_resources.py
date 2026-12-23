@@ -22,7 +22,7 @@ def normalize_file_inputs(
     authorization. A URI is neither an upload instruction nor a permission grant.
     """
     files = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
     links = [block.model_dump(by_alias=True) if hasattr(block, "model_dump") else block
              for block in prompt]
     links = [block for block in links if isinstance(block, dict) and block.get("type") == "resource_link"]
@@ -96,9 +96,9 @@ def normalize_file_inputs(
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             raise ValueError(f"INVALID_INPUT_RESOURCE:{exc}") from exc
-        if path in seen:
+        if str(path) in seen:
             continue
-        seen.add(path)
+        seen.add(str(path))
         item = {"name": name, "path": str(path), "uri": path.as_uri(), "size": info.st_size}
         if info.st_nlink > 1:
             item["hardLinkCount"] = info.st_nlink

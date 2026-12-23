@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import os
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -120,14 +119,13 @@ def combine_attachment_images(record, prefix, attachments, paths, eligible):
     pixels = [block for block in attachments if block.get("type") == "input_image"]
     # Built-in tools label each image. An ordered, one-for-one custom result
     # can also be matched. Never guess a source for a partial, unlabelled batch.
-    # The image tool normalizes case on Windows. Keep the original spelling
-    # from the grant for comparisons during dispatch and after replay.
-    canonical = {os.path.normcase(path): path for path in paths}
+    # Match the exact resolved grant, even on case-sensitive Windows directories.
+    canonical = set(paths)
     indices = {}
     tagged = []
     for i, block in enumerate(pixels):
         source = block.get("source_path") or (paths[i] if len(pixels) == len(paths) else None)
-        path = canonical.get(os.path.normcase(source)) if isinstance(source, str) else None
+        path = source if isinstance(source, str) and source in canonical else None
         tagged.append({**block, "attachment_path": path})
         if path:
             indices[path] = start + i

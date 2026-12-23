@@ -868,4 +868,7 @@ class DefaultContextEngine:
             # The guard may replace the list. Capture only that list in the
             # commit callback, never the projection that owns the callback.
             provider_messages = projection.messages
+            # Late image revocation must rebuild from the guarded references.
+            # Reusing the earlier system prefix could restore revoked memory.
+            before_images = [*projection.context_messages, *request_tail]
         return projection

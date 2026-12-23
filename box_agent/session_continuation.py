@@ -243,11 +243,17 @@ def import_continuation_images(
                     or not content_matches):
                 raise ValueError("CONTINUATION_IMAGE_MESSAGE_MISMATCH")
             facts = owner_data.get("input_facts") or {}
-            if hidden := withheld.get(facts.get("id")):
-                excluded = unavailable_image_indices(facts, hidden)
-                if any(facts["images"][i]["imageId"] == image_id for i in excluded):
-                    seen.add(image_id)
-                    continue
+            # A user message is persisted before dispatch. An interrupted turn
+            # may have no adoption record at all. Require delivery evidence from
+            # the source log for file pixels, without dropping inline uploads.
+            hidden = withheld.get(facts.get("id"), set())
+            if not ref.get("delivered"):
+                hidden = hidden.union(f["path"] for f in facts.get("context", {}).get("files", ())
+                                      if f.get("mimeType", "").startswith("image/"))
+            if hidden and any(facts["images"][i]["imageId"] == image_id
+                              for i in unavailable_image_indices(facts, hidden)):
+                seen.add(image_id)
+                continue
             copied = deepcopy(ref)
             copied["sourceUserMessageSeq"] = user_owner_seq
             copied["sourceImageOrder"] = catalog_order[image_id]
