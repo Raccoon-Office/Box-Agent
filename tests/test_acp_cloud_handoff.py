@@ -86,7 +86,7 @@ async def test_handoff_persists_instruction_in_chinese_or_english(
         assert "ask the user what to do next" in user_text and "may suggest next steps" in user_text
         assert "Partially complete." in user_text and "only the remaining work" in user_text
         assert "Waiting for the user." in user_text and "已完成" not in user_text
-    assert '"instruction":"...","dependency_paths":["..."]' in user_text
+    assert '"dependency_paths":["..."],"instruction":"..."' in user_text
     assert "{{" not in user_text and "## en" not in user_text and "## zh" not in user_text
     assert repr(str(adapter._sessions[session_id].agent.workspace_dir)) in user_text
     projected = [m.content for m in llm.last_messages if m.role == "user"]
@@ -652,3 +652,51 @@ def test_handoff_rejects_directory_and_duplicate_fields(tmp_path):
         validate_cloud_handoff(json.dumps({"instruction": "x", "dependency_paths": [str(tmp_path)]}))
     with pytest.raises(ValueError):
         validate_cloud_handoff('{"instruction":"x","instruction":"y","dependency_paths":[]}')
+
+
+@pytest.mark.asyncio
+async def test_handoff_recovers_split_empty_paths_boundary_before_stream_and_persistence(
+    handoff_session, monkeypatch,
+):
+    adapter, session_id, llm = handoff_session
+    instruction = '今天销量 54。请等待用户补充“去年同期”，不要重试。' * 4
+    broken = '{"instruction":' + json.dumps(instruction, ensure_ascii=False)[:-1] + r'\n\ndependency_paths":[]}'
+
+    async def split(messages, tools=None, **kwargs):
+        for char in broken:
+            yield StreamEvent(type="text", delta=char)
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr(llm, "generate_stream", split)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is True
+    assert result.field_meta["ok"] and result.field_meta["completed"]
+    final_ids = result.field_meta["messageDisplay"]["finalMessageIds"]
+    body = "".join(
+        item.update.content.text for item in adapter._conn.updates
+        if getattr(item.update, "session_update", "") == "agent_message_chunk"
+        and item.update.field_meta["messageDisplay"]["messageId"] in final_ids
+    )
+    assert json.loads(body) == {"instruction": instruction, "dependency_paths": []}
+    cwd = adapter._sessions[session_id].agent.workspace_dir
+    await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
+    assert adapter._sessions[session_id].agent.messages[-1].content == body
+    await send(adapter, session_id, marker=False)
+    assert adapter._sessions[session_id].agent.messages[-1].content == broken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [
+    r'{"instruction":"wait\n\ndependency_paths":["/tmp/file"]}',
+    r'{"instruction":"wait\n\ndependency_paths":[',
+    r'{"instruction":"wait\n\ndependency_paths":[]} extra',
+    r'{"instruction":"one","instruction":"two\n\ndependency_paths":[]}',
+    r'{"instruction":"\n\ndependency_paths":[]}',
+])
+async def test_ambiguous_handoff_stays_invalid(handoff_session, broken):
+    adapter, session_id, llm = handoff_session
+    llm.output = broken
+    response = await send(adapter, session_id)
+    # Truncated outputs can exhaust continuation before JSON validation.
+    assert response.field_meta["cloudHandoff"] is False
+    assert response.field_meta["messageDisplay"]["finalMessageIds"] == []

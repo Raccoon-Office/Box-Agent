@@ -78,7 +78,9 @@ from box_agent import __version__
 from box_agent.auth import current_request_org, normalize_request_org, scoped_request_org
 from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
-from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
+from box_agent.cloud_handoff import (
+    CloudHandoffStreamNormalizer, cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff,
+)
 from box_agent.acp.message_display import MessageDisplay
 from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
 from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
@@ -388,8 +390,10 @@ def _inject_item_id(item: Any) -> str | None:
     return item_id if isinstance(item_id, str) else None
 
 
-class _ActionHintNormalizingLLM:
-    """Normalize action_hint protocol drift before core/history see content."""
+class _StreamNormalizingLLM:
+    """Normalize streamed text once, before core, history and ACP see it."""
+
+    normalizer: type[ActionHintStreamNormalizer] | type[CloudHandoffStreamNormalizer]
 
     def __init__(self, wrapped: Any):
         self._wrapped = self.__wrapped__ = wrapped
@@ -398,7 +402,7 @@ class _ActionHintNormalizingLLM:
         return getattr(self._wrapped, name)
 
     async def generate_stream(self, *args: Any, **kwargs: Any):
-        normalizer = ActionHintStreamNormalizer()
+        normalizer = self.normalizer()
         text_template = None
         async with closing_llm_stream(self._wrapped.generate_stream(*args, **kwargs)) as stream:
             async for event in stream:
@@ -422,6 +426,14 @@ class _ActionHintNormalizingLLM:
             for text in normalizer.finish():
                 if text:
                     yield text_template.model_copy(update={"delta": text})
+
+
+class _CloudHandoffLLM(_StreamNormalizingLLM):
+    normalizer = CloudHandoffStreamNormalizer
+
+
+class _ActionHintNormalizingLLM(_StreamNormalizingLLM):
+    normalizer = ActionHintStreamNormalizer
 
     async def generate(self, *args: Any, **kwargs: Any):
         response = await self._wrapped.generate(*args, **kwargs)
@@ -5536,8 +5548,7 @@ class BoxACPAgent:
                         pending_llm=pending_llm,
                         pending_summary_llm=pending_summary_llm,
                         initial_context_transition=initial_context_transition,
-                        max_tool_calls=0 if cloud_handoff else None,
-                        completion_checks_enabled=not cloud_handoff,
+                        cloud_handoff=cloud_handoff,
                     )
                     while (
                         auto_enabled
@@ -5674,6 +5685,11 @@ class BoxACPAgent:
             try:
                 validate_cloud_handoff(message_display.final_content)
             except ValueError as exc:
+                cause = exc.__cause__
+                logger.warning(
+                    "Invalid cloud handoff: %s (json_offset=%s, chars=%d)",
+                    exc, getattr(cause, "pos", None), len(message_display.final_content),
+                )
                 state.last_error = str(exc)
                 state.last_error_code = "invalid_cloud_handoff"
                 stop_reason = StopReason.ERROR.value
@@ -7049,8 +7065,7 @@ class BoxACPAgent:
         pending_llm: SessionBoundLLM | None = None,
         pending_summary_llm: SessionBoundLLM | None = None,
         initial_context_transition: InitialContextTransition | None = None,
-        max_tool_calls: int | None = None,
-        completion_checks_enabled: bool = True,
+        cloud_handoff: bool = False,
     ) -> str:
         """Consume the shared execution core and translate events to ACP updates."""
         message_display = message_display or MessageDisplay()
@@ -7527,6 +7542,9 @@ class BoxACPAgent:
         if state.follow_up_suggestions_enabled:
             llm = _FollowUpSuggestionsExtractingLLM(llm)
 
+        if cloud_handoff:
+            llm = _CloudHandoffLLM(llm)
+
         run_options = run_handle.build_run_options(
             llm=llm,
             user_stop_requested=lambda: state._user_stop_requested,
@@ -7564,12 +7582,12 @@ class BoxACPAgent:
                 fingerprint,
             ),
             current_turn_text=plan_start_text,
-            completion_checks_enabled=completion_checks_enabled,
+            completion_checks_enabled=not cloud_handoff,
         )
-        if max_tool_calls is not None:
+        if cloud_handoff:
             # A summary-only request must reject model tool calls at execution,
             # including when the model ignores the handoff instruction.
-            run_options = replace(run_options, max_tool_calls=max_tool_calls)
+            run_options = replace(run_options, max_tool_calls=0)
         # start() creates the producer task. Bind its trace before task creation;
         # wrapping only the event consumer cannot propagate ContextVars to it.
         trace_token = (

@@ -1,6 +1,8 @@
 """Instructions and result validation for a local conversation handoff."""
 
 import json
+import logging
+import re
 from pathlib import Path
 
 from box_agent.config import Config
@@ -21,6 +23,33 @@ def cloud_handoff_template(ui_language: str) -> str:
 
 def cloud_handoff_instruction(template: str, workspace: Path) -> str:
     return template.replace("{{workspace}}", repr(str(workspace)))
+
+
+class CloudHandoffStreamNormalizer:
+    """Keep only the tail that may contain a misplaced empty dependency list."""
+
+    _TAIL_LIMIT = 64
+
+    def __init__(self) -> None:
+        self._tail = ""
+
+    def push(self, chunk: str) -> list[str]:
+        text = self._tail + chunk
+        self._tail = text[-self._TAIL_LIMIT:]
+        return [text[:-self._TAIL_LIMIT]] if len(text) > self._TAIL_LIMIT else []
+
+    def finish(self) -> list[str]:
+        # A model can continue a long instruction with two escaped newlines
+        # instead of closing it and opening the next key. Never infer files,
+        # complete a truncated array, or relax the final object validator.
+        tail, self._tail = self._tail, ""
+        corrected, count = re.subn(
+            r'\\n\\ndependency_paths"\s*:\s*\[\s*\]\s*\}\s*\Z',
+            '","dependency_paths":[]}', tail,
+        )
+        if count:
+            logging.getLogger(__name__).info("Cloud handoff normalized empty dependency list separator")
+        return [corrected] if corrected else []
 
 
 def validate_cloud_handoff(content: str) -> None:
