@@ -38,11 +38,16 @@ class CloudHandoffStreamNormalizer:
         self._tail = text[-self._TAIL_LIMIT:]
         return [text[:-self._TAIL_LIMIT]] if len(text) > self._TAIL_LIMIT else []
 
+    def take_tail(self) -> str:
+        """Consume buffered text without repairing an interrupted response."""
+        tail, self._tail = self._tail, ""
+        return tail
+
     def finish(self) -> list[str]:
         # A model can continue a long instruction with two escaped newlines
         # instead of closing it and opening the next key. Never infer files,
         # complete a truncated array, or relax the final object validator.
-        tail, self._tail = self._tail, ""
+        tail = self.take_tail()
         corrected, count = re.subn(
             r'\\n\\ndependency_paths"\s*:\s*\[\s*\]\s*\}\s*\Z',
             '","dependency_paths":[]}', tail,

@@ -404,23 +404,30 @@ class _StreamNormalizingLLM:
     async def generate_stream(self, *args: Any, **kwargs: Any):
         normalizer = self.normalizer()
         text_template = None
-        async with closing_llm_stream(self._wrapped.generate_stream(*args, **kwargs)) as stream:
-            async for event in stream:
-                event_type = getattr(event, "type", None)
-                if event_type == "finish":
-                    for text in normalizer.finish():
-                        if text:
-                            yield _text_stream_event_like(event, text)
-                    yield event
-                    continue
-                if event_type != "text":
-                    yield event
-                    continue
+        try:
+            async with closing_llm_stream(self._wrapped.generate_stream(*args, **kwargs)) as stream:
+                async for event in stream:
+                    event_type = getattr(event, "type", None)
+                    if event_type == "finish":
+                        for text in normalizer.finish():
+                            if text:
+                                yield _text_stream_event_like(event, text)
+                        yield event
+                        continue
+                    if event_type != "text":
+                        yield event
+                        continue
 
-                text_template = event
-                for text in normalizer.push(event.delta or ""):
-                    if text:
-                        yield event.model_copy(update={"delta": text})
+                    text_template = event
+                    for text in normalizer.push(event.delta or ""):
+                        if text:
+                            yield event.model_copy(update={"delta": text})
+        except StreamInterrupted:
+            if isinstance(normalizer, CloudHandoffStreamNormalizer) and text_template is not None:
+                tail = normalizer.take_tail()
+                if tail:
+                    yield text_template.model_copy(update={"delta": tail})
+            raise
 
         if text_template is not None:
             for text in normalizer.finish():

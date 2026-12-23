@@ -11,6 +11,7 @@ from acp import PromptRequest, text_block
 from box_agent.acp import BoxACPAgent
 from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+from box_agent.retry import StreamInterrupted
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.test_acp import DoneLLM, DummyConn
 from tests.acp_helpers import acp_params
@@ -652,6 +653,44 @@ def test_handoff_rejects_directory_and_duplicate_fields(tmp_path):
         validate_cloud_handoff(json.dumps({"instruction": "x", "dependency_paths": [str(tmp_path)]}))
     with pytest.raises(ValueError):
         validate_cloud_handoff('{"instruction":"x","instruction":"y","dependency_paths":[]}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [
+    "短正文",
+    "字" * 120,
+    '{"instruction":"未完成' + r'\n\ndependency_paths":[]}',
+], ids=["short", "long", "unrepaired"])
+async def test_interrupted_handoff_stream_matches_history_without_repair(
+    handoff_session, monkeypatch, partial,
+):
+    adapter, session_id, llm = handoff_session
+
+    async def interrupted(*args, **kwargs):
+        for chunk in (partial[:2], partial[2:]):
+            yield StreamEvent(type="text", delta=chunk)
+        raise StreamInterrupted(ConnectionError("offline"), partial_text=partial)
+
+    monkeypatch.setattr(llm, "generate_stream", interrupted)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is False
+    assert result.field_meta["lastStopReason"] == "interrupted"
+
+    # Automatic continuation can produce multiple interrupted messages.
+    streamed = {}
+    for item in adapter._conn.updates:
+        update = item.update
+        if getattr(update, "session_update", "") != "agent_message_chunk":
+            continue
+        message_id = (update.field_meta or {}).get("messageDisplay", {}).get("messageId")
+        if message_id:
+            streamed.setdefault(message_id, []).append(update.content.text)
+
+    cwd = adapter._sessions[session_id].agent.workspace_dir
+    await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
+    history = [m.content for m in adapter._sessions[session_id].agent.messages if m.role == "assistant"]
+    assert history and all(body == partial for body in history)
+    assert ["".join(parts) for parts in streamed.values()] == history
 
 
 @pytest.mark.asyncio
