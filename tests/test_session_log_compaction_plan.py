@@ -117,6 +117,7 @@ def test_compaction_metadata_is_excluded_from_request_traces_and_desktop_memory_
     assert _trace_request_message(head) == _trace_request_message(rendered)
     guard = DesktopInputGuard(lambda *_: None, lambda _: "")
     assert guard._input_tokens([head], []) == guard._input_tokens([rendered], [])
+    assert guard._preload_input_tokens([head], []) == guard._preload_input_tokens([rendered], [])
 
 
 @pytest.mark.parametrize("kind", ["current_date", "tool_descriptions"])

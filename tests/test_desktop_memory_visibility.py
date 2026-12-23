@@ -14,7 +14,7 @@ from box_agent.context_input import DefaultContextEngine, PreparedContext
 from box_agent.desktop_memory.transport import MemoryProxyError
 from box_agent.desktop_memory.visibility import CoreRead, CoreVisibilityGuard, DesktopInputGuard
 from box_agent.memory import MemoryHistory
-from box_agent.kernel.context_engine import REQUEST_INPUT_HEADROOM_TOKENS
+from box_agent.kernel.context_engine import REQUEST_INPUT_HEADROOM_TOKENS, request_input_tokens
 from box_agent.schema import Message
 from box_agent.tools.engine.preparation import prepare_tools
 
@@ -44,28 +44,19 @@ def project(engine, messages, record, **updates):
 
 
 @pytest.mark.parametrize("delta", [-1, 0, 1])
-async def test_utf8_full_read_at_the_real_conservative_budget_boundary(monkeypatch, delta):
-    events, measured = [], []
+async def test_desktop_full_read_uses_the_ordinary_token_budget_boundary(delta):
+    events = []
     guard = DesktopInputGuard(lambda *args: events.append(args), lambda _: "")
-    original = guard._input_tokens
-
-    def measure(messages, definitions):
-        cost = original(messages, definitions)
-        measured.append(cost)
-        return cost
-
-    monkeypatch.setattr(guard, "_input_tokens", measure)
     engine = DefaultContextEngine()
     engine.configure_run()
     engine.bind_memory(SimpleNamespace(model_input_guard=guard))
     messages = [Message(role="system", content="BASE"), Message(role="user", content="remember")]
     tools = prepare_tools([])
     record = read_record(text=('中文😀 "quoted" \\ escaped\n' * 128))
-    engine.prepare_request(messages, prepared_tools=tools, token_limit=100000)
-    guard.admit(record)
-    cost = measured[-1]
-    assert cost >= len(record.model_content.encode("utf-8"))
-    guard.forget(record.path)
+    reply = Message(role="tool", name="memory_read", tool_call_id=record.read_id,
+                    content=record.model_content)
+    cost = request_input_tokens([*messages, reply], tools.definitions)
+    assert cost < len(record.model_content.encode("utf-8"))
     limit = cost + REQUEST_INPUT_HEADROOM_TOKENS + delta
     engine.prepare_request(messages, prepared_tools=tools, token_limit=limit)
     if delta < 0:
@@ -76,18 +67,50 @@ async def test_utf8_full_read_at_the_real_conservative_budget_boundary(monkeypat
         assert not any(event[1] for event in events)
         return
     guard.admit(record)
-    assert measured[-1] == cost
     with pytest.raises(MemoryProxyError, match="CORE_READ_REQUIRED"):
         await guard.require(record.path)
-    reply = Message(role="tool", name="memory_read", tool_call_id=record.read_id,
-                    content=record.model_content)
     request = engine.prepare_request([*messages, reply], prepared_tools=tools, token_limit=limit)
+    assert request.blocked_reason is None
     assert request.messages[-1].content == record.model_content
     request.on_committed()
     with pytest.raises(MemoryProxyError, match="CORE_READ_REQUIRED"):
         await guard.require(record.path)
     request.on_response()
     assert await guard.require(record.path) is record
+
+
+@pytest.mark.parametrize("path", ["memory.md", "user.md"])
+async def test_long_history_can_omit_preload_but_deliver_an_explicit_read(path):
+    from box_agent.memory import SessionMemoryHistory
+
+    history = SessionMemoryHistory("desktop", ("account",))
+    history.begin_session(None, "session")
+    history.offer("PRIVATE_PRELOAD")
+    guard = DesktopInputGuard(lambda *_: None, lambda _: "", history=history)
+    engine = DefaultContextEngine()
+    engine.bind_memory(SimpleNamespace(model_input_guard=guard, memory_history=history))
+    messages = [Message(role="system", content="BASE\n{MEMORY_BLOCK}"),
+                Message(role="user", content="历史" * 2000)]
+    tools = prepare_tools([])
+    limit = 8000
+    preview = engine.prepare_request(messages, prepared_tools=tools, token_limit=20000)
+    assert "PRIVATE_PRELOAD" in preview.messages[0].content
+    first = engine.prepare_request(messages, prepared_tools=tools, token_limit=limit)
+    assert first.blocked_reason is None
+    assert "PRIVATE_PRELOAD" not in first.messages[0].content
+    first.on_dispatch()
+    assert history.frozen and not history.has_pinned_content
+
+    record = read_record(path=path)
+    guard.admit(record)
+    reply = Message(role="tool", name="memory_read", tool_call_id=record.read_id, content=record.model_content)
+    delivered = engine.prepare_request([*messages, reply], prepared_tools=tools, token_limit=limit)
+    assert delivered.blocked_reason is None
+    assert delivered.messages[0].content == first.messages[0].content
+    assert delivered.messages[-1].content == record.model_content
+    delivered.on_committed()
+    delivered.on_response()
+    assert await guard.require(path) is record
 
 
 @pytest.mark.parametrize("desktop", [True, False])
@@ -316,15 +339,16 @@ def test_repeated_failed_core_reads_preserve_the_ordinary_request_budget(preload
     assert ordinary.blocked_reason is None
     request = engine.prepare_request(history, prepared_tools=tools, token_limit=810000)
     assert request.blocked_reason is None
+    oversized = read_record(text="中" * 150_000)
     with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
-        guard.admit(read_record())
+        guard.admit(oversized)
     for new_turn in (False, True):
         if new_turn:
             guard.reset()
         followup = engine.prepare_request(history, prepared_tools=tools, token_limit=810000)
         assert not followup.budget_blocked and followup.blocked_reason is None
         with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
-            guard.admit(read_record())
+            guard.admit(oversized)
     assert engine.prepare_request(history, prepared_tools=tools, token_limit=810000).blocked_reason is None
     assert "PRIVATE_PRELOAD" not in caplog.text and "PRIVATE_HISTORY" not in caplog.text
     assert history[1].content == "PRIVATE_HISTORY " * 75000
@@ -368,7 +392,7 @@ def test_optional_preload_budget_failure_omits_memory_and_keeps_the_user_message
     def broken(*_):
         raise ValueError("PRIVATE_SERIALIZATION_ERROR")
 
-    monkeypatch.setattr(guard, "_input_tokens", broken)
+    monkeypatch.setattr(guard, "_preload_input_tokens", broken)
     engine = DefaultContextEngine()
     engine.bind_memory(SimpleNamespace(model_input_guard=guard, memory_history=history))
     messages = [Message(role="system", content="BASE\n{MEMORY_BLOCK}"), Message(role="user", content="hello")]
@@ -382,8 +406,8 @@ def test_desktop_image_budget_counts_pixels_without_counting_base64_as_text():
     image = {"type": "input_image", "media_type": "image/png", "width": 16, "height": 16, "data": "A" * 200000}
     message = Message(role="user", content=[image])
     short = message.model_copy(update={"content": [{**image, "data": "AA=="}]})
-    cost = guard._input_tokens([message], [])
-    assert cost == guard._input_tokens([short], [])
+    cost = guard._preload_input_tokens([message], [])
+    assert cost == guard._preload_input_tokens([short], [])
     assert 512 <= cost < 2000
     assert message.content[0]["data"] == "A" * 200000
 
@@ -410,7 +434,7 @@ async def test_connector_snapshot_metadata_does_not_block_desktop_request_or_cor
     assert request.blocked_reason is None
     assert sum(snapshot in message.content for message in request.messages) == 1
     without_metadata = [message.model_copy(update={"host_connector_status": None}) for message in request.messages]
-    assert guard._input_tokens(request.messages, []) == guard._input_tokens(without_metadata, [])
+    assert guard._preload_input_tokens(request.messages, []) == guard._preload_input_tokens(without_metadata, [])
     assert [message.model_dump() for message in history] == before
 
     record = read_record()
@@ -434,6 +458,8 @@ def test_visible_connector_snapshot_still_counts_toward_desktop_budget():
     engine.bind_memory(SimpleNamespace(model_input_guard=guard))
     request = engine.prepare_request(history, prepared_tools=prepare_tools([]), token_limit=16000)
     assert snapshot in request.messages[-1].content
+    limit = request_input_tokens(request.messages, []) + REQUEST_INPUT_HEADROOM_TOKENS
+    assert engine.prepare_request(history, prepared_tools=prepare_tools([]), token_limit=limit).blocked_reason is None
     with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
         guard.admit(read_record())
     assert history[-1].content == "remember" and history[-1].host_connector_status == snapshot
@@ -456,7 +482,7 @@ async def test_failed_core_read_revokes_grant_without_blocking_ordinary_projecti
     with pytest.raises(MemoryProxyError, match="CORE_READ_REQUIRED"):
         await guard.require(record.path)
     with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
-        guard.admit(read_record())
+        guard.admit(read_record(text="x" * 4_000))
     delivered.on_response()
     with pytest.raises(MemoryProxyError, match="CORE_READ_REQUIRED"):
         await guard.require(record.path)
@@ -479,10 +505,10 @@ async def test_failed_core_reads_leave_only_the_ordinary_context_limit(user_char
 
         async def execute(self, path):
             try:
-                guard.admit(read_record(path=path))
+                guard.admit(read_record(path=path, text="中" * 20_000))
             except MemoryProxyError:
                 return ToolResult(success=True, content="{}")
-            pytest.fail("The irreducible history must still fail conservative core-read admission")
+            pytest.fail("An oversized full read must be rejected")
 
     class Provider:
         summary_calls = 0
@@ -641,8 +667,6 @@ async def test_real_kernel_qualifies_only_the_full_read_seen_by_successful_model
     lookup = SimpleNamespace(model_input_guard=guard, auto_match_context=lambda _: [], correction_curator=None)
     _ = [event async for event in run_agent_loop(
         llm=provider, messages=[Message(role="system", content="BASE"), Message(role="user", content="read")],
-        # This fixture has no provider token meter, so budget for its UTF-8
-        # upper bound (~45 KB), including request framing and headroom.
         tools={"memory_read": Reader()}, memory_manager=lookup, max_steps=2, token_limit=60000,
         truncation_continuation_enabled=False, logger=None)]
     assert len(provider.requests) == (3 if result_kind == "truncated" else 2)

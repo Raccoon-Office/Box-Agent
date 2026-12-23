@@ -166,10 +166,9 @@ class DesktopInputGuard(CoreVisibilityGuard):
         self._content_builder = content_builder
         self._memory_history = history
 
-    def _input_tokens(self, messages, definitions) -> int:
-        # Nova and other hosted aliases do not expose a verified tokenizer.
-        # Byte fallback is conservative for UTF-8/byte-fallback tokenizers and
-        # avoids treating Chinese or emoji as chars/4. Never claim exact counts.
+    def _preload_input_tokens(self, messages, definitions) -> int:
+        # Only optional preload uses the conservative byte bound. Explicit reads
+        # inherit the ordinary request estimate from CoreVisibilityGuard.
         # Connector recovery already projects the visible snapshot into content;
         # its per-turn persistence metadata is never sent to the provider.
         serialized = [message.model_dump(exclude_none=True, exclude=Message.PROJECTION_METADATA)
@@ -181,7 +180,7 @@ class DesktopInputGuard(CoreVisibilityGuard):
                    "tools": [tool.to_openai_schema() for tool in definitions]}
         byte_bound = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         byte_bound += sum(_budget_image_tokens(message.content) for message in messages)
-        return max(super()._input_tokens(messages, definitions), byte_bound)
+        return max(self._input_tokens(messages, definitions), byte_bound)
 
     def prepare_context(self, projection: PreparedContext) -> PreparedContext:
         if self._memory_history is not None:
@@ -208,7 +207,7 @@ class DesktopInputGuard(CoreVisibilityGuard):
             return messages
 
         def fits(candidate):
-            return self._input_tokens([*candidate, *tail], tools.definitions) + reserve_tokens + 1024 <= token_limit
+            return self._preload_input_tokens([*candidate, *tail], tools.definitions) + reserve_tokens + 1024 <= token_limit
 
         if history.uses_system_prompt:
             # Once sent, the block is part of the fixed system prefix. Let the
@@ -236,7 +235,7 @@ class DesktopInputGuard(CoreVisibilityGuard):
         best = [message for message in base if message is not memory_update]
         if not fits(best):
             _log.warning("memory operation=preload reason=history_over_budget budget=utf8_upper_bound estimated=%d limit=%d reserve=%d",
-                         self._input_tokens([*best, *tail], tools.definitions), token_limit, reserve_tokens + 1024)
+                         self._preload_input_tokens([*best, *tail], tools.definitions), token_limit, reserve_tokens + 1024)
             return best
         if index is None:
             latest_only = [message for message in messages if not is_memory_history_message(message) or message is latest]
@@ -259,5 +258,5 @@ class DesktopInputGuard(CoreVisibilityGuard):
                     else:
                         high = middle - 1
         _log.info("memory operation=preload reason=budget_reduced budget=utf8_upper_bound estimated=%d limit=%d reserve=%d",
-                  self._input_tokens([*best, *tail], tools.definitions), token_limit, reserve_tokens + 1024)
+                  self._preload_input_tokens([*best, *tail], tools.definitions), token_limit, reserve_tokens + 1024)
         return best
