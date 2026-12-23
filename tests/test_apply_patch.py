@@ -259,14 +259,9 @@ async def test_next_patch_matches_current_lines_after_external_edit(tool, tmp_pa
     assert path.read_text() == "final\nuser addition\n"
 
 
-@pytest.mark.parametrize("full", [False, True])
-@pytest.mark.parametrize("shared", [False, True])
-async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, tmp_path, full, shared):
+def selected_reader(tool, tmp_path, full):
     grants = GrantStore()
     target = tmp_path / "a.txt"
-    alias = tmp_path / "alias.txt"
-    if shared:
-        alias.hardlink_to(target)
     grants.replace_attachment_files([str(target)])
     if not full:
         tool._perm = PermissionEngine(
@@ -275,6 +270,17 @@ async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, t
         )
     reader = ReadTool(str(tmp_path), permission_engine=tool._perm)
     tool._attachment_versions = reader._attachment_versions = grants.attachment_versions
+    return reader, grants
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, tmp_path, full, shared):
+    target = tmp_path / "a.txt"
+    alias = tmp_path / "alias.txt"
+    if shared:
+        alias.hardlink_to(target)
+    reader, grants = selected_reader(tool, tmp_path, full)
     denied = await tool.invoke(batch("a.txt"))
     assert not denied.success and "ATTACHMENT_READ_REQUIRED" in denied.error
     assert (await reader.invoke({"path": "a.txt"})).success
@@ -287,6 +293,51 @@ async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, t
     if shared:
         assert not target.samefile(alias)
         assert alias.read_text() == "old\nuser change"
+        assert alias.stat().st_nlink == 1
+        assert not list(tmp_path.glob(".box-patch-*"))
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("external", [None, "target", "alias", "missing_link"])
+async def test_failed_batch_restores_selected_hardlink(tool, tmp_path, monkeypatch, full, external):
+    first, second = tmp_path / "a.txt", tmp_path / "b.txt"
+    alias = tmp_path / "alias.txt"
+    alias.hardlink_to(first)
+    reader, grants = selected_reader(tool, tmp_path, full)
+    assert (await reader.invoke({"path": first.name})).success
+    replace = patch_module.replace_preserving_access
+
+    def fail(draft, target):
+        if target == second:
+            assert first.read_text() == "new\n" and alias.read_text() == "old\n"
+            if external == "missing_link":
+                next(tmp_path.glob(".box-patch-*.link")).unlink()
+            elif external:
+                (alias if external == "alias" else first).write_text("user edit")
+            raise OSError("disk failure")
+        replace(draft, target)
+
+    monkeypatch.setattr(patch_module, "replace_preserving_access", fail)
+    result = await tool.invoke(batch(first.name, second.name))
+    assert not result.success and "disk failure" in result.error
+    assert second.read_text() == "old\n"
+    assert not list(tmp_path.glob(".box-patch-*"))
+    if external:
+        if external == "missing_link":
+            assert result.raw_output["rollback"] == {str(first): "rollback_failed"}
+        else:
+            assert (alias if external == "alias" else first).read_text() == "user edit"
+            assert result.raw_output["rollback"] == {str(first): "skipped_external_change"}
+        assert "hard-link" in result.error
+        assert result.raw_output["files_changed"] is None
+        assert result.raw_output["needs_review"] == [str(first)]
+    else:
+        assert first.read_text() == "old\n"
+        assert first.samefile(alias) and first.stat().st_nlink == 2
+        assert grants.attachment_versions.check_write(first) is None
+        assert result.raw_output["rollback"] == {str(first): "rolled_back"}
+        assert result.raw_output["files_changed"] == 0
+        assert not result.raw_output["needs_review"]
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -313,10 +364,16 @@ async def test_second_write_failure_rolls_back_only_our_bytes(tool, tmp_path, mo
     assert not list(tmp_path.glob(".box-patch-*"))
 
 
-async def test_task_cancellation_during_replace_restores_before_releasing_lock(tool, tmp_path, monkeypatch):
+@pytest.mark.parametrize("shared", [False, True])
+async def test_task_cancellation_during_replace_restores_before_releasing_lock(tool, tmp_path, monkeypatch, shared):
     entered, release = threading.Event(), threading.Event()
     replace = patch_module.replace_preserving_access
     first = tmp_path / "a.txt"
+    alias = tmp_path / "alias.txt"
+    if shared:
+        alias.hardlink_to(first)
+        reader, _ = selected_reader(tool, tmp_path, full=False)
+        assert (await reader.invoke({"path": first.name})).success
 
     def pause(draft, target):
         replace(draft, target)
@@ -333,6 +390,8 @@ async def test_task_cancellation_during_replace_restores_before_releasing_lock(t
         await task
     async with destination_lock(first):
         assert first.read_text() == "old\n"
+        if shared:
+            assert first.samefile(alias) and first.stat().st_nlink == 2
     assert (tmp_path / "b.txt").read_text() == "old\n"
     assert not list(tmp_path.glob(".box-patch-*"))
 
