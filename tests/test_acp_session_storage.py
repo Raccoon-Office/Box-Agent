@@ -380,7 +380,9 @@ async def test_idle_sessions_release_writers_and_resume_in_the_original_workspac
         SessionLog.open(store.path.parent.parent, session_id=first.session_id, cwd=work).close()
         assert len(llm.requests) == 1
         if host_restores:
-            assert not host._dormant
+            # Keep the default model's budget without retaining host-owned restore parameters.
+            assert first.session_id in host._dormant
+            assert all(snapshot.params is None for snapshot in host._dormant.values())
             with pytest.raises(RequestError) as cold:
                 await host.prompt(**acp_params(request(first, "follow-up", "followup")))
             assert cold.value.data["code"] == "SESSION_RESUME_REQUIRED"
