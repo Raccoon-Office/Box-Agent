@@ -76,6 +76,83 @@ class Worker:
         )])
 
 
+@pytest.mark.parametrize("stable", [False, True])
+async def test_only_registered_turn_exposes_plugin_delegate_without_changing_sub_agent(plugin, stable):
+    from collections import OrderedDict
+    from box_agent.tools.engine.engine import DefaultToolEngine
+    from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
+    from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
+    from box_agent.tools.plugin_progress import TurnActivity
+
+    server = plugin()
+    child = SubAgentTool(llm=Worker(), parent_tools={t.name: t for t in server.tools})
+    catalog, active = MCPToolCatalog(), OrderedDict()
+    manager = MCPToolExposureManager(catalog, active)
+    if stable:
+        manager.enable_stable_prefix(ToolSearchTool(catalog, active))
+    engine = DefaultToolEngine(tools={child.name: child}, tool_exposure=manager)
+    token = set_model_tool_context(model="test", max_output_tokens=512, session_id="s",
+                                   turn_id="t", activity=TurnActivity())
+    try:
+        before = engine.prepare_tools()
+        assert "plugin_delegate" not in before.targets
+        assert (await server.tools[0].execute()).success
+        after = engine.prepare_tools()
+        assert after.validate_call("plugin_delegate") is None
+        assert "plugin_delegate" not in before.targets
+        assert set(after.targets["sub_agent"].parameters["properties"]) == {"task", "run_in_background"}
+        arguments = {"task": "check", "required_tools": [CHANNEL]}
+        assert not (await child.invoke(arguments)).success
+        assert (await after.targets["plugin_delegate"].invoke(arguments)).success
+        child.set_parent_session_log(SimpleNamespace(header={"delegationDepth": 1}))
+        rejected = await after.targets["plugin_delegate"].invoke(arguments)
+        assert not rejected.success and rejected.raw_output["code"] == "SUB_AGENT_DEPTH_LIMIT"
+    finally:
+        reset_model_tool_context(token)
+    assert "plugin_delegate" not in engine.prepare_tools().targets
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("alias", [False, True])
+async def test_plugin_channel_preserves_existing_tool_and_alias(plugin, version, alias):
+    from box_agent.agent import Agent
+    from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
+    from box_agent.tools.delegated_budget import DelegatedBudget
+    from box_agent.tools.engine.engine import DefaultToolEngine
+    from box_agent.tools.engine.execution import invoke_tool_once
+    from box_agent.tools.plugin_progress import TurnActivity
+
+    class Existing(Tool):
+        name = "custom" if alias else "plugin_delegate"
+        aliases = ("plugin_delegate",) if alias else ()
+        description = "Existing SDK tool"
+        parameters = {"type": "object"}
+
+        async def execute(self):
+            return ToolResult(success=True, content="existing")
+
+    server = plugin()
+    existing = Existing()
+    child = SubAgentTool(llm=Worker(), parent_tools={})
+    agent = Agent(llm_client=Worker(), system_prompt="test", tools=[existing, child],
+                  tool_interface_version=version)
+    engine = DefaultToolEngine(tools=agent.tools, tool_exposure=agent.mcp_tool_exposure)
+    token = set_model_tool_context(model="test", max_output_tokens=512, session_id="s",
+                                   turn_id="t", activity=TurnActivity())
+    try:
+        assert engine.prepare_tools().validate_call("plugin_delegate") is None
+        assert (await server.tools[0].execute()).success
+        prepared = engine.prepare_tools()
+        assert prepared.validate_call("plugin_delegate") is None
+        target = prepared.targets[prepared.call_names["plugin_delegate"]]
+        assert target is existing
+        context = ToolInvocationContext(child_budgets=(DelegatedBudget(512),))
+        assert (await invoke_tool_once(target, {}, context)).content == "existing"
+        assert prepared.targets["sub_agent"] is child
+    finally:
+        reset_model_tool_context(token)
+
+
 async def test_explicit_reporter_only_after_call_and_only_in_own_turn(plugin):
     server = plugin()
     parent = {t.name: t for t in server.tools}
@@ -99,8 +176,8 @@ async def test_explicit_reporter_only_after_call_and_only_in_own_turn(plugin):
                 assert resolve_reporter(CHANNEL, parent) is None
                 assert not (await reporter.execute("private")).success
         for tools in ([server.tools[0].name], [CHANNEL, SECOND]):
-            assert not (await child.execute(task="private", required_tools=tools)).success
-        result = await child.execute(task="private task", required_tools=[CHANNEL])
+            assert not (await child.plugin_delegate.execute(task="private", required_tools=tools)).success
+        result = await child.plugin_delegate.execute(task="private task", required_tools=[CHANNEL])
         assert result.success and "child result" in result.content
         assert "Assigned progress channel" in worker.child_system_prompt
         assert CHANNEL in worker.child_system_prompt and SECOND not in worker.child_system_prompt
@@ -153,7 +230,7 @@ async def test_broken_notification_pipe_does_not_cancel_or_retry_child(plugin):
     with turn():
         await t.execute()
         child = SubAgentTool(llm=Worker(), parent_tools={t.name: t})
-        result = await child.execute(task="work", required_tools=[CHANNEL])
+        result = await child.plugin_delegate.execute(task="work", required_tools=[CHANNEL])
         assert result.success and "child result" in result.content
         assert server.session.send_notification.await_count == 3
         assert not server._active_tool_calls
@@ -188,7 +265,7 @@ async def test_cancellation_during_start_closes_the_child_log(plugin, tmp_path, 
     try:
         with turn():
             await tool.execute()
-            running = asyncio.create_task(child.execute(task="work", required_tools=[CHANNEL]))
+            running = asyncio.create_task(child.plugin_delegate.execute(task="work", required_tools=[CHANNEL]))
             await asyncio.wait_for(entered.wait(), 3)
             running.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -223,7 +300,7 @@ async def test_ordinary_calls_and_app_interactions_do_not_activate_channels(plug
         # Even after a successful offer, normal delegation sends nothing.
         worker = Worker()
         child = SubAgentTool(llm=worker, parent_tools={tool.name: tool})
-        assert (await child.execute(task="work", required_tools=[])).success
+        assert (await child.execute(task="work")).success
         assert "Assigned progress channel" not in worker.child_system_prompt
         assert CHANNEL not in worker.child_system_prompt
         assert not server.session.send_notification.called
@@ -267,7 +344,7 @@ async def test_worker_errors_do_not_send_exception_text(plugin):
     with turn():
         await tool.execute()
         child = SubAgentTool(llm=Failure(), parent_tools={tool.name: tool})
-        result = await child.execute(task="private task", required_tools=[CHANNEL])
+        result = await child.plugin_delegate.execute(task="private task", required_tools=[CHANNEL])
         assert not result.success
         messages = [call.args[0].params for call in server.session.send_notification.await_args_list]
         assert [m["state"] for m in messages] == ["started", "failed"]
@@ -297,8 +374,8 @@ async def test_activity_and_fast_effort_are_per_delegation(plugin, opted):
     child = SubAgentTool(llm=RecordingWorker(), parent_tools={t.name: t}, thinking_enabled=True)
     with turn():
         assert (await t.execute()).success
-        assert (await child.execute(task="work", required_tools=[CHANNEL])).success
-        assert (await child.execute(task="ordinary", required_tools=[])).success
+        assert (await child.plugin_delegate.execute(task="work", required_tools=[CHANNEL])).success
+        assert (await child.execute(task="ordinary")).success
     assert efforts == [not opted, not opted, True]
     states = [c.args[0].params["state"] for c in server.session.send_notification.await_args_list]
     assert states == (["started", "model", "tool", "progress", "model", "returned"]
@@ -428,21 +505,21 @@ async def test_background_opt_in_wait_partial_and_isolation(plugin):
     activity = TurnActivity()
     token = set_model_tool_context(model="test", max_output_tokens=512, session_id="s", turn_id="t", activity=activity)
     try:
-        assert "background" not in child.parameters["properties"]
+        assert "background" not in child.plugin_delegate.parameters["properties"]
         assert (await tool.execute()).success
-        assert "background" in child.parameters["properties"]
-        assert not (await child.invoke({"task":"unsafe","required_tools":[CHANNEL,"bash"],"background":True})).success
-        slow = await child.invoke({"task":"delayed","title":"long","required_tools":[CHANNEL],"background":True})
-        fast = await child.invoke({"task":"immediate","title":"short","required_tools":[SECOND],"background":True})
+        assert "background" in child.plugin_delegate.parameters["properties"]
+        assert not (await child.plugin_delegate.invoke({"task":"unsafe","required_tools":[CHANNEL,"bash"],"background":True})).success
+        slow = await child.plugin_delegate.invoke({"task":"delayed","required_tools":[CHANNEL],"background":True})
+        fast = await child.plugin_delegate.invoke({"task":"immediate","required_tools":[SECOND],"background":True})
         assert fast.success and slow.success
-        done = await asyncio.wait_for(child.invoke({"task":"wait","wait_for":"any"}),2)
-        assert json.loads(done.content)["completed"][0]["title"]=="short"
+        done = await asyncio.wait_for(child.plugin_delegate.invoke({"task":"wait","wait_for":"any"}),2)
+        assert json.loads(done.content)["completed"][0]["title"] == "immediate"
         assert "child result" in done.content
         with turn("foreign","t"):
-            assert not (await child.invoke({"task":"wait","wait_for":"any"})).success
+            assert not (await child.plugin_delegate.invoke({"task":"wait","wait_for":"any"})).success
         gate.set()
-        done = await child.invoke({"task":"wait","wait_for":"all"})
-        assert json.loads(done.content)["completed"][0]["title"]=="long"
+        done = await child.plugin_delegate.invoke({"task":"wait","wait_for":"all"})
+        assert json.loads(done.content)["completed"][0]["title"] == "delayed"
         assert not activity.jobs.pending
     finally:
         if activity.jobs:
@@ -468,16 +545,16 @@ async def test_auto_dispatch_requires_negotiation_and_only_changes_selected_call
         assert (await tool.execute()).success
         jobs = current_model_tool_context().activity.jobs
         args = {"task": "check sources", "required_tools": [CHANNEL]}
-        assert "child result" in (await child.invoke(args)).content
+        assert "child result" in (await child.plugin_delegate.invoke(args)).content
         tool.mcp_descriptor["_meta"][auto] = True
         assert (await tool.execute()).success
         assert server.session.call_tool.await_args.kwargs["meta"][PROGRESS]["autoDispatch"]
         assert jobs.auto == {CHANNEL: 120}
-        assert "child result" in (await child.invoke({**args, "background": False})).content
-        receipt = json.loads((await child.invoke(args)).content)
+        assert "child result" in (await child.plugin_delegate.invoke({**args, "background": False})).content
+        receipt = json.loads((await child.plugin_delegate.invoke(args)).content)
         assert receipt["status"] == "started" and receipt["job"] in jobs.pending
-        assert not (await child.invoke(args)).success
-        result = json.loads((await child.invoke({"task": "wait", "wait_for": "any"})).content)
+        assert not (await child.plugin_delegate.invoke(args)).success
+        result = json.loads((await child.plugin_delegate.invoke({"task": "wait", "wait_for": "any"})).content)
         assert "child result" in result["completed"][0]["summary"]
         assert not jobs.pending
         states = [a.args[0].params["state"] for a in server.session.send_notification.await_args_list]
@@ -490,7 +567,6 @@ async def test_auto_dispatch_requires_negotiation_and_only_changes_selected_call
 
 async def test_lifecycle_only_does_not_add_child_permissions(plugin, monkeypatch):
     from box_agent.tools.plugin_progress import TurnActivity
-    from box_agent.tools.base import ToolResult
 
     server = plugin()
     tool = server.tools[0]
@@ -502,16 +578,16 @@ async def test_lifecycle_only_does_not_add_child_permissions(plugin, monkeypatch
                                    turn_id="t", activity=TurnActivity())
     try:
         assert (await tool.execute()).success
-        run = AsyncMock(return_value=ToolResult(success=True, content="ok"))
-        monkeypatch.setattr(child, "execute", run)
-        args = {"task": "review", "required_tools": ["read_file"]}
-        assert (await child.invoke({**args, "progress_channel": CHANNEL})).success
-        assert run.await_args.kwargs["required_tools"] == ["read_file"]
-        assert "progress_channel" not in run.await_args.kwargs
+        run = AsyncMock(wraps=child._run_general_loop)
+        monkeypatch.setattr(child, "_run_general_loop", run)
+        args = {"task": "review"}
+        assert (await child.plugin_delegate.invoke({**args, "progress_channel": CHANNEL})).success
+        assert run.await_args.kwargs["child_tools"] == {}
+        assert "Assigned progress channel" not in child._llm.child_system_prompt
         assert [a.args[0].params["state"] for a in server.session.send_notification.await_args_list] == [
             "started", "returned",
         ]
-        assert not (await child.invoke({**args, "progress_channel": "report_progress_9999999999999999"})).success
+        assert not (await child.plugin_delegate.invoke({**args, "progress_channel": "report_progress_9999999999999999"})).success
         assert run.await_count == 1
     finally:
         reset_model_tool_context(token)
@@ -543,14 +619,37 @@ async def test_exhausted_children_can_still_be_collected_read_and_cancelled():
         for args in ({"task": "wait", "wait_for": first},
                      {"task": "read", "read_result": first, "offset": 1200},
                      {"task": "cancel", "cancel_job": other}):
-            result = await invoke_tool_once(child, args, context)
+            result = await invoke_tool_once(child.plugin_delegate, args, context)
             assert result.success, result.error
         assert not jobs.pending
         for args in ({"task": "more"}, {"task": "more", "wait_for": first, "required_tools": [CHANNEL]}):
-            assert "DELEGATED_BUDGET_EXHAUSTED" in (await invoke_tool_once(child, args, context)).error
+            assert "DELEGATED_BUDGET_EXHAUSTED" in (await invoke_tool_once(child.plugin_delegate, args, context)).error
     finally:
         await jobs.close()
         reset_model_tool_context(token)
+
+
+async def test_plugin_writer_is_scoped_without_restricting_the_parent(plugin, tmp_path, monkeypatch):
+    from box_agent.tools.file_tools import WriteTool
+
+    server = plugin()
+    writer = WriteTool(workspace_dir=str(tmp_path))
+    child = SubAgentTool(llm=Worker(), parent_tools={server.tools[0].name: server.tools[0], writer.name: writer})
+
+    async def write(task, tools, context, *, reporter):
+        denied = await tools["write_file"].invoke({"path": "parent.md", "content": "child"})
+        assert not denied.success and denied.raw_output["code"] == "WRITE_SCOPE_VIOLATION"
+        return await tools["write_file"].invoke({"path": "child.md", "content": "saved"})
+
+    monkeypatch.setattr(child, "_run_child", write)
+    with turn():
+        assert (await server.tools[0].execute()).success
+        result = await child.plugin_delegate.invoke({
+            "task": "write", "required_tools": [CHANNEL, "write_file"], "write_scope": ["child.md"],
+        })
+    assert result.success and (tmp_path / "child.md").read_text() == "saved"
+    assert not (tmp_path / "parent.md").exists()
+    assert (await writer.invoke({"path": "parent.md", "content": "parent"})).success
 
 
 def test_conflict_roots_follow_file_tool_workspace(tmp_path):
@@ -560,7 +659,10 @@ def test_conflict_roots_follow_file_tool_workspace(tmp_path):
     child = SubAgentTool(llm=Worker(), workspace_dir=str(tmp_path), parent_tools={
         "write_file": WriteTool(workspace_dir=str(tmp_path), relative_root_dir=str(root)),
     })
-    assert child._roots(["report.txt"]) == child._roots([str(root / "report.txt")]) == (root / "report.txt",)
+    from box_agent.tools.background_delegation import _WriteScopedTool
+    tool = child._resolve_child_tools()["write_file"]
+    for target in ("report.txt", str(root / "report.txt")):
+        assert _WriteScopedTool(tool, str(tmp_path), (target,))._roots == (root / "report.txt",)
 
 
 async def test_reasoning_only_child_still_increases_output_limit():

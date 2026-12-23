@@ -6,7 +6,8 @@ import json
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
-from ..base import Tool, build_tool_name_index
+from ..base import Tool, build_tool_name_index, tool_call_name_variants
+from ..model_tool_context import current_model_tool_context
 from ..mcp_tool_catalog import legacy_mcp_call_names
 from .contracts import PreparedTools, ToolDefinitionView
 
@@ -19,10 +20,18 @@ def prepare_tools(
     *,
     tool_exposure: MCPToolExposureManager | None = None,
     is_tool_visible: Callable[[Tool], bool] | None = None,
+    excluded: frozenset[str] = frozenset(),
 ) -> PreparedTools:
     """Freeze offered definitions and bind calls to their actual tool objects."""
 
     offered = list(candidates)
+    context = current_model_tool_context()
+    delegate = None
+    if "sub_agent" not in excluded and context and context.activity and context.activity.has_progress_channels:
+        parent = next((t for t in offered if t.name == "sub_agent"), None)
+        delegate = getattr(parent, "plugin_delegate", None)
+        if delegate and not build_tool_name_index(offered).keys().isdisjoint(tool_call_name_variants(delegate.name)):
+            delegate = None
     if tool_exposure is not None and getattr(tool_exposure, "stable_prefix", False):
         from ..local_tool_exposure import V2_DISCOVERABLE_LOCAL_NAMES
         from ..browser_intent import _BROWSER_CONTEXT_TOOLS
@@ -64,12 +73,10 @@ def prepare_tools(
                 name: (tool, ToolDefinitionView.from_tool(tool)) for name, tool in direct_tools.items()
             }
         direct = {name: pair for name, pair in tool_exposure._stable_direct.items()
-                  if tool_exposure.is_model_tool_allowed(pair[0])}
-        # A turn-scoped capability is offered on the next request only. Never
-        # mutate the session's cached prefix or a previously issued definition.
-        for name, (target, _) in direct.items():
-            if getattr(target, "turn_scoped_schema", False):
-                direct[name] = (target, ToolDefinitionView.from_tool(target))
+                  if name not in excluded and tool_exposure.is_model_tool_allowed(pair[0])}
+        # Keep plugin capabilities out of the cached session prefix.
+        if delegate and "sub_agent" in direct and tool_exposure.is_model_tool_allowed(delegate):
+            direct[delegate.name] = (delegate, ToolDefinitionView.from_tool(delegate))
         valid_refs = set(tool_exposure._search_refs)
         for text in tool_exposure._bootstrap_acked:
             try:
@@ -80,7 +87,8 @@ def prepare_tools(
         generations = dict(tool_exposure._direct_generations)
         for ref in valid_refs:
             tool, definition, generation = tool_exposure._stable_refs[ref]
-            if (tool.name in direct or not tool_exposure.is_model_tool_allowed(tool)
+            if (tool.name in direct or tool.name in excluded
+                    or not tool_exposure.is_model_tool_allowed(tool)
                     or not tool_exposure.is_current_target(tool.name, tool)
                     or definition.description != tool.description or not definition.matches_target(tool)
                     or (getattr(tool, "mcp_tool_id", None) is not None
@@ -101,6 +109,8 @@ def prepare_tools(
             _tool_exposure=tool_exposure,
             _registered_names=frozenset(tool_exposure._stable_candidates),
         )
+    if excluded:
+        offered = [tool for tool in offered if tool.name not in excluded]
     registered = list(offered)
     registered_names = frozenset(tool.name for tool in registered)
     generations: dict[str, int] = {}
@@ -117,6 +127,10 @@ def prepare_tools(
         }
     if is_tool_visible is not None:
         offered = [tool for tool in offered if is_tool_visible(tool)]
+    if (delegate and parent in offered and not any(t.name == delegate.name for t in offered)
+            and (is_tool_visible is None or is_tool_visible(delegate))
+            and (tool_exposure is None or tool_exposure.is_model_tool_allowed(delegate))):
+        offered.append(delegate)
     name_index = build_tool_name_index(offered)
     targets = {tool.name: tool for tool in offered}
     available = [*registered, *offered]

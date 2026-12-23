@@ -9,6 +9,7 @@ from ..events import ArtifactEvent, SubAgentEvent, ToolCallResult
 from .base import Tool, build_tool_name_index
 
 
+PLANNING_TOOL_NAMES = frozenset({"todo_read", "todo_write", "goal_read", "goal_write"})
 _COMMON_DISCOVERABLE_LOCAL_NAMES = frozenset({
     "append_file", "query_jsonl", "sandbox_status",
     # device_list stays direct and points to these operations by exact name.

@@ -53,6 +53,8 @@ from ..process_cleanup import await_cleanup, start_cleanup
 from ..execution_result_tool import ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
+from ..local_tool_exposure import PLANNING_TOOL_NAMES
+from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
 from ..bash_tool import BashTool
 from ..file_tools import ReadTool, WriteTool
 from ..image_generation_tool import GenerateImageTool
@@ -110,6 +112,7 @@ class DefaultToolEngine:
         self._tool_exposure = tool_exposure
         self._tool_result_store = tool_result_store
         self._context: ToolRunContext | None = None
+        self._excluded_tools: frozenset[str] = frozenset()
         self._active_calls: AsyncIterator | None = None
         self._batch_token: object | None = None
         self._pause_skill_read = False
@@ -124,7 +127,7 @@ class DefaultToolEngine:
         if self._tool_exposure is not None and getattr(self._tool_exposure, "stable_prefix", False):
             self._tool_exposure._live_candidates = lambda tools=self._tools: tools
         prepared = prepare_tools(
-            list(self._tools.values()),
+            self._tools.values(), excluded=self._excluded_tools,
             tool_exposure=self._tool_exposure,
             is_tool_visible=(
                 (lambda tool: is_tool_visible(tool.name))
@@ -157,6 +160,17 @@ class DefaultToolEngine:
             _log.warning(
                 "artifact_root_dir is deprecated and ignored; artifact discovery uses workspace_dir"
             )
+        # A delegated loop may be handed the parent's entire catalog. A restored
+        # session owns its planning state, but cannot start another delegation.
+        self._excluded_tools = frozenset()
+        if context.nested:
+            self._excluded_tools = DELEGATION_TOOLS | PLANNING_TOOL_NAMES
+        elif delegation_depth(context.session_log) >= MAX_DELEGATION_DEPTH:
+            self._excluded_tools = DELEGATION_TOOLS
+        # Borrow only the parent's tool hooks. The child owns its loop and lifecycle hooks.
+        _, parent = active_delegation.get()
+        if parent is not None and parent.hook_dispatch is not None:
+            context = replace(context, hook_dispatch=parent.hook_dispatch, hook_context=parent.hook_context)
         self._context, self._options = context, options
         self._pause_skill_read = False
         self._deletion_denials = DeletionDenials(context.workspace_dir) if context.workspace_dir else None
@@ -171,9 +185,7 @@ class DefaultToolEngine:
         self._budget = ToolBudgetState(
             tool_call_limits=options.tool_call_limits,
             max_tool_calls=options.max_tool_calls,
-            max_delegated_tool_calls=None,
             search_files_empty_result_limit=options.search_files_empty_result_limit,
-            logger=_log,
             has_publish_artifact="publish_artifact" in self._tools,
         )
         self._budget.sync_user_messages(
@@ -647,7 +659,6 @@ class DefaultToolEngine:
             and call.target is not None
             and getattr(call.target, "background_capable", False)
             and call.arguments.get("run_in_background") is True
-            and not (call.name == "sub_agent" and current_jobs() is not None)
         ):
             return replace(request, immediate_result=self._start_background_call(call, request))
         return request
@@ -668,6 +679,8 @@ class DefaultToolEngine:
             parent_tool_call_id=call.call_id, skill_reader=self._context.skill_reader,
             batch_token=self._batch_token,
             child_budgets=self._child_budgets, budget_charge=call.budget_charge,
+            parent_options=self._options, permission_negotiator=context.permission_negotiator,
+            hook_dispatch=context.hook_dispatch, hook_context=context.hook_context,
             deletion_denials=self._deletion_denials,
             completion_gate=self._context.completion_gates.get(call.name),
             execution_review=self._budget.execution_review,
@@ -796,7 +809,6 @@ class DefaultToolEngine:
         self._recovery = _record_model_history_placeholder_recovery_result(
             self._recovery, call.name, call.arguments, result,
         )
-        self._budget.record_delegated_tool_budget(call.name, result.raw_output, call.call_id)
         self._wait_guidance.observe(call.name, call.arguments, result)
         if call.executed:
             if call.screenshot_target is not None and result.success:

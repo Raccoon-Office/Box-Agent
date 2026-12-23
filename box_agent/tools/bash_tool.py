@@ -639,7 +639,7 @@ async def _wait_for_command(process: Any, readers: tuple[asyncio.Task, ...], job
             reader.result()
     if not pending:
         if job is not None:
-            job.finish_output()
+            job.output.finish()
         return process.returncode if process.returncode is not None else await process.wait()
 
     # The leader exited. Give both pipes a single, shared drain deadline.
@@ -674,21 +674,10 @@ def start_process_monitor(
     job: BackgroundJob,
     *,
     existing_readers: tuple[asyncio.Task[Any], ...] = (),
-    on_exit: Callable[[int | None], Awaitable[None]] | None = None,
+    on_exit: Callable[[int], Awaitable[None]] | None = None,
 ) -> asyncio.Task[Any]:
     """Start draining a process-backed job's pipes and settling it on exit."""
     process = job.process
-
-    async def finalize(returncode: int | None) -> None:
-        assert on_exit is not None
-        try:
-            # A failed pipe does not imply the writer has stopped using its files.
-            while returncode is None and is_process_group_alive(process):
-                await asyncio.sleep(_FOREGROUND_RESOURCE_POLL_SECONDS)
-            await on_exit(returncode)
-        except Exception as exc:
-            job.output_error = job.output_error or f"Failed to finalize background writes: {exc}"
-            log.warning("bash/background_finalize_failed job_id=%s error=%s", job.job_id, exc)
 
     async def monitor() -> None:
         readers = existing_readers or tuple(
@@ -696,7 +685,6 @@ def start_process_monitor(
             for pipe in (getattr(process, "stdout", None), getattr(process, "stderr", None))
             if pipe is not None
         )
-        returncode = None
         try:
             returncode = await _wait_for_command(process, readers, job)
         except Exception as exc:
@@ -712,11 +700,13 @@ def start_process_monitor(
                     reader.cancel()
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)
-            if on_exit is not None:
-                if returncode is None and is_process_group_alive(process):
-                    start_cleanup(finalize(None), name="bash-finalize-writes", owner=("bash-writes", id(job)))
-                else:
-                    await finalize(returncode)
+
+        if on_exit is not None:
+            try:
+                await on_exit(returncode)
+            except Exception as exc:
+                job.output_error = job.output_error or f"Failed to finalize background writes: {exc}"
+                log.warning("bash/background_finalize_failed job_id=%s error=%s", job.job_id, exc)
 
         if job.is_active:
             job.output.finish()
@@ -751,7 +741,7 @@ def attach_process_job(
     invocation_context: ToolInvocationContext | None = None,
     origin_tool_name: str = "bash",
     existing_readers: tuple[asyncio.Task[Any], ...] = (),
-    on_exit: Callable[[int | None], Awaitable[None]] | None = None,
+    on_exit: Callable[[int], Awaitable[None]] | None = None,
     on_registered: Callable[[BackgroundJob], None] | None = None,
     start_monitor: bool = True,
     enforce_limit: bool = False,
@@ -1437,7 +1427,6 @@ Host platform: macOS. System strings does not support GNU encoding options: -e, 
         if powershell:
             return description
         return description + """
-Outside scratch, declare temporary_files before creation. Only unchanged, unpublished files qualify for cleanup by exact path without command confirmation.
 Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."""
 
     @property
@@ -1459,12 +1448,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     "description": "Start a job and return its job_id immediately. The turn waits for completion. Use job_output or job_list to inspect it and job_kill to stop services when done.",
                     "default": False,
                 },
-                "temporary_files": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "maxItems": 64,
-                    "description": "New disposable output files this foreground command will create, relative to the workspace (not inline cd). Parents must exist. Runtime reserves absent paths; existing files cannot be adopted. Write reserved files in place. Later exact rm is approval-free only while unchanged and unpublished.",
-                },
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -1475,7 +1458,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         command: str,
         *,
         run_in_background: bool = False,
-        temporary_files: list[str] | None = None,
         _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         # Take one-shot consent before any preflight await or early return.
@@ -1493,7 +1475,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     return _bash_failure(str(exc), exit_code=-1, raw_output={"code": exc.code})
         return await self._execute_command(
             command, approvals=approvals, run_in_background=run_in_background,
-            temporary_files=temporary_files,
             invocation_context=_invocation_context,
         )
 
@@ -1503,14 +1484,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         *,
         approvals: set[str],
         run_in_background: bool = False,
-        temporary_files: list[str] | None = None,
         invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
-        reservations = {}
         transferred = False
         try:
-            if temporary_files and (run_in_background or len(temporary_files) > 64):
-                raise ValueError("temporary_files supports at most 64 foreground output files")
             if len(command) > MAX_BASH_COMMAND_CHARS:
                 error = (
                     "BASH_ARGUMENT_TOO_LARGE: bash.command is "
@@ -1779,23 +1756,17 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     if writing:
                         attachment_write_paths.append(target)
 
-            if temporary_files or owned_cleanup_targets:
-                if self._perm:
-                    from .permissions import FILESYSTEM_WRITE
-                    paths = owned_cleanup_targets + [
-                        self.owned_file_cleanup.path(value) for value in (temporary_files or [])
-                    ]
-                    for path in paths:
-                        decision = await asyncio.to_thread(self._perm.check,
-                            capability=FILESYSTEM_WRITE, resource={"path": str(path)}, tool_name="bash",
+            if owned_cleanup_targets and self._perm:
+                from .permissions import FILESYSTEM_WRITE
+                for path in owned_cleanup_targets:
+                    decision = await asyncio.to_thread(
+                        self._perm.check, capability=FILESYSTEM_WRITE, resource={"path": str(path)}, tool_name="bash",
+                    )
+                    if not decision.allowed:
+                        return _bash_failure(
+                            decision.reason or "Permission denied", exit_code=1,
+                            permission_request=decision.permission_request,
                         )
-                        if not decision.allowed:
-                            return _bash_failure(
-                                decision.reason or "Permission denied", exit_code=1,
-                                permission_request=decision.permission_request,
-                            )
-            if temporary_files:
-                reservations = self.owned_file_cleanup.reserve(temporary_files)
 
             # Best-effort backup of an approved delete, as before. Predicted
             # targets never refuse the command: shell semantics cannot be
@@ -1810,24 +1781,17 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
             registry = self._resolve_registry(invocation_context)
 
-            async def finish_writes(exit_code: int | None) -> None:
-                nonlocal reservations
-                try:
-                    if exit_code == 0:
-                        if reservations:
-                            await asyncio.to_thread(self.owned_file_cleanup.finish, reservations)
-                        from .attachment_versions import record_unrestricted_write
+            async def finish_writes(exit_code: int) -> None:
+                if exit_code != 0:
+                    return
+                from .attachment_versions import record_unrestricted_write
 
-                        for target in attachment_write_paths:
-                            await asyncio.to_thread(record_unrestricted_write, self, target)
-                            if self._perm:
-                                await asyncio.to_thread(self._perm.record_attachment_write, target)
-                finally:
-                    if reservations:
-                        await asyncio.to_thread(self.owned_file_cleanup.discard_empty, reservations)
-                        reservations = {}
+                for target in attachment_write_paths:
+                    await asyncio.to_thread(record_unrestricted_write, self, target)
+                    if self._perm:
+                        await asyncio.to_thread(self._perm.record_attachment_write, target)
 
-            finalize = finish_writes if reservations or attachment_write_paths else None
+            finalize = finish_writes if attachment_write_paths else None
             if run_in_background:
                 try:
                     with registry.reserve_start(self.process_owner_id):
@@ -2083,6 +2047,3 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
         except Exception as e:
             return _bash_failure(str(e), exit_code=-1)
-        finally:
-            if reservations and not transferred:
-                await asyncio.to_thread(self.owned_file_cleanup.discard_empty, reservations)

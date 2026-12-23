@@ -121,7 +121,6 @@ max_parallel_tools: 8 # Hard cap on concurrent parallel_safe tool calls (sub_age
 # provider_stale_seconds: 300 # Seconds without a new provider chunk before a stream is treated as stale.
 #                             # Raise for slow/deep-thinking models; env BOX_AGENT_PROVIDER_STALE_SECONDS overrides.
 # sub_agent_token_limit: null # Auto from the routed model; a positive value sets an explicit input cap
-# sub_agent_batch_synthesis_timeout_seconds: 600 # files batch synthesis call; 0 disables this extra cap
 workspace_dir: "./workspace" # Working directory
 system_prompt_path: "system_prompt.md" # System prompt file (same config directory)
 analysis_prompt_path: "analysis_prompt.md" # Extra prompt for data_analysis sessions
@@ -149,11 +148,6 @@ max_truncation_continuations: 1 # Max continuations per turn (loop guard)
 #     deep_research_total_calls: 150 # 0..512; deep-research per-turn web-search budget
 #   search_files:
 #     consecutive_empty_limit: 8 # 1..50; stop repeated file searches after empty results
-#   sub_agent:
-#     general_max_steps: 80 # 1..256; declared sub-agent step cap
-#     legacy_max_steps: 60 # deprecated compatibility field; no separate legacy loop
-#     general_max_tool_calls: 48 # 1..256; declared sub-agent tool-call cap
-#     no_progress_steps: 8 # 1..50; stop after consecutive no-progress steps
 
 # ===== Memory Configuration =====
 enable_memory: true # Enable cross-session memory system

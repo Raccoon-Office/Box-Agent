@@ -162,7 +162,7 @@ async def test_child_kernel_cleanup_failure_does_not_skip_browser_cleanup(tmp_pa
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
         with pytest.raises(RuntimeError, match="kernel close failed"):
-            await child.execute(task="Run Python", required_tools=["execute_code"])
+            await child.execute(task="Run Python")
     close_browser.assert_awaited_once()
     assert control.cleanup_failed
 
@@ -188,7 +188,7 @@ async def test_child_cleanup_cancellation_still_closes_browser_and_retains_kerne
     child._run_general_loop = run
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
-        task = asyncio.create_task(child.execute(task="Run Python", required_tools=["execute_code"]))
+        task = asyncio.create_task(child.execute(task="Run Python"))
     try:
         await asyncio.wait_for(entered.wait(), 0.5)
         task.cancel()

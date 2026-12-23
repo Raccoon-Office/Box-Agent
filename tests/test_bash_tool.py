@@ -1200,36 +1200,6 @@ async def test_job_output_monitoring():
 
 
 @pytest.mark.asyncio
-async def test_job_output_with_filter():
-    """Test job_output with regex filter."""
-    print("\n=== Testing Output Filter ===")
-
-    bash_tool = BashTool()
-
-    # Start background command
-    result = await bash_tool.execute(
-        command="for i in 1 2 3 4 5; do echo 'Line '$i; sleep 0.3; done", run_in_background=True
-    )
-
-    assert result.success
-    bash_id = result.bash_id
-
-    # Wait for some output
-    await asyncio.sleep(2)
-
-    # Get filtered output (only lines with "Line 2" or "Line 4")
-    job_output_tool = JobOutputTool()
-    output_result = await job_output_tool.execute(job_id=bash_id, filter_str="Line [24]")
-
-    assert output_result.success
-    print(f"Filtered output:\n{output_result.content}")
-
-    # Clean up
-    job_kill_tool = JobKillTool()
-    await job_kill_tool.execute(job_id=bash_id)
-
-
-@pytest.mark.asyncio
 async def test_job_kill():
     """Test terminating a background command."""
     print("\n=== Testing Job Kill ===")
@@ -1325,12 +1295,13 @@ async def test_multiple_background_commands():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra", [{"timeout": 1}, {"lifetime": "runtime"}])
+@pytest.mark.parametrize("extra", [{"timeout": 1}, {"lifetime": "runtime"}, {"temporary_files": ["qa.png"]}])
 async def test_bash_rejects_removed_options_before_launch(tmp_path, extra):
     tool = BashTool(workspace_dir=str(tmp_path))
-    assert set(tool.parameters["properties"]) == {"command", "run_in_background", "temporary_files"}
-    result = await tool.invoke({"command": "echo bad > unexpected", "run_in_background": True, **extra})
-    assert not result.success and not (tmp_path / "unexpected").exists()
+    assert set(tool.parameters["properties"]) == {"command", "run_in_background"}
+    result = await tool.invoke({"command": "echo bad > unexpected", **extra})
+    assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert not (tmp_path / "unexpected").exists() and not (tmp_path / "qa.png").exists()
     assert (await tool.execute("echo ok")).success
 
 
@@ -1482,7 +1453,7 @@ def test_legacy_output_env_is_removed_from_bash_subprocesses(monkeypatch, tmp_pa
     assert "BOX_AGENT_OUTPUT_DIR" not in supplied._subprocess_env
 
 
-def test_posix_description_uses_injected_python_and_explains_temporary_files(monkeypatch):
+def test_posix_description_uses_injected_python(monkeypatch):
     monkeypatch.setattr(bash_tool_module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(bash_tool_module, "_resolve_login_shell", lambda: "/bin/bash")
     description = BashTool(
@@ -1490,7 +1461,7 @@ def test_posix_description_uses_injected_python_and_explains_temporary_files(mon
     ).description
 
     assert '"$BOX_AGENT_PYTHON" -u -m http.server' in description
-    assert "Outside scratch, declare temporary_files before creation" in description
+    assert "temporary_files" not in description
     assert "Use only application-managed Python, Node and Git" in description
     assert "prepare the managed Python through local_environment" in description
     assert "otherwise check for an available Python executable" not in description

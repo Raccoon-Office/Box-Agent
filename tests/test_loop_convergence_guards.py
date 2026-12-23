@@ -179,7 +179,7 @@ async def test_background_read_error_preserves_output_and_exit_code_for_next_req
     )
     reader = JobOutputTool(job_registry=registry, process_owner_id="owner")
     call = ToolCall(id="wait", type="function", function=FunctionCall(
-        name="job_output", arguments={"job_id": job.job_id, "wait": True, "timeout_ms": 30000, "wait_for": "completion"},
+        name="job_output", arguments={"job_id": job.job_id, "wait": True, "timeout_ms": 30000},
     ))
     llm = _ScriptedVisionLLM([call, "Use the saved preview."])
     events = [event async for event in run_agent_loop(
@@ -398,7 +398,6 @@ def test_deliverable_repair_convergence_matches_specific_slides_and_batches_edit
     budget = ToolBudgetState(
         tool_call_limits={},
         max_tool_calls=200,
-        max_delegated_tool_calls=None,
         search_files_empty_result_limit=3,
     )
     ok = SimpleNamespace(success=True, content="ok", error="", raw_output={})
@@ -665,7 +664,6 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
     budget = ToolBudgetState(
         tool_call_limits={},
         max_tool_calls=300,
-        max_delegated_tool_calls=None,
         search_files_empty_result_limit=3,
     )
     ok = SimpleNamespace(success=True, content="ok", error="", raw_output={})
@@ -866,7 +864,6 @@ def test_blocked_external_domain_breaker_handles_verification_required_tech_docs
     budget = ToolBudgetState(
         tool_call_limits={},
         max_tool_calls=150,
-        max_delegated_tool_calls=None,
         search_files_empty_result_limit=3,
     )
     blocked = SimpleNamespace(

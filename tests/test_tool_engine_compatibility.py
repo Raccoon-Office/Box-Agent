@@ -616,66 +616,9 @@ def _assert_schema_contract(tools, profile):
                     "Overrides offset/limit."
                 ),
             }
-        if tool.name == "sub_agent":
-            read_tools = "read/search tools (`read_file`, `query_jsonl`, "
-            assert entry["schema"]["description"].count(read_tools) == 1
-            entry["schema"]["description"] = entry["schema"]["description"].replace(
-                read_tools, "read/search tools (`read_file`, `read_email`, `query_jsonl`, ",
-            )
-            anchor = (
-                "`bash` is available only when named explicitly and every delegated "
-                "command requires one-shot parent-session approval. "
-            )
-            description = entry["schema"]["description"]
-            assert description.count(anchor) == 1
-            entry["schema"]["description"] = description.replace(
-                anchor,
-                "`bash` and `execute_code` may be named explicitly when the parent has them. "
-                "Bash uses the parent's existing permissions and approval rules; Python "
-                "uses a child-isolated kernel with the parent's runtime and workspace. "
-                "`sandbox_status` reports only this child's kernels. ",
-            )
-            entry["schema"]["description"] += (
-                " For long multi-item work, supply distinct `work_items` so the child can checkpoint "
-                "finished items. Reuse the completed results in a timeout handoff. "
-                "If it supplies `resume_from`, pass that value with `task: 'Continue pending items'` "
-                "to resume only the checkpoint's pending items, once."
-            )
-            entry["schema"]["input_schema"]["properties"].update({
-                "work_items": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 12,
-                    "description": (
-                        "Independently verifiable items for long multi-item work. Give each item a stable, distinct ID "
-                        "and a self-contained brief so the child can checkpoint it and only pending items can be resumed."
-                    ),
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string", "minLength": 1, "maxLength": 64},
-                            "task": {"type": "string", "minLength": 1, "maxLength": 800},
-                        },
-                        "required": ["id", "task"],
-                        "additionalProperties": False,
-                    },
-                },
-                "resume_from": {
-                    "type": "string",
-                    "maxLength": 80,
-                    "description": (
-                        "One-use reference from a sub-agent handoff. Pass this with a task placeholder; "
-                        "the original permissions and pending work items are restored by the runtime."
-                    ),
-                },
-            })
         if tool.name == "bash":
             properties = entry["schema"]["input_schema"]["properties"]
             del properties["timeout"], properties["lifetime"]
-            properties["temporary_files"] = {
-                "type": "array", "items": {"type": "string"}, "maxItems": 64,
-                "description": "New disposable output files this foreground command will create, relative to the workspace (not inline cd). Parents must exist. Runtime reserves absent paths; existing files cannot be adopted. Write reserved files in place. Later exact rm is approval-free only while unchanged and unpublished.",
-            }
             properties["command"]["description"] = (
                 "Command in the active shell's syntax. "
                 "Quote file paths with spaces using double quotes."
@@ -759,10 +702,7 @@ def _assert_schema_contract(tools, profile):
             assert target[field] == change["before"], (tool.name, change["path"])
             target[field] = change["after"]
         if tool.name == "sub_agent":
-            scope = entry["schema"]["input_schema"]["properties"]["write_scope"]
-            scope["description"] = scope["description"].replace(
-                "edit_file, and append_file", "edit_file, apply_patch, and append_file",
-            )
+            entry["schema"] = _BACKGROUND_OUTPUT_SCHEMA_CHANGES["sub_agent"]
         assert list(tool.aliases) == entry["aliases"], tool.name
         assert _normalized_schema(tool.to_schema(), profile) == entry["schema"], tool.name
         schema = entry["schema"]
@@ -897,7 +837,7 @@ async def test_setup_preserves_shared_resources_and_session_owners(isolated_setu
     assert tools["get_skill"].skill_loader is assembly.loader
     assert tools["list_skills"].skill_loader is assembly.loader
     assert set(assembly.loader.loaded_skills) == {"fixture-skill"}
-    assert tools["sub_agent"]._resolve_skill_loader() is assembly.loader
+    assert tools["sub_agent"]._resolve_child_tools()["get_skill"] is tools["get_skill"]
     assert tools["sandbox_status"]._bound_sandbox_tool is tools["execute_code"]
     assert tools["execute_code"].process_owner_id == "session-a"
     for name in ("job_output", "job_list", "job_kill"):
@@ -931,11 +871,12 @@ async def test_setup_agent_discovery_keeps_live_child_tools_and_session_activati
     assert "fixture_lookup" not in agent.tools
     assert "fixture_lookup" not in child._resolve_child_tools()
     assert "tool_search" not in child._resolve_child_tools()
-    assert child._resolve_child_tools()["goal_read"] is agent.tools["goal_read"]
+    assert "goal_read" not in child._resolve_child_tools()
 
     result = await agent.tools["tool_search"].execute(query="fixture_lookup", top_k=1)
     assert result.success
-    assert child._resolve_child_tools()["fixture_lookup"] is isolated_setup.remote
+    assert child._parent_tools()["fixture_lookup"] is isolated_setup.remote
+    assert "fixture_lookup" not in child._resolve_child_tools()
     assert "fixture_lookup" not in other._inherited_tools()
     assert "sub_agent" not in child._resolve_child_tools()
     assert "tool_search" not in child._resolve_child_tools()

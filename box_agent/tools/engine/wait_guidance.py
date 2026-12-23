@@ -36,7 +36,7 @@ def _observation(name: str, args: Mapping[str, Any], result: ToolResult) -> int 
         status = job_info.get("status") if isinstance(job_info, dict) else None
         if status != "running" or not text.startswith("(no new output)"):
             return None  # Even an identical new line is evidence of activity.
-        return hash((name, args.get("job_id"), args.get("filter_str")))
+        return hash((name, args.get("job_id")))
     if name == "bash" and not args.get("run_in_background"):
         command = str(args.get("command", "")).strip()
         wait = _SHELL_WAIT.match(command)

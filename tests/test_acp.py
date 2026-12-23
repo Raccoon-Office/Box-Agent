@@ -1224,7 +1224,7 @@ class UnsupportedModelLLM:
 
 
 @pytest.mark.asyncio
-async def test_acp_exposes_loading_then_ready_capability_state(tmp_path):
+async def test_acp_mcp_readiness_requires_registration(tmp_path):
     gate = asyncio.Event()
 
     async def load_mcp_tools():
@@ -1246,13 +1246,13 @@ async def test_acp_exposes_loading_then_ready_capability_state(tmp_path):
         mcp_task=mcp_task,
     )
 
-    assert agent._sub_agent_capability_state() == "loading"
+    assert not agent._mcp_loaded
     gate.set()
     await mcp_task
     # A completed task is not usable until its tools have been registered.
-    assert agent._sub_agent_capability_state() == "loading"
+    assert not agent._mcp_loaded
     await agent._ensure_mcp_loaded()
-    assert agent._sub_agent_capability_state() == "ready"
+    assert agent._mcp_loaded
 
 
 def test_acp_stdio_reader_allows_large_resume_frames():
@@ -4451,7 +4451,7 @@ class SubAgentLLM:
             yield StreamEvent(
                 type="finish", finish_reason="tool_use",
                 tool_calls=[invoke_discovered_tool(
-                    messages, "sub_agent", "sub1", task="Inspect one file", title="file probe",
+                    messages, "sub_agent", "sub1", task="Inspect one file",
                 )],
             )
         elif self.calls == 3:
@@ -9961,8 +9961,8 @@ async def test_acp_sub_agent_progress_has_stable_grouping_fields(tmp_path):
     assert {item["parentToolCallId"] for item in progress} == {"sub1"}
     assert all(item["subAgentId"].startswith("subagent-") for item in progress)
     assert {item["subAgentId"] for item in progress}
-    # Short distinct label is forwarded for host-side rendering.
-    assert all(item["title"] == "file probe" for item in progress)
+    # The task supplies the host-side label.
+    assert all(item["title"] == "Inspect one file" for item in progress)
     assert any(item["event"] == "tool_start" and item["toolName"] == "read_file" and item.get("toolCallId") for item in progress), str(llm.tool_sets) + json.dumps(progress, ensure_ascii=False)
     assert any(item["event"] == "llm_output" and item["content"] == "child summary" for item in progress)
 

@@ -298,7 +298,6 @@ max_parallel_tools: 8
 parallel_tool_timeout_seconds: 1800
 provider_stale_seconds: 300
 sub_agent_token_limit: null
-sub_agent_batch_synthesis_timeout_seconds: 600
 ```
 
 CLI and desktop main turns have no total step or direct tool-call limit.
@@ -318,13 +317,11 @@ calls with no arguments can run repeatedly.
 `parallel_tool_timeout_seconds` caps one such parallel batch,
 `provider_stale_seconds` bounds how long a provider stream may remain silent,
 `sub_agent_token_limit` defaults to `null`, deriving each child's safe input
-budget from its actual model; a positive value sets an additional explicit cap.
-The batch synthesis setting caps only the tool-free request inferred from `files`.
-Setting the last value to `0` disables that extra cap, not the provider timeout.
-The inferred batch path also enforces file/count/content limits; see
-[Sub-agent Delegation](SUB_AGENT_DELEGATION.md).
+budget from its actual model. A positive value sets an additional cap.
+Children inherit parent limits and share a delegated execution budget of
+512 calls per turn by default. See [Sub-agent Delegation](SUB_AGENT_DELEGATION.md).
 
-Sub-agents and SDK runs with an explicit step limit can make one final summary
+Runs with an explicit SDK step limit can make one final summary
 request after exhausting their steps. Additional tool calls receive budget
 errors. The summary is streamed and saved. An empty summary falls back to the
 step-limit notice. In either case, the stop reason remains `max_steps`

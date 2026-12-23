@@ -753,8 +753,6 @@ def _workspace_tool_registrations(
     skill_scratch_dir: SessionSkillScratch | None = None,
     builtin_skills_dir: Path | None = None,
     skill_loader=None,
-    capability_state_provider=None,
-    skill_access_filter=None,
     env_context=None,
     bypass_dangerous_command_approval: bool = False,
     auto_resolve_decisions: bool = False,
@@ -1017,16 +1015,9 @@ def _workspace_tool_registrations(
                 workspace_dir=str(workspace_dir),
                 tool_limits=getattr(config, "tool_limits", ToolLimitsConfig()),
                 token_limit=config.agent.sub_agent_token_limit,
-                batch_synthesis_timeout_seconds=config.agent.sub_agent_batch_synthesis_timeout_seconds,
                 artifact_detection_enabled=True,
                 provider_stale_seconds=config.agent.provider_stale_seconds,
             )
-            if skill_loader is not None:
-                sub_agent_tool.set_skill_provider(lambda: skill_loader)
-            if skill_access_filter is not None:
-                sub_agent_tool.set_skill_access_filter(skill_access_filter)
-            if capability_state_provider is not None:
-                sub_agent_tool.set_capability_state_provider(capability_state_provider)
             return sub_agent_tool
 
         yield "sub_agent", create_sub_agent
@@ -1037,8 +1028,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                         allow_full_access: bool = True, non_interactive: bool = False, output=None,
                         llm=None, permission_engine: PermissionEngine | None = None,
                         skill_runtime_context: SkillRuntimeContext | None = None,
-                        skill_loader=None, capability_state_provider=None,
-                        skill_access_filter=None,
+                        skill_loader=None,
                         env_context=None,
                         process_owner_id: str | None = None,
                         bypass_dangerous_command_approval: bool = False,
@@ -1062,9 +1052,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         llm: LLM client instance (needed for sub_agent tool)
         permission_engine: If provided, tools use capability-based permission checks
         skill_runtime_context: Runtime env to expose to subprocess-backed tools
-        skill_loader: Current live SkillLoader for explicit child Skill selection
-        capability_state_provider: Read-only callable returning MCP loading/ready state
-        skill_access_filter: Conversation-specific gate for child Skill selection
+        skill_loader: Current loader for trusted Skill resources.
         session_dir: Directory owned by the open SessionLog, if the session is resumable.
         session_id: Logical ID used by the session's persisted tool output.
         process_owner_id: Optional ACP session identifier used to scope and
@@ -1103,8 +1091,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         non_interactive=non_interactive, output=output or print,
         permission_engine=permission_engine, runtime_context=runtime_context,
         skill_scratch_dir=skill_scratch_dir, builtin_skills_dir=managed_builtin_skills_dir(config),
-        skill_loader=skill_loader, capability_state_provider=capability_state_provider,
-        skill_access_filter=skill_access_filter, env_context=env_context,
+        skill_loader=skill_loader, env_context=env_context,
         bypass_dangerous_command_approval=bypass_dangerous_command_approval,
         auto_resolve_decisions=auto_resolve_decisions, skill_entry=skill_entry, tools=tools,
     ):

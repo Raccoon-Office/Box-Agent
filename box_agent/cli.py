@@ -410,9 +410,6 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             "max_parallel_tools": config.agent.max_parallel_tools,
             "parallel_tool_timeout_seconds": config.agent.parallel_tool_timeout_seconds,
             "provider_stale_seconds": config.agent.provider_stale_seconds,
-            "sub_agent_batch_synthesis_timeout_seconds": (
-                config.agent.sub_agent_batch_synthesis_timeout_seconds
-            ),
             "goal_autopilot_enabled": config.agent.goal_autopilot_enabled,
             "goal_autopilot_max_turns": config.agent.goal_autopilot_max_turns,
             "goal_autopilot_no_progress_turns": config.agent.goal_autopilot_no_progress_turns,
@@ -475,7 +472,6 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     print(f"  max_parallel_tools: {agent['max_parallel_tools']}")
     print(f"  parallel_timeout  : {agent['parallel_tool_timeout_seconds']}s")
     print(f"  provider_stale    : {agent['provider_stale_seconds']}s")
-    print(f"  batch_synth_timeout: {agent['sub_agent_batch_synthesis_timeout_seconds']}s")
     print(f"  goal_autopilot    : {agent['goal_autopilot_enabled']} ({agent['goal_autopilot_max_turns']} turns, no-progress {agent['goal_autopilot_no_progress_turns']})")
     print(f"  context_resources : {agent['context_resource_dedup_enabled']}")
     print(f"  enable_memory     : {agent['enable_memory']}")
@@ -492,10 +488,6 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
         f"{tool_limits['web_search']['deep_research_total_calls']} "
         f"(batch {tool_limits['web_search']['batch_size']}, "
         f"concurrency {tool_limits['web_search']['concurrency']})"
-    )
-    print(
-        "  sub-agent         : "
-        f"{tool_limits['sub_agent']['general_max_tool_calls']} calls"
     )
 
     tools = summary["tools"]

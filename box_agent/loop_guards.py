@@ -154,15 +154,6 @@ def total_tool_call_budget_message(limit: int) -> str:
     )
 
 
-def delegated_tool_call_budget_message(limit: int) -> str:
-    """Synthetic error after delegated child work reaches its separate cap."""
-    return (
-        f"Delegated tool call budget reached ({limit} child calls this task). "
-        "Do not start another sub_agent. Continue with the parent tools to merge, "
-        "verify, finalize, and deliver the artifacts already produced."
-    )
-
-
 def delegated_tool_call_budget_wrapup_text(limit: int) -> str:
     """One-shot guidance when the delegated-work budget is exhausted."""
     return (

@@ -42,7 +42,7 @@ async def test_removed_legacy_skill_is_absent_before_budget_and_child_request(tm
     else:
         assert agent.deactivate_skill_instructions('demo')
     if child_case:
-        result = await child.execute(task='Work without assigned skills', required_tools=[])
+        result = await child.execute(task='Work without assigned skills')
         assert result.success
     else:
         agent.add_user_message('Continue without removed Skill')
@@ -65,7 +65,7 @@ async def test_constructor_legacy_cleanup_preserves_host_rules_and_raw_history(t
     agent.restore_active_skill_instructions([('demo', body, sha256(body.encode()).hexdigest(), 1)])
     agent.clear_active_skill_instructions()
     if child_case:
-        result = await child.execute(task='Continue with no assigned Skill', required_tools=[])
+        result = await child.execute(task='Continue with no assigned Skill')
         assert result.success
     else:
         agent.add_user_message('Continue without the removed Skill')
@@ -359,13 +359,15 @@ def test_partial_restore_preserves_facts_without_asserting_unverified_legacy_bod
 
 
 @pytest.mark.asyncio
-async def test_delegation_honors_parent_skill_reader_access_filter(tmp_path):
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_delegation_honors_parent_skill_reader_access_filter(tmp_path, allowed):
     loader = loader_at(tmp_path / "skills")
-    provider = CapturingProvider()
-    reader = GetSkillTool(loader, skill_access_filter=lambda skill: False)
+    provider = CapturingProvider(request_skill="demo", skill_read_limit=100)
+    reader = GetSkillTool(loader, skill_access_filter=lambda skill: allowed)
     child = SubAgentTool(llm=provider, parent_tools={"get_skill": reader}, workspace_dir=str(tmp_path))
-    child.set_skill_provider(lambda: loader)
-    result = await child.execute(task="Use the method", skills=["demo"], required_tools=[])
-    assert not result.success
-    assert "not enabled for this conversation" in result.error
-    assert provider.requests == []
+    result = await child.invoke({"task": "Consult the demo Skill."})
+    assert result.success and result.content == "done"
+    initial, followup = provider.requests
+    assert "METHOD_BODY" not in str(initial)
+    assert ("METHOD_BODY" in str(followup)) is allowed
+    assert ("not enabled for this conversation" in str(followup)) is not allowed

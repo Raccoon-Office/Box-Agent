@@ -65,20 +65,17 @@ with `next_offset` and `expected_sha256=source_sha256` to detect a changed sourc
 To inspect an attachment, call the separate `extract_email_attachment` tool
 with its `attachment_index` and a new `output_path` inside the workspace, then
 use the appropriate document or image tool. Reading creates no files;
-extraction checks write permissions and never overwrites a file. Read-only
-sub-agents can read emails; delegated extraction requires an explicit write scope.
+extraction checks write permissions and never overwrites a file. Delegated
+extraction uses the parent session's write permissions.
 Messages are limited to 50 MiB, 256 MIME parts, 30 nesting levels and 100
 attachments. Encrypted messages are not decrypted.
 
 ### Sub-Agent Parallelism
 
-Delegate isolated work through a flat task contract with optional tools, Skills,
-files, write scope, and hard step/tool-call budgets. Omitted tools resolve only
-to trusted local readers; explicit capabilities still pass a fail-closed runtime
-policy. Passing known local text paths in `files` selects the bounded,
-completeness-checked batch fast path automatically when `read_file` is the only
-resolved tool; requesting additional tools keeps the general child loop. The parent remains
-responsible for conflict handling, the final deliverable, and verification.
+Call `sub_agent` with a self-contained `task` and optional `run_in_background`.
+Include input paths and assign distinct output files to concurrent children.
+Each child inherits session permissions and execution limits. The parent
+resolves conflicts and verifies the final deliverable.
 
 ```
 You: "Analyze data1.csv, data2.csv, and data3.csv separately, then give me a combined summary"
@@ -96,9 +93,8 @@ You: "Analyze data1.csv, data2.csv, and data3.csv separately, then give me a com
                     └─────────────────────────┘
 ```
 
-Child policy is derived by the runtime: process tools, external side effects,
-and unknown MCP tools fail closed; path writes require an exact scope. See the
-[sub-agent delegation contract](docs/SUB_AGENT_DELEGATION.md) for schemas,
+Children share a per-turn budget of 512 delegated tool executions by default.
+See the [sub-agent delegation contract](docs/SUB_AGENT_DELEGATION.md) for schemas,
 limits, compatibility behavior, and host diagnostics.
 
 ### Sandboxed Code Execution
@@ -308,14 +304,13 @@ max_parallel_tools: 8
 # parallel_tool_timeout_seconds: 1800 # Override the per-step parallel tool batch timeout
 provider_stale_seconds: 300
 sub_agent_token_limit: 50000
-sub_agent_batch_synthesis_timeout_seconds: 600 # 0 disables the extra batch synthesis cap
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
 goal_autopilot_no_progress_turns: 2
 ```
 
 Main turns have no total step or tool-call limit. Per-tool limits, individual
-request timeouts and sub-agent budgets still apply.
+request timeouts and the shared delegated budget still apply.
 
 Tool limits are omitted by default so runtime upgrades can supply updated
 defaults from `box_agent/config.py`. Add only deliberate overrides under

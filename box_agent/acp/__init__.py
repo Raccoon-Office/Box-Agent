@@ -2013,12 +2013,6 @@ class BoxACPAgent:
 
         self._mcp_status_notice = asyncio.create_task(publish(), name="mcp-status-notice")
 
-    def _sub_agent_capability_state(self) -> str:
-        """Expose MCP readiness without leaking configuration or permissions."""
-        if self._mcp_loaded or self._mcp_task is None:
-            return "ready"
-        return "loading"
-
     async def _finalize_mcp_load(self) -> None:
         """Background drain of the MCP task after the prompt has already started."""
         if self._mcp_loaded or self._mcp_task is None:
@@ -3367,7 +3361,6 @@ class BoxACPAgent:
                     skill_loader=session_skill_loader, mcp_task=self._mcp_task,
                     skill_task=self._skill_task, session_log=session_log,
                     workspace_tools_factory=partial(add_workspace_tools, job_registry=session_jobs),
-                    capability_state_provider=self._sub_agent_capability_state,
                     skill_access_filter=skill_access_filter,
                     skill_catalog_filter=lambda skill: _connector_skill_is_available(
                         skill, selected_connector_ids, connector_discovery
@@ -7785,9 +7778,7 @@ class BoxACPAgent:
                             if not user_visible:
                                 continue
                             if name == "sub_agent" and isinstance(args, dict):
-                                # Surface the short distinct label as the title so the
-                                # host doesn't fall back to the long, near-identical task.
-                                sub_title = " ".join(str(args.get("title") or "").split())
+                                sub_title = " ".join(str(args.get("task") or "").split())[:50]
                                 label = f"🔧 sub_agent: {sub_title}" if sub_title else "🔧 sub_agent()"
                             else:
                                 args_preview = (

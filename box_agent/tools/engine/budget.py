@@ -6,7 +6,6 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
-import logging
 from pathlib import Path
 import re
 import time
@@ -14,7 +13,6 @@ from typing import Any
 
 from ...loop_guards import (
     SEARCH_FILES_TOOL_NAME,
-    delegated_tool_call_budget_message,
     search_files_empty_result_message,
     tool_call_budget_message,
     total_tool_call_budget_message,
@@ -96,18 +94,14 @@ def _reported_failure(content: str) -> bool:
 
 @dataclass
 class ToolBudgetState:
-    """Track direct and delegated tool budgets for one agent-loop run."""
+    """Track direct calls and per-tool limits for one agent-loop run."""
 
     tool_call_limits: Mapping[str, int]
     max_tool_calls: int | None
-    max_delegated_tool_calls: int | None
     search_files_empty_result_limit: int
-    logger: logging.Logger | None = None
     has_publish_artifact: bool = True
     tool_call_counts: dict[str, int] = field(default_factory=dict)
     tool_call_total: int = 0
-    delegated_tool_call_total: int = 0
-    delegated_reports: set[str] = field(default_factory=set)
     delegated_budget_guidance_injected: bool = False
     tool_budget_wrapup_injected: set[str] = field(default_factory=set)
     search_files_consecutive_empty_results: int = 0
@@ -410,14 +404,6 @@ class ToolBudgetState:
                 self.search_files_empty_result_limit
             )
         if (
-            tool_name == "sub_agent"
-            and self.max_delegated_tool_calls is not None
-            and self.delegated_tool_call_total >= self.max_delegated_tool_calls
-        ):
-            return False, delegated_tool_call_budget_message(
-                self.max_delegated_tool_calls
-            )
-        if (
             self.max_tool_calls is not None
             and self.tool_call_total >= self.max_tool_calls
         ):
@@ -431,41 +417,6 @@ class ToolBudgetState:
             )
         self.tool_call_total += 1
         return True, None
-
-    def record_delegated_tool_budget(
-        self,
-        tool_name: str,
-        raw_output: Any,
-        call_id: str | None = None,
-    ) -> None:
-        """Record valid positive child tool counts reported by a sub-agent."""
-        if (
-            tool_name != "sub_agent"
-            or not isinstance(raw_output, dict)
-            or raw_output.get("type") != "sub_agent_delegation"
-        ):
-            return
-        nested_tool_calls = raw_output.get("tool_calls")
-        if (
-            isinstance(nested_tool_calls, bool)
-            or not isinstance(nested_tool_calls, int)
-            or nested_tool_calls <= 0
-        ):
-            return
-        if call_id is not None:
-            if call_id in self.delegated_reports:
-                return
-            self.delegated_reports.add(call_id)
-        self.delegated_tool_call_total += nested_tool_calls
-        if self.logger is not None:
-            self.logger.info(
-                "tool_budget/delegated_tool_calls count=%d total=%d limit=%s "
-                "parent_total=%d",
-                nested_tool_calls,
-                self.delegated_tool_call_total,
-                self.max_delegated_tool_calls,
-                self.tool_call_total,
-            )
 
     def _mark_deliverables_verified(
         self,

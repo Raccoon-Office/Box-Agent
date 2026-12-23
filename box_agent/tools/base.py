@@ -21,9 +21,12 @@ from .schema_validation import (
 )
 
 if TYPE_CHECKING:
+    from ..kernel.hook_types import HookContext
+    from ..kernel.ports import HookDispatchPort
     from ..run_control import RunControl
     from .completion_checks import CompletionCheck, CompletionContext
     from .engine.budget import ToolBudgetState
+    from .engine.call_contracts import ToolExecutionOptions
     from .execution_result_tool import ExecutionReview
 
 
@@ -205,6 +208,10 @@ class ToolInvocationContext:
     parent_tool_call_id: str = ""
     skill_reader: Callable[..., ToolResult] | None = None
     child_budgets: tuple[DelegatedBudget, ...] = ()
+    parent_options: ToolExecutionOptions | None = None
+    permission_negotiator: Any = None
+    hook_dispatch: HookDispatchPort | None = None
+    hook_context: HookContext | None = None
     budget_charge: BudgetCharge = field(default_factory=BudgetCharge)
     deletion_denials: Any = None
     completion_gate: Any = None

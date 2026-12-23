@@ -4,7 +4,7 @@
       "aliases": [],
       "schema": {
         "name": "job_list",
-        "description": "List background jobs in the current session with their IDs, kinds, statuses, lifetimes, and labels.",
+        "description": "List background jobs in the current session with their IDs, kinds, statuses, and labels.",
         "input_schema": {
           "type": "object",
           "properties": {},
@@ -16,7 +16,7 @@
       "aliases": [],
       "schema": {
         "name": "job_output",
-        "description": "Read a background job: incremental output since the last read, or the final result of a finished job. Completions are delivered automatically when turn-scoped jobs finish; do not busy-poll or sleep on them. Finish independent work first, and only set wait=true when genuinely blocked on a running job or checking a long-running runtime service.",
+        "description": "Read new output or the final result of a background job. Completions are delivered automatically. Read progress without waiting. Set wait=true only when blocked on completion.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -27,7 +27,7 @@
             "wait": {
               "type": "boolean",
               "default": false,
-              "description": "Optional: block until new output or completion (or timeout_ms). A timeout leaves the job running and is not an error; user input releases the wait early."
+              "description": "Wait for completion or timeout_ms. User input releases the wait early. A timeout returns available output and leaves the job running."
             },
             "timeout_ms": {
               "type": "integer",
@@ -35,19 +35,6 @@
               "maximum": 300000,
               "default": 30000,
               "description": "Optional wait timeout in milliseconds when wait=true (default 30000, range 1-300000)."
-            },
-            "wait_for": {
-              "type": "string",
-              "enum": [
-                "output",
-                "completion"
-              ],
-              "default": "output",
-              "description": "When wait=true, return on new matching output (default) or only on completion."
-            },
-            "filter_str": {
-              "type": "string",
-              "description": "Optional regex pattern to filter output lines. Non-matching lines are consumed."
             }
           },
           "required": [
@@ -90,19 +77,35 @@
         "default": false
       }
     },
-    "sub_agent": {
-      "run_in_background": {
-        "type": "boolean",
-        "default": false,
-        "description": "Optional: set true to run this sub-agent asynchronously as a turn-scoped background job and return a job_id immediately. Completion is delivered automatically before the turn ends."
-      }
-    },
     "execute_code": {
       "run_in_background": {
         "type": "boolean",
         "default": false,
         "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Use a distinct session_id if running another cell concurrently."
       }
+    }
+  },
+  "sub_agent": {
+    "name": "sub_agent",
+    "description": "Delegate one self-contained task to a child with independent context and the session's permissions. Include necessary context, input paths and expected outputs. Assign distinct outputs to parallel workers. Review their results before answering.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Task and context for the child."
+        },
+        "run_in_background": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return a job ID immediately. Completion is delivered automatically."
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "additionalProperties": false
     }
   }
 }

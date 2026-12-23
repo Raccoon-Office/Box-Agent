@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import codecs
 import os
-import re
 import tempfile
 from pathlib import Path
 from typing import BinaryIO
@@ -227,36 +226,26 @@ class JobOutputBuffer:
         self._stream, self.size, self._readable = tail._stream, tail.size, 0
         return snapshot
 
-    def take_lines(self, filter_pattern: str | None = None) -> list[str]:
+    def take_lines(self) -> list[str]:
         snapshot = self.detach_readable()
-        return snapshot.consume(filter_pattern) if snapshot else []
+        return snapshot.consume() if snapshot else []
 
-    def consume(self, filter_pattern: str | None, directory: Path | None = None) -> list[str]:
-        """Read a detached stream. Regex matching requires at most one whole line at a time."""
+    def consume(self, directory: Path | None = None) -> list[str]:
+        """Consume a detached buffer, streaming large results to the session store."""
         assert self._stream is not None
         try:
-            pattern = re.compile(filter_pattern) if filter_pattern else None
-        except re.error:
-            pattern = None
-        try:
             self._stream.seek(0)
-            raw_lines = iter(self._stream.readline, b"")
             if directory is None:
-                lines = (line.decode("utf-8", errors="replace").removesuffix("\n") for line in raw_lines)
-                return [line for line in lines if pattern is None or pattern.search(line)]
+                return [
+                    line.decode("utf-8", errors="replace").removesuffix("\n")
+                    for line in iter(self._stream.readline, b"")
+                ]
             capture = OutputCapture(directory, "job")
-            if pattern is None:
-                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                while chunk := self._stream.read(READ_CHUNK_BYTES):
-                    capture.append(decoder.decode(chunk))
-                capture.append(decoder.decode(b"", final=True))
-            else:
-                for raw in raw_lines:
-                    line = raw.decode("utf-8", errors="replace")
-                    if pattern.search(line.removesuffix("\n")):
-                        capture.append(line)
-            text = capture.finish()
-            return [text.removesuffix("\n")] if text else []
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while chunk := self._stream.read(READ_CHUNK_BYTES):
+                capture.append(decoder.decode(chunk))
+            capture.append(decoder.decode(b"", final=True))
+            return [capture.finish().removesuffix("\n")]
         finally:
             self.close()
 

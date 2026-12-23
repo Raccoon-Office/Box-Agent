@@ -337,7 +337,6 @@ async def prepare_tools(resources: SessionResources) -> None:
         non_interactive=options.non_interactive, output=host.output,
         llm=resources.llm_client, permission_engine=permission_engine,
         skill_runtime_context=runtime_context, skill_loader=resources.skill_loader,
-        skill_access_filter=host.skill_access_filter,
         env_context=resources.state.get("env_context"),
         **(dict(session_dir=log_path.parent)
            if isinstance(log_path, Path) and _accepts_keyword(workspace_tools_factory, "session_dir") else {}),
@@ -350,10 +349,6 @@ async def prepare_tools(resources: SessionResources) -> None:
            and _accepts_keyword(workspace_tools_factory, "auto_resolve_decisions") else {}),
         **(dict(skill_entry=options.profile)
            if _accepts_keyword(workspace_tools_factory, "skill_entry") else {}),
-        capability_state_provider=host.capability_state_provider or (lambda: (
-            "loading" if resources.mcp_task is not None and not resources.mcp_task.done()
-            else "ready"
-        )),
         # full_access means the same thing for every entry point (ACP _meta,
         # CLI --permission-mode): skip the dangerous-command approval prompt.
         **(dict(bypass_dangerous_command_approval=True)

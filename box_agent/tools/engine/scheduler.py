@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ...run_control import RunControl
 
+from ..billing import confirmation
 from ..base import (
     CancelScope,
     EventEmittingTool,
@@ -399,8 +400,28 @@ class ToolEngine:
         if timeout_seconds is not None and timeout_seconds > 0:
             timeout_deadline = state.last_activity_at + timeout_seconds
 
-            def seconds_remaining(deadline: float = timeout_deadline) -> float:
-                return deadline - perf_counter()
+            # A child can request consent after it starts. Pause the batch clock
+            # only during host interaction, including overlapping sibling waits.
+            confirm = confirmation.get()
+            pending_approvals = 0
+            paused_at = 0.0
+
+            async def confirm_in_batch(capability: str) -> bool:
+                nonlocal timeout_deadline, pending_approvals, paused_at
+                if state.timed_out or self._is_cancelled():
+                    return False  # A promoted child cannot open an interactive request.
+                if not pending_approvals:
+                    paused_at = perf_counter()
+                pending_approvals += 1
+                try:
+                    return await confirm(capability)
+                finally:
+                    pending_approvals -= 1
+                    if not pending_approvals:
+                        timeout_deadline += perf_counter() - paused_at
+
+            def seconds_remaining() -> float:
+                return timeout_deadline - (paused_at if pending_approvals else perf_counter())
 
             for index, request in enumerate(requests):
                 if request.immediate_result is not None or not getattr(
@@ -429,6 +450,9 @@ class ToolEngine:
             try:
                 async with parallel_semaphore:
                     window = windows.get(index)
+                    if window is not None and confirm is not None:
+                        # run_one has its own task context, also retained on promotion.
+                        confirmation.set(confirm_in_batch)
                     if window is not None and window.wrapping_up():
                         return ToolInvocationCompleted(
                             call_id=request.call_id,
@@ -468,7 +492,7 @@ class ToolEngine:
                     not state.cancellation_observed and not self._is_cancelled()
                     and timeout_deadline is not None
                     and not all_done
-                    and perf_counter() >= timeout_deadline
+                    and not pending_approvals and seconds_remaining() <= 0
                 ):
                     state.timed_out = True
                     _log.warning(

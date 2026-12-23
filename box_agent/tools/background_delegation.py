@@ -4,12 +4,15 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from anyio import fail_after
 
-from .base import ParallelToolWindow, ToolResult, bind_parallel_tool_window
+from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult, bind_parallel_tool_window
+from .file_change_receipts import FileChangeReceiptMixin, FileWriteInvocationContext
+from .sub_agent_capabilities import DEFAULT_READ_TOOL_NAMES, PATH_SCOPED_WRITE_TOOLS, can_delegate_tool
 from .jobs import BackgroundJob, BackgroundJobLimitError, BackgroundJobRegistry
 
 BACKGROUND = "com.raccoon/backgroundDelegation"
@@ -27,8 +30,8 @@ JOB_FIELDS = {
 
 def wait_instruction(target: str) -> str:
     return (
-        f"Use sub_agent with only task='wait', wait_for='{target}'. "
-        "If not directly exposed, use call_tool with the current sub_agent tool_ref and arguments_json."
+        f"Use plugin_delegate with only task='wait', wait_for='{target}'. "
+        "If not directly exposed, use call_tool with the current plugin_delegate tool_ref and arguments_json."
     )
 
 
@@ -134,7 +137,7 @@ class TurnJobs:
             row["read_result"] = key
             row["offset"] = 1200
         if result.raw_output:
-            for field in ("stop_reason", "usage", "child_session_id", "resume_from"):
+            for field in ("stop_reason", "usage", "child_session_id"):
                 if field in result.raw_output:
                     row[field] = result.raw_output[field]
         return row
@@ -210,3 +213,158 @@ def current_jobs() -> TurnJobs | None:
 
     context = current_model_tool_context()
     return context.activity.jobs if context and context.activity else None
+
+
+class PluginDelegateTool(EventEmittingTool):
+    """Turn-local panel protocol. Ordinary sub_agent calls never acquire a channel."""
+
+    name = "plugin_delegate"
+    description = "Delegate to an assigned local plugin progress channel or collect its jobs."
+    supports_delegated_budget = True
+    parallel_safe = True
+
+    def __init__(self, parent):
+        super().__init__()
+        self.parent = parent
+
+    @property
+    def parameters(self):
+        jobs = current_jobs()
+        return {
+            "type": "object", "required": ["task"], "additionalProperties": False,
+            "properties": {
+                "task": {"type": "string", "minLength": 1},
+                "required_tools": {
+                    "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+                    "description": "Include exactly one assigned report_progress channel and any required file tools.",
+                },
+                "write_scope": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+                **(JOB_FIELDS if jobs else {}),
+                **({"progress_channel": {"type": "string", "description": "Foreground lifecycle only."}}
+                   if jobs and jobs.auto else {}),
+            },
+        }
+
+    @staticmethod
+    def manages_existing_job(arguments):
+        return current_jobs() is not None and set(arguments) - {"task"} in (
+            {"wait_for"}, {"cancel_job"}, {"read_result"}, {"read_result", "offset"},
+        )
+
+    async def _invoke_validated(self, arguments, *, context):
+        return await self.execute(**arguments, _context=context)
+
+    async def execute(self, task, *, _context=None, **args):
+        from .plugin_progress import resolve_reporter
+
+        jobs = current_jobs()
+        if jobs and self.manages_existing_job(args):
+            if "wait_for" in args:
+                return await jobs.wait(args["wait_for"])
+            if "cancel_job" in args:
+                return await jobs.cancel(args["cancel_job"])
+            return jobs.read(args["read_result"], args.get("offset", 0))
+        if set(args) & {"wait_for", "cancel_job", "read_result", "offset"}:
+            return unavailable("Choose one collection operation.")
+        tools = self.parent._parent_tools()
+        requested = set(args.get("required_tools", ()))
+        tracking = args.get("progress_channel")
+        channels = {name for name in requested if name.startswith("report_progress_")}
+        if tracking:
+            if channels or not jobs or tracking not in jobs.auto or args.get("background"):
+                return unavailable("Choose a current foreground tracking channel.")
+            channel = tracking
+        elif len(channels) == 1:
+            channel = channels.pop()
+            requested.remove(channel)
+        else:
+            return unavailable("Choose exactly one current progress channel.")
+        reporter = resolve_reporter(channel, tools)
+        if not reporter or (jobs and jobs.owns(channel)):
+            return unavailable("Choose an unused, current progress channel.")
+        scopes = args.get("write_scope")
+        safe = DEFAULT_READ_TOOL_NAMES | PATH_SCOPED_WRITE_TOOLS if scopes else DEFAULT_READ_TOOL_NAMES
+        if not requested <= safe or any(n not in tools or not can_delegate_tool(n, tools[n]) for n in requested):
+            return unavailable("Only available read tools and scoped writes are allowed.")
+        child_tools = {n: tools[n] for n in requested}
+        roots = []
+        for name in requested & PATH_SCOPED_WRITE_TOOLS:
+            from .file.apply_patch_tool import ApplyPatchTool
+            from .file.email_tool import ExtractEmailAttachmentTool
+
+            if not isinstance(tools[name], (FileChangeReceiptMixin, ApplyPatchTool, ExtractEmailAttachmentTool)):
+                return unavailable("The requested writer cannot enforce the plugin write scope.")
+            writer = _WriteScopedTool(tools[name], self.parent._workspace_dir, scopes)
+            child_tools[name] = writer
+            roots.extend(writer._roots)
+        if jobs and jobs.conflicts(roots):
+            return unavailable("Write scope overlaps an active job. Wait before dispatch.")
+        if not tracking:
+            child_tools[channel] = reporter
+        if args.get("background", bool(jobs and channel in jobs.auto and not tracking)):
+            if not jobs or channel not in jobs.channels:
+                return unavailable("Choose a current background channel.")
+            seconds = args.get("seconds") or jobs.auto.get(channel, 240)
+            if _context and _context.parallel_window:
+                seconds = min(seconds, _context.parallel_window.seconds_remaining())
+                if seconds <= 0:
+                    return unavailable("No time remaining for a new job.")
+
+            async def run(window):
+                context = replace(_context or ToolInvocationContext(), event_queue=None, parallel_window=window)
+                return await self.parent._run_child(task, child_tools, context, reporter=reporter)
+
+            return jobs.start(task[:48], channel, tuple(roots), seconds, run)
+        return await self.parent._run_child(task, child_tools, _context, reporter=reporter)
+
+
+class _WriteScopedTool(Tool):
+    """Restrict path-based file writes before delegating to the live tool."""
+
+    def __init__(self, tool: Tool, workspace_dir: str | None, scopes: tuple[str, ...]):
+        self._tool = tool
+        self.uses_invocation_context = tool.name == "apply_patch"
+        root = getattr(tool, "relative_root_dir", None) or getattr(tool, "workspace_dir", None)
+        base = Path(root or workspace_dir or ".").expanduser().resolve()
+        self._roots = tuple((base / Path(scope).expanduser()).resolve() for scope in scopes)
+
+    @property
+    def name(self) -> str:
+        return self._tool.name
+
+    @property
+    def aliases(self) -> tuple[str, ...]:
+        return self._tool.aliases
+
+    @property
+    def description(self) -> str:
+        return self._tool.description
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return self._tool.parameters
+
+    async def execute(self, **kwargs: Any) -> ToolResult:
+        return await self._invoke_validated(kwargs, context=None)
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        # The writer validates the actual destination while holding its lock.
+        return await self._tool.invoke(arguments, context=FileWriteInvocationContext(
+            validate_write_target=self._write_scope_error,
+            interruption_receipt=context.interruption_receipt if context else None,
+        ))
+
+    def _write_scope_error(self, target: Path) -> ToolResult | None:
+        if not any(target == root or root in target.parents for root in self._roots):
+            return ToolResult(
+                success=False,
+                error=f"WRITE_SCOPE_VIOLATION: {target} is outside the delegated write scope.",
+                raw_output={
+                    "code": "WRITE_SCOPE_VIOLATION",
+                    "path": str(target),
+                    "allowed_roots": [str(root) for root in self._roots],
+                },
+            )
+        return None

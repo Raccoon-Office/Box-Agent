@@ -247,7 +247,7 @@ async def test_publish_transaction_commits_binary_and_seals_open_script_input(tm
 
 @pytest.mark.asyncio
 async def test_publish_transaction_checks_current_permission_and_delegated_scope(tmp_path):
-    from box_agent.tools.sub_agent_tool import _WriteScopedTool
+    from box_agent.tools.background_delegation import _WriteScopedTool
     allow = True
     class Permissions:
         def check(self, **kwargs):
@@ -644,7 +644,7 @@ async def test_direct_receipts_use_the_canonical_workspace_through_aliases(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['write', 'append', 'edit'])
 async def test_delegated_writes_through_workspace_aliases_keep_their_scope(tmp_path, kind):
-    from box_agent.tools.sub_agent_tool import _WriteScopedTool
+    from box_agent.tools.background_delegation import _WriteScopedTool
     real, alias = tmp_path / 'real', tmp_path / 'alias'
     (real / 'allowed').mkdir(parents=True)
     alias.symlink_to(real, target_is_directory=True)

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from box_agent.agent import Agent
-from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
+from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from box_agent.tools.file.read_tool import ReadTool
 from box_agent.tools.sub_agent_tool import SubAgentTool
 
@@ -14,15 +14,8 @@ class DelegatingLLM:
     model = "test-model"
     max_output_tokens = 128
 
-    def __init__(self, files=()):
-        self.files = list(files)
+    def __init__(self):
         self.child_thinking = []
-
-    async def generate(self, messages=None, **kwargs):
-        if kwargs.get("call_kind") != "subagent_step":
-            return LLMResponse(content='{"continue": false}', finish_reason="stop")
-        self.child_thinking.append(kwargs["thinking_enabled"])
-        return LLMResponse(content="child finished", finish_reason="stop")
 
     async def generate_stream(self, *, messages, **kwargs):
         if kwargs.get("call_kind") == "subagent_step":
@@ -32,8 +25,7 @@ class DelegatingLLM:
         elif messages[-1].role == "user":
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
                 ToolCall(id=f"child-{len(self.child_thinking)}", type="function", function=FunctionCall(
-                    name="sub_agent", arguments={"task": "Summarize the assigned material",
-                                                  **({"files": self.files} if self.files else {})},
+                    name="sub_agent", arguments={"task": "Summarize input.txt"},
                 )),
             ])
         else:
@@ -42,13 +34,12 @@ class DelegatingLLM:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch", [False, True], ids=["general_loop", "batch_files"])
 @pytest.mark.parametrize("initial", [True, False])
-async def test_direct_agent_passes_current_thinking_to_children_across_turns(tmp_path, monkeypatch, batch, initial):
+async def test_direct_agent_passes_current_thinking_to_children_across_turns(tmp_path, monkeypatch, initial):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
     source = tmp_path / "input.txt"
     source.write_text("Revenue is 42.")
-    llm = DelegatingLLM([str(source)] if batch else [])
+    llm = DelegatingLLM()
     read = ReadTool(workspace_dir=str(tmp_path))
     child = SubAgentTool(llm=llm, parent_tools={"read_file": read}, workspace_dir=str(tmp_path))
     agent = Agent(llm_client=llm, system_prompt="Be concise", tools=[read, child],
@@ -66,7 +57,7 @@ async def test_direct_agent_passes_current_thinking_to_children_across_turns(tmp
 async def test_standalone_subagent_accepts_explicit_thinking(tmp_path, enabled):
     llm = DelegatingLLM()
     child = SubAgentTool(llm=llm, parent_tools={}, thinking_enabled=enabled)
-    result = await child.execute(task="Summarize", required_tools=[])
+    result = await child.execute(task="Summarize")
     assert result.success
     assert llm.child_thinking == [enabled]
 
@@ -127,8 +118,7 @@ async def test_sub_agent_reads_back_persisted_results(tmp_path, monkeypatch):
     llm = ChildLLM()
     child = SubAgentTool(llm=llm, parent_tools={"read_file": read, "grep": LongSearch()},
                          workspace_dir=str(workspace))
-    result = await child.execute(task="Search and read the full result",
-                                 required_tools=["grep", "read_file"])
+    result = await child.execute(task="Search and read the full result")
     assert result.success, result.error
     mine, other = llm.reads
     assert "LAST-MATCH" in mine and "denied" not in mine.lower()

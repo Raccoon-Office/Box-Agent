@@ -512,6 +512,35 @@ async def test_nested_tool_calls_do_not_consume_parent_tool_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_child_loop_rejects_delegation_and_parent_state_without_changing_parent_tools(managed):
+    from box_agent.tools.plan_tool import PlanReadTool, PlanStore
+    from tests.test_managed_kernel_services import managed_services
+
+    child = SubAgentTool(llm=MockLLM([]), parent_tools={})
+    tools = {child.name: child, "plugin_delegate": child.plugin_delegate, "echo": EchoTool(),
+             "plan_read": PlanReadTool(PlanStore())}
+    calls = [
+        ToolCall(id=name, type="function", function=FunctionCall(name=name, arguments={"task": "nested"}))
+        for name in ("sub_agent", "delegate_task", "sessions_spawn", "plugin_delegate")
+    ]
+    calls.append(ToolCall(id="plan", type="function", function=FunctionCall(name="plan_read", arguments={})))
+    llm = MockLLM([
+        LLMResponse(content="", tool_calls=calls, finish_reason="tool"),
+        LLMResponse(content="", tool_calls=_echo_tool_calls(1), finish_reason="tool"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools=tools, call_kind="subagent_step", max_steps=4,
+        kernel_services=managed_services(llm=llm, tools=tools) if managed else None,
+    ))
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert len(results) == len(calls) + 1 and all("Unknown tool" in r.error for r in results[:-1])
+    assert results[-1].success and events[-1].final_content == "done"
+    assert tools["sub_agent"] is child and tools["plugin_delegate"] is child.plugin_delegate
+
+
+@pytest.mark.asyncio
 async def test_hard_delegated_budget_rejects_unintegrated_subagents(tmp_path) -> None:
     messages = _msgs()
     llm = MockLLM(
@@ -1601,8 +1630,7 @@ async def test_tool_result_preserves_raw_output_for_cli_and_hosts():
 async def test_repeated_sub_agent_framework_error_is_compacted_only_for_model_history():
     malformed = {
         "task": "Render a slide",
-        "required_tools": '["file", "terminal", "vision"]',
-        "capabilities": "",
+        "required_tools": ["read_file"],
     }
     messages = _msgs()
     llm = CapturingStreamLLM(
@@ -1645,7 +1673,7 @@ async def test_repeated_sub_agent_framework_error_is_compacted_only_for_model_hi
 
     results = [event for event in events if isinstance(event, ToolCallResult)]
     assert len(results) == 2
-    assert all(result.raw_output["code"] == "INVALID_DELEGATION_SPEC" for result in results)
+    assert all(result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS" for result in results)
     assert all("Traceback" not in (result.error or "") for result in results)
 
     third_request_results = [
@@ -1653,9 +1681,9 @@ async def test_repeated_sub_agent_framework_error_is_compacted_only_for_model_hi
         for message in llm.message_calls[2]
         if message.role == "tool" and message.name == "sub_agent"
     ]
-    assert "minimal_valid_example" in third_request_results[0]
+    assert "required_tools" in third_request_results[0]
     assert "REPEATED_FRAMEWORK_FAILURE" in third_request_results[1]
-    assert "minimal_valid_example" not in third_request_results[1]
+    assert "required_tools" not in third_request_results[1]
 
 
 @pytest.mark.asyncio

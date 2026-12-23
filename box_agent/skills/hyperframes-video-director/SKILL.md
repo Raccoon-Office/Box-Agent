@@ -29,7 +29,7 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 
 先处理实际素材或写入工程，无需预查环境或阅读工具源码。不要安装依赖或试跑空场景。只在镜头需要时探测可选渲染器，缺失就换可用方法。沿用宿主提供的 `HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH` 和 `HYPERFRAMES_FFPROBE_PATH`。
 
-临时绘制或混音脚本属于内容制作，修改软件项目仍要遵循工程规范。长文件按 write_file 返回的 next_chunk_index 用 append_file 续写，不能复制历史占位符 `[Full tool-call argument omitted from model history]`。局部修改用 edit_file。工程和成片不用 bash 的 temporary_files。
+临时绘制或混音脚本属于内容制作，修改软件项目仍要遵循工程规范。长文件按 write_file 返回的 next_chunk_index 用 append_file 续写，不能复制历史占位符 `[Full tool-call argument omitted from model history]`。局部修改用 edit_file。工程和成片保存在工作目录中。
 
 ## 独立绘制
 

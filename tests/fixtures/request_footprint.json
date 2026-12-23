@@ -17,10 +17,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 2639,
-     "description_bytes": 1702,
-     "parameters_bytes": 849,
-     "sha256": "e7d2f2ca327da068"
+     "bytes": 2097,
+     "description_bytes": 1546,
+     "parameters_bytes": 464,
+     "sha256": "51e684ad350fcf99"
     },
     "call_tool": {
      "bytes": 589,
@@ -53,16 +53,16 @@
      "sha256": "29486154de5b71ef"
     },
     "job_list": {
-     "bytes": 242,
-     "description_bytes": 99,
+     "bytes": 231,
+     "description_bytes": 88,
      "parameters_bytes": 62,
-     "sha256": "3364abdba6d48cd7"
+     "sha256": "24cf2f7e60c8ee4f"
     },
     "job_output": {
-     "bytes": 1310,
-     "description_bytes": 344,
-     "parameters_bytes": 883,
-     "sha256": "cd2e3877364ee166"
+     "bytes": 820,
+     "description_bytes": 175,
+     "parameters_bytes": 562,
+     "sha256": "cc934399838f0dd6"
     },
     "publish_artifact": {
      "bytes": 1208,
@@ -135,10 +135,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 2639,
-     "description_bytes": 1702,
-     "parameters_bytes": 849,
-     "sha256": "e7d2f2ca327da068"
+     "bytes": 2097,
+     "description_bytes": 1546,
+     "parameters_bytes": 464,
+     "sha256": "51e684ad350fcf99"
     },
     "call_tool": {
      "bytes": 589,
@@ -183,16 +183,16 @@
      "sha256": "29486154de5b71ef"
     },
     "job_list": {
-     "bytes": 242,
-     "description_bytes": 99,
+     "bytes": 231,
+     "description_bytes": 88,
      "parameters_bytes": 62,
-     "sha256": "3364abdba6d48cd7"
+     "sha256": "24cf2f7e60c8ee4f"
     },
     "job_output": {
-     "bytes": 1310,
-     "description_bytes": 344,
-     "parameters_bytes": 883,
-     "sha256": "cd2e3877364ee166"
+     "bytes": 820,
+     "description_bytes": 175,
+     "parameters_bytes": 562,
+     "sha256": "cc934399838f0dd6"
     },
     "publish_artifact": {
      "bytes": 1208,
@@ -265,10 +265,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 2639,
-     "description_bytes": 1702,
-     "parameters_bytes": 849,
-     "sha256": "e7d2f2ca327da068"
+     "bytes": 2097,
+     "description_bytes": 1546,
+     "parameters_bytes": 464,
+     "sha256": "51e684ad350fcf99"
     },
     "call_tool": {
      "bytes": 589,
@@ -301,16 +301,16 @@
      "sha256": "29486154de5b71ef"
     },
     "job_list": {
-     "bytes": 242,
-     "description_bytes": 99,
+     "bytes": 231,
+     "description_bytes": 88,
      "parameters_bytes": 62,
-     "sha256": "3364abdba6d48cd7"
+     "sha256": "24cf2f7e60c8ee4f"
     },
     "job_output": {
-     "bytes": 1310,
-     "description_bytes": 344,
-     "parameters_bytes": 883,
-     "sha256": "cd2e3877364ee166"
+     "bytes": 820,
+     "description_bytes": 175,
+     "parameters_bytes": 562,
+     "sha256": "cc934399838f0dd6"
     },
     "publish_artifact": {
      "bytes": 1208,
@@ -383,10 +383,10 @@
      "sha256": "de49092a4f99c00f"
     },
     "bash": {
-     "bytes": 2639,
-     "description_bytes": 1702,
-     "parameters_bytes": 849,
-     "sha256": "e7d2f2ca327da068"
+     "bytes": 2097,
+     "description_bytes": 1546,
+     "parameters_bytes": 464,
+     "sha256": "51e684ad350fcf99"
     },
     "call_tool": {
      "bytes": 589,
@@ -419,16 +419,16 @@
      "sha256": "29486154de5b71ef"
     },
     "job_list": {
-     "bytes": 242,
-     "description_bytes": 99,
+     "bytes": 231,
+     "description_bytes": 88,
      "parameters_bytes": 62,
-     "sha256": "3364abdba6d48cd7"
+     "sha256": "24cf2f7e60c8ee4f"
     },
     "job_output": {
-     "bytes": 1310,
-     "description_bytes": 344,
-     "parameters_bytes": 883,
-     "sha256": "cd2e3877364ee166"
+     "bytes": 820,
+     "description_bytes": 175,
+     "parameters_bytes": 562,
+     "sha256": "cc934399838f0dd6"
     },
     "publish_artifact": {
      "bytes": 1208,

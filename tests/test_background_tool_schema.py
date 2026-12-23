@@ -29,9 +29,11 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
         body = json.loads(request.content)
         requests.append(body)
         assert body["stream"] is True
-        assert {"bash", "job_output", "job_list", "job_kill"} <= {
-            tool["function"]["name"] for tool in body["tools"]
-        }
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
+        assert set(schemas["bash"]["properties"]) == {"command", "run_in_background"}
+        assert set(schemas["job_output"]["properties"]) == {"job_id", "wait", "timeout_ms"}
+        assert schemas["job_list"]["properties"] == {}
+        assert set(schemas["job_kill"]["properties"]) == {"job_id", "reason"}
         assert body["tools"] == requests[0]["tools"]
         assert not any('"name": "job_output"' in str(message.get("content"))
                        or '"name": "job_kill"' in str(message.get("content"))
@@ -44,9 +46,7 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
             shell_id = re.search(r"Background job started with ID: (\S+)", result["content"])[1]
             assert "[status]:\nrunning" in result["content"]
             assert "[exit_code]" not in result["content"]
-            schema = next(t["function"] for t in body["tools"] if t["function"]["name"] == "job_output")
-            assert {"job_id", "wait", "timeout_ms", "wait_for"} <= schema["parameters"]["properties"].keys()
-            name, arguments = "job_output", {"job_id": shell_id, "wait": True, "timeout_ms": 5000, "wait_for": "completion"}
+            name, arguments = "job_output", {"job_id": shell_id, "wait": True, "timeout_ms": 5000}
         elif step == 3:
             result = next(message for message in body["messages"]
                           if message.get("tool_call_id") == "native-2")

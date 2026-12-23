@@ -256,7 +256,7 @@ from ..tools.base import current_tool_cancel_checker, current_tool_run_control
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
-from ..tools.background_delegation import batch_checks_enabled, wait_instruction
+from ..tools.background_delegation import batch_checks_enabled, current_jobs, wait_instruction
 from ..turn_policy import text_is_short_non_task_reply
 
 # Type alias — consumers supply a zero-arg callable that returns True
@@ -627,8 +627,7 @@ async def _run_agent_loop_impl(
             summary request if exhausted. The stop reason remains MAX_STEPS.
         tool_limits: Typed limits for search, wrap-up, and delegated runs.
         max_tool_calls: Optional hard cap across all tool executions in this loop.
-        max_delegated_tool_calls: Optional aggregate cap for tool calls reported by
-            successful delegated sub-agent runs.
+        max_delegated_tool_calls: Shared cap for actual delegated tool executions.
         web_search_total_limit: Optional per-turn web search override.
         token_limit: Token threshold for triggering summarization.
         is_cancelled: Optional callable — return ``True`` to stop.
@@ -1064,10 +1063,11 @@ async def _run_agent_loop_impl(
 
     from ..tools.jobs import BackgroundJobRegistry
 
-    job_registry = BackgroundJobRegistry.for_run(tools, nested=call_kind == "subagent_step")
+    nested = call_kind == "subagent_step"
+    job_registry = BackgroundJobRegistry.for_run(tools, nested=nested)
     if job_registry is not None and inject_queue is None:
         inject_queue = InjectionManager()
-    if job_registry is not None and call_kind != "subagent_step":
+    if job_registry is not None and not nested:
         from ..tools.model_tool_context import current_model_tool_context
 
         model_ctx = current_model_tool_context()
@@ -1079,7 +1079,7 @@ async def _run_agent_loop_impl(
         hook_dispatch=_services.hook_dispatch, hook_context=_services.hook_context,
         is_cancelled=cancelled, record_call=tool_messages.record_call,
         run_control=run_control if hasattr(run_control, "own_invocations") else None,
-        job_registry=job_registry,
+        job_registry=job_registry, nested=nested,
         inject_queue=inject_queue,
         step_getter=lambda: compaction_state.step,
         flush_calls=tool_messages.flush_calls,
@@ -1105,6 +1105,7 @@ async def _run_agent_loop_impl(
         tool_run_context,
         ToolExecutionOptions(
             tool_call_limits=tool_call_limits, max_tool_calls=max_tool_calls,
+            tool_limits=effective_tool_limits, max_steps=max_steps, no_progress_limit=no_progress_limit,
             max_delegated_tool_calls=max_delegated_tool_calls,
             search_files_empty_result_limit=search_files_empty_result_limit,
             web_search_batch_size=web_search_batch_size,
@@ -3063,10 +3064,10 @@ async def _run_agent_loop_impl(
 
         # ── No tool calls → done (or continue if injected) ──
         if not response.tool_calls:
-            pending = getattr(tools.get("sub_agent"), "has_uncollected_jobs", None)
+            jobs = current_jobs() if not nested else None
             reminder = None
             if (not step_budget_exhausted and not collection_reminder_sent
-                  and callable(pending) and pending() is True):
+                  and jobs is not None and jobs.pending):
                 collection_reminder_sent = True
                 reminder = MessageInjection(
                     InjectionKind.BUDGET,

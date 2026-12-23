@@ -16,7 +16,7 @@ metadata:
 
 # Deep Research
 
-When acting as a subagent, complete only the assigned research and write only the requested outputs within `write_scope`. The shared plan, report-wide summary and length requirements, and final delivery belong to the lead agent; do not create a separate plan or final report unless explicitly assigned.
+When acting as a subagent, complete only the assigned research and write only the requested outputs named in your task. The shared plan, report-wide summary and length requirements, and final delivery belong to the lead agent; do not create a separate plan or final report unless explicitly assigned.
 
 ## Critical: User Needs and Report Lead
 
@@ -65,27 +65,24 @@ When research can be divided into relatively independent directions, prefer para
 
 ### Child Task Configuration
 
-Provide a short `title` and a self-contained `task` covering the objective, context, scope, output, and constraints. Frame unverified leads as questions, not facts. Request core findings, specific evidence, source links, uncertainties, and open questions; assign a separate file when detailed notes are needed.
+Provide a self-contained `task` covering the objective, context, scope, output, and constraints. Frame unverified leads as questions, not facts. Request core findings, specific evidence, source links, uncertainties, and open questions; assign a separate file when detailed notes are needed.
 
 Every `task` must explicitly include this instruction:
 
 > You are a subagent responsible for a specific research task. Complete the assigned research directly. Do not delegate recursively or create other subagents.
 
-Prefer omitting `required_tools` to use the runtime's default subset of the parent's available tools, not full inheritance. An explicit list replaces those defaults; `[]` requests no tools. If you specify a list for web research with file output, include at least `read_file`, `write_file`, `web_search`, and `web_extract`. Keep `read_file` to access saved tool results.
+Include the paths of required inputs, authorized sources and a unique output path in each task. The child can discover and read the research-synthesis Skill using the session tools.
 
 This example uses default tools and assumes a session cwd of `/work/project`; adapt the question, paths, and permitted sources to the actual task:
 
 ```json
 {
-  "title": "Training costs",
   "task": "You are a subagent responsible for a specific research task. Complete the assigned research directly. Do not delegate recursively or create other subagents. Investigate how Looped Transformer training costs compare with standard Transformers using public research. Return findings, sources, uncertainties, and unresolved questions. Save findings only to /work/project/research/child-01/findings.md; do not create a separate plan or final report or edit shared files.",
-  "skills": ["research-synthesis"],
-  "write_scope": ["research/child-01/findings.md"],
-  "budget": {"max_tool_calls": 48}
+  "run_in_background": true
 }
 ```
 
-Set each child's `budget.max_tool_calls` to at least 48. With default tools, `write_scope` enables available scoped write tools; explicitly requesting `write_file` also requires `write_scope`. Use session-cwd-relative paths and disjoint scopes for parallel children. For file-only or response-only tasks, explicitly select only the needed tools and omit `write_scope` when no file-write tools are requested.
+Use distinct outputs for parallel children. For file-only research, list the allowed files and rule out network access in the task. For response-only work, request a summary without file changes.
 
 ### Result Synthesis
 

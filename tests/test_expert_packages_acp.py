@@ -301,26 +301,17 @@ async def test_omitted_optional_binding_is_reconsidered_when_required_expert_is_
 
 @pytest.mark.asyncio
 async def test_optional_identity_cannot_replace_required_identity_after_catalog_refresh(host, tmp_path):
-    from box_agent.tools.sub_agent_capabilities import CapabilityFailure, CapabilityResolver, parse_delegation_spec
 
     marker = _installed_market_method(host, tmp_path, identity="market-id")
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **_mixed_market_team())
     state = host._sessions[response.sessionId]
-    spec = parse_delegation_spec(task="Review the material.", skills=["market-method"])
-    assert not isinstance(spec, CapabilityFailure)
-    resolver = CapabilityResolver()
-    resolved = resolver.resolve(spec, parent_tools=state.agent.tools, skill_loader=state.skill_loader)
-    assert not isinstance(resolved, CapabilityFailure)
-    assert "MARKET_BODY" in resolved.skills[0].content
+    assert "MARKET_BODY" in (await _read_session_skill(state, "market-method")).content
     path = marker.parent / "SKILL.md"
     original_body = path.read_text()
     marker.write_text(json.dumps({"source": "hub", "skillId": "other-id"}))
     path.write_text(original_body.replace("MARKET_BODY", "WRONG_OPTIONAL_BODY"))
     read = await _read_session_skill(state, "market-method")
     assert not read.success and "WRONG_OPTIONAL_BODY" not in (read.content or "")
-    resolved = resolver.resolve(spec, parent_tools=state.agent.tools, skill_loader=state.skill_loader)
-    assert isinstance(resolved, CapabilityFailure)
-    assert resolved.code == "SKILL_BROKEN"
     state.agent.skill_runtime.select(["market-method"])
     assert "WRONG_OPTIONAL_BODY" not in str(state.agent.skill_runtime.materialize_selected_messages([]))
     marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
@@ -360,9 +351,6 @@ async def test_optional_market_binding_does_not_change_unbound_local_or_ordinary
 @pytest.mark.asyncio
 @pytest.mark.parametrize("other_identity", ["other-id", None, []])
 async def test_optional_team_market_conflict_cannot_be_delegated(host, tmp_path, other_identity):
-    from box_agent.tools.sub_agent_capabilities import (
-        CapabilityFailure, CapabilityResolver, parse_delegation_spec,
-    )
 
     _installed_market_method(host, tmp_path, identity="market-id")
     lead = _optional_market_expert()["expert"]
@@ -374,13 +362,6 @@ async def test_optional_team_market_conflict_cannot_be_delegated(host, tmp_path,
     })
     state = host._sessions[response.sessionId]
     assert not (await _read_session_skill(state, "market-method")).success
-    spec = parse_delegation_spec(task="Review the material.", skills=["market-method"])
-    assert not isinstance(spec, CapabilityFailure)
-    resolved = CapabilityResolver().resolve(spec, parent_tools=state.agent.tools, skill_loader=state.skill_loader)
-    assert isinstance(resolved, CapabilityFailure)
-    assert resolved.code == "SKILL_BROKEN"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restore", ["load_session", "resume_session"])
 async def test_market_identity_change_blocks_restore_selection_and_recovers_after_install(host, tmp_path, restore):
@@ -480,33 +461,17 @@ async def test_omitted_market_binding_cannot_be_satisfied_by_another_members_ide
     assert (await _read_session_skill(current, "market-method")).success
 
 
-def _recording_skill_delegate(state):
+def _child_skill_reader(state):
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
-    class RecordingLLM(DoneLLM):
-        def __init__(self):
-            self.requests = []
-
-        async def generate_stream(self, *args, **kwargs):
-            self.requests.append((args, kwargs))
-            async for event in super().generate_stream(*args, **kwargs):
-                yield event
-
-    llm = RecordingLLM()
-    tool = SubAgentTool(llm=llm, parent_tools=state.agent.tools,
-                        workspace_dir=str(state.agent.workspace_dir),
-                        parent_system_prompt=state.agent.system_prompt)
-    tool.set_skill_provider(lambda: state.skill_loader)
-    tool.set_parent_session_log(state.agent.session_log)
-    return tool, llm
+    child = SubAgentTool(llm=None, parent_tools=state.agent.tools)
+    return child._resolve_child_tools()["get_skill"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("indirect", [False, True])
-@pytest.mark.parametrize("skills", [["member-root"], ["market-method", "member-root"],
-                                  ["member-root", "market-method"]])
 async def test_optional_root_cannot_read_or_delegate_another_experts_market_identity(
-    host, tmp_path, indirect, skills,
+    host, tmp_path, indirect,
 ):
     _installed_market_method(host, tmp_path, identity="market-id",
                              required_by="intermediate" if indirect else "member-root")
@@ -521,13 +486,11 @@ async def test_optional_root_cannot_read_or_delegate_another_experts_market_iden
     meta["expertTeam"]["members"][0]["optionalSkills"].append("member-root")
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
-    delegate, llm = _recording_skill_delegate(state)
+    reader = _child_skill_reader(state)
     read = await _read_session_skill(state, "member-root")
-    result = await delegate.execute(task="Review the material using the member method.", skills=skills,
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    result = await reader.execute("member-root")
     assert not read.success and "identity" in str(read.error)
-    assert not result.success and "SKILL_DEPENDENCY_IDENTITY_MISMATCH" in str(result.error)
-    assert llm.requests == []  # Reject before a child receives the wrong market Skill body.
+    assert not result.success and "identity" in str(result.error)
     leader_read = await _read_session_skill(state, "market-method")
     assert leader_read.success and "MARKET_BODY" in leader_read.content
     assert not state.skill_loader.get_skill("market-method").broken
@@ -548,28 +511,21 @@ async def test_market_dependency_added_after_start_is_rechecked_and_recovers_aft
         meta["expertTeam"]["members"][0]["optionalSkills"].append("member-root")
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
-    delegate, llm = _recording_skill_delegate(state)
+    reader = _child_skill_reader(state)
     assert (await _read_session_skill(state, "member-root")).success
-    assert (await delegate.execute(task="Review the material.", skills=["member-root"],
-                                   budget={"max_steps": 1, "max_tool_calls": 1})).success
-    assert llm.requests
-    llm.requests.clear()
+    assert (await reader.execute("member-root")).success
 
     path.write_text(dependent_body)
     read = await _read_session_skill(state, "member-root")
-    result = await delegate.execute(task="Review the updated material.", skills=["member-root"],
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    result = await reader.execute("member-root")
     assert not read.success and "identity" in str(read.error)
-    assert not result.success and "SKILL_DEPENDENCY_IDENTITY_MISMATCH" in str(result.error)
-    assert llm.requests == []
+    assert not result.success and "identity" in str(result.error)
     assert host._sessions[response.sessionId] is state
     assert (await _read_session_skill(state, "market-method")).success
 
     path.write_text(standalone_body)
     assert (await _read_session_skill(state, "member-root")).success
-    assert (await delegate.execute(task="Review the corrected material.", skills=["member-root"],
-                                   budget={"max_steps": 1, "max_tool_calls": 1})).success
-    assert llm.requests
+    assert (await reader.execute("member-root")).success
 
 
 @pytest.mark.asyncio
@@ -582,12 +538,10 @@ async def test_shared_optional_root_requires_all_owners_market_identities(host, 
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
     read = await _read_session_skill(state, "shared-root")
-    delegate, llm = _recording_skill_delegate(state)
-    result = await delegate.execute(task="Review the material.", skills=["shared-root"],
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    reader = _child_skill_reader(state)
+    result = await reader.execute("shared-root")
     assert read.success is (optional_identity == "market-id")
     assert result.success is (optional_identity == "market-id")
-    assert bool(llm.requests) is (optional_identity == "market-id")
     assert (await _read_session_skill(state, "market-method")).success
 
 
@@ -616,13 +570,11 @@ async def test_shared_root_ignores_owners_conflicts_outside_its_dependencies(hos
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
     read = await _read_session_skill(state, "shared-root")
-    delegate, llm = _recording_skill_delegate(state)
-    result = await delegate.execute(task="Review the material using the shared method.", skills=["shared-root"],
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    reader = _child_skill_reader(state)
+    result = await reader.execute("shared-root")
     assert read.success and "SHARED_ROOT_BODY" in read.content
-    assert result.success and llm.requests
-    assert result.raw_output["resolved_skills"] == ["common-method", "shared-root"]
-    model_input = str(llm.requests)
+    assert result.success
+    model_input = result.content + (await reader.execute("common-method")).content
     assert "SHARED_ROOT_BODY" in model_input and "COMMON_DEPENDENCY_BODY" in model_input
     assert "MARKET_BODY" not in model_input
     assert (await _read_session_skill(state, "market-method")).success

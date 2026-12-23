@@ -298,10 +298,9 @@ async def test_repl_groups_are_independently_found_by_tool_search():
 
 
 def test_repl_is_not_implicitly_delegated():
-    from box_agent.tools.sub_agent_capabilities import _tool_denial_reason, DelegationConstraints
+    from box_agent.tools.sub_agent_capabilities import can_delegate_tool
     for tool in create_tools(None):
-        assert _tool_denial_reason(tool.name, tool, strategy="general_loop",
-                                  constraints=DelegationConstraints()) == "gui_delegation_disabled"
+        assert not can_delegate_tool(tool.name, tool)
 
 
 @pytest.mark.asyncio

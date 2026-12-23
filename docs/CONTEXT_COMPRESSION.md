@@ -426,9 +426,8 @@ their own output caps.
 
 Sub-agents use the same formula after their actual model has been selected.
 The default `sub_agent_token_limit` is `null` (automatic), with a positive
-explicit value acting only as an additional cap. Skill preflight, the child
-loop and fully prefetched batch requests all use that child's resolved budget;
-parallel siblings do not share a mutable derived limit.
+explicit value acting only as an additional cap. Concurrent children derive
+their own context budgets independently.
 
 ACP model bindings may override both values with the selected model's
 `contextWindow` and `maxTokens`. The Agent derives its input limit when the

@@ -12,6 +12,7 @@ from ..base import Tool, ToolResult
 from ..delegated_budget import BudgetCharge
 
 if TYPE_CHECKING:
+    from ...config import ToolLimitsConfig
     from ...context_resources import ContextResourceLedger
     from ...run_control import RunControl
     from ...correction import CorrectionNotice
@@ -36,6 +37,9 @@ class ToolExecutionOptions:
     event_poll_interval_seconds: float
     cancel_grace_seconds: float
     artifact_detection_enabled: bool = True
+    tool_limits: ToolLimitsConfig | None = None
+    max_steps: int | None = None
+    no_progress_limit: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +73,7 @@ class ToolRunContext:
     managed_browser_click_requested: bool = False
     run_control: RunControl | None = None
     job_registry: Any = None
+    nested: bool = False
     inject_queue: Any = None
     step_getter: Callable[[], int | None] | None = None
 

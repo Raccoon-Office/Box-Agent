@@ -210,7 +210,6 @@ class BackgroundJob:
     cancel_reason: str | None = None
     externally_managed: bool = False
     process: Any = field(default=None, repr=False)
-    _output_ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _finished: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _waiters: int = field(default=0, repr=False)
     _cancel_fn: Callable[[str | None, bool], Awaitable[None]] | None = field(default=None, repr=False)
@@ -246,19 +245,9 @@ class BackgroundJob:
         if not data or not self.is_active:
             return
         self.output.append(data)
-        if b"\n" in data:
-            self._output_ready.set()
 
-    def finish_output(self) -> None:
-        """Expose any final unterminated line and wake output waiters."""
-        self.output.finish()
-        self._output_ready.set()
-
-    def take_new_lines(self, filter_pattern: str | None = None) -> list[str]:
-        new_lines = self.output.take_lines(filter_pattern)
-        if self.is_active:
-            self._output_ready.clear()
-        return new_lines
+    def take_new_lines(self) -> list[str]:
+        return self.output.take_lines()
 
     def restore_notice(self) -> None:
         self.notice_pending = False
@@ -273,16 +262,20 @@ class BackgroundJob:
         }
 
     def snapshot(self) -> dict[str, Any]:
+        payload = self.summary()
+        payload["lifetime"] = self.lifetime
+        if self.cause is not None:
+            payload["cause"] = self.cause
+        return payload
+
+    def summary(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "jobId": self.job_id,
             "kind": self.kind,
             "label": self.label,
-            "lifetime": self.lifetime,
             "status": self.status,
             "startedAt": self.started_at,
         }
-        if self.cause is not None:
-            payload["cause"] = self.cause
         if self.exit_code is not None:
             payload["exitCode"] = self.exit_code
         if self.finished_at is not None:
@@ -360,7 +353,7 @@ class BackgroundJobRegistry:
         for tool in tools.values():
             registry = getattr(tool, "job_registry", None)
             if registry is not None and registry is not _DEFAULT_REGISTRY:
-                return cls() if nested or registry.is_bound else registry
+                return cls(owner_id=registry.default_owner_id) if nested or registry.is_bound else registry
             if (registry is not None or getattr(tool, "background_capable", False)
                     or getattr(tool, "supports_parallel_handoff", False)):
                 needs_registry = True
@@ -696,7 +689,6 @@ class BackgroundJobRegistry:
         if status == "cancelled" and job._discard_on_cancel:
             job._unread_result_bytes = 0
         job._finished.set()
-        job._output_ready.set()
         self.change_event.set()
         self._prune_completed()
         return True
@@ -804,25 +796,20 @@ class BackgroundJobRegistry:
             if job.output is not staged:
                 staged.close()
 
-    async def _take_output(self, job: BackgroundJob, pattern: str | None = None) -> list[str]:
+    async def _take_output(self, job: BackgroundJob) -> list[str]:
         hook = job._result_hook
-        lines = await self._read_lines(job, pattern)
+        if job.output.spilled and self._output_dir is not None:
+            # Swap buffers before yielding so the monitor can continue appending.
+            snapshot = job.output.detach_readable()
+            assert snapshot is not None
+            lines = await run_session_io(snapshot.consume, self._output_dir)
+        else:
+            lines = job.take_new_lines()
         if not hook or not lines:
             return lines
         result = ToolResult(success=True, content="\n".join(lines))
         visible = await hook(result)
         return lines if visible is result else [visible.content]
-
-    async def _read_lines(self, job: BackgroundJob, pattern: str | None) -> list[str]:
-        if not job.output.spilled or self._output_dir is None:
-            return job.take_new_lines(pattern)
-        # Swap buffers before yielding so the monitor can continue appending.
-        snapshot = job.output.detach_readable()
-        if job.is_active:
-            job._output_ready.clear()
-        if snapshot is None:
-            return []
-        return await run_session_io(snapshot.consume, pattern, self._output_dir)
 
     async def read_output(
         self,
@@ -831,51 +818,28 @@ class BackgroundJobRegistry:
         owner_id: str | None = None,
         wait: bool = False,
         timeout_ms: int | float = _DEFAULT_WAIT_TIMEOUT_MS,
-        wait_for: str = "output",
-        filter_str: str | None = None,
     ) -> JobReadResult:
         job = self.get(job_id, owner_id)
         if job is None or job.externally_managed:
             raise KeyError(job_id)
 
-        steer_event: asyncio.Event | None = None
-        if self._binding is not None and isinstance(self._binding.inject_queue, InjectionManager):
-            steer_event = self._binding.inject_queue.user_steer_event
-
         self._withdraw_pending_notice(job)
-        user_steered = False
-        timed_out = False
-        matched_lines: list[str] = []
-
+        user_steered = timed_out = False
         if wait and job.is_active:
-            wait_seconds = min(max(float(timeout_ms), float(_MIN_WAIT_TIMEOUT_MS)), float(_MAX_WAIT_TIMEOUT_MS)) / 1000.0
-            deadline = time.monotonic() + wait_seconds
+            waitables = [job._finished.wait()]
+            queue = self._binding.inject_queue if self._binding else None
+            if isinstance(queue, InjectionManager):
+                waitables.append(queue.user_steer_event.wait())
+            timeout_ms = min(max(timeout_ms, _MIN_WAIT_TIMEOUT_MS), _MAX_WAIT_TIMEOUT_MS)
             job._waiters += 1
             try:
-                while job.is_active:
-                    if steer_event is not None and steer_event.is_set():
-                        user_steered = True
-                        break
-                    if wait_for == "output":
-                        lines_now = await self._take_output(job, filter_str)
-                        if lines_now:
-                            matched_lines.extend(lines_now)
-                            break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        break
-                    target_event = job._finished if wait_for == "completion" else job._output_ready
-                    waitables: list[Any] = [target_event.wait()]
-                    if steer_event is not None:
-                        waitables.append(steer_event.wait())
-                    await wait_first(waitables, remaining)
+                done = await wait_first(waitables, timeout=timeout_ms / 1000)
+                timed_out = job.is_active and not done
+                user_steered = job.is_active and bool(done)
             finally:
-                job._waiters = max(0, job._waiters - 1)
-            self._withdraw_pending_notice(job)
+                job._waiters -= 1
 
-        extra_lines = await self._take_output(job, filter_str)
-        combined = "\n".join(matched_lines + extra_lines)
+        combined = "\n".join(await self._take_output(job))
         if not job.is_active and job.final_result is not None and not combined:
             combined = _result_text(job.final_result)
             job._unread_result_bytes = 0

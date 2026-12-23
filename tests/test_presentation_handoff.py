@@ -32,10 +32,7 @@ async def test_page_plan_is_available_without_reading_only_when_task_contains_or
     task = "Slide Group growth [02]:\n制作所属页，不改变原文。"
     if provided:
         task += f"\n已提供原文：{plan}\n{original}"
-    result = await tool.execute(
-        task=task, files=[str(plan)], required_tools=["read_file", "write_file"],
-        write_scope=[str(tmp_path / "slides/slide_02.html")],
-    )
+    result = await tool.execute(task=f"{task}\nRead {plan}. Write only slides/slide_02.html.")
     assert result.success, result.error
     assert result.raw_output["strategy"] == "general_loop"
     assert str(plan) in captured[0] if provided else json.dumps(str(plan), ensure_ascii=False)[1:-1] in captured[0]

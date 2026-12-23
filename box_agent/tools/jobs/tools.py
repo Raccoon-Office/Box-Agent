@@ -102,10 +102,8 @@ class JobOutputTool(_BaseJobTool):
     @property
     def description(self) -> str:
         return (
-            "Read a background job: incremental output since the last read, or the final result "
-            "of a finished job. Completions are delivered automatically when turn-scoped jobs finish; "
-            "do not busy-poll or sleep on them. Finish independent work first, and only set wait=true "
-            "when genuinely blocked on a running job or checking a long-running runtime service."
+            "Read new output or the final result of a background job. Completions are delivered automatically. "
+            "Read progress without waiting. Set wait=true only when blocked on completion."
         )
 
     @property
@@ -121,8 +119,8 @@ class JobOutputTool(_BaseJobTool):
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Optional: block until new output or completion (or timeout_ms). "
-                        "A timeout leaves the job running and is not an error; user input releases the wait early."
+                        "Wait for completion or timeout_ms. User input releases the wait early. "
+                        "A timeout returns available output and leaves the job running."
                     ),
                 },
                 "timeout_ms": {
@@ -135,16 +133,6 @@ class JobOutputTool(_BaseJobTool):
                         f"(default {_DEFAULT_WAIT_TIMEOUT_MS}, range {_MIN_WAIT_TIMEOUT_MS}-{_MAX_WAIT_TIMEOUT_MS})."
                     ),
                 },
-                "wait_for": {
-                    "type": "string",
-                    "enum": ["output", "completion"],
-                    "default": "output",
-                    "description": "When wait=true, return on new matching output (default) or only on completion.",
-                },
-                "filter_str": {
-                    "type": "string",
-                    "description": "Optional regex pattern to filter output lines. Non-matching lines are consumed.",
-                },
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -155,13 +143,9 @@ class JobOutputTool(_BaseJobTool):
         job_id: str,
         wait: bool = False,
         timeout_ms: int = _DEFAULT_WAIT_TIMEOUT_MS,
-        wait_for: str = "output",
-        filter_str: str | None = None,
         *,
         _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
-        if wait_for not in ("output", "completion"):
-            return ToolResult(success=False, error="wait_for must be 'output' or 'completion'.")
         if (
             isinstance(timeout_ms, bool)
             or not isinstance(timeout_ms, (int, float))
@@ -180,8 +164,6 @@ class JobOutputTool(_BaseJobTool):
                 owner_id=self.process_owner_id,
                 wait=bool(wait),
                 timeout_ms=timeout_ms,
-                wait_for=wait_for,
-                filter_str=filter_str,
             )
         except KeyError:
             return self._not_found(job_id, registry)
@@ -208,7 +190,7 @@ class JobListTool(_BaseJobTool):
 
     @property
     def description(self) -> str:
-        return "List background jobs in the current session with their IDs, kinds, statuses, lifetimes, and labels."
+        return "List background jobs in the current session with their IDs, kinds, statuses, and labels."
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -228,13 +210,13 @@ class JobListTool(_BaseJobTool):
         if not jobs:
             return ToolResult(success=True, content="(no background jobs)", raw_output={"jobs": []})
         lines = [
-            f"{job.job_id} [{job.kind}] {job.status} ({job.lifetime}) — {job.label}"
+            f"{job.job_id} [{job.kind}] {job.status} — {job.label}"
             for job in jobs
         ]
         return ToolResult(
             success=True,
             content="\n".join(lines),
-            raw_output={"jobs": [job.snapshot() for job in jobs]},
+            raw_output={"jobs": [job.summary() for job in jobs]},
         )
 
 

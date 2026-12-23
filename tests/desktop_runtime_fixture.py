@@ -244,11 +244,10 @@ class FixtureLLM:
         if mode in {"budget", "nested", "stop_tree"} and results[-1].name == "tool_search":
             descriptor, = json.loads(results[-1].content)["activated"]
             assert descriptor["name"] == "sub_agent"
-            required = {"nested": "fixture_nested", "stop_tree": "fixture_slow_cleanup"}.get(mode, "fixture_count")
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
                 call("call_tool", {
                     "tool_ref": descriptor["tool_ref"],
-                    "arguments_json": json.dumps({"task": f"fixture-leaf {index}", "required_tools": [required]}),
+                    "arguments_json": json.dumps({"task": f"fixture-leaf {index}"}),
                 }, index)
                 for index in range(2)
             ])
@@ -298,7 +297,7 @@ class SmallService(AgentService):
 def install_fixture(acp, root):
     from box_agent.acp import stdio_compat
     from box_agent.session_log import SessionLog
-    from box_agent.tools.sub_agent_capabilities import BUILTIN_TOOL_CAPABILITIES, ToolCapabilityMetadata
+    from box_agent.tools.sub_agent_capabilities import DELEGABLE_TOOLS
     from time import sleep
 
     history_messages = SessionLog.history_messages
@@ -363,8 +362,7 @@ def install_fixture(acp, root):
 
         acp.stdio_streams_largebuf = windows_streams
 
-    for name in ("fixture_count", "fixture_nested", "fixture_slow_cleanup"):
-        BUILTIN_TOOL_CAPABILITIES[name] = ToolCapabilityMetadata(read=True)
+    DELEGABLE_TOOLS.update({"fixture_count", "fixture_nested", "fixture_slow_cleanup"})
 
     class Connection:
         def __init__(self, wrapped):

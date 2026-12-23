@@ -23,7 +23,7 @@ The current MCP schema does not expose the upstream Global API's `visual` image-
 
 The model-facing parameters are lowercase: `query` is required and must contain 1–100 characters; `count` is 1–50 for web and 1–5 for image; `search_type` is `web` or `image` and defaults to `web`; `time_range` is `OneDay`, `OneWeek`, `OneMonth`, `OneYear`, or a valid ascending `YYYY-MM-DD..YYYY-MM-DD` range; and `auth_level` is `0` (default) or `1`. Box-Agent maps these names to the hosted MCP service's legacy `Query`, `Count`, `SearchType`, `TimeRange`, and `AuthLevel` fields. Legacy uppercase calls remain accepted when they do not conflict with a lowercase value.
 
-Call the registered `web_search` tool instead of addressing the internal MCP URL directly. A delegated sub-agent must explicitly request `required_tools: ["web_search"]`.
+Call the registered `web_search` tool instead of addressing the internal MCP URL directly. Children inherit `web_search` when the parent session makes it available.
 
 ## Normalized event payload
 

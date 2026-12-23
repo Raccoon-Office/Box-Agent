@@ -271,9 +271,8 @@ async def test_disabled_override_preserves_other_provider_dialects(model):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch", [False, True], ids=["general_loop", "batch_files"])
 @pytest.mark.parametrize("policy", [None, "low"])
-async def test_direct_agent_child_thinking_reaches_sdk_wire_across_turns(tmp_path, monkeypatch, batch, policy):
+async def test_direct_agent_child_thinking_reaches_sdk_wire_across_turns(tmp_path, monkeypatch, policy):
     from pathlib import Path
     from box_agent.agent import Agent
     from box_agent.tools.file.read_tool import ReadTool
@@ -295,9 +294,7 @@ async def test_direct_agent_child_thinking_reaches_sdk_wire_across_turns(tmp_pat
             message["content"] = "child finished"
             expecting_child = False
         elif is_parent and payload["messages"][-1]["role"] == "user":
-            arguments = {"task": "Summarize the assigned material"}
-            if batch:
-                arguments["files"] = [str(source)]
+            arguments = {"task": f"Summarize {source}"}
             message["tool_calls"] = [{"index": 0, "id": f"child-{len(child_requests)}",
                 "type": "function", "function": {"name": "sub_agent", "arguments": json.dumps(arguments)}}]
             choice["finish_reason"] = "tool_calls"
@@ -325,7 +322,8 @@ async def test_direct_agent_child_thinking_reaches_sdk_wire_across_turns(tmp_pat
             events = [event async for event in agent.run_events()]
             assert events[-1].final_content == "parent finished"
     assert [r["reasoning_effort"] for r in child_requests] == ["high", policy or "none"]
-    assert [bool(r.get("stream")) for r in child_requests] == [not batch, not batch]
+    assert [bool(r.get("stream")) for r in child_requests] == [True, True]
+    assert all(str(source) in r["messages"][-1]["content"] for r in child_requests)
 
 
 @pytest.mark.asyncio
