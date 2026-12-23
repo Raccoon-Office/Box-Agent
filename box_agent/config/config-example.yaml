@@ -115,6 +115,8 @@ retry:
 # ===== Agent Configuration =====
 # Runtime defaults live in AgentConfig; uncomment only deliberate overrides so
 # packaged runtime updates can revise defaults without rewriting user config.
+# New sessions use call_tool(name, arguments) with examples when available.
+# Existing sessions restore their protocol from the session log.
 # Main turns have no total step or tool-call limit. Goal has no time limit.
 max_parallel_tools: 8 # Hard cap on concurrent parallel_safe tool calls (sub_agent, generate_image) per step
 # parallel_tool_timeout_seconds: 1800 # Per-step wall-clock cap for one parallel_safe tool batch

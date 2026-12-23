@@ -782,11 +782,11 @@ async def test_acp_chromium_install_continues_execution_in_the_same_prompt(tmp_p
                 name, args = "tool_search", {"tool_names": ["local_environment"]}
             elif self.calls == 2:
                 search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "continuation-1")
-                descriptor, = json.loads(search.content)["activated"]
+                descriptor, = json.loads(search.content)["tools"]
                 assert descriptor["name"] == "local_environment"
                 name, args = "call_tool", {
-                    "tool_ref": descriptor["tool_ref"],
-                    "arguments_json": json.dumps({"capability": "chromium", "action": "ensure"}),
+                    "name": descriptor["name"],
+                    "arguments": {"capability": "chromium", "action": "ensure"},
                 }
             elif self.calls == 3:
                 name, args = "render_probe", {}
@@ -2399,10 +2399,10 @@ def discover_tool(name):
 
 def invoke_discovered_tool(messages, name, call_id, **arguments):
     result = next(m for m in reversed(messages) if m.role == "tool" and m.name == "tool_search")
-    match, = json.loads(result.content)["activated"]
+    match, = json.loads(result.content)["tools"]
     assert match["name"] == name and match["input_schema"]
     return ToolCall(id=call_id, type="function", function=FunctionCall(
-        name="call_tool", arguments={"tool_ref": match["tool_ref"], "arguments_json": json.dumps(arguments)},
+        name="call_tool", arguments={"name": match["name"], "arguments": arguments},
     ))
 
 
@@ -2484,15 +2484,19 @@ async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tm
             assert next(message for message in reversed(host._sessions[session.sessionId].agent.messages)
                         if message.role == "user" and message.source == "user").content == f"hello {index}"
             latest = next(message for message in reversed(current) if message.role == "user" and message.input_facts)
-            assert ("<connector-status>" in latest.content) is emits
-            if not emits:
-                assert latest.content == f"hello {index}"
-            if emits and index:
-                assert "supersedes all earlier" in latest.content
+            assert latest.content == f"hello {index}"
+            changes = [json.loads(m.content) for m in current[len(previous):]
+                       if m.name == "tool_descriptions" and "tool_catalog" in m.content]
+            assert len(changes) == int(emits)
+            if index in (0, 2, 6):
+                connectors = changes[0]["tool_catalog"]["connectors"]
+                assert connectors["pkulaw"]["name"] == "北大法宝"
+                assert connectors["pkulaw"]["status"] == ("disconnected" if index == 2 else "connected")
+                assert connectors["qixin"]["tool_count"] == 0
             if index == 4:
-                assert "status: unavailable" in latest.content
+                assert changes[0]["error"] == "Connector status unavailable."
             if index == 7:
-                assert latest.content.endswith("<connector-status>\n</connector-status>")
+                assert "connectors" not in changes[0]["tool_catalog"]
             previous = current
     finally:
         log = host._sessions[session.sessionId].agent.session_log
@@ -2501,9 +2505,9 @@ async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tm
 
 
 @pytest.mark.asyncio
-async def test_connector_snapshot_read_failure_and_recovery_do_not_block_turns(tmp_path, monkeypatch):
+async def test_legacy_connector_snapshot_read_failure_and_recovery_do_not_block_turns(tmp_path, monkeypatch):
     config = Config(llm=LLMConfig(api_key="test-key"),
-                    agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path)),
+                    agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path), tool_interface_version=2),
                     tools=ToolsConfig(enable_sub_agent=False))
     host = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
     session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
@@ -2535,12 +2539,12 @@ async def test_connector_snapshot_read_failure_and_recovery_do_not_block_turns(t
 
 
 @pytest.mark.asyncio
-async def test_acp_replaces_stale_connector_snapshot_when_host_status_is_unavailable(
+async def test_acp_replaces_stale_legacy_connector_snapshot_when_host_status_is_unavailable(
     tmp_path,
 ):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
-        agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path)),
+        agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path), tool_interface_version=2),
         tools=ToolsConfig(enable_sub_agent=False),
     )
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
@@ -4550,7 +4554,8 @@ async def test_mcp_reconnect_injects_hidden_deferred_state_into_active_turns_onl
     assert "connected" in update["content"]
     assert "catalog" in update["content"]
     assert "alwaysLoad tool descriptions" in update["content"]
-    assert "tool_ref" in update["content"] and "call_tool" in update["content"]
+    assert "tool_ref" not in update["content"] and "call_tool" in update["content"]
+    assert "call_tool(name, arguments)" in update["content"]
     assert "tool_search" in update["content"]
     assert inactive_state.inject_queue.empty()
 
@@ -4728,7 +4733,8 @@ async def test_initial_mcp_catalog_ready_is_injected_into_active_turn(tmp_path):
     assert update["user_visible"] is False
     assert "catalog discovery is complete" in update["content"]
     assert "Retry tool_search" in update["content"]
-    assert "tool_ref" in update["content"] and "call_tool" in update["content"]
+    assert "tool_ref" not in update["content"] and "call_tool" in update["content"]
+    assert "call_tool(name, arguments)" in update["content"]
 
 
 @pytest.mark.asyncio
@@ -4796,11 +4802,14 @@ async def test_mcp_discovery_can_retry_after_readiness_update_and_call_discovere
             if self.calls in {1, 3}:
                 if self.calls == 3:
                     assert messages[-1].source == "runtime"
-                    assert "catalog discovery is complete" in messages[-1].content
+                    assert any(m.source == "runtime" and "catalog discovery is complete" in str(m.content)
+                               for m in messages)
+                    assert set(json.loads(messages[-1].content)["tool_catalog"]["mcp"]["demo"]["tools"]) == {"echo"}
                 name, arguments = "tool_search", {"server_name": "demo"}
             elif self.calls == 4:
-                assert '"activated_count": 1' in messages[-1].content
-                name, arguments = "echo", {"text": "discovered"}
+                definition, = json.loads(messages[-1].content)["tools"]
+                assert definition["name"] == "echo"
+                name, arguments = "call_tool", {"name": "echo", "arguments": {"text": "discovered"}}
             else:
                 assert messages[-1].content == "tool:discovered"
                 yield StreamEvent(type="text", delta="done")
@@ -6173,7 +6182,7 @@ async def test_acp_goal_pause_stops_prompt_injection(tmp_path):
 
     latest_user = next(content for role, content in llm.calls[-1]
                        if role == "user" and str(content).startswith("side question"))
-    assert latest_user == "side question" + _EMPTY_CONNECTOR_CONTEXT
+    assert latest_user == "side question"
 
 
 @pytest.mark.asyncio
@@ -6451,7 +6460,7 @@ async def test_acp_turn_cleanup_preserves_running_session_scratch(
         async def generate_stream(self, messages, tools=None, **kwargs):
             if any(
                 message.role == "user"
-                and message.content == "keep running" + _EMPTY_CONNECTOR_CONTEXT
+                and message.content == "keep running"
                 for message in messages
             ):
                 second_started.set()
@@ -7447,7 +7456,7 @@ async def test_acp_skill_filter_ignores_host_ui_language_instruction(tmp_path):
         "[Host UI language: Chinese. Use this language for user-visible "
         "intermediate summaries, progress updates, and the final response unless the user "
         "explicitly requests another language.]\n\n"
-        "孙宇晨最新的回复是什么" + _EMPTY_CONNECTOR_CONTEXT
+        "孙宇晨最新的回复是什么"
     ]
 
 

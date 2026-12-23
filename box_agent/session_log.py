@@ -27,6 +27,7 @@ from .browser_target import UserBrowserTarget
 from .schema import Message
 from .schema.schema import RequestUsageSnapshot
 from .session_projection import SessionProjection, mark_submitted_tool_results
+from .tool_interface import DEFAULT_TOOL_INTERFACE, RETIRED_DIRECT_INTERFACE, SUPPORTED_TOOL_INTERFACES
 from .windows_session_lock import WINDOWS_LOCK_CONTENTION, WindowsSessionLock
 
 if TYPE_CHECKING:
@@ -117,6 +118,8 @@ def _timed_fsync(fd: int) -> None:
 
 
 SESSION_LOG_VERSION = 1
+# The set accepted on disk includes the retired direct-call experiment.
+_READABLE_TOOL_INTERFACES = (*SUPPORTED_TOOL_INTERFACES, RETIRED_DIRECT_INTERFACE)
 TOOL_NOT_STARTED = "TOOL_NOT_STARTED"
 TOOL_OUTCOME_UNKNOWN = "TOOL_OUTCOME_UNKNOWN"
 KNOWN_EVENT_TYPES = frozenset(
@@ -494,23 +497,24 @@ class SessionLog:
 
     def resolve_tool_interface_version(self, requested: int) -> int:
         """Read the protocol without publishing state during construction."""
-        if type(requested) is not int or requested not in (1, 2):
+        if type(requested) is not int or requested not in SUPPORTED_TOOL_INTERFACES:
             raise ValueError("unsupported tool interface version")
         contracts = [event["data"].get("version") for event in self._events
                      if event["type"] == "tools/contract"]
         if contracts:
-            if any(type(version) is not int or version not in (1, 2)
+            if any(type(version) is not int or version not in _READABLE_TOOL_INTERFACES
                    for version in contracts) or len(set(contracts)) != 1:
                 raise SessionLogIncompatible("session tool interface version is unsupported")
-            return contracts[0]
+            # Keep the log and its original calls intact. Never append a second contract.
+            return DEFAULT_TOOL_INTERFACE if contracts[0] == RETIRED_DIRECT_INTERFACE else contracts[0]
         if self._bound_tool_interface_version is not None:
             return self._bound_tool_interface_version
         return requested if self._newly_created else 1
 
     def bind_tool_interface_version(self, requested: int) -> int:
-        """Pin v2 before its first request; legacy logs remain backward readable."""
+        """Pin the selected protocol before its first request; legacy logs remain backward readable."""
         version = self.resolve_tool_interface_version(requested)
-        if version == 2 and not any(event["type"] == "tools/contract" for event in self._events):
+        if version != 1 and not any(event["type"] == "tools/contract" for event in self._events):
             self.append("tools/contract", {"version": version})
             self.flush()
         self._bound_tool_interface_version = version
@@ -891,7 +895,7 @@ class SessionLog:
                         )
                     if event_type == "tools/contract":
                         version = event["data"].get("version")
-                        if type(version) is not int or version not in (1, 2):
+                        if type(version) is not int or version not in _READABLE_TOOL_INTERFACES:
                             raise SessionLogIncompatible("session tool interface version is unsupported")
                         if any(previous["type"] == "tools/contract" and
                                previous["data"]["version"] != version for previous in events):

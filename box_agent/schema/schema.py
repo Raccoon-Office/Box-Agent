@@ -6,6 +6,8 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from .deferred_tools import deferred_tools_reminder
+
 
 class LLMProvider(str, Enum):
     """LLM provider types."""
@@ -246,6 +248,8 @@ class Message(BaseModel):
                 except json.JSONDecodeError:
                     descriptor = None
                 if isinstance(descriptor, dict):
+                    if isinstance(descriptor.get("tool_catalog"), dict):
+                        return deferred_tools_reminder(descriptor)
                     descriptor.update(source=self.source, runtime_kind=runtime_kind)
                     return json.dumps(descriptor, ensure_ascii=False)
             return f"[Host runtime reference source=runtime kind={runtime_kind}]\n{self.content}"

@@ -7,7 +7,7 @@ import box_agent.agent as agent_module
 from box_agent.tools.base import Tool, ToolResult
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_native_availability_matches_registered_tools(tmp_path, version, enabled):
     names = agent_module.resolve_agent_tool_availability(
@@ -18,14 +18,14 @@ def test_native_availability_matches_registered_tools(tmp_path, version, enabled
         enable_builtin_tools=enabled, tool_interface_version=version,
     )
     expected = {"tool_search", "goal_read", "goal_write"} if enabled else set()
-    if enabled and version == 2:
+    if enabled and version in (2, 3):
         expected.add("call_tool")
     assert names == set(agent.tools) == expected
     assert all(name == tool.name for name, tool in agent.tools.items())
     assert (agent.mcp_tool_exposure is not None) == enabled
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 def test_native_preflight_does_not_construct_tools(monkeypatch, version):
     def unexpected(*args, **kwargs):
         raise AssertionError("Preflight must not construct native tools or MCP state")
@@ -38,7 +38,7 @@ def test_native_preflight_does_not_construct_tools(monkeypatch, version):
     monkeypatch.setattr("box_agent.tools.tool_call_tool.CallTool", unexpected)
     names = agent_module.resolve_agent_tool_availability(tool_interface_version=version)
     assert {"tool_search", "goal_read", "goal_write"} <= names
-    assert ("call_tool" in names) == (version == 2)
+    assert ("call_tool" in names) == (version in (2, 3))
 
 
 class ProbeTool(Tool):
@@ -58,7 +58,7 @@ class ProbeTool(Tool):
         return ToolResult(success=True, content="native capability ran")
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 @pytest.mark.parametrize("phase", [0, 1], ids=["discovery", "state"])
 @pytest.mark.asyncio
 async def test_one_native_definition_updates_preflight_and_construction(

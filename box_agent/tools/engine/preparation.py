@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
@@ -45,14 +44,9 @@ def prepare_tools(
                 current = [entry.tool for entry in tool_exposure._catalog.snapshot() if entry.server_name == server]
                 if sorted(map(id, current)) != sorted(map(id, members)):
                     tool_exposure._catalog.replace_server(server, members)
-        def visible_name(name: str) -> bool:
-            target = tool_exposure._stable_candidates.get(name)
-            if target is None:
-                target = next((entry.tool for entry in tool_exposure._catalog.snapshot()
-                               if entry.model_name == name), None)
-            return target is not None and is_tool_visible(target)
-
-        tool_exposure._stable_visibility = visible_name if is_tool_visible is not None else None
+        # The concrete target is already available for discovery and execution.
+        # Avoid rebuilding the full MCP snapshot for each visible catalog name.
+        tool_exposure._stable_visibility = is_tool_visible
         if tool_exposure._stable_direct is None:
             direct_tools = {
                 tool.name: tool for tool in candidates_by_name.values()
@@ -70,15 +64,9 @@ def prepare_tools(
         for name, (target, _) in direct.items():
             if getattr(target, "turn_scoped_schema", False):
                 direct[name] = (target, ToolDefinitionView.from_tool(target))
-        valid_refs = set(tool_exposure._search_refs)
-        for text in tool_exposure._bootstrap_acked:
-            try:
-                valid_refs.add(json.loads(text)["tool_ref"])
-            except (ValueError, KeyError, TypeError):
-                continue
         route_refs, routed_targets, routed_definitions = {}, {}, {}
         generations = dict(tool_exposure._direct_generations)
-        for ref in valid_refs:
+        for ref in tool_exposure.delivered_refs():
             tool, definition, generation = tool_exposure._stable_refs[ref]
             if (tool.name in direct or not tool_exposure.is_model_tool_allowed(tool)
                     or not tool_exposure.is_current_target(tool.name, tool)
@@ -86,18 +74,25 @@ def prepare_tools(
                     or (getattr(tool, "mcp_tool_id", None) is not None
                         and tool_exposure.validate_call(tool.name, generation, tool) is not None)):
                 continue
-            route_refs[ref] = tool.name
+            if not tool_exposure.by_name:
+                route_refs[ref] = tool.name
             routed_targets[tool.name] = tool
             routed_definitions[tool.name] = definition
             if isinstance(generation, int) and getattr(tool, "mcp_tool_id", None) is not None:
                 generations[tool.name] = generation
         targets = {name: pair[0] for name, pair in direct.items()}
+        # Native exposure changes the provider view only. Direct calls and
+        # call_tool both keep the original routed target and live permission checks.
+        definitions = tuple(pair[1] for pair in direct.values())
+        if tool_exposure.by_name:
+            definitions += tool_exposure.native_definitions(routed_definitions)
         return PreparedTools(
-            definitions=tuple(pair[1] for pair in direct.values()), targets=targets,
+            definitions=definitions, targets=targets,
             call_names={name: tool.name for name, tool in build_tool_name_index(targets.values()).items()},
             mcp_generations=generations, routed_targets=routed_targets,
             routed_definitions=routed_definitions, route_refs=route_refs,
-            route_visible=lambda name: tool_exposure._stable_visibility is None or tool_exposure._stable_visibility(name),
+            route_visible=lambda name: (tool_exposure._stable_visibility is None
+                                        or tool_exposure._stable_visibility(routed_targets[name])),
             _tool_exposure=tool_exposure,
             _registered_names=frozenset(tool_exposure._stable_candidates),
         )

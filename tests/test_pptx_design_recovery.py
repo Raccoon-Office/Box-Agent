@@ -51,7 +51,7 @@ async def test_ppt_fast_discovers_both_roles_or_keeps_fallback_when_disabled(des
                     yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("sub_agent")])
                     return
                 lookups.append(json.loads(search.content))
-            if "bash" in names and lookups[0]["activated"] and len(children) < len(roles):
+            if "bash" in names and lookups[0].get("tools") and len(children) < len(roles):
                 role, args = roles[len(children)]
                 call = invoke_discovered_tool(messages, "sub_agent", role, **args)
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])
@@ -64,15 +64,20 @@ async def test_ppt_fast_discovers_both_roles_or_keeps_fallback_when_disabled(des
     host = BoxACPAgent(DummyConn(), config, RoleLLM(), [], "system")
     try:
         session = await host.new_session(str(root), [])
-        await host.prompt(session_id=session.session_id, prompt=[text_block("Review and design the presentation")])
+        response = await host.prompt(
+            session_id=session.session_id, prompt=[text_block("Review and design the presentation")],
+        )
+        assert response.stopReason == "end_turn"
     finally:
         await host.aclose()
     if enabled:
-        assert lookups[0]["activated"][0]["source"] == "local"
+        assert lookups[0]["tools"][0]["name"] == "sub_agent"
         assert len(children) == 2
         assert "content-review-role.md" in children[0] and handoff["designer_brief"] in children[1]
     else:
-        assert lookups[0]["missing"] == ["sub_agent"] and not children
+        assert lookups == [{"total": 0, "activate": 0, "error": "No matching tools for sub_agent."}]
+        assert lookups[0]["error"] in instructions
+        assert not children
         result = run("design_plan.js", "accept", "design_input.json", cwd=root)
         assert json.loads(result.stdout)["status"] == "degraded"
         assert (root / "fallback.html").exists()

@@ -26,6 +26,7 @@ from typing import Any, Callable, Final
 from urllib.parse import urlsplit
 
 from ..cache_fingerprint import build_cache_fingerprint
+from ..tool_interface import without_native_descriptions
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
 from ..tools.local_tool_exposure import event_reports_file_change, triggered_local_tools
@@ -1141,6 +1142,7 @@ async def _run_agent_loop_impl(
         history_token_limit, *, force=False, estimate_tools=None, skip_check=False, request_headroom_tokens=None,
         main_projection=None, rejected_request_input=None,
     ):
+        nonlocal prepared_tools
         # Context may project effective rules before estimation and summary.
         # Older custom contexts retain the identity projection.
         project_history = getattr(context_engine, "project_history", None)
@@ -1173,9 +1175,10 @@ async def _run_agent_loop_impl(
             summary_projector = getattr(context_engine, "preview_summary", summary_projector)
 
         async def project_compacted_history(history, *, max_skill_bodies=None):
-            if getattr(tool_exposure_manager, "stable_prefix", False):
+            if stable_tool_context and not named_tool_context:
                 history = tool_exposure_manager.restore_compacted_descriptions(history)
-            append_tool_descriptions(history, compaction=True)
+            if not named_tool_context or not prepared_tools.routed_definitions:
+                append_tool_descriptions(history, compaction=True)
             project = getattr(context_engine, "acompact_history", None)
             if not callable(project):
                 project = getattr(context_engine, "compact_history", None)
@@ -1266,6 +1269,43 @@ async def _run_agent_loop_impl(
                                          mode="blocked" if result.blocked else "none", error=result.error)
         elif compaction_started and result.messages is None:
             await run_session_write(session_log, end_failed_compaction, "cut", result.error or "No valid compaction cut")
+        if named_tool_context and result.messages is not None and prepared_tools.routed_definitions:
+            # The summary used the original prefix. A server or grant may
+            # have changed while it ran. Price the cut against live bindings.
+            prepared_tools = _services.tool_engine.prepare_tools(
+                is_tool_visible=browser_intent_policy.is_tool_visible,
+            )
+            limit = history_token_limit - (request_headroom_tokens or 0)
+            remaining = limit - result.estimated_after
+            candidates = []
+            for ref, definition in tool_exposure_manager.compaction_candidates(prepared_tools):
+                cost = _calibrated_context_estimate(
+                    [], {definition.name: definition}, llm=llm, calibration=calibration,
+                )
+                if cost <= remaining:
+                    candidates.append((ref, definition))
+                    remaining -= cost
+            count = len(candidates)
+            while True:
+                proposed = replace(prepared_tools, definitions=(
+                    *prepared_tools.definitions, *(definition for _, definition in candidates[:count]),
+                ))
+                preview = list(result.messages)
+                append_tool_descriptions(preview, compaction=True, prepared=proposed)
+                estimate = _calibrated_context_estimate(
+                    without_native_descriptions(preview, proposed.native_route_names),
+                    {tool.name: tool for tool in proposed.definitions}, llm=llm, calibration=calibration,
+                )
+                if estimate <= limit or not count:
+                    break
+                count //= 2
+            additions = preview[len(result.messages):]
+            plan = result.plan
+            if plan is not None and additions:
+                plan = replace(plan, appends=[*plan.appends, *additions])
+            result = replace(result, messages=preview, plan=plan, estimated_after=estimate,
+                             native_tool_refs=tuple(ref for ref, _ in candidates[:count]))
+            prepared_tools = proposed
         return result
 
     def commit_compaction(result: CompactionOutcome):
@@ -1356,8 +1396,16 @@ async def _run_agent_loop_impl(
         return event
 
     async def publish_compaction(result: CompactionOutcome):
+        nonlocal tool_list, budget_tools_by_name, prepared_tools
         snapshot = list(messages) if memory_extractor and result.messages is not None else None
         event = await run_session_write(session_log, commit_compaction, result)
+        if event is not None and named_tool_context:
+            tool_exposure_manager.commit_native_tools(result.native_tool_refs)
+            prepared_tools = _services.tool_engine.prepare_tools(
+                is_tool_visible=browser_intent_policy.is_tool_visible,
+            )
+            tool_list = list(prepared_tools.definitions)
+            budget_tools_by_name = {tool.name: tool for tool in tool_list}
         if snapshot is not None and event is not None:
             asyncio.create_task(memory_extractor.maybe_extract(snapshot, "pre_summarize", turn_id=memory_turn_id))
         return event
@@ -1479,14 +1527,20 @@ async def _run_agent_loop_impl(
             is_tool_visible=browser_intent_policy.is_tool_visible,
         )
         stable_tool_context = bool(getattr(tool_exposure_manager, "stable_prefix", False))
+        named_tool_context = stable_tool_context and getattr(tool_exposure_manager, "by_name", False)
         bootstrap_descriptions = getattr(tool_exposure_manager, "pending_bootstrap_descriptions", None)
         tool_context_added = False
 
-        def append_tool_descriptions(history, *, compaction=False):
+        def append_tool_descriptions(history, *, compaction=False, prepared=None):
             nonlocal tool_context_added
             if bootstrap_descriptions is not None:
+                snapshot = prepared or prepared_tools
+                options = {}
+                if named_tool_context:
+                    options["native_names"] = snapshot.native_route_names
+                    options["preview"] = compaction
                 descriptions = bootstrap_descriptions(
-                    visible_history=history, offered_tools=prepared_tools.targets.values(),
+                    visible_history=history, offered_tools=snapshot.targets.values(), **options,
                 )
                 history.extend(
                     Message(role="user", source="runtime", name="tool_descriptions", content=description,
@@ -1815,6 +1869,8 @@ async def _run_agent_loop_impl(
                     yield ErrorEvent(message=notice, is_fatal=False, error_code="IMAGE_NOT_DELIVERED")
             else:
                 request_messages = [*messages, *request_context_messages]
+                if named_tool_context:
+                    request_messages = without_native_descriptions(request_messages, prepared_tools.native_route_names)
                 provider_request_messages = ([*request_messages, transient_message]
                                              if transient_message is not None else request_messages)
 

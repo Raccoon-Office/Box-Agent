@@ -6,6 +6,33 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-23 — Default named tool discovery
+
+- New CLI, ACP and SDK sessions use [version 3](../stable-tool-context.md#named-discovery-in-version-3)
+  with `call_tool(name, arguments)`. The latest runtime `tool_catalog`
+  combines connector status, MCP service summaries and deferred local names.
+  The Session Log keeps each service's `tool_count` and optional `tools` map.
+  The model receives a runtime user reminder with `<available_deferred_tools>`.
+  Send keyword searches as `queries` arrays.
+  Historical `query` inputs remain accepted. Read `tools` on a match and
+  `error` on a miss. Partial results can contain both. Except for a single
+  exact local hit, read `total` for distinct matches including required
+  companions and `activate` for delivered definitions. At most 10 entries
+  carry `input_schema`. Further matches can be summaries in the same `tools`
+  array. Check for a schema before calling. `notice` can signal a budget
+  limit or incomplete MCP discovery. Remote hits can include `server_name`
+  or `connector` for further searches. Tool Engine
+  owns invocation, permission checks and results. See the
+  [historical evaluation](../research/named-tool-discovery.md).
+- After a committed v3 compaction, keep the existing provider tool order
+  and append valid delivered definitions that fit the context budget.
+  Exclude those tools from runtime descriptions and deferred catalog counts.
+  Direct calls and `call_tool` share the same live route checks.
+- Existing v1 and v2 sessions stay pinned. Unmarked logs use v1. Retired
+  v4 logs use v3 for future requests without editing the recorded contract.
+  Remove the experimental example flag and direct-call selection. For rollback
+  of new sessions, choose v2 and retain a compatible reader for existing logs.
+
 ## 2026-12-23 — Local plugin activation on install
 
 - Lab !1523 uses the [native management command](../integration/acp-sdk-0.12.md)

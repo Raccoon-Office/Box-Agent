@@ -34,7 +34,8 @@ def snapshot(entries=None, *, revision=1, available=True):
 
 
 @pytest.mark.asyncio
-async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_path):
+@pytest.mark.parametrize("version", [2, 3])
+async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_path, version):
     from box_agent.agent import Agent
     from box_agent.skill_runtime import SkillRuntime
     from box_agent.tools.skill_loader import SkillLoader
@@ -60,7 +61,8 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
                 name, arguments = "tool_search", {"tool_names": ["search_connectors", "suggest_connectors"]}
             else:
                 loaded = next(m for m in messages if m.role == "tool" and m.tool_call_id == "step-2")
-                definitions = {item["name"]: item for item in json.loads(loaded.content)["activated"]}
+                key = "activated" if version == 2 else "tools"
+                definitions = {item["name"]: item for item in json.loads(loaded.content)[key]}
                 target = "search_connectors" if step == 3 else "suggest_connectors"
                 if step == 3:
                     params = {"queries": ["会议"]}
@@ -69,10 +71,14 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
                     candidates = json.loads(searched.content)
                     params = {"search_id": candidates["search_id"],
                               "connector_ids": [candidates["connector_candidates"][0]["id"]]}
-                name, arguments = "call_tool", {
-                    "tool_ref": definitions[target]["tool_ref"],
-                    "arguments_json": json.dumps(params, ensure_ascii=False),
-                }
+                assert definitions[target]["input_schema"]
+                if version == 2:
+                    name, arguments = "call_tool", {
+                        "tool_ref": definitions[target]["tool_ref"],
+                        "arguments_json": json.dumps(params, ensure_ascii=False),
+                    }
+                else:
+                    name, arguments = "call_tool", {"name": target, "arguments": params}
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
                 id=f"step-{step}", type="function", function=FunctionCall(name=name, arguments=arguments),
             )])
@@ -88,12 +94,13 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     agent = Agent(llm_client=model, system_prompt="BASE", tools=[GetSkillTool(loader)],
                   skill_runtime=SkillRuntime(loader), workspace_dir=str(tmp_path),
                   connector_discovery=discovery, deferred_mcp_loading_enabled=False,
-                  tool_interface_version=2, max_steps=5)
+                  tool_interface_version=version, max_steps=5)
     agent.add_user_message("想约个线上会议")
     events = [event async for event in agent.run_events()]
     assert len(model.requests) == 4
     # Check the model actually receives the new routing policy, not just a changed constant.
-    assert RECOMMENDATION_PROMPT in model.first_system_prompt
+    source = "<available_deferred_tools>" if version == 3 else "<connector-status>"
+    assert RECOMMENDATION_PROMPT.replace("<connector-status>", source) in model.first_system_prompt
     assert "Do not suggest switching to a different source" in model.first_system_prompt
     assert "configured database" in model.first_system_prompt
     assert "when requested or when the task needs an external service" in model.first_system_prompt
@@ -120,7 +127,9 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     description = definitions["tool_search"]["description"]
     assert "search_connectors:" not in description
     assert "suggest_connectors:" not in description
-    assert "tool_names" in description and "arguments_json" in description
+    assert "tool_names" in description
+    assert ("arguments_json" in description) == (version == 2)
+    assert "call_tool" in definitions
     receipts = [event.raw_output for event in events
                 if isinstance(getattr(event, "raw_output", None), dict)
                 and event.raw_output.get("type") == "connector_action_required"]
@@ -276,7 +285,7 @@ async def test_live_search_does_not_reoffer_blocked_items_or_overwrite_a_new_tur
 async def test_search_returns_ten_candidates_and_cards_can_use_lower_ranked_matches():
     entries = [entry(f"meeting-{i:02}", name=f"会议 {i}") for i in range(12)]
     discovery, legacy_search, _, _ = search_fixture(entries)
-    legacy_result = await legacy_search.execute(query="会议")
+    legacy_result = await legacy_search.execute(queries=["会议"])
     assert len(json.loads(legacy_result.content)["connector_candidates"]) == 3
 
     search = SearchConnectorsTool(discovery, frozenset)
@@ -412,18 +421,72 @@ def test_discovery_actions_keep_state_dimensions_and_precedence(changes, selecte
 
 
 @pytest.mark.asyncio
-async def test_unconnected_discovery_returns_candidates_without_activating_or_granting_tools():
+async def test_catalog_selection_read_failure_only_affects_connector_metadata(tmp_path):
+    from box_agent.agent import Agent
+    from box_agent.tools.engine.preparation import prepare_tools
+
+    def failing_selection():
+        raise OSError("private host detail")
+
+    discovery = ConnectorDiscovery(failing_selection, recommendation_supported=True)
+    discovery.update(snapshot([entry(configured=True)]))
+    agent = Agent(SimpleNamespace(), "BASE", [], workspace_dir=str(tmp_path),
+                  connector_discovery=discovery, deferred_mcp_loading_enabled=False)
+    manager = agent.mcp_tool_exposure
+    prepare_tools(agent.tools.values(), tool_exposure=manager)
+    directory, = manager.pending_bootstrap_descriptions(visible_history=[])
+    payload = json.loads(directory)
+    assert payload["error"] == "Connector status unavailable."
+    assert "private host detail" not in directory and "connectors" not in payload["tool_catalog"]
+    assert "goal_read" in payload["tool_catalog"]["local"]
+    assert (await agent.tools["tool_search"].invoke({"tool_names": ["goal_read"]})).success
+
+
+@pytest.mark.asyncio
+async def test_recommendation_mode_searches_disconnected_services_separately_from_tool_names(tmp_path, monkeypatch):
+    from box_agent.agent import Agent
+    from box_agent.tools.engine.preparation import prepare_tools
+
+    catalog = MCPToolCatalog()
+    catalog.replace_server("meetings", [FakeMCPTool("read_minutes", "meetings", connector_id="tmeet")])
+    monkeypatch.setattr("box_agent.agent.get_mcp_tool_catalog", lambda: catalog)
+    discovery = ConnectorDiscovery(lambda: {"tmeet"}, recommendation_supported=True)
+    discovery.update(snapshot([entry(kind="mcp")]))
+    agent = Agent(SimpleNamespace(), "BASE", [], workspace_dir=str(tmp_path),
+                  connector_discovery=discovery, allowed_connector_ids_provider=frozenset)
+    manager = agent.mcp_tool_exposure
+    prepare_tools(agent.tools.values(), tool_exposure=manager)
+    directory, = manager.pending_bootstrap_descriptions(visible_history=[])
+    assert "read_minutes" not in directory and "search_connectors" in directory
+    result = await agent.tools["tool_search"].invoke({"connector": "tmeet"})
+    assert not result.success and json.loads(result.content) == {"total": 0, "activate": 0, "error": result.error}
+    assert result.raw_output is None and not manager.delivered_refs()
+    candidate = await agent.tools["search_connectors"].invoke({"queries": ["腾讯会议"]})
+    match, = json.loads(candidate.content)["connector_candidates"]
+    assert match["id"] == "tmeet" and match["action"] == "connect"
+    assert not agent.activated_mcp_tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [2, 3])
+async def test_unconnected_discovery_returns_candidates_without_activating_or_granting_tools(version):
     catalog = MCPToolCatalog()
     tool = FakeMCPTool("read_minutes", "tmeet-server", "读取会议纪要", connector_id="tmeet")
     catalog.replace_server("tmeet-server", [tool])
     discovery, search, manager, active = search_fixture(catalog=catalog)
-    result = await search.execute(query="会议纪要")
+    manager.enable_stable_prefix(search, version=version)
+    result = await search.execute(queries=["会议纪要"])
     payload = json.loads(result.content)
     assert result.success and result.raw_output is None
     assert not search.ends_turn_after_success(result)
     assert payload["connector_candidates"][0]["action"] == "connect"
-    assert payload["catalog_tool_count"] == payload["matched_count"] == payload["activated_count"] == 0
-    assert payload["activated"] == [] and not active and not manager._stable_refs
+    if version == 2:
+        assert payload["catalog_tool_count"] == payload["matched_count"] == payload["activated_count"] == 0
+        assert payload["activated"] == []
+    else:
+        assert set(payload) == {"total", "activate", "connector_candidates", "notice"}
+        assert payload["total"] == payload["activate"] == 0
+    assert not active and not manager._stable_refs
     assert manager.validate_call(tool.name, None, tool) is not None
     explicit = await search.execute(connector="tmeet")
     assert explicit.success
@@ -449,7 +512,7 @@ async def test_decline_keeps_other_candidates_unless_only_ready_capabilities_are
     discovery, search, _, _ = search_fixture(entries, selected={"legal-0", "reference"})
     discovery.update(snapshot(entries), skipped_connector_id="legal-0", ready_only=ready_only)
     assert [item["id"] for item in discovery.search(["law"])] == expected_ids
-    result = await search.execute(query="law")
+    result = await search.execute(queries=["law"])
     assert [item["id"] for item in json.loads(result.content)["connector_candidates"]] == expected_ids
     assert not discovery.permitted("legal-0")
     discovery.update(snapshot(entries))
@@ -493,11 +556,11 @@ async def test_decline_blocks_that_connector_by_id_or_name_but_allows_another_se
 async def test_exact_tool_server_and_ambiguous_scopes_never_request_connection():
     _, search, _, _ = search_fixture([entry(), entry("other", name="腾讯会议国际版")])
     for args in [{"connector": "腾讯"}, {"connector": "missing"},
-                 {"query": "会议", "server_name": "missing"}, {"tool_names": ["tmeet"]}]:
+                 {"queries": ["会议"], "server_name": "missing"}, {"tool_names": ["tmeet"]}]:
         result = await search.execute(**args)
         assert result.raw_output is None
         assert "connector_candidates" not in json.loads(result.content)
-    mixed = await search.execute(connector="tmeet", query="会议")
+    mixed = await search.execute(connector="tmeet", queries=["会议"])
     assert mixed.raw_output is None
     assert json.loads(mixed.content)["connector_candidates"][0]["id"] == "tmeet"
 
@@ -519,7 +582,7 @@ async def test_connected_tool_counts_top_k_and_revocation_keep_existing_contract
     catalog.replace_server("server", tools)
     item = entry(kind="mcp", configured=True, enabled=True, status="connected", execution_ready=True)
     discovery, search, manager, active = search_fixture([item], selected={"tmeet"}, live={"tmeet"}, catalog=catalog)
-    result = await search.execute(query="会议", top_k=1)
+    result = await search.execute(queries=["会议"], top_k=1)
     payload = json.loads(result.content)
     assert result.raw_output is None
     assert payload["catalog_tool_count"] == 2
@@ -534,19 +597,19 @@ async def test_connected_tool_counts_top_k_and_revocation_keep_existing_contract
 @pytest.mark.asyncio
 async def test_only_currently_visible_committed_candidate_descriptions_are_deduplicated():
     discovery, search, manager, _ = search_fixture()
-    first = await search.execute(query="会议")
-    assert "purpose" in json.loads((await search.execute(query="会议")).content)["connector_candidates"][0]
+    first = await search.execute(queries=["会议"])
+    assert "purpose" in json.loads((await search.execute(queries=["会议"])).content)["connector_candidates"][0]
     manager.record_search_result("first", first.content)
     message = Message(role="tool", name="tool_search", tool_call_id="first", content=first.content)
     manager.acknowledge_search_results([message])
-    assert "purpose" not in json.loads((await search.execute(query="会议")).content)["connector_candidates"][0]
+    assert "purpose" not in json.loads((await search.execute(queries=["会议"])).content)["connector_candidates"][0]
     discovery.update(snapshot([entry(status="authorizing")], revision=2))
-    candidate = json.loads((await search.execute(query="会议")).content)["connector_candidates"][0]
+    candidate = json.loads((await search.execute(queries=["会议"])).content)["connector_candidates"][0]
     assert candidate["action"] == "wait" and candidate["state_revision"] == 2
     manager.acknowledge_search_results([])
-    assert "purpose" in json.loads((await search.execute(query="会议")).content)["connector_candidates"][0]
+    assert "purpose" in json.loads((await search.execute(queries=["会议"])).content)["connector_candidates"][0]
     manager.acknowledge_search_results([message.model_copy(update={"tool_call_id": "forged"})])
-    assert "purpose" in json.loads((await search.execute(query="会议")).content)["connector_candidates"][0]
+    assert "purpose" in json.loads((await search.execute(queries=["会议"])).content)["connector_candidates"][0]
 
 
 @pytest.mark.asyncio
@@ -557,7 +620,7 @@ async def test_candidate_count_and_serialized_budget_do_not_scale_with_catalog(c
                      configured=True, enabled=True, status="connected", execution_ready=True,
                      keywords=["会议"], skills=[character * 128] * 16) for index in range(count)]
     _, search, _, _ = search_fixture(entries, selected={row["id"] for row in entries})
-    result = await search.execute(query="会议")
+    result = await search.execute(queries=["会议"])
     payload = json.loads(result.content)
     assert len(payload["connector_candidates"]) == 3
     extra = {key: payload[key] for key in ("connector_candidates", "notice")}
@@ -672,7 +735,7 @@ async def test_final_request_budget_matrix_covers_visible_history_and_compacted_
                                  "estimated_input_tokens": request_input_tokens(projected.messages, prepared_tools.definitions, llm=counter)})
 
         async def search_phase(phase, query):
-            result = await search.execute(query=query)
+            result = await search.execute(queries=[query])
             payload = json.loads(result.content)
             rows = payload["connector_candidates"]
             extra = {key: payload[key] for key in ("connector_candidates", "notice")}
@@ -681,7 +744,7 @@ async def test_final_request_budget_matrix_covers_visible_history_and_compacted_
             manager.record_search_result(phase, result.content)
             history.extend([
                 Message(role="assistant", content="", tool_calls=[ToolCall(
-                    id=phase, type="function", function=FunctionCall(name="tool_search", arguments={"query": query}),
+                    id=phase, type="function", function=FunctionCall(name="tool_search", arguments={"queries": [query]}),
                 )]),
                 Message(role="tool", name="tool_search", tool_call_id=phase, content=result.content),
             ])

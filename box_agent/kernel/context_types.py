@@ -147,6 +147,8 @@ class CompactionOutcome:
     plan: CompactionPlan | None = None
     summary_input: tuple[int, int] | None = None
     summary_omitted: list[tuple[int, int]] = field(default_factory=list)
+    # Live bindings are only valid for the manager committing this candidate.
+    native_tool_refs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         blocked = self.mode == "blocked"

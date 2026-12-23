@@ -104,15 +104,17 @@ class ModelServer:
                                 value = json.loads(msg['content'])
                                 if isinstance(value, dict):
                                     refs.extend(value.get('activated', []))
-                                    if 'tool_ref' in value:
+                                    refs.extend(value.get('tools', []))
+                                    if 'input_schema' in value:
                                         refs.append(value)
                             except (KeyError, ValueError, TypeError, AttributeError):
                                 pass
-                        ref = next((x['tool_ref'] for x in reversed(refs)
-                                    if x.get('name') == tool), None)
-                        if ref:
-                            step = {'tool': 'call_tool', 'args': {
-                                'tool_ref': ref, 'arguments_json': json.dumps(arguments)}}
+                        hit = next((x for x in reversed(refs) if isinstance(x, dict)
+                                    and x.get('name') == tool and 'input_schema' in x), None)
+                        if hit:
+                            args = ({'tool_ref': hit['tool_ref'], 'arguments_json': json.dumps(arguments)}
+                                    if 'tool_ref' in hit else {'name': tool, 'arguments': arguments})
+                            step = {'tool': 'call_tool', 'args': args}
                         else:
                             step = {'tool': 'tool_search', 'args': {'tool_names': [tool]}}
                             self.indices[name] -= 1  # discovery is a wire-only adapter step

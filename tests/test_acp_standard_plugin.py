@@ -428,9 +428,9 @@ async def select(self, messages, tools=None, **kwargs):
         candidate = json.loads(results[-1].content)["plugin_candidates"][0]
         invocation = call("tool_search", {"server_name": candidate["server_name"]}, 1)
     elif len(results) == 2:
-        live = json.loads(results[-1].content)["activated"][0]
-        invocation = call("call_tool", {"tool_ref": live["tool_ref"],
-                                        "arguments_json": '{"text":"live-echo-verified"}'}, 2)
+        live = json.loads(results[-1].content)["tools"][0]
+        invocation = call("call_tool", {"name": live["name"],
+                                        "arguments": {"text": "live-echo-verified"}}, 2)
     else:
         yield StreamEvent(type="text", delta=str(results[-1].content))
         yield StreamEvent(type="finish", finish_reason="stop")

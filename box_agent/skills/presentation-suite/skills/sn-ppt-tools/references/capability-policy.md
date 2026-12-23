@@ -6,10 +6,9 @@
    `present_unverified`；有 config/health 成功证据，或任务中的一次实际调用成功后，才算
    available 并优先使用。
    Box-Agent 会把部分原生工具按需提供：首轮工具列表里没有 `generate_image`
-   不代表原生工具不存在。当前有 `tool_search` 和 `call_tool` 时，先用
-   `{"tool_names":["generate_image"]}` 查找；返回 `activated` 就把其
-   `tool_ref` 交给 `call_tool` 调用，仍属 Native。
-2. **Bundled**：原生工具不存在（查找返回 `missing`，或没有直接定义也没有查找入口），或一次实际调用已经确认不可用时，解析同级
+   不代表原生工具不存在。用 `tool_search` 的 `{"tool_names":["generate_image"]}`
+   查找，取得完整定义后按当前发现协议调用，仍属 Native。
+2. **Bundled**：原生工具不存在（精确查找明确返回未命中，或没有直接定义也没有查找入口），或一次实际调用已经确认不可用时，解析同级
    `sn-ppt-tools`，检查对应脚本和环境变量后调用。
 3. **None**：内置工具未配置或调用失败时停止使用该能力，不伪造结果，不持续重试。
 
