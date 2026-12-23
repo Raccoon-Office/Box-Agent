@@ -1022,11 +1022,15 @@ class SessionLog:
         # A cancelled continuation has no next model response to carry its
         # withheld text. Close the display stream for append-only readers.
         pending = self._pending_display
+        # A fresh cutoff after steering is not a continuation of the old
+        # response. Only a carried prefix or a committed trim consumes it.
+        text = data.get("responseText") if event_type == "assistant/message" else None
+        consumes_pending = text and (text["prefix"] or text["trim"])
         if pending and (
             event_type == "turn/end"
             or (event_type == "user/message" and data.get("source") == "user")
             or (event_type == "assistant/message" and surface_op == "append"
-                and "responseText" not in data and "responseTail" not in data)
+                and not consumes_pending and "responseTail" not in data)
         ):
             self.append("assistant/message", {
                 "turn": pending["turn"], "step": pending["step"], "responseTail": True,

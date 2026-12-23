@@ -2209,7 +2209,9 @@ async def _run_agent_loop_impl(
                 finish_reason = (
                     "content_filter"
                     if finish_event.raw_finish_reason == "content_filter"
-                    else finish_event.finish_reason or "stop"
+                    # Ordinary chats tolerate provider EOF. A filtered response
+                    # needs explicit completion before rewriting or accepting it.
+                    else finish_event.finish_reason or ("unconfirmed" if response_text_filter else "stop")
                 )
                 if response_text_filter:
                     text_only = not (
@@ -2858,7 +2860,11 @@ async def _run_agent_loop_impl(
 
             # No tool attempt: preserve the existing text continuation and
             # empty-response retry behavior.
-            if visible_text and truncation_continuations < max_truncation_continuations:
+            extends_suffix = (
+                response_text_filter and carry and response.content
+                and response_text_filter.deferred == carry + response.content
+            )
+            if (visible_text or extends_suffix) and truncation_continuations < max_truncation_continuations:
                 await commit_model_response(assistant_msg)
                 if response_text_filter and response_text_filter.deferred:
                     deferred_owners.append((assistant_msg, assistant_msg.content))

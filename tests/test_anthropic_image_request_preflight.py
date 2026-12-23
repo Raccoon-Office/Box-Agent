@@ -28,7 +28,7 @@ def _messages():
             ])]
 
 
-async def _client(limit, captured):
+async def _client(limit, captured, *, stop_reason="end_turn"):
     async def handle(request):
         body = json.loads(request.content)
         captured.append((len(request.content), body))
@@ -41,7 +41,7 @@ async def _client(limit, captured):
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
                 {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "seen"}},
                 {"type": "content_block_stop", "index": 0},
-                {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
                  "usage": {"output_tokens": 2}},
                 {"type": "message_stop"},
             ]
@@ -156,3 +156,15 @@ async def test_wrapper_passes_anthropic_request_limit_to_model_views():
 def test_anthropic_body_limit_requires_positive_integer(limit):
     with pytest.raises(ValueError, match="positive integer"):
         AnthropicClient(api_key="test", max_request_body_bytes=limit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, "end_turn"])
+async def test_stream_preserves_missing_stop_reason(reason):
+    client = await _client(None, [], stop_reason=reason)
+    try:
+        events = [event async for event in client.generate_stream([Message(role="user", content="go")])]
+        assert events[-1].type == "finish"
+        assert events[-1].finish_reason == events[-1].raw_finish_reason == reason
+    finally:
+        await client.client.close()

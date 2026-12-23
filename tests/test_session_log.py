@@ -1536,3 +1536,22 @@ def test_failed_continuation_append_keeps_last_durable_cutoff(tmp_path, monkeypa
         assert [m for _, m, _ in reopened.history_messages()] == [first]
     finally:
         reopened.close()
+
+
+def test_new_cutoff_after_steering_settles_previous_legacy_tail(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="new-cutoff", cwd=tmp_path)
+    first = Message(role="assistant", content="first?")
+    notice = Message(role="user", source="runtime", content="status changed")
+    second = Message(role="assistant", content="second!")
+    try:
+        log.mark_response_text(first, prefix="", pending="?", trims=[])
+        log.append_unlogged_messages([first, notice], turn=1, step=1)
+        log.mark_response_text(second, prefix="", pending="!", trims=[])
+        log.append_unlogged_messages([first, notice, second], turn=1, step=2)
+        log.append("turn/end", {"turn": 1, "reason": {"kind": "cancelled"}})
+        log.flush()
+        assert log.replay().messages == [first, notice, second]
+        assert "".join(e["data"]["message"]["content"] for e in log.events
+                       if e["type"] == "assistant/message") == "first?second!"
+    finally:
+        log.close()

@@ -1091,6 +1091,7 @@ def _assistant_text(adapter):
     ([r"\n\ndep", 'endency_paths":[]}'], ""),
     ([r"\n\n", r"\n", 'dependency_paths":[]}'], r"\n"),
     ([r"\n", r"\ndep", 'endency_paths":[]}'], ""),
+    ([r'\n\ndependency_paths":', " ", "[]}"], ""),
 ])
 async def test_handoff_repair_matches_load_resume_and_model(handoff_session, monkeypatch, parts, extra):
     adapter, session_id, llm = handoff_session
@@ -1243,3 +1244,38 @@ async def test_handoff_failed_finish_never_accepts_even_valid_json(handoff_sessi
     result = await send(adapter, session_id)
     assert result.field_meta["cloudHandoff"] is False
     assert _assistant_text(adapter).startswith(llm.output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason, handoff, valid", [
+    (None, True, False), (None, True, True), ("stop", True, False), (None, False, False),
+])
+async def test_handoff_requires_explicit_openai_finish(handoff_session, monkeypatch, reason, handoff, valid):
+    from tests.test_stream_retry import _AsyncIter, _build_client, _chunk, _raw_response
+
+    adapter, session_id, llm = handoff_session
+    malformed = r'{"instruction":"go\n\ndependency_paths":[]}'
+    body = llm.output if valid else malformed
+    provider, create = _build_client([_raw_response(_AsyncIter([_chunk(content=body, finish_reason=reason)]))])
+    monkeypatch.setattr(llm, "generate_stream", provider.generate_stream)
+    result = await send(adapter, session_id, marker=handoff)
+    assert create.await_count == 1
+    if handoff:
+        assert result.field_meta["cloudHandoff"] is (reason == "stop")
+    else:
+        assert result.field_meta["lastStopReason"] == "end_turn"
+    expected = '{"instruction":"go","dependency_paths":[]}' if reason == "stop" else body
+    assert _assistant_text(adapter) == expected
+    assert adapter._sessions[session_id].agent.messages[-1].content == expected
+
+
+@pytest.mark.asyncio
+async def test_handoff_requires_model_completion_even_when_turn_ends(handoff_session, monkeypatch):
+    adapter, session_id, llm = handoff_session
+
+    async def no_output_event(*args, message_display, **kwargs):
+        message_display.final_content = llm.output
+        return "end_turn"
+
+    monkeypatch.setattr(adapter, "_run_turn", no_output_event)
+    assert (await send(adapter, session_id)).field_meta["cloudHandoff"] is False
