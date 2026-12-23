@@ -61,7 +61,7 @@ def _regular(info: os.stat_result) -> bool:
 class _Stamp(NamedTuple):
     device: int
     inode: int
-    ctime: int
+    identity_time: int
     mtime: int
     size: int
     mode: int
@@ -69,7 +69,9 @@ class _Stamp(NamedTuple):
 
 
 def _stamp(info: os.stat_result) -> _Stamp:
-    return _Stamp(info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
+    # Windows lstat and fstat can report creation and change time respectively as ctime.
+    identity_time = getattr(info, "st_birthtime_ns", info.st_ctime_ns) if os.name == "nt" else info.st_ctime_ns
+    return _Stamp(info.st_dev, info.st_ino, identity_time, info.st_mtime_ns,
                   info.st_size, info.st_mode, info.st_nlink)
 
 
@@ -80,7 +82,8 @@ def _read(path: Path, stamp: _Stamp) -> bytes:
         if not _regular(info) or _stamp(info) != stamp:
             raise ValueError("OWNERSHIP_CHANGED")
         content = stream.read(info.st_size + 1)
-        if len(content) != info.st_size or _stamp(os.fstat(stream.fileno())) != stamp:
+        after = os.fstat(stream.fileno())
+        if len(content) != info.st_size or _stamp(after) != stamp or after.st_ctime_ns != info.st_ctime_ns:
             raise ValueError("OWNERSHIP_CHANGED")
         return content
 
