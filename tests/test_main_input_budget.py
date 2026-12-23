@@ -67,17 +67,26 @@ async def wire_llm(context_window=20_000, *, max_output_tokens=1_000):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("binding_source", ["builtin", "profile"])
+@pytest.mark.parametrize("binding_source", ["builtin", "profile", "default"])
+@pytest.mark.parametrize("restore, idle, host_restores", [
+    ("resume_session", False, False),
+    ("resume_session", True, False),
+    ("load_session", True, False),
+    ("resume_session", True, True),
+    ("load_session", True, True),
+])
 async def test_resumed_smaller_model_summarizes_on_previous_provider_before_target_request(
-    tmp_path, monkeypatch, binding_source,
+    tmp_path, monkeypatch, binding_source, restore, idle, host_restores,
 ):
+    from acp import RequestError
+
     from tests.test_agent_session import session_config
     from tests.test_acp import DummyConn
 
     config = session_config(tmp_path)
     config.llm.context_window = 256_000
     config.llm.max_output_tokens = 63_999
-    target = {"source": binding_source, "model": "small-model",
+    target = {"source": "builtin" if binding_source == "default" else binding_source, "model": "small-model",
               "contextWindow": 180_000, "maxTokens": 80_000}
     if binding_source == "profile":
         target.update(version=2, profileId="hosted", profileRevision="target", routingMode="manual")
@@ -91,8 +100,8 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
             original_binding = {**target, "model": llm.model, "contextWindow": 256_000, "maxTokens": 63_999}
             if binding_source == "profile":
                 original_binding["profileRevision"] = "original"
-            created = await adapter.new_session(str(tmp_path),
-                                                llmBinding=original_binding)
+            initial = {} if binding_source == "default" else {"llmBinding": original_binding}
+            created = await adapter.new_session(str(tmp_path), idleSessionResume=host_restores, **initial)
             original = adapter._sessions[created.session_id]
             original.agent.add_user_message("Retain the saved decision.")
             old_detail = "old investigation detail. " * 24_000
@@ -107,9 +116,20 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
             log.append_unlogged_messages(original.agent.messages[1:], turn=0, step=None)
             log.flush()
 
-            await adapter.resume_session(str(tmp_path), created.session_id, llmBinding=target,
-                                         executionProfile="deep")
+            if idle:
+                await adapter._start_retirement(created.session_id, original, idle=True)
+                assert created.session_id not in adapter._sessions
+            if host_restores:
+                assert adapter._dormant[created.session_id].params is None
+                with pytest.raises(RequestError) as cold:
+                    await adapter.prompt(created.session_id, [{"type": "text", "text": "Continue."}])
+                assert cold.value.data["code"] == "SESSION_RESUME_REQUIRED"
+            await getattr(adapter, restore)(str(tmp_path), created.session_id, llmBinding=target,
+                                            executionProfile="deep", idleSessionResume=host_restores)
             assert requests == []  # Restoring a session must not run the model.
+            restored = adapter._sessions[created.session_id]
+            assert restored.session_llm.model == llm.model
+            assert restored.pending_llm_binding["model"] == "small-model"
             result = await adapter.prompt(created.session_id, [{"type": "text", "text": "Continue."}])
 
             assert result.field_meta["ok"] is True
@@ -120,10 +140,58 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
             assert summary_requests[0].get("max_tokens", summary_requests[0].get("max_completion_tokens")) == 8_192
             main_requests = [r for r in requests if r["model"] == "small-model" and r.get("stream")]
             assert len(main_requests) == 1
+            assert requests.index(summary_requests[0]) < requests.index(main_requests[0])
             assert any("Summary:" in str(m.get("content")) for m in main_requests[0]["messages"])
             assert not any(m.get("content") == old_detail for m in main_requests[0]["messages"])
             assert llm.estimate_text_tokens(json.dumps(main_requests[0], ensure_ascii=False)) < target_limit
-            assert adapter._sessions[created.session_id].agent.token_limit == target_limit == 128_000
+            assert restored.agent.token_limit == target_limit == 128_000
+            assert restored.session_llm.model == "small-model"
+            assert restored.pending_model is None
+        finally:
+            await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", ["resume_session", "load_session"])
+async def test_idle_restore_can_use_smaller_model_after_old_profile_disappears(tmp_path, monkeypatch, restore):
+    from box_agent.llm.model_profiles import ModelProfileUnavailable
+    from tests.test_acp import DummyConn
+    from tests.test_agent_session import session_config
+
+    old = {"source": "profile", "version": 2, "profileId": "old", "profileRevision": "original",
+           "routingMode": "manual", "model": "large", "contextWindow": 256_000, "maxTokens": 4000}
+    target = {"source": "builtin", "model": "gpt-5", "contextWindow": 48_000, "maxTokens": 4000}
+    async with wire_llm(context_window=256_000) as (llm, requests):
+        adapter = BoxACPAgent(DummyConn(), session_config(tmp_path), llm, [], "system")
+        monkeypatch.setattr("box_agent.acp.client_for_model_profile", lambda binding, **kwargs:
+                            llm.for_model(binding["model"], max_output_tokens=binding["maxTokens"]))
+        try:
+            created = await adapter.new_session(str(tmp_path), llmBinding=old, reasoningEffort="high",
+                                                idleSessionResume=True)
+            handle = created.session_id
+            original = adapter._sessions[handle]
+            original.agent.add_user_message("Keep this decision.")
+            await adapter._start_retirement(handle, original, idle=True)
+
+            def missing_profile(binding, **kwargs):
+                raise ModelProfileUnavailable("profile revision unavailable")
+
+            monkeypatch.setattr("box_agent.acp.client_for_model_profile", missing_profile)
+            restore_session = getattr(adapter, restore)
+            # An invalid target must still fail without consuming the idle snapshot.
+            with pytest.raises(ModelProfileUnavailable):
+                await restore_session(str(tmp_path), handle, llmBinding={**old, "profileRevision": "invalid"})
+            assert handle in adapter._dormant
+            await restore_session(str(tmp_path), handle, llmBinding=target, reasoningEffort="medium")
+            restored = adapter._sessions[handle]
+            assert not requests and restored.pending_model is None
+            assert restored.llm_binding == target
+            assert restored.agent.token_limit == derive_context_token_limit(48_000, 4000)
+            result = await adapter.prompt(handle, [{"type": "text", "text": "Continue."}])
+            assert result.field_meta["ok"]
+            [main] = [request for request in requests if request.get("stream")]
+            assert main["model"] == "gpt-5" and main["reasoning_effort"] == "medium"
+            assert any(message.get("content") == "Keep this decision." for message in main["messages"])
         finally:
             await adapter.aclose()
 
