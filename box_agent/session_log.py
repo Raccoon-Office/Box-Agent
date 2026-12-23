@@ -288,7 +288,7 @@ def _restore_context_usage(message: Message, metadata: Any) -> None:
     usage.cache_creation_input_tokens = usage.cache_read_input_tokens = 0
 
 
-def _session_dir(root: Path, session_id: str) -> Path:
+def session_directory(root: Path, session_id: str) -> Path:
     key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
     return root / key
 
@@ -419,12 +419,137 @@ def _release_writer_lock(handle: BinaryIO | WindowsSessionLock) -> None:
         handle.close()
 
 
+def read_session_snapshot(
+    directory: Path, *, summary: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read complete records without acquiring writer ownership or repairing the tail."""
+    path = directory / "session.jsonl"
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(path)
+    with path.open("rb") as handle:
+        line = handle.readline()
+        if not line.endswith(b"\n"):
+            raise SessionLogCorrupted("incomplete session header")
+        header = json.loads(line)
+        if (not isinstance(header, dict) or header.get("type") != "session"
+                or not isinstance(header.get("id"), str) or not header["id"]
+                or session_directory(directory.parent, header["id"]) != directory
+                or not isinstance(header.get("cwd"), str) or not os.path.isabs(header["cwd"])):
+            raise SessionLogCorrupted("invalid session header")
+        if header.get("version") != SESSION_LOG_VERSION:
+            raise SessionLogIncompatible("session log version is unsupported")
+        events, _ = _read_log_events(handle, display_only=True, summary=summary)
+    return header, events
+
+
+def _retain_display_data(event: dict[str, Any], summary: bool) -> None:
+    """Drop request headers and other large private payloads as each record is decoded.
+
+    Keep every seq for revision cutoffs. List queries need message boundaries and
+    input origins but never the bodies, attachments or tool arguments.
+    """
+    kind, data = event["type"], event["data"]
+    if kind in _SURFACE_MESSAGE_TYPES:
+        if event.get("surfaceOp") != "append" or data.get("surfaceDerived"):
+            event["data"] = {"surfaceDerived": True}
+        elif summary:
+            payload = data if kind == "user/message" else data["message"]
+            facts = payload.get("input_facts") or {}
+            stub = {"role": payload["role"], "source": payload.get("source", "user"), "content": "",
+                    "input_facts": {"kind": facts.get("kind"), "id": facts.get("id")},
+                    "compaction_node": payload.get("compaction_node")}
+            event["data"] = stub if kind == "user/message" else {"message": stub}
+    elif kind not in {"tools/contract", "history/revise", "session/title", "compaction/start",
+                      "turn/binding", "turn/end", "device/wake_started"}:
+        event["data"] = {}
+
+
+def _read_log_events(
+    handle: BinaryIO, *, display_only: bool = False, summary: bool = False,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Validate the committed prefix. Only a writer may truncate an incomplete tail."""
+    committed_end = None
+    events: list[dict[str, Any]] = []
+    offset = handle.tell()
+    for index, line in enumerate(handle, start=1):
+        if not line.endswith(b"\n"):
+            committed_end = offset
+            break
+        offset += len(line)
+        try:
+            event = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SessionLogCorrupted(
+                f"session log record {index} is invalid JSON"
+            ) from exc
+        seq = index - 1
+        if not isinstance(event, dict):
+            raise SessionLogCorrupted(
+                f"session log record {seq + 1} is not an event object"
+            )
+        if event.get("seq") != seq:
+            raise SessionLogCorrupted(
+                f"session log record {seq + 1} has non-contiguous seq"
+            )
+        event_type = event.get("type")
+        if not isinstance(event_type, str) or not event_type:
+            raise SessionLogCorrupted(
+                f"session log record {seq + 1} has an invalid event type"
+            )
+        if (
+            event_type not in KNOWN_EVENT_TYPES
+            and event.get("ignorable") is not True
+        ):
+            raise SessionLogIncompatible(
+                f"session log contains unknown required event {event_type!r}"
+            )
+        if not isinstance(event.get("data"), dict):
+            raise SessionLogCorrupted(
+                f"session log record {seq + 1} has invalid event data"
+            )
+        if event_type == "tools/contract":
+            version = event["data"].get("version")
+            if type(version) is not int or version not in (1, 2):
+                raise SessionLogIncompatible("session tool interface version is unsupported")
+            if any(previous["type"] == "tools/contract" and
+                   previous["data"]["version"] != version for previous in events):
+                raise SessionLogIncompatible("session tool interface version cannot change")
+        if display_only:
+            _retain_display_data(event, summary)
+        events.append(event)
+    return events, committed_end
+
+
+def display_history(
+    events: list[dict[str, Any]], *, checkpoint: Callable[[], None] | None = None,
+) -> list[tuple[int, Message, dict[str, Any]]]:
+    """Project an effective event stream for both live replay and read-only queries."""
+    from .session_history import device_wake_turn_id
+
+    history = []
+    compaction_format = None
+    for event in events:
+        if checkpoint is not None:
+            checkpoint()
+        kind, data = event["type"], event["data"]
+        compaction_format = _compaction_format(event, compaction_format)
+        if kind == "surface/reset":
+            history.clear()
+        elif (compaction_format != 1 and kind in _SURFACE_MESSAGE_TYPES
+              and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
+            data = deepcopy(data)
+            payload = data if kind == "user/message" else data["message"]
+            if payload.get("compaction_node") is None and not device_wake_turn_id(kind, data):
+                history.append((event["seq"], Message.model_validate(payload), data))
+    return history
+
+
 class SessionLog:
     """Own JSONL encoding, ordered append, durability, and replay."""
 
     @staticmethod
     def has_session_directory(root: Path, session_id: str) -> bool:
-        return _session_dir(root, session_id).is_dir()
+        return session_directory(root, session_id).is_dir()
 
     def __init__(
         self,
@@ -706,7 +831,7 @@ class SessionLog:
         try:
             log = cls.open(root, session_id=session_id, cwd=cwd)
         except FileNotFoundError:
-            directory = _session_dir(Path(root), session_id)
+            directory = session_directory(Path(root), session_id)
             if directory.exists():
                 # A directory without a canonical session file is not a new
                 # session; surface the corruption instead of overwriting it.
@@ -742,7 +867,7 @@ class SessionLog:
         if not session_id:
             raise ValueError("session_id must not be empty")
         root_path = Path(root)
-        directory = _session_dir(root_path, session_id)
+        directory = session_directory(root_path, session_id)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = directory / "session.jsonl"
         lock_handle = _acquire_writer_lock(directory / ".writer.lock")
@@ -816,7 +941,7 @@ class SessionLog:
         recover: bool,
         project: bool,
     ) -> tuple["SessionLog", SessionProjection | None]:
-        directory = _session_dir(Path(root), session_id)
+        directory = session_directory(Path(root), session_id)
         path = directory / "session.jsonl"
         lock_handle = _acquire_writer_lock(directory / ".writer.lock")
         try:
@@ -850,53 +975,7 @@ class SessionLog:
                 workspace_verified = True
                 if header.get("version") != SESSION_LOG_VERSION:
                     raise SessionLogIncompatible("session log version is unsupported")
-                committed_end = None
-                events: list[dict[str, Any]] = []
-                offset = len(header_line)
-                for index, line in enumerate(handle, start=1):
-                    if not line.endswith(b"\n"):
-                        committed_end = offset
-                        break
-                    offset += len(line)
-                    try:
-                        event = json.loads(line)
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise SessionLogCorrupted(
-                            f"session log record {index} is invalid JSON"
-                        ) from exc
-                    seq = index - 1
-                    if not isinstance(event, dict):
-                        raise SessionLogCorrupted(
-                            f"session log record {seq + 1} is not an event object"
-                        )
-                    if event.get("seq") != seq:
-                        raise SessionLogCorrupted(
-                            f"session log record {seq + 1} has non-contiguous seq"
-                        )
-                    event_type = event.get("type")
-                    if not isinstance(event_type, str) or not event_type:
-                        raise SessionLogCorrupted(
-                            f"session log record {seq + 1} has an invalid event type"
-                        )
-                    if (
-                        event_type not in KNOWN_EVENT_TYPES
-                        and event.get("ignorable") is not True
-                    ):
-                        raise SessionLogIncompatible(
-                            f"session log contains unknown required event {event_type!r}"
-                        )
-                    if not isinstance(event.get("data"), dict):
-                        raise SessionLogCorrupted(
-                            f"session log record {seq + 1} has invalid event data"
-                        )
-                    if event_type == "tools/contract":
-                        version = event["data"].get("version")
-                        if type(version) is not int or version not in (1, 2):
-                            raise SessionLogIncompatible("session tool interface version is unsupported")
-                        if any(previous["type"] == "tools/contract" and
-                               previous["data"]["version"] != version for previous in events):
-                            raise SessionLogIncompatible("session tool interface version cannot change")
-                    events.append(event)
+                events, committed_end = _read_log_events(handle)
                 session = cls(path, header, events, handle, lock_handle)
                 projection = session.replay() if project else None
                 if committed_end is not None:
@@ -1384,26 +1463,9 @@ class SessionLog:
         checkpoint: Callable[[], None] | None = None,
     ) -> list[tuple[int, Message, dict[str, Any]]]:
         """Replay original effective history, excluding model compaction copies."""
-        from .session_history import device_wake_turn_id
-
-        history = []
-        compaction_format = None
         if events is None:
             events = self._active_events(checkpoint=checkpoint)
-        for event in events:
-            if checkpoint is not None:
-                checkpoint()
-            kind, data = event["type"], event["data"]
-            compaction_format = _compaction_format(event, compaction_format)
-            if kind == "surface/reset":
-                history.clear()
-            elif (compaction_format != 1 and kind in _SURFACE_MESSAGE_TYPES
-                  and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
-                data = deepcopy(data)
-                payload = data if kind == "user/message" else data["message"]
-                if payload.get("compaction_node") is None and not device_wake_turn_id(kind, data):
-                    history.append((event["seq"], Message.model_validate(payload), data))
-        return history
+        return display_history(events, checkpoint=checkpoint)
 
     def surface_sequences(self, messages: list[Message]) -> tuple[int, ...]:
         """Resolve a projected history prefix to durable seqs, or omit an ambiguous mapping."""

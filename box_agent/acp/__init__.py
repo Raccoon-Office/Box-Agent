@@ -49,7 +49,7 @@ from pathlib import Path
 from threading import Event, current_thread, main_thread
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from acp import (
     PROTOCOL_VERSION,
@@ -68,9 +68,9 @@ from acp import (
 )
 from acp.agent.connection import AgentSideConnection
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
-from acp.schema import LoadSessionResponse, SessionInfoUpdate, UserMessageChunk
+from acp.schema import LoadSessionResponse, SessionInfoUpdate
 from acp.schema import (
-    CloseSessionResponse, ResumeSessionResponse, SessionCapabilities,
+    CloseSessionResponse, ResumeSessionResponse, SessionCapabilities, SessionListCapabilities, ListSessionsResponse,
     SessionCloseCapabilities, SessionResumeCapabilities,
 )
 
@@ -80,6 +80,9 @@ from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
 from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
 from box_agent.acp.message_display import MessageDisplay
+from box_agent.acp.session_query import (
+    _DEVICE_INPUT_KINDS, _DEVICE_RUNTIME_INPUT_KINDS, history_page, history_updates, list_saved, replay_anchors,
+)
 from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
 from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
 from box_agent.payload_privacy import (
@@ -218,7 +221,7 @@ from box_agent.tools.file_change_receipts import (
 )
 from box_agent.session_log import (
     SessionLog, SessionLogCorrupted, SessionLogDurabilityError, SessionLogInUseError,
-    SessionLogReplayError, SessionLogWorkspaceMismatch, TOOL_OUTCOME_UNKNOWN, run_session_io, run_session_write,
+    SessionLogReplayError, SessionLogWorkspaceMismatch, run_session_io, run_session_write,
     session_write_lock,
 )
 from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
@@ -233,7 +236,7 @@ from box_agent.acp.wire_fields import (
 )
 from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id, uuid7
 from box_agent.session_continuation import import_continuation_images, parse_session_continuation
-from box_agent.session_history import device_wake_turn_id, prompt_fingerprint, revision_request, revise_agent_history
+from box_agent.session_history import prompt_fingerprint, revision_request, revise_agent_history
 from box_agent.input_context import normalize_input_context, original_request, project_input_context
 from box_agent.input_resources import normalize_file_inputs
 from box_agent.task_registry import (
@@ -1039,8 +1042,6 @@ def _tool_result_raw_output(
     return tool_receipt({"type": "tool_result", "text": result_text, "policy_decision": policy_decision})
 
 
-_DEVICE_RUNTIME_INPUT_KINDS = {"device_delegation"}
-_DEVICE_INPUT_KINDS = _DEVICE_RUNTIME_INPUT_KINDS | {"device_delegation_continuation"}
 
 
 def _session_busy_error(session_id: str | None, *, rebinding: bool = False) -> RequestError:
@@ -2134,7 +2135,9 @@ class BoxACPAgent:
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
                 load_session=True, prompt_capabilities=PromptCapabilities(image=True),
-                session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities(), close=SessionCloseCapabilities()),
+                session_capabilities=SessionCapabilities(
+                    resume=SessionResumeCapabilities(), close=SessionCloseCapabilities(), list=SessionListCapabilities(),
+                ),
             ),
             agent_info=Implementation(name="box-agent", title="Box-Agent", version=__version__),
         )
@@ -2145,6 +2148,7 @@ class BoxACPAgent:
             "user_decision_defaults": {"versions": [1]},
             "connector_discovery": {"versions": [1]},
             "session_replay": {"protocol_version": 1},
+            "session_history": {"protocol_version": 1},
             "history_import": {"protocol_version": 1},
             "history_import_control": {"protocol_version": 1},
             "session_cancel_recovery": {
@@ -3809,45 +3813,9 @@ class BoxACPAgent:
             session_log = state.agent.session_log
             events = session_log._active_events(checkpoint=checkpoint)
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
-            replay_status = {}
-            anchors = {}
-            seen_wakes = set()
-            bound_turn = None
-            for event in events:
-                checkpoint()
-                kind, data = event["type"], event["data"]
-                if kind == "surface/reset":
-                    bound_turn = None
-                    anchors.clear()
-                    seen_wakes.clear()
-                    replay_status.clear()
-                elif (wake_id := device_wake_turn_id(kind, data)) is not None:
-                    # Legacy compaction copies may repeat the original input facts.
-                    if wake_id not in seen_wakes:
-                        bound_turn = wake_id
-                        seen_wakes.add(wake_id)
-                        anchors[event["seq"]] = wake_id
-                elif kind == "turn/binding":
-                    bound_turn = data.get("turn_id")
-                elif kind == "turn/end" and bound_turn:
-                    replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
-                                                 "error": "error"}.get(data.get("reason", {}).get("kind"), "interrupted")
-            # Derive cursors only from the effective display history. Older logs
-            # may have no input facts; a stable cursor keeps load and resume aligned.
-            hidden_inputs = set()
-            for seq, message, _ in history:
-                facts = message.input_facts or {}
-                delegated = facts.get("kind") in _DEVICE_INPUT_KINDS
-                if message.role == "user" and facts.get("kind") != "user_supplement" and (
-                    message.source == "user" or delegated
-                ):
-                    anchors[seq] = facts.get("id") or str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
-                    if delegated and not replay_device_inputs and message.source != "user":
-                        # Replies retain their turn identity even if this host hides the runtime input.
-                        hidden_inputs.add(seq)
-            if history and (not anchors or history[0][0] < min(anchors)):
-                seq = history[0][0]
-                anchors[seq] = str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
+            replay_status, anchors, hidden_inputs = replay_anchors(
+                session_id, events, history, replay_device_inputs, checkpoint,
+            )
             if replay_from_turn_id is not None:
                 starts = [seq for seq, identifier in anchors.items()
                           if identifier == replay_from_turn_id and seq not in hidden_inputs]
@@ -3871,65 +3839,12 @@ class BoxACPAgent:
                     replay_turn_id = anchor[1]
                     anchor = next(anchors, None)
                 assert replay_turn_id is not None
-                updates = []
-                record = message.input_facts or {}
-                origin_kind = record.get("kind") if replay_device_inputs else None
-                if message.role == "user" and (
-                    message.source == "user" or origin_kind in _DEVICE_INPUT_KINDS
-                ):
-                    record = message.input_facts
-                    blocks = record["blocks"] if record else [{"type": "text", "text": str(message.content)}]
-                    for block in blocks:
-                        if block["type"] == "image":
-                            # Reuse retained immutable bytes; no attachment tool or upload.
-                            refs = (record or {}).get("images", [])
-                            index = block.get("imageIndex", -1)
-                            if 0 <= index < len(refs):
-                                try:
-                                    image = await run_session_io(
-                                        lambda: state.agent.image_context.store.load_block(refs[index]),
-                                    )
-                                    block = {"type": "image", "data": image["data"], "mimeType": image["media_type"]}
-                                except (OSError, ValueError):
-                                    block = {"type": "text", "text": "[Image unavailable in saved history]"}
-                            else:
-                                block = {"type": "text", "text": "[Image unavailable in saved history]"}
-                        updates.append(UserMessageChunk(session_update="user_message_chunk", content=block))
-                    # Attachment preparation ran before user/message was committed.
-                    # Replay its saved result alongside that atomic input, never rerun it.
-                    image_tool = (record or {}).get("image_tool")
-                    if image_tool:
-                        updates.append(start_tool_call(image_tool["toolCallId"], image_tool["name"],
-                                                       raw_input=image_tool["arguments"]))
-                        updates.append(update_tool_call(image_tool["toolCallId"],
-                            status="completed" if image_tool["success"] else "failed",
-                            content=[tool_content(text_block(image_tool["content"]))]))
-                elif message.role == "assistant":
-                    if message.content:
-                        updates.append(update_agent_message(text_block(str(message.content))))
-                    for call in message.tool_calls or []:
-                        updates.append(start_tool_call(call.id, call.function.name, raw_input=call.function.arguments))
-                elif message.role == "tool":
-                    failed = bool(saved_data.get("error")) or saved_data.get("result", {}).get("success") is False
-                    updates.append(update_tool_call(message.tool_call_id, status="failed" if failed else "completed",
-                                                    content=[tool_content(text_block(str(message.content)))]))
-                for index, update in enumerate(updates):
-                    update.field_meta = {
-                        "replay": True, "eventId": f"{seq}:{index}",
-                        "turnStatus": replay_status.get(replay_turn_id, "interrupted"),
-                    }
-                    if request_id is not None:
-                        update.field_meta["replayRequestId"] = request_id
-                    tool_error = saved_data.get("error")
-                    if (message.role == "tool" and isinstance(tool_error, dict)
-                            and tool_error.get("code") == TOOL_OUTCOME_UNKNOWN):
-                        update.field_meta["toolOutcomeUnknown"] = True
-                    if message.input_facts and message.input_facts.get("kind") == "user_supplement":
-                        update.field_meta.update(inputKind="user_supplement", inputId=message.input_facts["id"])
-                    elif origin_kind in _DEVICE_INPUT_KINDS:
-                        update.field_meta.update(inputKind=origin_kind, inputSource=message.source,
-                                                 inputId=message.input_facts["id"])
-                        update.field_meta["deviceDelegation"] = message.input_facts["deviceDelegation"]
+                args = (seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status, request_id)
+                if (message.input_facts or {}).get("images"):
+                    updates = await run_session_io(history_updates, *args, image_store=state.agent.image_context.store)
+                else:
+                    updates = history_updates(*args)
+                for update in updates:
                     call_id = getattr(update, "tool_call_id", None)
                     if isinstance(call_id, str):
                         app_marker = self._mcp_apps.marker(state, call_id)
@@ -6041,9 +5956,34 @@ class BoxACPAgent:
             state.last_used = perf_counter()
             self._trim_idle_sessions()
 
+    async def list_sessions(self, cwd: str | None = None, cursor: str | None = None, **meta) -> ListSessionsResponse:
+        if cursor is not None:
+            raise RequestError(-32602, "INVALID_LIST_CURSOR", {"code": "INVALID_LIST_CURSOR"})
+        if cwd is not None and (not isinstance(cwd, str) or not os.path.isabs(cwd)):
+            raise RequestError(-32602, "INVALID_CWD", {"code": "INVALID_CWD"})
+        try:
+            return await run_session_io(list_saved, _session_storage_root, cwd)
+        except OSError as exc:
+            raise _session_storage_error(exc, "read") from exc
+
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method in {"inject", "llm/prompt", "memory_proposal_list"} and isinstance(params.get("_meta"), dict):
             params = {**params, "_meta": request_metadata(params["_meta"])}
+        if method == "session/history":
+            handle = params.get("sessionId")
+            if not isinstance(handle, str) or not handle:
+                raise RequestError(-32602, "INVALID_SESSION_ID", {"code": "INVALID_SESSION_ID"})
+            upstream = self._upstream_from_handle(handle)
+            state = self._sessions.get(handle)
+            running = state._prompt_turn_id if state and state._prompt_in_progress else None
+            try:
+                return await run_session_io(history_page, _session_storage_root, upstream, params, running)
+            except FileNotFoundError as exc:
+                raise RequestError(-32012, "UNKNOWN_SESSION_ID", {"code": "UNKNOWN_SESSION_ID"}) from exc
+            except OSError as exc:
+                raise _session_storage_error(exc, "read") from exc
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
+                raise RequestError(-32012, "SESSION_LOG_CORRUPTED", {"code": "SESSION_LOG_CORRUPTED"}) from exc
         if method == "session/ping":
             nonce = params.get("nonce")
             if not isinstance(nonce, str) or not 1 <= len(nonce) <= 128:
