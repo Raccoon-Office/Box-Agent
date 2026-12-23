@@ -164,7 +164,7 @@ async def test_repeated_waits_prompt_the_next_request_once_and_allow_more_work(t
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size,error_size", [(0, 0), (12_000, 0), (60_000, 0), (12_000, 4_096)])
 async def test_background_read_error_preserves_output_and_exit_code_for_next_request(
-    tmp_path, monkeypatch, size, error_size,
+    tmp_path, size, error_size,
 ):
     registry = BackgroundJobRegistry(owner_id="owner")
     job = registry.register_job(kind="bash", label="render", owner_id="owner", job_id="render")
@@ -190,13 +190,12 @@ async def test_background_read_error_preserves_output_and_exit_code_for_next_req
     assert "pipe closed" in message and "status: failed" in message
     assert "preview saved" in message and "last frame" in message and "exit_code: 7" in message
     assert len(message) < 10_000
-    assert message.count("pipe closed") == 1
+    assert message.count("pipe closed") == message.count("preview saved") == 1
     if size:
         saved = Path(message.split("Full output saved to: ", 1)[1].splitlines()[0])
         full = saved.read_text(encoding="utf-8")
         assert output in full
-        if error_size:
-            assert job.output_error in full
+        assert job.output_error in full
     else:
         assert "Full output saved to:" not in message
     assert not next(event for event in events if isinstance(event, ToolCallResult)).success

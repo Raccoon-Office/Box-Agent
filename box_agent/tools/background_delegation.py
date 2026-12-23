@@ -219,6 +219,7 @@ class PluginDelegateTool(EventEmittingTool):
     """Turn-local panel protocol. Ordinary sub_agent calls never acquire a channel."""
 
     name = "plugin_delegate"
+    turn_scoped_schema = True
     description = "Delegate to an assigned local plugin progress channel or collect its jobs."
     supports_delegated_budget = True
     parallel_safe = True

@@ -57,10 +57,11 @@ of every commit.
   An older runtime can still transcribe if given credentials independently.
 - Verify with `tests/test_video_tool.py` and `tests/test_tool_engine_compatibility.py`.
   Check the host's launch environment separately when testing a packaged build.
+
 ## Simplified sub-agent delegation
 
 - `sub_agent` now accepts only `task` and optional `run_in_background`. Migrate callers and plugin instructions together using the [field migration guide](../SUB_AGENT_DELEGATION.md#migration). Registered local progress channels use `plugin_delegate` for scoped jobs and collection.
-- Children use the parent's tool hooks, live permissions and execution limits. They cannot modify the parent's plan, todos or goal. Each child uses the existing job tools with its own registry. The default 512 delegated executions are shared across all children in a turn. Assign distinct output paths to parallel tasks. The removed per-call write scope no longer restricts ordinary child file operations.
+- Children use the parent's tool hooks, live permissions and execution limits. They cannot modify the parent's todos or goal. Each child uses the existing job tools with its own registry. The default 512 delegated executions are shared across all children in a turn. Assign distinct output paths to parallel tasks. The removed per-call write scope no longer restricts ordinary child file operations.
 
 ## 2026-12-22 — Unified asynchronous background tool jobs (`job_output`, `job_list`, `job_kill`)
 

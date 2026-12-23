@@ -76,8 +76,8 @@ class Worker:
         )])
 
 
-@pytest.mark.parametrize("stable", [False, True])
-async def test_only_registered_turn_exposes_plugin_delegate_without_changing_sub_agent(plugin, stable):
+@pytest.mark.parametrize("stable,on_demand", [(False, False), (True, False), (True, True)])
+async def test_only_registered_turn_exposes_plugin_delegate_without_changing_sub_agent(plugin, stable, on_demand):
     from collections import OrderedDict
     from box_agent.tools.engine.engine import DefaultToolEngine
     from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
@@ -86,8 +86,9 @@ async def test_only_registered_turn_exposes_plugin_delegate_without_changing_sub
 
     server = plugin()
     child = SubAgentTool(llm=Worker(), parent_tools={t.name: t for t in server.tools})
+    child._model_exposure_direct = not on_demand
     catalog, active = MCPToolCatalog(), OrderedDict()
-    manager = MCPToolExposureManager(catalog, active)
+    manager = MCPToolExposureManager(catalog, active, deferred_local_names_provider=frozenset)
     if stable:
         manager.enable_stable_prefix(ToolSearchTool(catalog, active))
     engine = DefaultToolEngine(tools={child.name: child}, tool_exposure=manager)
@@ -98,18 +99,27 @@ async def test_only_registered_turn_exposes_plugin_delegate_without_changing_sub
         assert "plugin_delegate" not in before.targets
         assert (await server.tools[0].execute()).success
         after = engine.prepare_tools()
-        assert after.validate_call("plugin_delegate") is None
+        if on_demand:
+            assert after.definitions == before.definitions
+            manager.ack_bootstrap_descriptions(manager.pending_bootstrap_descriptions())
+            after = engine.prepare_tools()
+            assert after.validate_routed_call("plugin_delegate") is None
+            delegate = after.routed_targets["plugin_delegate"]
+        else:
+            assert after.validate_call("plugin_delegate") is None
+            delegate = after.targets["plugin_delegate"]
         assert "plugin_delegate" not in before.targets
-        assert set(after.targets["sub_agent"].parameters["properties"]) == {"task", "run_in_background"}
+        assert set(child.parameters["properties"]) == {"task", "run_in_background"}
         arguments = {"task": "check", "required_tools": [CHANNEL]}
         assert not (await child.invoke(arguments)).success
-        assert (await after.targets["plugin_delegate"].invoke(arguments)).success
+        assert (await delegate.invoke(arguments)).success
         child.set_parent_session_log(SimpleNamespace(header={"delegationDepth": 1}))
-        rejected = await after.targets["plugin_delegate"].invoke(arguments)
+        rejected = await delegate.invoke(arguments)
         assert not rejected.success and rejected.raw_output["code"] == "SUB_AGENT_DEPTH_LIMIT"
     finally:
         reset_model_tool_context(token)
-    assert "plugin_delegate" not in engine.prepare_tools().targets
+    expired = engine.prepare_tools()
+    assert "plugin_delegate" not in expired.targets and "plugin_delegate" not in expired.routed_targets
 
 
 @pytest.mark.parametrize("version", [1, 2])
@@ -148,7 +158,8 @@ async def test_plugin_channel_preserves_existing_tool_and_alias(plugin, version,
         assert target is existing
         context = ToolInvocationContext(child_budgets=(DelegatedBudget(512),))
         assert (await invoke_tool_once(target, {}, context)).content == "existing"
-        assert prepared.targets["sub_agent"] is child
+        assert agent.tools["sub_agent"] is child
+        assert ("sub_agent" in prepared.targets) is (version == 1)
     finally:
         reset_model_tool_context(token)
 

@@ -75,8 +75,11 @@ def prepare_tools(
         direct = {name: pair for name, pair in tool_exposure._stable_direct.items()
                   if name not in excluded and tool_exposure.is_model_tool_allowed(pair[0])}
         # Keep plugin capabilities out of the cached session prefix.
-        if delegate and "sub_agent" in direct and tool_exposure.is_model_tool_allowed(delegate):
-            direct[delegate.name] = (delegate, ToolDefinitionView.from_tool(delegate))
+        if delegate and tool_exposure.is_model_tool_allowed(parent) and tool_exposure.is_model_tool_allowed(delegate):
+            if "sub_agent" in direct:
+                direct[delegate.name] = (delegate, ToolDefinitionView.from_tool(delegate))
+            elif tool_exposure.is_discoverable(parent):
+                candidates_by_name[delegate.name] = delegate
         valid_refs = set(tool_exposure._search_refs)
         for text in tool_exposure._bootstrap_acked:
             try:

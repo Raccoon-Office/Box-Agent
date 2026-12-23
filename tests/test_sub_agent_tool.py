@@ -838,16 +838,15 @@ async def test_child_inherits_parent_read_write_and_search(tmp_path):
 
 @pytest.mark.parametrize("version", [1, 2])
 async def test_child_does_not_share_parent_planning_state(tmp_path, version):
-    from box_agent.tools.plan_tool import PlanReadTool, PlanStore, PlanWriteTool
     from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 
-    plan, todo = PlanStore(), TodoStore()
+    todo = TodoStore()
     child = SubAgentTool(llm=_make_llm(), parent_tools={}, workspace_dir=str(tmp_path))
     agent = Agent(llm_client=_make_llm(), system_prompt="test", workspace_dir=str(tmp_path),
-                  tools=[child, PlanReadTool(plan), PlanWriteTool(plan), TodoReadTool(todo), TodoWriteTool(todo)],
+                  tools=[child, TodoReadTool(todo), TodoWriteTool(todo)],
                   tool_interface_version=version)
     agent.set_goal("parent objective")
-    controls = {"goal_read", "goal_write", "todo_read", "todo_write", "plan_read", "plan_write"}
+    controls = {"goal_read", "goal_write", "todo_read", "todo_write"}
     assert controls <= agent.tools.keys()
     result = await child.invoke({"task": "Inspect"})
     assert result.success and controls.isdisjoint(result.raw_output["resolved_tools"])

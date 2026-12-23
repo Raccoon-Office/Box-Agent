@@ -14,7 +14,7 @@ from .registry import (
     _MIN_WAIT_TIMEOUT_MS,
     default_job_registry,
 )
-from ..output_capture import MAX_JOB_OUTPUT_CHARS, truncate_middle_output
+from ..output_capture import FAILURE_PREVIEW_CHARS, MAX_JOB_OUTPUT_CHARS, truncate_middle_output
 
 
 def _format_job_status_footer(job: BackgroundJob, *, user_steered: bool = False) -> str:
@@ -69,22 +69,21 @@ class _BaseJobTool(JobAwareTool):
             raw_output["dropped_chars"] = dropped
             raw_output["original_output_chars"] = len(body)
             raw_output["max_output_chars"] = MAX_JOB_OUTPUT_CHARS
-        if job.output_error:
-            diagnostic, diagnostic_dropped = truncate_middle_output(
-                complete_content, "error context", limit=8_000,
-            )
-            return ToolResult(
-                success=False,
-                content=content,
-                error=f"{job.output_error}\n{diagnostic}",
-                raw_output=raw_output,
-                persistence_content=complete_content if dropped or diagnostic_dropped else None,
-            )
+        model_context = None
+        if job.output_error and len(complete_content) + len(job.output_error) > FAILURE_PREVIEW_CHARS:
+            from ...tool_result_storage import generate_preview
+
+            diagnostic, _ = generate_preview(job.output_error, max_chars=1_000)
+            preview, _ = generate_preview(complete_content, max_chars=FAILURE_PREVIEW_CHARS - len(diagnostic))
+            model_context = f"{preview}\n\nError: {diagnostic}"
+            complete_content += f"\n\nError: {job.output_error}"
         return ToolResult(
-            success=True,
+            success=not job.output_error,
             content=content,
+            error=job.output_error,
+            model_context=model_context,
             raw_output=raw_output,
-            persistence_content=complete_content if dropped else None,
+            persistence_content=complete_content if dropped or model_context is not None else None,
         )
 
 

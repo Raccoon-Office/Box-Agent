@@ -1198,7 +1198,9 @@ class MCPToolExposureManager:
             return current is not None and current.tool is tool and self._entry_is_allowed(current)
         live = self._live_candidates()
         if name == "plugin_delegate" and name not in live:
-            return getattr(live.get("sub_agent"), "plugin_delegate", None) is tool
+            parent = live.get("sub_agent")
+            return (getattr(parent, "plugin_delegate", None) is tool and self.is_model_tool_allowed(parent)
+                    and ("sub_agent" in (self._stable_direct or {}) or self._stable_candidates.get(name) is tool))
         return live.get(name) is tool
 
     def pending_bootstrap_descriptions(

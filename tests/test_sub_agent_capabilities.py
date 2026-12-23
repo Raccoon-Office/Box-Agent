@@ -115,7 +115,7 @@ def test_eager_mcp_name_collision_cannot_borrow_local_permissions(
 
 @pytest.mark.parametrize("name", [
     "sub_agent", "plugin_delegate", "unknown_remote",
-    "plan_read", "plan_write", "todo_read", "todo_write", "goal_read", "goal_write",
+    "todo_read", "todo_write", "goal_read", "goal_write",
     "tool_search", "call_tool", "create_scheduled_task", "read_video", "request_user_input",
 ])
 def test_parent_only_or_unknown_tools_are_not_delegated(name):

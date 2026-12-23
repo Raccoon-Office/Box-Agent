@@ -514,17 +514,17 @@ async def test_nested_tool_calls_do_not_consume_parent_tool_budget(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("managed", [False, True])
 async def test_child_loop_rejects_delegation_and_parent_state_without_changing_parent_tools(managed):
-    from box_agent.tools.plan_tool import PlanReadTool, PlanStore
+    from box_agent.tools.todo_tool import TodoReadTool, TodoStore
     from tests.test_managed_kernel_services import managed_services
 
     child = SubAgentTool(llm=MockLLM([]), parent_tools={})
     tools = {child.name: child, "plugin_delegate": child.plugin_delegate, "echo": EchoTool(),
-             "plan_read": PlanReadTool(PlanStore())}
+             "todo_read": TodoReadTool(TodoStore())}
     calls = [
         ToolCall(id=name, type="function", function=FunctionCall(name=name, arguments={"task": "nested"}))
         for name in ("sub_agent", "delegate_task", "sessions_spawn", "plugin_delegate")
     ]
-    calls.append(ToolCall(id="plan", type="function", function=FunctionCall(name="plan_read", arguments={})))
+    calls.append(ToolCall(id="todo", type="function", function=FunctionCall(name="todo_read", arguments={})))
     llm = MockLLM([
         LLMResponse(content="", tool_calls=calls, finish_reason="tool"),
         LLMResponse(content="", tool_calls=_echo_tool_calls(1), finish_reason="tool"),

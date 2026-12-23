@@ -17,6 +17,8 @@ Configured first-party `web_search` and `web_extract` have local, stable schemas
 
 In version 2, use `tool_search` with `tool_names` to discover the built-in `generate_image` or `sub_agent` when available. Use the returned `tool_ref` with `call_tool`. Version 1 and sessions with `tools.on_demand_tool_exposure` set to `false` continue to offer these tools directly.
 
+When a plugin registers progress channels, the runtime delivers a separate `plugin_delegate` schema for the current turn. The plugin's wait, read and cancel controls use that reference. The `sub_agent` schema keeps the same two arguments throughout the session.
+
 Enabled `inspect_images`, `bash`, `job_list`, `job_output`, `job_kill`, and `execute_code` are directly callable from the first request. Background controls do not wait for the first shell to start and do not receive deferred `call_tool` descriptions. Reading or stopping a job requires a valid `job_id` belonging to the session.
 
 Use `tool_search` to discover `query_jsonl`, `create_scheduled_task`, `read_video`, `read_email`, and `extract_email_attachment` when available. The same discovery path applies to host runtime inspection, managed memory reads, and experience search. Their schemas arrive in search results. The direct tool array stays fixed, including when background commands start and stop.
