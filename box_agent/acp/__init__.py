@@ -4314,7 +4314,11 @@ class BoxACPAgent:
             if response.stop_reason == "cancelled":
                 if control.needs_runtime_replacement:
                     self._start_cancelled_retirement(session_id, state)
-                response.field_meta["cleanup_pending"] = control.needs_runtime_replacement
+                # Cancellation can also win after the inner turn produced a reply.
+                response.field_meta.update(
+                    lastStopReason="cancelled", runStatus="cancelled", completed=False,
+                    cleanup_pending=control.needs_runtime_replacement,
+                )
             return response
 
         try:
@@ -5281,26 +5285,23 @@ class BoxACPAgent:
         finally:
             reset_token_meter(attachment_meter_token)
 
-        # Preparation can be cancelled before the run's normal finalizer owns
-        # the task registry. Settle that record before returning the reply.
+        async def finish_execution(status: str) -> None:
+            try:
+                await run_session_io(
+                    finish_task, state.agent.workspace_dir, task_context, execution_status=status,
+                )
+            except Exception as exc:
+                log.warn("task_registry/finish_failed", session_id=session_id,
+                         task_id=task_id, error=str(exc))
+
         try:
             await self._ensure_mcp_loaded()
             await self._ensure_skills_loaded()
         except asyncio.CancelledError:
             if not state.cancelled:
                 raise
-            try:
-                await run_session_io(
-                    finish_task, state.agent.workspace_dir, task_context,
-                    execution_status="cancelled",
-                )
-            except Exception as exc:
-                log.warn("task_registry/finish_failed", session_id=session_id,
-                         task_id=task_id, error=str(exc))
-            return PromptResponse(stop_reason="cancelled", field_meta=response_metadata({
-                "turnId": turn_id, "ok": True,
-                "lastStopReason": "cancelled", "runStatus": "cancelled", "completed": False,
-            }))
+            await finish_execution("cancelled")
+            return PromptResponse(stop_reason="cancelled", field_meta={"ok": True})
 
         # Refresh skills so officev3-authored skills are available mid-session
         if state.skill_loader:
@@ -5610,6 +5611,7 @@ class BoxACPAgent:
                     },
                 )
             if state.cancelled:
+                await finish_execution("cancelled")
                 raise
             state.last_error = "Agent execution was interrupted unexpectedly."
             stop_reason = StopReason.ERROR.value
@@ -5708,30 +5710,19 @@ class BoxACPAgent:
             and state.agent.goal is not None
             and state.agent.goal.status != "complete"
         )
+        failed = stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
         execution_status = (
             "cancelled"
-            if cancelled_during_preparation
+            if state.cancelled or stop_reason == StopReason.CANCELLED.value
             else "waiting_for_user"
             if waiting_for_user
             else "error"
-            if stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
+            if failed
             else "incomplete"
             if wrap_up_incomplete
             else "completed"
         )
-        try:
-            finish_task(
-                state.agent.workspace_dir,
-                task_context,
-                execution_status=execution_status,
-            )
-        except Exception as exc:
-            log.warn(
-                "task_registry/finish_failed",
-                session_id=session_id,
-                task_id=task_id,
-                error=str(exc),
-            )
+        await finish_execution(execution_status)
         turn_total_tokens = turn_meter.total_tokens if turn_meter else 0
         duration_ms = int((perf_counter() - prompt_start) * 1000)
 
@@ -5792,7 +5783,6 @@ class BoxACPAgent:
             and state.agent.goal.status == "active"
         ):
             acp_stop_reason = "max_turn_requests"
-        failed = stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
         if wrap_up_incomplete and stop_reason == StopReason.END_TURN.value:
             acp_stop_reason = "max_turn_requests"
         # ACP has no generic error stop reason. Keep stopReason protocol-valid
@@ -5802,23 +5792,8 @@ class BoxACPAgent:
             "ok": not failed,
             "error": (state.last_error or "Agent execution failed.") if failed else None,
             "lastStopReason": stop_reason,
-            "runStatus": (
-                "cancelled"
-                if cancelled_during_preparation
-                else "waiting_for_user"
-                if waiting_for_user
-                else "error"
-                if failed
-                else "incomplete"
-                if wrap_up_incomplete
-                else "completed"
-            ),
-            "completed": (
-                not failed
-                and not cancelled_during_preparation
-                and not waiting_for_user
-                and not wrap_up_incomplete
-            ),
+            "runStatus": execution_status,
+            "completed": execution_status == "completed",
             "paused": False,
             "usage": {
                 "totalTokens": turn_total_tokens,

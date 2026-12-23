@@ -2538,7 +2538,7 @@ If the user forbids installation, do not install packages or trigger environment
             for f in sorted(new_files):
                 if f.is_file() and f.suffix.lower() in artifact_exts:
                     tag = f"[{f.name}]"
-                    if tag not in "\n".join(images):
+                    if tag not in stdout and not any(tag in image for image in images):
                         images.append(tag)
 
             content_parts = []

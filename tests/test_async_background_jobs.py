@@ -395,20 +395,25 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
     assert inject_queue.terminal_receipts() == []
 
 
-@pytest.mark.parametrize("mode", ["bash", "promoted", "python", "spilled"])
+@pytest.mark.parametrize("mode", ["bash", "promoted", "python", "python-preview", "spilled"])
 @pytest.mark.parametrize("wait", [False, True])
 async def test_background_script_reports_artifact_and_observes_result_once(tmp_path, monkeypatch, mode, wait):
     from box_agent.tools.engine.budget import ToolBudgetState
     from box_agent.tool_result_storage import ToolResultStorage
 
     registry = BackgroundJobRegistry()
-    if mode == "python":
+    if mode in {"python", "python-preview"}:
         tool = JupyterSandboxTool(workspace_dir=str(tmp_path), job_registry=registry)
         monkeypatch.setitem(tool._sessions, "artifact", SimpleNamespace(is_alive=lambda: True, workspace=tmp_path))
         monkeypatch.setattr(tool, "_get_sandbox_env", lambda: SimpleNamespace(ensure_ready=lambda **kw: asyncio.sleep(0)))
 
         async def execute(*args):
             (tmp_path / "out.csv").write_text("data")
+            if mode == "python-preview":
+                from box_agent.tools.output_capture import bound_output_text
+
+                output = bound_output_text("x" * 70_000 + "\n[out.csv]\n", tmp_path / ".box-agent", with_reference=True)
+                return output, [], None
             return "", [], None
 
         monkeypatch.setattr(tool, "_execute_owned_code", execute)
@@ -450,7 +455,10 @@ async def test_background_script_reports_artifact_and_observes_result_once(tmp_p
     assert events[-1].stop_reason == StopReason.END_TURN
     assert registry.list_jobs()[0].status == "completed"
     assert [(e.tool_call_id, e.filename) for e in events if isinstance(e, ArtifactEvent)] == [("producer", "out.csv")]
-    if mode == "spilled":
+    if mode == "python-preview":
+        assert len(observed) == 1 and observed[0].count("[out.csv]") == 1
+        assert "Full output saved to:" in observed[0]
+    elif mode == "spilled":
         assert len(observed) == 1 and "[out.csv]" not in observed[0]
         if wait:
             assert next(tmp_path.rglob("job-*.txt")).read_text().count("[out.csv]") == 1
@@ -1123,7 +1131,8 @@ async def test_execute_code_foreground_timeout_promotes_to_background_and_guards
     async def fake_execute_owned(_fn, _session, _code: str, exec_timeout: int):
         observed_timeouts.append(exec_timeout)
         await release.wait()
-        return ("cell-finished-output", [], None)
+        (tmp_path / "late.csv").write_text("data")
+        return ("[late.csv]\ncell-finished-output", [], None)
 
     tool._sessions[session_key] = _StubSession()  # type: ignore[assignment]
     tool._get_sandbox_env = lambda: type(  # type: ignore[method-assign]
@@ -1148,6 +1157,7 @@ async def test_execute_code_foreground_timeout_promotes_to_background_and_guards
         done = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000)
         assert done.success
         assert "cell-finished-output" in done.content
+        assert done.content.count("[late.csv]") == 1
         assert "status: completed" in done.content
         assert session_key not in tool._busy_kernels
     finally:
