@@ -94,8 +94,9 @@ async def invoke_tool_once(
     denials = context.deletion_denials
     check_denials = denials is not None and bool(denials.paths) and tool.name in {"bash", "execute_code"}
     ledgers = current_budgets()
-    if getattr(tool, "name", "") == "sub_agent" and (ledgers or context.child_budgets):
-        if not (getattr(tool, "supports_delegated_budget", False) and (
+    delegates = getattr(tool, "supports_delegated_budget", False)
+    if (ledgers or context.child_budgets) and (delegates or getattr(tool, "name", "") == "sub_agent"):
+        if not (delegates and (
             isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False)
         )):
             return ToolResult(success=False, error="DELEGATED_BUDGET_UNSUPPORTED: sub_agent must honor invocation context budgets")

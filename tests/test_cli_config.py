@@ -322,25 +322,6 @@ def test_config_sub_agent_token_limit_defaults_and_overrides(tmp_path: Path, ove
     assert cli.Config.from_yaml(override_path).agent.sub_agent_token_limit == override
 
 
-def test_config_batch_synthesis_timeout_defaults_and_overrides(tmp_path: Path) -> None:
-    default_path = tmp_path / "default.yaml"
-    _write_config(default_path)
-    assert (
-        cli.Config.from_yaml(default_path).agent.sub_agent_batch_synthesis_timeout_seconds
-        == 600.0
-    )
-
-    override_path = tmp_path / "override.yaml"
-    _write_config(override_path)
-    with override_path.open("a", encoding="utf-8") as f:
-        f.write("sub_agent_batch_synthesis_timeout_seconds: 123.5\n")
-
-    assert (
-        cli.Config.from_yaml(override_path).agent.sub_agent_batch_synthesis_timeout_seconds
-        == 123.5
-    )
-
-
 def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> None:
     default_path = tmp_path / "default.yaml"
     _write_config(default_path)
@@ -351,9 +332,6 @@ def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> Non
     assert defaults.web_search.concurrency == 5
     assert defaults.inspect_images.concurrency == defaults.read_video.concurrency == 5
     assert defaults.web_search.total_calls == 80
-    assert defaults.sub_agent.general_max_steps == 80
-    assert defaults.sub_agent.general_max_tool_calls == 48
-    assert defaults.sub_agent.no_progress_steps == 8
 
     override_path = tmp_path / "override.yaml"
     _write_config(override_path)
@@ -386,8 +364,7 @@ def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> Non
     assert limits.web_search.deep_research_total_calls == 150
     assert limits.general.max_tool_calls is None
     assert limits.general.max_delegated_tool_calls == 333
-    assert limits.sub_agent.general_max_steps == 20
-    assert limits.sub_agent.legacy_max_steps == 60
+    assert "sub_agent" not in limits.model_dump()
 
 
 def test_config_example_does_not_pin_tool_limit_defaults(
@@ -483,10 +460,6 @@ def test_retired_web_search_batch_size_is_ignored_and_cannot_be_set(tmp_path, mo
         (("web_search", "total_calls"), 512),
         (("web_search", "deep_research_total_calls"), 512),
         (("search_files", "consecutive_empty_limit"), 50),
-        (("sub_agent", "general_max_steps"), 256),
-        (("sub_agent", "general_max_tool_calls"), 256),
-        (("sub_agent", "legacy_max_steps"), 256),
-        (("sub_agent", "no_progress_steps"), 50),
     ],
 )
 def test_tool_limit_upper_bounds(path: tuple[str, str], maximum: int) -> None:

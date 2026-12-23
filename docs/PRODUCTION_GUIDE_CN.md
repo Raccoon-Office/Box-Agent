@@ -236,7 +236,6 @@ max_parallel_tools: 8
 parallel_tool_timeout_seconds: 1800
 provider_stale_seconds: 300
 sub_agent_token_limit: null
-sub_agent_batch_synthesis_timeout_seconds: 600
 ```
 
 命令行和桌面端的主 Agent 不限制每轮总步数和直接调用工具的总次数。
@@ -251,13 +250,10 @@ Agent 可以重新尝试原操作。合法的无参数调用可以重复执行�
 
 `max_parallel_tools` 限制单步中 `parallel_safe` 调用并发量，`parallel_tool_timeout_seconds` 限制一个
 并发批次，`provider_stale_seconds` 限制 Provider 流连续无新数据的等待时间，
-`sub_agent_token_limit` 默认 `null`，按实际子模型能力推导安全输入预算；显式正数只作为
-额外上限。最后一项只
-限制传入 `files` 时推导出的无工具综合请求。将最后一项设为 `0` 只会关闭这层额外限制，
-不会关闭 provider timeout。批处理策略还包含文件数量与内容硬限制，详见
-[子 Agent 委派](SUB_AGENT_DELEGATION_CN.md)。
+`sub_agent_token_limit` 默认 `null`，按实际子模型能力推导安全输入预算。显式正数只作为额外上限。
+子 Agent 继承主 Agent 的执行上限，同一轮默认共享 512 次工具执行额度。详见[子 Agent 委派](SUB_AGENT_DELEGATION_CN.md)。
 
-子 Agent 和通过 SDK 显式指定步数上限的任务用完步数后，最多再请求一次总结。
+通过 SDK 显式指定步数上限的任务用完步数后，最多再请求一次总结。
 这一阶段的工具调用会收到额度用尽的提示。总结会流式输出并保存，若内容为空则显示步数上限提示。
 停止原因仍为 `max_steps`（ACP 中为 `max_turn_requests`），此时任务可能尚未完成。
 

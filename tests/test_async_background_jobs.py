@@ -179,16 +179,59 @@ def test_withdrawing_job_notices_preserves_user_steering_and_receipts():
 def test_legacy_bash_output_and_bash_kill_are_removed():
     assert not hasattr(bash_tool, "BashOutputTool")
     assert not hasattr(bash_tool, "BashKillTool")
-    assert "run_in_background" in SubAgentTool.parameters.fget(object.__new__(SubAgentTool))["properties"]
+    assert set(SubAgentTool.parameters["properties"]) == {"task", "run_in_background"}
     assert "run_in_background" in JupyterSandboxTool.parameters.fget(object.__new__(JupyterSandboxTool))["properties"]
 
 
 def test_registry_from_tool_catalog_reuses_session_and_isolates_children():
-    registry = BackgroundJobRegistry()
+    registry = BackgroundJobRegistry(owner_id="session")
     tools = {"job_output": JobOutputTool(), "job_list": JobListTool(job_registry=registry)}
     assert BackgroundJobRegistry.for_run(tools, nested=False) is registry
     child = BackgroundJobRegistry.for_run(tools, nested=True)
     assert child is not None and child is not registry and child is not default_job_registry()
+    assert child.default_owner_id == registry.default_owner_id
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_child_job_controls_read_large_results_and_cannot_stop_parent(tmp_path, version):
+    from box_agent.agent import Agent
+
+    registry = BackgroundJobRegistry(owner_id="session")
+    parent_job = registry.register_job(kind="bash", label="parent")
+    controls = [cls(job_registry=registry, process_owner_id="session")
+                for cls in (JobListTool, JobOutputTool, JobKillTool)]
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="session", job_registry=registry)
+    child_ids = []
+
+    def worker(step, messages, tools):
+        def invoke(name, **args):
+            return _reply(tool_calls=[ToolCall(id=str(step), type="function",
+                                               function=FunctionCall(name=name, arguments=args))])
+
+        results = [str(m.content) for m in messages if m.role == "tool"]
+        if step == 1:
+            assert {t.name for t in controls} <= {t.name for t in tools}
+            return invoke("job_kill", job_id=parent_job.job_id)
+        if step == 2:
+            assert "Job not found" in results[-1]
+            return invoke("bash", command=f'''{sys.executable} -c "print('x'*3000)"''', run_in_background=True)
+        if step == 3:
+            child_ids.append(results[-1].split("ID: ")[1].split()[0])
+            return invoke("job_list")
+        if step == 4:
+            assert child_ids[0] in results[-1] and parent_job.job_id not in results[-1]
+            return invoke("job_output", job_id=child_ids[0], wait=True)
+        assert results[-1].count("x" * 3000) == 1
+        return _reply("verified")
+
+    child = SubAgentTool(llm=_ScriptedLLM(worker), parent_tools={}, workspace_dir=str(tmp_path))
+    agent = Agent(llm_client=child._llm, system_prompt="test", tools=[bash, *controls, child],
+                  workspace_dir=str(tmp_path), tool_interface_version=version)
+    assert all(child._resolve_child_tools()[t.name] is t for t in controls)
+    result = await asyncio.wait_for(child.invoke({"task": "Check job output"}), 10)
+    assert result.success and result.content == "verified", result.error
+    assert registry.list_jobs() == [parent_job] and parent_job.is_active
+    registry.settle(parent_job.job_id, status="completed", cause="producer")
 
 
 @pytest.mark.asyncio
@@ -221,12 +264,22 @@ async def test_bash_background_lifecycle_with_job_tools_and_owner_fence(tmp_path
         listed = await job_list.execute()
         assert listed.success
         assert job_id in listed.content
+        assert "(turn)" not in listed.content
+        assert "lifetime" not in listed.raw_output["jobs"][0]
 
-        out = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000, wait_for="completion")
+        out = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000)
         assert out.success
         assert "hello-job" in out.content
         assert "bye-job" in out.content
         assert "status: completed" in out.content
+
+        listed = await job_list.execute()
+        assert "(turn)" not in listed.content and "producer" not in listed.content
+        summary, = listed.raw_output["jobs"]
+        assert set(summary) == {"jobId", "kind", "label", "status", "startedAt", "finishedAt", "exitCode"}
+        assert summary["status"] == "completed" and summary["exitCode"] == 0
+        assert out.raw_output["job"]["cause"] == "producer"
+        assert out.raw_output["job"]["lifetime"] == "turn"
 
         # Killing an already finished job succeeds cleanly.
         killed = await job_kill.execute(job_id=job_id)
@@ -257,7 +310,7 @@ async def test_bash_foreground_timeout_promotes_to_background_job(tmp_path: Path
         assert "part1" in res.stdout
 
         # Promoted process stays alive and delivers remaining output on completion.
-        done = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000, wait_for="completion")
+        done = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000)
         assert done.success
         assert "part2" in done.content
         assert "status: completed" in done.content
@@ -464,7 +517,7 @@ async def test_steering_wakes_parked_turn_without_killing_job_and_releases_job_o
 
         asyncio.create_task(steer_wait())
         waited = await asyncio.wait_for(
-            job_output.execute(job_id=jid2, wait=True, timeout_ms=10_000, wait_for="completion"),
+            job_output.execute(job_id=jid2, wait=True, timeout_ms=10_000),
             timeout=2.0,
         )
         assert waited.success
@@ -854,7 +907,10 @@ async def test_run_control_cancel_stops_parked_turn_and_cancels_turn_jobs(tmp_pa
 @pytest.mark.asyncio
 async def test_parallel_sub_agent_batch_timeout_promotes_to_background_without_wrapup(tmp_path: Path):
     """Parallel batch timeout adopts a sub_agent-like tool to background instead of stopping for wrap-up."""
+    from unittest.mock import AsyncMock
+
     from box_agent.tools.base import current_parallel_tool_window
+    from box_agent.tools.billing import confirmation, confirm_billing
 
     saw_parallel_window: list[bool] = []
     started_slow = asyncio.Event()
@@ -889,6 +945,7 @@ async def test_parallel_sub_agent_batch_timeout_promotes_to_background_without_w
                 await release_slow.wait()
                 # If a ParallelToolWindow were attached, checking wrapping_up() here would stop early.
                 assert window is None
+                assert not await confirm_billing("image_generation")
                 return ToolResult(success=True, content=f"completed full work: {task}")
             return ToolResult(success=True, content=f"fast done: {task}")
 
@@ -940,6 +997,8 @@ async def test_parallel_sub_agent_batch_timeout_promotes_to_background_without_w
         Message(role="user", content="Run two sub-agents in parallel."),
     ]
     services = _services_for(llm, tools)
+    confirm = AsyncMock(return_value=True)
+    token = confirmation.set(confirm)
 
     try:
         events = await asyncio.wait_for(
@@ -961,7 +1020,9 @@ async def test_parallel_sub_agent_batch_timeout_promotes_to_background_without_w
         assert done.stop_reason == StopReason.END_TURN
         assert done.final_content == "All parallel sub-agents completed."
         assert not registry.has_active_turn_jobs("sess-par-sub")
+        confirm.assert_not_awaited()
     finally:
+        confirmation.reset(token)
         release_slow.set()
         await registry.cancel_all(cause="shutdown")
 
@@ -1012,7 +1073,7 @@ async def test_execute_code_foreground_timeout_promotes_to_background_and_guards
 
         # Release the cell and verify full output is delivered and busy lock clears.
         release.set()
-        done = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000, wait_for="completion")
+        done = await job_output.execute(job_id=job_id, wait=True, timeout_ms=5000)
         assert done.success
         assert "cell-finished-output" in done.content
         assert "status: completed" in done.content
@@ -1318,35 +1379,22 @@ async def test_nested_subagent_with_parent_bash_does_not_unbind_parent_registry(
 
 
 @pytest.mark.asyncio
-async def test_job_output_filter_applies_when_withdrawing_pending_notice(tmp_path: Path):
-    """Withdrawing a pending completion notice preserves raw lines so filter_str still filters them."""
-    registry = BackgroundJobRegistry(owner_id="sess-filter")
+@pytest.mark.parametrize("extra", [{"wait_for": "output"}, {"filter_str": "ERROR"}])
+async def test_removed_job_output_arguments_do_not_consume_pending_notice(extra):
+    registry = BackgroundJobRegistry()
     queue = InjectionManager()
-    registry.bind_run(inject_queue=queue, turn_id="t1")
-
-    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-filter", job_registry=registry)
-    job_output = JobOutputTool(job_registry=registry, process_owner_id="sess-filter")
-
-    started = await bash.execute(
-        command="printf 'INFO: ignore me\\nERROR: keep me\\n'",
-        run_in_background=True,
-    )
-    assert started.success and started.bash_id
-    job = registry.get(started.bash_id, "sess-filter")
-    assert job is not None
-    await asyncio.wait_for(job._finished.wait(), timeout=5.0)
-    assert not queue.empty()  # Notice is pending, not yet committed
-
-    filtered = await job_output.execute(job_id=job.job_id, filter_str="ERROR:")
-    assert filtered.success
-    assert "ERROR: keep me" in filtered.content
-    assert "INFO: ignore me" not in filtered.content
-    assert queue.empty()  # Pending notice was withdrawn
-
-    # Subsequent read has no leftover lines.
-    again = await job_output.execute(job_id=job.job_id)
-    assert "(no new output)" in again.content
-    registry.unbind_run()
+    registry.bind_run(inject_queue=queue)
+    job = registry.register_job(kind="bash", label="test")
+    job.append_output(b"INFO\nERROR\n")
+    registry.settle(job.job_id, status="completed", cause="producer", exit_code=0)
+    tool = JobOutputTool(job_registry=registry)
+    rejected = await tool.invoke({"job_id": job.job_id, **extra})
+    assert rejected.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert not queue.empty()
+    result = await tool.invoke({"job_id": job.job_id})
+    assert result.success and "INFO\nERROR" in result.content
+    assert queue.empty()
+    assert "(no new output)" in (await tool.execute(job.job_id)).content
 
 
 @pytest.mark.asyncio
@@ -1587,23 +1635,23 @@ async def test_jupyter_reserves_before_start_and_cancel_check_is_not_recursive(t
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell syntax")
-async def test_promoted_bash_preserves_output_and_file_reservation(tmp_path):
+async def test_promoted_bash_preserves_output_and_continues_writing(tmp_path):
     registry = BackgroundJobRegistry()
     tool = BashTool(workspace_dir=str(tmp_path), job_registry=registry, default_timeout_seconds=1)
     try:
         result = await tool.execute(
             command="printf '%080000d' 0; while [ ! -e go ]; do sleep .05; done; "
-                    "test -e reserved.txt && printf done > reserved.txt",
-            temporary_files=["reserved.txt"],
+                    "printf done > result.txt",
         )
         assert result.success and "BACKGROUND_JOB_PROMOTED" == result.raw_output["code"]
         assert len(result.content) < 51000 and result.bash_id in result.content
         assert "0" * 80000 in result.persistence_content
-        assert (tmp_path / "reserved.txt").exists()
+        assert not (tmp_path / "result.txt").exists()
         (tmp_path / "go").touch()
-        completed = await registry.read_output(result.bash_id, wait=True, wait_for="completion", timeout_ms=3000)
+        completed = await registry.read_output(result.bash_id, wait=True, timeout_ms=3000)
         assert completed.job.status == "completed"
-        assert tool.owned_file_cleanup.may_remove("reserved.txt", tmp_path)
+        assert (tmp_path / "result.txt").read_text() == "done"
+        assert not tool.owned_file_cleanup.may_remove("result.txt", tmp_path)
     finally:
         await registry.cancel_all()
 
@@ -1665,7 +1713,7 @@ async def test_resume_repairs_service_finished_between_handles(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("full", [True, False])
-async def test_sub_agent_timeout_preserves_checkpoint_or_detaches_progress(monkeypatch, full):
+async def test_sub_agent_timeout_preserves_artifact_or_detaches_progress(monkeypatch, full):
     child = SubAgentTool(llm=object(), parent_tools={})
     registry = BackgroundJobRegistry(max_concurrent_jobs=1)
     if full:
@@ -1683,7 +1731,7 @@ async def test_sub_agent_timeout_preserves_checkpoint_or_detaches_progress(monke
     monkeypatch.setattr("box_agent.tools.engine.scheduler.perf_counter", lambda: 1.0 if queues else 0.0)
 
     async def run_child(*, queue, handoff, **kwargs):
-        handoff.completed["one"] = "first done"
+        handoff.artifacts["one.txt"] = "abc"
         queues.append(queue)
         queue.put_nowait("before timeout")
         await release.wait()
@@ -1692,22 +1740,18 @@ async def test_sub_agent_timeout_preserves_checkpoint_or_detaches_progress(monke
         return ToolResult(success=True, content="finished")
 
     monkeypatch.setattr(child, "_run_general_loop", run_child)
-    request = ToolInvocationRequest("sub", child.name, {
-        "task": "Do both", "required_tools": [],
-        "work_items": [{"id": "one", "task": "First"}, {"id": "two", "task": "Second"}],
-    })
+    request = ToolInvocationRequest("sub", child.name, {"task": "Do both"})
     try:
         records = await asyncio.wait_for(_collect_events(scheduler.invoke_parallel([request])), 2)
         assert records[0].event == "before timeout"
         raw = records[-1].outcomes[0].result.raw_output
         if full:
-            assert raw["code"] == "SUB_AGENT_TIMEOUT" and raw["resume_from"]
-            assert raw["completed_items"] == [{"id": "one", "summary": "first done"}]
-            assert raw["remaining_item_ids"] == ["two"]
+            assert raw["code"] == "SUB_AGENT_TIMEOUT" and "resume_from" not in raw
+            assert raw["artifacts"] == [{"path": "one.txt", "sha256": "abc"}]
         else:
             assert raw["code"] == "BACKGROUND_JOB_PROMOTED"
             release.set()
-            read = await registry.read_output(raw["job_id"], wait=True, wait_for="completion", timeout_ms=2000)
+            read = await registry.read_output(raw["job_id"], wait=True, timeout_ms=2000)
             assert read.output == "finished" and queues[0].empty()
     finally:
         release.set()

@@ -64,27 +64,29 @@ result = await client.run(RunRequest(
 
 ## ACP 会话与后台任务
 
-用 `job_list` 列出当前会话的后台任务。启动或超时转入后台时，从结果的
+用 `job_list` 查看任务 ID、类型、标签、状态、开始时间，以及已有的退出码和结束时间。
+列表不再返回 `lifetime` 和 `cause`。启动或超时转入后台时，从结果的
 `raw_output.job_id` 取任务 ID，传给 `job_output` 或 `job_kill`。
-Bash 结果的 `bash_id` 保留相同的值。插件委派仍用 `wait_for` 和
+Bash 结果的 `bash_id` 保留相同的值。已注册通道的本机插件通过 `plugin_delegate` 使用 `wait_for` 和
 `read_result` 收取结果，避免同一任务被重复消费。
 
-- Bash 调用只接受 `command`、`run_in_background` 和 `temporary_files`。旧调用请移除 `timeout` 和 `lifetime`。前台等待时间由 `bash_default_timeout_seconds` 配置。超时转入后台时，使用返回的 `job_id` 查询进度，避免重复执行。
+- Bash 只接受 `command` 和 `run_in_background`。旧调用请移除 `timeout`、`lifetime`、`temporary_files`。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。前台等待时间由 `bash_default_timeout_seconds` 配置。超时转入后台时，使用返回的 `job_id` 查询进度，避免重复执行。
 - Bash 后台任务只在当前轮次运行。正常结束前会等待任务完成并通知模型。预览服务用完后请调用 `job_kill`，用户取消时运行时会请求停止本轮任务。
 - Bash 以主进程退出码为准，退出后最多再收集 500ms 的标准输出和错误输出。需要等子进程时，请在命令中显式等待，例如 `bash(command="build & wait $!")`。
 - 运行时重启后不会自动重跑任务。若日志只有启动记录且找不到原任务，会标记为 `lost`。重试可能有副作用的操作前，应先检查实际结果。
 
-例如，`job_output(job_id="bash-123", wait=true, timeout_ms=5000)` 最多等 5 秒，
-有匹配的新输出、任务结束或用户输入时提前返回。默认不等待。开启等待后，
-`timeout_ms` 默认 30000，范围 1 至 300000。只想等任务结束时加
-`wait_for="completion"`。等待超时保留任务，查询成功时仍需检查任务状态和退出码。
+`job_output(job_id="bash-123")` 立即读取已有输出，适合查看进度或获取预览服务端口。
+`job_output(job_id="bash-123", wait=true, timeout_ms=5000)` 最多等 5 秒，期间出现新输出会继续等待，
+任务结束或用户补充消息时提前返回。`timeout_ms` 默认 30000，范围 1 至 300000。
+等待超时会返回已有输出，任务仍可继续。查询成功时仍需检查任务状态和退出码。
+旧的 `job_output` 调用请移除 `wait_for` 和 `filter_str`，需要筛选时在读取后处理。
 
 停止请求发出后，任务可能处于 `stopping`。执行者退出前仍占用名额和写入权限。
 例如，收到停止请求后仍成功写完文件的任务，最终状态可以是 `completed`。
 任务失败为 `failed`，确定取消为 `cancelled`。
 
 Bash 输出按行增量读取，未换行的尾部在下一次换行或输出结束时可读。
-`filter_str` 会消费不匹配的行。每个任务的输出缓冲默认超过 256 KiB 后转存临时文件。
+每个任务的输出缓冲默认超过 256 KiB 后转存临时文件。
 普通后台任务的完成通知默认最多展示 2 KiB 结果。用 `job_output` 可以读取剩余内容。
 配置了工具结果存储时，超过 64 KiB 的非流式结果会保存到文件，`job_output` 返回预览和文件路径。
 
@@ -104,7 +106,11 @@ Bash 输出按行增量读取，未换行的尾部在下一次换行或输出结
 
 ## 委派硬预算
 
-配置 `max_delegated_tool_calls` 后，内置子 Agent 的工具执行共享祖先账本。该限额独立于父级直接调用和子任务自身额度。已进入执行的失败/取消不退款，权限请求等明确未执行尝试释放扣费。完成回报只作统计。
+`sub_agent` 仅接受 `task` 和可选的 `run_in_background`。子任务沿用主 Agent 的权限和执行上限，显式配置的 `max_steps` 与 `max_tool_calls` 在每个循环内独立计数。
+
+标准 Agent 每轮默认允许 512 次委派工具执行。直接调用 `run_agent_loop` 时用 `max_delegated_tool_calls` 指定额度。所有前台和后台子任务共享该额度，主 Agent 直接调用工具独立计数。仅申请权限的尝试释放预留额度，实际执行后失败或取消仍计一次。详见[子 Agent 委派](../../SUB_AGENT_DELEGATION_CN.md)。
+
+SDK 集成请移除 `HostBindings.capability_state_provider` 及工作区工具工厂的同名参数。Skill 访问过滤继续通过 `HostBindings.skill_access_filter` 绑定到会话读取工具，无需再传给 `add_workspace_tools`。子任务每次启动时读取会话的可用工具。
 
 自定义同名 `sub_agent` 必须支持调用上下文、声明 `supports_delegated_budget=True`，并在子作用域绑定 `context.child_budgets`、使用共享工具调用入口。声明属于可信插件契约，不是安全隔离；未接入的实现会被明确拒绝。未配置父级委派限制时保留旧行为。
 

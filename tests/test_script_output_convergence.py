@@ -91,7 +91,7 @@ def call(name, index, **arguments):
 
 def budget():
     return ToolBudgetState(tool_call_limits={}, max_tool_calls=None,
-                          max_delegated_tool_calls=None, search_files_empty_result_limit=3)
+                          search_files_empty_result_limit=3)
 
 
 @pytest.mark.asyncio

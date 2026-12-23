@@ -24,19 +24,17 @@ def make_symlink(link, target, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_declared_new_screenshots_can_be_cleaned_without_approval(tmp_path):
-    task = tmp_path / "report"
-    task.mkdir()
+async def test_bash_created_files_require_ordinary_cleanup_approval(tmp_path):
     tool = BashTool(workspace_dir=str(tmp_path))
-    result = await tool.execute(
-        command="printf image > report/top.png && printf image > report/mid.png",
-        temporary_files=["report/top.png", "report/mid.png"],
-    )
-    assert result.success, result.error
-    result = await tool.execute(command='cd ./report && rm -f top.png mid.png && ls -la')
-    assert result.success, result.error
-    assert result.permission_request is None
-    assert list(task.iterdir()) == []
+    assert (await tool.execute(command="printf image > qa.png")).success
+    result = await tool.execute(command="rm -f qa.png")
+    assert result.permission_request["requested_scope"] == "dangerous_command"
+    assert (tmp_path / "qa.png").read_bytes() == b"image"
+
+
+def register_temporary_file(tool, path):
+    path.write_bytes(b"image")
+    tool.owned_file_cleanup.record(str(path))
 
 
 @pytest.mark.asyncio
@@ -145,8 +143,7 @@ async def test_registered_image_with_quoted_brackets_uses_ordinary_approval(tmp_
 async def test_cleanup_never_adopts_foreign_changed_or_published_files(tmp_path, change):
     tool = BashTool(workspace_dir=str(tmp_path))
     path = tmp_path / "qa.png"
-    result = await tool.execute(command="printf image > qa.png", temporary_files=["qa.png"])
-    assert result.success
+    register_temporary_file(tool, path)
     if change == "foreign-session":
         tool = BashTool(workspace_dir=str(tmp_path))
     elif change == "modified":
@@ -181,7 +178,7 @@ async def test_cleanup_never_adopts_foreign_changed_or_published_files(tmp_path,
 async def test_cleanup_exception_does_not_weaken_other_dangerous_commands(tmp_path, command):
     tool = BashTool(workspace_dir=str(tmp_path))
     (tmp_path / "user.txt").write_text("user data")
-    assert (await tool.execute(command="printf image > qa.png", temporary_files=["qa.png"])).success
+    register_temporary_file(tool, tmp_path / "qa.png")
     result = await tool.execute(command=command)
     assert not result.success
     assert result.permission_request is not None
@@ -190,48 +187,22 @@ async def test_cleanup_exception_does_not_weaken_other_dangerous_commands(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", ["existing.png", "../outside.png", "alias/new.png"])
-async def test_temporary_declaration_cannot_claim_existing_or_escaped_paths(tmp_path, target):
-    (tmp_path / "existing.png").write_text("original")
-    if target == "alias/new.png":
-        make_symlink(tmp_path / "alias", tmp_path, target_is_directory=True)
+async def test_registered_screenshots_can_be_cleaned_without_approval(tmp_path):
+    task = tmp_path / "report"
+    task.mkdir()
     tool = BashTool(workspace_dir=str(tmp_path))
-    result = await tool.execute(command="touch executed", temporary_files=[target])
-    assert not result.success
-    assert not (tmp_path / "executed").exists()
-    assert (tmp_path / "existing.png").read_text() == "original"
-
-
-@pytest.mark.asyncio
-async def test_failed_temporary_declaration_leaves_no_reserved_placeholders(tmp_path):
-    (tmp_path / "existing.png").write_text("original")
-    tool = BashTool(workspace_dir=str(tmp_path))
-    result = await tool.execute(command="true", temporary_files=["new.png", "existing.png"])
-    assert not result.success
-    assert not (tmp_path / "new.png").exists()
-
-
-@pytest.mark.asyncio
-async def test_temporary_output_reservation_honors_filesystem_write_permission(tmp_path):
-    from types import SimpleNamespace
-
-    class ReadOnly:
-        def check(self, *, capability, **kwargs):
-            return SimpleNamespace(allowed=capability != "filesystem.write",
-                                   reason="read-only workspace", permission_request=None)
-
-    tool = BashTool(workspace_dir=str(tmp_path), permission_engine=ReadOnly())
-    result = await tool.execute(command="true", temporary_files=["reserved.png"])
-    assert not result.success
-    assert "read-only workspace" in result.error
-    assert not (tmp_path / "reserved.png").exists()
+    for name in ("top.png", "mid.png"):
+        register_temporary_file(tool, task / name)
+    result = await tool.execute(command="cd ./report && rm -f top.png mid.png && ls -la")
+    assert result.success and result.permission_request is None
+    assert not list(task.iterdir())
 
 
 @pytest.mark.asyncio
 async def test_cleanup_proof_does_not_bypass_revoked_write_permission(tmp_path):
     from types import SimpleNamespace
     tool = BashTool(workspace_dir=str(tmp_path))
-    assert (await tool.execute(command="printf image > qa.png", temporary_files=["qa.png"])).success
+    register_temporary_file(tool, tmp_path / "qa.png")
 
     class ReadOnly:
         def check(self, **kwargs):
@@ -242,20 +213,6 @@ async def test_cleanup_proof_does_not_bypass_revoked_write_permission(tmp_path):
     assert not result.success
     assert "read-only workspace" in result.error
     assert (tmp_path / "qa.png").exists()
-
-
-@pytest.mark.asyncio
-async def test_task_cannot_reserve_a_temp_file_another_task_has_reserved(tmp_path):
-    first = BashTool(workspace_dir=str(tmp_path))
-    second = BashTool(workspace_dir=str(tmp_path))
-    reservations = first.owned_file_cleanup.reserve(["same.png"])
-    try:
-        result = await second.execute(command="printf overwrite > same.png", temporary_files=["same.png"])
-        assert not result.success
-        assert (tmp_path / "same.png").read_bytes() == b""
-        assert not second.owned_file_cleanup.files
-    finally:
-        first.owned_file_cleanup.discard_empty(reservations)
 
 
 @pytest.mark.asyncio
@@ -326,15 +283,11 @@ async def test_recursive_qa_cleanup_still_requires_approval_with_declared_files(
     existing = visual / "existing.png"
     existing.write_bytes(b"another task's preview")
     tool = BashTool(workspace_dir=str(tmp_path))
-    result = await tool.execute(
-        command="printf thumbnail > qa/visual/crop.png",
-        temporary_files=["qa/visual/crop.png"],
-    )
-    assert result.success, result.error
+    register_temporary_file(tool, visual / "crop.png")
 
     result = await tool.execute(command="rm -rf qa/visual && ls qa | head -30")
 
     assert not result.success
     assert result.permission_request is not None
     assert existing.read_bytes() == b"another task's preview"
-    assert (visual / "crop.png").read_bytes() == b"thumbnail"
+    assert (visual / "crop.png").read_bytes() == b"image"

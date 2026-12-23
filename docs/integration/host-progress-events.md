@@ -200,20 +200,14 @@ Known `event` values:
 
 Final sub-agent summaries still arrive on the parent tool-call result (`toolName = sub_agent`). Hosts may show the summary in the tool card, while the main conversation should wait for the parent agent's assistant message.
 
-Flat capability delegation also adds a final diagnostic payload to the parent
-result:
+Render final results separately from `sub_agent_progress` events.
 
-- Success: `rawOutput.type === "sub_agent_delegation"` with inferred strategy,
-  requested/resolved tools and Skills, derived constraints, files, budgets,
-  usage, and call counts.
-- Validation/prefetch/timeout failure:
-  `rawOutput.type === "sub_agent_delegation_error"` with a stable `code`,
-  `message`, and `retryable` flag.
+- `rawOutput.type === "sub_agent_delegation"` includes the strategy, resolved tools, routing, usage and call counts.
+- `rawOutput.code === "INVALID_TOOL_ARGUMENTS"` reports invalid request fields.
+- `rawOutput.type === "sub_agent_handoff"` includes the child ID and saved files when the parallel batch hands work back.
+- A background launch returns a job ID. Completion is delivered through the background job mechanism.
 
-These are final-result diagnostics, not nested progress events. Render them in
-the parent `sub_agent` card and keep `sub_agent_progress` as the only
-discriminator for live child activity. The complete runtime contract and error
-codes are documented in [Sub-agent Delegation](../SUB_AGENT_DELEGATION.md).
+See [Sub-agent Delegation](../SUB_AGENT_DELEGATION.md) for the complete contract.
 
 ## Written proposals
 

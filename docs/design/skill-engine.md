@@ -2,7 +2,7 @@
 
 先看 [Tool / Skill 两张组织结构与工作流程图](tool-skill-workflows.md)。图二区分目录发现、模型读取和用户明确选择，再对应到本文的详细实现。
 
-本 PR 将 Skill 统一为可发现、可按需读取的方法资料，并按职责分工：**Skill 管来源、选择与读取事实，Tool 管工具曝光、调用与权限，Context 管主 Agent 下一次模型输入中的正文位置、可见范围和预算，Kernel 管执行顺序与真实历史。** CLI 和 ACP 通过通用检索提供候选 Skill 的名称和简介。模型按需读取正文，用户明确选择的方法也可以直接交给模型。正文在主任务中由 Context 组装，子任务明确委派的方法资料包仍由子任务入口组装，见第 7 节。
+本 PR 将 Skill 统一为可发现、可按需读取的方法资料，并按职责分工：**Skill 管来源、选择与读取事实，Tool 管工具曝光、调用与权限，Context 管主 Agent 下一次模型输入中的正文位置、可见范围和预算，Kernel 管执行顺序与真实历史。** CLI 和 ACP 通过通用检索提供候选 Skill 的名称和简介。模型按需读取正文，用户明确选择的方法也可以直接交给模型。正文在主任务中由 Context 组装，子 Agent 复用会话的读取工具，见第 7 节。
 
 本文说明当前源码的实现与兼容边界，不代表已发布或安装的运行时。测试入口列在文末；具体执行结果、目标提交和真实任务验证由本 PR 的最终验证报告分别记录。[Tool 重构文档](tool-refactor/design.md)保留其历史上下文，Skill 的当前行为以本文和源码为准。
 
@@ -200,13 +200,11 @@ Agent 持有一个 `SkillRuntime`，每次 run 借用同一服务。共享 Loade
 
 公开选择变更写入失败时，Agent 保留未提交标记；重复该操作或开始下一次运行时先重试写入，成功后才继续执行。这里允许的是第三方 Store 明确可恢复的临时失败；原生 Session Log 的底层 I/O 失败仍保持失败状态，不会被 Agent 绕过。Session Log 继续是唯一持久状态来源。
 
-## 7. 子 Agent 的明确委派
+## 7. 子 Agent 如何读取 Skill
 
-子任务继续使用原平面参数与严格 `required_tools` 合同。`sub_agent_tool.py` 的 `_explicit_messages` 将任务和明确委派的方法组装成子任务输入，`_bounded_explicit_messages` 检查整体预算；这部分仍在子任务入口，没有迁入 `DefaultContextEngine`。明确分配的 Skill 展开 required 闭包，全文由 child system 移至子任务 user 参考资料；没有读取工具的 child 仍可获得预算内的完整明确资料包。此路径不属于关键词触发的自动预加载，也不增加工具授权。
+`sub_agent` 的 `task` 可说明要参考的方法。子 Agent 通过当前会话可用的 `list_skills` 和 `get_skill` 自行查找和读取。读取工具继续检查来源、依赖、身份和访问限制。委派不会自动预加载正文，也不会扩大工具权限。
 
-已授予 child 的 Get/List 使用独立实例，只允许分配闭包中的名称，保留父任务实际的 profile 禁止项与用户显式例外。代读正文同样检查这些限制，不能绕过禁用策略。子 Agent 不对任意父 system 文本按 Skill 标题做粗切割；正常 Agent 提供无 Skill 正文的 system。
-
-普通 child 资料超预算时，有获准的 `get_skill`/`read_file` 才能改为清单并按页读取；没有读取能力则在模型启动前失败。`batch_files` 是宿主预取后一次无工具的综合调用，不能把其 `read_file` grant 当成模型分页能力；追加文件正文后还会检查总请求量。错误返回可解释的能力或预算诊断，不以截断资料启动任务。
+主 Agent 提供去掉已加载 Skill 正文的系统提示。子 Agent 保留调用方原始约束，使用独立消息历史和实际子模型的上下文预算。详见[子 Agent 委派](../SUB_AGENT_DELEGATION_CN.md)。
 
 ## 8. 插件、宿主与后续边界
 
@@ -233,7 +231,7 @@ Tool 默认引擎的创建、注册与释放装配是独立后续工作，不承
 | Context 请求装配、真实读取覆盖、资料预算、分页能力与提交失败重试 | `context_input.py`、`skill_context.py`、`kernel/context_engine.py`、`kernel/loop.py` | `tests/test_context_input.py`、`test_context_request_commit.py`、`test_skill_budget_recovery.py`、`test_skill_context.py`、`test_skill_context_regressions.py`、`test_skill_entry_boundaries.py`、`test_tool_result_storage.py` |
 | Agent 借用、真实工具来源、公开兼容 API 与恢复 | `agent.py`、`agent_service.py`、`session_log.py`、`acp/__init__.py` | `tests/test_agent_run_options.py`、`test_agent_session_persistence.py`、`test_skill_entry_boundaries.py`、`test_skill_reference_persistence.py` |
 | CLI/ACP 选择、profile、预算与用量归因 | `cli.py`、`acp/__init__.py`、`tools/local_tool_exposure.py` | `tests/test_skill_preload.py`、`test_skill_prompt_layout.py`、`test_acp.py`、`test_local_tool_search.py` |
-| required 闭包、child 正文角色和能力限制 | `skill_dependencies.py`、`tools/sub_agent_capabilities.py`、`tools/sub_agent_tool.py` | `tests/test_sub_agent_capabilities.py`、`test_sub_agent_tool.py` |
+| required 闭包、子 Agent 读取权限 | `skill_dependencies.py`、`tools/sub_agent_capabilities.py`、`tools/sub_agent_tool.py` | `tests/test_sub_agent_capabilities.py`、`test_sub_agent_tool.py` |
 | 默认来源与 Context 依赖绑定、Port 与插件替换 | `composition.py`、`plugins/defaults.py`、`kernel/ports.py` | `tests/test_skill_plugin_composition.py`、`test_plugin_host.py`、`test_context_input.py`、`test_architecture_boundaries.py` |
 | 保留的外部能力合同 | SkillHub、调度工具与宿主适配 | `tests/test_skillhub_search_tool.py`、`test_skillhub_install_tool.py`、`test_schedule_tool.py`、`test_schedule_tool_contract.py` |
 
