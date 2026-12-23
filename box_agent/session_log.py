@@ -486,7 +486,7 @@ class SessionLog:
         self.undispatched_header_seq: int | None = None
         self._durable_event_count = len(events)
         self._surface: list[tuple[int, Message]] = []
-        self._surface_without_legacy_wakes: list[tuple[int, Message]] | None = None
+        self._visible_surface: list[tuple[int, Message]] | None = None
         self._surface_cursor: int | None = None if events else 0
         self._surface_compaction_format: int | None = None
         self._handle = handle
@@ -1420,12 +1420,17 @@ class SessionLog:
                 )
         return appended
 
-    def _surface_nodes(self) -> list[tuple[int, Message]]:
+    def _hidden_surface_node(self, seq: int, message: Message) -> bool:
         from .session_history import legacy_device_wake_id
 
+        return bool(legacy_device_wake_id(message.source, message.input_facts)) or (
+            message.role == "assistant" and self._events[seq]["data"].get("responseTail") is True
+        )
+
+    def _surface_nodes(self) -> list[tuple[int, Message]]:
         end = len(self._events)
         if self._surface_cursor != end:
-            has_legacy_wake = self._surface_cursor is not None and self._surface_without_legacy_wakes is not None
+            has_hidden_nodes = self._surface_cursor is not None and self._visible_surface is not None
             if self._surface_cursor is None:
                 surface: list[tuple[int, Message]] = []
                 events = self._active_events()
@@ -1441,22 +1446,21 @@ class SessionLog:
                 compaction_format = _compaction_format(event, compaction_format)
                 if event["type"] == "surface/reset":
                     surface.clear()
-                    has_legacy_wake = False
+                    has_hidden_nodes = False
                 elif event["type"] in _SURFACE_MESSAGE_TYPES:
                     message = _apply_surface_message(surface, event, compaction_format=compaction_format)
-                    has_legacy_wake = has_legacy_wake or bool(
-                        legacy_device_wake_id(message.source, message.input_facts)
-                    )
+                    has_hidden_nodes = has_hidden_nodes or self._hidden_surface_node(event["seq"], message)
             self._surface = surface
-            # Keep the raw legacy nodes available to resolve recorded compaction ranges.
-            self._surface_without_legacy_wakes = (
+            # Compaction from an older runtime can name any physical node,
+            # including a compatibility tail. Hide it only after applying edits.
+            self._visible_surface = (
                 [(seq, message) for seq, message in surface
-                 if not legacy_device_wake_id(message.source, message.input_facts)]
-                if has_legacy_wake else None
+                 if not self._hidden_surface_node(seq, message)]
+                if has_hidden_nodes else None
             )
             self._surface_cursor = end
             self._surface_compaction_format = compaction_format
-        return self._surface if self._surface_without_legacy_wakes is None else self._surface_without_legacy_wakes
+        return self._surface if self._visible_surface is None else self._visible_surface
 
     def history_messages(
         self, *, events: list[dict[str, Any]] | None = None,
@@ -1491,7 +1495,8 @@ class SessionLog:
                         metadata["message"]["content"] = original.content
                         assistant_positions[event["seq"]] = index
             elif (compaction_format != 1 and kind in _SURFACE_MESSAGE_TYPES
-                  and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
+                  and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")
+                  and not (kind == "assistant/message" and data.get("responseTail") is True)):
                 data = deepcopy(data)
                 payload = data if kind == "user/message" else data["message"]
                 if payload.get("compaction_node") is None and not device_wake_turn_id(kind, data):
@@ -1711,18 +1716,12 @@ class SessionLog:
         try:
             active = effective_events(events, checkpoint=checkpoint)
             if self._has_response_text:
-                # A compatibility tail is already part of the original model message.
-                active = [e for e in active if not (
-                    e["type"] == "assistant/message" and e["data"].get("responseTail") is True
-                )]
                 _restore_response_text(active, checkpoint)
             return active
         except (KeyError, TypeError, ValueError) as exc:
             raise SessionLogRevisionCorrupted("invalid history revision") from exc
 
     def replay(self, *, through_seq: int | None = None) -> SessionProjection:
-        from .session_history import legacy_device_wake_id
-
         surface: list[tuple[int, Message]] = []
         goal: dict[str, Any] | None = None
         plan: dict[str, Any] | None = None
@@ -1853,8 +1852,8 @@ class SessionLog:
             if event_type in _SURFACE_MESSAGE_TYPES:
                 message = _apply_surface_message(surface, event, compaction_format=compaction_format)
                 _restore_context_usage(message, data.get("contextUsage"))
-        messages = [message for _, message in surface
-                    if not legacy_device_wake_id(message.source, message.input_facts)]
+        messages = [message for seq, message in surface
+                    if not self._hidden_surface_node(seq, message)]
         latest_snapshot_seen = False
         for message in reversed(messages):
             if message.usage is not None and message.usage._request_snapshot is not None:
