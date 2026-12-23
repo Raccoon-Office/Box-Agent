@@ -33,6 +33,7 @@ class MessageDisplay:
         self.output_id: str | None = None
         self.text_parts: list[str] = []
         self.last_text = ""
+        self.last_finish_reason: str | None = None
         self.answer_ids: list[str] = []
         self.answer_parts: list[str] = []
         self.final_ids: list[str] = []
@@ -61,6 +62,7 @@ class MessageDisplay:
                 self.answer_parts.append(event.content if snapshot is None else snapshot)
                 self.answer_ids = [identifier]
             self.last_text = event.content
+            self.last_finish_reason = event.finish_reason
             self.message_id = None
             self.output_id = None
             self.text_parts = []

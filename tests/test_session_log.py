@@ -1506,3 +1506,33 @@ def test_continuation_replay_preserves_original_cursor_and_ignores_context_edits
             assert first["data"]["message"]["content"] == "answer with cutoff"
     finally:
         log.close()
+
+
+def test_failed_continuation_append_keeps_last_durable_cutoff(tmp_path, monkeypatch):
+    log = SessionLog.create(tmp_path, session_id="cutoff", cwd=tmp_path)
+    first = Message(role="assistant", content="answer?")
+    last = Message(role="assistant", content="!")
+    try:
+        log.mark_response_text(first, prefix="", pending="?", trims=[])
+        log.append_unlogged_messages([first], turn=1, step=1)
+        log.flush()
+        before = log.path.read_bytes()
+        log.mark_response_text(last, prefix="", pending="", trims=[(first, len("answer"))])
+
+        def fail(*args, **kwargs):
+            raise OSError("simulated append failure")
+
+        monkeypatch.setattr(log, "append", fail)
+        with pytest.raises(OSError, match="simulated append failure"):
+            log.append_unlogged_messages([first, last], turn=1, step=2)
+        assert log.path.read_bytes() == before
+        assert log.replay().messages == [first]
+    finally:
+        log.close()
+
+    reopened = SessionLog.open(tmp_path, session_id="cutoff", cwd=tmp_path)
+    try:
+        assert reopened.replay().messages == [first]
+        assert [m for _, m, _ in reopened.history_messages()] == [first]
+    finally:
+        reopened.close()

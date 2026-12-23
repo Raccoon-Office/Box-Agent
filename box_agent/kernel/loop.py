@@ -972,7 +972,7 @@ async def _run_agent_loop_impl(
         )
         session_log.flush()
 
-    def publish_history_edits(edits, reason="image_context_eviction") -> None:
+    def publish_history_edits(edits) -> None:
         """Publish retention edits even if the remaining text alone exceeds the budget."""
         changes = [(index, updated) for index, updated in edits if messages[index] != updated]
         if not changes:
@@ -983,7 +983,7 @@ async def _run_agent_loop_impl(
                 offset = int(messages[0].role == "system")
                 for index, updated in changes:
                     replace_one(index - offset, updated, turn=session_turn, step=step + 1,
-                                edit={"reason": reason})
+                                edit={"reason": "image_context_eviction"})
             else:
                 revised = list(messages)
                 for index, updated in changes:
@@ -1035,16 +1035,35 @@ async def _run_agent_loop_impl(
                         previous.usage._request_snapshot = None
                         previous.usage._request_route_unverified = True
                         break
+            edits = []
             if filtered and filtered.replaced_suffix and message is assistant_msg:
                 edits = continuation_edits(filtered.replaced_suffix)
                 if not edits:
                     raise ValueError("Continuation source changed during response commit")
-                publish_history_edits(edits, "response_continuation")
-            messages.append(message)
             if session_log is not None and session_turn is not None:
                 if receipts:
                     session_log.mark_runtime_input_receipts(message, receipts)
-                checkpoint_messages(step + 1)
+                if response_text_filter and (carry or response_text_filter.deferred):
+                    # The accepted assistant append is the only commit point.
+                    # Keep both live and durable cutoffs intact until it succeeds.
+                    mark_text = getattr(session_log, "mark_response_text", None)
+                    if callable(mark_text):
+                        mark_text(
+                            message, prefix="" if edits else carry, pending=response_text_filter.deferred,
+                            trims=[(messages[i], len(updated.content)) for i, updated in edits],
+                        )
+                    session_log.append_unlogged_messages(
+                        session_log_messages([*messages, message]), turn=session_turn, step=step + 1,
+                    )
+                    session_log.flush()
+                else:
+                    messages.append(message)
+                    checkpoint_messages(step + 1)
+                    committed = True
+                    return
+            for index, updated in edits:
+                messages[index] = updated
+            messages.append(message)
             committed = True
 
         try:
@@ -2001,11 +2020,16 @@ async def _run_agent_loop_impl(
                 # Only the undelivered part of a previous *committed* response
                 # can be carried. Raw provider text always drives stream guards.
                 filtered = None
+                carry = ""
                 if response_text_filter:
-                    if response_text_filter.deferred and not continuation_edits(response_text_filter.deferred):
+                    supports_text = session_log is None or callable(getattr(session_log, "mark_response_text", None))
+                    if response_text_filter.deferred and (
+                        not supports_text or not continuation_edits(response_text_filter.deferred)
+                    ):
                         yield ContentEvent(content=response_text_filter.release(), _streaming=True)
                     if not response_text_filter.deferred:
                         deferred_owners.clear()
+                    carry = response_text_filter.deferred
                     response_text_filter.begin()
                 pending_prefix = ""
                 thinking_content = ""
@@ -2188,14 +2212,17 @@ async def _run_agent_loop_impl(
                     else finish_event.finish_reason or "stop"
                 )
                 if response_text_filter:
+                    text_only = not (
+                        finish_event.tool_calls or finish_event.truncated_tool_calls
+                        or finish_event.oversized_tool_calls or finish_event.stream_dropped_mid_tool
+                    )
+                    continuing = (
+                        text_only and finish_reason in {"length", "max_tokens"} and not step_budget_exhausted
+                        and truncation_continuations < max_truncation_continuations
+                    )
+                    complete = text_only and finish_reason in {"stop", "end_turn"}
                     filtered = response_text_filter.finish(
-                        text_content,
-                        truncated=(
-                            finish_reason in {"length", "max_tokens"} and not step_budget_exhausted
-                            and truncation_continuations < max_truncation_continuations
-                            and not finish_event.tool_calls and not finish_event.truncated_tool_calls
-                        ),
-                        interrupted=finish_reason == "provider_stale",
+                        text_content, truncated=continuing, interrupted=not (continuing or complete),
                     )
                     text_content = filtered.history_text
                     if filtered.remaining_delta:

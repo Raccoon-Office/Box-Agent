@@ -86,7 +86,7 @@ class CloudHandoffStreamNormalizer:
                 and re.fullmatch(r'\s*(?::\s*(?:\[\s*(?:\]\s*)?)?)?', suffix[len(marker):])
             ):
                 return tail[:index], suffix
-        return self._correct(tail), ""
+        return tail, ""
 
     @staticmethod
     def _correct(tail: str) -> str:

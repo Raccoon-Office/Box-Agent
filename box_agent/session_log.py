@@ -332,6 +332,34 @@ def _message_image_ids(data: dict[str, Any]) -> tuple[str, ...]:
                  and ref["imageId"])
 
 
+def _restore_response_text(events: list[dict[str, Any]], checkpoint: Callable[[], None] | None) -> None:
+    """Project only committed appends in this revision, never mutate stored events."""
+    responses: dict[int, dict[str, Any]] = {}
+    for i, event in enumerate(events):
+        if checkpoint is not None:
+            checkpoint()
+        if event["type"] in ("surface/reset", "turn/start", "turn/end"):
+            responses.clear()
+        if event["type"] != "assistant/message" or "responseText" not in event["data"]:
+            continue
+        data = event["data"]
+        text = data["responseText"]
+        if not isinstance(text, dict) or not isinstance(text.get("trim"), list):
+            raise SessionLogCorrupted("invalid response metadata")
+        message = dict(data["message"])
+        combined = message["content"] + text["pending"]
+        if not combined.startswith(text["prefix"]):
+            raise SessionLogCorrupted("invalid continuation prefix")
+        message["content"] = combined.removeprefix(text["prefix"])
+        for seq, suffix in text["trim"]:
+            owner = responses.get(seq)
+            if not owner or not suffix or not owner["content"].endswith(suffix):
+                raise SessionLogCorrupted("invalid continuation source")
+            owner["content"] = owner["content"].removesuffix(suffix)
+        responses[event["seq"]] = message
+        events[i] = {**event, "data": {**data, "message": message}}
+
+
 def _apply_surface_message(
     surface: list[tuple[int, Message]], event: dict[str, Any], *, compaction_format: int | None,
 ) -> Message:
@@ -440,6 +468,8 @@ class SessionLog:
         self._last_request_header: dict[str, Any] | None = None
         self._events = events
         self._event_types: set[str] = set()
+        self._has_response_text = False
+        self._pending_display: dict[str, Any] | None = None
         self._memory_preloads: dict[tuple[str, str], tuple[str | None, str]] = {}
         self._memory_attempt_keys: set[str] = set()
         self._valid_attempt_index = True
@@ -569,6 +599,15 @@ class SessionLog:
     def _index_event(self, event: dict[str, Any]) -> None:
         kind = event["type"]
         self._event_types.add(kind)
+        if kind in ("surface/reset", "history/revise", "turn/end"):
+            self._pending_display = None
+        if kind == "assistant/message" and event.get("surfaceOp") == "append":
+            data = event["data"]
+            if "responseText" in data or "responseTail" in data:
+                self._has_response_text = True
+                self._surface_cursor = None
+            text = data.get("responseText")
+            self._pending_display = data if isinstance(text, dict) and text.get("pending") else None
         self._index_browser_event(event)
         if kind == "memory/session-preload":
             data = event["data"]
@@ -980,6 +1019,19 @@ class SessionLog:
             raise RuntimeError("session log is closed")
         if self._failed:
             raise SessionLogDurabilityError("session log is unusable after an I/O failure")
+        # A cancelled continuation has no next model response to carry its
+        # withheld text. Close the display stream for append-only readers.
+        pending = self._pending_display
+        if pending and (
+            event_type == "turn/end"
+            or (event_type == "user/message" and data.get("source") == "user")
+            or (event_type == "assistant/message" and surface_op == "append"
+                and "responseText" not in data and "responseTail" not in data)
+        ):
+            self.append("assistant/message", {
+                "turn": pending["turn"], "step": pending["step"], "responseTail": True,
+                "message": {"role": "assistant", "content": pending["responseText"]["pending"]},
+            }, surface_op="append")
         if event_type == "request/header":
             self.undispatched_header_seq = None
         elif event_type == "turn/end" and self.undispatched_header_seq is not None:
@@ -1087,6 +1139,30 @@ class SessionLog:
             raise ValueError("model round must be a nonnegative integer")
         self._message_metadata(message)["modelRound"] = round_number
 
+    def mark_response_text(
+        self, message: Message, *, prefix: str, pending: str, trims: list[tuple[Message, int]],
+    ) -> None:
+        """Record a speculative suffix and its resolution on ordinary assistant appends.
+
+        The wire-compatible content is exactly what the host saw. A reader
+        recovering a cutoff also needs the withheld characters. Only a later
+        *complete* record can shorten an earlier response.
+        """
+        sources = []
+        for owner, keep in trims:
+            seq = owner._surface_seq
+            if type(seq) is not int or not 0 <= seq < len(self._events):
+                raise SessionLogCorrupted("missing continuation source")
+            source = self._events[seq]
+            if source["type"] != "assistant/message" or not source["data"].get("responseText", {}).get("pending"):
+                raise SessionLogCorrupted("continuation source has no pending text")
+            sources.append([seq, owner.content[keep:]])
+        if not (prefix + message.content).endswith(pending):
+            raise SessionLogCorrupted("invalid pending response suffix")
+        self._message_metadata(message)["responseText"] = {
+            "prefix": prefix, "pending": pending, "trim": sources,
+        }
+
     def mark_runtime_input_receipts(
         self, message: Message, receipts: dict[str, dict[str, int]],
     ) -> None:
@@ -1108,6 +1184,9 @@ class SessionLog:
             self.append("input/contract", {"schemaVersion": 1})
         if pending is not None:
             data.update(deepcopy(pending[1]))
+            if "responseText" in data:
+                text = data["responseText"]
+                data["message"]["content"] = (text["prefix"] + message.content).removesuffix(text["pending"])
         # A copied projection still owns the same image occurrences. Carry
         # their existing metadata when compaction or a whole-surface rewrite
         # appends the copy without explicit per-message edit metadata.
@@ -1630,7 +1709,14 @@ class SessionLog:
 
         events = self._events if through_seq is None else self._events[:through_seq + 1]
         try:
-            return effective_events(events, checkpoint=checkpoint)
+            active = effective_events(events, checkpoint=checkpoint)
+            if self._has_response_text:
+                # A compatibility tail is already part of the original model message.
+                active = [e for e in active if not (
+                    e["type"] == "assistant/message" and e["data"].get("responseTail") is True
+                )]
+                _restore_response_text(active, checkpoint)
+            return active
         except (KeyError, TypeError, ValueError) as exc:
             raise SessionLogRevisionCorrupted("invalid history revision") from exc
 

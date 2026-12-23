@@ -13,6 +13,7 @@ from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_tem
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.loop_guards import truncation_continuation_text
 from box_agent.retry import StreamInterrupted
+from box_agent.session_log import SessionLog
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.test_acp import DoneLLM, DummyConn
 from tests.acp_helpers import acp_params
@@ -874,7 +875,7 @@ async def test_handoff_continuation_preserves_unmatched_tail(handoff_session, mo
 
 
 @pytest.mark.asyncio
-async def test_handoff_complete_separator_at_length_limit_is_repaired(handoff_session, monkeypatch):
+async def test_handoff_complete_separator_at_length_limit_stays_raw(handoff_session, monkeypatch):
     adapter, session_id, llm = handoff_session
     adapter._sessions[session_id].agent.max_truncation_continuations = 0
 
@@ -885,7 +886,7 @@ async def test_handoff_complete_separator_at_length_limit_is_repaired(handoff_se
     monkeypatch.setattr(llm, "generate_stream", stream)
     result = await send(adapter, session_id)
     assert result.field_meta["cloudHandoff"] is False
-    assert adapter._sessions[session_id].agent.messages[-1].content == '{"instruction":"go","dependency_paths":[]}'
+    assert adapter._sessions[session_id].agent.messages[-1].content == r'{"instruction":"go\n\ndependency_paths":[]} '
 
 
 @pytest.mark.asyncio
@@ -1071,6 +1072,7 @@ async def test_handoff_abandoned_continuation_keeps_original_cutoff(handoff_sess
             if display:
                 by_message.setdefault(display["messageId"], []).append(update.content.text)
     expected = [cutoff, llm.output] if action == "inject" else [cutoff]
+    assert _legacy_ordinary_text(state.agent.session_log.path.read_bytes().splitlines()) == "".join(expected)
     assert ["".join(parts) for parts in by_message.values()] == expected
     cwd = state.agent.workspace_dir
     await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
@@ -1154,3 +1156,90 @@ async def test_handoff_flushes_unfinished_output_once(handoff_session, monkeypat
         if getattr(item.update, "session_update", "") == "agent_message_chunk"
         and (item.update.field_meta or {}).get("messageDisplay")
     ) == cutoff + raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["content_filter", "error", "length"])
+async def test_handoff_unsuccessful_end_preserves_cutoff(handoff_session, monkeypatch, reason):
+    adapter, session_id, llm = handoff_session
+    agent = adapter._sessions[session_id].agent
+    agent.max_truncation_continuations = 1
+    first = r'{"instruction":"go\n\ndep'
+    last = 'endency_paths":[]}'
+    pieces = [first, last]
+
+    async def stream(*args, **kwargs):
+        yield StreamEvent(type="text", delta=pieces.pop(0))
+        yield StreamEvent(type="finish", finish_reason="length" if pieces else reason)
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is False
+    assert _assistant_text(adapter).startswith(first + last)
+    adapter._conn.updates.clear()
+    await adapter.load_session(str(agent.workspace_dir), session_id)
+    assert _assistant_text(adapter) == first + last
+    assert [m.content for m in adapter._sessions[session_id].agent.messages
+            if m.role == "assistant"] == [first, last]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("middle", ["", r"\n"])
+async def test_handoff_atomic_cutoff_and_legacy_replay(handoff_session, monkeypatch, tmp_path, middle):
+    adapter, session_id, llm = handoff_session
+    agent = adapter._sessions[session_id].agent
+    agent.max_steps = 6
+    first = r'{"instruction":"go\n\n'
+    pieces = [first, *([middle] if middle else []), 'dependency_paths":[]}']
+    expected = '{"instruction":"go' + middle + '","dependency_paths":[]}'
+
+    async def stream(*args, **kwargs):
+        yield StreamEvent(type="text", delta=pieces.pop(0))
+        yield StreamEvent(type="finish", finish_reason="length" if pieces else "stop")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is True
+    assert _assistant_text(adapter) == expected
+    # Reopen actual JSONL bytes as if the process stopped before, during or
+    # immediately after the final assistant append.
+    lines = agent.session_log.path.read_bytes().splitlines(keepends=True)
+    index = max(i for i, line in enumerate(lines) if json.loads(line)["type"] == "assistant/message")
+    root = tmp_path / "crash"
+    seed = SessionLog.create(root, session_id=session_id, cwd=agent.workspace_dir)
+    path = seed.path
+    seed.close()
+    for record in (b"", lines[index][:-1], lines[index]):
+        path.write_bytes(b"".join(lines[:index]) + record)
+        reopened = SessionLog.open(root, session_id=session_id, cwd=agent.workspace_dir)
+        try:
+            body = expected if record.endswith(b"\n") else first + middle
+            assert "".join(m.content for m in reopened.replay().messages if m.role == "assistant") == body
+            assert "".join(m.content for _, m, _ in reopened.history_messages() if m.role == "assistant") == body
+        finally:
+            reopened.close()
+    # The previous host reads only non-derived appends, ignoring edit metadata.
+    assert _legacy_ordinary_text(lines) == expected
+
+
+def _legacy_ordinary_text(lines):
+    return "".join(
+        event["data"]["message"]["content"] for event in map(json.loads, lines)
+        if event["type"] == "assistant/message" and event.get("surfaceOp") == "append"
+        and not event["data"].get("surfaceDerived")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["error", "cancelled", "content_filter"])
+async def test_handoff_failed_finish_never_accepts_even_valid_json(handoff_session, monkeypatch, reason):
+    adapter, session_id, llm = handoff_session
+
+    async def stream(*args, **kwargs):
+        yield StreamEvent(type="text", delta=llm.output)
+        yield StreamEvent(type="finish", finish_reason=reason)
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is False
+    assert _assistant_text(adapter).startswith(llm.output)

@@ -5671,6 +5671,8 @@ class BoxACPAgent:
             and not state.cancelled
         ):
             try:
+                if message_display.last_finish_reason not in (None, "stop", "end_turn"):
+                    raise ValueError("Cloud handoff did not finish normally")
                 validate_cloud_handoff(message_display.final_content)
             except ValueError as exc:
                 cause = exc.__cause__
