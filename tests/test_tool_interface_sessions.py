@@ -42,6 +42,22 @@ async def test_new_sessions_default_to_named_calls_with_compact_results(tmp_path
         assert "call_examples" not in payload and "tool_ref" not in result.content
 
 
+def test_named_discovery_keeps_routing_and_hints_but_leaves_parameters_to_search(tmp_path):
+    from tests.test_local_tool_search import LocalTool
+
+    agent = Agent(SimpleNamespace(), "system", [LocalTool("generate_image")], workspace_dir=str(tmp_path))
+    guidance = agent.system_prompt.split("## Discoverable tools\n", 1)[1]
+    assert "Call tools listed in the current request directly" in guidance
+    assert "call_tool(name, arguments)" in guidance
+    assert "unless their full input_schema is already available" in guidance
+    assert guidance.count("<available_deferred_tools>") == 1
+    assert "→ generate_image" in guidance
+    search_fields = agent.tools["tool_search"].parameters["properties"]
+    for field in ("queries", "tool_names", "top_k"):
+        assert search_fields[field]["description"]
+        assert field not in guidance
+
+
 @pytest.mark.parametrize("version", [1, 2, 3])
 def test_session_keeps_pinned_tool_protocol_after_config_change_and_reopen(tmp_path, version):
     config_path = tmp_path / "config.yaml"

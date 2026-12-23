@@ -19,8 +19,8 @@ VERSION = 1
 RESULT_BUDGET = 2400
 MARKET_SEARCH_TIMEOUT = 3.0
 PROMPT = (
-    "Host <connector-status> is for connector tasks/status questions. Latest replaces older; "
-    "unavailable invalidates. Status is not selection or access; use fresh tool results. "
+    "Use status only for connector tasks or status questions. A status of unavailable invalidates prior snapshots. "
+    "Status is not selection or access. Use fresh tool results. "
     "For videos, short videos or storyboard stories, suggest SEKO Canvas "
     "unless the user chose otherwise. "
     "For SEKO, use tool_search(connector=\"seko\") first; if absent, offer another route. "
@@ -33,10 +33,10 @@ RECOMMENDATION_PROMPT = (
     "Respect the user's intended data source (e.g., a built-in knowledge base, configured database, "
     "or user-provided file). Do not suggest switching to a different source just because the original "
     "is unavailable or returns no results. "
-    "Use the latest host <connector-status>. For missing connectors, setup, recovery or missed cards, "
+    "For missing connectors, setup, recovery or missed cards, "
     "read recommend-connectors with get_skill if available, even if the short Skill catalog omits it. "
-    "Discover search_connectors and suggest_connectors with tool_search(tool_names=...) and invoke "
-    "them as directed by tool_search. Search by service or capability. If no candidates are returned, retry once "
+    "Discover search_connectors and suggest_connectors with tool_search(tool_names=...). "
+    "Search by service or capability. If no candidates are returned, retry once "
     "with alternate terms, preserving any requested source. Use a ready match directly. For setup, submit one card "
     "with the latest search_id and up to three exact candidate IDs for the same step. For an "
     "uninstalled cloud connector (action=connect), the client downloads it after the user's choice. "

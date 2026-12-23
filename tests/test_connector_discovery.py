@@ -100,7 +100,9 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     assert len(model.requests) == 4
     # Check the model actually receives the new routing policy, not just a changed constant.
     source = "<available_deferred_tools>" if version == 3 else "<connector-status>"
-    assert RECOMMENDATION_PROMPT.replace("<connector-status>", source) in model.first_system_prompt
+    assert model.first_system_prompt.count(source) == 1
+    assert f"latest {source}" in model.first_system_prompt
+    assert RECOMMENDATION_PROMPT in model.first_system_prompt
     assert "Do not suggest switching to a different source" in model.first_system_prompt
     assert "configured database" in model.first_system_prompt
     assert "when requested or when the task needs an external service" in model.first_system_prompt
