@@ -419,6 +419,15 @@ class ApplyPatchTool(Tool):
                     receipts = await run_session_io(_receipts, self.workspace_dir, updates)
                     await run_session_io(self._record_attachment_writes, updates)
                     check_tool_cancellation()
+                    # Past this point cleanup can consume the original links. Publish
+                    # verified writes before cancellation can interrupt that cleanup.
+                    count = sum(len(targets[u.path]) for u in updates)
+                    output = {
+                        "files_changed": len(updates), "hunks": count, "write_verified": True,
+                        "file_changes_version": 2, "file_changes": receipts,
+                    }
+                    if receipt is not None:
+                        receipt.result = ToolResult(success=True, raw_output=output)
                 except (Exception, asyncio.CancelledError):
                     # run_session_io settles even on repeated cancellation, before locks release.
                     rollback = await run_session_io(_rollback, committed, receipt, links)
@@ -428,16 +437,12 @@ class ApplyPatchTool(Tool):
                 finally:
                     if links:
                         remaining_links = await run_session_io(_release_links, links)
-                count = sum(len(targets[u.path]) for u in updates)
                 return ToolResult(
                     success=True,
                     content=f"Updated {len(updates)} file(s), {count} hunk(s). write_verified=true.\n"
                             + "\n".join(f"Updated: {u.path}" for u in updates)
                             + "".join(f"\nTemporary hard link needs cleanup: {p}" for p in remaining_links),
-                    raw_output={
-                        "files_changed": len(updates), "hunks": count, "write_verified": True,
-                        "file_changes_version": 2, "file_changes": receipts,
-                    },
+                    raw_output=output,
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             if isinstance(exc, ToolInvocationRejected):

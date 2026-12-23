@@ -114,7 +114,7 @@ Lab 在本次 load 内缓冲、按 eventId 去重，成功后以事务提交助�
 
 Session Log 的有效 user/message 同时保存原文字段和 `input_facts`：schemaVersion、id、fingerprint、有序 blocks、context、workspace、policy、resourceImages，以及准备后的图片引用/分析回执。内联图片块保存摘要和 imageIndex，图片字节走既有图片存储。`input/context` 仅诊断；恢复不依赖这条诊断记录。语言、资料指导、连接器和图片分析提示在模型投影时派生，不改写用户原文。这里的内部字段不是客户端应发送的新 ACP 参数。
 
-文件事实生成 `version:{algorithm:"sha256",digest}`，准备候选及提交请求前复核；有效响应前重试继续核验原版本。读取过程中发生变化时，以 `changedDuringRead:true` 标明摘要仅对应当时读到的字节。内容变化时向模型提供临时 `INPUT_RESOURCE_VERSION_CHANGED` 提示，由模型决定沿用上下文或读取新版；不改写原始输入，不刷新写回基线。无法读取或验证仍返回 `INPUT_RESOURCE_VERSION_UNAVAILABLE`。这不是整个工作区的不可变快照；有效响应后的普通工具访问仍遵循共享工作区语义。候选 `request/context.inputContext.phase:candidate` 不等于已采用，提交时 `input/adopted` 才记录采用。
+文件事实生成 `version:{algorithm:"sha256",digest}`，准备候选及提交请求前复核；有效响应前重试继续核验原版本。读取过程中发生变化时，以 `changedDuringRead:true` 标明摘要仅对应当时读到的字节。内容变化时向模型提供临时 `INPUT_RESOURCE_VERSION_CHANGED` 提示，由模型决定沿用上下文或读取新版；不改写原始输入，不刷新写回基线。已接受的文件无法读取或核验时，在预算允许时向模型提示 `INPUT_RESOURCE_VERSION_UNAVAILABLE`，其余输入继续处理。失效图片及包含该图片的联合分析结果不进入模型请求。会话通过 `input/adopted.withheldImagePaths` 记录本次排除的图片，恢复后仍保留原始用户消息。这不是整个工作区的不可变快照；有效响应后的普通工具访问仍遵循共享工作区语义。候选 `request/context.inputContext.phase:candidate` 不等于已采用，提交时 `input/adopted` 才记录采用。
 
 新结构化日志包含不可忽略的 `input/contract`，旧运行包不能读取这种新日志；旧纯文字日志保持可读，不猜拆历史提示词。回滚运行包前必须考虑此持久格式约束。
 

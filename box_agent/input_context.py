@@ -177,6 +177,46 @@ def requires_input_contract(record: dict[str, Any]) -> bool:
                 or any(block["type"] != "text" for block in record.get("blocks", [])))
 
 
+def without_unavailable_images(message, unavailable: set[str]):
+    """Remove only the affected file occurrences from a model-facing copy."""
+    record = message.input_facts
+    if not record or not unavailable:
+        return message
+    files = [item for item in record["context"].get("files", ())
+             if item.get("mimeType", "").startswith("image/") and item["path"] in unavailable]
+    if not files:
+        return message
+
+    # A proxy can describe multiple files in one answer. Its text cannot be
+    # safely split, even when it returned no pixels for the main model.
+    safe = dict(record)
+    safe.pop("image_result", None)
+    safe.pop("image_tool", None)
+    refs = record.get("images", [])
+    positions = record.get("resourceImages", {})
+    inline = sum(block["type"] == "image" for block in record["blocks"])
+    paths = record.get("image_tool", {}).get("arguments", {}).get("image_paths", [])
+    if paths:
+        # ACP can prepend legacy paths to the image tool call.
+        removed = {inline + i for i, path in enumerate(paths) if path in unavailable}
+        if not removed:
+            # The queued input already skipped these files before inspection.
+            return message
+    else:
+        removed = {positions[item["uri"]] for item in files if item["uri"] in positions}
+        if any(item["uri"] not in positions for item in files):
+            # Older records may only have a noncanonical URI. Never guess
+            # which unlabelled file occurrence is safe to send.
+            known = {positions[f["uri"]] for f in record["context"]["files"]
+                     if f["uri"] in positions and f["path"] not in unavailable}
+            removed.update(i for i in range(inline, len(refs)) if i not in known)
+    kept = [i for i in range(len(refs)) if i not in removed]
+    new_index = {old: new for new, old in enumerate(kept)}
+    safe["images"] = [refs[i] for i in kept]
+    safe["resourceImages"] = {uri: new_index[i] for uri, i in positions.items() if i in new_index}
+    return message.model_copy(update={"input_facts": safe})
+
+
 def project_user_message(message):
     """Project a new-format input without mutating its durable representation."""
     record = message.input_facts

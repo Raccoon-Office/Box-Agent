@@ -156,6 +156,125 @@ async def test_external_original_reaches_model_only_in_authorized_session(tmp_pa
         await host.aclose()
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["projection", "dispatch"])
+def test_unavailable_image_is_not_delivered_with_other_inputs(tmp_path, late):
+    from box_agent.api.input import UserInput
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.input_preparation import prepare_user_input
+    from box_agent.schema import Message
+    from box_agent.tools.engine.preparation import prepare_tools
+    from tests.test_image_context import RecordingLLM, image_block, image_blocks
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    revoked, kept = tmp_path / "a.png", tmp_path / "b.png"
+    for path in (revoked, kept):
+        path.write_bytes(b"fixture")
+    (tmp_path / "alias.png").hardlink_to(revoked)
+    grants = GrantStore()
+    grants.replace_attachment_files([str(revoked), str(kept)])
+    permission = PermissionEngine(CapabilityPolicy(), workspace, grant_store=grants)
+    inline, private, other = image_block("red"), image_block("green"), image_block("blue")
+    value = UserInput((
+        {"type": "text", "text": "continue with the rest"},
+        {"type": "image", "mimeType": inline["media_type"], "data": inline["data"]},
+        link(revoked, mimeType="image/png"), link(kept, mimeType="image/png"),
+    ))
+    facts, images = prepare_user_input(value, workspace, permission, attachment_grants=grants)
+    facts["image_result"] = "private description"
+    context = DefaultContextEngine(llm=RecordingLLM(), input_permission_engine=permission,
+                                   input_attachment_grants=grants)
+    context.configure_run()
+    message = Message(role="user", content=value.user_text, input_facts=facts)
+    facts["images"] = context.image_context.register(message, [*images, private, other], source="user_upload")
+    message.input_facts = deepcopy(facts)
+
+    def project():
+        return context.prepare_request([message], prepared_tools=prepare_tools([]), token_limit=20000)
+
+    if not late:
+        grants.replace_attachment_files([str(kept)])
+    request = project()
+    assert request.blocked_reason is None
+    if late:
+        assert len(image_blocks(request.messages)) == 3
+        grants.replace_attachment_files([str(kept)])
+    request.on_committed()
+
+    def check(messages):
+        assert [b["data"] for b in image_blocks(messages)] == [inline["data"], other["data"]]
+        assert "private description" not in str([m.content for m in messages])
+        assert "continue with the rest" in str(messages)
+
+    check(request.messages)
+    check(context.preview_summary([message], RecordingLLM()))
+    assert len(request.image_context["selected"]) == 2
+    assert "INPUT_RESOURCE_VERSION_UNAVAILABLE" in str(request.messages)
+    retry = project()
+    assert retry.blocked_reason is None
+    check(retry.messages)
+    retry.on_committed()
+    retry.on_response()
+    check(project().messages)
+    check(context.prepare_summary([message], RecordingLLM()))
+    assert message.input_facts == facts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False])
+async def test_revoked_image_does_not_reappear_in_model_or_replayed_history(tmp_path, monkeypatch, native):
+    import base64
+
+    from box_agent.input_images import ImageAttachmentContext
+    from tests.test_image_context import image_block, image_blocks
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "photo.png"
+    picture = image_block("green")
+    source.write_bytes(base64.b64decode(picture["data"]))
+    (tmp_path / "alias.png").hardlink_to(source)
+    llm = CaptureLLM()
+    llm.capabilities = {"image_input": True}
+    host = adapter(workspace, llm)
+    try:
+        sid = (await host.new_session(str(workspace), permissionMode="default")).session_id
+        state = host._sessions[sid]
+        original = host._run_image_attachment_tool
+
+        async def revoke_after_read(**kwargs):
+            result = await original(**kwargs)
+            assert result.tool_result["success"]
+            state.grant_store.replace_attachment_files([])
+            return ImageAttachmentContext("sensitive caption", result.image_content if native else None,
+                                          native, result.tool_result)
+
+        monkeypatch.setattr(host, "_run_image_attachment_tool", revoke_after_read)
+        await host.prompt(sid, [{"type": "text", "text": "please continue"}, link(source, mimeType="image/png")],
+                          turnId="photo", attachment_file_grants=[str(source)])
+        assert len(llm.requests) == 1
+        assert "INPUT_RESOURCE_VERSION_UNAVAILABLE" in str(llm.requests[0])
+        log = state.agent.session_log
+        stored = next(m.input_facts for m in log.replay().messages if m.input_facts)
+        assert stored["image_result"] == "sensitive caption"
+        assert any(e["type"] == "input/adopted" and e["data"].get("withheldImagePaths") == [str(source)]
+                   for e in log.events)
+    finally:
+        await host.aclose()
+    restored = adapter(workspace, llm)
+    try:
+        await restored.load_session(str(workspace), sid)
+        await restored.prompt(sid, [{"type": "text", "text": "next"}], turnId="next",
+                              attachment_file_grants=[str(source)])
+        assert len(llm.requests) == 2
+        for messages in llm.requests:
+            assert "please continue" in str(messages)
+            assert not image_blocks(messages)
+            assert "sensitive caption" not in str(messages)
+    finally:
+        await restored.aclose()
+
+
 def test_external_reference_rechecks_permission_at_model_adoption(tmp_path):
     from box_agent.api.input import UserInput
     from box_agent.context_input import DefaultContextEngine
@@ -257,7 +376,9 @@ async def test_queued_image_loss_does_not_load_missing_files_or_shift_other_imag
     from box_agent.api import UserInput
     from box_agent.input_images import ImageAttachmentContext
     from box_agent.input_preparation import prepare_user_input
-    from tests.test_image_context import image_block
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from tests.test_image_context import RecordingLLM, image_block, image_blocks
 
     agent = Agent(llm_client=CaptureLLM(), system_prompt="system", tools=[], workspace_dir=str(tmp_path))
     files = [tmp_path / "first.png", tmp_path / "second.png"]
@@ -284,6 +405,13 @@ async def test_queued_image_loss_does_not_load_missing_files_or_shift_other_imag
     assert record["resourceImages"] == ({files[1].as_uri(): 1} if keep_second else {})
     assert len(result) == (2 if keep_second else 1)
     assert len(record["context"]["files"]) == 2
+
+    agent.add_user_message(value, input_facts=record, image_content=result)
+    engine = DefaultContextEngine(llm=RecordingLLM(), image_context=agent.image_context)
+    request = engine.prepare_request(agent.messages, prepared_tools=prepare_tools([]), token_limit=20000)
+    assert request.blocked_reason is None
+    request.on_committed()
+    assert len(image_blocks(request.messages)) == len(result)
 
 
 @pytest.mark.asyncio

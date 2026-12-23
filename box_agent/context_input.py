@@ -23,7 +23,7 @@ from .schema import Message
 from .session_log import run_on_session_loop, run_session_write
 from .llm.capabilities import bound_context_token_limit
 from .connector_context import restore_connector_status
-from .input_context import project_user_message
+from .input_context import project_user_message, requires_input_contract, without_unavailable_images
 from .skill_context import (
     SkillReferenceContext, effective_system_prompt, project_legacy_system, verified_system_suffixes,
 )
@@ -55,6 +55,25 @@ def _file_change_notice(changed: list[str], unavailable: list[str]) -> Message:
             "Before writing, read the latest original and preserve the user's changes."
         )
     return Message(role="user", source="runtime", name="file_change_notice", content="\n".join(notes))
+
+
+def _filter_late_images(
+    messages: list[Message], pending: list[dict[str, Any]], newly_lost: set[str], hidden: set[str],
+) -> list[Message] | None:
+    affected = {record["id"]: record for record in pending if any(
+        f["path"] in newly_lost and f.get("mimeType", "").startswith("image/")
+        for f in record["context"].get("files", ())
+    )}
+    if not affected:
+        return None
+    filtered = []
+    for message in messages:
+        record = affected.get((message.input_facts or {}).get("id"))
+        if record:
+            original = message.model_copy(update={"input_facts": record})
+            message = project_user_message(without_unavailable_images(original, hidden))
+        filtered.append(message)
+    return restore_connector_status(filtered)
 
 
 def _latest_current_date(messages: list[Message]) -> Message | None:
@@ -165,15 +184,20 @@ class DefaultContextEngine:
         self._pending_followup_blocks: list[dict[str, Any]] = []
         self._input_adoptions: set[str] = set()
         self._input_settled: set[str] = set()
+        self._withheld_images: dict[str, set[str]] = {}
         self._session_store = None
 
     def configure_run(self, *, skill_engine: Any = None, session_store: Any = None) -> None:
         self._session_store = session_store
         self._input_adoptions = set()
         self._input_settled = set()
+        self._withheld_images.clear()
         for event in getattr(session_store, "events", ()):
             if event["type"] == "input/adopted":
-                self._input_adoptions.add(event["data"]["id"])
+                data = event["data"]
+                self._input_adoptions.add(data["id"])
+                if "withheldImagePaths" in data:
+                    self._withheld_images[data["id"]] = set(data["withheldImagePaths"])
             elif event["type"] == "assistant/message" and not event["data"].get("surfaceDerived"):
                 self._input_settled.update(self._input_adoptions)
         if self.image_context is None:
@@ -199,6 +223,50 @@ class DefaultContextEngine:
         if self.image_context is not None:
             self.image_context.mark_response(message)
 
+    def _file_changes(
+        self, pending: list[dict[str, Any]], *, images_only: bool = False,
+    ) -> tuple[list[str], list[str]]:
+        from .input_resources import verify_input_versions
+
+        changed, unavailable = [], []
+        for record in pending:
+            files = record["context"].get("files", [])
+            if images_only:
+                files = [f for f in files if f.get("mimeType", "").startswith("image/")]
+            if files:
+                changed.extend(verify_input_versions(
+                    files, record["workspace"], self._input_permission_engine,
+                    allow_full_access=self._input_allow_full_access,
+                    attachment_grants=self._input_attachment_grants, unavailable=unavailable,
+                ))
+        return changed, unavailable
+
+    def _visible_input(self, message: Message, unavailable: set[str]) -> Message:
+        record = message.input_facts
+        if record and record["id"] in self._input_settled:
+            unavailable = self._withheld_images.get(record["id"], set())
+        return without_unavailable_images(message, unavailable)
+
+    def _adopt_inputs(self, pending: list[dict[str, Any]], hidden: set[str]) -> None:
+        # Keep the original message for history. Replay must not introduce
+        # pixels or captions withheld from the request that got a response.
+        for record in pending:
+            key = record["id"]
+            files = record["context"].get("files", [])
+            withheld = {f["path"] for f in files if f["path"] in hidden
+                        and f.get("mimeType", "").startswith("image/")}
+            updated = withheld != self._withheld_images.get(key, set())
+            if self._session_store is not None and (key not in self._input_adoptions or updated):
+                self._session_store.append("input/adopted", {
+                    "id": key, "fingerprint": record["fingerprint"], "files": files,
+                    **({"withheldImagePaths": sorted(withheld)} if updated else {}),
+                })
+            if updated:
+                self._withheld_images[key] = withheld
+        if self._session_store is not None:
+            self._session_store.flush()
+        self._input_adoptions.update(record["id"] for record in pending)
+
     def prepare_summary(self, messages: list[Message], llm: Any) -> list[Message]:
         return self._prepare_summary(messages, llm, preview=False)
 
@@ -206,7 +274,12 @@ class DefaultContextEngine:
         return self._prepare_summary(messages, llm, preview=True)
 
     def _prepare_summary(self, messages: list[Message], llm: Any, *, preview: bool) -> list[Message]:
-        projected = [project_user_message(message) for message in messages]
+        pending = [m.input_facts for m in messages if m.input_facts
+                   and m.input_facts["id"] not in self._input_settled
+                   and "local_reply" not in m.input_facts.get("policy", {})]
+        _, unavailable = self._file_changes(pending, images_only=True)
+        hidden = set(unavailable)
+        projected = [project_user_message(self._visible_input(message, hidden)) for message in messages]
         messages = restore_connector_status(messages if all(a is b for a, b in zip(projected, messages)) else projected)
         if self.image_context is None or not self.image_context.images:
             return messages
@@ -528,6 +601,18 @@ class DefaultContextEngine:
         memory = self._memory_history
         memory_updates = memory.updates(messages) if memory is not None and memory.system_day is None else ()
         history = [*messages, *history_updates] if history_updates else messages
+        input_records = [m.input_facts for m in messages
+                         if m.input_facts and requires_input_contract(m.input_facts)
+                         and "local_reply" not in m.input_facts.get("policy", {})]
+        pending = [record for record in input_records if record["id"] not in self._input_settled]
+
+        changes = self._file_changes(pending)
+        unavailable = set(changes[1])
+        if unavailable or self._withheld_images:
+            history = [self._visible_input(m, unavailable) for m in history]
+        visible_pending = [m.input_facts for m in history if m.input_facts
+                           and m.input_facts.get("images") and m.input_facts["id"] not in self._input_settled
+                           and "local_reply" not in m.input_facts.get("policy", {})]
         request_tail = (transient_message,) if transient_message is not None else ()
         from .correction import prepare_correction_context
         available = skill_reference_budget_chars(
@@ -648,14 +733,14 @@ class DefaultContextEngine:
             on_committed = None
             on_response = None
         provider_messages = [*context_messages, *request_tail] if request_tail else context_messages
+        before_images = provider_messages
         image_projection = None
         history_edits = ()
         if self.image_context is not None:
             prepare_images = self.image_context.preview if defer_image_changes else self.image_context.prepare
-            image_projection = prepare_images(
-                provider_messages, llm=self.llm, tools=list(prepared_tools.definitions),
-                thinking_enabled=self.thinking_enabled, max_image_count=self._request_image_count_limit,
-            )
+            image_options = dict(llm=self.llm, tools=list(prepared_tools.definitions),
+                                 thinking_enabled=self.thinking_enabled, max_image_count=self._request_image_count_limit)
+            image_projection = prepare_images(provider_messages, **image_options)
             provider_messages = image_projection.messages
             if image_projection.removals:
                 replace_removed = self.image_context.replace_removed_images
@@ -685,15 +770,9 @@ class DefaultContextEngine:
                 on_committed = commit_projection
             if blocked_reason:
                 on_committed = on_response = None
-        from .input_context import requires_input_contract
-        input_records = [message.input_facts for message in messages
-                         if message.input_facts and requires_input_contract(message.input_facts)
-                         and "local_reply" not in message.input_facts.get("policy", {})]
         input_manifest = None
         if input_records:
             from .image_context import RETENTION_LIMIT_REASONS
-            from .input_resources import verify_input_versions
-            pending = [record for record in input_records if record["id"] not in self._input_settled]
             budget_removals = {ref["imageId"] for ref in getattr(self.image_context, "images", ())
                                if ref.get("evictionReason") in RETENTION_LIMIT_REASONS}
             if image_projection is not None:
@@ -704,26 +783,12 @@ class DefaultContextEngine:
                  "files": record["context"].get("files", [])} for record in input_records
             ]}
 
-            def file_changes() -> tuple[list[str], list[str]]:
-                unavailable: list[str] = []
-                changed = [path for record in pending for path in verify_input_versions(
-                    record["context"].get("files", []), record["workspace"],
-                    self._input_permission_engine, allow_full_access=self._input_allow_full_access,
-                    attachment_grants=self._input_attachment_grants, unavailable=unavailable,
-                )]
-                return changed, unavailable
-
-            changes = file_changes()
-            try:
-                for record in pending:
-                    selected_images = {item["imageId"] for item in
-                                       (image_projection.manifest.get("selected", []) if image_projection else [])}
-                    if any(ref.get("eligible", True) and ref["imageId"] not in selected_images
-                           and ref["imageId"] not in budget_removals
-                           for ref in record.get("images", [])):
-                        raise ValueError("INPUT_IMAGE_NOT_ADOPTED:required_image_unavailable_or_over_budget")
-            except ValueError as exc:
-                blocked_reason = str(exc)
+            selected_images = {item["imageId"] for item in
+                               (image_projection.manifest.get("selected", []) if image_projection else [])}
+            if any(ref.get("eligible", True) and ref["imageId"] not in selected_images
+                   and ref["imageId"] not in budget_removals
+                   for record in visible_pending for ref in record["images"]):
+                blocked_reason = "INPUT_IMAGE_NOT_ADOPTED:required_image_unavailable_or_over_budget"
             if blocked_reason:
                 on_committed = on_response = None
             else:
@@ -749,7 +814,23 @@ class DefaultContextEngine:
                 total_input_tokens += add_notice(provider_messages, changes)
 
                 def commit_inputs() -> None:
-                    latest = file_changes()
+                    latest = self._file_changes(pending)
+                    hidden = unavailable.union(latest[1])
+                    if commit_previous is not None:
+                        commit_previous()
+                    # A grant can disappear after preview. Rebuild from references,
+                    # never infer the source of a rendered image from its bytes.
+                    newly_lost = hidden - unavailable
+                    if newly_lost:
+                        filtered = _filter_late_images(before_images, pending, newly_lost, hidden)
+                        if filtered is not None:
+                            if image_projection is not None:
+                                revised = self.image_context.prepare(filtered, **image_options)
+                                filtered = revised.messages
+                                image_projection.manifest.update(revised.manifest)
+                                if self._session_store is not None:
+                                    self._session_store.append("request/context", {"imageContext": revised.manifest})
+                            provider_messages[:] = filtered
                     if latest != changes:
                         # A different file may have changed (or reverted) since projection.
                         target = provider_messages
@@ -757,17 +838,7 @@ class DefaultContextEngine:
                             m.source == "runtime" and m.name == "file_change_notice"
                         )]
                         add_notice(target, latest)
-                    if commit_previous is not None:
-                        commit_previous()
-                    for record in pending:
-                        if self._session_store is not None and record["id"] not in self._input_adoptions:
-                            self._session_store.append("input/adopted", {
-                                "id": record["id"], "fingerprint": record["fingerprint"],
-                                "files": record["context"].get("files", []),
-                            })
-                    if self._session_store is not None:
-                        self._session_store.flush()
-                    self._input_adoptions.update(record["id"] for record in pending)
+                    self._adopt_inputs(pending, hidden)
 
                 response_previous = on_response
 

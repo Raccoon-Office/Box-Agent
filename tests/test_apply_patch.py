@@ -458,6 +458,50 @@ async def test_cancelled_batch_reports_recovery_through_scheduler(tool, tmp_path
     assert second.read_text() == "old\n"
 
 
+async def test_cancellation_during_hardlink_cleanup_reports_committed_files(tool, tmp_path, monkeypatch):
+    first, second = tmp_path / "a.txt", tmp_path / "b.txt"
+    alias = tmp_path / "alias.txt"
+    alias.hardlink_to(first)
+    reader, _ = selected_reader(tool, tmp_path, full=False)
+    assert (await reader.invoke({"path": first.name})).success
+    control = RunControl()
+    engine = ToolEngine(
+        tools={tool.name: tool}, is_cancelled=lambda: control.cancelled, run_control=control,
+        activity_interval_seconds=15, event_poll_interval_seconds=0.01,
+        cancel_grace_seconds=0.05, max_parallel_tools=1,
+        batch_timeout_seconds=None, web_search_concurrency=1, web_search_tool_name="web_search",
+    )
+    entered, release = threading.Event(), threading.Event()
+    cleanup = patch_module._release_links
+
+    def pause(links):
+        entered.set()
+        assert release.wait(5)
+        return cleanup(links)
+
+    monkeypatch.setattr(patch_module, "_release_links", pause)
+    request = ToolInvocationRequest("patch", tool.name, batch(first.name, second.name))
+
+    async def run():
+        records = [record async for record in engine.invoke_serial(request)]
+        return records[-1].result
+
+    runner = asyncio.create_task(run())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        control.request_cancel()
+        result = await asyncio.wait_for(runner, 3)
+        assert not result.success and "cancelled" in result.error
+        assert result.raw_output["write_verified"] is True
+        assert result.raw_output["files_changed"] == len(result.raw_output["file_changes"]) == 2
+    finally:
+        release.set()
+        assert await control.wait_cleanup(timeout=2)
+    assert first.read_text() == second.read_text() == "new\n"
+    assert alias.read_text() == "old\n" and alias.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".box-patch-*"))
+
+
 async def test_cooperative_cancel_and_reversed_batches_release_locks(tool, tmp_path):
     first = tmp_path / "a.txt"
     with bind_tool_cancellation(lambda: first.read_text() == "new\n"):
