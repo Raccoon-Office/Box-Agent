@@ -353,14 +353,13 @@ def _response_status(response: Mapping[str, Any]) -> str:
         return "error"
     stop_reason = result.get("stopReason")
     metadata = result.get("_meta", result.get("meta", {}))
-    if isinstance(metadata, Mapping):
-        if metadata.get("ok") is False or metadata.get("runStatus") == "error":
-            return "error"
-        if metadata.get("completed") is False:
-            return "incomplete"
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    if metadata.get("ok") is False or metadata.get("runStatus") == "error":
+        return "error"
     if stop_reason == "cancelled":
         return "cancelled"
-    if stop_reason in {"max_tokens", "max_turn_requests"}:
+    if metadata.get("completed") is False or stop_reason in {"max_tokens", "max_turn_requests"}:
         return "incomplete"
     return "completed"
 
