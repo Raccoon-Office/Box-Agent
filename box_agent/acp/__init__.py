@@ -5421,15 +5421,18 @@ class BoxACPAgent:
                 apply_model_binding()
                 state.summary_llm = pending_summary_llm
 
+            def reject_model_switch() -> None:
+                state.pending_model = None
+
+            # Keep the accepted choice available to cancellation snapshots until preflight decides.
             initial_context_transition = InitialContextTransition(
                 token_limit=requested_token_limit,
                 previous_token_limit=state.agent.token_limit,
                 summary_llm=state.summary_llm or state.session_llm,
                 commit=commit_model_switch,
                 thinking_enabled=target_thinking,
+                on_rejected=reject_model_switch,
             )
-            # Attempt a deferred switch once. History edits do not consume it.
-            state.pending_model = None
         if state.memory_extractor is not None and hasattr(state.memory_extractor, "set_turn_id"):
             state.memory_extractor.set_turn_id(turn_id)
         plan_approval = None if cloud_handoff else _plan_approval_from_meta(prompt_meta)

@@ -61,6 +61,8 @@ class InitialContextTransition:
     commit: Callable[[], None]
     # The target request is prepared before the session binding commits.
     thinking_enabled: bool | None = None
+    # Cancellation leaves the transition undecided.
+    on_rejected: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)

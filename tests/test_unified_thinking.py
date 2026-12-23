@@ -933,6 +933,7 @@ async def test_native_fallback_after_deferred_hosted_off(
                 monkeypatch.setattr(DefaultContextEngine, "apreview_request", blocked)
                 failed = await host.prompt(handle, prompt)
                 assert failed.field_meta["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+                assert host._sessions[handle].pending_model is None
                 assert not any(call.get("stream") for call in calls)
             for wake in (False, True):
                 if wake:
@@ -1386,6 +1387,109 @@ async def test_pending_switch_survives_idle_pressure_and_profile_removal(
         calls = [b for req in requests if (b := json.loads(req.content)).get("stream")]
         assert [(b["model"], b[expected_key]) for b in calls] == [(model, value)] * 2
         assert "Keep this decision." in json.dumps(calls[0]["messages"])
+
+
+@pytest.mark.parametrize("source,retire", [
+    ("local", False), ("local", True), ("session/resume", False), ("session/load", False),
+    ("current_prompt", False),
+])
+async def test_cancel_during_preflight_keeps_only_previously_accepted_choice(tmp_path, monkeypatch, source, retire):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.input_policy import InputPolicy
+    from tests.test_acp_org_billing import new, prompt, wire_agent
+
+    def profile(binding, *, fallback_client):
+        client = fallback_client.for_model(binding["model"], max_output_tokens=binding["maxTokens"])
+        url = f"https://{binding['model']}.xiaohuanxiong.com/v1"
+        client.api_base = client._client.api_base = url
+        client._client.client = client._client.client.with_options(base_url=url)
+        return client
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    preview = DefaultContextEngine.apreview_request
+
+    async def pause_preflight(self, *args, **kwargs):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            if retire:
+                # Simulate cleanup outliving the ACP cancellation grace period.
+                await release.wait()
+            raise
+        return await preview(self, *args, **kwargs)
+
+    monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
+        old = {"source": "profile", "version": 2, "profileId": "host", "profileRevision": "old",
+               "routingMode": "manual", "model": "large", "contextWindow": 300000, "maxTokens": 4000}
+        small = {**old, "model": "small", "profileRevision": "new", "contextWindow": 48000}
+        choice = {"llmBinding": small, "raccoonThinkingLevel": "off"}
+        handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
+        assert (await prompt(rpc, handle, turnId="first"))["_meta"]["ok"]
+        if source == "local":
+            host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
+            await rpc("session/prompt", {
+                "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}],
+                "_meta": {"turnId": "local", **choice},
+            })
+        elif source != "current_prompt":
+            await rpc(source, {"sessionId": handle, "cwd": str(tmp_path), "mcpServers": [], "_meta": choice})
+
+        state = host._sessions[handle]
+        if retire:
+            host._CANCEL_REPLY_GRACE_SECONDS = 0.1
+        monkeypatch.setattr(DefaultContextEngine, "apreview_request", pause_preflight)
+        meta = choice if source == "current_prompt" else {}
+        requests.clear()
+        running = asyncio.create_task(prompt(rpc, handle, turnId="switch", **meta))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            control = state._prompt_control
+            await rpc("session/cancel", {"sessionId": handle, "_meta": {
+                "turnId": "switch", "cancelReason": "user",
+            }}, notify=True)
+            await asyncio.wait_for(control.wait_cancelled(), 5)
+            if not retire:
+                release.set()
+            assert (await running)["stopReason"] == "cancelled"
+        finally:
+            release.set()
+        await host._wait_for_retirement(handle)
+        assert state._retired_after_cancel is retire
+        assert not any(json.loads(req.content).get("stream") for req in requests)
+
+        assert (await prompt(rpc, handle, turnId="next"))["_meta"]["ok"]
+        model, level = ("large", "level_2") if source == "current_prompt" else ("small", "off")
+        calls = [(req.url.host, body["model"], body["raccoon_thinking_level"])
+                 for req in requests if (body := json.loads(req.content)).get("stream")]
+        assert calls == [(f"{model}.xiaohuanxiong.com", model, level)]
+        assert host._sessions[handle].pending_model is None
+
+
+async def test_device_wake_applies_pending_choice_before_next_user_prompt(tmp_path):
+    from box_agent.input_policy import InputPolicy
+    from tests.test_acp_org_billing import finish_device_wake, new, pending_device_result, prompt, wire_agent
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
+        old = {"source": "builtin", "model": "large", "contextWindow": 300000, "maxTokens": 4000}
+        small = {**old, "model": "small", "contextWindow": 48000}
+        handle = await new(rpc, tmp_path, device={"version": 1}, llmBinding=old, raccoonThinkingLevel="level_2")
+        assert (await prompt(rpc, handle, turnId="parent"))["_meta"]["ok"]
+        requests.clear()
+        await rpc("session/prompt", {
+            "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}],
+            "_meta": {"turnId": "local", "llmBinding": small, "raccoonThinkingLevel": "off"},
+        })
+        assert not requests and host._sessions[handle].pending_llm_binding == small
+        await rpc("_device/event", pending_device_result(host, handle))
+        await finish_device_wake(host, handle)
+        calls = [b for req in requests if (b := json.loads(req.content)).get("stream")]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in calls] == [("small", "off")]
+        assert host._sessions[handle].pending_model is None
 
 
 @pytest.mark.parametrize("method", ["session/resume", "session/load"])
