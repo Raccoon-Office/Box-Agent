@@ -27,6 +27,8 @@ If you have an idea for a new feature, please create an Issue first to discuss i
 
 ### Submitting Code
 
+Check the [current PR target in AGENTS.md](AGENTS.md#版本分支与-pr). Set `RELEASE_BRANCH` to that branch name and select the same branch as the `base` of your GitHub PR.
+
 #### Getting Started
 
 1. Fork this repository.
