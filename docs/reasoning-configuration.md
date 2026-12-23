@@ -28,9 +28,16 @@ model and preference switch together. A prompt with `historyEdit` reuses
 the current session binding and ignores any model and effort selections
 on that prompt. It does not restore the original turn's model.
 
-An explicit preference must match the target model. A known managed model
-accepts `raccoonThinkingLevel`, and a native model (including a gateway
-entry with `managed=false`) accepts `reasoningEffort`. A conflict returns
+For compatibility, `session/new`, `session/resume` and `session/load` accept
+a saved `reasoningEffort` on a managed gateway model and a saved
+`raccoonThinkingLevel` on a gateway entry with `managed=false`. The provider
+keeps its existing behavior. The managed route omits native effort and
+the unmanaged route omits the unified field. A native endpoint outside
+the gateway still rejects `raccoonThinkingLevel`.
+
+An explicit `session/prompt` override must match the target model. A known
+managed model accepts `raccoonThinkingLevel`, and a native model (including a
+gateway entry with `managed=false`) accepts `reasoningEffort`. A conflict returns
 ACP error `-32602` before binding the turn, updating connector selections,
 or changing the saved preference. The host can correct the request and
 reuse the same turn ID. For clients that skip `session/new`, Box-Agent
@@ -62,9 +69,12 @@ A history edit uses the previously accepted model and thinking preference.
 The next ordinary prompt still attempts the pending switch.
 If a host input policy answers locally, the latest selection that needs
 context preflight stays pending until the next ordinary model request.
-Box-Agent can release the idle session and its log writer while keeping
-this choice in memory. During a subsequent `session/resume` or `session/load`
-in the same process, an explicit model takes priority. If omitted, the
+While a switch is pending, automatic idle cleanup skips the session and
+keeps its log writer open. The session becomes eligible for idle cleanup
+again when the switch commits or the pending choice is cleared. Explicit
+close and runtime replacement after cancellation still work.
+During a subsequent `session/resume` or `session/load` in the same
+process, an explicit model takes priority. If omitted, the
 pending model takes precedence over the default. The host can update the
 thinking preference without bypassing context preflight. An immediate
 switch clears any older pending selection, even on a local reply.
@@ -120,7 +130,7 @@ capability or explicit fallback, ordinary gateway requests leave thinking to
 the backend. Native controls are filtered there.
 
 The two ACP effort fields are mutually exclusive. Invalid values (including
-null), conflicting fields, or a unified choice on a native endpoint return
+null), conflicting fields, or a unified choice outside the gateway return
 ACP `-32602 Invalid params`. Utility and summary requests retain the disabled
 policy, including the minimum level on models that cannot disable thinking.
 Native main-request Fast is evaluated by the provider adapter.
