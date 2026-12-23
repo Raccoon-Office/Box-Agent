@@ -705,11 +705,11 @@ async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, 
             assert first.session_id not in host._sessions
         original_bound = host._bound_session
 
-        async def gated_bound(handle):
+        async def gated_bound(handle, **kwargs):
             if handle == first.session_id:
                 waking.set()
                 await wake_release.wait()
-            return await original_bound(handle)
+            return await original_bound(handle, **kwargs)
 
         monkeypatch.setattr(host, "_bound_session", gated_bound)
         pending = asyncio.create_task(host.prompt(**acp_params(request(first, "new input", "new-turn"))))

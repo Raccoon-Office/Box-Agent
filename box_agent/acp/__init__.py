@@ -77,6 +77,7 @@ from acp.schema import (
 
 from box_agent import __version__
 from box_agent.auth import current_request_org, normalize_request_org, scoped_request_org
+from box_agent.cache_fingerprint import sha256_fingerprint
 from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
 from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
@@ -1160,6 +1161,11 @@ class _PendingModel:
     raccoon_thinking_level: str | None
     thinking_enabled: bool
     hosted_level_target: tuple[LLMProvider, str, str] | None
+    route_fingerprint: str | None
+
+
+# Only an ordinary prompt can authorize replacing an unavailable route on wake.
+_WakePrompt = tuple[dict[str, Any], Callable[["SessionState"], None]]
 
 
 @dataclass(frozen=True)
@@ -1177,6 +1183,16 @@ class _PromptModel:
         return self.binding if self.token_limit is not None else None
 
 
+def _model_route_fingerprint(client: SessionBoundLLM | LLMClient | None) -> str | None:
+    """Identify the effective provider and endpoint without retaining the URL or credentials."""
+    provider = getattr(client, "provider", None)
+    endpoint = getattr(client, "api_base", None)
+    if not isinstance(provider, str) or not provider or not isinstance(endpoint, str):
+        return None
+    endpoint = endpoint.rstrip("/")
+    return sha256_fingerprint((provider, endpoint)) if endpoint else None
+
+
 @dataclass(frozen=True)
 class _DormantSession:
     # Host-managed resumes need the committed model for compaction, but must
@@ -1184,6 +1200,7 @@ class _DormantSession:
     params: NewSessionRequest | None
     token_limit: int
     llm_binding: dict[str, Any] | None
+    route_fingerprint: str | None
     reasoning_effort: str | None
     raccoon_thinking_level: str | None
     thinking_enabled: bool
@@ -1192,6 +1209,42 @@ class _DormantSession:
     hosted_level_target: tuple[LLMProvider, str, str] | None = None
     # Only forced runtime replacement can retire a session mid-switch.
     pending_after_cancel: _PendingModel | None = None
+
+
+def _expected_route(
+    binding: dict[str, Any] | None, committed: SessionState | _DormantSession | None, pending: _PendingModel | None,
+) -> SessionState | _DormantSession | _PendingModel | None:
+    """Keep the accepted profile route across model and token budget changes."""
+    if not binding or binding["source"] != "profile":
+        return None
+
+    def same_revision(saved: dict[str, Any]) -> bool:
+        return (saved.get("profileId") == binding["profileId"]
+                and saved.get("profileRevision") == binding["profileRevision"])
+
+    active = committed.llm_binding if committed else None
+    # Prefer a matching selection before falling back to the profile revision.
+    if pending and binding == pending.llm_binding:
+        return pending
+    if active and same_revision(active) and binding["model"] == active["model"]:
+        return committed
+    if pending and same_revision(pending.llm_binding):
+        return pending
+    if active and same_revision(active):
+        return committed
+    return None
+
+
+def _prompt_preferences(
+    preferences: SessionState | _DormantSession | _PendingModel, meta: dict[str, Any],
+    target: tuple[LLMProvider, str, str] | None, utility: bool,
+) -> tuple[str | None, str | None, tuple[LLMProvider, str, str] | None, bool]:
+    if "reasoning_effort" in meta or "raccoon_thinking_level" in meta:
+        level = meta.get("raccoon_thinking_level")
+        return meta.get("reasoning_effort"), level, target if level is not None else None, not utility
+    origin = preferences.hosted_level_target
+    enabled = preferences.thinking_enabled if origin is None else not utility and target is not None
+    return preferences.reasoning_effort, preferences.raccoon_thinking_level, origin, enabled
 
 
 @dataclass
@@ -1305,12 +1358,17 @@ class SessionState(AgentSession):
     def pending_llm_binding(self) -> dict[str, Any] | None:
         return self.pending_model.llm_binding if self.pending_model else None
 
+    @property
+    def route_fingerprint(self) -> str | None:
+        return _model_route_fingerprint(self.session_llm)
+
     def dormant_snapshot(self, *, retain_params: bool = True) -> _DormantSession:
         broker = self.device_delegations
         return _DormantSession(
             params=self.resume_params if retain_params else None,
             token_limit=self.agent.token_limit,
             llm_binding=self.llm_binding,
+            route_fingerprint=self.route_fingerprint,
             reasoning_effort=self.reasoning_effort,
             raccoon_thinking_level=self.raccoon_thinking_level,
             thinking_enabled=self.thinking_enabled,
@@ -1320,18 +1378,22 @@ class SessionState(AgentSession):
             pending_after_cancel=self.pending_model if self._retired_after_cancel else None,
         )
 
-    def remember_model_binding(self) -> None:
-        """Keep the wake request aligned with the committed model and preferences."""
+    def remember_thinking_preferences(self) -> None:
+        """Save preferences without changing who resumes an idle session."""
         if self.resume_params is None:
             return
         meta = self.resume_params.field_meta
+        meta["deep_think"] = self.thinking_enabled
         meta.pop("reasoning_effort", None)
         meta.pop("raccoon_thinking_level", None)
         if self.reasoning_effort is not None:
             meta["reasoning_effort"] = self.reasoning_effort
         if self.raccoon_thinking_level is not None:
             meta["raccoon_thinking_level"] = self.raccoon_thinking_level
-        self.remember_binding_change(llm_binding=self.llm_binding, deep_think=self.thinking_enabled)
+
+    def remember_model_binding(self) -> None:
+        self.remember_thinking_preferences()
+        self.remember_binding_change(llm_binding=self.llm_binding)
 
     def remember_binding_change(self, **values: Any) -> None:
         # Later prompts may revoke a connector or switch models after the initial
@@ -1902,10 +1964,32 @@ class BoxACPAgent:
             max_output_tokens=binding.get("maxTokens"),
         )
 
-    async def _resolve_session_client(self, binding: dict[str, Any] | None) -> LLMClient:
-        if binding is not None and binding["source"] == "profile":
-            return await run_session_io(self._llm_for_binding, binding)
-        return self._llm_for_binding(binding)
+    async def _resolve_session_client(
+        self, binding: dict[str, Any] | None, *,
+        expected_route: SessionState | _DormantSession | _PendingModel | None = None,
+    ) -> LLMClient:
+        if not binding or binding["source"] != "profile":
+            return self._llm_for_binding(binding)
+        client = await run_session_io(self._llm_for_binding, binding)
+        if expected_route is not None:
+            fingerprint = expected_route.route_fingerprint
+            if fingerprint is None or fingerprint != _model_route_fingerprint(client):
+                # Profile lookups own their transport. Builtin views share the process client.
+                await client.aclose()
+                raise RequestError(-32602, "Invalid params", {
+                    "detail": "Model route changed. Supply llmBinding with an updated profileRevision.",
+                })
+        return client
+
+    async def _reopen_committed_client(self, sleeping: _DormantSession) -> LLMClient | None:
+        """An unavailable profile cannot serve history, even for compaction."""
+        try:
+            return await self._resolve_session_client(sleeping.llm_binding, expected_route=sleeping)
+        except (ValueError, RequestError) as exc:
+            if (sleeping.llm_binding or {}).get("source") != "profile":
+                raise
+            log.info("session/previous_profile_unavailable", error_type=type(exc).__name__)
+            return None
 
     def _config_for_session(self, state: SessionState) -> Config:
         """Bind adapter defaults once for legacy states wrapping an Agent."""
@@ -2381,7 +2465,9 @@ class BoxACPAgent:
             except asyncio.TimeoutError as exc:
                 raise _session_busy_error(handle, rebinding=True) from exc
 
-    async def _bound_session(self, handle: str, *, device_event: bool = False) -> SessionState | None:
+    async def _bound_session(
+        self, handle: str, *, device_event: bool = False, wake_prompt: _WakePrompt | None = None,
+    ) -> SessionState | None:
         await self._wait_for_retirement(handle)
         state = self._sessions.get(handle)
         control = state.run_handle._control if state is not None else None
@@ -2399,7 +2485,7 @@ class BoxACPAgent:
             if not device_event and (binding.params.field_meta or {}).get("idle_session_resume") is True:
                 return None
             await self._new_session_with_binding(
-                binding.params, session_id=handle, stored_id=self._upstream_from_handle(handle),
+                binding.params, session_id=handle, stored_id=self._upstream_from_handle(handle), wake_prompt=wake_prompt,
             )
         state = self._sessions.get(handle)
         if state is not None and (state._closing or state._mcp_apps_closing):
@@ -2710,7 +2796,7 @@ class BoxACPAgent:
 
     async def _new_session_with_binding(
         self, params: NewSessionRequest, *, session_id: str, stored_id: str | None = None,
-        prepared_default: _PromptModel | None = None,
+        prepared_default: _PromptModel | None = None, wake_prompt: _WakePrompt | None = None,
     ) -> NewSessionResponse:
         upstream_session_id = stored_id or session_id
         meta = getattr(params, "field_meta", None) or {}
@@ -2761,7 +2847,7 @@ class BoxACPAgent:
                     raise _session_busy_error(handle)
             return await self._new_session(
                 params, upstream_session_id, session_id, load_existing=stored_id is not None,
-                prepared_default=prepared_default,
+                prepared_default=prepared_default, wake_prompt=wake_prompt,
             )
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
@@ -2770,7 +2856,7 @@ class BoxACPAgent:
 
     async def _new_session(
         self, params: NewSessionRequest, upstream_session_id: str, session_id: str, *, load_existing=False,
-        prepared_default: _PromptModel | None = None,
+        prepared_default: _PromptModel | None = None, wake_prompt: _WakePrompt | None = None,
     ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
         device_enabled = _device_enabled(meta)
@@ -2792,24 +2878,42 @@ class BoxACPAgent:
             alias = (self._legacy_handle(upstream_session_id) if session_id == upstream_session_id
                      else upstream_session_id)
             sleeping = sleeping or self._dormant.get(alias)
-        # Internal wakes reopen the committed route first. Host restores
-        # choose a target just as they would while this session was live.
         internal_wake = sleeping is not None and sleeping.params is params
-        pending = previous.pending_model if previous is not None else None
-        if previous is None and sleeping is not None and not internal_wake:
+        committed = previous or sleeping
+        pending = previous.pending_model if previous else None
+        if previous is None and sleeping is not None:
             pending = sleeping.pending_after_cancel
+
+        # A prompt can supply a valid target even if the saved profile disappeared.
+        # Never publish the recovered client until its route has been checked.
+        reopened = await self._reopen_committed_client(sleeping) if internal_wake else None
+        wake_target = internal_wake and reopened is None
+        wake_meta, validate_wake = wake_prompt or (None, None)
         if prepared_default is not None:
-            # Use the exact default snapshot validated for this implicit
-            # creation, including the profile revision and context limits.
             llm_binding = prepared_default.binding
             bound_client = prepared_default.client
             bound_target = prepared_default.hosted_target
+        elif reopened is not None:
+            llm_binding = sleeping.llm_binding
+            bound_client = reopened
+            bound_target = _resolve_hosted_target(bound_client)
         else:
-            llm_binding = (_normalize_llm_binding(meta)
-                           or (pending.llm_binding if pending is not None else None)
-                           or self._default_llm_binding)
-            bound_client = await self._resolve_session_client(llm_binding)
-            bound_target = _resolve_hosted_target(bound_client, None if internal_wake else meta)
+            if wake_target and wake_meta is None:
+                raise RequestError(-32602, "Invalid params", {"detail": "Previous model route unavailable"})
+            selection = wake_meta if wake_target else meta
+            try:
+                llm_binding = _normalize_llm_binding(selection) or (pending.llm_binding if pending else None)
+                if not wake_target:
+                    llm_binding = llm_binding or self._default_llm_binding
+                expected_route = _expected_route(llm_binding, committed, pending)
+                if wake_target and (not llm_binding or expected_route is sleeping):
+                    raise ValueError("Previous model route unavailable. Supply an updated llmBinding.")
+                bound_client = await self._resolve_session_client(llm_binding, expected_route=expected_route)
+            except ValueError as exc:
+                if not wake_target:
+                    raise
+                raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
+            bound_target = _resolve_hosted_target(bound_client, selection, prompt=wake_target)
         hosted_level_target = (
             sleeping.hosted_level_target if internal_wake
             else (bound_target if "raccoon_thinking_level" in meta else None)
@@ -2994,29 +3098,33 @@ class BoxACPAgent:
             session_max_output_tokens,
         )
         pending_model = None
-        committed = None
-        if previous is not None and previous.session_llm is not None:
-            committed, accepted_limit = previous, previous.agent.token_limit
-        elif sleeping is not None and not internal_wake:
-            committed, accepted_limit = sleeping, sleeping.token_limit
-        defer_switch = (committed is not None and llm_binding is not None
-                        and llm_binding != committed.llm_binding and session_token_limit < accepted_limit)
+        if wake_target:
+            reasoning_effort, raccoon_thinking_level, hosted_level_target, deep_think = _prompt_preferences(
+                pending or sleeping, wake_meta, bound_target, utility,
+            )
+        # Only host restores can defer a switch. An internal wake already selected a usable route.
+        accepted_limit = 0
+        if not internal_wake:
+            if previous is not None and previous.session_llm is not None:
+                accepted_limit = previous.agent.token_limit
+            elif sleeping is not None:
+                accepted_limit = sleeping.token_limit
+        defer_switch = (session_token_limit < accepted_limit and llm_binding is not None
+                        and llm_binding != committed.llm_binding)
+        target_route = _model_route_fingerprint(bound_client) if defer_switch else None
         if defer_switch and isinstance(committed, _DormantSession):
-            # Reopen the previous route before replacing any validated target settings.
-            # A retired profile must not prevent the target's normal input preflight.
-            try:
-                bound_client = await self._resolve_session_client(committed.llm_binding)
-            except ValueError as exc:
-                if (committed.llm_binding or {}).get("source") != "profile":
-                    raise
+            previous_client = await self._reopen_committed_client(committed)
+            if previous_client is None:
                 defer_switch = False
-                log.info("session/previous_profile_unavailable", session_id=session_id, error_type=type(exc).__name__)
+            else:
+                bound_client = previous_client
         if defer_switch:
             # A host may resume/recreate the session to change execution settings
             # and its model together. Keep the accepted model through that rebind;
             # prompt uses the same transactional preflight as an in-place switch.
             pending_model = _PendingModel(
                 llm_binding, reasoning_effort, raccoon_thinking_level, deep_think, hosted_level_target,
+                route_fingerprint=target_route,
             )
             # Edits and failed switches must still see the committed pair.
             llm_binding = committed.llm_binding
@@ -3728,6 +3836,13 @@ class BoxACPAgent:
                 kwargs["field_meta"] = response_metadata(response_meta)
             response = NewSessionResponse(**kwargs)
             state.session_capabilities = response.field_meta["capabilities"].copy()
+            if wake_target:
+                # A cancelled lookup must not replace a saved choice after its prompt returned.
+                waking = self._waking_prompts.get(session_id)
+                if waking and waking[1].is_set():
+                    raise asyncio.CancelledError
+                # Reject invalid input before consuming the dormant snapshot.
+                validate_wake(state)
         except BaseException as error:
             from box_agent.session_assembly import attach_cleanup_error
 
@@ -3757,7 +3872,7 @@ class BoxACPAgent:
             binding.pop(key, None)  # Creation actions must never be replayed.
         state.resume_params = params.model_copy(update={"field_meta": binding})
         state.host_can_resume = meta.get("idle_session_resume") is True
-        if pending_model is not None:
+        if pending_model is not None or wake_target:
             # The next wake must reopen the route actually bound above.
             state.remember_model_binding()
         state.last_used = perf_counter()
@@ -3767,7 +3882,7 @@ class BoxACPAgent:
         if alias is not None:
             alternate = self._dormant.pop(alias, None)
             dormant = dormant or alternate
-        if internal_wake:
+        if internal_wake and not wake_target:
             state.pending_model = sleeping.pending_after_cancel
         # Load and resume both rebind an existing log. Neither may wake before
         # resume selects its org; load stays replay-only until an execution request.
@@ -4237,8 +4352,8 @@ class BoxACPAgent:
             return None
         try:
             current = state.llm_binding if state is not None else self._default_llm_binding
-            pending = state.pending_llm_binding if state is not None else None
-            binding = _normalize_llm_binding(meta) or pending
+            pending = state.pending_model if state is not None else None
+            binding = _normalize_llm_binding(meta) or (pending.llm_binding if pending is not None else None)
             # Re-selecting the active model supersedes a deferred restore,
             # including its saved wake binding, even with identical budgets.
             rebind = binding is not None and (binding != current or pending is not None)
@@ -4253,7 +4368,9 @@ class BoxACPAgent:
             if state is not None and target == current:
                 client = state.session_llm.base_client
             else:
-                client = await self._resolve_session_client(target)
+                client = await self._resolve_session_client(
+                    target, expected_route=_expected_route(target, state, pending),
+                )
             hosted_target = _resolve_hosted_target(client, meta, prompt=True)
             if not rebind:
                 return _PromptModel(client, target, hosted_target)
@@ -4329,9 +4446,97 @@ class BoxACPAgent:
         self._waking_prompts[session_id] = waking
         implicit_id: str | None = None
 
+        edit = meta.get("history_edit")
+        prepared_turn = None
+        handoff_template = None
+
+        def prepare_turn(state: SessionState) -> None:
+            # A direct wake onto a different route needs these same checks before publication.
+            # Retain the result so attachment preparation and policy checks run only once.
+            nonlocal prepared_turn
+            meta = getattr(params, "field_meta", None) or {}
+            if state.device_expert_id and wake_turn is None and not _meta_string(meta, "sourceDeviceId"):
+                raise RequestError(-32602, "DEVICE_NOT_SELECTED")
+            continuation = meta.get("session_continuation")
+            if isinstance(continuation, dict) and continuation.get("schema_version") == "officev3-session-continuation/v2":
+                raise RequestError(-32011, "HISTORY_EDIT_UNSUPPORTED_CONTINUATION", {
+                    "code": "HISTORY_EDIT_UNSUPPORTED_CONTINUATION",
+                })
+            if edit is not None and device_origin is not None:
+                raise RequestError(-32602, "DEVICE_DELEGATION_HISTORY_EDIT_UNSUPPORTED")
+            if state._history_edit_in_progress:
+                raise _session_busy_error(session_id)
+            # Validate input and identity before cancelling an edited turn, revising
+            # history, binding its ID, or running any tool. Local replies prepare only
+            # text; accepted requests also validate their resources before mutation.
+            if handoff_template is not None:
+                instruction = cloud_handoff_instruction(handoff_template, state.agent.workspace_dir)
+                # Older desktops sent the action as the first text block. Preserve
+                # host facts appended afterwards (including scheduled task outputs).
+                source = context.get("input_context", {})
+                if params.prompt and params.prompt[0].type == "text" and (
+                    params.prompt[0].text == source.get("userRequest")
+                    or (not source and len(params.prompt) == 1)
+                ):
+                    params.prompt = params.prompt[1:]
+                context["input_context"] = {"schemaVersion": 1, **source, "userRequest": ""}
+                params.prompt = [text_block(instruction), *params.prompt]
+            requested_turn_id = _meta_string(meta, "turn_id")
+            broker = state.device_delegations
+            if broker is not None and wake_turn is None:
+                if requested_turn_id in broker.wakes:
+                    raise ValueError("TURN_ALREADY_ACCEPTED")
+                if broker.reserves_wake_turn_id(requested_turn_id):
+                    raise RequestError(-32602, "RESERVED_DEVICE_WAKE_TURN_ID")
+            requested_turn_id = requested_turn_id or new_turn_id()
+            input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
+            input_fingerprint = input_value.fingerprint()
+            if provenance is not None:
+                input_fingerprint = sha256(
+                    _json.dumps(
+                        [input_fingerprint, provenance] if continuation_response is None
+                        else [input_fingerprint, provenance, continuation_response], sort_keys=True,
+                    ).encode(),
+                ).hexdigest()
+            if wake_turn is None and input_value.input_id and state.agent.session_log is not None:
+                previous = state.agent.session_log.turn_binding(input_value.input_id)
+                if (previous is not None and "input_fingerprint" in previous
+                        and (previous["input_fingerprint"] != input_fingerprint
+                             or state.agent.session_log.has_committed_input(input_value.input_id))):
+                    error = ("TURN_ALREADY_ACCEPTED" if previous["input_fingerprint"] == input_fingerprint
+                             else "TURN_IDEMPOTENCY_CONFLICT")
+                    if edit is not None:
+                        if error == "TURN_IDEMPOTENCY_CONFLICT":
+                            error = "HISTORY_REVISION_IDEMPOTENCY_CONFLICT"
+                        raise RequestError(-32011, error, {"code": error,
+                            "historyRevisionId": state.agent.session_log.current_revision()})
+                    raise ValueError(error)
+            # Hosts supply the original request via input_context.userRequest. Do not
+            # split on user-authored history labels: that would let a prompt evade policy.
+            policy_reply = (self._input_policy.reply_for(
+                original_request(input_value.user_text, context),
+                _meta_string(meta, "ui_language", "uiLanguage").lower(),
+            ) if self._input_policy is not None and not state.utility_session else None)
+            input_engine, preview = _preview_input_grants(state, meta)
+            prepared_input, _ = prepare_user_input(
+                input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
+                attachment_grants=preview or state.grant_store,
+                allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
+            )
+            if provenance is not None:
+                prepared_input.update(provenance, fingerprint=input_fingerprint)
+            prepared_turn = requested_turn_id, input_fingerprint, prepared_input, preview
+
         async def bind_prompt():
-            nonlocal implicit_id
-            bound = await self._bound_session(session_id)
+            nonlocal implicit_id, handoff_template
+            if meta.get("cloudHandoff") is True:
+                handoff_template = await asyncio.to_thread(
+                    cloud_handoff_template, _meta_string(meta, "ui_language").lower(),
+                )
+                if cancelled.is_set():
+                    return None, None
+            wake_prompt = (meta, prepare_turn) if edit is None else None
+            bound = await self._bound_session(session_id, wake_prompt=wake_prompt)
             if bound is None:
                 # Keep identity errors ahead of model lookup. Legacy clients
                 # skipping session/new must pass prompt validation before we
@@ -4384,11 +4589,6 @@ class BoxACPAgent:
             if cancelled.is_set():
                 return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
             state, prepared_model = binding.result()
-            handoff_template = None
-            if meta.get("cloudHandoff") is True:
-                handoff_template = await asyncio.to_thread(
-                    cloud_handoff_template, _meta_string(meta, "ui_language").lower(),
-                )
         except asyncio.CancelledError:
             cancelled.set()
             raise
@@ -4421,78 +4621,10 @@ class BoxACPAgent:
             log.error("session/prompt", session_id=session_id, message="Failed to auto-create session")
             return PromptResponse(stop_reason="refusal")
 
-        meta = getattr(params, "field_meta", None) or {}
-        if state.device_expert_id and wake_turn is None and not _meta_string(meta, "sourceDeviceId"):
-            raise RequestError(-32602, "DEVICE_NOT_SELECTED")
-        continuation = meta.get("session_continuation")
-        if isinstance(continuation, dict) and continuation.get("schema_version") == "officev3-session-continuation/v2":
-            raise RequestError(-32011, "HISTORY_EDIT_UNSUPPORTED_CONTINUATION", {
-                "code": "HISTORY_EDIT_UNSUPPORTED_CONTINUATION",
-            })
-        edit = meta.get("history_edit")
-        if edit is not None and device_origin is not None:
-            raise RequestError(-32602, "DEVICE_DELEGATION_HISTORY_EDIT_UNSUPPORTED")
-        if state._history_edit_in_progress:
-            raise _session_busy_error(session_id)
-        # Validate input and identity before cancelling an edited turn, revising
-        # history, binding its ID, or running any tool. Local replies prepare only
-        # text; accepted requests also validate their resources before mutation.
-        if handoff_template is not None:
-            instruction = cloud_handoff_instruction(handoff_template, state.agent.workspace_dir)
-            # Older desktops sent the action as the first text block. Preserve
-            # host facts appended afterwards (including scheduled task outputs).
-            source = context.get("input_context", {})
-            if params.prompt and params.prompt[0].type == "text" and (
-                params.prompt[0].text == source.get("userRequest")
-                or (not source and len(params.prompt) == 1)
-            ):
-                params.prompt = params.prompt[1:]
-            context["input_context"] = {"schemaVersion": 1, **source, "userRequest": ""}
-            params.prompt = [text_block(instruction), *params.prompt]
-        requested_turn_id = _meta_string(meta, "turn_id")
+        if prepared_turn is None:
+            prepare_turn(state)
+        requested_turn_id, input_fingerprint, prepared_input, preview = prepared_turn
         broker = state.device_delegations
-        if broker is not None and wake_turn is None:
-            if requested_turn_id in broker.wakes:
-                raise ValueError("TURN_ALREADY_ACCEPTED")
-            if broker.reserves_wake_turn_id(requested_turn_id):
-                raise RequestError(-32602, "RESERVED_DEVICE_WAKE_TURN_ID")
-        requested_turn_id = requested_turn_id or new_turn_id()
-        input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
-        input_fingerprint = input_value.fingerprint()
-        if provenance is not None:
-            input_fingerprint = sha256(
-                _json.dumps(
-                    [input_fingerprint, provenance] if continuation_response is None
-                    else [input_fingerprint, provenance, continuation_response], sort_keys=True,
-                ).encode(),
-            ).hexdigest()
-        if wake_turn is None and input_value.input_id and state.agent.session_log is not None:
-            previous = state.agent.session_log.turn_binding(input_value.input_id)
-            if (previous is not None and "input_fingerprint" in previous
-                    and (previous["input_fingerprint"] != input_fingerprint
-                         or state.agent.session_log.has_committed_input(input_value.input_id))):
-                error = ("TURN_ALREADY_ACCEPTED" if previous["input_fingerprint"] == input_fingerprint
-                         else "TURN_IDEMPOTENCY_CONFLICT")
-                if edit is not None:
-                    if error == "TURN_IDEMPOTENCY_CONFLICT":
-                        error = "HISTORY_REVISION_IDEMPOTENCY_CONFLICT"
-                    raise RequestError(-32011, error, {"code": error,
-                        "historyRevisionId": state.agent.session_log.current_revision()})
-                raise ValueError(error)
-        # Hosts supply the original request via input_context.userRequest. Do not
-        # split on user-authored history labels: that would let a prompt evade policy.
-        policy_reply = (self._input_policy.reply_for(
-            original_request(input_value.user_text, context),
-            _meta_string(meta, "ui_language", "uiLanguage").lower(),
-        ) if self._input_policy is not None and not state.utility_session else None)
-        input_engine, preview = _preview_input_grants(state, meta)
-        prepared_input, _ = prepare_user_input(
-            input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
-            attachment_grants=preview or state.grant_store,
-            allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
-        )
-        if provenance is not None:
-            prepared_input.update(provenance, fingerprint=input_fingerprint)
         context = prepared_input["context"]
         if edit is not None:
             try:
@@ -5172,23 +5304,13 @@ class BoxACPAgent:
         if prepared_model is not None:
             requested_llm_binding = prepared_model.switch_binding
             requested_llm = prepared_model.client
-            preferences = state.pending_model or state
-            explicit = "reasoning_effort" in prompt_meta or "raccoon_thinking_level" in prompt_meta
-            effort = prompt_meta.get("reasoning_effort") if explicit else preferences.reasoning_effort
-            level = prompt_meta.get("raccoon_thinking_level") if explicit else preferences.raccoon_thinking_level
             requested_target = prepared_model.hosted_target
-            next_hosted_target = (
-                (requested_target if level is not None else None) if explicit
-                else preferences.hosted_level_target
+            effort, level, next_hosted_target, target_thinking = _prompt_preferences(
+                state.pending_model or state, prompt_meta, requested_target, state.utility_session,
             )
             explicit_hosted = (
                 level is not None and requested_target is not None and next_hosted_target == requested_target
             )
-            target_thinking = preferences.thinking_enabled
-            if explicit:
-                target_thinking = not state.utility_session
-            elif next_hosted_target is not None:
-                target_thinking = not state.utility_session and requested_target is not None
 
             def apply_preferences() -> None:
                 state.session_llm.bind_preferences(requested_llm, effort, level, explicit_hosted=explicit_hosted)
@@ -5199,7 +5321,7 @@ class BoxACPAgent:
 
             if requested_llm_binding is None:
                 apply_preferences()
-                state.remember_model_binding()
+                state.remember_thinking_preferences()
 
         if prepared_model is not None and prepared_model.switch_binding is not None:
             requested_context_window = prepared_model.context_window
@@ -5322,6 +5444,7 @@ class BoxACPAgent:
                 # choice for the next model turn without changing the active route.
                 state.pending_model = _PendingModel(
                     requested_llm_binding, effort, level, target_thinking, next_hosted_target,
+                    route_fingerprint=_model_route_fingerprint(requested_llm),
                 )
                 state.remember_model_binding()
             state.current_turn_id = turn_id
