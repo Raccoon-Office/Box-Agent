@@ -2139,6 +2139,20 @@ async def _run_agent_loop_impl(
                     if finish_event.raw_finish_reason == "content_filter"
                     else finish_event.finish_reason or "stop"
                 )
+                # Only a visible answer with continuation budget can defer its
+                # suffix. A suffix-only delta must count as actual progress.
+                continuation_suffix = getattr(finish_event, "_continuation_suffix", "")
+                if continuation_suffix and (
+                    finish_reason not in {"length", "max_tokens"}
+                    or not text_content.strip() or step_budget_exhausted
+                    or truncation_continuations >= max_truncation_continuations
+                    or finish_event.tool_calls or finish_event.truncated_tool_calls
+                ):
+                    text_content += continuation_suffix
+                    yield ContentEvent(content=pending_prefix + continuation_suffix, _streaming=True)
+                    pending_prefix = ""
+                    continuation_suffix = ""
+
                 # Build LLMResponse equivalent from streamed data
                 response = LLMResponse(
                     content=text_content,
@@ -2772,6 +2786,7 @@ async def _run_agent_loop_impl(
                 cont_text = truncation_continuation_text(tail)
                 yield MessageInjection(
                     InjectionKind.TEXT_CONTINUATION, cont_text,
+                    continuation_suffix=continuation_suffix,
                 ).apply(messages)
                 _log.warning(
                     "length-with-visible-text continuation %d/%d: "

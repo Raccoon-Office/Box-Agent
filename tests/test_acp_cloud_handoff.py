@@ -834,13 +834,15 @@ async def test_handoff_tail_is_only_carried_into_runtime_continuation(resume):
                 raise StreamInterrupted(ConnectionError("offline"), partial_text="paths")
 
     llm = _CloudHandoffLLM(Interrupted())
-    first = [e.delta async for e in llm.generate_stream([]) if e.type == "text"]
-    assert "".join(first) == prefix
-    messages = [
-        Message(role="assistant", content=prefix),
-        Message(role="user", source="runtime" if resume else "user",
-                content=truncation_continuation_text(prefix)),
-    ]
+    first = [e async for e in llm.generate_stream([])]
+    assert "".join(e.delta for e in first if e.type == "text") == prefix
+    assert first[-1]._continuation_suffix == pending
+    messages = [Message(role="assistant", content=prefix)]
+    if resume:
+        MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text(prefix),
+                         continuation_suffix=first[-1]._continuation_suffix).apply(messages)
+    else:
+        messages.append(Message(role="user", content=truncation_continuation_text(prefix)))
     chunks = []
     with pytest.raises(StreamInterrupted) as error:
         async for event in llm.generate_stream(messages):
@@ -887,25 +889,45 @@ async def test_handoff_complete_separator_at_length_limit_is_repaired():
 
 
 @pytest.mark.asyncio
-async def test_handoff_wrapup_preserves_split_json_escape(handoff_session, monkeypatch):
+@pytest.mark.parametrize("notice", ["budget", "file_change"])
+async def test_handoff_preserves_split_json_escape(handoff_session, tmp_path, monkeypatch, notice):
     adapter, session_id, llm = handoff_session
-    # The second step adds a budget nudge after the continuation request.
-    adapter._sessions[session_id].agent.max_steps = 11
-    body = json.dumps({"instruction": r"C:\notes.txt", "dependency_paths": []})
+    path = tmp_path / "reference.txt"
+    if notice == "budget":
+        # The second step adds a budget nudge after the continuation request.
+        adapter._sessions[session_id].agent.max_steps = 11
+    else:
+        path.write_text("first", encoding="utf-8")
+    body = json.dumps({"instruction": r"C:\notes.txt" if notice == "budget" else r"C:\reports",
+                       "dependency_paths": []})
     cut = body.index("\\") + 1
     requests = []
 
     async def stream(messages, tools=None, **kwargs):
-        requests.append([m.content for m in messages])
+        requests.append(messages)
         first = len(requests) == 1
+        if first and notice == "file_change":
+            path.write_text("changed on disk", encoding="utf-8")
         yield StreamEvent(type="text", delta=body[:cut] if first else body[cut:])
         yield StreamEvent(type="finish", finish_reason="length" if first else "stop")
 
     monkeypatch.setattr(llm, "generate_stream", stream)
-    result = await send(adapter, session_id)
+    if notice == "budget":
+        result = await send(adapter, session_id)
+    else:
+        result = await adapter.prompt(
+            session_id=session_id, cloudHandoff=True, turnId="changed-file",
+            prompt=[{"type": "text", "text": "Use this reference"},
+                    {"type": "resource_link", "uri": path.as_uri(), "name": path.name}],
+        )
     assert result.field_meta["cloudHandoff"] is True
     assert len(requests) == 2
-    assert requests[1][-3:-1] == [body[:cut], truncation_continuation_text(body[:cut])]
+    if notice == "file_change":
+        assert any(m.name == "file_change_notice" for m in requests[1])
+    else:
+        assert requests[1][-1]._injection_kind == InjectionKind.BUDGET.value
+    assert any(m.role == "assistant" and m.content == body[:cut] for m in requests[1])
+    assert any(m.content == truncation_continuation_text(body[:cut]) for m in requests[1])
     assert "".join(
         item.update.content.text for item in adapter._conn.updates
         if getattr(item.update, "session_update", "") == "agent_message_chunk"
@@ -937,7 +959,8 @@ async def test_handoff_continuation_only_skips_advisory_messages(kind):
     llm = _CloudHandoffLLM(Continued())
     assert "".join([e.delta async for e in llm.generate_stream([]) if e.type == "text"]) == prefix
     messages = [Message(role="assistant", content=prefix)]
-    MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text(prefix)).apply(messages)
+    MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text(prefix),
+                     continuation_suffix=pending).apply(messages)
     MessageInjection(kind, "notice").apply(messages)
     text = "".join([e.delta async for e in llm.generate_stream(messages) if e.type == "text"])
     if kind == InjectionKind.NO_PROGRESS:
@@ -992,7 +1015,8 @@ async def test_handoff_stalled_before_first_continuation_chunk_keeps_cutoff():
     llm = _CloudHandoffLLM(Stalled())
     assert [e.delta async for e in llm.generate_stream([]) if e.type == "text"] == ["prefix"]
     messages = [Message(role="assistant", content="prefix")]
-    MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text("prefix")).apply(messages)
+    MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text("prefix"),
+                     continuation_suffix="\\").apply(messages)
     events = [event async for event in stream_with_activity(
         llm.generate_stream(messages), stale_seconds=0.1, activity_interval_seconds=0.02,
     )]
@@ -1013,3 +1037,35 @@ async def test_handoff_provider_reported_timeout_preserves_raw_tail():
     events = [event async for event in _CloudHandoffLLM(TimedOut()).generate_stream([])]
     assert [event.delta for event in events if event.type == "text"] == [partial]
     assert events[-1].finish_reason == "provider_stale"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 1, 3])
+async def test_handoff_length_keeps_escape_when_no_visible_prefix_or_budget(
+    handoff_session, monkeypatch, limit,
+):
+    adapter, session_id, llm = handoff_session
+    agent = adapter._sessions[session_id].agent
+    agent.max_truncation_continuations = limit
+    agent.max_steps = 6
+    parts = ['{"instruction":"first\\', "n", 'second","dependency_paths":[]}']
+
+    async def stream(messages, tools=None, **kwargs):
+        index = llm.calls
+        llm.calls += 1
+        yield StreamEvent(type="text", delta=parts[index])
+        yield StreamEvent(type="finish", finish_reason="length" if index < 2 else "stop")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is (limit >= 2)
+    expected = "".join(parts[:limit + 1])
+    assert "".join(
+        item.update.content.text for item in adapter._conn.updates
+        if getattr(item.update, "session_update", "") == "agent_message_chunk"
+        and (item.update.field_meta or {}).get("messageDisplay")
+    ) == expected
+    cwd = agent.workspace_dir
+    await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
+    assert "".join(m.content for m in adapter._sessions[session_id].agent.messages
+                   if m.role == "assistant") == expected

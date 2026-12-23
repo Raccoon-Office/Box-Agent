@@ -392,38 +392,37 @@ def _inject_item_id(item: Any) -> str | None:
 
 
 class _CloudHandoffLLM:
-    """Keep a pending separator local to a single ACP handoff run."""
+    """Normalize only a handoff and its explicitly linked text continuations."""
 
     def __init__(self, wrapped: Any):
         self._wrapped = self.__wrapped__ = wrapped
-        self._pending = ""
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._wrapped, name)
 
     def _resume(self, messages: list[Message]) -> tuple[list[Message], str]:
-        pending, self._pending = self._pending, ""
-        if not pending:
-            return messages, ""
-        # Match MessageDisplay: budget and no-progress nudges keep the same answer.
-        end = len(messages)
-        while end and messages[end - 1].source == "runtime" and messages[end - 1]._continuation_advisory:
-            end -= 1
-        if end < 2:
-            return messages, ""
-        previous, prompt = messages[end - 2:end]
-        if (previous.role != "assistant" or not isinstance(previous.content, str)
-                or prompt.role != "user" or prompt.source != "runtime"
-                or prompt.content != truncation_continuation_text(previous.content.rstrip()[-40:])):
-            return messages, ""
-        # The provider must continue after the raw cutoff, not repeat the held suffix.
-        raw = previous.content + pending
-        return [
-            *messages[:end - 2],
-            previous.model_copy(update={"content": raw}),
-            prompt.model_copy(update={"content": truncation_continuation_text(raw.rstrip()[-40:])}),
-            *messages[end:],
-        ], pending
+        # A projection may append request-only notices after the injection.
+        # Stop at the first message that starts a different logical answer.
+        for index in range(len(messages) - 1, 0, -1):
+            prompt = messages[index]
+            if prompt.role != "user" or prompt.source != "runtime":
+                break
+            if prompt._injection_kind in (None, InjectionKind.BUDGET.value, InjectionKind.NO_PROGRESS.value):
+                continue
+            if prompt._injection_kind != InjectionKind.TEXT_CONTINUATION.value or not prompt._continuation_suffix:
+                break
+            previous = messages[index - 1]
+            if previous.role != "assistant" or not isinstance(previous.content, str):
+                break
+            pending = prompt._continuation_suffix
+            raw = previous.content + pending
+            return [
+                *messages[:index - 1],
+                previous.model_copy(update={"content": raw}),
+                prompt.model_copy(update={"content": truncation_continuation_text(raw.rstrip()[-40:])}),
+                *messages[index + 1:],
+            ], pending
+        return messages, ""
 
     async def generate_stream(self, messages: list[Message], *args: Any, **kwargs: Any):
         messages, pending = self._resume(messages)
@@ -457,7 +456,10 @@ class _CloudHandoffLLM:
                                 yield _text_stream_event_like(event, tail)
                         elif (event.finish_reason in {"length", "max_tokens"}
                                 and not event.tool_calls and not event.truncated_tool_calls):
-                            text, self._pending = normalizer.split_for_continuation()
+                            text, suffix = normalizer.split_for_continuation()
+                            if suffix:
+                                event = event.model_copy()
+                                event._continuation_suffix = suffix
                             if text:
                                 yield _text_stream_event_like(event, text)
                         else:
