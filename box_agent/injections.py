@@ -90,6 +90,8 @@ class MessageInjection:
             role="user", source=self.source, content=formatted, input_facts=deepcopy(self.input_facts),
             name=self.message_name,
         ))
+        if self.kind in {InjectionKind.BUDGET, InjectionKind.NO_PROGRESS}:
+            messages[-1]._continuation_advisory = True
         local_reply = (self.input_facts or {}).get("policy", {}).get("local_reply")
         if isinstance(local_reply, str):
             # Preserve the reply in history without closing the pending model/tool round.

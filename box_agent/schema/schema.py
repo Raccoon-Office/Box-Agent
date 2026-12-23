@@ -51,6 +51,9 @@ class StreamEvent(BaseModel):
     oversized_tool_calls: "list[dict[str, Any]] | None" = None
     # Structured, host-invisible liveness/progress metadata.
     activity: "dict[str, Any] | None" = None
+    # Local stream filter snapshot, not provider data or wire metadata.
+    # Unbuffered text and finish clear it. Activity and thinking preserve it.
+    _buffered_text: str | None = PrivateAttr(default=None)
 
 
 class FunctionCall(BaseModel):
@@ -158,6 +161,8 @@ class Message(BaseModel):
     # Reconstructed from the main request/header sequence on replay. A provider
     # may have received this result even when no assistant reply was committed.
     _tool_result_submitted: bool = PrivateAttr(default=False)
+    # Transient marker for advisory injections in the current run only.
+    _continuation_advisory: bool = PrivateAttr(default=False)
     # Estimated request-only input included in this response's provider usage
     # but intentionally absent from the next durable request. Persist the
     # numeric adjustment so context estimation remains correct after resume.

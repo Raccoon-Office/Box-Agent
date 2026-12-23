@@ -33,10 +33,14 @@ class CloudHandoffStreamNormalizer:
     def __init__(self) -> None:
         self._tail = ""
 
-    def push(self, chunk: str) -> list[str]:
+    def push(self, chunk: str) -> str:
         text = self._tail + chunk
         self._tail = text[-self._TAIL_LIMIT:]
-        return [text[:-self._TAIL_LIMIT]] if len(text) > self._TAIL_LIMIT else []
+        return text[:-self._TAIL_LIMIT]
+
+    @property
+    def buffered_text(self) -> str:
+        return self._tail
 
     def take_tail(self) -> str:
         """Consume buffered text without repairing an interrupted response."""

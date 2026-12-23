@@ -403,9 +403,15 @@ class _CloudHandoffLLM:
 
     def _resume(self, messages: list[Message]) -> tuple[list[Message], str]:
         pending, self._pending = self._pending, ""
-        if not pending or len(messages) < 2:
+        if not pending:
             return messages, ""
-        previous, prompt = messages[-2:]
+        # Match MessageDisplay: budget and no-progress nudges keep the same answer.
+        end = len(messages)
+        while end and messages[end - 1].source == "runtime" and messages[end - 1]._continuation_advisory:
+            end -= 1
+        if end < 2:
+            return messages, ""
+        previous, prompt = messages[end - 2:end]
         if (previous.role != "assistant" or not isinstance(previous.content, str)
                 or prompt.role != "user" or prompt.source != "runtime"
                 or prompt.content != truncation_continuation_text(previous.content.rstrip()[-40:])):
@@ -413,30 +419,43 @@ class _CloudHandoffLLM:
         # The provider must continue after the raw cutoff, not repeat the held suffix.
         raw = previous.content + pending
         return [
-            *messages[:-2],
+            *messages[:end - 2],
             previous.model_copy(update={"content": raw}),
             prompt.model_copy(update={"content": truncation_continuation_text(raw.rstrip()[-40:])}),
+            *messages[end:],
         ], pending
 
     async def generate_stream(self, messages: list[Message], *args: Any, **kwargs: Any):
         messages, pending = self._resume(messages)
         normalizer = CloudHandoffStreamNormalizer()
-        normalizer.push(pending)
+        if pending:
+            normalizer.push(pending)
+            # A continuation can stall before its first provider event. Seed the
+            # watchdog once without emitting a host activity or visible text.
+            initial = StreamEvent(type="activity")
+            initial._buffered_text = pending
+            yield initial
         try:
             async with closing_llm_stream(self._wrapped.generate_stream(messages, *args, **kwargs)) as stream:
                 async for event in stream:
                     if event.type == "text" and event.delta:
                         ready = normalizer.push(event.delta)
-                        if not ready:
+                        if ready:
+                            output = event.model_copy(update={"delta": ready})
+                        else:
                             # A real provider chunk resets the idle timer even before text is visible.
-                            yield StreamEvent(type="activity", activity={
+                            output = StreamEvent(type="activity", activity={
                                 "protocol": "agent_activity_v1", "phase": "provider_stream",
                             })
-                        for text in ready:
-                            yield event.model_copy(update={"delta": text})
+                        output._buffered_text = normalizer.buffered_text
+                        yield output
                         continue
                     if event.type == "finish":
-                        if (event.finish_reason in {"length", "max_tokens"}
+                        if event.finish_reason == "provider_stale":
+                            tail = normalizer.take_tail()
+                            if tail:
+                                yield _text_stream_event_like(event, tail)
+                        elif (event.finish_reason in {"length", "max_tokens"}
                                 and not event.tool_calls and not event.truncated_tool_calls):
                             text, self._pending = normalizer.split_for_continuation()
                             if text:
