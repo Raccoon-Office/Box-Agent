@@ -273,6 +273,19 @@ def selected_reader(tool, tmp_path, full):
     return reader, grants
 
 
+async def test_batch_rejects_two_selected_names_of_one_file_without_locking_twice(tool, tmp_path):
+    target = tmp_path / "a.txt"
+    alias = tmp_path / "alias.txt"
+    alias.hardlink_to(target)
+    reader, grants = selected_reader(tool, tmp_path, full=False)
+    grants.replace_attachment_files([str(target), str(alias)])
+    for path in (target, alias):
+        assert (await reader.invoke({"path": path.name})).success
+    result = await asyncio.wait_for(tool.invoke(batch(alias.name, target.name)), timeout=3)
+    assert not result.success and result.raw_output["code"] == "DUPLICATE_TARGET"
+    assert target.samefile(alias) and target.read_text() == "old\n"
+
+
 @pytest.mark.parametrize("full", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
 async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, tmp_path, full, shared):

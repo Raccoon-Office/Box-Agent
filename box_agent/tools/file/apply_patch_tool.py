@@ -23,6 +23,7 @@ from ..base import (
 )
 from ..file_change_receipts import (
     FileWriteInvocationContext, acapture_before_bytes, destination_lock, file_change_result, file_hash,
+    shared_file_locks,
 )
 from ..file_tools import (
     MAX_WRITE_FILE_BYTES, _binary_file_error, _decode_text, _edit_destination, _file_stamp,
@@ -378,13 +379,14 @@ class ApplyPatchTool(Tool):
 
             async with AsyncExitStack() as locks:
                 # Every direct path has one lock key. Use the same order across calls.
-                for path in sorted(targets, key=str):
-                    current = str(path)
-                    await run_session_io(self._check_candidate, path)
-                    try:
+                try:
+                    for path in sorted(targets, key=str):
+                        current = str(path)
+                        await run_session_io(self._check_candidate, path)
                         await asyncio.wait_for(locks.enter_async_context(destination_lock(path)), timeout=30)
-                    except asyncio.TimeoutError as exc:
-                        raise PatchError("LOCK_TIMEOUT", "Timed out waiting for a file lock", current) from exc
+                    await asyncio.wait_for(locks.enter_async_context(shared_file_locks(tuple(targets))), timeout=30)
+                except asyncio.TimeoutError as exc:
+                    raise PatchError("LOCK_TIMEOUT", "Timed out waiting for a file lock", current) from exc
                 seen_files: set[tuple[int, int]] = set()
                 updates: list[_Update] = []
                 remaining_bytes = MAX_BATCH_INPUT_BYTES

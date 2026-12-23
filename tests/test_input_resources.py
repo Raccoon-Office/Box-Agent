@@ -221,6 +221,72 @@ def test_unavailable_image_is_not_delivered_with_other_inputs(tmp_path, late):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["tool", "ordered", "reversed", "partial", "proxy"])
+async def test_mixed_sdk_images_withhold_only_revoked_file_at_dispatch(tmp_path, mode):
+    from box_agent.agent import Agent
+    from box_agent.api import UserInput
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.input_images import ImageAttachmentContext
+    from box_agent.tools.engine.preparation import prepare_tools
+    from tests.test_image_context import RecordingLLM, image_block, image_blocks
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    revoked, kept = tmp_path / "private.png", tmp_path / "kept.png"
+    for path in (revoked, kept):
+        path.write_bytes(b"fixture")
+    (tmp_path / "alias.png").hardlink_to(revoked)
+    grants = GrantStore()
+    grants.replace_attachment_files([str(revoked), str(kept)])
+    permission = PermissionEngine(CapabilityPolicy(), workspace, grant_store=grants)
+    agent = Agent(llm_client=CaptureLLM(), system_prompt="system", tools=[], workspace_dir=str(workspace))
+    agent._input_permission_engine = permission
+    agent._input_attachment_grants = grants
+    inline, sidecar, private, other = [image_block(color) for color in ("red", "yellow", "green", "blue")]
+
+    async def prepare(paths, text):
+        tool = {"arguments": {"image_paths": paths}} if mode == "tool" else None
+        pixels = [private, other]
+        if mode == "reversed":
+            pixels = [dict(other, source_path=paths[1]), dict(private, source_path=paths[0])]
+        elif mode == "partial":
+            pixels = [private]
+        return ImageAttachmentContext("private caption", pixels, mode != "proxy", tool)
+
+    agent._input_image_preparer = prepare
+    value = UserInput((
+        {"type": "text", "text": "continue"},
+        {"type": "image", "mimeType": inline["media_type"], "data": inline["data"]},
+        link(revoked, mimeType="image/png"), link(kept, mimeType="image/png"),
+    ))
+    await agent.aadd_user_message(value, image_content=[{"type": "text", "text": "label"}, sidecar])
+    context = DefaultContextEngine(llm=RecordingLLM(), image_context=agent.image_context,
+                                   input_permission_engine=permission, input_attachment_grants=grants)
+    context.configure_run()
+
+    def project():
+        return context.prepare_request(agent.messages, prepared_tools=prepare_tools([]), token_limit=20000)
+
+    request = project()
+    assert len(image_blocks(request.messages)) == {"partial": 3, "proxy": 2}.get(mode, 4)
+    grants.replace_attachment_files([str(kept)])
+    request.on_committed()
+    retained = [inline, sidecar] if mode in ("partial", "proxy") else [inline, sidecar, other]
+    expected = sorted(block["data"] for block in retained)
+    assert sorted(block["data"] for block in image_blocks(request.messages)) == expected
+    assert "private caption" not in str([message.content for message in request.messages])
+    request.on_response()
+    assert sorted(block["data"] for block in image_blocks(project().messages)) == expected
+    positions = agent.messages[-1].input_facts["resourceImages"]
+    if mode in ("partial", "proxy"):
+        assert not positions
+    elif mode == "reversed":
+        assert positions == {revoked.as_uri(): 3, kept.as_uri(): 2}
+    else:
+        assert positions == {revoked.as_uri(): 2, kept.as_uri(): 3}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("native", [True, False])
 async def test_revoked_image_does_not_reappear_in_model_or_replayed_history(tmp_path, monkeypatch, native):
     import base64

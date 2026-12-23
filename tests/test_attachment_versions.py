@@ -81,6 +81,53 @@ async def test_external_edit_through_another_name_requires_reread(original, full
 
 
 @pytest.mark.asyncio
+async def test_concurrent_edits_through_two_granted_names_require_reread(original, monkeypatch):
+    import asyncio
+    import threading
+
+    target, grants, _, options = original
+    target.write_text("one\ntwo\n")
+    alias = target.with_name("alias.txt")
+    alias.hardlink_to(target)
+    second_grants = GrantStore()
+    second_grants.replace_attachment_files([str(alias)])
+    second_permission = PermissionEngine(CapabilityPolicy(), Path(options["workspace_dir"]), grant_store=second_grants)
+    other_options = dict(options, permission_engine=second_permission)
+    first, second = EditTool(**options), EditTool(**other_options)
+    reader, other_reader = ReadTool(**options), ReadTool(**other_options)
+    first._attachment_versions = reader._attachment_versions = grants.attachment_versions
+    second._attachment_versions = other_reader._attachment_versions = second_grants.attachment_versions
+    assert (await reader.execute(str(target))).success
+    assert (await other_reader.execute(str(alias))).success
+
+    reached_write, resume = threading.Event(), threading.Event()
+    write_bytes = Path.write_bytes
+
+    def pause_first_write(path, data):
+        if path == target:
+            reached_write.set()
+            assert resume.wait(5)
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", pause_first_write)
+    edit = {"path": str(alias), "old_str": "two", "new_str": "second"}
+    task = asyncio.create_task(first.invoke({"path": str(target), "old_str": "one", "new_str": "first"}))
+    try:
+        assert await asyncio.to_thread(reached_write.wait, 3)
+        competing = asyncio.create_task(second.invoke(edit))
+        await asyncio.wait({competing}, timeout=0.3)
+    finally:
+        resume.set()
+    written, stale = await asyncio.wait_for(asyncio.gather(task, competing), timeout=3)
+    assert written.success, written.error
+    assert not stale.success and "ATTACHMENT_EXTERNAL_CHANGED" in stale.error
+    assert target.samefile(alias) and target.read_text() == "first\ntwo\n"
+    assert (await other_reader.execute(str(alias))).success
+    assert (await second.invoke(edit)).success
+    assert target.read_text() == "first\nsecond\n"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("change", ["edit", "move", "revoke"])
 async def test_abandoning_a_conflicted_draft_allows_another_delivery(original, change, resume):

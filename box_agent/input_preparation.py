@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -71,3 +72,34 @@ def prepare_user_input(
 def resource_image_paths(record: dict[str, Any]) -> list[str]:
     return [item["path"] for item in record["context"].get("files", [])
             if item.get("mimeType", "").startswith("image/")]
+
+
+def combine_attachment_images(record, prefix, attachments, paths, eligible):
+    """Match file links to the occurrences that ImageContext will register."""
+    start = sum(block.get("type") == "input_image" for block in prefix)
+    if not eligible and start:
+        # A proxy's private archive must never become eligible alongside a user upload.
+        attachments = []
+        eligible = True
+    paths_in_input = resource_image_paths(record)
+    if not paths_in_input:
+        return [*prefix, *attachments], eligible
+    pixels = [block for block in attachments if block.get("type") == "input_image"]
+    # Built-in tools label each image. An ordered, one-for-one custom result
+    # can also be matched. Never guess a source for a partial, unlabelled batch.
+    # The image tool normalizes case on Windows. Keep the original spelling
+    # from the grant for comparisons during dispatch and after replay.
+    canonical = {os.path.normcase(path): path for path in paths}
+    indices = {}
+    tagged = []
+    for i, block in enumerate(pixels):
+        source = block.get("source_path") or (paths[i] if len(pixels) == len(paths) else None)
+        path = canonical.get(os.path.normcase(source)) if isinstance(source, str) else None
+        tagged.append({**block, "attachment_path": path})
+        if path:
+            indices[path] = start + i
+    inline = sum(block["type"] == "image" for block in record["blocks"])
+    positions = {inline + i: indices[path] for i, path in enumerate(paths_in_input) if path in indices}
+    record["resourceImages"] = {uri: positions[i] for uri, i in record["resourceImages"].items()
+                                if i in positions}
+    return [*prefix, *tagged], eligible

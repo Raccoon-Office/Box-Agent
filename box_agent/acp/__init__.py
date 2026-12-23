@@ -223,7 +223,7 @@ from box_agent.session_log import (
 )
 from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
-from box_agent.input_preparation import prepare_user_input, resource_image_paths
+from box_agent.input_preparation import combine_attachment_images, prepare_user_input, resource_image_paths
 from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.acp.wire_fields import (
     activity_output, artifact_output, expert_progress, llm_usage, permission_input,
@@ -5387,16 +5387,15 @@ class BoxACPAgent:
                 prepared_input["image_tool"] = image_attachment_context.tool_result
         attachment_images = image_attachment_context.image_content if image_attachment_context else None
         eligible = image_attachment_context.image_context_eligible if image_attachment_context else True
-        # A proxy's private archive must never turn into main-model input merely
-        # because this prompt also contains an inline user-uploaded image.
-        image_content = [*prompt_images, *(attachment_images or [])] if eligible else (
-            prompt_images or attachment_images
+        image_content, eligible = combine_attachment_images(
+            prepared_input, prompt_images, attachment_images or [],
+            _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES), eligible,
         )
         image_kwargs = (
             {
                 "image_content": image_content,
                 "image_source": "user_upload",
-                "image_context_eligible": bool(prompt_images) or eligible,
+                "image_context_eligible": eligible,
             }
             if image_content else {}
         )

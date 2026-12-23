@@ -195,21 +195,26 @@ def without_unavailable_images(message, unavailable: set[str]):
     refs = record.get("images", [])
     positions = record.get("resourceImages", {})
     inline = sum(block["type"] == "image" for block in record["blocks"])
-    paths = record.get("image_tool", {}).get("arguments", {}).get("image_paths", [])
-    if paths:
-        # ACP can prepend legacy paths to the image tool call.
-        removed = {inline + i for i, path in enumerate(paths) if path in unavailable}
-        if not removed:
-            # The queued input already skipped these files before inspection.
-            return message
+    inspected = record.get("image_tool", {}).get("arguments", {}).get("image_paths", [])
+    if any("attachmentPath" in ref for ref in refs):
+        # The path travels with the actual imageId, independent of any SDK
+        # sidecars, inline images, ACP legacy paths or skipped queued files.
+        removed = {i for i, ref in enumerate(refs) if "attachmentPath" in ref
+                   and (not ref["attachmentPath"] or ref["attachmentPath"] in unavailable)}
+    elif record.get("resourceImages") == {}:
+        # No file pixels were registered (e.g. a proxy returned only text).
+        removed = set()
     else:
-        removed = {positions[item["uri"]] for item in files if item["uri"] in positions}
-        if any(item["uri"] not in positions for item in files):
-            # Older records may only have a noncanonical URI. Never guess
-            # which unlabelled file occurrence is safe to send.
-            known = {positions[f["uri"]] for f in record["context"]["files"]
-                     if f["uri"] in positions and f["path"] not in unavailable}
-            removed.update(i for i in range(inline, len(refs)) if i not in known)
+        # Older records have no per-occurrence source. Only use their ordering
+        # when every non-inline image corresponds to one known file.
+        paths = inspected or [
+            item["path"] for item in record["context"]["files"] if item.get("mimeType", "").startswith("image/")
+        ]
+        removed = {i for i in range(inline, len(refs))
+                   if len(refs) - inline != len(paths) or paths[i - inline] in unavailable}
+    if not removed and inspected and unavailable.isdisjoint(inspected):
+        # A queued input may have skipped these files before inspection.
+        return message
     kept = [i for i in range(len(refs)) if i not in removed]
     new_index = {old: new for new, old in enumerate(kept)}
     safe["images"] = [refs[i] for i in kept]

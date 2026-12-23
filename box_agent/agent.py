@@ -1062,7 +1062,7 @@ class Agent:
             )
 
     async def _prepare_input_attachments(self, record, images):
-        from .input_preparation import resource_image_paths
+        from .input_preparation import combine_attachment_images, resource_image_paths
         from .input_images import prepare_image_attachments
         from .input_resources import verify_input_versions
         paths = resource_image_paths(record)
@@ -1079,13 +1079,9 @@ class Agent:
             unavailable=unavailable,
         )
         if unavailable:
-            # Keep the remaining images beside their original resource blocks.
-            indices = [len(images) + i for i, path in enumerate(paths) if path not in unavailable]
-            positions = {old: len(images) + i for i, old in enumerate(indices)}
-            record["resourceImages"] = {uri: positions[i] for uri, i in record["resourceImages"].items()
-                                        if i in positions}
             paths = [path for path in paths if path not in unavailable]
             if not paths:
+                record["resourceImages"] = {}
                 record["image_result"] = "Image attachments unavailable. Their contents were not loaded."
                 return images, True
         text = "\n".join(block["text"] for block in record["blocks"] if block["type"] == "text")
@@ -1098,7 +1094,8 @@ class Agent:
         record["image_result"] = result.text
         if result.tool_result is not None:
             record["image_tool"] = deepcopy(result.tool_result)
-        return [*images, *(result.image_content or [])], result.image_context_eligible
+        return combine_attachment_images(record, images, result.image_content or [], paths,
+                                         result.image_context_eligible)
 
     async def prepare_injected_input(self, message, injection):
         """Prepare facts without publishing images before cancellation is checked."""
