@@ -59,12 +59,24 @@ native endpoint without a new preference uses its disabled/default policy.
 An internal idle wake preserves whether the level was explicitly selected
 for this model or inherited from another model. A host-initiated resume
 continues to use the options provided by that host.
+Changing only the thinking preference leaves idle recovery unchanged.
+With `idleSessionResume: true`, a prompt after idle cleanup still returns
+`SESSION_RESUME_REQUIRED` so the host can restore the session. For older
+hosts, automatic wake uses the updated preference.
 Updating only the context window, output limit, routing pool or profile
 revision on the same hosted provider, endpoint and model preserves an
 explicit level even when the catalog lacks that model.
 
 When a resumed model has a smaller context budget, its explicit level
 belongs to that target while the previous model prepares the history.
+After idle cleanup or runtime replacement, Box-Agent reopens a saved
+profile only if its provider and normalized endpoint still match. If the
+previous route is unavailable, an ordinary prompt can restore directly
+with its explicit target or, if omitted, the verified pending target.
+The restored target handles ordinary context preflight and stays bound
+if that preflight fails or is cancelled. Cancellation during lookup
+preserves the snapshot. Without a usable target, the host can retry
+with an updated binding.
 A history edit uses the previously accepted model and thinking preference.
 The next ordinary prompt still attempts the pending switch.
 If a host input policy answers locally, the latest selection that needs
@@ -73,6 +85,15 @@ An automatic continuation triggered by a late device result also counts
 as an ordinary model request. Cancelling preflight preserves a previously
 accepted pending choice, even if the runtime is replaced. A choice first
 supplied on the cancelled prompt does not become pending.
+
+The current and pending profiles each retain their accepted route.
+A recovered revision on the same route is allowed. Changing only the
+token budget does not select a new route. If the required route cannot
+be verified, Box-Agent returns `-32602` before sending history or
+accepting the turn. This includes history edits, which require the
+previous route even when a pending target is available. The host can
+rebind and retry the same turn ID.
+
 While a switch is pending, automatic idle cleanup skips the session and
 keeps its log writer open. The session becomes eligible for idle cleanup
 again when the switch commits or the pending choice is cleared. Explicit
@@ -83,9 +104,9 @@ pending model takes precedence over the default. The host can update the
 thinking preference without bypassing context preflight. An immediate
 switch clears any older pending selection, even on a local reply.
 Changing only the budget on the first prompt preserves the level. Selecting
-the previous model instead supersedes the pending switch. If the new
-request cannot fit, subsequent prompts and idle wake use the previous model
-and its previous thinking preference.
+the previous model instead supersedes the pending switch. If a deferred
+switch fails its budget check, subsequent prompts and idle wake use the
+previous model and its previous thinking preference.
 Once the switch commits, ordinary delegation and batch file synthesis use
 the new thinking setting in the same turn.
 
@@ -123,7 +144,10 @@ and do not emit a unified field. Hosts hide/disable unified controls without
 claiming that upstream thinking has been disabled, and retain the saved preference.
 Managed unsupported entries instead require `can_disable=true` and
 `default_level=off`; their unified route sends `off` when thinking is off and no
-level otherwise.
+level otherwise. A managed model with `supported=false` still accepts an
+explicit preference such as `level_5`. Box-Agent saves it for the session
+and omits the level from that model's main request. A later model-only
+switch to a managed model that supports thinking applies the saved level.
 
 Sparse display levels affect presentation only. A saved `level_4` still
 sends `level_4` even when the UI displays the `level_5` label. The Raccoon
