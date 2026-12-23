@@ -33,9 +33,12 @@ def run_agent_loop(**kwargs: Any) -> AsyncIterator[AgentEvent]:
     llm = kwargs.get("llm")
     tool_run_context_sink = kwargs.pop("_tool_run_context_sink", None)
     memory_browser_target = kwargs.pop("_memory_browser_target", None)
+    response_text_filter = kwargs.pop("_response_text_filter", None)
     events = _run_agent_loop(**kwargs)
     if tool_run_context_sink is not None:
-        events = with_tool_run_context_sink(events, tool_run_context_sink, memory_browser_target)
+        events = with_tool_run_context_sink(
+            events, tool_run_context_sink, memory_browser_target, response_text_filter,
+        )
     parent_context = current_model_tool_context()
     return scoped_model_tool_context(
         events,

@@ -294,11 +294,10 @@ from box_agent.execution_profile import (
     is_skill_blocked,
     normalize_execution_profile,
 )
-from box_agent.loop_guards import truncation_continuation_text
 from box_agent.memory import MemoryManager, memory_identity, memory_user_turn, uses_local_memory
 from box_agent.retry import RetryConfig as RetryConfigBase
 from box_agent.retry import StreamInterrupted
-from box_agent.schema import LLMProvider, Message, StreamEvent
+from box_agent.schema import LLMProvider, Message
 from box_agent.tools.permissions import (
     CapabilityPolicy, GrantStore, PermissionEngine, approval_turn_id,
     scoped_device_approval_turn,
@@ -389,93 +388,6 @@ def _inject_item_id(item: Any) -> str | None:
         return None
     item_id = item.get("id")
     return item_id if isinstance(item_id, str) else None
-
-
-class _CloudHandoffLLM:
-    """Normalize only a handoff and its explicitly linked text continuations."""
-
-    def __init__(self, wrapped: Any):
-        self._wrapped = self.__wrapped__ = wrapped
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._wrapped, name)
-
-    def _resume(self, messages: list[Message]) -> tuple[list[Message], str]:
-        # A projection may append request-only notices after the injection.
-        # Stop at the first message that starts a different logical answer.
-        for index in range(len(messages) - 1, 0, -1):
-            prompt = messages[index]
-            if prompt.role != "user" or prompt.source != "runtime":
-                break
-            if prompt._injection_kind in (None, InjectionKind.BUDGET.value, InjectionKind.NO_PROGRESS.value):
-                continue
-            if prompt._injection_kind != InjectionKind.TEXT_CONTINUATION.value or not prompt._continuation_suffix:
-                break
-            previous = messages[index - 1]
-            if previous.role != "assistant" or not isinstance(previous.content, str):
-                break
-            pending = prompt._continuation_suffix
-            raw = previous.content + pending
-            return [
-                *messages[:index - 1],
-                previous.model_copy(update={"content": raw}),
-                prompt.model_copy(update={"content": truncation_continuation_text(raw.rstrip()[-40:])}),
-                *messages[index + 1:],
-            ], pending
-        return messages, ""
-
-    async def generate_stream(self, messages: list[Message], *args: Any, **kwargs: Any):
-        messages, pending = self._resume(messages)
-        normalizer = CloudHandoffStreamNormalizer()
-        if pending:
-            normalizer.push(pending)
-            # A continuation can stall before its first provider event. Seed the
-            # watchdog once without emitting a host activity or visible text.
-            initial = StreamEvent(type="activity")
-            initial._buffered_text = pending
-            yield initial
-        try:
-            async with closing_llm_stream(self._wrapped.generate_stream(messages, *args, **kwargs)) as stream:
-                async for event in stream:
-                    if event.type == "text" and event.delta:
-                        ready = normalizer.push(event.delta)
-                        if ready:
-                            output = event.model_copy(update={"delta": ready})
-                        else:
-                            # A real provider chunk resets the idle timer even before text is visible.
-                            output = StreamEvent(type="activity", activity={
-                                "protocol": "agent_activity_v1", "phase": "provider_stream",
-                            })
-                        output._buffered_text = normalizer.buffered_text
-                        yield output
-                        continue
-                    if event.type == "finish":
-                        if event.finish_reason == "provider_stale":
-                            tail = normalizer.take_tail()
-                            if tail:
-                                yield _text_stream_event_like(event, tail)
-                        elif (event.finish_reason in {"length", "max_tokens"}
-                                and not event.tool_calls and not event.truncated_tool_calls):
-                            text, suffix = normalizer.split_for_continuation()
-                            if suffix:
-                                event = event.model_copy()
-                                event._continuation_suffix = suffix
-                            if text:
-                                yield _text_stream_event_like(event, text)
-                        else:
-                            for text in normalizer.finish():
-                                yield _text_stream_event_like(event, text)
-                    yield event
-        except StreamInterrupted as exc:
-            if pending:
-                # The kernel saves partial_text directly on interruption.
-                exc.partial_text = pending + exc.partial_text
-            tail = normalizer.take_tail()
-            if tail:
-                yield StreamEvent(type="text", delta=tail)
-            raise
-        for text in normalizer.finish():
-            yield StreamEvent(type="text", delta=text)
 
 
 class _ActionHintNormalizingLLM:
@@ -7618,9 +7530,6 @@ class BoxACPAgent:
         if state.follow_up_suggestions_enabled:
             llm = _FollowUpSuggestionsExtractingLLM(llm)
 
-        if cloud_handoff:
-            llm = _CloudHandoffLLM(llm)
-
         run_options = run_handle.build_run_options(
             llm=llm,
             user_stop_requested=lambda: state._user_stop_requested,
@@ -7663,7 +7572,9 @@ class BoxACPAgent:
         if cloud_handoff:
             # A summary-only request must reject model tool calls at execution,
             # including when the model ignores the handoff instruction.
-            run_options = replace(run_options, max_tool_calls=0)
+            run_options = replace(
+                run_options, max_tool_calls=0, response_text_filter=CloudHandoffStreamNormalizer(),
+            )
         # start() creates the producer task. Bind its trace before task creation;
         # wrapping only the event consumer cannot propagate ContextVars to it.
         trace_token = (
@@ -7715,7 +7626,13 @@ class BoxACPAgent:
             async for envelope in events:
                 event = envelope.payload
                 # 为本次正文事件保留稳定身份，原始正文和发送顺序保持不变。
-                display_meta = message_display.observe(event)
+                # A handoff can hold a suffix across model outputs. The snapshot
+                # must match this output's deltas; completion uses the model text.
+                snapshot = (
+                    "".join(message_display.text_parts)
+                    if cloud_handoff and isinstance(event, LLMOutputEvent) else None
+                )
+                display_meta = message_display.observe(event, snapshot=snapshot)
                 try:
                     await _sync_explicit_skill_deliveries()
                     match event:
@@ -7786,7 +7703,7 @@ class BoxACPAgent:
                                 # 完整输出与流式片段共用身份，客户端补回正文时据此去重。
                                 "messageDisplay": display_meta,
                                 "step": s,
-                                "content": content,
+                                "content": content if snapshot is None else snapshot,
                                 "thinking": thinking,
                                 "toolCalls": tool_calls,
                                 "finishReason": finish_reason,

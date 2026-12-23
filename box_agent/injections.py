@@ -68,7 +68,6 @@ class MessageInjection:
     input_facts: dict[str, Any] | None = None
     input_images: tuple[dict[str, Any], ...] = ()
     message_name: str | None = None
-    continuation_suffix: str = ""
 
     def __post_init__(self) -> None:
         expected = "user" if self.kind is InjectionKind.USER_SUPPLEMENT else "runtime"
@@ -91,10 +90,6 @@ class MessageInjection:
             role="user", source=self.source, content=formatted, input_facts=deepcopy(self.input_facts),
             name=self.message_name,
         ))
-        if not from_user:
-            messages[-1]._injection_kind = self.kind.value
-        if self.kind is InjectionKind.TEXT_CONTINUATION:
-            messages[-1]._continuation_suffix = self.continuation_suffix
         local_reply = (self.input_facts or {}).get("policy", {}).get("local_reply")
         if isinstance(local_reply, str):
             # Preserve the reply in history without closing the pending model/tool round.

@@ -19,6 +19,27 @@ if TYPE_CHECKING:
 from .context_types import CompactionInput, CompactionOutcome
 
 
+@dataclass(frozen=True, slots=True)
+class FilteredResponse:
+    """One provider output, accounting for a cutoff already saved in history."""
+
+    remaining_delta: str
+    history_text: str
+    replaced_suffix: str = ""
+
+
+class ResponseTextFilter(Protocol):
+    """Per-run display and history filter. Never filters provider reads."""
+
+    deferred: str
+
+    def begin(self) -> None: ...
+    def push(self, chunk: str) -> str: ...
+    def take_tail(self) -> str: ...
+    def finish(self, text: str, *, truncated: bool, interrupted: bool) -> FilteredResponse: ...
+    def release(self) -> str: ...
+
+
 @runtime_checkable
 class SummaryLLMPort(Protocol):
     """Non-streaming model operation used to summarize context."""

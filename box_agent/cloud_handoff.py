@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from box_agent.config import Config
+from box_agent.kernel.ports import FilteredResponse
 
 MAX_HANDOFF_FILES = 20
 
@@ -32,24 +33,52 @@ class CloudHandoffStreamNormalizer:
 
     def __init__(self) -> None:
         self._tail = ""
+        self._carry = ""
+        self.deferred = ""
+
+    def begin(self) -> None:
+        self._tail = self._carry = self.deferred
+
+    def release(self) -> str:
+        text, self.deferred = self.deferred, ""
+        self._tail = ""
+        return text
 
     def push(self, chunk: str) -> str:
         text = self._tail + chunk
         self._tail = text[-self._TAIL_LIMIT:]
-        return text[:-self._TAIL_LIMIT]
-
-    @property
-    def buffered_text(self) -> str:
-        return self._tail
+        ready = text[:-self._TAIL_LIMIT]
+        self.deferred = self.deferred[len(ready):]
+        return ready
 
     def take_tail(self) -> str:
         """Consume buffered text without repairing an interrupted response."""
         tail, self._tail = self._tail, ""
+        self.deferred = ""
         return tail
 
-    def split_for_continuation(self) -> tuple[str, str]:
+    def finish(self, text: str, *, truncated: bool, interrupted: bool) -> FilteredResponse:
+        """Keep raw cutoffs durable. Only a confirmed repair revises an earlier suffix."""
+        original = self._carry + text
+        tail = self.take_tail()
+        sent = original[:len(original) - len(tail)]
+        if interrupted:
+            return FilteredResponse(tail, text)
+        if truncated:
+            ready, self.deferred = self._split(tail)
+            # A chunk consisting entirely of the candidate is still real progress.
+            if not (sent + ready).strip():
+                ready += self.release()
+        else:
+            ready = self._correct(tail)
+        display = sent + ready
+        history = display + self.deferred
+        if history.startswith(self._carry):
+            return FilteredResponse(ready, history[len(self._carry):])
+        return FilteredResponse(ready, history, replaced_suffix=self._carry)
+
+    def _split(self, tail: str) -> tuple[str, str]:
         """Defer only a possible prefix of the malformed separator across length cuts."""
-        tail = self._tail
         marker = r'\n\ndependency_paths"'
         for index, char in enumerate(tail):
             if char != "\\":
@@ -59,22 +88,21 @@ class CloudHandoffStreamNormalizer:
                 suffix.startswith(marker)
                 and re.fullmatch(r'\s*(?::\s*(?:\[\s*(?:\]\s*)?)?)?', suffix[len(marker):])
             ):
-                self._tail = ""
                 return tail[:index], suffix
-        return "".join(self.finish()), ""
+        return self._correct(tail), ""
 
-    def finish(self) -> list[str]:
+    @staticmethod
+    def _correct(tail: str) -> str:
         # A model can continue a long instruction with two escaped newlines
         # instead of closing it and opening the next key. Never infer files,
         # complete a truncated array, or relax the final object validator.
-        tail = self.take_tail()
         corrected, count = re.subn(
             r'\\n\\ndependency_paths"\s*:\s*\[\s*\]\s*\}\s*\Z',
             '","dependency_paths":[]}', tail,
         )
         if count:
             logging.getLogger(__name__).info("Cloud handoff normalized empty dependency list separator")
-        return [corrected] if corrected else []
+        return corrected
 
 
 def validate_cloud_handoff(content: str) -> None:

@@ -38,7 +38,7 @@ class MessageDisplay:
         self.final_ids: list[str] = []
         self.final_content = ""
 
-    def observe(self, event: object) -> dict | None:
+    def observe(self, event: object, *, snapshot: str | None = None) -> dict | None:
         if isinstance(event, ContentEvent) and not event._header and event.content:
             if self.message_id is None:
                 self.message_id = uuid4().hex
@@ -58,7 +58,7 @@ class MessageDisplay:
                     self.answer_parts = []
                 # The snapshot replaces this output's streamed chunks. Only
                 # text continuations share an answer ID with earlier outputs.
-                self.answer_parts.append(event.content)
+                self.answer_parts.append(event.content if snapshot is None else snapshot)
                 self.answer_ids = [identifier]
             self.last_text = event.content
             self.message_id = None

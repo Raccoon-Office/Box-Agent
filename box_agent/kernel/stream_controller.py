@@ -85,7 +85,6 @@ async def stream_with_activity(
     next_chunk: asyncio.Task[StreamEvent] | None = None
     cancel_wait: asyncio.Future[None] | None = None
     last_provider_chunk = perf_counter()
-    buffered_text = ""
     try:
         if wait_cancelled is not None:
             cancel_wait = asyncio.ensure_future(wait_cancelled())
@@ -103,10 +102,6 @@ async def stream_with_activity(
             if not next_chunk.done():
                 stale_seconds_elapsed = perf_counter() - last_provider_chunk
                 if stale_seconds_elapsed >= stale_seconds:
-                    # The pending read still owns the iterator. Use only the last
-                    # delivered snapshot, never race it by accessing the filter.
-                    if buffered_text:
-                        yield StreamEvent(type="text", delta=buffered_text)
                     yield StreamEvent(
                         type="finish",
                         finish_reason="provider_stale",
@@ -131,11 +126,6 @@ async def stream_with_activity(
             except StopAsyncIteration:
                 return
             last_provider_chunk = perf_counter()
-            snapshot = getattr(chunk, "_buffered_text", None)
-            if snapshot is not None:
-                buffered_text = snapshot
-            elif chunk.type == "finish" or (chunk.type == "text" and chunk.delta):
-                buffered_text = ""
             yield chunk
             next_chunk = asyncio.create_task(iterator.__anext__())
     finally:

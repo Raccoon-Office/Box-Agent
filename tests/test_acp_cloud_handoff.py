@@ -8,13 +8,12 @@ from types import SimpleNamespace
 import pytest
 from acp import PromptRequest, text_block
 
-from box_agent.acp import BoxACPAgent, _CloudHandoffLLM
+from box_agent.acp import BoxACPAgent
 from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
-from box_agent.injections import InjectionKind, MessageInjection
 from box_agent.loop_guards import truncation_continuation_text
 from box_agent.retry import StreamInterrupted
-from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
+from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.test_acp import DoneLLM, DummyConn
 from tests.acp_helpers import acp_params
 from tests.test_core import CountingEchoTool
@@ -795,6 +794,17 @@ async def test_handoff_repairs_boundary_across_text_continuation(handoff_session
     expected = prefix + '","dependency_paths":[]}'
     assert "".join(chunk.content.text for chunk in chunks) == expected
     assert len({chunk.field_meta["messageDisplay"]["messageId"] for chunk in chunks}) == 1
+    snapshots = [
+        payload for item in adapter._conn.updates
+        if isinstance(payload := getattr(item.update, "raw_output", None), dict)
+        and payload.get("type") == "llm_output"
+    ]
+    assert len(snapshots) == 2
+    for snapshot in snapshots:
+        assert snapshot["content"] == "".join(
+            chunk.content.text for chunk in chunks
+            if chunk.field_meta["messageDisplay"]["outputId"] == snapshot["messageDisplay"]["outputId"]
+        )
     cwd = adapter._sessions[session_id].agent.workspace_dir
     await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
     assert "".join(m.content for m in adapter._sessions[session_id].agent.messages
@@ -802,54 +812,41 @@ async def test_handoff_repairs_boundary_across_text_continuation(handoff_session
 
 
 @pytest.mark.asyncio
-async def test_handoff_buffer_does_not_mask_a_stalled_stream():
-    from box_agent.kernel.stream_controller import stream_with_activity
+@pytest.mark.parametrize("failure", ["interrupted", "timeout", "provider_stale"])
+async def test_handoff_unfinished_continuation_keeps_cutoff(handoff_session, monkeypatch, failure):
+    adapter, session_id, llm = handoff_session
+    monkeypatch.setenv("BOX_AGENT_PROVIDER_STALE_SECONDS", "0.3")
+    cutoff = r'{"instruction":"continue\n\ndependency_'
+    partial = "paths" if failure == "interrupted" else ""
 
-    class Stalled:
-        async def generate_stream(self, messages):
-            yield StreamEvent(type="text", delta="partial")
-            await asyncio.sleep(10)
-
-    events = [event async for event in stream_with_activity(
-        _CloudHandoffLLM(Stalled()).generate_stream([]),
-        stale_seconds=0.1, activity_interval_seconds=0.02,
-    )]
-    assert events[-1].finish_reason == "provider_stale"
-    assert "".join(e.delta for e in events if e.type == "text") == "partial"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("resume", [False, True])
-async def test_handoff_tail_is_only_carried_into_runtime_continuation(resume):
-    prefix = '{"instruction":"continue'
-    pending = r'\n\ndependency_'
-
-    class Interrupted:
-        async def generate_stream(self, messages):
-            if not messages:
-                yield StreamEvent(type="text", delta=prefix + pending)
-                yield StreamEvent(type="finish", finish_reason="max_tokens")
+    async def stream(*args, **kwargs):
+        llm.calls += 1
+        if llm.calls == 1:
+            yield StreamEvent(type="text", delta=cutoff)
+            yield StreamEvent(type="finish", finish_reason="max_tokens")
+        elif llm.calls == 2:
+            if failure == "timeout":
+                await asyncio.sleep(10)
+            elif failure == "interrupted":
+                yield StreamEvent(type="text", delta=partial)
+                raise StreamInterrupted(ConnectionError("offline"), partial_text=partial)
             else:
-                yield StreamEvent(type="text", delta="paths")
-                raise StreamInterrupted(ConnectionError("offline"), partial_text="paths")
+                yield StreamEvent(type="finish", finish_reason="provider_stale")
+        else:
+            yield StreamEvent(type="text", delta=llm.output)
+            yield StreamEvent(type="finish", finish_reason="stop")
 
-    llm = _CloudHandoffLLM(Interrupted())
-    first = [e async for e in llm.generate_stream([])]
-    assert "".join(e.delta for e in first if e.type == "text") == prefix
-    assert first[-1]._continuation_suffix == pending
-    messages = [Message(role="assistant", content=prefix)]
-    if resume:
-        MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text(prefix),
-                         continuation_suffix=first[-1]._continuation_suffix).apply(messages)
-    else:
-        messages.append(Message(role="user", content=truncation_continuation_text(prefix)))
-    chunks = []
-    with pytest.raises(StreamInterrupted) as error:
-        async for event in llm.generate_stream(messages):
-            if event.type == "text":
-                chunks.append(event.delta)
-    assert "".join(chunks) == error.value.partial_text == (pending if resume else "") + "paths"
-    assert messages[0].content == prefix
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    await send(adapter, session_id)
+    streamed = "".join(
+        item.update.content.text for item in adapter._conn.updates
+        if getattr(item.update, "session_update", "") == "agent_message_chunk"
+        and (item.update.field_meta or {}).get("messageDisplay")
+    )
+    cwd = adapter._sessions[session_id].agent.workspace_dir
+    await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
+    saved = "".join(m.content for m in adapter._sessions[session_id].agent.messages if m.role == "assistant")
+    assert streamed == saved == cutoff + partial + (llm.output if llm.calls > 2 else "")
 
 
 @pytest.mark.asyncio
@@ -877,15 +874,18 @@ async def test_handoff_continuation_preserves_unmatched_tail(handoff_session, mo
 
 
 @pytest.mark.asyncio
-async def test_handoff_complete_separator_at_length_limit_is_repaired():
-    class Complete:
-        async def generate_stream(self, messages):
-            yield StreamEvent(type="text", delta=r'{"instruction":"go\n\ndependency_paths":[]} ')
-            yield StreamEvent(type="finish", finish_reason="length")
+async def test_handoff_complete_separator_at_length_limit_is_repaired(handoff_session, monkeypatch):
+    adapter, session_id, llm = handoff_session
+    adapter._sessions[session_id].agent.max_truncation_continuations = 0
 
-    events = [event async for event in _CloudHandoffLLM(Complete()).generate_stream([])]
-    assert "".join(e.delta for e in events if e.type == "text") == '{"instruction":"go","dependency_paths":[]}'
-    assert events[-1].finish_reason == "length"
+    async def stream(*args, **kwargs):
+        yield StreamEvent(type="text", delta=r'{"instruction":"go\n\ndependency_paths":[]} ')
+        yield StreamEvent(type="finish", finish_reason="length")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is False
+    assert adapter._sessions[session_id].agent.messages[-1].content == '{"instruction":"go","dependency_paths":[]}'
 
 
 @pytest.mark.asyncio
@@ -925,7 +925,8 @@ async def test_handoff_preserves_split_json_escape(handoff_session, tmp_path, mo
     if notice == "file_change":
         assert any(m.name == "file_change_notice" for m in requests[1])
     else:
-        assert requests[1][-1]._injection_kind == InjectionKind.BUDGET.value
+        assert requests[1][-1].source == "runtime"
+        assert requests[1][-2].content == truncation_continuation_text(body[:cut])
     assert any(m.role == "assistant" and m.content == body[:cut] for m in requests[1])
     assert any(m.content == truncation_continuation_text(body[:cut]) for m in requests[1])
     assert "".join(
@@ -937,39 +938,6 @@ async def test_handoff_preserves_split_json_escape(handoff_session, tmp_path, mo
     await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
     assert "".join(m.content for m in adapter._sessions[session_id].agent.messages
                    if m.role == "assistant") == body
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", [InjectionKind.NO_PROGRESS, InjectionKind.OUTPUT_RECOVERY])
-async def test_handoff_continuation_only_skips_advisory_messages(kind):
-    prefix = '{"instruction":"go'
-    pending = r'\n\ndependency_'
-    requests = []
-
-    class Continued:
-        async def generate_stream(self, messages):
-            requests.append(messages)
-            if not messages:
-                yield StreamEvent(type="text", delta=prefix + pending)
-                yield StreamEvent(type="finish", finish_reason="length")
-            else:
-                yield StreamEvent(type="text", delta='paths":[]}')
-                yield StreamEvent(type="finish", finish_reason="stop")
-
-    llm = _CloudHandoffLLM(Continued())
-    assert "".join([e.delta async for e in llm.generate_stream([]) if e.type == "text"]) == prefix
-    messages = [Message(role="assistant", content=prefix)]
-    MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text(prefix),
-                     continuation_suffix=pending).apply(messages)
-    MessageInjection(kind, "notice").apply(messages)
-    text = "".join([e.delta async for e in llm.generate_stream(messages) if e.type == "text"])
-    if kind == InjectionKind.NO_PROGRESS:
-        assert requests[1][0].content == prefix + pending
-        assert text == '","dependency_paths":[]}'
-    else:
-        assert requests[1][0].content == prefix
-        assert text == 'paths":[]}'
-    assert requests[1][-1] == messages[-1]
 
 
 @pytest.mark.asyncio
@@ -1002,44 +970,6 @@ async def test_handoff_stale_recovery_preserves_exact_progress(handoff_session, 
 
 
 @pytest.mark.asyncio
-async def test_handoff_stalled_before_first_continuation_chunk_keeps_cutoff():
-    from box_agent.kernel.stream_controller import stream_with_activity
-
-    class Stalled:
-        async def generate_stream(self, messages):
-            if messages:
-                await asyncio.sleep(10)
-            yield StreamEvent(type="text", delta="prefix\\")
-            yield StreamEvent(type="finish", finish_reason="length")
-
-    llm = _CloudHandoffLLM(Stalled())
-    assert [e.delta async for e in llm.generate_stream([]) if e.type == "text"] == ["prefix"]
-    messages = [Message(role="assistant", content="prefix")]
-    MessageInjection(InjectionKind.TEXT_CONTINUATION, truncation_continuation_text("prefix"),
-                     continuation_suffix="\\").apply(messages)
-    events = [event async for event in stream_with_activity(
-        llm.generate_stream(messages), stale_seconds=0.1, activity_interval_seconds=0.02,
-    )]
-    assert [event.delta for event in events if event.type == "text"] == ["\\"]
-    assert events[-1].finish_reason == "provider_stale"
-    assert all("_buffered_text" not in event.model_dump() for event in events)
-
-
-@pytest.mark.asyncio
-async def test_handoff_provider_reported_timeout_preserves_raw_tail():
-    partial = r'{"instruction":"go\n\ndependency_paths":[]}'
-
-    class TimedOut:
-        async def generate_stream(self, messages):
-            yield StreamEvent(type="text", delta=partial)
-            yield StreamEvent(type="finish", finish_reason="provider_stale")
-
-    events = [event async for event in _CloudHandoffLLM(TimedOut()).generate_stream([])]
-    assert [event.delta for event in events if event.type == "text"] == [partial]
-    assert events[-1].finish_reason == "provider_stale"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [0, 1, 3])
 async def test_handoff_length_keeps_escape_when_no_visible_prefix_or_budget(
     handoff_session, monkeypatch, limit,
@@ -1069,3 +999,79 @@ async def test_handoff_length_keeps_escape_when_no_visible_prefix_or_budget(
     await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
     assert "".join(m.content for m in adapter._sessions[session_id].agent.messages
                    if m.role == "assistant") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("looping", [False, True])
+async def test_handoff_repetition_uses_provider_chunk_boundaries(handoff_session, monkeypatch, looping):
+    adapter, session_id, llm = handoff_session
+    ending = '","dependency_paths":[]}'
+    body = ('{"instruction":"' + "按顺序核查这批数据，保存精确结果并复核。" * 5
+            + "状态正常；" * 9 + "请继续核对剩下的记录。".ljust(64 - len(ending), "。") + ending)
+    parts = [body[:70], body[70:80], body[80:90], body[90:]]
+    if looping:
+        parts = ["状态正常；" * 2] * 4
+
+    async def stream(*args, **kwargs):
+        llm.calls += 1
+        for part in parts:
+            yield StreamEvent(type="text", delta=part)
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is not looping
+    if looping:
+        assert result.field_meta["errorCode"] == "LLM_REPETITIVE_OUTPUT"
+        assert llm.calls == 2
+    else:
+        assert llm.calls == 1
+        assert adapter._sessions[session_id].agent.messages[-1].content == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["cancel", "inject", "error"])
+async def test_handoff_abandoned_continuation_keeps_original_cutoff(handoff_session, monkeypatch, action):
+    adapter, session_id, llm = handoff_session
+    state = adapter._sessions[session_id]
+    cutoff = '{"instruction":"C:' + chr(92)
+    started = asyncio.Event()
+
+    async def stream(*args, **kwargs):
+        llm.calls += 1
+        if llm.calls == 1:
+            yield StreamEvent(type="text", delta=cutoff)
+            if action == "inject":
+                await state.inject_queue.put({"id": "change", "content": "Start again"})
+            yield StreamEvent(type="finish", finish_reason="length")
+        elif action == "cancel":
+            started.set()
+            await asyncio.Event().wait()
+        elif action == "error":
+            raise RuntimeError("continuation unavailable")
+        else:
+            yield StreamEvent(type="text", delta=llm.output)
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    task = asyncio.create_task(send(adapter, session_id))
+    if action == "cancel":
+        await asyncio.wait_for(started.wait(), 5)
+        await adapter.cancel(**acp_params(SimpleNamespace(sessionId=session_id)))
+    result = await asyncio.wait_for(task, 10)
+    if action == "cancel":
+        assert result.stop_reason == "cancelled"
+    if action != "inject":
+        assert result.field_meta["cloudHandoff"] is False
+    by_message = {}
+    for item in adapter._conn.updates:
+        update = item.update
+        if getattr(update, "session_update", "") == "agent_message_chunk":
+            display = (update.field_meta or {}).get("messageDisplay")
+            if display:
+                by_message.setdefault(display["messageId"], []).append(update.content.text)
+    expected = [cutoff, llm.output] if action == "inject" else [cutoff]
+    assert ["".join(parts) for parts in by_message.values()] == expected
+    cwd = state.agent.workspace_dir
+    await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
+    assert [m.content for m in adapter._sessions[session_id].agent.messages if m.role == "assistant"] == expected
