@@ -294,10 +294,11 @@ from box_agent.execution_profile import (
     is_skill_blocked,
     normalize_execution_profile,
 )
+from box_agent.loop_guards import truncation_continuation_text
 from box_agent.memory import MemoryManager, memory_identity, memory_user_turn, uses_local_memory
 from box_agent.retry import RetryConfig as RetryConfigBase
 from box_agent.retry import StreamInterrupted
-from box_agent.schema import LLMProvider, Message
+from box_agent.schema import LLMProvider, Message, StreamEvent
 from box_agent.tools.permissions import (
     CapabilityPolicy, GrantStore, PermissionEngine, approval_turn_id,
     scoped_device_approval_turn,
@@ -390,11 +391,73 @@ def _inject_item_id(item: Any) -> str | None:
     return item_id if isinstance(item_id, str) else None
 
 
-class _StreamNormalizingLLM:
-    """Normalize streamed text once, before core, history and ACP see it."""
+class _CloudHandoffLLM:
+    """Keep a pending separator local to a single ACP handoff run."""
 
-    normalizer: type[ActionHintStreamNormalizer] | type[CloudHandoffStreamNormalizer]
+    def __init__(self, wrapped: Any):
+        self._wrapped = self.__wrapped__ = wrapped
+        self._pending = ""
 
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+    def _resume(self, messages: list[Message]) -> tuple[list[Message], str]:
+        pending, self._pending = self._pending, ""
+        if not pending or len(messages) < 2:
+            return messages, ""
+        previous, prompt = messages[-2:]
+        if (previous.role != "assistant" or not isinstance(previous.content, str)
+                or prompt.role != "user" or prompt.source != "runtime"
+                or prompt.content != truncation_continuation_text(previous.content.rstrip()[-40:])):
+            return messages, ""
+        # The provider must continue after the raw cutoff, not repeat the held suffix.
+        raw = previous.content + pending
+        return [
+            *messages[:-2],
+            previous.model_copy(update={"content": raw}),
+            prompt.model_copy(update={"content": truncation_continuation_text(raw.rstrip()[-40:])}),
+        ], pending
+
+    async def generate_stream(self, messages: list[Message], *args: Any, **kwargs: Any):
+        messages, pending = self._resume(messages)
+        normalizer = CloudHandoffStreamNormalizer()
+        normalizer.push(pending)
+        try:
+            async with closing_llm_stream(self._wrapped.generate_stream(messages, *args, **kwargs)) as stream:
+                async for event in stream:
+                    if event.type == "text" and event.delta:
+                        ready = normalizer.push(event.delta)
+                        if not ready:
+                            # A real provider chunk resets the idle timer even before text is visible.
+                            yield StreamEvent(type="activity", activity={
+                                "protocol": "agent_activity_v1", "phase": "provider_stream",
+                            })
+                        for text in ready:
+                            yield event.model_copy(update={"delta": text})
+                        continue
+                    if event.type == "finish":
+                        if (event.finish_reason in {"length", "max_tokens"}
+                                and not event.tool_calls and not event.truncated_tool_calls):
+                            text, self._pending = normalizer.split_for_continuation()
+                            if text:
+                                yield _text_stream_event_like(event, text)
+                        else:
+                            for text in normalizer.finish():
+                                yield _text_stream_event_like(event, text)
+                    yield event
+        except StreamInterrupted as exc:
+            if pending:
+                # The kernel saves partial_text directly on interruption.
+                exc.partial_text = pending + exc.partial_text
+            tail = normalizer.take_tail()
+            if tail:
+                yield StreamEvent(type="text", delta=tail)
+            raise
+        for text in normalizer.finish():
+            yield StreamEvent(type="text", delta=text)
+
+
+class _ActionHintNormalizingLLM:
     def __init__(self, wrapped: Any):
         self._wrapped = self.__wrapped__ = wrapped
 
@@ -402,45 +465,30 @@ class _StreamNormalizingLLM:
         return getattr(self._wrapped, name)
 
     async def generate_stream(self, *args: Any, **kwargs: Any):
-        normalizer = self.normalizer()
+        normalizer = ActionHintStreamNormalizer()
         text_template = None
-        try:
-            async with closing_llm_stream(self._wrapped.generate_stream(*args, **kwargs)) as stream:
-                async for event in stream:
-                    event_type = getattr(event, "type", None)
-                    if event_type == "finish":
-                        for text in normalizer.finish():
-                            if text:
-                                yield _text_stream_event_like(event, text)
-                        yield event
-                        continue
-                    if event_type != "text":
-                        yield event
-                        continue
-
-                    text_template = event
-                    for text in normalizer.push(event.delta or ""):
+        async with closing_llm_stream(self._wrapped.generate_stream(*args, **kwargs)) as stream:
+            async for event in stream:
+                event_type = getattr(event, "type", None)
+                if event_type == "finish":
+                    for text in normalizer.finish():
                         if text:
-                            yield event.model_copy(update={"delta": text})
-        except StreamInterrupted:
-            if isinstance(normalizer, CloudHandoffStreamNormalizer) and text_template is not None:
-                tail = normalizer.take_tail()
-                if tail:
-                    yield text_template.model_copy(update={"delta": tail})
-            raise
+                            yield _text_stream_event_like(event, text)
+                    yield event
+                    continue
+                if event_type != "text":
+                    yield event
+                    continue
+
+                text_template = event
+                for text in normalizer.push(event.delta or ""):
+                    if text:
+                        yield event.model_copy(update={"delta": text})
 
         if text_template is not None:
             for text in normalizer.finish():
                 if text:
                     yield text_template.model_copy(update={"delta": text})
-
-
-class _CloudHandoffLLM(_StreamNormalizingLLM):
-    normalizer = CloudHandoffStreamNormalizer
-
-
-class _ActionHintNormalizingLLM(_StreamNormalizingLLM):
-    normalizer = ActionHintStreamNormalizer
 
     async def generate(self, *args: Any, **kwargs: Any):
         response = await self._wrapped.generate(*args, **kwargs)

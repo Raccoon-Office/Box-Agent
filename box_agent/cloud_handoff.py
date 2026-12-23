@@ -43,6 +43,22 @@ class CloudHandoffStreamNormalizer:
         tail, self._tail = self._tail, ""
         return tail
 
+    def split_for_continuation(self) -> tuple[str, str]:
+        """Defer only a possible prefix of the malformed separator across length cuts."""
+        tail = self._tail
+        marker = r'\n\ndependency_paths"'
+        for index, char in enumerate(tail):
+            if char != "\\":
+                continue
+            suffix = tail[index:]
+            if marker.startswith(suffix) or (
+                suffix.startswith(marker)
+                and re.fullmatch(r'\s*(?::\s*(?:\[\s*(?:\]\s*)?)?)?', suffix[len(marker):])
+            ):
+                self._tail = ""
+                return tail[:index], suffix
+        return "".join(self.finish()), ""
+
     def finish(self) -> list[str]:
         # A model can continue a long instruction with two escaped newlines
         # instead of closing it and opening the next key. Never infer files,
