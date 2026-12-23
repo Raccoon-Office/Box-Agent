@@ -81,6 +81,10 @@ def _open_binary(path: Path) -> BinaryIO:
 def _read(path: Path, stamp: _Stamp) -> bytes:
     with _open_binary(path) as stream:
         info = os.fstat(stream.fileno())
+        # Windows lstat can report creation time as ctime while fstat reports
+        # change time. Compare both reads against the same handle's ctime.
+        if os.name == "nt" and stamp.ctime == getattr(info, "st_birthtime_ns", None):
+            stamp = stamp._replace(ctime=info.st_ctime_ns)
         if not _regular(info) or _stamp(info) != stamp:
             raise ValueError("OWNERSHIP_CHANGED")
         return _read_stable(stream, stamp)
