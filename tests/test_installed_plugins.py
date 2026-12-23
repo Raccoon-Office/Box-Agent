@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -203,6 +204,37 @@ def test_linked_directories_cannot_load_or_receive_packages(home, tmp_path):
     with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
         add(home)
     assert (outside / "root/echo_server.py").is_file()
+
+
+@pytest.mark.parametrize("platform, change_during_read", [("nt", False), ("nt", True), ("posix", False)])
+def test_catalog_read_distinguishes_windows_creation_time_from_file_changes(
+    home, monkeypatch, platform, change_during_read,
+):
+    with installed.builtin_change(home, "browser", **native_stage(home, "browser"), enabled=True) as browser:
+        pass
+    path = home / "plugins/installed.json"
+    before = path.lstat()
+    birthtime = getattr(before, "st_birthtime_ns", before.st_ctime_ns)
+    handle_time = before.st_ctime_ns + 5_000_000
+    handle_times = iter((handle_time, handle_time + int(change_during_read)))
+
+    def fstat(fd):
+        info = os.fstat(fd)
+        return SimpleNamespace(
+            st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode, st_nlink=info.st_nlink,
+            st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+            st_birthtime_ns=birthtime, st_ctime_ns=next(handle_times),
+        )
+
+    simulated_os = SimpleNamespace(**vars(os))
+    simulated_os.name = platform
+    simulated_os.fstat = fstat
+    monkeypatch.setattr(installed, "os", simulated_os)
+    if platform == "nt" and not change_during_read:
+        assert installed.list_installed(home) == [browser]
+    else:
+        with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+            installed.list_installed(home)
 
 
 def test_catalog_damage_is_not_an_empty_install_or_silent_grant(home):
