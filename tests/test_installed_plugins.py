@@ -205,6 +205,47 @@ def test_linked_directories_cannot_load_or_receive_packages(home, tmp_path):
     assert (outside / "root/echo_server.py").is_file()
 
 
+def test_catalog_ignores_path_timestamp_but_rejects_replacement(home, monkeypatch):
+    row = add(home)
+    path = home / "plugins/installed.json"
+    original = Path.lstat
+    info = path.lstat()
+
+    class CatalogStat:
+        st_ctime_ns = info.st_ctime_ns + 1
+        st_mtime_ns = info.st_mtime_ns + 1
+
+        def __getattr__(self, name):
+            return getattr(info, name)
+
+    monkeypatch.setattr(Path, "lstat", lambda target: CatalogStat() if target == path else original(target))
+    assert installed.list_installed(home) == [row]
+    with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+        installed._read(path, installed._stamp(path.lstat()))
+    CatalogStat.st_ino = info.st_ino + 1
+    with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+        installed.list_installed(home)
+
+
+@pytest.mark.parametrize("kind", ["hardlink", "oversize"])
+def test_catalog_rejects_unsafe_file_and_recovers(home, kind):
+    row = add(home)
+    path = home / "plugins/installed.json"
+    original = path.read_bytes()
+    if kind == "hardlink":
+        link = path.with_suffix(".link")
+        link.hardlink_to(path)
+    else:
+        path.write_bytes(original.ljust(installed._MAX_INDEX + 1))
+    with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+        installed.list_installed(home)
+    if kind == "hardlink":
+        link.unlink()
+    else:
+        path.write_bytes(original)
+    assert installed.list_installed(home) == [row]
+
+
 def test_catalog_damage_is_not_an_empty_install_or_silent_grant(home):
     row = add(home)
     path = home / "plugins/installed.json"

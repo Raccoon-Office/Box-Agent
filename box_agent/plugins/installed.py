@@ -18,7 +18,7 @@ import unicodedata
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 from uuid import UUID, uuid4
 
 from .standard_package import (
@@ -73,16 +73,24 @@ def _stamp(info: os.stat_result) -> _Stamp:
                   info.st_size, info.st_mode, info.st_nlink)
 
 
-def _read(path: Path, stamp: _Stamp) -> bytes:
+def _open_binary(path: Path) -> BinaryIO:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
+    return os.fdopen(os.open(path, flags), "rb")
+
+
+def _read(path: Path, stamp: _Stamp) -> bytes:
+    with _open_binary(path) as stream:
         info = os.fstat(stream.fileno())
         if not _regular(info) or _stamp(info) != stamp:
             raise ValueError("OWNERSHIP_CHANGED")
-        content = stream.read(info.st_size + 1)
-        if len(content) != info.st_size or _stamp(os.fstat(stream.fileno())) != stamp:
-            raise ValueError("OWNERSHIP_CHANGED")
-        return content
+        return _read_stable(stream, stamp)
+
+
+def _read_stable(stream: BinaryIO, stamp: _Stamp) -> bytes:
+    content = stream.read(stamp.size + 1)
+    if len(content) != stamp.size or _stamp(os.fstat(stream.fileno())) != stamp:
+        raise ValueError("OWNERSHIP_CHANGED")
+    return content
 
 
 def _snapshot(root: Path) -> tuple:
@@ -246,7 +254,13 @@ def _load(home: Path) -> dict:
         info = path.lstat()
         if not _regular(info) or info.st_size > _MAX_INDEX:
             raise ValueError
-        catalog = json.loads(_read(path, _stamp(info)), object_pairs_hook=_unique_mapping)
+        with _open_binary(path) as stream:
+            opened = os.fstat(stream.fileno())
+            # Windows path and handle timestamps can differ for the same file.
+            if not _regular(opened) or not os.path.samestat(info, opened) or opened.st_size > _MAX_INDEX:
+                raise ValueError
+            content = _read_stable(stream, _stamp(opened))
+        catalog = json.loads(content, object_pairs_hook=_unique_mapping)
         if not isinstance(catalog, dict) or catalog.get("version") != 1:
             raise ValueError
         rows = catalog.get("packages")
