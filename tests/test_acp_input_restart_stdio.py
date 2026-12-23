@@ -6,7 +6,51 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from tests.acp_host.probe import AcpHostProbe
+from tests.acp_host.probe import AcpHostProbe, RpcError
+
+
+@pytest.mark.asyncio
+async def test_hardlink_requires_selected_path_and_rejection_keeps_stdio_usable():
+    repository = Path(__file__).resolve().parents[1]
+    (repository / "workspace").mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="linked-", dir=repository / "workspace") as directory:
+        await _check_selected_hardlink(repository, Path(directory))
+
+
+async def _check_selected_hardlink(repository, tmp_path):
+    workspace = tmp_path / "files"
+    workspace.mkdir()
+    other = tmp_path / "other.csv"
+    other.write_text("TOKEN=LINK-42\nVALUE=42\n")
+    selected = tmp_path / "selected.csv"
+    selected.hardlink_to(other)
+
+    def blocks(file):
+        return [{"type": "text", "text": "fixture:file_inputs"},
+                {"type": "resource_link", "uri": file.as_uri(), "name": file.name}]
+
+    probe = AcpHostProbe(command=[sys.executable, "-m", "tests.desktop_runtime_fixture"],
+                         cwd=repository, timeout_s=30,
+                         env={"BOX_AGENT_DESKTOP_TEST_ROOT": str(tmp_path),
+                              "BOX_AGENT_DESKTOP_TEST_FILE_INPUTS": "1"})
+    await probe.start()
+    try:
+        await probe.initialize()
+        first = await probe.session_new(cwd=str(workspace), meta={"permissionMode": "default"})
+        grants = {"attachment_file_grants": [str(selected.resolve())]}
+        with pytest.raises(RpcError):
+            await probe.session_prompt(first, blocks(other), meta={**grants, "turnId": "alias"})
+        second = await probe.session_new(cwd=str(workspace), meta={"permissionMode": "default"})
+        reply = await probe.session_prompt(second, "still available", meta={"turnId": "second"})
+        assert reply["stopReason"] == "end_turn"
+        await probe.session_prompt(first, blocks(selected), meta={**grants, "turnId": "selected"})
+        events = [json.loads(line) for line in (tmp_path / "lifecycle.jsonl").read_text().splitlines()]
+        reads = [event for event in events if event["event"] == "file_read_result"]
+        assert reads[-1]["tokens"] == ["LINK-42"] and reads[-1]["sum"] == 42
+        assert selected.samefile(other)
+        assert not (workspace / selected.name).exists()
+    finally:
+        await probe.stop()
 
 
 @pytest.mark.asyncio

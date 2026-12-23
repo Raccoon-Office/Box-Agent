@@ -18,7 +18,7 @@ from .input_resources import normalize_file_inputs
 
 def prepare_user_input(
     value: str | UserInput, workspace_dir: str | Path, permission_engine=None,
-    *, local_reply: str | None = None, allow_full_access: bool = False,
+    *, local_reply: str | None = None, allow_full_access: bool = False, attachment_grants=None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     value = UserInput.text(value) if isinstance(value, str) else value
     if not isinstance(value, UserInput):
@@ -32,7 +32,7 @@ def prepare_user_input(
         record["policy"]["local_reply"] = local_reply
         return record, images
     files = normalize_file_inputs(list(value.blocks), workspace_dir, permission_engine,
-                                 allow_full_access=allow_full_access)
+                                 allow_full_access=allow_full_access, attachment_grants=attachment_grants)
     if sum(block["type"] == "image" for block in value.blocks) + sum(
         item.get("mimeType", "").startswith("image/") for item in files
     ) > MAX_INPUT_IMAGES:
@@ -71,3 +71,66 @@ def prepare_user_input(
 def resource_image_paths(record: dict[str, Any]) -> list[str]:
     return [item["path"] for item in record["context"].get("files", [])
             if item.get("mimeType", "").startswith("image/")]
+
+
+def register_legacy_image_paths(record, paths, workspace, permission_engine, grants, allow_full_access, *,
+                                resolve_image=None):
+    """Track legacy file sources without granting access or changing user blocks."""
+    known = set(resource_image_paths(record))
+    resolved = []
+    for raw in paths:
+        try:
+            path = Path(workspace) / raw
+            if callable(resolve_image) and not Path(raw).is_absolute():
+                candidate = resolve_image(raw)
+                if candidate.exists():
+                    path = candidate
+            path = path.resolve()
+            uri = path.as_uri()
+        except (ValueError, OSError, RuntimeError):
+            continue
+        resolved.append(str(path))
+        if str(path) in known:
+            continue
+        link = {"type": "resource_link", "name": path.name, "uri": uri, "mimeType": "image/*"}
+        try:
+            fact, = normalize_file_inputs(
+                [link], workspace, permission_engine, attachment_grants=grants, allow_full_access=allow_full_access,
+            )
+        except ValueError:
+            # The image tool may still negotiate access. Keep a reference for
+            # dispatch checks, without claiming to have read a version.
+            fact = {"name": path.name, "uri": uri, "mimeType": "image/*", "path": str(path)}
+        record["context"].setdefault("files", []).append(fact)
+        known.add(str(path))
+    return list(dict.fromkeys(resolved))
+
+
+def combine_attachment_images(record, prefix, attachments, paths, eligible):
+    """Match file links to the occurrences that ImageContext will register."""
+    start = sum(block.get("type") == "input_image" for block in prefix)
+    if not eligible and start:
+        # A proxy's private archive must never become eligible alongside a user upload.
+        attachments = []
+        eligible = True
+    paths_in_input = resource_image_paths(record)
+    if not paths_in_input:
+        return [*prefix, *attachments], eligible
+    pixels = [block for block in attachments if block.get("type") == "input_image"]
+    # Built-in tools label each image. An ordered, one-for-one custom result
+    # can also be matched. Never guess a source for a partial, unlabelled batch.
+    # Match the exact resolved grant, even on case-sensitive Windows directories.
+    canonical = set(paths)
+    indices = {}
+    tagged = []
+    for i, block in enumerate(pixels):
+        source = block.get("source_path") or (paths[i] if len(pixels) == len(paths) else None)
+        path = source if isinstance(source, str) and source in canonical else None
+        tagged.append({**block, "attachment_path": path})
+        if path:
+            indices[path] = start + i
+    inline = sum(block["type"] == "image" for block in record["blocks"])
+    positions = {inline + i: indices[path] for i, path in enumerate(paths_in_input) if path in indices}
+    record["resourceImages"] = {uri: positions[i] for uri, i in record["resourceImages"].items()
+                                if i in positions}
+    return [*prefix, *tagged], eligible

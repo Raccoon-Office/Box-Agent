@@ -1839,7 +1839,8 @@ async def test_uploaded_image_payload_reaches_user_message_boundary(tmp_path, mo
         assert received_text[0].user_text == "Use this reference image."
         assert facts["blocks"] == [{"type": "text", "text": "Use this reference image."}]
         projected_attachment = facts["image_result"]
-        assert received == [{"image_content": blocks, "image_source": "user_upload",
+        assert received == [{"image_content": [dict(blocks[0], attachment_path=str(tmp_path / "reference.png"))],
+                             "image_source": "user_upload",
                              "image_context_eligible": eligible,
                              "host_connector_status": _EMPTY_CONNECTOR_CONTEXT.strip()}]
         if eligible:

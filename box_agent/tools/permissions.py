@@ -800,7 +800,7 @@ class GrantStore:
         try:
             info = target.stat()
             return (str(target.resolve(strict=True)) == str(target)
-                    and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                    and stat.S_ISREG(info.st_mode))
         except (OSError, RuntimeError, ValueError):
             return False
 

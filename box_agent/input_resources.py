@@ -14,7 +14,7 @@ from .tools.safety import validate_path_in_workspace
 
 def normalize_file_inputs(
     prompt: list[Any], workspace_dir: str | Path, permission_engine=None,
-    *, allow_full_access: bool = False,
+    *, allow_full_access: bool = False, attachment_grants=None,
 ) -> list[dict[str, Any]]:
     """Validate all links before accepting input; tools recheck access when reading.
 
@@ -22,7 +22,7 @@ def normalize_file_inputs(
     authorization. A URI is neither an upload instruction nor a permission grant.
     """
     files = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
     links = [block.model_dump(by_alias=True) if hasattr(block, "model_dump") else block
              for block in prompt]
     links = [block for block in links if isinstance(block, dict) and block.get("type") == "resource_link"]
@@ -54,7 +54,13 @@ def normalize_file_inputs(
                 raise ValueError("outside_session_workspace")
             path = path.resolve(strict=True)
             info = path.stat()
-            if not path.is_file() or info.st_nlink != 1:
+            # Session attachments use their normal exact-path grant. A bare workspace
+            # or directory reference must still be a privately owned file.
+            if not stat.S_ISREG(info.st_mode) or (
+                info.st_nlink != 1 and not (
+                    attachment_grants is not None and attachment_grants.has_attachment_file_grant(path)
+                )
+            ):
                 raise ValueError("not_a_regular_owned_file")
             if permission_engine is not None:
                 decision = permission_engine.check(
@@ -65,7 +71,7 @@ def normalize_file_inputs(
             # Stream the version without loading file bodies into the prompt.
             with path.open("rb") as stream:
                 before = os.fstat(stream.fileno())
-                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                if not stat.S_ISREG(before.st_mode) or before.st_nlink != info.st_nlink:
                     raise ValueError("not_a_regular_owned_file")
                 if (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino):
                     opened = path.lstat()
@@ -77,7 +83,7 @@ def normalize_file_inputs(
                     digest.update(chunk)
                 after = os.fstat(stream.fileno())
                 current = path.lstat()
-                if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                if (not stat.S_ISREG(current.st_mode) or current.st_nlink != before.st_nlink
                         or path.resolve(strict=True) != path):
                     raise ValueError("not_a_regular_owned_file")
                 # Editors may overwrite in place or atomically replace a regular
@@ -90,10 +96,12 @@ def normalize_file_inputs(
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             raise ValueError(f"INVALID_INPUT_RESOURCE:{exc}") from exc
-        if path in seen:
+        if str(path) in seen:
             continue
-        seen.add(path)
+        seen.add(str(path))
         item = {"name": name, "path": str(path), "uri": path.as_uri(), "size": info.st_size}
+        if info.st_nlink > 1:
+            item["hardLinkCount"] = info.st_nlink
         item["version"] = {"algorithm": "sha256", "digest": digest.hexdigest()}
         if changed:
             item["version"]["changedDuringRead"] = True
@@ -112,17 +120,22 @@ def normalize_file_inputs(
 
 
 def verify_input_versions(files: list[dict[str, Any]], workspace_dir: str | Path, permission_engine=None,
-                          *, allow_full_access: bool = False) -> list[str]:
-    """Return changed paths without replacing accepted facts or granting write access."""
-    links = [{"type": "resource_link", **item} for item in files]
-    try:
-        current = normalize_file_inputs(links, workspace_dir, permission_engine,
-                                        allow_full_access=allow_full_access)
-    except ValueError as exc:
-        raise ValueError("INPUT_RESOURCE_VERSION_UNAVAILABLE") from exc
-    versions = {item["path"]: item["version"] for item in current}
-    return [
-        item["path"] for item in files
-        if versions.get(item["path"]) != item.get("version")
-        or item.get("version", {}).get("changedDuringRead")
-    ]
+                          *, allow_full_access: bool = False, attachment_grants=None,
+                          unavailable: list[str] | None = None) -> list[str]:
+    """Recheck accepted files independently. Callers collecting unavailable paths can continue."""
+    changed = []
+    for item in files:
+        try:
+            current, = normalize_file_inputs(
+                [{"type": "resource_link", **item}], workspace_dir, permission_engine,
+                allow_full_access=allow_full_access, attachment_grants=attachment_grants,
+            )
+        except (OSError, ValueError) as exc:
+            if unavailable is None:
+                raise ValueError("INPUT_RESOURCE_VERSION_UNAVAILABLE") from exc
+            unavailable.append(item["path"])
+            continue
+        if (current["path"] != item["path"] or current["version"] != item.get("version")
+                or item.get("version", {}).get("changedDuringRead")):
+            changed.append(item["path"])
+    return changed

@@ -23,6 +23,7 @@ from ..base import (
 )
 from ..file_change_receipts import (
     FileWriteInvocationContext, acapture_before_bytes, destination_lock, file_change_result, file_hash,
+    shared_file_locks,
 )
 from ..file_tools import (
     MAX_WRITE_FILE_BYTES, _binary_file_error, _decode_text, _edit_destination, _file_stamp,
@@ -50,12 +51,12 @@ class _Update:
     source_version: tuple[int, int, str] | None
 
 
-def _check_path(path: Path) -> os.stat_result:
+def _check_path(path: Path, source_version: tuple[int, int, str] | None = None) -> os.stat_result:
     if path.resolve() != path:
         raise PatchError("UNSAFE_PATH", "Use a direct path without symlinks.", str(path))
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise PatchError("UNSAFE_PATH", "Expected a regular file without hard links.", str(path))
+    if not stat.S_ISREG(info.st_mode) or (info.st_nlink != 1 and source_version is None):
+        raise PatchError("UNSAFE_PATH", "Expected a regular workspace file or a read attachment.", str(path))
     return info
 
 
@@ -68,7 +69,7 @@ def _prepare(
     seen_files: set[tuple[int, int]],
 ) -> _Update:
     check_tool_cancellation()
-    info = _check_path(path)
+    info = _check_path(path, source_version)
     if str(_edit_destination(path)) != str(path):
         raise _stale(path)  # A case-only rename while waiting changed the lock key.
     # Only compare identities under the batch locks. A replacement can recycle an inode while we wait.
@@ -119,17 +120,52 @@ def _draft(target: Path, data: bytes) -> Iterator[Path]:
         path.unlink(missing_ok=True)
 
 
-def _commit(update: _Update, committed: list[_Update]) -> None:
+@dataclass(frozen=True)
+class _RollbackLink:
+    path: Path
+    original: os.stat_result
+    replacement: os.stat_result
+
+    def matches(self, path: Path) -> bool:
+        info = path.lstat()
+        return os.path.samestat(info, self.original) and info.st_nlink == self.original.st_nlink
+
+
+def _release_links(links: dict[Path, _RollbackLink]) -> list[str]:
+    remaining = []
+    for link in links.values():
+        try:
+            if os.path.samestat(link.path.lstat(), link.original):
+                link.path.unlink()
+        except FileNotFoundError:
+            pass  # Consumed by a successful rollback.
+        except OSError:
+            remaining.append(str(link.path))
+    return remaining
+
+
+def _commit(update: _Update, committed: list[_Update], links: dict[Path, _RollbackLink]) -> None:
     target = update.path
     check_tool_cancellation()
-    if _file_stamp(_check_path(target)) != update.stamp:
+    if _file_stamp(_check_path(target, update.source_version)) != update.stamp:
         raise _stale(target)
     backup_file(target)
     with _draft(target, update.updated) as draft:
         if error := check_pinned_version(target, update.source_version):
             raise PatchError("ATTACHMENT_EXTERNAL_CHANGED", error, str(target))
-        if file_hash(target) != update.before or _file_stamp(_check_path(target)) != update.stamp:
+        digest = file_hash(target)
+        info = _check_path(target, update.source_version)
+        if digest != update.before or _file_stamp(info) != update.stamp:
             raise _stale(target)
+        if info.st_nlink > 1:
+            # Keep the original inode until the whole batch settles. Linking changes POSIX ctime.
+            saved = target.with_name(f".box-patch-{uuid4().hex}.link")
+            link = _RollbackLink(saved, info, draft.lstat())
+            os.link(target, saved, follow_symlinks=False)
+            links[target] = link
+            if (not os.path.samestat(info, saved.lstat()) or check_pinned_version(target, update.source_version)
+                    or not os.path.samestat(info, _check_path(target, update.source_version))):
+                raise _stale(target)
         check_tool_cancellation()
         replace_preserving_access(draft, target)
         committed.append(update)
@@ -151,14 +187,27 @@ def _save_interruption(receipt: ToolInterruptionReceipt | None, states: dict[str
         )
 
 
-def _rollback(committed: list[_Update], receipt: ToolInterruptionReceipt | None) -> dict[str, str]:
-    """Restore only bytes we still own. Never consult the best-effort trash backup."""
+def _rollback(
+    committed: list[_Update], receipt: ToolInterruptionReceipt | None, links: dict[Path, _RollbackLink],
+) -> dict[str, str]:
+    """Restore only our writes, preserving the original inode for shared attachments."""
     states = {str(update.path): "unconfirmed" for update in committed}
     _save_interruption(receipt, states)
     for update in reversed(committed):
         path = update.path
         try:
-            _check_path(path)
+            current = _check_path(path)
+            if link := links.get(path):
+                if (not link.matches(link.path) or check_pinned_version(link.path, update.source_version)
+                        or not os.path.samestat(current, link.replacement) or file_hash(path) != update.after
+                        or not os.path.samestat(_check_path(path), link.replacement)):
+                    states[str(path)] = "skipped_external_change"
+                    continue
+                # This is the original, not a draft. Never modify its shared permissions.
+                os.replace(link.path, path)
+                restored = link.matches(path) and not check_pinned_version(path, update.source_version)
+                states[str(path)] = "rolled_back" if restored else "rollback_failed"
+                continue
             with _draft(path, update.original) as draft:
                 if file_hash(path) != update.after:
                     states[str(path)] = "skipped_external_change"
@@ -272,6 +321,9 @@ class ApplyPatchTool(Tool):
             targets[path] = hunks
         return targets
 
+    def _check_candidate(self, path: Path) -> None:
+        _check_path(path, attachment_baseline(self, path))
+
     def _denied(self, path: Path, context: ToolInvocationContext | None) -> ToolResult | None:
         if isinstance(context, FileWriteInvocationContext) and context.validate_write_target:
             if error := context.validate_write_target(path):
@@ -307,6 +359,8 @@ class ApplyPatchTool(Tool):
         current = ""
         committed: list[_Update] = []
         rollback: dict[str, str] = {}
+        links: dict[Path, _RollbackLink] = {}
+        remaining_links: list[str] = []
         receipt = context.interruption_receipt if context is not None else None
         try:
             requested = await run_session_io(self._targets, arguments["patch"])
@@ -315,7 +369,7 @@ class ApplyPatchTool(Tool):
                 current = str(path)
                 if denied := await run_session_io(self._denied, path, context):
                     return denied
-                await run_session_io(_check_path, path)
+                await run_session_io(self._check_candidate, path)
                 target = await run_session_io(_edit_destination, path)
                 if not target.is_relative_to(self.workspace_dir):
                     raise PatchError("UNSAFE_PATH", "Expected a direct workspace path.", current)
@@ -325,13 +379,14 @@ class ApplyPatchTool(Tool):
 
             async with AsyncExitStack() as locks:
                 # Every direct path has one lock key. Use the same order across calls.
-                for path in sorted(targets, key=str):
-                    current = str(path)
-                    await run_session_io(_check_path, path)
-                    try:
+                try:
+                    for path in sorted(targets, key=str):
+                        current = str(path)
+                        await run_session_io(self._check_candidate, path)
                         await asyncio.wait_for(locks.enter_async_context(destination_lock(path)), timeout=30)
-                    except asyncio.TimeoutError as exc:
-                        raise PatchError("LOCK_TIMEOUT", "Timed out waiting for a file lock", current) from exc
+                    await asyncio.wait_for(locks.enter_async_context(shared_file_locks(tuple(targets))), timeout=30)
+                except asyncio.TimeoutError as exc:
+                    raise PatchError("LOCK_TIMEOUT", "Timed out waiting for a file lock", current) from exc
                 seen_files: set[tuple[int, int]] = set()
                 updates: list[_Update] = []
                 remaining_bytes = MAX_BATCH_INPUT_BYTES
@@ -362,25 +417,34 @@ class ApplyPatchTool(Tool):
                         # Cancellation can arrive after replacement but before the worker returns.
                         if receipt is not None:
                             _save_interruption(receipt, {str(u.path): "unconfirmed" for u in [*committed, update]})
-                        await run_session_io(_commit, update, committed)
+                        await run_session_io(_commit, update, committed, links)
                     receipts = await run_session_io(_receipts, self.workspace_dir, updates)
                     await run_session_io(self._record_attachment_writes, updates)
                     check_tool_cancellation()
+                    # Past this point cleanup can consume the original links. Publish
+                    # verified writes before cancellation can interrupt that cleanup.
+                    count = sum(len(targets[u.path]) for u in updates)
+                    output = {
+                        "files_changed": len(updates), "hunks": count, "write_verified": True,
+                        "file_changes_version": 2, "file_changes": receipts,
+                    }
+                    if receipt is not None:
+                        receipt.result = ToolResult(success=True, raw_output=output)
                 except (Exception, asyncio.CancelledError):
                     # run_session_io settles even on repeated cancellation, before locks release.
-                    rollback = await run_session_io(_rollback, committed, receipt)
+                    rollback = await run_session_io(_rollback, committed, receipt, links)
                     restored = [u for u in committed if rollback[str(u.path)] == "rolled_back"]
                     await run_session_io(self._record_attachment_writes, restored, True)
                     raise
-                count = sum(len(targets[u.path]) for u in updates)
+                finally:
+                    if links:
+                        remaining_links = await run_session_io(_release_links, links)
                 return ToolResult(
                     success=True,
                     content=f"Updated {len(updates)} file(s), {count} hunk(s). write_verified=true.\n"
-                            + "\n".join(f"Updated: {u.path}" for u in updates),
-                    raw_output={
-                        "files_changed": len(updates), "hunks": count, "write_verified": True,
-                        "file_changes_version": 2, "file_changes": receipts,
-                    },
+                            + "\n".join(f"Updated: {u.path}" for u in updates)
+                            + "".join(f"\nTemporary hard link needs cleanup: {p}" for p in remaining_links),
+                    raw_output=output,
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             if isinstance(exc, ToolInvocationRejected):
@@ -399,7 +463,11 @@ class ApplyPatchTool(Tool):
                 f"{name}={state}" for name, state in rollback.items()
             )
             if any(state != "rolled_back" for state in rollback.values()):
+                if any(rollback.get(str(path), "rolled_back") != "rolled_back" for path in links):
+                    status += ". Original hard-link relationships could not be confirmed"
                 status += ". Read the needs_review files again before retrying"
+            if remaining_links:
+                status += ". Temporary hard links need cleanup: " + ", ".join(remaining_links)
             result.error = f"{code}{where}: {str(exc).rstrip('.')}. {status}"
             result.raw_output = {
                 "code": code, "path": path, "hunk": hunk, **_recovery_output(rollback),

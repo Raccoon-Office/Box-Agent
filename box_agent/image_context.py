@@ -307,6 +307,8 @@ class ImageContext:
             ref["imageIndex"] = len(refs) + 1
             if anchored or message.input_facts is not None:
                 ref["anchored"] = True
+            if "attachment_path" in block:
+                ref["attachmentPath"] = block["attachment_path"]
             if isinstance(block.get("source_label"), str):
                 ref["sourceLabel"] = block["source_label"]
             if isinstance(block.get("source_file_sha256"), str) and block["source_file_sha256"]:

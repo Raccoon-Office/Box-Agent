@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from .argument_limits import MAX_GENERATED_BODY_CHARS, RECOMMENDED_GENERATED_BODY_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, check_tool_cancellation
 from .file.atomic_write import open_draft, replace_preserving_access
-from .file_change_receipts import abefore_write, destination_lock, file_change_result
+from .file_change_receipts import abefore_write, destination_lock, file_change_result, shared_file_locks
 from .file_tools import _resolve_from_active_root
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
 
@@ -130,7 +130,7 @@ class StagedFileWriteTool(Tool):
         if arguments["action"] == "commit":
             resolved = self._get_write(arguments.get("write_id"))
             if not isinstance(resolved, ToolResult):
-                async with destination_lock(resolved[1].target):
+                async with destination_lock(resolved[1].target), shared_file_locks((resolved[1].target,)):
                     return await super()._invoke_validated(arguments, context=context)
         return await super()._invoke_validated(arguments, context=context)
 

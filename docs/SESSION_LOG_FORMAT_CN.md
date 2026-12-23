@@ -81,7 +81,7 @@ replace 的 start/end 是**当前 Surface 中存在的消息节点 seq，首尾�
 | `step/end` | turn:int,step:int | 步骤完成或恢复补闭；无最终正文。 |
 | `user/message` | data 本身为 Message；额外 source、images?、surfaceDerived? | 有效用户/运行时消息；surfaceOp 必须明确。input_facts 承载原始输入及附件关联，不能把 input/context 当其替代。 |
 | `input/contract` | schemaVersion:int，当前1 | 首次保存需要新输入合同的消息前写入；不可忽略，旧版本遇到未知必需类型应拒绝。 |
-| `input/adopted` | id:string,fingerprint:string,files:FileFact[] | 请求提交回调复核版本后写入，表示该输入已被请求采用；不证明模型有效响应或工具已读取。 重启后的响应完成判定及物理事件扫描限制见4.2.1。 |
+| `input/adopted` | id:string,fingerprint:string,files:FileFact[],withheldImagePaths?:string[] | 请求提交回调复核版本后写入，表示该输入已被请求采用；不证明模型有效响应或工具已读取。 重启后的响应完成判定及物理事件扫描限制见4.2.1。 |
 | `assistant/chunk` | turn:int,step:int或null,kind:text/thinking,content:string | 流式审计片段，不加入 replay().messages，也不能与完整 assistant/message 再次拼接。 |
 | `assistant/message` | turn:int,step:int或null,message:Message; modelRound?,contextUsage?,surfaceDerived? | 完整助手消息/工具调用声明；参与 Surface 重建。modelRound 表示已接受模型响应轮次。 |
 | `tool/call` | turn:int,step:int,callId:string,name:string,arguments:object | 持久派发事实；串行立即 flush，批量并行先全部记录并 flush 再启动。不证明副作用完成。 |
@@ -287,7 +287,14 @@ ACP 接受轮次前预留业务身份；旧记录可无 input_fingerprint。绑�
 
 请求提交回调复核版本后写入，表示该输入已被请求采用；不证明模型有效响应或工具已读取。 重启后的响应完成判定及物理事件扫描限制见4.2.1。
 
-字段：id:string,fingerprint:string,files:FileFact[]。
+字段：id:string,fingerprint:string,files:FileFact[],withheldImagePaths?:string[]。
+
+`withheldImagePaths` 记录本次请求排除的失效图片路径。新记录可用空数组清除上次排除的路径。
+原始用户消息仍保留在日志中，文件图片引用的 `attachmentPath` 将该次出现的 `imageId` 与文件关联。
+会话恢复和摘要会继续排除未发送的图片及无法单独拆分的分析文字。即使摘要和主请求使用相同模型，
+摘要也会在发送及重试前复核文件图片。跨会话续接根据源会话的有效历史，只导入有送达记录且未排除的文件图片。
+首次发送前取消的文件图片不会随正文转入新会话，内联图片仍沿用原有规则。
+旧记录缺少来源且无法判断对应关系时，排除可能来自失效文件的图片。旧运行时可能忽略这些可选字段，恢复此类会话应使用支持这些字段的版本。
 
 ```json
 {

@@ -223,7 +223,9 @@ from box_agent.session_log import (
 )
 from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
-from box_agent.input_preparation import prepare_user_input, resource_image_paths
+from box_agent.input_preparation import (
+    combine_attachment_images, prepare_user_input, register_legacy_image_paths, resource_image_paths,
+)
 from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.acp.wire_fields import (
     activity_output, artifact_output, expert_progress, llm_usage, permission_input,
@@ -4245,6 +4247,7 @@ class BoxACPAgent:
         input_engine, preview = _preview_input_grants(state, meta)
         prepared_input, _ = prepare_user_input(
             input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
+            attachment_grants=preview or state.grant_store,
             allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
         )
         if provenance is not None:
@@ -5234,10 +5237,18 @@ class BoxACPAgent:
         prompt_start = perf_counter()
         attachment_meter_token = start_token_meter()
         resource_paths = resource_image_paths(prepared_input) if prepared_input else []
-        if resource_paths:
-            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
-            prompt_meta = {**prompt_meta, "image_attachment_paths": list(dict.fromkeys([*legacy_paths, *resource_paths]))}
         try:
+            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
+            if legacy_paths and prepared_input is not None:
+                tool = state.agent.tools.get("inspect_images")
+                legacy_paths = await run_session_io(
+                    register_legacy_image_paths, prepared_input, legacy_paths, state.agent.workspace_dir,
+                    state.permission_engine, state.grant_store, getattr(state.agent, "_input_allow_full_access", False),
+                    resolve_image=getattr(tool, "_resolve_from_active_root", None),
+                )
+            if resource_paths or "image_attachment_paths" in prompt_meta:
+                paths = list(dict.fromkeys([*legacy_paths, *resource_paths]))[:MAX_INPUT_IMAGES]
+                prompt_meta = {**prompt_meta, "image_attachment_paths": paths}
             image_attachment_context = await self._run_image_attachment_tool(
                 state=state,
                 session_id=session_id,
@@ -5374,6 +5385,7 @@ class BoxACPAgent:
         if prepared_input is None:
             prepared_input, _ = prepare_user_input(
                 input_value, state.agent.workspace_dir, state.permission_engine,
+                attachment_grants=state.grant_store,
                 allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
             )
         prepared_input["policy"] = {"ui_language": ui_language,
@@ -5385,16 +5397,15 @@ class BoxACPAgent:
                 prepared_input["image_tool"] = image_attachment_context.tool_result
         attachment_images = image_attachment_context.image_content if image_attachment_context else None
         eligible = image_attachment_context.image_context_eligible if image_attachment_context else True
-        # A proxy's private archive must never turn into main-model input merely
-        # because this prompt also contains an inline user-uploaded image.
-        image_content = [*prompt_images, *(attachment_images or [])] if eligible else (
-            prompt_images or attachment_images
+        image_content, eligible = combine_attachment_images(
+            prepared_input, prompt_images, attachment_images or [],
+            _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES), eligible,
         )
         image_kwargs = (
             {
                 "image_content": image_content,
                 "image_source": "user_upload",
-                "image_context_eligible": bool(prompt_images) or eligible,
+                "image_context_eligible": eligible,
             }
             if image_content else {}
         )
@@ -6187,6 +6198,7 @@ class BoxACPAgent:
                 receipt = submit_user_input(
                     value, agent=state.agent, queue=state.inject_queue,
                     active=state.turn_active, local_reply=local_reply, permission_engine=input_engine,
+                    attachment_grants=preview or state.grant_store,
                 )
                 if preview is not None and not receipt.get("deduplicated"):
                     state.grant_store.accept_attachment_files(preview)

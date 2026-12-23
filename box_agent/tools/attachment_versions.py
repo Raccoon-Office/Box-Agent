@@ -14,12 +14,12 @@ def file_version(path: Path) -> tuple[int, int, str]:
     # or follow a replacement link just to perform a version comparison.
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not stat.S_ISREG(info.st_mode):
         raise OSError('original is no longer a regular file')
     with os.fdopen(os.open(path, flags), 'rb') as stream:
         before = os.fstat(stream.fileno())
         limit = 100 * 1024 * 1024
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
             raise OSError('original is not a supported file')
         digest = hashlib.sha256()
         remaining = limit + 1

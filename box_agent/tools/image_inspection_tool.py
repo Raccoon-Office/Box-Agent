@@ -6,7 +6,6 @@ import asyncio
 import base64
 import io
 import json
-import os
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
@@ -507,7 +506,7 @@ class ImageInspectionTool(Tool):
             "index": index,
             "path": self._display_path(file_path),
             "absolute_path": str(file_path),
-            "resolved_path": os.path.normcase(str(file_path.resolve(strict=False))),
+            "resolved_path": str(file_path.resolve(strict=False)),
             "raw_sha256": sha256(raw).hexdigest(),
             "mime_type": mime_type,
             "jpeg_preview": image_format != "JPEG" and mime_type == "image/jpeg",

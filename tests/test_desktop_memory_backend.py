@@ -2381,3 +2381,49 @@ async def test_desktop_search_uses_general_first_and_allows_explicit_original_ev
         assert sum(op == "search/original" for op, _ in host.calls) == 1
     finally:
         await manager.aclose()
+
+
+async def test_late_image_filter_keeps_desktop_memory_revoked(host, tmp_path, monkeypatch):
+    from box_agent.api import UserInput
+    from box_agent.input_preparation import prepare_user_input
+    from tests.test_image_context import RecordingLLM as VisionLLM, image_block, image_blocks
+
+    manager = backend(host)
+    try:
+        content = await manager.load_context(
+            query="question", session_id="session-1", turn_id="turn-1", for_system_prompt=True,
+        )
+        snapshot = manager.memory_history
+        snapshot.begin_session(None, "session-1")
+        snapshot.offer(content)
+        engine = DefaultContextEngine(llm=VisionLLM())
+        engine.configure_run()
+        engine.bind_memory(manager)
+        path = tmp_path / "photo.png"
+        path.write_bytes(b"fixture")
+        facts, _ = prepare_user_input(UserInput((
+            {"type": "text", "text": "continue"},
+            {"type": "resource_link", "uri": path.as_uri(), "name": path.name, "mimeType": "image/png"},
+        )), tmp_path)
+        user = Message(role="user", content="continue", input_facts=facts)
+        user.input_facts["images"] = engine.image_context.register(user, [image_block()], source="user_upload")
+        guard = manager.model_input_guard
+        original = guard.prepare_context
+
+        def revoke_memory(prepared):
+            assert "profile-unique-data" in prepared.messages[0].content
+            manager.end_turn()
+            return original(prepared)
+
+        monkeypatch.setattr(guard, "prepare_context", revoke_memory)
+        system = Message(role="system", content="rules\n{MEMORY_BLOCK}\nend")
+        request = engine.prepare_request([system, user], prepared_tools=prepare_tools([]), token_limit=40_000)
+        assert "profile-unique-data" not in request.messages[0].content
+        assert image_blocks(request.messages)
+        path.unlink()
+        request.on_committed()
+        assert not image_blocks(request.messages)
+        assert "profile-unique-data" not in request.messages[0].content
+        assert "continue" in str(request.messages)
+    finally:
+        await manager.aclose()

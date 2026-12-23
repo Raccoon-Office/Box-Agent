@@ -259,8 +259,7 @@ async def test_next_patch_matches_current_lines_after_external_edit(tool, tmp_pa
     assert path.read_text() == "final\nuser addition\n"
 
 
-@pytest.mark.parametrize("full", [False, True])
-async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, tmp_path, full):
+def selected_reader(tool, tmp_path, full):
     grants = GrantStore()
     target = tmp_path / "a.txt"
     grants.replace_attachment_files([str(target)])
@@ -271,6 +270,30 @@ async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, t
         )
     reader = ReadTool(str(tmp_path), permission_engine=tool._perm)
     tool._attachment_versions = reader._attachment_versions = grants.attachment_versions
+    return reader, grants
+
+
+async def test_batch_rejects_two_selected_names_of_one_file_without_locking_twice(tool, tmp_path):
+    target = tmp_path / "a.txt"
+    alias = tmp_path / "alias.txt"
+    alias.hardlink_to(target)
+    reader, grants = selected_reader(tool, tmp_path, full=False)
+    grants.replace_attachment_files([str(target), str(alias)])
+    for path in (target, alias):
+        assert (await reader.invoke({"path": path.name})).success
+    result = await asyncio.wait_for(tool.invoke(batch(alias.name, target.name)), timeout=3)
+    assert not result.success and result.raw_output["code"] == "DUPLICATE_TARGET"
+    assert target.samefile(alias) and target.read_text() == "old\n"
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, tmp_path, full, shared):
+    target = tmp_path / "a.txt"
+    alias = tmp_path / "alias.txt"
+    if shared:
+        alias.hardlink_to(target)
+    reader, grants = selected_reader(tool, tmp_path, full)
     denied = await tool.invoke(batch("a.txt"))
     assert not denied.success and "ATTACHMENT_READ_REQUIRED" in denied.error
     assert (await reader.invoke({"path": "a.txt"})).success
@@ -280,6 +303,54 @@ async def test_selected_original_requires_read_and_tracks_replaced_inode(tool, t
     assert (await reader.invoke({"path": "a.txt"})).success
     assert (await tool.invoke(batch("a.txt"))).success
     assert grants.attachment_versions.check_write(target) is None
+    if shared:
+        assert not target.samefile(alias)
+        assert alias.read_text() == "old\nuser change"
+        assert alias.stat().st_nlink == 1
+        assert not list(tmp_path.glob(".box-patch-*"))
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("external", [None, "target", "alias", "missing_link"])
+async def test_failed_batch_restores_selected_hardlink(tool, tmp_path, monkeypatch, full, external):
+    first, second = tmp_path / "a.txt", tmp_path / "b.txt"
+    alias = tmp_path / "alias.txt"
+    alias.hardlink_to(first)
+    reader, grants = selected_reader(tool, tmp_path, full)
+    assert (await reader.invoke({"path": first.name})).success
+    replace = patch_module.replace_preserving_access
+
+    def fail(draft, target):
+        if target == second:
+            assert first.read_text() == "new\n" and alias.read_text() == "old\n"
+            if external == "missing_link":
+                next(tmp_path.glob(".box-patch-*.link")).unlink()
+            elif external:
+                (alias if external == "alias" else first).write_text("user edit")
+            raise OSError("disk failure")
+        replace(draft, target)
+
+    monkeypatch.setattr(patch_module, "replace_preserving_access", fail)
+    result = await tool.invoke(batch(first.name, second.name))
+    assert not result.success and "disk failure" in result.error
+    assert second.read_text() == "old\n"
+    assert not list(tmp_path.glob(".box-patch-*"))
+    if external:
+        if external == "missing_link":
+            assert result.raw_output["rollback"] == {str(first): "rollback_failed"}
+        else:
+            assert (alias if external == "alias" else first).read_text() == "user edit"
+            assert result.raw_output["rollback"] == {str(first): "skipped_external_change"}
+        assert "hard-link" in result.error
+        assert result.raw_output["files_changed"] is None
+        assert result.raw_output["needs_review"] == [str(first)]
+    else:
+        assert first.read_text() == "old\n"
+        assert first.samefile(alias) and first.stat().st_nlink == 2
+        assert grants.attachment_versions.check_write(first) is None
+        assert result.raw_output["rollback"] == {str(first): "rolled_back"}
+        assert result.raw_output["files_changed"] == 0
+        assert not result.raw_output["needs_review"]
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -306,10 +377,16 @@ async def test_second_write_failure_rolls_back_only_our_bytes(tool, tmp_path, mo
     assert not list(tmp_path.glob(".box-patch-*"))
 
 
-async def test_task_cancellation_during_replace_restores_before_releasing_lock(tool, tmp_path, monkeypatch):
+@pytest.mark.parametrize("shared", [False, True])
+async def test_task_cancellation_during_replace_restores_before_releasing_lock(tool, tmp_path, monkeypatch, shared):
     entered, release = threading.Event(), threading.Event()
     replace = patch_module.replace_preserving_access
     first = tmp_path / "a.txt"
+    alias = tmp_path / "alias.txt"
+    if shared:
+        alias.hardlink_to(first)
+        reader, _ = selected_reader(tool, tmp_path, full=False)
+        assert (await reader.invoke({"path": first.name})).success
 
     def pause(draft, target):
         replace(draft, target)
@@ -326,6 +403,8 @@ async def test_task_cancellation_during_replace_restores_before_releasing_lock(t
         await task
     async with destination_lock(first):
         assert first.read_text() == "old\n"
+        if shared:
+            assert first.samefile(alias) and first.stat().st_nlink == 2
     assert (tmp_path / "b.txt").read_text() == "old\n"
     assert not list(tmp_path.glob(".box-patch-*"))
 
@@ -390,6 +469,50 @@ async def test_cancelled_batch_reports_recovery_through_scheduler(tool, tmp_path
     assert not result.raw_output.get("file_changes")
     assert first.read_text() == {"rollback_failed": "new\n", "skipped_external_change": "user edit"}.get(outcome, "old\n")
     assert second.read_text() == "old\n"
+
+
+async def test_cancellation_during_hardlink_cleanup_reports_committed_files(tool, tmp_path, monkeypatch):
+    first, second = tmp_path / "a.txt", tmp_path / "b.txt"
+    alias = tmp_path / "alias.txt"
+    alias.hardlink_to(first)
+    reader, _ = selected_reader(tool, tmp_path, full=False)
+    assert (await reader.invoke({"path": first.name})).success
+    control = RunControl()
+    engine = ToolEngine(
+        tools={tool.name: tool}, is_cancelled=lambda: control.cancelled, run_control=control,
+        activity_interval_seconds=15, event_poll_interval_seconds=0.01,
+        cancel_grace_seconds=0.05, max_parallel_tools=1,
+        batch_timeout_seconds=None, web_search_concurrency=1, web_search_tool_name="web_search",
+    )
+    entered, release = threading.Event(), threading.Event()
+    cleanup = patch_module._release_links
+
+    def pause(links):
+        entered.set()
+        assert release.wait(5)
+        return cleanup(links)
+
+    monkeypatch.setattr(patch_module, "_release_links", pause)
+    request = ToolInvocationRequest("patch", tool.name, batch(first.name, second.name))
+
+    async def run():
+        records = [record async for record in engine.invoke_serial(request)]
+        return records[-1].result
+
+    runner = asyncio.create_task(run())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        control.request_cancel()
+        result = await asyncio.wait_for(runner, 3)
+        assert not result.success and "cancelled" in result.error
+        assert result.raw_output["write_verified"] is True
+        assert result.raw_output["files_changed"] == len(result.raw_output["file_changes"]) == 2
+    finally:
+        release.set()
+        assert await control.wait_cleanup(timeout=2)
+    assert first.read_text() == second.read_text() == "new\n"
+    assert alias.read_text() == "old\n" and alias.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".box-patch-*"))
 
 
 async def test_cooperative_cancel_and_reversed_batches_release_locks(tool, tmp_path):

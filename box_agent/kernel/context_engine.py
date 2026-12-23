@@ -1636,7 +1636,13 @@ async def _maybe_summarize(
         main_local = _fallback_context_estimate(main_request, budget_tools, llm=llm)
         input_estimate.anchor(main_request, budget_tools, main_local)
     attempt_source = messages
-    if (summary_request_history is not None and same_route
+    # A same-route main projection has not run its dispatch callback yet.
+    # Use the original facts to recheck file images on each summary attempt.
+    recheck_images = summary_projector is not None and any(
+        f.get("mimeType", "").startswith("image/")
+        for message in messages for f in (message.input_facts or {}).get("context", {}).get("files", ())
+    )
+    if (summary_request_history is not None and same_route and not recheck_images
             and image_input_support(summary_client) == image_input_support(llm)
             and getattr(summary_client, "max_request_body_bytes", None) == main_body_limit):
         attempt_source = list(summary_request_history)
