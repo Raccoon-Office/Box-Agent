@@ -69,6 +69,10 @@ A history edit uses the previously accepted model and thinking preference.
 The next ordinary prompt still attempts the pending switch.
 If a host input policy answers locally, the latest selection that needs
 context preflight stays pending until the next ordinary model request.
+An automatic continuation triggered by a late device result also counts
+as an ordinary model request. Cancelling preflight preserves a previously
+accepted pending choice, even if the runtime is replaced. A choice first
+supplied on the cancelled prompt does not become pending.
 While a switch is pending, automatic idle cleanup skips the session and
 keeps its log writer open. The session becomes eligible for idle cleanup
 again when the switch commits or the pending choice is cleared. Explicit
