@@ -1075,3 +1075,82 @@ async def test_handoff_abandoned_continuation_keeps_original_cutoff(handoff_sess
     cwd = state.agent.workspace_dir
     await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
     assert [m.content for m in adapter._sessions[session_id].agent.messages if m.role == "assistant"] == expected
+
+
+def _assistant_text(adapter):
+    return "".join(
+        item.update.content.text for item in adapter._conn.updates
+        if getattr(item.update, "session_update", "") == "agent_message_chunk"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("parts", "extra"), [
+    ([r"\n\ndep", 'endency_paths":[]}'], ""),
+    ([r"\n\n", r"\n", 'dependency_paths":[]}'], r"\n"),
+    ([r"\n", r"\ndep", 'endency_paths":[]}'], ""),
+])
+async def test_handoff_repair_matches_load_resume_and_model(handoff_session, monkeypatch, parts, extra):
+    adapter, session_id, llm = handoff_session
+    agent = adapter._sessions[session_id].agent
+    agent.max_steps = 6
+    prefix = '{"instruction":"GO'
+    pieces = [prefix + parts[0], *parts[1:]]
+    expected = prefix + extra + '","dependency_paths":[]}'
+
+    async def stream(*args, **kwargs):
+        yield StreamEvent(type="text", delta=pieces.pop(0))
+        yield StreamEvent(type="finish", finish_reason="length" if pieces else "stop")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert result.field_meta["cloudHandoff"] is True
+    assert _assistant_text(adapter) == expected
+    cwd = str(agent.workspace_dir)
+    adapter._conn.updates.clear()
+    await adapter.load_session(cwd, session_id)
+    loaded = _assistant_text(adapter)
+    cursor = next(item.update.field_meta["turnId"] for item in adapter._conn.updates
+                  if item.update.session_update == "user_message_chunk")
+    adapter._conn.updates.clear()
+    await adapter.resume_session(cwd, session_id, replayFromTurnId=cursor)
+    model = "".join(m.content for m in adapter._sessions[session_id].agent.messages if m.role == "assistant")
+    assert (loaded, _assistant_text(adapter), model) == (expected,) * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["cancel", "error", "eof"])
+@pytest.mark.parametrize("prefix", ["", "x" * 100])
+@pytest.mark.parametrize("cutoff", ["", r'{"instruction":"prior\n'])
+async def test_handoff_flushes_unfinished_output_once(handoff_session, monkeypatch, action, prefix, cutoff):
+    adapter, session_id, llm = handoff_session
+    raw = prefix + r'{"instruction":"GO\n\ndependency_paths":[]}'
+    started = asyncio.Event()
+
+    async def stream(*args, **kwargs):
+        llm.calls += 1
+        if cutoff and llm.calls == 1:
+            yield StreamEvent(type="text", delta=cutoff)
+            yield StreamEvent(type="finish", finish_reason="length")
+            return
+        yield StreamEvent(type="text", delta=raw)
+        if action == "cancel":
+            started.set()
+            await asyncio.Event().wait()
+        if action == "error":
+            raise RuntimeError("offline")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    task = asyncio.create_task(send(adapter, session_id))
+    if action == "cancel":
+        await asyncio.wait_for(started.wait(), 5)
+        await adapter.cancel(**acp_params(SimpleNamespace(sessionId=session_id)))
+    result = await asyncio.wait_for(task, 10)
+    assert result.field_meta["cloudHandoff"] is False
+    if action == "cancel":
+        assert result.stop_reason == "cancelled"
+    assert "".join(
+        item.update.content.text for item in adapter._conn.updates
+        if getattr(item.update, "session_update", "") == "agent_message_chunk"
+        and (item.update.field_meta or {}).get("messageDisplay")
+    ) == cutoff + raw

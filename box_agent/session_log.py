@@ -1387,6 +1387,7 @@ class SessionLog:
         from .session_history import device_wake_turn_id
 
         history = []
+        assistant_positions: dict[int, int] = {}
         compaction_format = None
         if events is None:
             events = self._active_events(checkpoint=checkpoint)
@@ -1397,11 +1398,26 @@ class SessionLog:
             compaction_format = _compaction_format(event, compaction_format)
             if kind == "surface/reset":
                 history.clear()
+                assistant_positions.clear()
+            elif (kind == "assistant/message" and data.get("surfaceDerived")
+                  and data.get("edit") == {"reason": "response_continuation"}):
+                # Unlike compaction, this corrects the delivered answer itself.
+                # Retain the original turn, cursor and metadata for host replay.
+                op = event.get("surfaceOp")
+                if isinstance(op, dict) and op.get("op") == "replace" and op["start"] == op["end"]:
+                    index = assistant_positions.get(op["start"])
+                    if index is not None:
+                        _, original, metadata = history[index]
+                        original.content = data["message"]["content"]
+                        metadata["message"]["content"] = original.content
+                        assistant_positions[event["seq"]] = index
             elif (compaction_format != 1 and kind in _SURFACE_MESSAGE_TYPES
                   and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
                 data = deepcopy(data)
                 payload = data if kind == "user/message" else data["message"]
                 if payload.get("compaction_node") is None and not device_wake_turn_id(kind, data):
+                    if kind == "assistant/message":
+                        assistant_positions[event["seq"]] = len(history)
                     history.append((event["seq"], Message.model_validate(payload), data))
         return history
 
@@ -1480,7 +1496,7 @@ class SessionLog:
     def replace_surface_message(
         self, index: int, message: Message, *, turn: int, step: int, edit: dict[str, Any],
     ) -> dict[str, Any]:
-        """Replace one replay-visible node while keeping the original in host history."""
+        """Replace one model node. Only response continuations also revise host text."""
         nodes = self._surface_nodes()
         if type(index) is not int or not 0 <= index < len(nodes):
             raise SessionLogCorrupted(f"surface edit index {index!r} is outside the active surface")

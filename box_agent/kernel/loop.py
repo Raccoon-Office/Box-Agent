@@ -993,9 +993,28 @@ async def _run_agent_loop_impl(
         for index, updated in changes:
             messages[index] = updated
 
-    # Keep the identity of the exact committed output, never search backwards
-    # for an unrelated assistant if compaction or a new input changes the turn.
-    deferred_owner: Message | None = None
+    # Only committed continuations can own the withheld suffix. A new
+    # candidate can start in the middle of an older one after another cut.
+    deferred_owners: list[tuple[Message, str]] = []
+
+    def continuation_edits(suffix: str) -> list[tuple[int, Message]]:
+        edits = []
+        end = len(messages)
+        for owner, original in reversed(deferred_owners):
+            if not suffix:
+                break
+            while end and messages[end - 1] is not owner:
+                end -= 1
+            if not end or owner.content != original:
+                return []
+            end -= 1
+            size = min(len(suffix), len(original))
+            if not size or not original.endswith(suffix[-size:]):
+                return []
+            edits.append((end, owner.model_copy(update={"content": original[:-size]})))
+            suffix = suffix[:-size]
+        return [] if suffix else edits
+
     receipt_response: Message | None = None
     model_receipts: dict[str, dict[str, int]] = {}
 
@@ -1017,12 +1036,10 @@ async def _run_agent_loop_impl(
                         previous.usage._request_route_unverified = True
                         break
             if filtered and filtered.replaced_suffix and message is assistant_msg:
-                for index, prior in enumerate(messages):
-                    if prior is deferred_owner:
-                        prefix = prior.content.removesuffix(filtered.replaced_suffix)
-                        updated = prior.model_copy(update={"content": prefix})
-                        publish_history_edits([(index, updated)], "response_continuation")
-                        break
+                edits = continuation_edits(filtered.replaced_suffix)
+                if not edits:
+                    raise ValueError("Continuation source changed during response commit")
+                publish_history_edits(edits, "response_continuation")
             messages.append(message)
             if session_log is not None and session_turn is not None:
                 if receipts:
@@ -1985,8 +2002,10 @@ async def _run_agent_loop_impl(
                 # can be carried. Raw provider text always drives stream guards.
                 filtered = None
                 if response_text_filter:
-                    if response_text_filter.deferred and not any(m is deferred_owner for m in messages):
+                    if response_text_filter.deferred and not continuation_edits(response_text_filter.deferred):
                         yield ContentEvent(content=response_text_filter.release(), _streaming=True)
+                    if not response_text_filter.deferred:
+                        deferred_owners.clear()
                     response_text_filter.begin()
                 pending_prefix = ""
                 thinking_content = ""
@@ -2223,7 +2242,7 @@ async def _run_agent_loop_impl(
                 from ..retry import StreamInterrupted
 
                 if response_text_filter and isinstance(exc, StreamInterrupted):
-                    tail = response_text_filter.take_tail()
+                    tail = response_text_filter.release()
                     if tail:
                         yield ContentEvent(content=tail, _streaming=True)
                 provider_request_id = None
@@ -2815,7 +2834,7 @@ async def _run_agent_loop_impl(
             if visible_text and truncation_continuations < max_truncation_continuations:
                 await commit_model_response(assistant_msg)
                 if response_text_filter and response_text_filter.deferred:
-                    deferred_owner = assistant_msg
+                    deferred_owners.append((assistant_msg, assistant_msg.content))
                 truncation_continuations += 1
                 tail = response.content.rstrip()[-40:]
                 cont_text = truncation_continuation_text(tail)
@@ -3511,7 +3530,7 @@ class AgentLoopKernel:
                     _cleanup_incomplete_messages(self._run_arguments["messages"])
                     interrupted = True
                     event = DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
-                if text_filter and text_filter.deferred and (
+                if text_filter and (
                     isinstance(event, (DoneEvent, ErrorEvent))
                     or (isinstance(event, InjectedMessageEvent) and event.kind not in {
                         InjectionKind.TEXT_CONTINUATION.value, InjectionKind.BUDGET.value,
@@ -3519,7 +3538,9 @@ class AgentLoopKernel:
                     })
                 ):
                     # Finish the original message before changing its identity.
-                    yield ContentEvent(content=text_filter.release(), _streaming=True)
+                    pending = text_filter.release()
+                    if pending:
+                        yield ContentEvent(content=pending, _streaming=True)
                 if isinstance(event, DoneEvent):
                     if control is not None and event.stop_reason == StopReason.CANCELLED:
                         await control.finish_cancelled_turn()

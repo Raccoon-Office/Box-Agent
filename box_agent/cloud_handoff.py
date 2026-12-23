@@ -40,9 +40,11 @@ class CloudHandoffStreamNormalizer:
         self._tail = self._carry = self.deferred
 
     def release(self) -> str:
-        text, self.deferred = self.deferred, ""
-        self._tail = ""
-        return text
+        # During a stream the tail already includes any unflushed carry.
+        # Between streams only the committed cutoff remains.
+        pending = self._tail or self.deferred
+        self._tail = self.deferred = ""
+        return pending
 
     def push(self, chunk: str) -> str:
         text = self._tail + chunk
@@ -51,23 +53,18 @@ class CloudHandoffStreamNormalizer:
         self.deferred = self.deferred[len(ready):]
         return ready
 
-    def take_tail(self) -> str:
-        """Consume buffered text without repairing an interrupted response."""
-        tail, self._tail = self._tail, ""
-        self.deferred = ""
-        return tail
-
     def finish(self, text: str, *, truncated: bool, interrupted: bool) -> FilteredResponse:
         """Keep raw cutoffs durable. Only a confirmed repair revises an earlier suffix."""
         original = self._carry + text
-        tail = self.take_tail()
+        tail = self.release()
         sent = original[:len(original) - len(tail)]
         if interrupted:
             return FilteredResponse(tail, text)
         if truncated:
             ready, self.deferred = self._split(tail)
-            # A chunk consisting entirely of the candidate is still real progress.
-            if not (sent + ready).strip():
+            # A continuation can extend the pending suffix without yet
+            # revealing any new text. Keep the original answer's identity.
+            if not self._carry and not (sent + ready).strip():
                 ready += self.release()
         else:
             ready = self._correct(tail)

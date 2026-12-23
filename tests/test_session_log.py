@@ -1485,3 +1485,24 @@ def test_repeated_request_headers_reuse_memory_and_remain_independent_audit_reco
         assert reopened.path.read_bytes() == original
     finally:
         reopened.close()
+
+
+def test_continuation_replay_preserves_original_cursor_and_ignores_context_edits(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="continuation-edit", cwd=tmp_path)
+    try:
+        original = Message(role="assistant", content="answer with cutoff")
+        other = Message(role="assistant", content="another answer")
+        first, second = log.append_unlogged_messages([original, other], turn=1, step=1)
+        corrected = original.model_copy(update={"content": "answer"})
+        log.replace_surface_message(0, corrected, turn=1, step=2, edit={"reason": "response_continuation"})
+        preview = other.model_copy(update={"content": "preview"})
+        log.replace_surface_message(1, preview, turn=2, step=3, edit={"reason": "compaction"})
+        assert log.replay().messages == [corrected, preview]
+        for _ in range(2):
+            history = log.history_messages()
+            assert [(seq, msg) for seq, msg, _ in history] == [(first["seq"], corrected), (second["seq"], other)]
+            assert history[0][2]["step"] == 1
+            assert history[0][2]["message"]["content"] == "answer"
+            assert first["data"]["message"]["content"] == "answer with cutoff"
+    finally:
+        log.close()
