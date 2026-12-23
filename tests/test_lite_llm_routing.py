@@ -28,11 +28,15 @@ class _DummyLLM:
     def __init__(self, label: str):
         self.label = label
         self.provider = "openai"
+        self.api_base = "https://inference.example/v1"
         self.model = f"model-{label}"
         self.last_messages = None
         self.last_kwargs = None
         self.max_output_tokens = 80000
         self.context_window = 180000
+
+    async def aclose(self):
+        pass
 
     async def generate(self, messages, tools=None, **kwargs):
         self.last_messages = messages
@@ -52,6 +56,7 @@ class _DummyLLM:
 
     def for_model(self, model: str, *, max_output_tokens: int | None = None):
         client = _DummyLLM(f"bound-{model}")
+        client.api_base = self.api_base
         client.model = model
         client.context_window = self.context_window
         if max_output_tokens is not None:
