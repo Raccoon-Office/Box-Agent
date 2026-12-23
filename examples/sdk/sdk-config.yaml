@@ -9,7 +9,7 @@ api_key: "YOUR_API_KEY_HERE"
 api_base: "https://api.anthropic.com"
 provider: "anthropic"
 model: "claude-sonnet-4-20250514"
-context_window: 180000
+context_window: 256000
 max_output_tokens: 63999
 timeout: 1200.0
 

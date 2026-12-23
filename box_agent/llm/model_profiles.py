@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from box_agent.config import DEFAULT_CONTEXT_WINDOW
 from box_agent.schema import LLMProvider
 
 from .llm_wrapper import LLMClient
@@ -139,7 +140,7 @@ def _validate_model_profile(revision: str, profile: Mapping[str, Any]) -> dict[s
         "authFile": str(profile.get("authFile") or ""),
         "defaultModel": default_model,
         "contextWindow": _positive_int(
-            profile.get("contextWindow"), field="contextWindow", default=180_000
+            profile.get("contextWindow"), field="contextWindow", default=DEFAULT_CONTEXT_WINDOW
         ),
         "maxTokens": _positive_int(
             profile.get("maxTokens"), field="maxTokens", default=63_999

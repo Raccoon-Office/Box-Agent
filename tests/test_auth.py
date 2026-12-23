@@ -69,6 +69,19 @@ def test_context_compaction_limit_reserves_at_most_twenty_thousand_output_tokens
     assert config.context_token_limit == expected
 
 
+def test_default_context_window_and_yaml_override(tmp_path: Path) -> None:
+    assert LLMConfig().context_window == 256_000
+    path = tmp_path / "config.yaml"
+    base = 'api_base: "https://xiaohuanxiong.com/api/web/llm/v2"\n'
+    path.write_text(base, encoding="utf-8")
+    llm = Config.from_yaml(path).llm
+    assert llm.context_window == 256_000
+    assert llm.context_token_limit == 188_800
+
+    path.write_text(base + "context_window: 180000\n", encoding="utf-8")
+    assert Config.from_yaml(path).llm.context_window == 180_000
+
+
 def test_context_compaction_limit_uses_selected_model_capabilities() -> None:
     assert derive_context_token_limit(128_000, 16_000) == 89_600
     assert derive_context_token_limit(32_000, 64_000) == 9_600

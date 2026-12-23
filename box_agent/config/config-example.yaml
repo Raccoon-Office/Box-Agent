@@ -79,10 +79,10 @@ provider: "anthropic"
 # `max_output_tokens` is the per-request output cap (`max_tokens` on the wire).
 # Default for user-configured endpoints stays below the common 65,536
 # output-token ceiling. Hosted xiaohuanxiong.com endpoints default to 80,000
-# when this field is omitted. The summarization trigger is derived: 90% of
-# (context_window - max_output_tokens). ACP built-in model bindings may override
-# both values per model; these fields remain the fallback for custom endpoints.
-context_window: 180000
+# when this field is omitted. The summarization threshold is 80% of the window
+# remaining after reserving up to 20,000 output tokens. ACP model bindings can
+# override these values. Set the window to match your model if it is smaller.
+context_window: 256000
 max_output_tokens: 63999
 
 # Per-request wall-clock cap (seconds) handed to the provider SDK. For streaming

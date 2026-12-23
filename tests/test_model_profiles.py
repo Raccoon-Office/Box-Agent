@@ -101,6 +101,18 @@ def test_profile_clients_keep_provider_and_endpoint_isolated(tmp_path, monkeypat
     assert fallback.api_base == "https://fallback.example/v1"
 
 
+def test_profile_without_context_window_uses_default(tmp_path):
+    registry = tmp_path / "model-profiles.json"
+    _write_registry(registry)
+    data = json.loads(registry.read_text())
+    del data["profiles"]["rev-hosted"]["contextWindow"]
+    registry.write_text(json.dumps(data))
+
+    profile = load_model_profile_revision("rev-hosted", registry_path=registry)
+    assert profile["contextWindow"] == 256_000
+    assert profile["maxTokens"] == 16_000
+
+
 def test_profile_revision_must_exist(tmp_path, monkeypatch):
     registry = tmp_path / "model-profiles.json"
     _write_registry(registry)

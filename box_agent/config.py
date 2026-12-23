@@ -27,6 +27,7 @@ DEFAULT_MODEL = "claude-sonnet-4-20250514"
 HOSTED_GATEWAY_API_KEY_PLACEHOLDER = "box-agent-auth-json"
 XIAOHUANXIONG_MAX_OUTPUT_TOKENS = 80000
 USER_CONFIGURED_MAX_OUTPUT_TOKENS = 63999
+DEFAULT_CONTEXT_WINDOW = 256_000
 CONTEXT_INPUT_SAFETY_RATIO = 0.8
 OUTPUT_RESERVE_CAP_TOKENS = 20_000
 
@@ -84,7 +85,7 @@ class LLMConfig(BaseModel):
     # ``true`` before images are sent to a model.
     image_input: StrictBool | None = None
     auth_file: str = ""
-    context_window: int = 180000
+    context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = USER_CONFIGURED_MAX_OUTPUT_TOKENS
     # None leaves endpoint-specific request limits to the provider client.
     max_request_body_bytes: int | None = Field(default=None, gt=0, strict=True)
@@ -579,7 +580,7 @@ class Config(BaseModel):
             provider=data.get("provider", "anthropic"),
             image_input=data.get("image_input"),
             auth_file=data.get("auth_file") or str(config_path.parent / "auth.json"),
-            context_window=data.get("context_window", 180000),
+            context_window=data.get("context_window", DEFAULT_CONTEXT_WINDOW),
             max_output_tokens=data.get("max_output_tokens", default_max_output_tokens),
             max_request_body_bytes=data.get("max_request_body_bytes"),
             timeout=float(data.get("timeout", 1200.0) or 1200.0),
