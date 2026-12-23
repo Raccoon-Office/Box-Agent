@@ -491,7 +491,7 @@ async def test_cancel_running_bash_reaps_child_and_preserves_both_acp_sessions(r
 
 
 @pytest.mark.asyncio
-async def test_stop_parallel_subagents_allows_both_sessions_before_child_cleanup_finishes():
+async def test_stop_parallel_subagents_requires_child_cleanup_only_for_same_session():
     from acp import spawn_agent_process, text_block
 
     repository = Path(__file__).resolve().parents[1]
@@ -533,15 +533,12 @@ async def test_stop_parallel_subagents_allows_both_sessions_before_child_cleanup
                 response = await asyncio.wait_for(turn, 5)
                 assert response.stop_reason == "cancelled"
                 assert response.field_meta["cleanup_pending"] is True
+                following = asyncio.create_task(prompt(a, "normal"))
                 assert (await asyncio.wait_for(prompt(b, "normal"), 6)).stop_reason == "end_turn"
-                assert not (root / "tool-exited").exists()
-                assert (await asyncio.wait_for(prompt(a, "normal"), 6)).stop_reason == "end_turn"
+                assert not following.done()
                 assert not (root / "tool-exited").exists()
                 (root / "release-tool").touch()
-                async def child_exited():
-                    while not (root / "tool-exited").exists():
-                        await asyncio.sleep(0.02)
-                await asyncio.wait_for(child_exited(), 5)
+                assert (await asyncio.wait_for(following, 5)).stop_reason == "end_turn"
                 assert (root / "tool-exited").exists()
                 assert (await asyncio.wait_for(prompt(a, "normal"), 5)).stop_reason == "end_turn"
                 assert process.returncode is None
@@ -553,7 +550,7 @@ async def test_stop_parallel_subagents_allows_both_sessions_before_child_cleanup
 
 
 @pytest.mark.asyncio
-async def test_next_prompt_and_same_directory_peer_do_not_wait_for_cancelled_provider_exit():
+async def test_only_same_session_waits_for_cancelled_provider_exit():
     from acp import spawn_agent_process, text_block
 
     repository = Path(__file__).resolve().parents[1]
@@ -602,13 +599,16 @@ async def test_next_prompt_and_same_directory_peer_do_not_wait_for_cancelled_pro
                 assert cancelled.stop_reason == "cancelled"
                 assert cancelled.field_meta["cleanup_pending"] is True
                 assert (root / "prompt-result-held").exists()
-                assert (await asyncio.wait_for(prompt(a, "normal", "a-new"), 6)).stop_reason == "end_turn"
+                following = asyncio.create_task(prompt(a, "normal", "a-new"))
+                assert (await asyncio.wait_for(prompt(b, "normal", "b-next"), 5)).stop_reason == "end_turn"
+                assert not following.done()
                 assert not (root / "provider-exited").exists()
                 (root / "release-provider").touch()
-                assert (await asyncio.wait_for(running, 5)).stop_reason == "cancelled"
+                assert (await asyncio.wait_for(following, 5)).stop_reason == "end_turn"
+                assert (root / "provider-exited").exists()
                 assert (await asyncio.wait_for(prompt(a, "normal", "a-third"), 6)).stop_reason == "end_turn"
                 assert process.returncode is None
-                print({"old_provider_still_alive_during_next_prompt": True,
+                print({"cancelled_provider_exited_before_next_turn": True,
                        "same_directory_peer_completed": True, "close_or_resume_sent": False,
                        "agent_cancel_reply_seconds": round(elapsed, 3),
                        "shared_agent_pid": process.pid})

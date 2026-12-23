@@ -1306,7 +1306,7 @@ class _RetiredCleanup:
     requested_attempt: asyncio.Task[None] | None = None
     retired: bool = False
     complete: bool = False
-    failed: bool = False
+    settled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 _prompt_owner: ContextVar[tuple[str, SessionState, str] | None] = ContextVar(
@@ -2291,6 +2291,20 @@ class BoxACPAgent:
             except asyncio.TimeoutError as exc:
                 raise _session_busy_error(handle, rebinding=True) from exc
 
+    async def _wait_for_cancelled_cleanup(self, handle: str, upstream_id: str | None = None) -> None:
+        """A sealed log releases the writer, but old tools may still be running."""
+        for (owner, _), record in tuple(self._retired_cleanups.items()):
+            if record.complete or (owner != handle and (
+                not upstream_id or record.state is None or record.state.upstream_session_id != upstream_id
+            )):
+                continue
+            try:
+                await asyncio.wait_for(record.settled.wait(), timeout=5)
+            except asyncio.TimeoutError as exc:
+                raise _session_busy_error(handle) from exc
+            if not record.complete:
+                raise _session_busy_error(handle)
+
     async def _bound_session(self, handle: str, *, device_event: bool = False) -> SessionState | None:
         await self._wait_for_retirement(handle)
         state = self._sessions.get(handle)
@@ -2302,6 +2316,7 @@ class BoxACPAgent:
             # the saved history into a new runtime instead of reusing those tools.
             self._start_cancelled_retirement(handle, state)
             await self._wait_for_retirement(handle)
+        await self._wait_for_cancelled_cleanup(handle)
         binding = self._dormant.get(handle)
         if binding is not None:
             if not device_event and (binding.params.field_meta or {}).get("idle_session_resume") is True:
@@ -2336,9 +2351,7 @@ class BoxACPAgent:
                     if not done.cancelled():
                         done.exception()
                 attempt.add_done_callback(finished)
-                # Only this background retry loop waits. Dispatch never joins
-                # it; shutdown cancels the loop without cancelling the owned
-                # attempt. A slow failure still gets the remaining retries.
+                # Shutdown can stop the retry loop without cancelling the owned attempt.
                 await asyncio.wait((attempt,))
                 if key not in self._failed_cancelled_cleanup:
                     break
@@ -2360,7 +2373,7 @@ class BoxACPAgent:
             if record.complete and not complete:
                 return
             record.complete = complete
-            record.failed = not complete
+            record.settled.set()
         log.info("session/cancel_cleanup_status", session_id=handle, turn_id=turn_id,
                  status="complete" if complete else "failed")
         if self._closing:
@@ -2411,6 +2424,7 @@ class BoxACPAgent:
 
         async def finish_resource_attempt() -> None:
             async with cleanup_lock:
+                record.settled.clear()
                 for owner, cleanup in cleanups.items():
                     if owner not in pending:
                         task = pending[owner] = asyncio.create_task(cleanup())
@@ -2617,6 +2631,7 @@ class BoxACPAgent:
                 raise _session_busy_error(session_id)
             self._start_retirement(session_id, state)
         await self._wait_for_retirement(session_id)
+        await self._wait_for_cancelled_cleanup(session_id)
         self._dormant.pop(session_id, None)
         return CloseSessionResponse()
 
@@ -2654,6 +2669,7 @@ class BoxACPAgent:
                 if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
                         or state._history_edit_in_progress or state.extension_calls):
                     raise _session_busy_error(handle)
+            await self._wait_for_cancelled_cleanup(session_id, upstream_session_id)
             return await self._new_session(params, upstream_session_id, session_id, load_existing=stored_id is not None)
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
@@ -4132,7 +4148,7 @@ class BoxACPAgent:
                 and next_turn != (current._last_prompt_turn_id or current.current_turn_id)
                 and (current._prompt_in_progress or current.run_handle.is_active)):
             # The host may have completed the old RPC after its cancel grace.
-            # Replace that cancelled execution without joining its pending cleanup.
+            # Begin retirement now. Binding still waits for confirmed cleanup.
             self._start_cancelled_retirement(session_id, current)
         if (current is not None and not current._retired_after_cancel
                 and session_id not in self._retirements
