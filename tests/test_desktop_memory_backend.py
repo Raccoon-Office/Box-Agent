@@ -1148,7 +1148,7 @@ def test_desktop_child_delegation_keeps_parent_core_qualification_private(host, 
 
 async def test_emoji_full_read_cannot_use_character_division_as_token_capacity(host):
     manager = backend(host)
-    host.files["memory.md"] = '<mem time="2026-10-28 08:00:00" priority="1">' + "🙂" * 5000 + "</mem>"
+    host.files["memory.md"] = '<mem time="2026-10-28 08:00:00" priority="1">' + "🙂" * 10_000 + "</mem>"
     try:
         await start_turn(manager, limit=15000)
         with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
@@ -1232,14 +1232,15 @@ async def test_core_read_over_budget_returns_empty_without_exposing_content(host
         await manager.aclose()
 
 
-@pytest.mark.parametrize(("operation", "compact"), [
-    ("edit", False),
-    ("write", False),
-    ("edit", True),
-    ("write", True),
-    ("create", True),
+@pytest.mark.parametrize(("operation", "long_history", "over_budget"), [
+    ("edit", False, False),
+    ("write", False, False),
+    ("edit", True, False),
+    ("write", True, False),
+    ("create", True, False),
+    ("write", True, True),
 ])
-async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, operation, compact):
+async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, operation, long_history, over_budget):
     from box_agent.events import ErrorEvent, SummarizationEvent, ToolCallResult
     from box_agent.runtime import run_agent_loop
 
@@ -1249,7 +1250,8 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
         host.files.pop("memory.md")
     else:
         priority = 0 if operation == "edit" else 1
-        original_content = f'<mem time="2026-11-17 08:00:00" priority="{priority}">' + "记忆" * 15_000 + "</mem>"
+        body = "记忆" * (75_000 if over_budget else 15_000)
+        original_content = f'<mem time="2026-11-17 08:00:00" priority="{priority}">{body}</mem>'
         host.files["memory.md"] = original_content
 
     class Provider:
@@ -1268,7 +1270,7 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
                 return
             self.normal_calls += 1
             assert self.summary_calls == 0
-            if compact and self.normal_calls > 1:
+            if over_budget and self.normal_calls > 1:
                 failed = next(message for message in messages if message.role == "tool" and message.name == "memory_read")
                 assert failed.content == "{}" and not host.active
                 yield StreamEvent(type="text", delta="done")
@@ -1278,6 +1280,7 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
                 name, arguments = "memory_read", {"path": "memory.md"}
             elif self.normal_calls == 2:
                 reply = next(message for message in reversed(messages) if message.role == "tool" and message.name == "memory_read")
+                assert not host.active
                 self.read_reply = reply.content
                 data, _ = json.JSONDecoder().raw_decode(self.read_reply)
                 assert data["exists"] is exists
@@ -1297,7 +1300,7 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
         await start_turn(manager, limit=810000)
         provider = Provider()
         history = [Message(role="system", content="BASE")]
-        if compact:
+        if long_history:
             history.extend([Message(role="user", content="old request"),
                             Message(role="assistant", content="x" * 1_200_000)])
         history.append(Message(role="user", content="remember NEW"))
@@ -1308,7 +1311,7 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
         assert not [event.message for event in events if isinstance(event, ErrorEvent)]
         failures = [event for event in events if isinstance(event, ToolCallResult) and not event.success]
         assert not failures
-        if compact:
+        if over_budget:
             assert not any(op == "core/mutate" for op, _ in host.calls)
             assert provider.normal_calls == 2
             return
@@ -2183,7 +2186,7 @@ async def test_provider_receives_request_while_optional_memory_is_gated(tmp_path
             assert await run("four") == first
             # A later conservative preload estimate cannot remove an admitted prefix.
             guard = active.model_input_guard
-            monkeypatch.setattr(guard, "_input_tokens", lambda *_: 10**7)
+            monkeypatch.setattr(guard, "_preload_input_tokens", lambda *_: 10**7)
             await publish("tight")
             assert await run("tight") == first
             await publish("roomy")
