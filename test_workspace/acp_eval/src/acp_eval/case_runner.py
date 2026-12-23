@@ -677,12 +677,7 @@ async def _run_process(
                     )
                 )
             process_recorder.write("process.stop_requested", initiator="capture")
-            state.process_exit_code = await stop_process(
-                process,
-                process_recorder,
-                natural_exit_seconds=0.5,
-                term_seconds=1.0,
-            )
+            state.process_exit_code = await stop_process(process, process_recorder, term_seconds=1.0)
     except Exception as error:
         state.acp_status = "error"
         state.error = f"{type(error).__name__}: {error}"
