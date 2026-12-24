@@ -40,9 +40,9 @@ import re
 import signal
 import sys
 import weakref
-from contextlib import AsyncExitStack, aclosing, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from hashlib import sha256
@@ -1207,7 +1207,7 @@ class _DormantSession:
     # None keeps device wakes disabled when reopening a replay-only session.
     device_wake_orgs: dict[str, str] | None = None
     hosted_level_target: tuple[LLMProvider, str, str] | None = None
-    # Only forced runtime replacement can retire a session mid-switch.
+    # A cancelled turn or failed host restore can interrupt a pending switch.
     pending_after_cancel: _PendingModel | None = None
 
 
@@ -2409,9 +2409,12 @@ class BoxACPAgent:
 
     def _start_session_binding(
         self, params: NewSessionRequest, session_id: str, *, stored_id: str | None = None,
+        replay_backup: dict[str, _DormantSession] | None = None,
     ) -> asyncio.Task[NewSessionResponse]:
         task = asyncio.create_task(
-            self._new_session_with_binding(params, session_id=session_id, stored_id=stored_id),
+            self._new_session_with_binding(
+                params, session_id=session_id, stored_id=stored_id, replay_backup=replay_backup,
+            ),
             name="acp-session-binding",
         )
         self._session_creation_tasks.add(task)
@@ -2834,6 +2837,7 @@ class BoxACPAgent:
     async def _new_session_with_binding(
         self, params: NewSessionRequest, *, session_id: str, stored_id: str | None = None,
         prepared_default: _PromptModel | None = None, wake_prompt: _WakePrompt | None = None,
+        replay_backup: dict[str, _DormantSession] | None = None,
     ) -> NewSessionResponse:
         upstream_session_id = stored_id or session_id
         meta = getattr(params, "field_meta", None) or {}
@@ -2884,8 +2888,14 @@ class BoxACPAgent:
                     raise _session_busy_error(handle)
             return await self._new_session(
                 params, upstream_session_id, session_id, load_existing=stored_id is not None,
-                prepared_default=prepared_default, wake_prompt=wake_prompt,
+                prepared_default=prepared_default, wake_prompt=wake_prompt, replay_backup=replay_backup,
             )
+        except BaseException:
+            # Binding may be cancelled after releasing the old writer but before
+            # replay starts. Restore its route before releasing the reservation.
+            if replay_backup and not any(handle in self._sessions for handle in binding.handles):
+                self._dormant.update(replay_backup)
+            raise
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
             binding.done.set()
@@ -2894,6 +2904,7 @@ class BoxACPAgent:
     async def _new_session(
         self, params: NewSessionRequest, upstream_session_id: str, session_id: str, *, load_existing=False,
         prepared_default: _PromptModel | None = None, wake_prompt: _WakePrompt | None = None,
+        replay_backup: dict[str, _DormantSession] | None = None,
     ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
         device_enabled = _device_enabled(meta)
@@ -3141,8 +3152,8 @@ class BoxACPAgent:
             reasoning_effort, raccoon_thinking_level, hosted_level_target, deep_think = _prompt_preferences(
                 pending or sleeping, wake_meta, bound_target, utility,
             )
-        # A cold host restore binds its target directly. Only a cancelled
-        # in-flight switch can carry a preflight across runtime replacement.
+        # Ordinary cold restores bind directly. An interrupted pending switch
+        # still needs preflight against the previously committed route.
         accepted_limit = 0
         if not internal_wake:
             if previous is not None and previous.session_llm is not None:
@@ -3539,6 +3550,12 @@ class BoxACPAgent:
                 existing_log = existing_state.agent.session_log
                 if existing_log is not None:
                     existing_log.assert_workspace(workspace)
+                if replay_backup is not None:
+                    # Keep the old route for a host retry without enabling automatic wake.
+                    replay_backup[existing_handle] = replace(
+                        existing_state.dormant_snapshot(retain_params=False),
+                        pending_after_cancel=existing_state.pending_model,
+                    )
                 await self._release_session(existing_handle, existing_state, close_browser=True)
 
             def open_log():
@@ -3916,19 +3933,19 @@ class BoxACPAgent:
             # A deferred restore still uses the old model. A direct wake already switched.
             state.remember_model_binding(changed=wake_target)
         state.last_used = perf_counter()
-        # Only a successful bind supersedes the previous wake snapshot. A
-        # prompt on the former handle must never revive its old configuration.
-        dormant = self._dormant.pop(session_id, None)
-        if alias is not None:
-            alternate = self._dormant.pop(alias, None)
-            dormant = dormant or alternate
+        # Neither handle may wake the old configuration during replay.
+        for handle in (session_id, alias):
+            if handle is not None and handle in self._dormant:
+                snapshot = self._dormant.pop(handle)
+                if replay_backup is not None:
+                    replay_backup[handle] = snapshot
         if internal_wake and not wake_target:
             state.pending_model = sleeping.pending_after_cancel
         # Load and resume both rebind an existing log. Neither may wake before
         # resume selects its org; load stays replay-only until an execution request.
         state.device_auto_wake_enabled = not load_existing
-        if dormant is not None and dormant.device_wake_orgs is not None and state.device_delegations is not None:
-            for turn, org in dormant.device_wake_orgs.items():
+        if sleeping is not None and sleeping.device_wake_orgs is not None and state.device_delegations is not None:
+            for turn, org in sleeping.device_wake_orgs.items():
                 state.device_delegations.bind_turn_org(turn, org)
         self._sessions[session_id] = state
         if not load_existing:
@@ -3973,18 +3990,20 @@ class BoxACPAgent:
             return False
         return True
 
+    @asynccontextmanager
     async def _restore_session(
         self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
-    ) -> NewSessionResponse:
-        """Bind an existing log using the same validation for load and resume."""
+    ) -> AsyncIterator[NewSessionResponse]:
+        """Keep the original route until load or resume finishes replaying."""
         self._require_accepting_requests()
         upstream = self._upstream_from_handle(session_id)
         meta = request_metadata(meta)
         params = NewSessionRequest(cwd=cwd, mcp_servers=mcp_servers or [],
                                    additional_directories=additional_directories,
                                    field_meta=meta)
+        backup: dict[str, _DormantSession] = {}
         try:
-            return await self._start_session_binding(params, session_id, stored_id=upstream)
+            response = await self._start_session_binding(params, session_id, stored_id=upstream, replay_backup=backup)
         except SessionLogInUseError as exc:
             data = {"code": "SESSION_BUSY", "resource": "writer_lock"}
             winerror = getattr(exc.__cause__, "winerror", None)
@@ -3996,6 +4015,13 @@ class BoxACPAgent:
                     "SESSION_WORKSPACE_MISMATCH" if isinstance(exc, SessionLogWorkspaceMismatch) else
                     "SESSION_LOG_CORRUPTED")
             raise RequestError(-32012, code, {"code": code}) from exc
+
+        try:
+            yield response
+        except BaseException:
+            # Replay failure closes the temporary writer before returning control.
+            self._dormant.update(backup)
+            raise
 
     async def _resume_running_session(
         self, cwd: str, session_id: str, meta: dict[str, Any],
@@ -4068,9 +4094,9 @@ class BoxACPAgent:
             running = await self._resume_running_session(cwd, session_id, meta)
             if running is not None:
                 return running
-        response = await self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta)
-        if replay_from is not None:
-            await self._replay_session_history(session_id, replay_from_turn_id=replay_from)
+        async with self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta) as response:
+            if replay_from is not None:
+                await self._replay_session_history(session_id, replay_from_turn_id=replay_from)
         state = self._sessions[session_id]
         self._start_session_title(session_id, state)
         if state.device_delegations is not None:
@@ -4102,10 +4128,10 @@ class BoxACPAgent:
 
         async def restore_and_replay() -> LoadSessionResponse:
             started = perf_counter()
-            response = await self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta)
-            log.info("session/replay", session_id=session_id, request_id=request_id,
-                     phase="bound", duration_ms=round((perf_counter() - started) * 1000))
-            await self._replay_session_history(session_id, request_id=request_id, stop=stop)
+            async with self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta) as response:
+                log.info("session/replay", session_id=session_id, request_id=request_id,
+                         phase="bound", duration_ms=round((perf_counter() - started) * 1000))
+                await self._replay_session_history(session_id, request_id=request_id, stop=stop)
             state = self._sessions[session_id]
             if state.session_title and state.session_title.title is not None:
                 self._start_session_title(session_id, state)

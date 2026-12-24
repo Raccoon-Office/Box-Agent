@@ -1452,9 +1452,15 @@ async def profile_agent(tmp_path, monkeypatch):
         yield rpc, host, requests, publish
 
 
-@pytest.mark.parametrize("method", ["session/prompt", "session/resume", "session/load"])
-@pytest.mark.parametrize("idle", [False, True])
-async def test_model_change_keeps_profile_route_until_revision_changes(tmp_path, monkeypatch, method, idle):
+@pytest.mark.parametrize("method,idle,failed_replay", [
+    *[(method, idle, None) for method in ("session/prompt", "session/resume", "session/load")
+      for idle in (False, True)],
+    ("session/resume", False, "expired"),
+    ("session/resume", True, "expired"),
+    ("session/load", True, "cancel"),
+    ("session/load", False, "cancel_binding"),
+])
+async def test_model_change_keeps_profile_route_until_revision_changes(tmp_path, monkeypatch, method, idle, failed_replay):
     async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
         active = _profile_binding("large", "original", profile_id="shared", maxTokens=4000)
         publish(("shared", "original", "https://active.invalid/v1", "openai"))
@@ -1463,6 +1469,48 @@ async def test_model_change_keeps_profile_route_until_revision_changes(tmp_path,
         if idle:
             await host._start_retirement(sid, host._sessions[sid], idle=True)
         requests.clear()
+        if failed_replay:
+            handle = _legacy_handle(sid) if idle or failed_replay == "cancel_binding" else sid
+            original = host._dormant.get(sid)
+            if failed_replay == "expired":
+                with pytest.raises(RequestError) as expired:
+                    await _restore(rpc, tmp_path, handle, llmBinding=active, replayFromTurnId="expired")
+                assert expired.value.data["code"] == "REPLAY_CURSOR_NOT_FOUND"
+            else:
+                import box_agent.acp as acp
+
+                entered = asyncio.Event()
+                run_io = acp.run_session_io
+
+                async def pause_send(*args, **kwargs):
+                    entered.set()
+                    await asyncio.Event().wait()
+
+                async def pause_restore(fn, *args, **kwargs):
+                    if fn is acp._restored_turn_state:
+                        entered.set()
+                        await asyncio.Event().wait()
+                    return await run_io(fn, *args, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    if failed_replay == "cancel_binding":
+                        patch.setattr(acp, "run_session_io", pause_restore)
+                    else:
+                        patch.setattr(host, "_send", pause_send)
+                    task = asyncio.create_task(host.load_session(str(tmp_path), handle, llmBinding=active,
+                                                                 replayRequestId=42))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 5)
+                        await host.ext_method("cancel_session_replay", {"sessionId": handle, "requestId": 42})
+                        with pytest.raises(RequestError) as cancelled:
+                            await task
+                        assert cancelled.value.data["code"] == "SESSION_REPLAY_CANCELLED"
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+            assert handle not in host._sessions and not requests
+            if idle:
+                assert host._dormant.get(sid) is original
         publish(("shared", "replacement", "https://other.invalid/v1", "openai"))
 
         async def switch(binding):
@@ -1471,7 +1519,7 @@ async def test_model_change_keeps_profile_route_until_revision_changes(tmp_path,
             return await _restore(rpc, tmp_path, sid, method, llmBinding=binding)
 
         target = {**active, "model": "small"}
-        sessions = host._dormant if idle else host._sessions
+        sessions = host._dormant if idle or failed_replay else host._sessions
         saved = sessions[sid]
         for revision in ("original", "missing"):
             with pytest.raises(RequestError) as rejected:
@@ -1533,6 +1581,7 @@ async def test_reselect_active_binding_after_pending_revision_change(tmp_path, m
     ("session/load", "session/resume", "endpoint"),
     ("session/resume", "session/load", "endpoint"),
     ("session/resume", "omitted", "same_route"),
+    ("session/resume", "failed_replay", "same_route"),
 ])
 async def test_pending_profile_rechecks_target_before_sending_history(tmp_path, monkeypatch, source, attempt, change):
     original = "https://target.invalid/v1"
@@ -1554,9 +1603,22 @@ async def test_pending_profile_rechecks_target_before_sending_history(tmp_path, 
         pending = state.pending_model
         assert pending is not None and pending.llm_binding == small and not requests
 
+        if attempt == "failed_replay":
+            with pytest.raises(RequestError) as expired:
+                await _restore(rpc, tmp_path, sid, replayFromTurnId="expired")
+            assert expired.value.data["code"] == "REPLAY_CURSOR_NOT_FOUND"
+            publish(("target", "rotated", other, "openai"))
+            with pytest.raises(RequestError) as rejected:
+                await _restore(rpc, tmp_path, sid)
+            assert rejected.value.code == -32602 and not requests
+
         retry = {}
         if change == "same_route":
             publish(("target", "rotated", original + "/", "openai"))
+            if attempt == "failed_replay":
+                await _restore(rpc, tmp_path, sid, reasoningEffort="high")
+                state = host._sessions[sid]
+                assert state.pending_model.llm_binding == small
         else:
             if change == "provider":
                 publish(("target", "rotated", original, "anthropic"))
