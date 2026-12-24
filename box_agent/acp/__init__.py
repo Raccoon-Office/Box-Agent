@@ -5661,6 +5661,11 @@ class BoxACPAgent:
             try:
                 validate_cloud_handoff(message_display.final_content)
             except ValueError as exc:
+                cause = exc.__cause__
+                logger.warning(
+                    "Invalid cloud handoff: %s (json_offset=%s, chars=%d)",
+                    exc, getattr(cause, "pos", None), len(message_display.final_content),
+                )
                 state.last_error = str(exc)
                 state.last_error_code = "invalid_cloud_handoff"
                 stop_reason = StopReason.ERROR.value
