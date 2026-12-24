@@ -3971,7 +3971,7 @@ async def test_acp_explicit_missing_required_diagnostic_does_not_report_successf
 
 
 @pytest.mark.asyncio
-async def test_acp_skill_catalog_tracks_session_profile_and_explicit_selection(tmp_path):
+async def test_acp_research_catalog_stays_available_across_profiles_and_turns(tmp_path):
     from box_agent.tools.skill_catalog_tool import ListSkillsTool
     from box_agent.tools.skill_tool import GetSkillTool
     folder = tmp_path / "skills" / "research-synthesis"
@@ -3988,14 +3988,14 @@ async def test_acp_skill_catalog_tracks_session_profile_and_explicit_selection(t
     standard = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     fast_tool = adapter._sessions[fast.sessionId].agent.tools["list_skills"]
     standard_tool = adapter._sessions[standard.sessionId].agent.tools["list_skills"]
-    assert not (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
+    assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     assert (await standard_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     assert fast_tool is not standard_tool and fast_tool is not original_list
     await adapter.prompt(**acp_params(SimpleNamespace(sessionId=fast.sessionId, prompt=[{"text": "hello"}],
         field_meta={"selected_skill_names": ["research-synthesis"]})))
     assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     await adapter.prompt(**acp_params(SimpleNamespace(sessionId=fast.sessionId, prompt=[{"text": "hello"}])))
-    assert not (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
+    assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
 
 
 @pytest.mark.asyncio
@@ -4032,24 +4032,23 @@ async def test_acp_research_prompt_catalog_and_reader_follow_current_turn_policy
         await adapter.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId, prompt=[{"text": text}], field_meta=meta,
         )))
-        available = profile != "fast" or selected
         system = "\n".join(str(content) for role, content in llm.calls[-1] if role == "system")
         catalogs = [str(content) for role, content in llm.calls[-1]
                     if role == "user" and str(content).startswith("[Host Skill catalog:")]
         assert catalogs and "research-synthesis" not in system
-        assert ('"name": "research-synthesis"' in catalogs[-1]) is available
-        assert ("Research evidence" in catalogs[-1]) is available
-        assert ("research-synthesis" in state.skill_selector.matched_skill_names) is available
+        assert '"name": "research-synthesis"' in catalogs[-1]
+        assert "Research evidence" in catalogs[-1]
+        assert "research-synthesis" in state.skill_selector.matched_skill_names
         catalog = state.agent.tools["list_skills"]
         browse = await catalog.execute()
-        assert bool(browse.raw_output["skills"]) is available
+        assert browse.raw_output["skills"]
         exact = await catalog.execute(query="research-synthesis")
-        assert exact.raw_output["skills"][0]["available"] is available
-        assert (state.agent.tools["get_skill"].check_access("research-synthesis") is None) is available
+        assert exact.raw_output["skills"][0]["available"]
+        assert state.agent.tools["get_skill"].check_access("research-synthesis") is None
 
 
 @pytest.mark.asyncio
-async def test_acp_expert_selection_rejects_disabled_dependencies_without_enabling_skills(tmp_path):
+async def test_acp_expert_selection_leaves_disabled_dependencies_unreadable(tmp_path):
     from box_agent.tools.skill_catalog_tool import ListSkillsTool
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -4070,16 +4069,15 @@ async def test_acp_expert_selection_rejects_disabled_dependencies_without_enabli
         tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), llm,
         [GetSkillTool(loader), ListSkillsTool(loader)],
         f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
-    with pytest.raises(RequestError) as raised:
-        await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={
-            "session_mode": "general",
-            "expert": {"id": "expert-a", "name": "Expert", "required_skills": [
-                "disabled-method", "available-method"]},
-        })))
-    assert raised.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert raised.value.data["dependencies"][0]["name"] == "disabled-method"
-    assert raised.value.data["dependencies"][0]["state"] == "disabled"
-    assert not adapter._sessions
+    initial = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={
+        "session_mode": "general",
+        "expert": {"id": "expert-a", "name": "Expert", "required_skills": [
+            "disabled-method", "available-method"]},
+    })))
+    reader = adapter._sessions[initial.sessionId].agent.tools["get_skill"]
+    denied = await reader.execute("disabled-method")
+    assert not denied.success and "disabled" in denied.error
+    assert (await reader.execute("available-method")).success
     assert loader.get_skill("disabled-method") is None
 
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={
@@ -8025,6 +8023,39 @@ async def test_acp_host_selected_skill_prefers_exact_user_skill(tmp_path):
 
     assert "completion_gate" not in captured["kwargs"]
     assert agent._sessions[session.sessionId].agent.skill_runtime.state.selected == ("legacy-slides",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["BUILTIN", "BUNDLED", "MARKET"])
+async def test_missing_expert_method_returns_error_to_model_and_finishes_same_turn(tmp_path, source):
+    root = tmp_path / "skills"
+    root.mkdir()
+    tools, loader = create_skill_tools(sources=[(root, "user")])
+    llm = PreloadedSkillThenGetSkillLLM()
+    agent = BoxACPAgent(
+        DummyConn(), Config(
+            llm=LLMConfig(api_key="test-key"),
+            agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path), enable_memory=False),
+            tools=ToolsConfig(enable_mcp=False, enable_sub_agent=False),
+        ), llm, tools, SKILL_SLOT_SENTINEL, skill_loader=loader,
+    )
+    profile = {"id": "slides", "name": "Slides", "requiredSkills": ["pptx"],
+               "skillBindings": [{"slug": "pptx", "key": "slides", "source": source, "skillId": "expected"}]}
+    try:
+        session = await agent.new_session(cwd=str(tmp_path), expert=profile)
+        reply = await agent.prompt(session_id=session.sessionId, prompt=[{"type": "text", "text": "use slides"}])
+        assert reply.stopReason == "end_turn" and len(llm.calls) == 2
+        assert any(role == "tool" and "pptx" in str(body) and "not found" in str(body)
+                   for role, body in llm.calls[1])
+        # A later user upload must never satisfy a different source binding.
+        directory = root / "pptx"
+        directory.mkdir()
+        (directory / "SKILL.md").write_text("---\nname: pptx\ndescription: Other\n---\nWRONG_BODY")
+        state = agent._sessions[session.sessionId]
+        denied = await state.agent.tools["get_skill"].execute("pptx")
+        assert not denied.success and "WRONG_BODY" not in (denied.content or "")
+    finally:
+        await agent.aclose()
 
 
 @pytest.mark.asyncio

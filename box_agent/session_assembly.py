@@ -20,7 +20,6 @@ from .composition import (
 )
 from .env_context import EnvContext, build_env_context_prompt
 from .experts import ExpertSessionContext
-from .execution_profile import blocked_skills_for_profile
 from .tools.permissions import CapabilityPolicy
 from .skill_paths import managed_builtin_skills_dir
 from .tools.bash_tool import BashTool
@@ -248,7 +247,8 @@ async def prepare_tools(resources: SessionResources) -> None:
         await _bind_skill_runtime(resources)
         return
     expert = resources.state.get("expert_context")
-    if expert is not None and resources.skill_loader is not None:
+    if (expert is not None and resources.skill_loader is not None
+            and not resources.skill_loader.defer_external):
         resources.skill_loader = await resources.skill_loader.awith_expert_skill_sources(expert.skill_names())
     runtime_context = resources.state.get("skill_runtime_context") or build_skill_runtime_context(
         sandbox_mode=options.sandbox_mode,
@@ -318,9 +318,7 @@ async def prepare_tools(resources: SessionResources) -> None:
                 skill_access_filter=host.skill_access_filter,
                 **({"skill_filter": host.skill_catalog_filter}
                    if isinstance(tool, ListSkillsTool) else {}),
-                blocked_skill_names=blocked_skills_for_profile(
-                    resources.state.get("execution_profile"), getattr(tool, "blocked_skill_names", ()),
-                ),
+                blocked_skill_names=frozenset(tool.blocked_skill_names),
                 explicitly_allowed_skill_names=resources.state.setdefault("explicitly_allowed_skill_names", set()),
             )
             if isinstance(tool, (GetSkillTool, ListSkillsTool)) else tool
@@ -565,10 +563,7 @@ async def finish_session(session: Any, resources: SessionResources) -> None:
             session_skill_loader,
             include_disabled=False,
             skill_filter=resources.context.host.skill_catalog_filter,
-            blocked_skill_names=blocked_skills_for_profile(
-                resources.state.get("execution_profile"),
-                getattr(agent.tools.get("get_skill"), "blocked_skill_names", ()),
-            ),
+            blocked_skill_names=frozenset(getattr(agent.tools.get("get_skill"), "blocked_skill_names", ())),
             explicitly_allowed_skill_names=resources.state.setdefault("explicitly_allowed_skill_names", set()),
         )
         selector.bind(agent.messages[0].content)
