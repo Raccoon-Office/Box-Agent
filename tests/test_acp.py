@@ -3971,7 +3971,7 @@ async def test_acp_explicit_missing_required_diagnostic_does_not_report_successf
 
 
 @pytest.mark.asyncio
-async def test_acp_skill_catalog_tracks_session_profile_and_explicit_selection(tmp_path):
+async def test_acp_research_catalog_stays_available_across_profiles_and_turns(tmp_path):
     from box_agent.tools.skill_catalog_tool import ListSkillsTool
     from box_agent.tools.skill_tool import GetSkillTool
     folder = tmp_path / "skills" / "research-synthesis"
@@ -3988,14 +3988,14 @@ async def test_acp_skill_catalog_tracks_session_profile_and_explicit_selection(t
     standard = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     fast_tool = adapter._sessions[fast.sessionId].agent.tools["list_skills"]
     standard_tool = adapter._sessions[standard.sessionId].agent.tools["list_skills"]
-    assert not (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
+    assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     assert (await standard_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     assert fast_tool is not standard_tool and fast_tool is not original_list
     await adapter.prompt(**acp_params(SimpleNamespace(sessionId=fast.sessionId, prompt=[{"text": "hello"}],
         field_meta={"selected_skill_names": ["research-synthesis"]})))
     assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     await adapter.prompt(**acp_params(SimpleNamespace(sessionId=fast.sessionId, prompt=[{"text": "hello"}])))
-    assert not (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
+    assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
 
 
 @pytest.mark.asyncio
@@ -4032,20 +4032,19 @@ async def test_acp_research_prompt_catalog_and_reader_follow_current_turn_policy
         await adapter.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId, prompt=[{"text": text}], field_meta=meta,
         )))
-        available = profile != "fast" or selected
         system = "\n".join(str(content) for role, content in llm.calls[-1] if role == "system")
         catalogs = [str(content) for role, content in llm.calls[-1]
                     if role == "user" and str(content).startswith("[Host Skill catalog:")]
         assert catalogs and "research-synthesis" not in system
-        assert ('"name": "research-synthesis"' in catalogs[-1]) is available
-        assert ("Research evidence" in catalogs[-1]) is available
-        assert ("research-synthesis" in state.skill_selector.matched_skill_names) is available
+        assert '"name": "research-synthesis"' in catalogs[-1]
+        assert "Research evidence" in catalogs[-1]
+        assert "research-synthesis" in state.skill_selector.matched_skill_names
         catalog = state.agent.tools["list_skills"]
         browse = await catalog.execute()
-        assert bool(browse.raw_output["skills"]) is available
+        assert browse.raw_output["skills"]
         exact = await catalog.execute(query="research-synthesis")
-        assert exact.raw_output["skills"][0]["available"] is available
-        assert (state.agent.tools["get_skill"].check_access("research-synthesis") is None) is available
+        assert exact.raw_output["skills"][0]["available"]
+        assert state.agent.tools["get_skill"].check_access("research-synthesis") is None
 
 
 @pytest.mark.asyncio

@@ -1400,7 +1400,6 @@ async def test_child_delegation_cannot_read_parent_profile_blocked_skill(tmp_pat
 @pytest.mark.parametrize("reader", ["get_skill", "list_skills"])
 @pytest.mark.parametrize("bound", [True, False])
 async def test_child_delegation_preserves_profile_for_expert_package(tmp_path, reader, bound):
-    from box_agent.execution_profile import FAST_OPTIONAL_SKILLS
     from box_agent.tools.skill_catalog_tool import ListSkillsTool
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -1414,9 +1413,10 @@ async def test_child_delegation_preserves_profile_for_expert_package(tmp_path, r
     loader = SkillLoader(sources=[]).with_expert_skill_sources(
         [name] if bound else [], skill_directories=[directory],
     )
-    parent_get = GetSkillTool(loader, blocked_skill_names=FAST_OPTIONAL_SKILLS)
+    blocked = frozenset({name})
+    parent_get = GetSkillTool(loader, blocked_skill_names=blocked)
     parent_reader = parent_get if reader == "get_skill" else ListSkillsTool(
-        loader, blocked_skill_names=FAST_OPTIONAL_SKILLS,
+        loader, blocked_skill_names=blocked,
     )
     llm = AsyncMock()
     tool = SubAgentTool(llm=llm, parent_tools={reader: parent_reader}, workspace_dir=str(tmp_path))

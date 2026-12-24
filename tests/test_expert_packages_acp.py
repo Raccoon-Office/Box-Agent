@@ -1170,7 +1170,11 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
         marker = _installed_market_method(host, tmp_path, required_by="root-method")
         selected = _optional_market_expert(default_skills=["root-method"])
     elif dependency == "research-synthesis":
+        from box_agent.tools.skill_tool import GetSkillTool
+
         _add_research_skills(host, tmp_path)
+        reader = next(tool for tool in host._base_tools if isinstance(tool, GetSkillTool))
+        reader.blocked_skill_names = frozenset({dependency})
         selected = {"executionProfile": "fast", **_connector_expert_profile("expert", dependency)}
     elif dependency == "pkulaw":
         _add_connector_skills(host, tmp_path)
@@ -1206,7 +1210,7 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
         elif dependency in {"market-method", "market-conflict"}:
             marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
         elif dependency == "research-synthesis":
-            selected["executionProfile"] = "standard"
+            reader.blocked_skill_names = frozenset()
         elif dependency == "pkulaw":
             selected["selectedConnectorIds"] = ["pkulaw"]
         else:
@@ -1708,7 +1712,7 @@ def _add_research_skills(host, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("kind", ["expert", "team"])
-@pytest.mark.parametrize("restriction", ["fast", "reader-blocked", "reader-scope"])
+@pytest.mark.parametrize("restriction", ["reader-blocked", "reader-scope"])
 async def test_expert_reader_restrictions_reject_before_retiring_live_session(
     host, tmp_path, entry, kind, restriction,
 ):
@@ -1720,7 +1724,7 @@ async def test_expert_reader_restrictions_reject_before_retiring_live_session(
     original = host._sessions[first.sessionId]
     before = original.agent.session_log.path.read_bytes()
     reader = next(tool for tool in host._base_tools if isinstance(tool, GetSkillTool))
-    requested = {"executionProfile": "fast" if restriction == "fast" else "standard"}
+    requested = {"executionProfile": "fast"}
     if restriction == "reader-blocked":
         reader.blocked_skill_names = {"research-synthesis"}
     elif restriction == "reader-scope":
@@ -1741,7 +1745,7 @@ async def test_expert_reader_restrictions_reject_before_retiring_live_session(
     assert (await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "继续。"}])).stopReason == "end_turn"
     reader.blocked_skill_names = frozenset()
     reader.allowed_skill_names = None
-    await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), executionProfile="standard", **selected)
+    await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), **requested, **selected)
     current = host._sessions[first.sessionId]
     assert current is not original
     for name in ("review-method", "research-synthesis"):
@@ -1754,15 +1758,10 @@ async def test_expert_prepare_uses_the_same_execution_policy_as_skill_reads(host
     _add_research_skills(host, tmp_path)
     params = dict(cwd=str(tmp_path / "workspace"), executionProfile=profile,
                   **_connector_expert_profile("expert", "research-synthesis"))
-    if profile == "fast":
-        with pytest.raises(RequestError) as error:
-            await host.new_session(**params)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-        assert not host._sessions
-    else:
-        response = await host.new_session(**params)
-        result = await host._sessions[response.sessionId].agent.tools["get_skill"].execute("research-synthesis")
-        assert result.success
+    response = await host.new_session(**params)
+    state = host._sessions[response.sessionId]
+    assert state.execution_profile == profile
+    assert (await state.agent.tools["get_skill"].execute("research-synthesis")).success
 
 
 @pytest.mark.asyncio

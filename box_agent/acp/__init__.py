@@ -288,7 +288,6 @@ from box_agent.llm.reasoning import (
 )
 from box_agent.execution_profile import (
     ExecutionProfile,
-    blocked_skills_for_profile,
     is_skill_blocked,
     normalize_execution_profile,
 )
@@ -3196,9 +3195,7 @@ class BoxACPAgent:
             reader = next((tool for tool in reversed([*self._base_tools, *tools])
                            if isinstance(tool, GetSkillTool)), None)
             allowed_skills = getattr(reader, "allowed_skill_names", None)
-            blocked_skills = blocked_skills_for_profile(
-                execution_profile, getattr(reader, "blocked_skill_names", ()),
-            )
+            blocked_skills = frozenset(getattr(reader, "blocked_skill_names", ()))
 
             def dependency_is_available(skill):
                 # Read grants are restored/matched later. Preparation checks the
