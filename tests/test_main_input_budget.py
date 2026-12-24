@@ -221,6 +221,7 @@ async def test_idle_compaction_checks_recovered_profile_route(tmp_path, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restore", ["resume_session", "load_session"])
 async def test_idle_restore_can_use_smaller_model_after_old_profile_disappears(tmp_path, monkeypatch, restore):
+    from acp import RequestError
     from box_agent.llm.model_profiles import ModelProfileUnavailable
     from tests.test_acp import DummyConn
     from tests.test_agent_session import session_config
@@ -246,9 +247,9 @@ async def test_idle_restore_can_use_smaller_model_after_old_profile_disappears(t
             monkeypatch.setattr("box_agent.acp.client_for_model_profile", missing_profile)
             restore_session = getattr(adapter, restore)
             # An invalid target must still fail without consuming the idle snapshot.
-            with pytest.raises(ModelProfileUnavailable):
+            with pytest.raises(RequestError) as rejected:
                 await restore_session(str(tmp_path), handle, llmBinding={**old, "profileRevision": "invalid"})
-            assert handle in adapter._dormant
+            assert rejected.value.code == -32602 and handle in adapter._dormant and not requests
             await restore_session(str(tmp_path), handle, llmBinding=target, reasoningEffort="medium")
             restored = adapter._sessions[handle]
             assert not requests and restored.pending_model is None
