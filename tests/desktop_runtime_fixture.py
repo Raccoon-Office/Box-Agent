@@ -410,7 +410,7 @@ def install_fixture(acp, root):
             finally:
                 replaying_history.reset(token)
 
-        def _llm_for_binding(self, binding):
+        def _llm_for_binding(self, binding, *, allow_revision_recovery=True):
             # Host bindings are retained on the session, but this opt-in test
             # process never loads credentials or contacts a real provider.
             return self._llm

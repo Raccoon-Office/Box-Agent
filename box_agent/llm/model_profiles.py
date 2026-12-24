@@ -178,12 +178,14 @@ def client_for_model_profile(
     binding: Mapping[str, Any],
     *,
     fallback_client: LLMClient,
+    allow_revision_recovery: bool = True,
 ) -> LLMClient:
     """Construct an isolated client for a v2 Session profile binding."""
 
     expected_profile_id = _required_text(binding.get("profileId"), field="profileId")
     profile = load_model_profile_revision(
-        str(binding.get("profileRevision") or ""), profile_id=expected_profile_id
+        str(binding.get("profileRevision") or ""),
+        profile_id=expected_profile_id if allow_revision_recovery else None,
     )
     if profile["profileId"] != expected_profile_id:
         raise ModelProfileUnavailable("model profile id does not match its revision")

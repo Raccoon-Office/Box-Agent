@@ -26,7 +26,7 @@ async def test_implicit_prompt_owns_legacy_handle_through_default_profile_lookup
     entered, release = threading.Event(), threading.Event()
     reads = []
 
-    def profile(binding, *, fallback_client):
+    def profile(binding, *, fallback_client, allow_revision_recovery=True):
         reads.append(binding["profileRevision"])
         if len(reads) == 1:
             entered.set()

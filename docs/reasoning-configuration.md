@@ -12,164 +12,101 @@ same provider adapter, so endpoint compatibility applies to them too.
 
 ## Unified hosted model selection
 
-ACP `initialize` advertises `_meta.raccoonThinking.protocolVersion: 1` for
-session binding and `_meta.promptThinking.protocolVersion: 1` for per-turn
-changes. Check capabilities for each runtime process. With older runtimes,
-continue to rebind via `session/resume` when changing preferences.
+### ACP requests
+
+Check the runtime's `initialize` response for `_meta.raccoonThinking.protocolVersion: 1`
+(session binding) and `_meta.promptThinking.protocolVersion: 1` (per-turn changes).
+For runtimes without per-turn support, change preferences through `session/resume`.
 
 `session/new`, `session/load`, `session/resume` and `session/prompt` accept
-`_meta.llmBinding` together with one of `raccoonThinkingLevel` or
-`reasoningEffort`. For example, on an already bound hosted session, send
-`"_meta": {"raccoonThinkingLevel": "level_3"}` with the prompt. A prompt
-can change just the preference, just the model, or both. An explicit choice
-replaces the other field. Later prompts inherit the choice when omitted.
-A smaller context window must pass the usual input preflight before the
-model and preference switch together. A prompt with `historyEdit` reuses
-the current session binding and ignores any model and effort selections
-on that prompt. It does not restore the original turn's model.
+`_meta.llmBinding` and at most one of `raccoonThinkingLevel` or `reasoningEffort`.
+A prompt can set either the binding or the preference alone, or both together.
+For example, `"_meta": {"raccoonThinkingLevel": "level_3"}` changes only the level.
+An explicit preference replaces the other field. Later prompts inherit it when omitted.
 
-For compatibility, `session/new`, `session/resume` and `session/load` accept
-a saved `reasoningEffort` on a managed gateway model and a saved
-`raccoonThinkingLevel` on a gateway entry with `managed=false`. The provider
-keeps its existing behavior. The managed route omits native effort and
-the unmanaged route omits the unified field. A native endpoint outside
-the gateway still rejects `raccoonThinkingLevel`.
+| Target | Explicit prompt preference | Legacy new, load and resume |
+| --- | --- | --- |
+| Managed gateway model | `raccoonThinkingLevel` | Also accepts a saved native effort, which the gateway filters |
+| Gateway model with missing or invalid capability | `raccoonThinkingLevel` | Also accepts a saved native effort without enabling it |
+| Unmanaged gateway model | `reasoningEffort` | Also accepts a saved hosted level without sending it |
+| Native endpoint outside the gateway | `reasoningEffort` | Rejects hosted levels |
 
-An explicit `session/prompt` override must match the target model. A known
-managed model accepts `raccoonThinkingLevel`, and a native model (including a
-gateway entry with `managed=false`) accepts `reasoningEffort`. A conflict returns
-ACP error `-32602` before binding the turn, updating connector selections,
-or changing the saved preference. The host can correct the request and
-reuse the same turn ID. For clients that skip `session/new`, Box-Agent
-validates the prompt's model and thinking options before creating a session
-or its log. It reuses the validated default profile for that request.
-A model-only switch still adapts the saved preference.
+Invalid values (including null), conflicting fields and incompatible choices return
+`-32602` before turn acceptance, connector updates or preference changes. Retry
+with corrected parameters and the same turn ID. A prompt with `historyEdit`
+ignores model and effort selections and reuses the committed session configuration.
 
-For a gateway model with a missing or malformed catalog entry, use
-`raccoonThinkingLevel` on `session/prompt`. An explicit `reasoningEffort`
-override returns `-32602` and preserves the previous choice because the
-gateway filters native controls on this route. For compatibility,
-`session/new`, `session/load` and `session/resume` still accept a saved
-native effort on that route. Its presence does not enable native controls.
+### Provider behavior
 
-Keep the user's preference separate from the effective request. For example,
-a saved `off` becomes `level_1` on a model requiring thinking, then returns to
-`off` when switching back to a model that can disable it. Switching to a
-native endpoint without a new preference uses its disabled/default policy.
-An internal idle wake preserves whether the level was explicitly selected
-for this model or inherited from another model. A host-initiated resume
-continues to use the options provided by that host.
-Changing only the thinking preference leaves idle recovery unchanged.
-With `idleSessionResume: true`, a prompt after idle cleanup still returns
-`SESSION_RESUME_REQUIRED` so the host can restore the session. For older
-hosts, automatic wake uses the updated preference.
-Updating only the context window, output limit, routing pool or profile
-revision on the same hosted provider, endpoint and model preserves an
-explicit level even when the catalog lacks that model.
+The desktop supplies `models[].params.raccoon_thinking` as `raccoonThinkingModels`
+in the authenticated profile. Box-Agent recognizes a gateway by its hosted catalog
+or configured origin (`xiaohuanxiong.com` and subdomains, `RACCOON_PRIVATE_OFFICE_URL`
+or local gateway). The HTTP field is `raccoon_thinking_level` (`off` or `level_1`
+through `level_5`). Native controls are filtered on managed and unknown gateway routes.
 
-When a resumed model has a smaller context budget, its explicit level
-belongs to that target while the previous model prepares the history.
-After idle cleanup or runtime replacement, Box-Agent reopens a saved
-profile only if its provider and normalized endpoint still match. If the
-previous route is unavailable, an ordinary prompt can restore directly
-with its explicit target or, if omitted, the verified pending target.
-The restored target handles ordinary context preflight and stays bound
-if that preflight fails or is cancelled. Cancellation during lookup
-preserves the snapshot. Without a usable target, the host can retry
-with an updated binding.
-A history edit uses the previously accepted model and thinking preference.
-The next ordinary prompt still attempts the pending switch.
-If a host input policy answers locally, the latest selection that needs
-context preflight stays pending until the next ordinary model request.
-An automatic continuation triggered by a late device result also counts
-as an ordinary model request. Cancelling preflight preserves a previously
-accepted pending choice, even if the runtime is replaced. A choice first
-supplied on the cancelled prompt does not become pending.
+- **Managed, supported.** Use the saved level regardless of sparse display levels.
+  When thinking cannot be disabled, send `level_1` for `off` without overwriting
+  the preference. Utility and summary calls use the disabled or minimum policy.
+- **Managed, unsupported.** Requires `supported=false`, `can_disable=true` and
+  `default_level=off`. Send `off` when disabled. Save other choices without sending
+  a level until a supported model is selected.
+- **Unmanaged.** Requires `managed=false`, `supported=false`, `can_disable=false`,
+  empty `display_levels` and no `default_level`. Use native behavior, including
+  provider-specific Fast handling. Switching from a hosted model without a new
+  choice uses the native disabled/default policy.
+- **Missing or invalid capability.** Only the main request can forward a level
+  explicitly selected for this hosted provider, endpoint and model. Budget,
+  routing pool and same-route revision changes preserve that selection.
+  Inherited levels from another model, child requests and auxiliary calls
+  cannot activate this fallback, even when sharing a client.
 
-The current and pending profiles each retain their accepted route.
-A recovered revision on the same route is allowed. Changing only the
-token budget does not select a new route. If the required route cannot
-be verified, Box-Agent returns `-32602` before sending history or
-accepting the turn. This includes history edits, which require the
-previous route even when a pending target is available. The host can
-rebind and retry the same turn ID.
+A valid managed entry may omit `managed` for compatibility. A non-boolean value
+is invalid. Valid profile capabilities apply until refreshed. Profile credentials,
+endpoint and limits still apply. The backend owns native translation and needs
+matching LiteLLM support. Local checks do not establish deployment or acceptance.
 
-While a switch is pending, automatic idle cleanup skips the session and
-keeps its log writer open. The session becomes eligible for idle cleanup
-again when the switch commits or the pending choice is cleared. Staging a
-choice, cancelling or rejecting preflight, and reselecting the active binding
-all preserve the existing idle recovery policy. With `idleSessionResume: true`,
-the host must still restore a retired session before a prompt can run.
-A committed change to the model binding makes Box-Agent responsible for
-reopening it with the updated settings.
-During a subsequent `session/resume` or `session/load` in the same
-process, an explicit model takes priority. If omitted, the
-pending model takes precedence over the default. The host can update the
-thinking preference without bypassing context preflight. An immediate
-switch clears any older pending selection, even on a local reply.
-Changing only the budget on the first prompt preserves the level. Selecting
-the previous model instead supersedes the pending switch. If a deferred
-switch fails its budget check, subsequent prompts and idle wake use the
-previous model and its previous thinking preference.
-Once the switch commits, ordinary delegation and batch file synthesis use
-the new thinking setting in the same turn.
+### Switching and recovery
 
-While a prompt is waking a session or reading its profile, a concurrent `session/resume` or
-`session/load` for the same session returns `SESSION_BUSY` (`-32010`),
-including when the two requests use UUID and legacy `acp-v1-` handles.
-The host can retry the restore after preparation settles. Both handle
-formats retain the same pending model on a live session. A successful
-restore invalidates the old handle's idle snapshot. A failed restore
-leaves the snapshot available for retry.
+A smaller target waits for [context preflight](CONTEXT_COMPRESSION.md).
+The current model prepares history. The target and its preference commit together,
+including for delegation and batch file synthesis in that turn.
 
-For clients that skip `session/new`, the original prompt handle remains
-reserved through implicit creation. The client can cancel using that handle
-while the default profile loads. A concurrent prompt on the same handle
-returns `SESSION_BUSY` until preparation settles. Other sessions remain available.
+- A local policy reply keeps the choice pending until the next ordinary request,
+  including automatic continuation after a late device result. History edits leave
+  it pending. A new immediate selection supersedes it, including on a local reply.
+- A prompt omitting the binding uses the pending target. Updating its budget
+  preserves its level. Explicitly reselecting the active binding, including the
+  implicit default with its original limits, keeps the active preference unless
+  overridden. A rejected switch keeps the previous model and preference.
+- Cancelling preflight preserves previously accepted choices across runtime
+  replacement. A choice first supplied on the cancelled prompt is discarded.
+  Pending switches prevent ordinary idle cleanup.
+- Host `session/resume` and `session/load` use the host's preferences. An explicit
+  binding wins over a pending target, which wins over the default. Only a committed
+  binding change transfers idle recovery to Box-Agent. Preference updates, staging,
+  cancellation and rejection preserve `idleSessionResume`. When enabled, the next
+  prompt after idle cleanup returns `SESSION_RESUME_REQUIRED`.
 
-The desktop stores `models[].params.raccoon_thinking` as
-`raccoonThinkingModels` in the authenticated profile. Box-Agent applies
-valid catalog capabilities to explicit and inherited preferences alike.
-For missing or malformed capabilities, only an explicit level on a hosted
-OpenAI-compatible route can fall back to gateway validation. The main request
-sends `raccoonThinkingLevel` (`off` or `level_1` through `level_5`) as the
-top-level HTTP field `raccoon_thinking_level`. An inherited level, child model
-or auxiliary call cannot activate that fallback, even when manual routing
-reuses the main client. Profile credentials, endpoint
-and context limits still apply. A valid but outdated capability remains in
-effect until the host refreshes its profile.
+On internal wake, preserve the preference and its origin. Reopening a current
+or pending profile requires the same provider and normalized endpoint, even if
+the revision was recovered. With live state or an idle snapshot, a newly selected
+profile must match the requested ID and revision exactly. Initial binding,
+including a log reopened after process restart without a snapshot, allows legacy
+recovery on a single unambiguous route.
 
-Catalog metadata distinguishes managed supported, managed unsupported, and
-unmanaged entries. `managed` may be omitted only on an otherwise valid managed
-capability for backward compatibility. An explicit non-boolean is invalid.
-Unmanaged entries require `supported=false`, `can_disable=false`, an empty
-`display_levels`, and no `default_level`; they preserve the native request route
-and do not emit a unified field. Hosts hide/disable unified controls without
-claiming that upstream thinking has been disabled, and retain the saved preference.
-Managed unsupported entries instead require `can_disable=true` and
-`default_level=off`; their unified route sends `off` when thinking is off and no
-level otherwise. A managed model with `supported=false` still accepts an
-explicit preference such as `level_5`. Box-Agent saves it for the session
-and omits the level from that model's main request. A later model-only
-switch to a managed model that supports thinking applies the saved level.
+If the original route is unavailable, an ordinary prompt may restore directly
+onto an explicit target or, when omitted, a verified pending target. That target
+stays bound if ordinary preflight fails or is cancelled. Cancelling lookup preserves
+the snapshot. History edits require the original route. An unverifiable required
+route returns `-32602` before sending history or accepting the turn.
 
-Sparse display levels affect presentation only. A saved `level_4` still
-sends `level_4` even when the UI displays the `level_5` label. The Raccoon
-gateway is identified by a hosted profile with an attached capability catalog,
-or by a configured gateway origin (`xiaohuanxiong.com` and its subdomains,
-private deployment `RACCOON_PRIVATE_OFFICE_URL`, or local gateway origin). Without a matching
-capability or explicit fallback, ordinary gateway requests leave thinking to
-the backend. Native controls are filtered there.
-
-The two ACP effort fields are mutually exclusive. Invalid values (including
-null), conflicting fields, or a unified choice outside the gateway return
-ACP `-32602 Invalid params`. Utility and summary requests retain the disabled
-policy, including the minimum level on models that cannot disable thinking.
-Native main-request Fast is evaluated by the provider adapter.
-
-The business backend owns native model translation and must be deployed with
-its matching LiteLLM support. Capability availability gates adoption; local tests
-do not establish deployment or live-provider acceptance.
+During wake or profile lookup, concurrent restores of the same session return
+`SESSION_BUSY` (`-32010`) across UUID and legacy `acp-v1-` handles. A successful
+restore invalidates the old idle snapshot. A failed restore preserves it.
+For clients skipping `session/new`, Box-Agent validates before creating a log,
+reuses the resolved default profile and reserves the original handle through
+creation. Cancellation still works, duplicate prompts return `SESSION_BUSY`,
+and other sessions remain available.
 
 ## Native host selection
 

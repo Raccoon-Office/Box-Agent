@@ -208,7 +208,7 @@ from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_cl
 from box_agent.llm.task_budgets import (
     SMALL_TASK_MAX_OUTPUT_TOKENS, TITLE_MAX_OUTPUT_TOKENS, lightweight_output_budget,
 )
-from box_agent.llm.model_profiles import client_for_model_profile
+from box_agent.llm.model_profiles import ModelProfileUnavailable, client_for_model_profile
 from box_agent.llm.token_meter import get_token_meter, reset_token_meter, start_token_meter
 from box_agent.runtime import invoke_tool_with_permissions
 from box_agent.session_trace import (
@@ -1235,6 +1235,11 @@ def _expected_route(
     return None
 
 
+def _binding_model_key(binding: dict[str, Any]) -> tuple[str, ...]:
+    """Identify the selected model independently of its token budget."""
+    return binding["source"], binding.get("profileId", ""), binding.get("profileRevision", ""), binding["model"]
+
+
 def _prompt_preferences(
     preferences: SessionState | _DormantSession | _PendingModel, meta: dict[str, Any],
     target: tuple[LLMProvider, str, str] | None, utility: bool,
@@ -1953,13 +1958,17 @@ class BoxACPAgent:
                 {"code": "AGENT_CLOSING"},
             )
 
-    def _llm_for_binding(self, binding: dict[str, Any] | None) -> LLMClient:
+    def _llm_for_binding(
+        self, binding: dict[str, Any] | None, *, allow_revision_recovery: bool = True,
+    ) -> LLMClient:
         if binding is None:
             binding = self._default_llm_binding
         if binding is None:
             return self._llm
         if binding.get("source") == "profile":
-            return client_for_model_profile(binding, fallback_client=self._llm)
+            return client_for_model_profile(
+                binding, fallback_client=self._llm, allow_revision_recovery=allow_revision_recovery,
+            )
         clone_for_model = getattr(self._llm, "for_model", None)
         if not callable(clone_for_model):
             raise ValueError("configured LLM client does not support session model binding")
@@ -1970,11 +1979,22 @@ class BoxACPAgent:
 
     async def _resolve_session_client(
         self, binding: dict[str, Any] | None, *,
+        existing_session: bool,
         expected_route: SessionState | _DormantSession | _PendingModel | None = None,
     ) -> LLMClient:
         if not binding or binding["source"] != "profile":
             return self._llm_for_binding(binding)
-        client = await run_session_io(self._llm_for_binding, binding)
+        # A new selection within a known session has no trusted route for a fallback.
+        # First binds (including old logs after restart) keep legacy profile recovery.
+        try:
+            client = await run_session_io(
+                self._llm_for_binding, binding,
+                allow_revision_recovery=not existing_session or expected_route is not None,
+            )
+        except ModelProfileUnavailable as exc:
+            if not existing_session:
+                raise
+            raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
         if expected_route is not None:
             fingerprint = expected_route.route_fingerprint
             if fingerprint is None or fingerprint != _model_route_fingerprint(client):
@@ -1988,7 +2008,9 @@ class BoxACPAgent:
     async def _reopen_committed_client(self, sleeping: _DormantSession) -> LLMClient | None:
         """An unavailable profile cannot serve history, even for compaction."""
         try:
-            return await self._resolve_session_client(sleeping.llm_binding, expected_route=sleeping)
+            return await self._resolve_session_client(
+                sleeping.llm_binding, existing_session=True, expected_route=sleeping,
+            )
         except (ValueError, RequestError) as exc:
             if (sleeping.llm_binding or {}).get("source") != "profile":
                 raise
@@ -2912,7 +2934,9 @@ class BoxACPAgent:
                 expected_route = _expected_route(llm_binding, committed, pending)
                 if wake_target and (not llm_binding or expected_route is sleeping):
                     raise ValueError("Previous model route unavailable. Supply an updated llmBinding.")
-                bound_client = await self._resolve_session_client(llm_binding, expected_route=expected_route)
+                bound_client = await self._resolve_session_client(
+                    llm_binding, existing_session=committed is not None, expected_route=expected_route,
+                )
             except ValueError as exc:
                 if not wake_target:
                     raise
@@ -4373,7 +4397,7 @@ class BoxACPAgent:
                 client = state.session_llm.base_client
             else:
                 client = await self._resolve_session_client(
-                    target, expected_route=_expected_route(target, state, pending),
+                    target, existing_session=state is not None, expected_route=_expected_route(target, state, pending),
                 )
             hosted_target = _resolve_hosted_target(client, meta, prompt=True)
             if not rebind:
@@ -5309,8 +5333,23 @@ class BoxACPAgent:
             requested_llm_binding = prepared_model.switch_binding
             requested_llm = prepared_model.client
             requested_target = prepared_model.hosted_target
+            preferences = state.pending_model or state
+            # Selecting the active model cancels a pending switch, even with a new budget.
+            if state.pending_model and requested_llm_binding:
+                # Legacy sessions can use the process default without an explicit binding.
+                active = state.llm_binding or {
+                    "source": "builtin", "model": state.session_llm.base_client.model,
+                    "contextWindow": state.session_llm.context_window,
+                    "maxTokens": state.session_llm.max_output_tokens,
+                }
+                selected = _binding_model_key(requested_llm_binding)
+                if requested_llm_binding == active or (
+                    selected == _binding_model_key(active)
+                    and selected != _binding_model_key(state.pending_model.llm_binding)
+                ):
+                    preferences = state
             effort, level, next_hosted_target, target_thinking = _prompt_preferences(
-                state.pending_model or state, prompt_meta, requested_target, state.utility_session,
+                preferences, prompt_meta, requested_target, state.utility_session,
             )
             explicit_hosted = (
                 level is not None and requested_target is not None and next_hosted_target == requested_target

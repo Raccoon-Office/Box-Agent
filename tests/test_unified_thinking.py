@@ -2,7 +2,7 @@
 import asyncio
 import base64
 import json
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 import httpx
 import pytest
@@ -12,6 +12,7 @@ from acp.agent.connection import AgentSideConnection
 from box_agent.acp import BoxACPAgent
 from box_agent.acp.stdio_compat import StdioTransport
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+from box_agent.context_input import DefaultContextEngine, PreparedContext
 from box_agent.input_policy import InputPolicy
 from box_agent.kernel.context_engine import _create_summary
 from box_agent.llm import SessionBoundLLM
@@ -31,22 +32,44 @@ CAPABILITY = {"supported": True, "can_disable": True, "default_level": "off",
 UNMANAGED = {"managed": False, "supported": False, "can_disable": False, "display_levels": []}
 
 
+def _stream_bodies(calls):
+    bodies = (json.loads(call.content) if isinstance(call, httpx.Request) else call for call in calls)
+    return [body for body in bodies if body.get("stream")]
+
+
 def _stream_body(calls):
-    """Return the first streaming request body from decoded calls or HTTP captures."""
-    for call in calls:
-        body = json.loads(call.content) if isinstance(call, httpx.Request) else call
-        if body.get("stream"):
-            return body
-    raise AssertionError("Expected a streaming model request")
+    bodies = _stream_bodies(calls)
+    assert bodies, "Expected a streaming model request"
+    return bodies[0]
 
 
 def _builtin_binding(model, window=300000, **options):
     return {"source": "builtin", "model": model, "contextWindow": window, **options}
 
 
+def _window_bindings():
+    return _builtin_binding("large", maxTokens=4000), _builtin_binding("small", 48000, maxTokens=4000)
+
+
 def _profile_binding(model, revision, *, profile_id="host", window=300000, **options):
     return {"source": "profile", "version": 2, "profileId": profile_id, "profileRevision": revision,
             "routingMode": "manual", "model": model, "contextWindow": window, **options}
+
+
+async def _blocked_preflight(self, messages, **kwargs):
+    return PreparedContext(messages, messages, blocked_reason="does not fit")
+
+
+async def _restore(rpc, workspace, handle, method="session/resume", **meta):
+    return await rpc(method, {"sessionId": handle, "cwd": str(workspace), "mcpServers": [], "_meta": meta})
+
+
+async def _local_reply(rpc, host, handle, **meta):
+    host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
+    return await rpc("session/prompt", {
+        "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}],
+        "_meta": {"turnId": "local", **meta},
+    })
 
 
 def _legacy_handle(handle):
@@ -607,7 +630,7 @@ async def test_explicit_level_on_unsupported_managed_model_is_saved_until_suppor
         assert (await prompt(rpc, sid, raccoonThinkingLevel="level_5"))["_meta"]["ok"]
         assert host._sessions[sid].raccoon_thinking_level == "level_5"
         assert (await prompt(rpc, sid, llmBinding={**binding, "model": "supported"}))["_meta"]["ok"]
-        first, second = [body for req in requests if (body := json.loads(req.content)).get("stream")]
+        first, second = _stream_bodies(requests)
         assert first["model"] == "plain" and "raccoon_thinking_level" not in first
         assert second["model"] == "supported" and second["raccoon_thinking_level"] == "level_5"
 
@@ -637,35 +660,28 @@ async def test_preference_only_prompt_preserves_idle_resume_owner(tmp_path, host
                 await prompt(rpc, sid, turnId="next")
             assert cold.value.code == -32012 and cold.value.data["code"] == "SESSION_RESUME_REQUIRED"
             assert not requests
-            await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
-                                         "_meta": {"llmBinding": binding, "idleSessionResume": True, **choice}})
+            await _restore(rpc, tmp_path, sid, llmBinding=binding, idleSessionResume=True, **choice)
         assert (await prompt(rpc, sid, turnId="next"))["_meta"]["ok"]
-        [main] = [body for req in requests if (body := json.loads(req.content)).get("stream")]
+        [main] = _stream_bodies(requests)
         assert main["model"] == model and main[key] == value
 
 
 @pytest.mark.parametrize("source,outcome", [
     ("session/resume", "reject"), ("session/load", "reject"), ("local", "reject"),
-    ("session/resume", "reselect"), ("session/load", "cancel"),
+    ("session/resume", "reselect"), ("session/load", "override"), ("session/load", "cancel"),
 ])
 async def test_uncommitted_switch_preserves_host_resume(tmp_path, monkeypatch, source, outcome):
-    from box_agent.context_input import DefaultContextEngine, PreparedContext
-
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
-        old = _builtin_binding("large", maxTokens=4000)
+        old, small = _window_bindings()
         original = {"llmBinding": old, "raccoonThinkingLevel": "level_2", "idleSessionResume": True}
-        choice = {"llmBinding": {**old, "model": "small", "contextWindow": 48000},
-                  "raccoonThinkingLevel": "off"}
+        choice = {"llmBinding": small, "raccoonThinkingLevel": "off"}
         sid = await new(rpc, tmp_path, **original)
         assert (await prompt(rpc, sid, turnId="first"))["_meta"]["ok"]
-        restore = {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}
         if source == "local":
-            host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
-            await rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "blocked"}],
-                                         "_meta": {"turnId": "local", **choice}})
+            await _local_reply(rpc, host, sid, **choice)
         else:
-            await rpc(source, {**restore, "_meta": {**choice, "idleSessionResume": True}})
+            await _restore(rpc, tmp_path, sid, source, **choice, idleSessionResume=True)
         state = host._sessions[sid]
         assert state.pending_llm_binding == choice["llmBinding"]
         assert state.llm_binding == old and state.resume_params.field_meta["llm_binding"]["model"] == "large"
@@ -676,16 +692,19 @@ async def test_uncommitted_switch_preserves_host_resume(tmp_path, monkeypatch, s
             assert host._dormant[sid].pending_after_cancel.llm_binding == choice["llmBinding"]
         else:
             if outcome == "reject":
-                async def blocked(self, messages, **kwargs):
-                    return PreparedContext(messages, messages, blocked_reason="does not fit")
-
                 with monkeypatch.context() as patch:
-                    patch.setattr(DefaultContextEngine, "apreview_request", blocked)
+                    patch.setattr(DefaultContextEngine, "apreview_request", _blocked_preflight)
                     failed = await prompt(rpc, sid, turnId="switch")
                 assert failed["_meta"]["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
                 assert not requests
             else:
-                assert (await prompt(rpc, sid, turnId="switch", llmBinding=old))["_meta"]["ok"]
+                selection = {"llmBinding": old}
+                if outcome == "override":
+                    selection["raccoonThinkingLevel"] = "level_4"
+                expected = selection.get("raccoonThinkingLevel", "level_2")
+                assert (await prompt(rpc, sid, turnId="switch", **selection))["_meta"]["ok"]
+                assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+                assert [b["raccoon_thinking_level"] for b in _stream_bodies(requests)] == [expected, expected]
                 requests.clear()
             assert state.pending_model is None and state.llm_binding == old
             await host._start_retirement(sid, state, idle=True)
@@ -694,7 +713,7 @@ async def test_uncommitted_switch_preserves_host_resume(tmp_path, monkeypatch, s
             await prompt(rpc, sid, turnId="retry")
         assert cold.value.code == -32012 and cold.value.data["code"] == "SESSION_RESUME_REQUIRED"
         assert not requests
-        await rpc("session/resume", {**restore, "_meta": original})
+        await _restore(rpc, tmp_path, sid, **original)
         assert (await prompt(rpc, sid, turnId="retry"))["_meta"]["ok"]
         body = _stream_body(requests)
         assert body["model"] == "large" and body["raccoon_thinking_level"] == "level_2"
@@ -713,8 +732,7 @@ async def test_idle_wake_retains_preference_and_its_origin(tmp_path, target, exp
             "required": {**CAPABILITY, "can_disable": False, "default_level": "level_1"},
             "native": UNMANAGED,
         }
-        host = history_adapter(tmp_path, base)
-        try:
+        async with aclosing(history_adapter(tmp_path, base)) as host:
             created = await host.new_session(str(tmp_path), raccoonThinkingLevel="level_4")
             handle = created.session_id
             prompt = [{"type": "text", "text": "hello"}]
@@ -737,8 +755,6 @@ async def test_idle_wake_retains_preference_and_its_origin(tmp_path, target, exp
             await host.prompt(handle, prompt, llmBinding={**binding, "model": "original"})
             body = _stream_body(calls)
             assert body["raccoon_thinking_level"] == "level_4"
-        finally:
-            await host.aclose()
 
 
 async def test_history_edit_reuses_session_model_and_effort(tmp_path):
@@ -854,7 +870,7 @@ async def test_profile_revision_preserves_explicit_level_only_on_same_endpoint(t
     async with wire_client(model="unknown") as (base, calls), protocol(tmp_path, base) as (request, state_for):
         base._client.raccoon_thinking_models = {}
 
-        def profile(binding, *, fallback_client):
+        def profile(binding, *, fallback_client, allow_revision_recovery=True):
             client = fallback_client.for_model(binding["model"])
             if binding["profileRevision"] == "changed-endpoint":
                 client.api_base = "https://other.example/v1"
@@ -912,7 +928,7 @@ async def test_profile_lookup_reserves_only_its_session_until_settled(tmp_path, 
 
     entered, release = Event(), Event()
 
-    def profile(binding, *, fallback_client):
+    def profile(binding, *, fallback_client, allow_revision_recovery=True):
         entered.set()
         assert release.wait(10)
         return fallback_client.for_model(binding["model"])
@@ -953,28 +969,33 @@ async def test_profile_lookup_reserves_only_its_session_until_settled(tmp_path, 
             await asyncio.gather(running, return_exceptions=True)
 
 
-@pytest.mark.parametrize("model,change,expected", [
-    ("new", None, "level_5"),  # The first prompt omits the binding accepted by resume.
-    ("new", {"contextWindow": 49000}, "level_5"),
-    ("new", {"maxTokens": 5000}, "level_5"),
-    ("old", {"contextWindow": 320000}, None),
-    ("old", {}, None),
+@pytest.mark.parametrize("implicit,target_model,selection,change,expected", [
+    (True, "new", "omit", {}, "level_5"),
+    (True, "new", "active", {}, "level_3"),
+    (True, "old", "active", {}, "level_3"),
+    (True, "old", "pending", {}, "level_5"),
+    (False, "new", "pending", {"contextWindow": 49000}, "level_5"),
+    (False, "new", "pending", {"maxTokens": 5000}, "level_5"),
+    (False, "new", "active", {"contextWindow": 320000}, None),
+    (False, "new", "active", {}, None),
 ])
 async def test_deferred_resume_level_belongs_to_target_across_budget_changes_and_wake(
-    tmp_path, model, change, expected,
+    tmp_path, implicit, target_model, selection, change, expected,
 ):
     async with wire_client(model="old") as (base, calls):
         base._client.raccoon_thinking_models = {}
-        host = history_adapter(tmp_path, base)
         old = _builtin_binding("old", maxTokens=4000)
-        target = {**old, "model": "new", "contextWindow": 48000}
-        try:
-            initial = {} if change is None else {"llmBinding": old}
+        target = _builtin_binding(target_model, 48000, maxTokens=4000)
+        async with aclosing(history_adapter(tmp_path, base)) as host:
+            initial = {"raccoonThinkingLevel": "level_3"} if implicit else {"llmBinding": old}
             handle = (await host.new_session(str(tmp_path), **initial)).session_id
+            if implicit and target_model == "old":
+                client = host._sessions[handle].session_llm
+                old = _builtin_binding(client.model, client.context_window, maxTokens=client.max_output_tokens)
             await host.resume_session(str(tmp_path), handle, llmBinding=target, raccoonThinkingLevel="level_5")
             assert host._sessions[handle].pending_llm_binding == target
-            selected = {**(target if model == "new" else old), **(change or {})}
-            first = {} if change is None else {"llmBinding": selected}
+            selected = {**(old if selection == "active" else target), **change}
+            first = {} if selection == "omit" else {"llmBinding": selected}
             for wake, meta in ((False, first), (True, {})):
                 if wake:
                     await host._start_retirement(handle, host._sessions[handle], idle=True)
@@ -982,14 +1003,12 @@ async def test_deferred_resume_level_belongs_to_target_across_budget_changes_and
                 reply = await host.prompt(handle, [{"type": "text", "text": "hello"}], **meta)
                 assert reply.field_meta["ok"]
                 body = _stream_body(calls)
-                assert body["model"] == model
+                assert body["model"] == selected["model"]
                 assert body.get("raccoon_thinking_level") == expected
                 state = host._sessions[handle]
                 assert state.llm_binding == selected and state.pending_llm_binding is None
-                assert state.raccoon_thinking_level == "level_5"
-                assert state.session_llm._delegate._client.explicit_hosted_level is (expected is not None)
-        finally:
-            await host.aclose()
+                assert state.raccoon_thinking_level == expected
+                assert getattr(state.session_llm._delegate._client, "explicit_hosted_level", False) is (expected is not None)
 
 
 @pytest.mark.parametrize("reject_preflight,initial,restore_after_idle", [
@@ -998,17 +1017,14 @@ async def test_deferred_resume_level_belongs_to_target_across_budget_changes_and
 async def test_native_fallback_after_deferred_hosted_off(
     tmp_path, monkeypatch, reject_preflight, initial, restore_after_idle,
 ):
-    from box_agent.context_input import DefaultContextEngine, PreparedContext
-
     async with wire_client(model="sn-glm-5-3") as (base, calls):
         base._client.raccoon_thinking_models = {
             base.model: UNMANAGED,
             "hosted": CAPABILITY,
         }
-        host = history_adapter(tmp_path, base)
         old = _builtin_binding(base.model, maxTokens=4000)
         target = {**old, "model": "hosted", "contextWindow": 48000}
-        try:
+        async with aclosing(history_adapter(tmp_path, base)) as host:
             choice = {"reasoningEffort": initial} if initial else {}
             handle = (await host.new_session(str(tmp_path), llmBinding=old, **choice)).session_id
             if restore_after_idle:
@@ -1016,10 +1032,7 @@ async def test_native_fallback_after_deferred_hosted_off(
             await host.resume_session(str(tmp_path), handle, llmBinding=target, raccoonThinkingLevel="off")
             prompt = [{"type": "text", "text": "hello"}]
             if reject_preflight:
-                async def blocked(self, messages, **kwargs):
-                    return PreparedContext(messages, messages, blocked_reason="does not fit")
-
-                monkeypatch.setattr(DefaultContextEngine, "apreview_request", blocked)
+                monkeypatch.setattr(DefaultContextEngine, "apreview_request", _blocked_preflight)
                 failed = await host.prompt(handle, prompt)
                 assert failed.field_meta["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
                 assert host._sessions[handle].pending_model is None
@@ -1037,8 +1050,6 @@ async def test_native_fallback_after_deferred_hosted_off(
                 if reject_preflight:
                     assert host._sessions[handle].reasoning_effort == initial
                     assert host._sessions[handle].raccoon_thinking_level is None
-        finally:
-            await host.aclose()
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -1171,10 +1182,7 @@ async def test_history_edit_preserves_active_model_and_defers_switch_until_norma
         level = "off" if native else "level_5"
         handle = await new(rpc, tmp_path, llmBinding=large, **preference)
         assert (await prompt(rpc, handle, turnId="original"))["_meta"]["ok"]
-        await rpc("session/resume", {
-            "sessionId": handle, "cwd": str(tmp_path), "mcpServers": [],
-            "_meta": {"llmBinding": small, "raccoonThinkingLevel": level},
-        })
+        await _restore(rpc, tmp_path, handle, llmBinding=small, raccoonThinkingLevel=level)
         requests.clear()
         reply = await prompt(rpc, handle, turnId="replacement",
                              historyEdit={"targetTurnId": "original", "expectedRevisionId": "initial"})
@@ -1233,24 +1241,17 @@ async def test_legacy_prompt_validates_before_creating_session(tmp_path, monkeyp
 @pytest.mark.parametrize("choice", ["new_small", "update_pending", "replace_pending"])
 async def test_local_reply_retains_latest_model_and_level(tmp_path, choice):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
-        host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
         host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small", "larger"), CAPABILITY)
-        old = _builtin_binding("large", maxTokens=4000)
-        small = {**old, "model": "small", "contextWindow": 48000}
+        old, small = _window_bindings()
         larger = {**old, "model": "larger", "contextWindow": 350000}
         handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
         if choice != "new_small":
-            await rpc("session/resume", {
-                "sessionId": handle, "cwd": str(tmp_path), "mcpServers": [],
-                "_meta": {"llmBinding": small, "raccoonThinkingLevel": "level_5"},
-            })
+            await _restore(rpc, tmp_path, handle, llmBinding=small, raccoonThinkingLevel="level_5")
         target = larger if choice == "replace_pending" else small
-        meta = {"turnId": "local", "raccoonThinkingLevel": "off"}
+        meta = {"raccoonThinkingLevel": "off"}
         if choice != "update_pending":
             meta["llmBinding"] = target
-        reply = await rpc("session/prompt", {
-            "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}], "_meta": meta,
-        })
+        reply = await _local_reply(rpc, host, handle, **meta)
         assert reply["stopReason"] == "end_turn" and not requests
         state = host._sessions[handle]
         if target == small:
@@ -1273,18 +1274,13 @@ async def test_local_reply_defers_idle_trim_until_model_switch_commits(tmp_path,
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         host._MAX_IDLE_SESSIONS = 1
         host._llm._client.raccoon_thinking_models = {"large": CAPABILITY, "small": CAPABILITY}
-        host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
-        old = _builtin_binding("large", maxTokens=4000)
-        small = {**old, "model": "small", "contextWindow": 48000}
+        old, small = _window_bindings()
         handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2",
                            idleSessionResume=host_restores)
         state = host._sessions[handle]
         store = state.agent.session_log
         assert (await prompt(rpc, handle, turnId="first"))["_meta"]["ok"]
-        await rpc("session/prompt", {
-            "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}],
-            "_meta": {"turnId": "local", "llmBinding": small, "raccoonThinkingLevel": "off"},
-        })
+        await _local_reply(rpc, host, handle, llmBinding=small, raccoonThinkingLevel="off")
         peer = await new(rpc, tmp_path)
         await new(rpc, tmp_path)
         await asyncio.gather(*tuple(host._retirements.values()))
@@ -1297,8 +1293,7 @@ async def test_local_reply_defers_idle_trim_until_model_switch_commits(tmp_path,
         assert reply["_meta"]["historyRevisionId"] == "replacement"
         assert host._sessions[handle].pending_llm_binding == small
         assert (await prompt(rpc, handle))["_meta"]["ok"]
-        bodies = [json.loads(req.content) for req in requests]
-        assert [(b["model"], b["raccoon_thinking_level"]) for b in bodies if b.get("stream")] == [
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in _stream_bodies(requests)] == [
             ("large", "level_2"), ("small", "off"),
         ]
         assert state.pending_model is None
@@ -1315,19 +1310,17 @@ async def test_local_reply_defers_idle_trim_until_model_switch_commits(tmp_path,
 async def test_cross_handle_restore_replaces_dormant_alias_only_on_success(tmp_path, method, reverse):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         host._llm._client.raccoon_thinking_models = {"large": CAPABILITY, "small": CAPABILITY}
-        old = _builtin_binding("large", maxTokens=4000)
+        old, small = _window_bindings()
         handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_5")
         alias = _legacy_handle(handle)
         params = {"cwd": str(tmp_path), "mcpServers": []}
         if reverse:
-            await rpc(method, {**params, "sessionId": alias, "_meta": {
-                "llmBinding": old, "raccoonThinkingLevel": "level_5",
-            }})
+            await _restore(rpc, tmp_path, alias, method, llmBinding=old, raccoonThinkingLevel="level_5")
             handle, alias = alias, handle
         await host._start_retirement(handle, host._sessions[handle], idle=True)
         dormant = host._dormant[handle]
         restore = {**params, "sessionId": alias, "_meta": {
-            "llmBinding": {**old, "model": "small", "contextWindow": 48000}, "raccoonThinkingLevel": "off",
+            "llmBinding": small, "raccoonThinkingLevel": "off",
         }}
         with pytest.raises(RequestError):
             await rpc(method, {**restore, "cwd": str(tmp_path / "wrong-workspace")})
@@ -1365,7 +1358,7 @@ async def test_pending_switch_survives_idle_pressure_and_profile_removal(
         preference, expected_key, value = "reasoningEffort", "reasoning_effort", "medium"
     unavailable = set()
 
-    def profile(binding, *, fallback_client):
+    def profile(binding, *, fallback_client, allow_revision_recovery=True):
         if binding["model"] in unavailable:
             raise ModelProfileUnavailable("profile revision unavailable")
         return fallback_client.for_model(binding["model"], max_output_tokens=binding["maxTokens"])
@@ -1383,9 +1376,7 @@ async def test_pending_switch_survives_idle_pressure_and_profile_removal(
         first = await rpc("session/prompt", {"sessionId": handle, "_meta": {"turnId": "first"},
                                              "prompt": [{"type": "text", "text": "Keep this decision."}]})
         assert first["_meta"]["ok"]
-        await rpc(method, {"sessionId": handle, "cwd": str(tmp_path), "mcpServers": [], "_meta": {
-            "llmBinding": small, preference: value, "idleSessionResume": True,
-        }})
+        await _restore(rpc, tmp_path, handle, method, llmBinding=small, idleSessionResume=True, **{preference: value})
         state = host._sessions[handle]
         pending = state.pending_model
         assert pending.llm_binding == small
@@ -1411,7 +1402,7 @@ async def test_pending_switch_survives_idle_pressure_and_profile_removal(
             replacement = _builtin_binding("other", 350000, maxTokens=4000)
             assert (await prompt(rpc, handle, turnId="next", llmBinding=replacement))["_meta"]["ok"]
             assert state.llm_binding == replacement and state.pending_model is None
-            edit, next_turn = [b for req in requests if (b := json.loads(req.content)).get("stream")]
+            edit, next_turn = _stream_bodies(requests)
             assert edit["model"] == "large" and edit["raccoon_thinking_level"] == "off"
             assert next_turn["model"] == "other"
             return
@@ -1422,7 +1413,7 @@ async def test_pending_switch_survives_idle_pressure_and_profile_removal(
         assert state.hosted_level_target == pending.hosted_level_target
         await host._start_retirement(handle, state, idle=True)
         assert (await prompt(rpc, handle, turnId="again"))["_meta"]["ok"]
-        calls = [b for req in requests if (b := json.loads(req.content)).get("stream")]
+        calls = _stream_bodies(requests)
         assert [(b["model"], b[expected_key]) for b in calls] == [(model, value)] * 2
         assert "Keep this decision." in json.dumps(calls[0]["messages"])
 
@@ -1464,15 +1455,16 @@ async def test_model_change_keeps_profile_route_until_revision_changes(tmp_path,
         async def switch(binding):
             if method == "session/prompt":
                 return await prompt(rpc, sid, turnId="switch", llmBinding=binding)
-            return await rpc(method, {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
-                                      "_meta": {"llmBinding": binding}})
+            return await _restore(rpc, tmp_path, sid, method, llmBinding=binding)
 
         target = {**active, "model": "small"}
-        with pytest.raises(RequestError) as rejected:
-            await switch(target)
-        assert rejected.value.code == -32602 and not requests
-        saved = host._dormant[sid] if idle else host._sessions[sid]
-        assert saved.llm_binding == active
+        sessions = host._dormant if idle else host._sessions
+        saved = sessions[sid]
+        for revision in ("original", "missing"):
+            with pytest.raises(RequestError) as rejected:
+                await switch({**target, "profileRevision": revision})
+            assert rejected.value.code == -32602 and not requests
+            assert sessions[sid] is saved and saved.llm_binding == active
 
         reply = await switch({**target, "profileRevision": "replacement"})
         if method != "session/prompt":
@@ -1497,12 +1489,9 @@ async def test_reselect_active_binding_after_pending_revision_change(tmp_path, m
         # A live client can remain on its original endpoint while the pending lookup uses another.
         publish(("shared", "replacement", "https://pending.invalid/v1", "openai"))
         if source == "local":
-            host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
-            await rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "blocked"}],
-                                         "_meta": {"turnId": "local", "llmBinding": small}})
+            await _local_reply(rpc, host, sid, llmBinding=small)
         else:
-            await rpc(source, {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
-                               "_meta": {"llmBinding": small}})
+            await _restore(rpc, tmp_path, sid, source, llmBinding=small)
         state = host._sessions[sid]
         assert state.pending_llm_binding == small and not requests
         if replace:
@@ -1545,9 +1534,7 @@ async def test_pending_profile_rechecks_target_before_sending_history(tmp_path, 
         restore = {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}
         choice = {"llmBinding": small, "reasoningEffort": "high"}
         if source == "local":
-            host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
-            await rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "blocked"}],
-                                         "_meta": {"turnId": "local", **choice}})
+            await _local_reply(rpc, host, sid, **choice)
         else:
             await host._start_retirement(sid, host._sessions[sid], idle=True)
             await rpc(source, {**restore, "_meta": choice})
@@ -1583,8 +1570,6 @@ async def test_pending_profile_rechecks_target_before_sending_history(tmp_path, 
 
 
 async def cancel_preflight(rpc, host, handle, monkeypatch, *, retire, **meta):
-    from box_agent.context_input import DefaultContextEngine
-
     entered, release = asyncio.Event(), asyncio.Event()
     preview = DefaultContextEngine.apreview_request
 
@@ -1637,8 +1622,7 @@ async def cancelled_profile(tmp_path, monkeypatch):
         sid = await new(rpc, tmp_path, llmBinding=active)
         for turn in ("first", "second"):
             assert (await prompt(rpc, sid, turnId=turn))["_meta"]["ok"]
-        await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
-                                     "_meta": {"llmBinding": small, "reasoningEffort": "high"}})
+        await _restore(rpc, tmp_path, sid, llmBinding=small, reasoningEffort="high")
         await cancel_preflight(rpc, host, sid, monkeypatch, retire=True)
         assert host._dormant[sid].pending_after_cancel.llm_binding == small
         requests.clear()
@@ -1646,24 +1630,21 @@ async def cancelled_profile(tmp_path, monkeypatch):
         yield rpc, host, requests, sid, active, small, rotate
 
 
-@pytest.mark.parametrize("attempt", ["edit", "budget", "reselect", "invalid", "duplicate"])
-async def test_cancelled_wake_validates_route_before_binding(cancelled_profile, attempt):
+@pytest.mark.parametrize("edit", [True, False])
+async def test_cancelled_wake_validates_route_before_binding(cancelled_profile, edit):
     rpc, host, requests, sid, active, small, rotate = cancelled_profile
     snapshot = host._dormant[sid]
-    meta = {
-        "edit": {"historyEdit": {"targetTurnId": "second", "expectedRevisionId": "initial"}},
-        "budget": {"llmBinding": {**active, "maxTokens": 4096}},
-        "reselect": {"llmBinding": active},
-        "invalid": {"llmBinding": small, "raccoonThinkingLevel": "off"},
-        "duplicate": {},
-    }[attempt]
-    with pytest.raises(RequestError) as error:
-        await prompt(rpc, sid, turnId="second" if attempt == "duplicate" else "retry", **meta)
-    if attempt != "duplicate":
-        assert error.value.code == -32602
-    assert not requests and sid not in host._sessions and host._dormant[sid] is snapshot
 
-    if attempt == "edit":
+    async def reject(turn="retry", **meta):
+        with pytest.raises(RequestError) as error:
+            await prompt(rpc, sid, turnId=turn, **meta)
+        if turn == "retry":
+            assert error.value.code == -32602
+        assert not requests and sid not in host._sessions and host._dormant[sid] is snapshot
+
+    if edit:
+        meta = {"historyEdit": {"targetTurnId": "second", "expectedRevisionId": "initial"}}
+        await reject(**meta)
         # The rejected edit must not have advanced the history revision or consumed its turn ID.
         rotate("active")
         reply = await prompt(rpc, sid, turnId="retry", **meta)
@@ -1674,6 +1655,12 @@ async def test_cancelled_wake_validates_route_before_binding(cancelled_profile, 
         assert (await prompt(rpc, sid, turnId="next"))["_meta"]["ok"]
         assert [req.url.host for req in requests] == ["chosen.invalid"]
     else:
+        # Each rejected attempt must leave the same snapshot and turn ID available.
+        await reject(llmBinding={**active, "maxTokens": 4096})
+        await reject(llmBinding=active)
+        await reject(llmBinding={**active, "profileRevision": "missing"})
+        await reject(llmBinding=small, raccoonThinkingLevel="off")
+        await reject("second")
         rotate("confirmed", "updated")
         updated = {**active, "profileRevision": "updated"}
         assert (await prompt(rpc, sid, turnId="retry", llmBinding=updated))["_meta"]["ok"]
@@ -1732,7 +1719,7 @@ async def test_cancel_during_wake_target_lookup_preserves_snapshot(cancelled_pro
     ("current_prompt", False),
 ])
 async def test_cancel_during_preflight_keeps_only_previously_accepted_choice(tmp_path, monkeypatch, source, retire):
-    def profile(binding, *, fallback_client):
+    def profile(binding, *, fallback_client, allow_revision_recovery=True):
         client = fallback_client.for_model(binding["model"], max_output_tokens=binding["maxTokens"])
         url = f"https://{binding['model']}.xiaohuanxiong.com/v1"
         client.api_base = client._client.api_base = url
@@ -1748,19 +1735,14 @@ async def test_cancel_during_preflight_keeps_only_previously_accepted_choice(tmp
         handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
         assert (await prompt(rpc, handle, turnId="first"))["_meta"]["ok"]
         if source == "local":
-            host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
-            await rpc("session/prompt", {
-                "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}],
-                "_meta": {"turnId": "local", **choice},
-            })
+            await _local_reply(rpc, host, handle, **choice)
         elif source != "current_prompt":
-            await rpc(source, {"sessionId": handle, "cwd": str(tmp_path), "mcpServers": [],
-                               "_meta": {**choice, "idleSessionResume": True}})
+            await _restore(rpc, tmp_path, handle, source, **choice, idleSessionResume=True)
 
         requests.clear()
         meta = choice if source == "current_prompt" else {}
         await cancel_preflight(rpc, host, handle, monkeypatch, retire=retire, **meta)
-        assert not any(json.loads(req.content).get("stream") for req in requests)
+        assert not _stream_bodies(requests)
         if source in ("session/resume", "session/load"):
             assert host._sessions[handle].host_can_resume
             assert host._sessions[handle].resume_params.field_meta["idle_session_resume"] is True
@@ -1775,22 +1757,16 @@ async def test_cancel_during_preflight_keeps_only_previously_accepted_choice(tmp
 
 async def test_device_wake_applies_pending_choice_before_next_user_prompt(tmp_path):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
-        host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
         host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
-        old = _builtin_binding("large", maxTokens=4000)
-        small = {**old, "model": "small", "contextWindow": 48000}
+        old, small = _window_bindings()
         handle = await new(rpc, tmp_path, device={"version": 1}, llmBinding=old, raccoonThinkingLevel="level_2")
         assert (await prompt(rpc, handle, turnId="parent"))["_meta"]["ok"]
         requests.clear()
-        await rpc("session/prompt", {
-            "sessionId": handle, "prompt": [{"type": "text", "text": "blocked"}],
-            "_meta": {"turnId": "local", "llmBinding": small, "raccoonThinkingLevel": "off"},
-        })
+        await _local_reply(rpc, host, handle, llmBinding=small, raccoonThinkingLevel="off")
         assert not requests and host._sessions[handle].pending_llm_binding == small
         await rpc("_device/event", pending_device_result(host, handle))
         await finish_device_wake(host, handle)
-        calls = [b for req in requests if (b := json.loads(req.content)).get("stream")]
-        assert [(b["model"], b["raccoon_thinking_level"]) for b in calls] == [("small", "off")]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in _stream_bodies(requests)] == [("small", "off")]
         assert host._sessions[handle].pending_model is None
 
 
@@ -1804,15 +1780,11 @@ async def test_device_wake_applies_pending_choice_before_next_user_prompt(tmp_pa
 async def test_cancelled_runtime_replacement_keeps_pending_model_preflight(tmp_path, method, target):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small", "larger"), CAPABILITY)
-        old = _builtin_binding("large", maxTokens=4000)
-        small = {**old, "model": "small", "contextWindow": 48000}
+        old, small = _window_bindings()
         larger = {**old, "model": "larger", "contextWindow": 350000}
         handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
         assert (await prompt(rpc, handle, turnId="first"))["_meta"]["ok"]
-        params = {"cwd": str(tmp_path), "mcpServers": []}
-        await rpc(method, {**params, "sessionId": handle, "_meta": {
-            "llmBinding": small, "raccoonThinkingLevel": "off",
-        }})
+        await _restore(rpc, tmp_path, handle, method, llmBinding=small, raccoonThinkingLevel="off")
         host._start_cancelled_retirement(handle, host._sessions[handle])
         await host._wait_for_retirement(handle)
         assert handle in host._dormant
@@ -1831,7 +1803,7 @@ async def test_cancelled_runtime_replacement_keeps_pending_model_preflight(tmp_p
             meta["llmBinding"] = small
         elif target == "replace":
             meta["llmBinding"] = larger
-        await rpc(method, {**params, "sessionId": handle, "_meta": meta})
+        await _restore(rpc, tmp_path, handle, method, **meta)
         state = host._sessions[handle]
         if target == "replace":
             assert state.llm_binding == larger and state.pending_model is None
@@ -1841,9 +1813,8 @@ async def test_cancelled_runtime_replacement_keeps_pending_model_preflight(tmp_p
                          historyEdit={"targetTurnId": "first", "expectedRevisionId": "initial"})
             assert state.pending_llm_binding == small
         assert (await prompt(rpc, handle, turnId="next"))["_meta"]["ok"]
-        calls = [json.loads(req.content) for req in requests]
         expected = [("larger", "level_3")] if target == "replace" else [("large", "level_2"), ("small", "level_3")]
-        assert [(b["model"], b["raccoon_thinking_level"]) for b in calls if b.get("stream")] == expected
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in _stream_bodies(requests)] == expected
         assert state.pending_model is None
 
 
@@ -1851,16 +1822,14 @@ async def test_cancelled_runtime_replacement_keeps_pending_model_preflight(tmp_p
 async def test_cross_handle_restore_keeps_pending_target_and_accepts_new_preference(tmp_path, method):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         host._llm._client.raccoon_thinking_models = {"large": CAPABILITY, "small": CAPABILITY}
-        old = _builtin_binding("large", maxTokens=4000)
-        small = {**old, "model": "small", "contextWindow": 48000}
+        old, small = _window_bindings()
         handle = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="level_2")
         legacy = _legacy_handle(handle)
-        params = {"cwd": str(tmp_path), "mcpServers": []}
         for alias, meta in (
             (legacy, {"llmBinding": small, "raccoonThinkingLevel": "level_5"}),
             (handle, {"raccoonThinkingLevel": "level_3"}),
         ):
-            await rpc(method, {**params, "sessionId": alias, "_meta": meta})
+            await _restore(rpc, tmp_path, alias, method, **meta)
             state = host._sessions[alias]
             assert state.llm_binding == old and state.raccoon_thinking_level == "level_2"
             assert state.pending_llm_binding == small
@@ -1876,7 +1845,7 @@ async def test_implicit_session_resolves_each_profile_once_off_loop(tmp_path, mo
     loop_thread = get_ident()
     reads = []
 
-    def profile(binding, *, fallback_client):
+    def profile(binding, *, fallback_client, allow_revision_recovery=True):
         reads.append((binding["profileRevision"], get_ident() == loop_thread))
         return fallback_client.for_model(binding["model"])
 
@@ -1904,7 +1873,7 @@ async def test_slow_profile_does_not_block_unrelated_session_creation(tmp_path, 
 
     entered, release = Event(), Event()
 
-    def profile(binding, *, fallback_client):
+    def profile(binding, *, fallback_client, allow_revision_recovery=True):
         entered.set()
         assert release.wait(8)
         return fallback_client.for_model(binding["model"])
