@@ -310,12 +310,13 @@ def test_native_downloads_keep_windows_trust_with_model_only_ca(
 
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as contents:
-        contents.writestr("cua-driver.exe", b"fixture driver")
+        contents.writestr("fixture.bin", b"fixture driver")
     payload = archive.getvalue()
     install_dir = tmp_path / "driver"
     monkeypatch.setenv("RACCOON_CUA_RESOURCE_DIR", str(install_dir))
     # Exercise the real download, digest and extraction. Never execute the fixture.
-    monkeypatch.setattr(cua_install, "verify", lambda driver: None)
+    monkeypatch.setattr(cua_install, "executable", lambda root: root / "fixture.bin")
+    monkeypatch.setattr(cua_install, "verify_version", lambda driver: None)
     with endpoint(tmp_path, chain, case, body=payload) as (url, requests):
         monkeypatch.setattr(cua_install, "release", lambda base: (url, hashlib.sha256(payload).hexdigest()))
         destination = tmp_path / "runtime.zip"

@@ -108,7 +108,7 @@ from box_agent.auth import (
 )
 from box_agent.client_info import should_attach_client_headers
 from box_agent.config import MCPConfig
-from box_agent.network_tls import async_http_client, windows_trust_enabled
+from box_agent.network_tls import async_http_client, desktop_network_enabled
 
 from .base import Tool, ToolInvocationContext, ToolResult
 from .browser_runtime_scope import (
@@ -1837,7 +1837,7 @@ def _mcp_http_client(
     timeout: httpx.Timeout | None = None,
     auth: httpx.Auth | None = None,
 ) -> httpx.AsyncClient:
-    if not windows_trust_enabled():
+    if not desktop_network_enabled():
         return create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
     return async_http_client(
         headers=headers, timeout=timeout if timeout is not None else httpx.Timeout(30.0),
@@ -1925,7 +1925,7 @@ def _mcp_http_client_options(url: str | None) -> dict:
         return {"httpx_client_factory": _private_mcp_http_client}
     if _should_attach_mcp_session_header(url or ""):
         return {"httpx_client_factory": _session_mcp_http_client}
-    if windows_trust_enabled():
+    if desktop_network_enabled():
         return {"httpx_client_factory": _mcp_http_client}
     return {}
 

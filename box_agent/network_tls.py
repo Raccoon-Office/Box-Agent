@@ -1,4 +1,4 @@
-"""Windows outbound trust shared by the agent's network clients."""
+"""Desktop outbound trust shared by the agent's network clients."""
 
 import os
 import ssl
@@ -8,6 +8,8 @@ from sys import platform
 import certifi
 import httpx
 from httpx._utils import get_environment_proxies
+
+from .desktop_proxy import DesktopTransport, desktop_resolver
 
 
 @lru_cache(maxsize=1)
@@ -35,17 +37,36 @@ def windows_trust_enabled() -> bool:
     return platform == "win32" and os.environ.get("RACCOON_DISABLE_SYSTEM_CA") != "1"
 
 
+def system_trust_enabled() -> bool:
+    return platform in ("win32", "darwin") and os.environ.get("RACCOON_DISABLE_SYSTEM_CA") != "1"
+
+
+def desktop_network_enabled() -> bool:
+    return system_trust_enabled() or desktop_resolver.get() is not None
+
+
+@lru_cache(maxsize=1)
+def _macos_trust() -> ssl.SSLContext:
+    # SecTrust validates the Keychain trust policy. Keep the bundled roots as
+    # additional anchors, without exporting arbitrary Keychain certificates.
+    import truststore
+
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 def _has_explicit_ca() -> bool:
     return bool(os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"))
 
 
 def build_ssl_context(*, trust_env: bool = True) -> ssl.SSLContext | None:
-    if not windows_trust_enabled():
+    if not system_trust_enabled():
         return None
     if trust_env and _has_explicit_ca():
         # Delegate file / directory precedence and invalid-path errors to HTTPX.
         return httpx.create_ssl_context(trust_env=True)
-    return _windows_trust()[0]
+    return _macos_trust() if platform == "darwin" else _windows_trust()[0]
 
 
 def windows_ca_counts() -> tuple[int, int] | None:
@@ -68,7 +89,22 @@ def async_http_client(*, factory=None, **options) -> httpx.AsyncClient:
     if verify is True:
         context = build_ssl_context(trust_env=options.get("trust_env", True))
     else:
-        context = verify if windows_trust_enabled() and isinstance(verify, ssl.SSLContext) else None
+        context = verify if system_trust_enabled() and isinstance(verify, ssl.SSLContext) else None
+    resolve = desktop_resolver.get()
+    if (resolve and options.get("trust_env", True) and not options.get("mounts")
+            and options.get("proxy") is None and options.get("transport") is None):
+        transport_options = {
+            key: options[key] for key in ("limits", "http1", "http2", "cert") if key in options
+        }
+        def make_transport(route):
+            proxy = _proxy_with_tls(route, context) if context and route else route
+            return httpx.AsyncHTTPTransport(
+                verify=context if context is not None else verify, proxy=proxy, **transport_options,
+            )
+
+        # An explicit transport also prevents HTTPX from freezing an OS proxy
+        # snapshot into scheme mounts at client construction.
+        options["transport"] = DesktopTransport(resolve, make_transport)
     if context is not None:
         options["verify"] = context
         if options.get("proxy") is not None:
@@ -94,11 +130,12 @@ def async_http_client(*, factory=None, **options) -> httpx.AsyncClient:
 def websocket_tls_options(url: str) -> dict[str, ssl.SSLContext]:
     # websockets uses Python's additive system and OpenSSL trust configuration.
     # Preserve that policy for explicit CA paths on both ends of a proxy tunnel.
-    if not windows_trust_enabled() or _has_explicit_ca():
+    if _has_explicit_ca():
+        return {}
+    context = build_ssl_context()
+    if context is None:
         return {}
     from websockets.uri import get_proxy, parse_uri
-
-    context = _windows_trust()[0]
 
     uri = parse_uri(url)
     proxy = get_proxy(uri)
