@@ -674,3 +674,19 @@ async def test_malformed_empty_dependencies_preserve_text_and_log_position(hando
     warning = next(msg for msg in caplog.messages if "Invalid cloud handoff" in msg)
     assert f"json_offset={error.value.pos}, chars={len(llm.output)}" in warning
     assert "请等待用户补充" not in warning
+
+
+@pytest.mark.asyncio
+async def test_invalid_handoff_warning_omits_dependency_path(handoff_session, tmp_path, caplog):
+    adapter, session_id, llm = handoff_session
+    missing = tmp_path / "private-handoff-report.xlsx"
+    llm.output = json.dumps({"dependency_paths": [str(missing)], "instruction": "Continue"})
+
+    response = await send(adapter, session_id)
+
+    assert response.field_meta["cloudHandoff"] is False
+    assert response.field_meta["errorCode"] == "invalid_cloud_handoff"
+    warning = next(msg for msg in caplog.messages if "Invalid cloud handoff" in msg)
+    assert f"json_offset=None, chars={len(llm.output)}" in warning
+    assert str(missing) not in warning
+    assert missing.name not in warning
