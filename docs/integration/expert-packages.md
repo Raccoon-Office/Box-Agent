@@ -127,8 +127,9 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 
 准备完成后再检查实际会话能力：
 
-- 专家会话直接使用已发布的内置技能和当前专家包。新建、加载、恢复及普通消息不等待外部技能目录刷新。技能缺失、损坏、停用或无权读取只影响对应的技能调用，工具将失败原因返回给 Agent。声明为内置或随包的技能不能由同名用户技能替代。
-- 用户上传和市场技能在明确选择、查询、读取或委派时刷新。即使列为必需项，缺少外部技能或其传递依赖也不阻塞会话。读取失败由对应工具返回，补装后可在原会话重试。
+- 本地专家会话直接使用已发布的内置技能和当前专家包，新建时不等待外部目录刷新。明确绑定 `BUILTIN` 的专家优先使用内置版本，普通会话保留原有顺序。随包技能仍按包内路径绑定。
+- 云端（`BOX_AGENT_RUNTIME_LOCATION=cloud`）在 `session/new` 时预检必需依赖。只有涉及外部技能时才刷新目录。缺少用户技能时返回 `EXPERT_DEPENDENCIES_NOT_READY`，保留 `source: null`、`state: "missing"` 和依赖名称，供 Desktop 引导用户确认同步并重新发送。纯内置和随包技能无需等待外部扫描。
+- 会话建立后，明确选择、查询、读取或委派外部技能时按需刷新。读取失败由工具返回给 Agent，补装后可在原会话重试。`session/load` 和 `session/resume` 不重复触发首次同步预检。
 - 专家团的成员、阶段和分工按完整列表装配。必需分工引用未声明的成员时，在执行任务前拒绝装配。包中 `required: false` 的技能进入所属专家的 `optionalSkills`。
 - 专家包下载不会自动安装 HUB/市场技能。宿主需通过已有安装或资源同步流程，将技能和匹配的 `.skill-installation.json` 安装凭据放入云端实际技能来源；不能只复制同名目录或伪造标记。
 - MARKET 的 `skillId` 在读取、依赖解析及子 Agent 委派时继续校验。可选入口的依赖身份不符时，拒绝该入口，不拿其他专家的同名技能正文替代；目录或安装标记变化后重新判断。
@@ -174,7 +175,7 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 
 ## 4. 恢复与重新选择
 
-宿主应保存业务专家 ID、所选包 digest 等选择信息，并在 `session/load`、`session/resume` 中重新提供下载引用或完整对象。需要时为同一 digest 获取新票据。两种恢复入口复用新建时的准备和依赖校验；省略专家元数据会按无专家选择装配，不会从历史自动恢复原选择。
+宿主应保存业务专家 ID、所选包 digest 等选择信息，并在 `session/load`、`session/resume` 中重新提供下载引用或完整对象。需要时为同一 digest 获取新票据。两种恢复入口复用新建时的包准备和绑定检查。省略专家元数据会按无专家选择装配，不会从历史自动恢复原选择。
 
 以下 `sessionId` 必须替换为此前 `session/new` 返回的值，按不透明 ID 原样保存和回传；`cwd` 保持原会话目录：
 
@@ -236,7 +237,8 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 | `EXPERT_PACKAGE_INVALID` | 包格式、类型、文件完整性、路径或资源准备失败 | 检查分发包与运行端诊断，修复后再试。 |
 | `EXPERT_PACKAGE_CACHE_INVALID` | 已有缓存被修改、缺失或路径非法 | 通过运维流程处理受影响 digest 的缓存后重试；更换 URL 本身不会修复缓存。 |
 | `EXPERT_PACKAGE_PREPARATION_TIMEOUT` | 包准备超时 | 检查网络、磁盘与包体积，排除原因后有限重试。 |
-| `EXPERT_DEPENDENCIES_NOT_READY` | 绑定声明冲突、来源不支持或必需工具未注册 | 根据 `dependencies` 中的来源、名称和状态调整会话能力。 |
+| `EXPERT_DEPENDENCIES_NOT_READY` | 云端新建时缺少必需技能、绑定声明冲突、来源不支持或必需工具未注册 | 根据 `dependencies` 中的来源、名称和状态同步技能或调整会话能力。 |
+| `SKILL_VALIDATION_TIMEOUT` | 云端新建时外部目录刷新超时 | 稍后重试，不能由超时推断技能缺失。 |
 | `EXPERT_TEAM_INVALID_WORKSTREAM` | 必需分工缺少有效 `memberId` 或 `title` | 修复团队声明。 |
 | `EXPERT_TEAM_INVALID_MEMBER_REFERENCE` | 必需分工引用了未定义成员 | 根据 `missingMemberIds` 修复团队声明。 |
 
