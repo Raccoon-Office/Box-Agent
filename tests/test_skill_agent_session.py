@@ -7,6 +7,7 @@ import pytest
 from box_agent.agent_session import AgentSession
 from box_agent.events import DoneEvent, StopReason
 from box_agent.session_log import SessionLog
+from box_agent.skill_context import read_reference
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_tool import GetSkillTool
 from tests.test_agent_session import session_config
@@ -44,13 +45,14 @@ async def test_session_uses_supplied_runtime_for_ordinary_selected_material(tmp_
                 if message.role == "user" and message.source == "user"] == [
             "Use the assigned method",
         ]
-        runtime_messages = [message for message in session.agent.messages
-                            if message.role == "user" and message.source == "runtime"]
-        assert len(runtime_messages) == 1
-        assert "METHOD_BODY" in str(runtime_messages[0].content)
-        restored_runtime = [message for message in log.replay().messages
-                            if message.role == "user" and message.source == "runtime"]
-        assert [message.content for message in restored_runtime] == [runtime_messages[0].content]
+
+        def skill_references(messages):
+            return [m.content for m in messages if m.role == "user" and m.source == "runtime"
+                    and isinstance(m.content, str) and read_reference(m.content) is not None]
+
+        reference, = skill_references(session.agent.messages)
+        assert "METHOD_BODY" in reference
+        assert skill_references(log.replay().messages) == [reference]
         assert runtime.turn_deliveries["demo"]["complete"]
         assert log.replay().skills[0]["name"] == "demo"
         assert [event.stop_reason for event in events if isinstance(event, DoneEvent)] == [StopReason.END_TURN]
