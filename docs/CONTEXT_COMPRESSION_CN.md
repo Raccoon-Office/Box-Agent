@@ -318,7 +318,9 @@ ACP 切到较小输入预算的模型时，先按目标模型投影完整请求�
 
 通过 `session/resume`、`session/load` 或重复 `session/new` 重建仍活跃的会话时，也遵循此流程。恢复只暂存目标绑定，下一次 prompt 才执行切换，显式传入的新选择优先。恢复本身不会调用模型。
 
-同一进程内回收空闲会话后，Box-Agent 仍可依据快照中的原预算，使用原摘要路由压缩历史。若原模型使用 Profile，必须先确认服务商和端点与快照一致。进程重启或原路由不可用时，由宿主显式选定的有效目标模型执行普通有界压缩。详见 [ACP 恢复规则](reasoning-configuration.md#unified-hosted-model-selection)。
+普通空闲回收或进程重启后，宿主恢复会话时直接绑定通过校验的目标模型。下一次请求使用该模型执行普通有界压缩，Box-Agent 不会仅为生成历史摘要而重新加载原 Profile。
+
+直接发送 prompt 仍可先唤醒原会话，再执行模型切换。若因取消而替换运行实例，已接受的待切换配置会保留。此时若原 Profile 不可用或安全输入预算已缩小，则由通过校验的目标模型执行普通有界压缩。详见 [ACP 恢复规则](reasoning-configuration.md#unified-hosted-model-selection)。
 
 普通请求在所需图片未能纳入输入时，返回 `ErrorEvent.error_code = INPUT_IMAGE_NOT_ADOPTED`，ACP 对应 `errorCode`。原始 `INPUT_IMAGE_NOT_ADOPTED:required_image_unavailable_or_over_budget` 文本及 `error_details.reason` 保留用于诊断。宿主应按错误码在展示时翻译，并兼容旧版本仅返回该文本的记录；模型切换失败仍使用上述模型切换错误码。
 

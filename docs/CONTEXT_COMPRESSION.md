@@ -37,11 +37,15 @@ The same preflight applies when `session/resume`, `session/load`, or repeated
 `session/new` rebinds an existing live session with a smaller model (for example,
 while changing its execution profile). Restore keeps the accepted model and
 defers the requested binding to the next prompt, which may override that choice.
-Restore itself does not call a model. After idle cleanup in the same process,
-Box-Agent can still use the previous budget and summary route from a session
-snapshot if it can verify the saved profile's provider and endpoint. After a
-process restart, or if the previous route is unavailable, an explicitly
-selected valid target handles ordinary bounded compaction. See the
+Restore itself does not call a model. After ordinary idle cleanup or a process
+restart, a host restore binds the validated target directly. The next request
+uses ordinary bounded compaction on that route. Box-Agent does not reopen the
+previous profile just to summarize history.
+
+A direct prompt can still wake the previous session before switching models.
+Runtime replacement after cancellation preserves an accepted pending switch.
+If the previous profile is unavailable or its safe input budget has decreased,
+the verified target handles ordinary compaction instead. See the
 [ACP restore rules](reasoning-configuration.md#unified-hosted-model-selection).
 
 ## Request lifecycle

@@ -1017,7 +1017,7 @@ async def test_deferred_resume_level_belongs_to_target_across_budget_changes_and
 
 
 @pytest.mark.parametrize("reject_preflight,initial,restore_after_idle", [
-    (False, None, False), (True, None, False), (True, "max", False), (True, "max", True),
+    (False, None, False), (True, None, False), (True, "max", False), (False, "max", True),
 ])
 async def test_native_fallback_after_deferred_hosted_off(
     tmp_path, monkeypatch, reject_preflight, initial, restore_after_idle,
@@ -1036,6 +1036,12 @@ async def test_native_fallback_after_deferred_hosted_off(
                 await host._start_retirement(handle, host._sessions[handle], idle=True)
             await host.resume_session(str(tmp_path), handle, llmBinding=target, raccoonThinkingLevel="off")
             prompt = [{"type": "text", "text": "hello"}]
+            if restore_after_idle:
+                assert host._sessions[handle].pending_model is None and not calls
+                assert (await host.prompt(handle, prompt)).field_meta["ok"]
+                body = _stream_body(calls)
+                assert body["model"] == "hosted" and body["raccoon_thinking_level"] == "off"
+                return
             if reject_preflight:
                 monkeypatch.setattr(DefaultContextEngine, "apreview_request", _blocked_preflight)
                 failed = await host.prompt(handle, prompt)
@@ -1428,10 +1434,12 @@ async def profile_agent(tmp_path, monkeypatch):
     registry = tmp_path / "profiles.json"
     monkeypatch.setenv("BOX_AGENT_MODEL_PROFILES_FILE", str(registry))
 
-    def publish(*routes):
+    def publish(*routes, windows=None):
         profiles = {rev: {"profileId": key, "profileRevision": rev, "provider": provider,
                           "apiBase": url, "apiKey": "test", "defaultModel": "large"}
                     for key, rev, url, provider in routes}
+        for revision, window in (windows or {}).items():
+            profiles[revision]["contextWindow"] = window
         registry.write_text(json.dumps({"version": 1, "profiles": profiles}))
 
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
@@ -1541,7 +1549,6 @@ async def test_pending_profile_rechecks_target_before_sending_history(tmp_path, 
         if source == "local":
             await _local_reply(rpc, host, sid, **choice)
         else:
-            await host._start_retirement(sid, host._sessions[sid], idle=True)
             await rpc(source, {**restore, "_meta": choice})
         state = host._sessions[sid]
         pending = state.pending_model
@@ -1614,14 +1621,15 @@ async def cancel_preflight(rpc, host, handle, monkeypatch, *, retire, **meta):
 async def cancelled_profile(tmp_path, monkeypatch):
     async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
         active = _profile_binding("large", "original", profile_id="large", maxTokens=4000)
+        del active["contextWindow"]
         small = {**active, "profileId": "small", "profileRevision": "chosen", "model": "gpt-5", "contextWindow": 48000}
         target = ("small", "chosen", "https://chosen.invalid/v1", "openai")
 
-        def rotate(endpoint, revision="replacement"):
+        def rotate(endpoint, revision="replacement", window=300_000):
             routes = [target]
             if endpoint:
                 routes.append(("large", revision, f"https://{endpoint}.invalid/v1", "openai"))
-            publish(*routes)
+            publish(*routes, windows={revision: window} if endpoint else None)
 
         rotate("active", "original")
         sid = await new(rpc, tmp_path, llmBinding=active)
@@ -1672,6 +1680,26 @@ async def test_cancelled_wake_validates_route_before_binding(cancelled_profile, 
         assert host._sessions[sid].llm_binding == updated
         assert [req.url.host for req in requests] == ["confirmed.invalid"]
     assert host._sessions[sid].pending_model is None
+
+
+@pytest.mark.parametrize("restore", ["session/prompt", "session/resume"])
+async def test_cancelled_switch_uses_verified_target_when_previous_budget_shrinks(
+    tmp_path, cancelled_profile, restore,
+):
+    rpc, host, requests, sid, _, small, rotate = cancelled_profile
+    snapshot = host._dormant[sid]
+    rotate("active", window=32_000)  # Same endpoint, now smaller than the pending 48k target.
+    if restore == "session/prompt":
+        with pytest.raises(RequestError):
+            await prompt(rpc, sid, turnId="second")
+        assert host._dormant[sid] is snapshot and sid not in host._sessions
+    else:
+        await _restore(rpc, tmp_path, sid, restore, llmBinding=small, reasoningEffort="high")
+        assert host._sessions[sid].pending_model is None and host._sessions[sid].llm_binding == small
+    assert not requests
+    assert (await prompt(rpc, sid, turnId="retry"))["_meta"]["ok"]
+    assert [r.url.host for r in requests] == ["chosen.invalid"]
+    assert _stream_body(requests)["reasoning_effort"] == "high"
 
 
 @pytest.mark.parametrize("endpoint", ["active", "drift", None])

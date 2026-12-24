@@ -2007,13 +2007,24 @@ class BoxACPAgent:
 
     async def _reopen_committed_client(self, sleeping: _DormantSession) -> LLMClient | None:
         """An unavailable profile cannot serve history, even for compaction."""
+        profile = (sleeping.llm_binding or {}).get("source") == "profile"
+        client = None
         try:
-            return await self._resolve_session_client(
+            client = await self._resolve_session_client(
                 sleeping.llm_binding, existing_session=True, expected_route=sleeping,
             )
+            # A rotated profile can keep its endpoint but lose the budget needed
+            # to resume a cancelled switch. Use the verified target in that case.
+            if profile and sleeping.pending_after_cancel is not None:
+                limits = self._context_capabilities_for_binding(sleeping.llm_binding, llm=client)
+                if derive_context_token_limit(*limits) < sleeping.token_limit:
+                    raise ValueError("Previous profile input budget decreased")
+            return client
         except (ValueError, RequestError) as exc:
-            if (sleeping.llm_binding or {}).get("source") != "profile":
+            if not profile:
                 raise
+            if client is not None:
+                await client.aclose()
             log.info("session/previous_profile_unavailable", error_type=type(exc).__name__)
             return None
 
@@ -3130,12 +3141,13 @@ class BoxACPAgent:
             reasoning_effort, raccoon_thinking_level, hosted_level_target, deep_think = _prompt_preferences(
                 pending or sleeping, wake_meta, bound_target, utility,
             )
-        # Only host restores can defer a switch. An internal wake already selected a usable route.
+        # A cold host restore binds its target directly. Only a cancelled
+        # in-flight switch can carry a preflight across runtime replacement.
         accepted_limit = 0
         if not internal_wake:
             if previous is not None and previous.session_llm is not None:
                 accepted_limit = previous.agent.token_limit
-            elif sleeping is not None:
+            elif sleeping is not None and sleeping.pending_after_cancel is not None:
                 accepted_limit = sleeping.token_limit
         defer_switch = (session_token_limit < accepted_limit and llm_binding is not None
                         and llm_binding != committed.llm_binding)
