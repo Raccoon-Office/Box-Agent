@@ -1534,6 +1534,102 @@ async def test_model_change_keeps_profile_route_until_revision_changes(tmp_path,
         assert [(r.url.host, json.loads(r.content)["model"]) for r in requests] == [("other.invalid", "small")]
 
 
+@pytest.mark.parametrize("source", ["connectors", "delegation", "import"])
+async def test_rejected_prompt_keeps_idle_route_before_direct_wake(tmp_path, monkeypatch, source):
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        if source == "delegation":
+            await rpc("initialize", {"protocolVersion": 1, "_meta": {"deviceDelegationReceiver": {"version": 1}}})
+        publish(("host", "original", "https://active.invalid/v1", "openai"))
+        sid = await new(rpc, tmp_path, llmBinding=_profile_binding("large", "original"))
+        turn = "retry"
+        if source == "import":
+            from box_agent.session_import import _write_history
+
+            turn = "8d454820-9fca-4ab2-9534-c754215eddcc"
+            _write_history(host._sessions[sid].agent.session_log, [
+                {"turnId": turn, "role": "user", "text": "Imported question", "timestamp": 100},
+                {"turnId": turn, "role": "assistant", "text": "Imported answer", "timestamp": 101},
+            ])
+            attempts = [({}, -32603, "TURN_ALREADY_ACCEPTED")]
+        elif source == "delegation":
+            origin = {"parentSessionId": "cloud", "operationId": "op"}
+            assert (await prompt(rpc, sid, turnId="first", deviceDelegation=origin))["_meta"]["ok"]
+            stale = {**origin, "continuationOfTurnId": "stale"}
+            attempts = [
+                ({"deviceDelegation": stale}, -32602, "DEVICE_DELEGATION_CONTINUATION_MISMATCH"),
+                ({"deviceDelegation": origin}, -32602, "DEVICE_DELEGATION_TURN_MISMATCH"),
+            ]
+        else:
+            assert (await prompt(rpc, sid, turnId="first"))["_meta"]["ok"]
+            attempts = [({field: "invalid"}, -32603, None) for field in
+                        ("selectedConnectorIds", "connectorStatuses", "connectorStatusUnavailable")]
+        await host._start_retirement(sid, host._sessions[sid], idle=True)
+        snapshot = host._dormant[sid]
+        requests.clear()
+        publish(("host", "updated", "https://target.invalid/v1", "openai"))
+        choice = {"llmBinding": _profile_binding("gpt-5", "updated"), "reasoningEffort": "high"}
+        for meta, code, reason in attempts:
+            with pytest.raises(RequestError) as rejected:
+                await prompt(rpc, sid, turnId=turn, **choice, **meta)
+            assert rejected.value.code == code
+            if reason:
+                assert reason in (str(rejected.value) if code == -32602 else rejected.value.data["details"])
+            assert not requests and sid not in host._sessions and host._dormant.get(sid) is snapshot
+
+        with pytest.raises(RequestError) as missing:
+            await prompt(rpc, sid, turnId="next")
+        assert missing.value.code == -32602 and not requests
+        peer = await new(rpc, tmp_path, **choice)
+        assert (await prompt(rpc, peer, turnId="peer"))["_meta"]["ok"]
+        requests.clear()
+        if source == "delegation":
+            choice["deviceDelegation"] = {**origin, "operationId": "new-op"}
+        reply = await prompt(rpc, sid, turnId="retry", **choice, selectedConnectorIds=["calendar"],
+                             connectorStatuses=[], connectorStatusUnavailable="ignored")
+        assert reply["_meta"]["ok"] and host._sessions[sid].selected_connector_ids == {"calendar"}
+        assert [r.url.host for r in requests] == ["target.invalid"]
+        assert _stream_body(requests)["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize("device,blocks,error", [
+    ("other", 1, "DEVICE_EXPERT_DEVICE_MISMATCH"),
+    ("current", 2, "DEVICE_EXPERT_TEXT_ONLY"),
+])
+async def test_rejected_device_expert_wake_keeps_original_route(tmp_path, monkeypatch, device, blocks, error):
+    from unittest.mock import AsyncMock
+
+    from box_agent.device_delegation import DeviceDelegations
+
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        child = {"deviceId": "current", "sessionId": "child", "turnId": "child-turn"}
+        start = AsyncMock(return_value=child)
+        monkeypatch.setattr(DeviceDelegations, "start", start)
+        monkeypatch.setattr(DeviceDelegations, "query", AsyncMock(return_value={
+            "results": [{**child, "status": "succeeded", "summary": "done"}],
+        }))
+        original = ("host", "original", "https://active.invalid/v1", "openai")
+        publish(original)
+        sid = await new(rpc, tmp_path, device={"version": 1}, deviceExpert={"id": "expert"},
+                        llmBinding=_profile_binding("large", "original"))
+        assert (await prompt(rpc, sid, turnId="first", sourceDeviceId="current"))["_meta"]["ok"]
+        await host._start_retirement(sid, host._sessions[sid], idle=True)
+        snapshot = host._dormant[sid]
+        publish(("host", "updated", "https://target.invalid/v1", "openai"))
+        with pytest.raises(RequestError, match=error) as rejected:
+            await rpc("session/prompt", {
+                "sessionId": sid, "prompt": [{"type": "text", "text": "hello"}] * blocks,
+                "_meta": {"turnId": "retry", "sourceDeviceId": device,
+                          "llmBinding": _profile_binding("gpt-5", "updated"), "reasoningEffort": "high"},
+            })
+        assert rejected.value.code == -32602 and not requests and start.await_count == 1
+        assert sid not in host._sessions and host._dormant.get(sid) is snapshot
+        publish(original)
+        assert (await prompt(rpc, sid, turnId="retry", sourceDeviceId="current"))["_meta"]["ok"]
+        assert start.await_count == 2 and start.await_args.kwargs["session_id"] == "child"
+        assert host._sessions[sid].llm_binding == snapshot.llm_binding and not requests
+        assert host._sessions[sid].reasoning_effort == snapshot.reasoning_effort
+
+
 @pytest.mark.parametrize("method,alias", [("load", False), ("load", True), ("resume", True)])
 async def test_cancel_at_replay_boundary_keeps_original_route(tmp_path, monkeypatch, method, alias):
     async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
@@ -1821,6 +1917,14 @@ async def test_cancelled_switch_uses_verified_target_when_previous_budget_shrink
 @pytest.mark.parametrize("endpoint", ["active", "drift", None])
 async def test_cancelled_wake_uses_verified_target(cancelled_profile, endpoint):
     rpc, host, requests, sid, active, small, rotate = cancelled_profile
+    if endpoint is None:
+        snapshot = host._dormant[sid]
+        updated = {**active, "profileRevision": "replacement"}
+        with pytest.raises(RequestError) as rejected:
+            await prompt(rpc, sid, turnId="retry", llmBinding=updated, reasoningEffort="low",
+                         selectedConnectorIds="invalid")
+        assert rejected.value.code == -32603
+        assert not requests and sid not in host._sessions and host._dormant.get(sid) is snapshot
     rotate(endpoint)
     meta = {"llmBinding": active} if endpoint == "active" else {}
     for turn in ("retry", "again"):

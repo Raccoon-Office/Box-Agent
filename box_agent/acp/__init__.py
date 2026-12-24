@@ -1404,6 +1404,30 @@ class SessionState(AgentSession):
         elif self.resume_params is not None:
             self.resume_params.field_meta["llm_binding"] = self.llm_binding
 
+    def apply_prompt_connectors(
+        self, selected: set[str] | None, statuses: tuple[tuple[str, str, str], ...] | None,
+        unavailable: bool | None,
+    ) -> None:
+        if selected is not None and selected != self.selected_connector_ids:
+            self.remember_binding_change(selected_connector_ids=sorted(selected))
+            self.selected_connector_ids.clear()
+            self.selected_connector_ids.update(selected)
+        if statuses is not None:
+            if statuses != self.connector_statuses or self.connector_status_unavailable:
+                self.remember_binding_change(connector_statuses=[
+                    {"id": key, "name": name, "status": status} for key, name, status in statuses
+                ], connector_status_unavailable=False)
+            self.connector_statuses = statuses
+            self.connector_status_unavailable = False
+        elif unavailable is not None:
+            if unavailable != self.connector_status_unavailable:
+                self.remember_binding_change(connector_status_unavailable=unavailable)
+                if unavailable:
+                    self.remember_binding_change(connector_statuses=None)
+            self.connector_status_unavailable = unavailable
+            if unavailable:
+                self.connector_statuses = None
+
     def remember_binding_change(self, **values: Any) -> None:
         # Later prompts may revoke a connector or switch models after the initial
         # bind. A cold handle must not silently regain its original authority.
@@ -4526,7 +4550,9 @@ class BoxACPAgent:
             # Retain the result so attachment preparation and policy checks run only once.
             nonlocal prepared_turn
             meta = getattr(params, "field_meta", None) or {}
-            if state.device_expert_id and wake_turn is None and not _meta_string(meta, "sourceDeviceId"):
+            is_device_expert = bool(state.device_expert_id) and wake_turn is None
+            device_id = _meta_string(meta, "sourceDeviceId") if is_device_expert else None
+            if is_device_expert and not device_id:
                 raise RequestError(-32602, "DEVICE_NOT_SELECTED")
             continuation = meta.get("session_continuation")
             if isinstance(continuation, dict) and continuation.get("schema_version") == "officev3-session-continuation/v2":
@@ -4571,6 +4597,9 @@ class BoxACPAgent:
                 ).hexdigest()
             if wake_turn is None and input_value.input_id and state.agent.session_log is not None:
                 previous = state.agent.session_log.turn_binding(input_value.input_id)
+                # Imported turns reserve their ID without a fingerprint for matching retries.
+                if previous is not None and "input_fingerprint" not in previous and edit is None:
+                    raise ValueError("TURN_ALREADY_ACCEPTED")
                 if (previous is not None and "input_fingerprint" in previous
                         and (previous["input_fingerprint"] != input_fingerprint
                              or state.agent.session_log.has_committed_input(input_value.input_id))):
@@ -4596,7 +4625,30 @@ class BoxACPAgent:
             )
             if provenance is not None:
                 prepared_input.update(provenance, fingerprint=input_fingerprint)
-            prepared_turn = requested_turn_id, input_fingerprint, prepared_input, preview
+            # Check the final prompt after handoff expansion, before publishing a wake target or binding a turn ID.
+            connectors = None
+            if is_device_expert:
+                if broker is None:
+                    raise RequestError(-32602, "DEVICE_UNAVAILABLE")
+                if state.device_expert_device_id and state.device_expert_device_id != device_id:
+                    raise RequestError(-32602, "DEVICE_EXPERT_DEVICE_MISMATCH")
+                blocks = params.prompt
+                if (len(blocks) != 1 or getattr(blocks[0], "type", None) != "text"
+                        or not getattr(blocks[0], "text", "").strip()):
+                    raise RequestError(-32602, "DEVICE_EXPERT_TEXT_ONLY")
+            elif not state.utility_session:
+                selected = _connector_ids_from_meta(meta)
+                statuses = _connector_statuses_from_meta(meta)
+                unavailable = _connector_status_unavailable_from_meta(meta) if statuses is None else None
+                connectors = selected, statuses, unavailable
+            delegated_turn = None
+            if device_origin is not None:
+                from box_agent.device_delegation import delegated_approval_turn
+
+                delegated_turn = delegated_approval_turn(
+                    state.agent.session_log, device_origin, requested_turn_id, continuation_response,
+                )
+            prepared_turn = requested_turn_id, input_fingerprint, prepared_input, preview, connectors, delegated_turn
 
         async def bind_prompt():
             nonlocal implicit_id, handoff_template
@@ -4694,7 +4746,7 @@ class BoxACPAgent:
 
         if prepared_turn is None:
             prepare_turn(state)
-        requested_turn_id, input_fingerprint, prepared_input, preview = prepared_turn
+        requested_turn_id, input_fingerprint, prepared_input, preview, connectors, delegated_turn = prepared_turn
         broker = state.device_delegations
         context = prepared_input["context"]
         if edit is not None:
@@ -4743,11 +4795,6 @@ class BoxACPAgent:
         try:
             log_store = state.agent.session_log
             turn_id = state.prompt_target_turn
-            delegated_turn = None
-            if device_origin is not None:
-                from box_agent.device_delegation import delegated_approval_turn
-
-                delegated_turn = delegated_approval_turn(log_store, device_origin, turn_id, continuation_response)
             if wake_turn is None and log_store is not None and (turn_id or context):
                 def bind_input():
                     if turn_id:
@@ -4809,6 +4856,8 @@ class BoxACPAgent:
                                     params, session_id, state, turn_id, prepared_input,
                                 )
                             async with self_evolve_turn(state, **experience_options):
+                                if connectors is not None:
+                                    state.apply_prompt_connectors(*connectors)
                                 return await self._prompt_for_session(
                                     params, session_id, state, turn_id, context, prepared_input,
                                     *((prepared_model,) if prepared_model is not None else ()),
@@ -4901,13 +4950,7 @@ class BoxACPAgent:
             raise RequestError(-32602, "DEVICE_UNAVAILABLE")
         meta = params.field_meta or {}
         device_id = _meta_string(meta, "sourceDeviceId")
-        if state.device_expert_device_id and state.device_expert_device_id != device_id:
-            raise RequestError(-32602, "DEVICE_EXPERT_DEVICE_MISMATCH")
-        blocks = list(params.prompt)
-        if (len(blocks) != 1 or getattr(blocks[0], "type", None) != "text"
-                or not getattr(blocks[0], "text", "").strip()):
-            raise RequestError(-32602, "DEVICE_EXPERT_TEXT_ONLY")
-        instruction = blocks[0].text
+        instruction = params.prompt[0].text
         state.current_turn_id = turn_id
         state.turn_active = True
         broker.bind_grant_turn(
@@ -5298,32 +5341,6 @@ class BoxACPAgent:
                 # also supplies skip_connector_id when the entire card was skipped.
                 skill_tool.allow_component_setup = not (skip_video or skipped_connector_id)
                 skill_tool.skip_video_generation = skip_video
-            selected_connector_ids = _connector_ids_from_meta(prompt_meta)
-            if selected_connector_ids is not None:
-                if selected_connector_ids != state.selected_connector_ids:
-                    state.remember_binding_change(selected_connector_ids=sorted(selected_connector_ids))
-                state.selected_connector_ids.clear()
-                state.selected_connector_ids.update(selected_connector_ids)
-            connector_statuses = _connector_statuses_from_meta(prompt_meta)
-            if connector_statuses is not None:
-                if connector_statuses != state.connector_statuses or state.connector_status_unavailable:
-                    state.remember_binding_change(connector_statuses=[
-                        {"id": key, "name": name, "status": status} for key, name, status in connector_statuses
-                    ], connector_status_unavailable=False)
-                state.connector_statuses = connector_statuses
-                state.connector_status_unavailable = False
-            else:
-                connector_status_unavailable = _connector_status_unavailable_from_meta(
-                    prompt_meta
-                )
-                if connector_status_unavailable is not None:
-                    if connector_status_unavailable != state.connector_status_unavailable:
-                        state.remember_binding_change(connector_status_unavailable=connector_status_unavailable)
-                        if connector_status_unavailable:
-                            state.remember_binding_change(connector_statuses=None)
-                    state.connector_status_unavailable = connector_status_unavailable
-                    if connector_status_unavailable:
-                        state.connector_statuses = None
         user_decision_response = _user_decision_response_from_meta(prompt_meta)
         if user_decision_response is not None:
             user_text = (
