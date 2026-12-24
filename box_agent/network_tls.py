@@ -9,7 +9,7 @@ import certifi
 import httpx
 from httpx._utils import get_environment_proxies
 
-from .desktop_proxy import DesktopTransport, desktop_resolver
+from .desktop_proxy import DesktopTransport, Socks4Transport, desktop_resolver
 
 
 @lru_cache(maxsize=1)
@@ -97,6 +97,8 @@ def async_http_client(*, factory=None, **options) -> httpx.AsyncClient:
             key: options[key] for key in ("limits", "http1", "http2", "cert") if key in options
         }
         def make_transport(route):
+            if route and route.startswith("socks4://"):
+                return Socks4Transport(route, verify=context if context is not None else verify, **transport_options)
             proxy = _proxy_with_tls(route, context) if context and route else route
             return httpx.AsyncHTTPTransport(
                 verify=context if context is not None else verify, proxy=proxy, **transport_options,

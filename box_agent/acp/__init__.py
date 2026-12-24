@@ -8884,7 +8884,7 @@ async def run_acp_server(config: Config | None = None) -> None:
             continue
         installed_signal_handlers.append(shutdown_signal)
 
-    from ..desktop_proxy import desktop_resolver
+    from ..desktop_proxy import desktop_resolver, share_pending_lookups
 
     async def resolve_proxy(origin: str) -> dict:
         if connection is None:
@@ -8892,7 +8892,7 @@ async def run_acp_server(config: Config | None = None) -> None:
         return await connection.ext_method("network/resolve_proxy", {"origin": origin})
 
     proxy_token = desktop_resolver.set(
-        resolve_proxy if _os.environ.pop("BOX_AGENT_DESKTOP_PROXY", None) == "1" else None
+        share_pending_lookups(resolve_proxy) if _os.environ.pop("BOX_AGENT_DESKTOP_PROXY", None) == "1" else None
     )
     try:
         rcfg = config.llm.retry

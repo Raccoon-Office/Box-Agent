@@ -107,7 +107,7 @@ async def test_local_bypass_manual_configuration_and_errors(resolver, monkeypatc
         assert await desktop_proxy._route(httpx.URL(f"https://{host}"), resolver) is None
     assert await desktop_proxy._route(httpx.URL("https://service.example"), resolver) == "http://explicit.test:80"
     resolver.assert_not_called()
-    resolver.return_value = {"rule": "SOCKS bad:123; DIRECT"}
+    resolver.return_value = {"rule": "UNKNOWN bad:123"}
     async with network_tls.async_http_client() as client:
         with pytest.raises(httpx.ProxyError):
             await client.post("http://service.example")
@@ -124,6 +124,104 @@ async def test_explicit_transport_and_disabled_environment_untouched(resolver):
     async with network_tls.async_http_client(trust_env=False) as client:
         assert not isinstance(client._transport, desktop_proxy.DesktopTransport)
     resolver.assert_not_called()
+
+
+@pytest.mark.parametrize(("rule", "route"), [
+    ("SOCKS p:1080; PROXY q:80", "socks4://p:1080"),
+    ("SOCKS4 p:1080", "socks4://p:1080"),
+    ("QUIC q:99; SOCKS5 p:1080; DIRECT", "socks5://p:1080"),
+    ("QUIC q:99; PROXY p:8888", "http://p:8888"),
+    ("DIRECT; PROXY p:80", None),
+])
+def test_ordered_pac_choices(rule, route):
+    assert desktop_proxy._proxy(rule) == route
+    assert desktop_proxy._proxy("SOCKS p:1080; HTTPS p:443", ipv6_target=True) == "https://p:443"
+
+
+@pytest.mark.asyncio
+async def test_same_origin_shares_pending_lookup_only(resolver):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(origin):
+        if origin == "https://model.invalid":
+            started.set()
+            await release.wait()
+        return {"rule": "DIRECT"}
+
+    resolver.side_effect = delayed
+    shared = desktop_proxy.share_pending_lookups(resolver)
+    tasks = [
+        asyncio.create_task(desktop_proxy._route(httpx.URL(f"https://model.invalid/{i}"), shared))
+        for i in range(32)
+    ]
+    await asyncio.wait_for(started.wait(), timeout=2)
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    assert await asyncio.wait_for(shared("https://other.invalid"), timeout=1) == {"rule": "DIRECT"}
+    release.set()
+    assert await asyncio.gather(*tasks[1:]) == [None] * 31
+    assert resolver.await_count == 2
+    resolver.side_effect = TimeoutError()
+    with pytest.raises(httpx.ProxyError):
+        await desktop_proxy._route(httpx.URL("https://model.invalid"), shared)
+    resolver.side_effect = None
+    resolver.return_value = {"rule": "PROXY proxy.test:8000"}
+    assert await desktop_proxy._route(httpx.URL("https://model.invalid"), shared) == "http://proxy.test:8000"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["ok", "reject", "timeout"])
+async def test_socks4_connect_before_sending_once(resolver, monkeypatch, result):
+    hits = []
+    closed = asyncio.Event()
+
+    async def proxy(reader, writer):
+        try:
+            hits.append(await reader.readexactly(9))
+            if result == "timeout":
+                await reader.read()
+                return
+            writer.write(b"\x00")
+            await writer.drain()
+            writer.write(bytes([90 if result == "ok" else 91]) + bytes(6))
+            await writer.drain()
+            if result == "ok":
+                hits.append(await reader.readuntil(b"\r\n\r\n"))
+                writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            else:
+                hits.append(await reader.read())
+        finally:
+            writer.close()
+            closed.set()
+
+    async with await asyncio.start_server(proxy, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        resolver.return_value = {"rule": f"SOCKS 127.0.0.1:{port}; DIRECT"}
+        # Resolve a fixture name locally without making a DNS request.
+        original = desktop_proxy.anyio.getaddrinfo
+
+        async def lookup(host, port, **options):
+            if host == "model.invalid":
+                host = "192.0.2.1"
+            return await original(host, port, **options)
+
+        monkeypatch.setattr(desktop_proxy.anyio, "getaddrinfo", lookup)
+        async with network_tls.async_http_client(timeout=0.3 if result == "timeout" else 3) as client:
+            url = "http://model.invalid:8080/turn"
+            if result == "ok":
+                assert (await client.post(url)).status_code == 204
+            else:
+                with pytest.raises(httpx.ConnectTimeout if result == "timeout" else httpx.ProxyError):
+                    await client.post(url)
+            await asyncio.wait_for(closed.wait(), timeout=2)
+        assert hits[0] == bytes([4, 1, 31, 144, 192, 0, 2, 1, 0])
+        if result == "ok":
+            assert hits[1].startswith(b"POST /turn HTTP/1.1\r\n")
+        else:
+            assert hits[1:] == ([b""] if result == "reject" else [])
+        resolver.assert_awaited_once_with("http://model.invalid:8080")
 
 
 def test_keychain_plus_bundled_roots_respects_overrides(monkeypatch):
