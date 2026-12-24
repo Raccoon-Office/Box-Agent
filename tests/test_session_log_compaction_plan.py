@@ -149,33 +149,3 @@ def test_first_new_compaction_cuts_after_a_legacy_runtime_append(tmp_path, kind)
         system = Message(role="system", content="system")
         retained, _ = _select_recent_messages([system, *replayed])
         assert [m._surface_seq for m in retained] == [current["seq"], current["seq"] + 1, current["seq"] + 2]
-
-
-def test_legacy_compaction_can_end_at_cancelled_response_tail(tmp_path):
-    with closing(SessionLog.create(tmp_path, session_id="legacy-tail", cwd=tmp_path)) as log:
-        user = Message(role="user", content="request")
-        answer = Message(role="assistant", content="cutoff?")
-        log.mark_response_text(answer, prefix="", pending="?", trims=[])
-        log.append_unlogged_messages([user, answer], turn=1, step=1)
-        log.append("turn/end", {"turn": 1, "reason": {"kind": "cancelled"}})
-        following = Message(role="user", content="next")
-        log.append_unlogged_messages([user, answer, following], turn=2, step=1)
-        assert log.replay().messages == [user, answer, following]
-        # A previous runtime treats the compatibility append as an independent
-        # node. Its prefix replacement includes that node as the last source.
-        tail = next(e["seq"] for e in log.events if e["data"].get("responseTail"))
-        head = make_plan([user, answer, following]).head
-        log.append("user/message", {**head.model_dump(mode="json", exclude_none=True),
-                                    "source": "runtime"},
-                   surface_op={"op": "replace", "start": user._surface_seq, "end": tail},
-                   source_event_seqs=[user._surface_seq, answer._surface_seq, tail])
-        log.flush()
-        assert log.replay().messages == [head, following]
-        assert log.append_unlogged_messages([head, following], turn=2, step=2) == []
-
-    with closing(SessionLog.open(tmp_path, session_id="legacy-tail", cwd=tmp_path)) as log:
-        assert log.replay().messages == [head, following]
-        assert [msg for _, msg, _ in log.history_messages()] == [user, answer, following]
-        reply = Message(role="assistant", content="done")
-        log.append_unlogged_messages([head, following, reply], turn=2, step=2)
-        assert log.replay().messages == [head, following, reply]

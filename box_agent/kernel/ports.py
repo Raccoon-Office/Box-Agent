@@ -19,23 +19,23 @@ if TYPE_CHECKING:
 from .context_types import CompactionInput, CompactionOutcome
 
 
+NORMAL_FINISH_REASONS = frozenset({"stop", "end_turn"})
+
+
 @dataclass(frozen=True, slots=True)
 class FilteredResponse:
-    """One provider output, accounting for a cutoff already saved in history."""
+    """One provider output after optional single-stream tail normalization."""
 
     remaining_delta: str
     history_text: str
-    replaced_suffix: str = ""
 
 
 class ResponseTextFilter(Protocol):
-    """Per-run display and history filter. Never filters provider reads."""
-
-    deferred: str
+    """Per-run single-output display and history filter. Never filters provider reads."""
 
     def begin(self) -> None: ...
     def push(self, chunk: str) -> str: ...
-    def finish(self, text: str, *, truncated: bool, interrupted: bool) -> FilteredResponse: ...
+    def finish(self, text: str, *, allow_repair: bool) -> FilteredResponse: ...
     def release(self) -> str: ...
 
 

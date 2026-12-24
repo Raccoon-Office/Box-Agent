@@ -43,9 +43,8 @@ from ..events import (
     ContentEvent,
     DoneEvent,
     ErrorEvent,
-    InjectedMessageEvent,
-    LLMActivityEvent,
     LLMOutputEvent,
+    LLMActivityEvent,
     LogFileEvent,
     MemoryProposalEvent,
     MemoryPromotionCandidate,
@@ -80,7 +79,7 @@ from .context_types import (
     CompactionInput, CompactionOutcome, ContextCompactionState, InitialContextTransition,
     RequestInputMeasurement, project_ordered_history,
 )
-from .ports import KernelServices, ResponseTextFilter
+from .ports import KernelServices, NORMAL_FINISH_REASONS, ResponseTextFilter
 from .tool_messages import ToolMessageCommitter, session_log_messages
 from ..injections import InjectionKind, InjectionManager, MessageInjection, parse_queued_injection
 from ..tools.engine.call_contracts import (
@@ -993,28 +992,6 @@ async def _run_agent_loop_impl(
         for index, updated in changes:
             messages[index] = updated
 
-    # Only committed continuations can own the withheld suffix. A new
-    # candidate can start in the middle of an older one after another cut.
-    deferred_owners: list[tuple[Message, str]] = []
-
-    def continuation_edits(suffix: str) -> list[tuple[int, Message]]:
-        edits = []
-        end = len(messages)
-        for owner, original in reversed(deferred_owners):
-            if not suffix:
-                break
-            while end and messages[end - 1] is not owner:
-                end -= 1
-            if not end or owner.content != original:
-                return []
-            end -= 1
-            size = min(len(suffix), len(original))
-            if not size or not original.endswith(suffix[-size:]):
-                return []
-            edits.append((end, owner.model_copy(update={"content": original[:-size]})))
-            suffix = suffix[:-size]
-        return [] if suffix else edits
-
     receipt_response: Message | None = None
     model_receipts: dict[str, dict[str, int]] = {}
 
@@ -1035,35 +1012,11 @@ async def _run_agent_loop_impl(
                         previous.usage._request_snapshot = None
                         previous.usage._request_route_unverified = True
                         break
-            edits = []
-            if filtered and filtered.replaced_suffix and message is assistant_msg:
-                edits = continuation_edits(filtered.replaced_suffix)
-                if not edits:
-                    raise ValueError("Continuation source changed during response commit")
+            messages.append(message)
             if session_log is not None and session_turn is not None:
                 if receipts:
                     session_log.mark_runtime_input_receipts(message, receipts)
-                if response_text_filter and (carry or response_text_filter.deferred):
-                    # The accepted assistant append is the only commit point.
-                    # Keep both live and durable cutoffs intact until it succeeds.
-                    mark_text = getattr(session_log, "mark_response_text", None)
-                    if callable(mark_text):
-                        mark_text(
-                            message, prefix="" if edits else carry, pending=response_text_filter.deferred,
-                            trims=[(messages[i], len(updated.content)) for i, updated in edits],
-                        )
-                    session_log.append_unlogged_messages(
-                        session_log_messages([*messages, message]), turn=session_turn, step=step + 1,
-                    )
-                    session_log.flush()
-                else:
-                    messages.append(message)
-                    checkpoint_messages(step + 1)
-                    committed = True
-                    return
-            for index, updated in edits:
-                messages[index] = updated
-            messages.append(message)
+                checkpoint_messages(step + 1)
             committed = True
 
         try:
@@ -2017,19 +1970,7 @@ async def _run_agent_loop_impl(
                 # emitted as separate events, so visible text does not need a
                 # leading buffer to protect host UI ordering.
                 text_content = ""
-                # Only the undelivered part of a previous *committed* response
-                # can be carried. Raw provider text always drives stream guards.
-                filtered = None
-                carry = ""
                 if response_text_filter:
-                    supports_text = session_log is None or callable(getattr(session_log, "mark_response_text", None))
-                    if response_text_filter.deferred and (
-                        not supports_text or not continuation_edits(response_text_filter.deferred)
-                    ):
-                        yield ContentEvent(content=response_text_filter.release(), _streaming=True)
-                    if not response_text_filter.deferred:
-                        deferred_owners.clear()
-                    carry = response_text_filter.deferred
                     response_text_filter.begin()
                 pending_prefix = ""
                 thinking_content = ""
@@ -2141,6 +2082,8 @@ async def _run_agent_loop_impl(
                             pending_prefix = ""
 
                 if stream_repeat_pattern is not None:
+                    if response_text_filter:
+                        response_text_filter.release()
                     closer = getattr(llm_stream, "aclose", None)
                     if closer is not None:
                         try:
@@ -2190,6 +2133,10 @@ async def _run_agent_loop_impl(
                     return
 
                 if cancelled():
+                    if response_text_filter:
+                        tail = response_text_filter.release()
+                        if tail:
+                            yield ContentEvent(content=tail, _streaming=True)
                     _cleanup_incomplete_messages(messages)
                     if hook_mgr.hooks:
                         await hook_mgr.fire_done(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
@@ -2197,6 +2144,10 @@ async def _run_agent_loop_impl(
                     return
 
                 if finish_event is None:
+                    if response_text_filter:
+                        tail = response_text_filter.release()
+                        if tail:
+                            yield ContentEvent(content=tail, _streaming=True)
                     msg = "LLM stream ended without a finish event"
                     if hook_mgr.hooks:
                         await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
@@ -2214,18 +2165,14 @@ async def _run_agent_loop_impl(
                     else finish_event.finish_reason or ("unconfirmed" if response_text_filter else "stop")
                 )
                 if response_text_filter:
-                    text_only = not (
-                        finish_event.tool_calls or finish_event.truncated_tool_calls
-                        or finish_event.oversized_tool_calls or finish_event.stream_dropped_mid_tool
+                    allow_repair = (
+                        finish_reason in NORMAL_FINISH_REASONS
+                        and not (
+                            finish_event.tool_calls or finish_event.truncated_tool_calls
+                            or finish_event.oversized_tool_calls or finish_event.stream_dropped_mid_tool
+                        )
                     )
-                    continuing = (
-                        text_only and finish_reason in {"length", "max_tokens"} and not step_budget_exhausted
-                        and truncation_continuations < max_truncation_continuations
-                    )
-                    complete = text_only and finish_reason in {"stop", "end_turn"}
-                    filtered = response_text_filter.finish(
-                        text_content, truncated=continuing, interrupted=not (continuing or complete),
-                    )
+                    filtered = response_text_filter.finish(text_content, allow_repair=allow_repair)
                     text_content = filtered.history_text
                     if filtered.remaining_delta:
                         yield ContentEvent(content=filtered.remaining_delta, _streaming=True)
@@ -2270,7 +2217,7 @@ async def _run_agent_loop_impl(
                 from ..llm.image_payload import RequestBodyTooLargeError
                 from ..retry import StreamInterrupted
 
-                if response_text_filter and isinstance(exc, StreamInterrupted):
+                if response_text_filter:
                     tail = response_text_filter.release()
                     if tail:
                         yield ContentEvent(content=tail, _streaming=True)
@@ -2860,14 +2807,8 @@ async def _run_agent_loop_impl(
 
             # No tool attempt: preserve the existing text continuation and
             # empty-response retry behavior.
-            extends_suffix = (
-                response_text_filter and carry and response.content
-                and response_text_filter.deferred == carry + response.content
-            )
-            if (visible_text or extends_suffix) and truncation_continuations < max_truncation_continuations:
+            if visible_text and truncation_continuations < max_truncation_continuations:
                 await commit_model_response(assistant_msg)
-                if response_text_filter and response_text_filter.deferred:
-                    deferred_owners.append((assistant_msg, assistant_msg.content))
                 truncation_continuations += 1
                 tail = response.content.rstrip()[-40:]
                 cont_text = truncation_continuation_text(tail)
@@ -3563,14 +3504,7 @@ class AgentLoopKernel:
                     _cleanup_incomplete_messages(self._run_arguments["messages"])
                     interrupted = True
                     event = DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
-                if text_filter and (
-                    isinstance(event, (DoneEvent, ErrorEvent))
-                    or (isinstance(event, InjectedMessageEvent) and event.kind not in {
-                        InjectionKind.TEXT_CONTINUATION.value, InjectionKind.BUDGET.value,
-                        InjectionKind.NO_PROGRESS.value,
-                    })
-                ):
-                    # Finish the original message before changing its identity.
+                if text_filter and isinstance(event, (DoneEvent, ErrorEvent)):
                     pending = text_filter.release()
                     if pending:
                         yield ContentEvent(content=pending, _streaming=True)

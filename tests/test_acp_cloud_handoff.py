@@ -13,7 +13,6 @@ from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_tem
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.loop_guards import truncation_continuation_text
 from box_agent.retry import StreamInterrupted
-from box_agent.session_log import SessionLog
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.test_acp import DoneLLM, DummyConn
 from tests.acp_helpers import acp_params
@@ -765,7 +764,9 @@ async def test_handoff_buffered_chunks_keep_provider_alive(handoff_session, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cut", [1, 3, 12, 21])
-async def test_handoff_repairs_boundary_across_text_continuation(handoff_session, monkeypatch, cut):
+async def test_handoff_does_not_repair_boundary_split_across_text_continuation(
+    handoff_session, monkeypatch, cut,
+):
     adapter, session_id, llm = handoff_session
     prefix = '{"instruction":"继续'
     suffix = r'\n\ndependency_paths":[]}'
@@ -784,7 +785,8 @@ async def test_handoff_repairs_boundary_across_text_continuation(handoff_session
     monkeypatch.setattr(llm, "generate_stream", continued)
     result = await send(adapter, session_id)
     assert len(requests) == 2
-    assert result.field_meta["cloudHandoff"] is True
+    assert result.field_meta["cloudHandoff"] is False
+    assert result.field_meta["errorCode"] == "invalid_cloud_handoff"
     assert any(role == "assistant" and text == first for role, text in requests[1])
     assert any(role == "user" and first in text for role, text in requests[1])
     chunks = [
@@ -792,7 +794,7 @@ async def test_handoff_repairs_boundary_across_text_continuation(handoff_session
         if getattr(item.update, "session_update", "") == "agent_message_chunk"
         and (item.update.field_meta or {}).get("messageDisplay")
     ]
-    expected = prefix + '","dependency_paths":[]}'
+    expected = prefix + suffix
     assert "".join(chunk.content.text for chunk in chunks) == expected
     assert len({chunk.field_meta["messageDisplay"]["messageId"] for chunk in chunks}) == 1
     snapshots = [
@@ -1072,7 +1074,6 @@ async def test_handoff_abandoned_continuation_keeps_original_cutoff(handoff_sess
             if display:
                 by_message.setdefault(display["messageId"], []).append(update.content.text)
     expected = [cutoff, llm.output] if action == "inject" else [cutoff]
-    assert _legacy_ordinary_text(state.agent.session_log.path.read_bytes().splitlines()) == "".join(expected)
     assert ["".join(parts) for parts in by_message.values()] == expected
     cwd = state.agent.workspace_dir
     await adapter.load_session(cwd=str(cwd), session_id=session_id, mcp_servers=[])
@@ -1087,23 +1088,16 @@ def _assistant_text(adapter):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("parts", "extra"), [
-    ([r"\n\ndep", 'endency_paths":[]}'], ""),
-    ([r"\n\n", r"\n", 'dependency_paths":[]}'], r"\n"),
-    ([r"\n", r"\ndep", 'endency_paths":[]}'], ""),
-    ([r'\n\ndependency_paths":', " ", "[]}"], ""),
-])
-async def test_handoff_repair_matches_load_resume_and_model(handoff_session, monkeypatch, parts, extra):
+async def test_handoff_repair_matches_load_resume_and_model(handoff_session, monkeypatch):
     adapter, session_id, llm = handoff_session
     agent = adapter._sessions[session_id].agent
-    agent.max_steps = 6
-    prefix = '{"instruction":"GO'
-    pieces = [prefix + parts[0], *parts[1:]]
-    expected = prefix + extra + '","dependency_paths":[]}'
+    pieces = ['{"instruction":"GO' + r'\n\ndep', 'endency_paths": ', '[]}']
+    expected = '{"instruction":"GO","dependency_paths":[]}'
 
     async def stream(*args, **kwargs):
-        yield StreamEvent(type="text", delta=pieces.pop(0))
-        yield StreamEvent(type="finish", finish_reason="length" if pieces else "stop")
+        for piece in pieces:
+            yield StreamEvent(type="text", delta=piece)
+        yield StreamEvent(type="finish", finish_reason="stop")
 
     monkeypatch.setattr(llm, "generate_stream", stream)
     result = await send(adapter, session_id)
@@ -1185,50 +1179,20 @@ async def test_handoff_unsuccessful_end_preserves_cutoff(handoff_session, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("middle", ["", r"\n"])
-async def test_handoff_atomic_cutoff_and_legacy_replay(handoff_session, monkeypatch, tmp_path, middle):
+async def test_handoff_content_filter_exception_flushes_tail_before_refusal(handoff_session, monkeypatch):
     adapter, session_id, llm = handoff_session
-    agent = adapter._sessions[session_id].agent
-    agent.max_steps = 6
-    first = r'{"instruction":"go\n\n'
-    pieces = [first, *([middle] if middle else []), 'dependency_paths":[]}']
-    expected = '{"instruction":"go' + middle + '","dependency_paths":[]}'
+    partial = "A" * 20 + "B" * 64
 
     async def stream(*args, **kwargs):
-        yield StreamEvent(type="text", delta=pieces.pop(0))
-        yield StreamEvent(type="finish", finish_reason="length" if pieces else "stop")
+        yield StreamEvent(type="text", delta=partial)
+        raise RuntimeError("content_filter triggered")
 
     monkeypatch.setattr(llm, "generate_stream", stream)
     result = await send(adapter, session_id)
-    assert result.field_meta["cloudHandoff"] is True
-    assert _assistant_text(adapter) == expected
-    # Reopen actual JSONL bytes as if the process stopped before, during or
-    # immediately after the final assistant append.
-    lines = agent.session_log.path.read_bytes().splitlines(keepends=True)
-    index = max(i for i, line in enumerate(lines) if json.loads(line)["type"] == "assistant/message")
-    root = tmp_path / "crash"
-    seed = SessionLog.create(root, session_id=session_id, cwd=agent.workspace_dir)
-    path = seed.path
-    seed.close()
-    for record in (b"", lines[index][:-1], lines[index]):
-        path.write_bytes(b"".join(lines[:index]) + record)
-        reopened = SessionLog.open(root, session_id=session_id, cwd=agent.workspace_dir)
-        try:
-            body = expected if record.endswith(b"\n") else first + middle
-            assert "".join(m.content for m in reopened.replay().messages if m.role == "assistant") == body
-            assert "".join(m.content for _, m, _ in reopened.history_messages() if m.role == "assistant") == body
-        finally:
-            reopened.close()
-    # The previous host reads only non-derived appends, ignoring edit metadata.
-    assert _legacy_ordinary_text(lines) == expected
-
-
-def _legacy_ordinary_text(lines):
-    return "".join(
-        event["data"]["message"]["content"] for event in map(json.loads, lines)
-        if event["type"] == "assistant/message" and event.get("surfaceOp") == "append"
-        and not event["data"].get("surfaceDerived")
-    )
+    assert result.field_meta["cloudHandoff"] is False
+    streamed = _assistant_text(adapter)
+    assert streamed.startswith(partial)
+    assert len(streamed) > len(partial)
 
 
 @pytest.mark.asyncio

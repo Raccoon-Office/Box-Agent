@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from box_agent.config import Config
-from box_agent.kernel.ports import FilteredResponse
+from box_agent.kernel.ports import FilteredResponse, NORMAL_FINISH_REASONS
 
 MAX_HANDOFF_FILES = 20
 
@@ -27,66 +27,33 @@ def cloud_handoff_instruction(template: str, workspace: Path) -> str:
 
 
 class CloudHandoffStreamNormalizer:
-    """Keep only the tail that may contain a misplaced empty dependency list."""
+    """Keep only the tail of one model output that may contain a misplaced empty dependency list."""
 
     _TAIL_LIMIT = 64
 
     def __init__(self) -> None:
         self._tail = ""
-        self._carry = ""
-        self.deferred = ""
 
     def begin(self) -> None:
-        self._tail = self._carry = self.deferred
+        self._tail = ""
 
     def release(self) -> str:
-        # During a stream the tail already includes any unflushed carry.
-        # Between streams only the committed cutoff remains.
-        pending = self._tail or self.deferred
-        self._tail = self.deferred = ""
+        pending, self._tail = self._tail, ""
         return pending
 
     def push(self, chunk: str) -> str:
         text = self._tail + chunk
         self._tail = text[-self._TAIL_LIMIT:]
-        ready = text[:-self._TAIL_LIMIT]
-        self.deferred = self.deferred[len(ready):]
-        return ready
+        return text[:-self._TAIL_LIMIT]
 
-    def finish(self, text: str, *, truncated: bool, interrupted: bool) -> FilteredResponse:
-        """Keep raw cutoffs durable. Only a confirmed repair revises an earlier suffix."""
-        original = self._carry + text
+    def finish(self, text: str, *, allow_repair: bool) -> FilteredResponse:
+        """Flush the buffered tail, repairing only on a confirmed single-stream completion."""
         tail = self.release()
-        sent = original[:len(original) - len(tail)]
-        if interrupted:
+        if not allow_repair:
             return FilteredResponse(tail, text)
-        if truncated:
-            ready, self.deferred = self._split(tail)
-            # A continuation can extend the pending suffix without yet
-            # revealing any new text. Keep the original answer's identity.
-            if not self._carry and not (sent + ready).strip():
-                ready += self.release()
-        else:
-            ready = self._correct(tail)
-        display = sent + ready
-        history = display + self.deferred
-        if history.startswith(self._carry):
-            return FilteredResponse(ready, history[len(self._carry):])
-        return FilteredResponse(ready, history, replaced_suffix=self._carry)
-
-    def _split(self, tail: str) -> tuple[str, str]:
-        """Defer only a possible prefix of the malformed separator across length cuts."""
-        marker = r'\n\ndependency_paths"'
-        for index, char in enumerate(tail):
-            if char != "\\":
-                continue
-            suffix = tail[index:]
-            if marker.startswith(suffix) or (
-                suffix.startswith(marker)
-                and re.fullmatch(r'\s*(?::\s*(?:\[\s*(?:\]\s*)?)?)?', suffix[len(marker):])
-            ):
-                return tail[:index], suffix
-        return tail, ""
+        ready = self._correct(tail)
+        history_text = text[:len(text) - len(tail)] + ready if tail else text
+        return FilteredResponse(ready, history_text)
 
     @staticmethod
     def _correct(tail: str) -> str:

@@ -79,7 +79,8 @@ from box_agent.auth import current_request_org, normalize_request_org, scoped_re
 from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
 from box_agent.cloud_handoff import (
-    CloudHandoffStreamNormalizer, cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff,
+    CloudHandoffStreamNormalizer, NORMAL_FINISH_REASONS,
+    cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff,
 )
 from box_agent.acp.message_display import MessageDisplay
 from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
@@ -391,6 +392,8 @@ def _inject_item_id(item: Any) -> str | None:
 
 
 class _ActionHintNormalizingLLM:
+    """Normalize action_hint protocol drift before core/history see content."""
+
     def __init__(self, wrapped: Any):
         self._wrapped = self.__wrapped__ = wrapped
 
@@ -5671,7 +5674,7 @@ class BoxACPAgent:
             and not state.cancelled
         ):
             try:
-                if message_display.last_finish_reason not in ("stop", "end_turn"):
+                if message_display.last_finish_reason not in NORMAL_FINISH_REASONS:
                     raise ValueError("Cloud handoff did not finish normally")
                 validate_cloud_handoff(message_display.final_content)
             except ValueError as exc:
@@ -7628,13 +7631,7 @@ class BoxACPAgent:
             async for envelope in events:
                 event = envelope.payload
                 # 为本次正文事件保留稳定身份，原始正文和发送顺序保持不变。
-                # A handoff can hold a suffix across model outputs. The snapshot
-                # must match this output's deltas; completion uses the model text.
-                snapshot = (
-                    "".join(message_display.text_parts)
-                    if cloud_handoff and isinstance(event, LLMOutputEvent) else None
-                )
-                display_meta = message_display.observe(event, snapshot=snapshot)
+                display_meta = message_display.observe(event)
                 try:
                     await _sync_explicit_skill_deliveries()
                     match event:
@@ -7705,7 +7702,7 @@ class BoxACPAgent:
                                 # 完整输出与流式片段共用身份，客户端补回正文时据此去重。
                                 "messageDisplay": display_meta,
                                 "step": s,
-                                "content": content if snapshot is None else snapshot,
+                                "content": content,
                                 "thinking": thinking,
                                 "toolCalls": tool_calls,
                                 "finishReason": finish_reason,
