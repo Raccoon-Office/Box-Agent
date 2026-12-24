@@ -179,8 +179,15 @@ Control via environment variables:
 
 #### Building from Source
 
+Box-Agent, ACP Eval and Trace Viewer require Python 3.12.x. Patch versions may differ, for example 3.12.13 for development and 3.12.6 for portable Windows builds. A single minor version keeps dependency resolution, builds and CI on the same Python APIs.
+
+Run these commands from the repository root. uv selects 3.12 and syncs the environment. You may need to reinstall packages added manually to an older environment. If the interpreter still mismatches, check `UV_PYTHON` and any explicit builder paths. Sync both architecture environments separately for dual macOS builds.
+
+Local Linux builds use the manylinux `cp312-cp312` interpreter. The cloud AIO dependency image still declares `cpython-310`. Upgrade that image, rebuild native dependencies, update the build check and verify the sandbox before rolling out to the cloud.
+
 ```bash
-uv sync --group dev
+uv sync --locked --all-extras --python 3.12
+uv run --locked python --version  # Python 3.12.x
 uv run box-agent-build-runtime --version X.Y.Z
 ```
 
@@ -384,7 +391,7 @@ services:
 
 **Dockerfile Best Practices**:
 ```dockerfile
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # Install necessary system tools
 RUN apt-get update && apt-get install -y \
@@ -393,11 +400,10 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Install uv
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
-ENV PATH="/root/.cargo/bin:$PATH"
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Create non-privileged user
-RUN groupadd -r agent && useradd -r -g agent agent
+RUN groupadd -r agent && useradd -r -m -g agent agent
 
 # Set working directory
 WORKDIR /app
@@ -413,7 +419,7 @@ RUN git clone https://github.com/Raccoon-Office/Box-Agent.git . && \
 USER agent
 
 # Sync dependencies using uv
-RUN uv sync
+RUN uv sync --locked --python 3.12
 
 # Start the application
 CMD ["uv", "run", "box-agent"]

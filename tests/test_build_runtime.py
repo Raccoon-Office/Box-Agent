@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tarfile
+import tomllib
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -24,6 +25,29 @@ def test_runtime_collects_native_panel_source(external):
                for source, destination in files)
 
 
+def test_python_312_runtime_contract() -> None:
+    root = build_runtime.PROJECT_ROOT
+    assert (root / ".python-version").read_text().strip() == "3.12"
+    for project in (root, root / "test_workspace/acp_eval", root / "test_workspace/trace_viewer"):
+        metadata = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
+        assert metadata["project"]["requires-python"] == ">=3.12,<3.13"
+        lock = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))
+        assert lock["requires-python"] == "==3.12.*"
+    assert build_runtime.PYTHON_STANDALONE_VERSION.startswith("3.12.")
+    dockerfile = (root / "docker/linux-runtime/Dockerfile").read_text()
+    assert "/opt/python/cp312-cp312/bin" in dockerfile
+    assert "python3.12 scripts/build_runtime.py" in dockerfile
+
+
+@pytest.mark.parametrize("version", [(3, 10), (3, 11), (3, 13)])
+def test_runtime_build_rejects_unsupported_python(monkeypatch, version):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(build_runtime, "sys", SimpleNamespace(version_info=version))
+    with pytest.raises(RuntimeError, match="Python 3.12"):
+        build_runtime.require_supported_build_process("linux", "x64")
+
+
 def test_linux_runtime_pins_openai_to_utf8_header_compatible_version() -> None:
     project = (build_runtime.PROJECT_ROOT / "pyproject.toml").read_text()
     dockerfile = (
@@ -35,11 +59,6 @@ def test_linux_runtime_pins_openai_to_utf8_header_compatible_version() -> None:
 
 
 def test_ppt_skill_and_runtimes_install_the_same_pdf_backend() -> None:
-    try:
-        import tomllib
-    except ImportError:  # Python 3.10
-        import tomli as tomllib
-
     root = build_runtime.PROJECT_ROOT
     entry = root / "box_agent/skills/presentation-design/skills/sn-ppt-design-entry/requirements.txt"
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
@@ -433,11 +452,6 @@ def test_install_runtime_into_officev3_rejects_installed_version_mismatch(
 
 
 def test_data_analysis_packages_are_aligned_across_runtime_lists() -> None:
-    try:
-        import tomllib
-    except ImportError:  # Python 3.10
-        import tomli as tomllib
-
     from box_agent.tools.jupyter_tool import (
         ALLOWED_RUNTIME_PACKAGES,
         SANDBOX_DEFAULT_PACKAGES,

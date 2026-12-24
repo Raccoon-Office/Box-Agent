@@ -273,18 +273,6 @@ def _validate_managed_services(
         )
 
 
-def _add_cleanup_note(error: BaseException, note: str) -> None:
-    """Keep cleanup diagnostics inspectable on Python 3.10 as well."""
-
-    add_note = getattr(error, "add_note", None)
-    if callable(add_note):
-        add_note(note)
-    else:
-        if not hasattr(error, "__notes__"):
-            error.__notes__ = []
-        error.__notes__.append(note)
-
-
 def _combined_cleanup_error(errors: list[BaseException]) -> BaseException:
     flattened: list[BaseException] = []
     for error in errors:
@@ -310,10 +298,7 @@ def _combined_cleanup_error(errors: list[BaseException]) -> BaseException:
                 ordinary_failure = PluginCleanupError(ordinary_errors)
             _attach_cleanup_error(cancellation, ordinary_failure)
         for additional in cancellations[1:]:
-            _add_cleanup_note(
-                cancellation,
-                f"Additional cleanup cancellation: {additional!r}"
-            )
+            BaseException.add_note(cancellation, f"Additional cleanup cancellation: {additional!r}")
         return cancellation
     if len(flattened) == 1:
         return flattened[0]
@@ -350,7 +335,7 @@ def _attach_cleanup_error(
     if primary_error.__cause__ is None:
         primary_error.__cause__ = cleanup_error
     else:
-        _add_cleanup_note(primary_error, f"Additional cleanup failure: {cleanup_error!r}")
+        BaseException.add_note(primary_error, f"Additional cleanup failure: {cleanup_error!r}")
 
 
 _HOOK_CLEANUP_TASKS: set[asyncio.Task] = set()
@@ -382,8 +367,6 @@ async def _cleanup_hook_run(
                     except BaseException as retry_error:
                         _attach_cleanup_error(error, retry_error)
                         break
-            # Python 3.10 wraps cancellation raised by Task.result(), losing its
-            # top-level cause. A task result preserves the exact error object.
             errors.append(error)
     return _combined_cleanup_error(errors) if errors else None
 

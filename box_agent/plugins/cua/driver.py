@@ -109,8 +109,7 @@ class DriverAdapter:
             try:
                 await self.close_pending()
             except BaseException as cleanup_error:
-                if hasattr(error, "add_note"):
-                    error.add_note(f"CUA pending launch cleanup failed: {cleanup_error}")
+                BaseException.add_note(error, f"CUA pending launch cleanup failed: {cleanup_error}")
             raise
 
     async def close_pending(self):

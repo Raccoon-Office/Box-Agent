@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
-import hashlib
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -965,12 +964,7 @@ async def test_closeout_tool_reserve_guidance_respects_ancestor_budget_and_exhau
 
 
 @pytest.mark.asyncio
-async def test_image_context_evicts_modified_file_across_followup_and_session_log_restore_py310(
-    tmp_path, monkeypatch
-):
-    # Enforce Python 3.10 stdlib compatibility (hashlib.file_digest is Python 3.11+).
-    monkeypatch.delattr(hashlib, "file_digest", raising=False)
-
+async def test_image_context_evicts_modified_file_across_followup_and_session_log_restore(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
     slide_path = ws / "slide.png"
@@ -1004,7 +998,7 @@ async def test_image_context_evicts_modified_file_across_followup_and_session_lo
         log1.append_unlogged_messages([user_msg, tool_msg, asst_msg], turn=1, step=1)
         log1.flush()
 
-        # Live follow-up request in the same session after delivery (without file_digest):
+        # Live follow-up request in the same session after delivery:
         follow_proj = ctx1.prepare([user_msg, tool_msg, asst_msg], llm=llm)
         assert follow_proj.manifest["evicted"] == []
         assert len(_extract_image_blocks(follow_proj.messages)) == 1

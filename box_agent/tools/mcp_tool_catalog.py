@@ -192,7 +192,7 @@ class MCPToolCatalog:
             event = self._first_tools_event
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             pass
 
     async def wait_until_ready(self, timeout: float) -> bool:
@@ -205,7 +205,7 @@ class MCPToolCatalog:
             return True
         try:
             await asyncio.wait_for(ready_event.wait(), timeout=timeout)
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             return False
         return True
 

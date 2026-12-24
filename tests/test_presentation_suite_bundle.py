@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -65,6 +66,16 @@ def test_provenance_covers_every_file_and_records_integration_changes():
             data = data.replace(b"\r\n", b"\n")
         assert hashlib.sha256(data).hexdigest() == record["sha256"], relative
         assert re.fullmatch(r"[a-f0-9]{64}", record["source_sha256"])
+
+
+def test_dazzle_startup_uses_host_environment(monkeypatch):
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.delenv("DYNAMIC_PPT_CHROMIUM_EXECUTABLE", raising=False)
+    original = sys.path.copy()
+    runpy.run_path(str(SUITE / "skills/sn-ppt-dazzle/scripts/sitecustomize.py"))
+    assert sys.path == original
+    assert "PLAYWRIGHT_BROWSERS_PATH" not in os.environ
+    assert "DYNAMIC_PPT_CHROMIUM_EXECUTABLE" not in os.environ
 
 
 def test_fonts_and_exporter_imports_remain_resolvable():
@@ -242,7 +253,7 @@ def test_refresh_removes_only_fonts_that_already_moved_to_runtime(tmp_path):
     namespace = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     refresh = namespace["refresh_host_overlays"]
     source = json.loads((SUITE / "source.json").read_text())
-    source["overlays"] = source["overlays"][:-1]
+    source["overlays"] = source["overlays"][:source["overlays"].index("runtime-fonts")]
     relative = "fonts/OFL-1.1.txt"
     original = (REPO / "box_agent/assets" / relative).read_bytes()
     file = tmp_path / relative

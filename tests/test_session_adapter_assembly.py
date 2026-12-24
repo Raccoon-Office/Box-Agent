@@ -307,15 +307,9 @@ async def test_managed_session_keeps_connector_skill_grants_for_parent_and_child
 
 @pytest.mark.asyncio
 async def test_cli_shared_prompt_controls_model_and_session_closes(tmp_path, monkeypatch):
-    import sys
-
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("BOX_AGENT_HOME", raising=False)
     import box_agent.cli as cli
-    # Simulate the CLI's Python 3.10 API without changing the stdlib's sys module.
-    monkeypatch.setattr(cli, "sys", SimpleNamespace(**{
-        key: value for key, value in vars(sys).items() if key != "exception"
-    }))
     from tests.test_cli_runtime import _CaptureStreamLLM
     from box_agent.events import DoneEvent, StopReason
     config_path = tmp_path / "config.yaml"
@@ -438,9 +432,7 @@ async def test_acp_late_initialization_failure_releases_resources_and_allows_ret
                 raise expected_error(expected_message)
 
             failing.setattr(acp, "NewSessionResponse" if failure == "response" else "SessionTraceWriter", fail)
-            # Python 3.10 can drop a cancelled child task's exception message.
-            match = None if failure == "cancelled" else expected_message
-            with pytest.raises(expected_error, match=match):
+            with pytest.raises(expected_error, match=expected_message):
                 if existing:
                     await adapter.resume_session(session_id=session.session_id, **request)
                 else:
@@ -530,10 +522,7 @@ async def test_acp_initialization_error_keeps_primary_error_and_unlocks_when_cle
 
 
 @pytest.mark.asyncio
-async def test_owned_client_cleanup_preserves_primary_error_without_python311_api(monkeypatch):
-    import sys
-
-    monkeypatch.delattr(sys, "exception", raising=False)
+async def test_owned_client_cleanup_preserves_primary_error():
     closed = []
 
     class PrimaryError(ValueError):

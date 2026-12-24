@@ -1,6 +1,6 @@
 # ACP SDK 0.12 对接与验证
 
-依赖固定为 `agent-client-protocol==0.12.1`，Python 范围为 `>=3.10,<3.15`。
+依赖固定为 `agent-client-protocol==0.12.1`，Box-Agent 仅支持 Python 3.12.x（`>=3.12,<3.13`）。
 SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 仍使用整数 `1`。
 本次按 Lab / Box-Agent 配套版本验收，不提供与旧组件混装的兼容层。
 

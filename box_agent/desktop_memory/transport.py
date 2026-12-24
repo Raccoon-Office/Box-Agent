@@ -287,7 +287,6 @@ class MemoryHostTransport:
                 _MEMORY_HTTP_REQUEST.reset(private)
 
         try:
-            # wait_for also supports the repository's Python 3.10 floor.
             return await asyncio.wait_for(send(), timeout=spec.timeout if timeout is None else timeout)
         except MemoryProxyError as error:
             if self.on_revoked is not None and error.code in {

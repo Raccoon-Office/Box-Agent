@@ -1071,7 +1071,7 @@ async def close_owned_clients(clients) -> None:
     """Release each process-owned model transport once, even if another fails."""
     import sys
 
-    primary_error = sys.exc_info()[1]
+    primary_error = sys.exception()
     errors = []
     unique = {id(client): client for client in clients if client is not None}
     for client in reversed(list(unique.values())):

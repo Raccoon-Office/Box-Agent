@@ -20,7 +20,7 @@
 **30 秒快速上手：**
 
 ```bash
-uv tool install box-agent   # 或: pip install box-agent (需 Python 3.10+)
+uv tool install --python 3.12 box-agent   # 或: pip install box-agent (需 Python 3.12.x)
 box-agent setup              # 交互式配置向导
 box-agent                    # 开始对话
 ```
@@ -148,7 +148,7 @@ _Agent 搜索网页并总结结果。_
 
 ## 安装
 
-> **需要 Python 3.10+。** 如果系统 Python 版本较低（如 3.9），请使用 `uv tool install` — 它会自动管理 Python 版本。
+> **仅支持 Python 3.12.x。** 使用 uv 安装时可自动获取匹配的解释器，无需更改系统 Python。
 
 ### 快速安装（uv，推荐）
 
@@ -158,18 +158,18 @@ _Agent 搜索网页并总结结果。_
 # 安装 uv（如尚未安装）
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# 安装 box-agent（如需要会自动下载 Python 3.10+）
-uv tool install box-agent
+# 安装 box-agent（如需要会自动下载 Python 3.12.x）
+uv tool install --python 3.12 box-agent
 box-agent setup    # 交互式配置向导
 box-agent          # 开始对话
 
 # 后续升级
-uv tool upgrade box-agent
+uv tool upgrade --python 3.12 box-agent
 ```
 
 ### 快速安装（pip）
 
-如果已有 Python 3.10+：
+如果已有 Python 3.12.x：
 
 ```bash
 pip install box-agent
@@ -182,7 +182,8 @@ box-agent
 ```bash
 git clone https://github.com/Raccoon-Office/Box-Agent.git
 cd Box-Agent
-uv sync
+uv sync --locked --all-extras --python 3.12
+uv run --locked python --version
 uv run python -m box_agent.cli
 ```
 
@@ -194,7 +195,8 @@ uv run python -m box_agent.cli
 git clone https://github.com/Raccoon-Office/Box-Agent.git
 cd Box-Agent
 git submodule update --init --recursive   # 使用内置 skills 时需要
-uv sync
+uv sync --locked --all-extras --python 3.12
+uv run --locked python --version
 uv run python -m box_agent.cli --help
 uv run pytest tests/test_core.py -q
 ```

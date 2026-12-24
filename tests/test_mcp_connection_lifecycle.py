@@ -313,18 +313,14 @@ async def test_disconnect_after_successful_startup_still_awaits_session_delete(m
     assert not mcp_loader._mcp_session_delete_jobs
 
 
-@pytest.mark.parametrize("deadline_kind", ["compat", "native"])
-async def test_blocked_cancel_notification_preserves_execution_timeout(deadline_kind):
-    timer = mcp_loader._timeout_compat if deadline_kind == "compat" else getattr(asyncio, "timeout", None)
-    if timer is None:
-        pytest.skip("asyncio.timeout requires Python 3.11")
+async def test_blocked_cancel_notification_preserves_execution_timeout():
     send, receive = anyio.create_memory_object_stream(0)
     responses, reader = anyio.create_memory_object_stream(0)
     async with send, receive, responses, reader:
         session = mcp_loader.ClientSession(reader, send)
 
         async def call():
-            async with timer(0.05):
+            async with mcp_loader._timeout(0.05):
                 await session.call_tool("echo", {})
 
         task = asyncio.create_task(call())
@@ -355,7 +351,7 @@ async def test_caller_cancellation_during_mcp_notification_cleanup_is_preserved(
         monkeypatch.setattr(session, "send_notification", observe_notification)
 
         async def call():
-            async with mcp_loader._timeout_compat(0.05):
+            async with mcp_loader._timeout(0.05):
                 await session.call_tool("echo", {})
 
         task = asyncio.create_task(call())

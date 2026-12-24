@@ -45,7 +45,8 @@ If you have an idea for a new feature, please create an Issue first to discuss i
 
 4. Install development dependencies:
    ```bash
-   uv sync
+   uv sync --locked --all-extras --python 3.12
+   uv run --locked python --version  # Python 3.12.x
    ```
 
 5. Run a focused local check for the area you are changing, for example:

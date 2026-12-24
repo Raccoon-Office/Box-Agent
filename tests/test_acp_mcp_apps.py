@@ -1163,7 +1163,6 @@ async def test_mcp_notification_timeout_leaves_another_acp_session_responsive(tm
             await client.ext_method("mcp/apps/snapshot", request(session_id))
             tool = next(t for t in backend.tools if t.remote_name == "refresh_flights")
             monkeypatch.setattr(tool, "_execute_timeout", 3)
-            monkeypatch.setattr(mcp_loader, "_timeout", mcp_loader._timeout_compat)
             async with peer_read, peer_send, mcp_loader.ClientSession(receive, send) as blocked:
                 monkeypatch.setattr(backend.session, "call_tool", blocked.call_tool)
                 params = request(session_id, interactionId="blocked-wire", name=tool.remote_name,
@@ -2100,25 +2099,6 @@ async def test_known_app_reply_survives_its_execution_deadline(tmp_path, monkeyp
         peer_send, receive = anyio.create_memory_object_stream(1)
         expire = None
 
-        @asynccontextmanager
-        async def deadline(_delay):
-            nonlocal expire
-            task = asyncio.current_task()
-            fired = False
-
-            def expire_now():
-                nonlocal fired
-                fired = True
-                task.cancel()
-
-            expire = expire_now
-            try:
-                yield
-            except asyncio.CancelledError as error:
-                if fired:
-                    raise TimeoutError() from error
-                raise
-
         def native_deadline(delay):
             nonlocal expire
             timer = asyncio.timeout(delay)
@@ -2148,7 +2128,7 @@ async def test_known_app_reply_survives_its_execution_deadline(tmp_path, monkeyp
             }
             monkeypatch.setattr(backend.session, "call_tool", wire.call_tool)
             with monkeypatch.context() as patch:
-                patch.setattr(mcp_loader, "_timeout", native_deadline if hasattr(asyncio, "timeout") else deadline)
+                patch.setattr(mcp_loader, "_timeout", native_deadline)
                 action = asyncio.create_task(host.ext_method("mcp/apps/call", params))
                 try:
                     sent = (await asyncio.wait_for(peer_read.receive(), 2)).message.root

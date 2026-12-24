@@ -29,4 +29,4 @@
 
 ## 仅在环境报错时
 
-使用宿主提供的 Python 3.10 以上版本、Playwright、NumPy、Pillow 和 Chromium，报告的 browser 是实际启动的浏览器。FFmpeg 需支持 libx264 和 AAC，优先使用 HYPERFRAMES_FFMPEG_PATH 和 HYPERFRAMES_FFPROBE_PATH，再查 PATH。启动失败先看报错列出的路径，缺资源用宿主准备入口，不持久改动系统环境。
+使用宿主提供的 Python 3.12.x、Playwright、NumPy、Pillow 和 Chromium，报告的 browser 是实际启动的浏览器。FFmpeg 需支持 libx264 和 AAC，优先使用 HYPERFRAMES_FFMPEG_PATH 和 HYPERFRAMES_FFPROBE_PATH，再查 PATH。启动失败先看报错列出的路径，缺资源用宿主准备入口，不持久改动系统环境。

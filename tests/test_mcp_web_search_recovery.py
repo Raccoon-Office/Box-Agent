@@ -18,7 +18,7 @@ async def test_deadline_reports_timeout_through_nested_awaitables(wait):
         await asyncio.Future()
 
     with pytest.raises(TimeoutError):
-        async with mcp_loader._timeout_compat(0):
+        async with mcp_loader._timeout(0):
             await wait(blocked())
 
 
@@ -26,7 +26,7 @@ async def test_caller_cancellation_during_deadline_cleanup_stays_cancelled():
     cleaning_up = asyncio.Event()
 
     async def operation():
-        async with mcp_loader._timeout_compat(0):
+        async with mcp_loader._timeout(0):
             try:
                 await asyncio.Future()
             finally:
@@ -44,7 +44,7 @@ async def test_deadline_during_caller_cancellation_cleanup_stays_cancelled():
     entered = asyncio.Event()
 
     async def operation():
-        async with mcp_loader._timeout_compat(0.05):
+        async with mcp_loader._timeout(0.05):
             entered.set()
             try:
                 await asyncio.Future()
@@ -62,7 +62,7 @@ async def test_deadline_during_caller_cancellation_cleanup_stays_cancelled():
 async def test_caller_cancellation_in_deadline_callback_cycle_stays_cancelled(message):
     async def operation():
         task = asyncio.current_task()
-        async with mcp_loader._timeout_compat(0):
+        async with mcp_loader._timeout(0):
             asyncio.get_running_loop().call_later(0, task.cancel, message)
             await asyncio.Future()
 
@@ -72,16 +72,16 @@ async def test_caller_cancellation_in_deadline_callback_cycle_stays_cancelled(me
 
 
 async def test_outer_deadline_expires_across_nested_deadlines():
-    with pytest.raises(TimeoutError, match="after 0s"):
-        async with mcp_loader._timeout_compat(0):
-            async with mcp_loader._timeout_compat(60):
+    with pytest.raises(TimeoutError):
+        async with mcp_loader._timeout(0):
+            async with mcp_loader._timeout(60):
                 await asyncio.Future()
 
 
 async def test_completed_deadline_restores_task_cancellation_and_disarms_timer():
     task = asyncio.current_task()
     original_cancel = task.cancel
-    async with mcp_loader._timeout_compat(0):
+    async with mcp_loader._timeout(0):
         pass
     assert task.cancel == original_cancel
     await asyncio.sleep(0.01)

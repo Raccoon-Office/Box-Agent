@@ -3011,7 +3011,7 @@ async def run_agent(
         finally:
             from box_agent.session_assembly import attach_cleanup_error
 
-            primary_error = sys.exc_info()[1]
+            primary_error = sys.exception()
             try:
                 await agent_session.aclose()
             except BaseException as cleanup_error:

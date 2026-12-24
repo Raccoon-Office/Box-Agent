@@ -1914,7 +1914,7 @@ async def test_query_tools_reject_malformed_or_mismatched_responses(operation, a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [asyncio.TimeoutError, TimeoutError, ConnectionError])
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionError])
 async def test_transport_failure_is_not_reported_as_offline_or_child_failure(failure):
     async def request(*args):
         raise failure("device RPC response lost")

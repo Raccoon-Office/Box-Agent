@@ -5,10 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-try:
-    from uuid import uuid7
-except ImportError:  # Python 3.10 through 3.13
-    from uuid6 import uuid7
+from uuid6 import uuid7
 
 
 def new_turn_id() -> str:

@@ -20,7 +20,7 @@
 **Get started in 30 seconds:**
 
 ```bash
-uv tool install box-agent   # or: pip install box-agent (Python 3.10+)
+uv tool install --python 3.12 box-agent   # or: pip install box-agent (Python 3.12.x)
 box-agent setup              # interactive config wizard
 box-agent                    # start chatting
 ```
@@ -186,7 +186,7 @@ _The agent searches the web and summarizes results._
 
 ## Installation
 
-> **Requires Python 3.10+.** If your system Python is older (e.g. 3.9), use `uv tool install` — it manages Python automatically.
+> **Only Python 3.12.x is supported.** uv can install a matching interpreter without changing your system Python.
 
 ### Quick Start (uv, recommended)
 
@@ -196,18 +196,18 @@ _The agent searches the web and summarizes results._
 # Install uv (if not already)
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Install box-agent (auto-downloads Python 3.10+ if needed)
-uv tool install box-agent
+# Install box-agent (auto-downloads Python 3.12.x if needed)
+uv tool install --python 3.12 box-agent
 box-agent setup    # interactive config wizard
 box-agent          # start chatting
 
 # Upgrade later
-uv tool upgrade box-agent
+uv tool upgrade --python 3.12 box-agent
 ```
 
 ### Quick Start (pip)
 
-If you already have Python 3.10+:
+If you already have Python 3.12.x:
 
 ```bash
 pip install box-agent
@@ -220,7 +220,8 @@ box-agent
 ```bash
 git clone https://github.com/Raccoon-Office/Box-Agent.git
 cd Box-Agent
-uv sync
+uv sync --locked --all-extras --python 3.12
+uv run --locked python --version
 uv run python -m box_agent.cli
 ```
 
@@ -233,7 +234,8 @@ code:
 git clone https://github.com/Raccoon-Office/Box-Agent.git
 cd Box-Agent
 git submodule update --init --recursive   # needed for bundled skills
-uv sync
+uv sync --locked --all-extras --python 3.12
+uv run --locked python --version
 uv run python -m box_agent.cli --help
 uv run pytest tests/test_core.py -q
 ```

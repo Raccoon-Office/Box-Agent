@@ -194,7 +194,7 @@ def test_same_named_third_party_mcp_is_preserved(tmp_path, monkeypatch, service_
 @pytest.mark.parametrize("legacy", [
     {"command": "/host/cua-driver", "args": ["mcp", "--socket", "/host/driver.sock", "--embedded"]},
     {"command": "C:\\host\\cua-driver.exe", "args": ["mcp"]},
-    {"command": "/venv/python3.10", "args": ["-m", "box_agent.mcp_servers.cua_server"]},
+    {"command": "/venv/python3.12", "args": ["-m", "box_agent.mcp_servers.cua_server"]},
     {"command": "/runtime/box-agent-acp", "args": ["--cua-mcp"]},
     {"command": "/venv/box-agent-cua-mcp", "args": []},
 ], ids=["driver", "windows-driver", "python-wrapper", "frozen-wrapper", "console-wrapper"])

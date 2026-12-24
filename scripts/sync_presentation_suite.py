@@ -37,7 +37,7 @@ OVERLAYS = ["metadata.user_visible=false", "metadata.allow_override=false",
             "bounded-image-inspection-recovery", "native-windows-rendering", "workspace-canvas-dimensions",
             "centralized-artifact-metadata", "host-chromium-preparation", "preserve-chat-font-subsets",
             "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer",
-            "lazy-opencv-grabcut", "project-font-sources", "runtime-fonts"]
+            "lazy-opencv-grabcut", "project-font-sources", "runtime-fonts", "dazzle-host-environment"]
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite"
 LICENSE_INPUT_PATH = "scripts/presentation_suite_licenses/echarts-5.5.0"
 LICENSE_INPUT_DIR = Path(__file__).resolve().parents[1] / LICENSE_INPUT_PATH
@@ -255,6 +255,16 @@ def _preserve_chat_font_subsets_overlay(relative: str, data: bytes) -> bytes:
         '            errors.append(f"undeclared font file remains in bundle: assets/fonts/{stale.name}")\n',
         '',
     ).encode("utf-8")
+
+
+def _dazzle_host_environment_overlay(relative: str, data: bytes) -> bytes:
+    """Leave Python imports and browser discovery to the host environment."""
+    if relative != "skills/sn-ppt-dazzle/scripts/sitecustomize.py":
+        return data
+    if not all(key in data for key in (b"sys.path.insert(", b"PLAYWRIGHT_BROWSERS_PATH",
+                                       b"DYNAMIC_PPT_CHROMIUM_EXECUTABLE")):
+        raise ValueError("Dazzle sitecustomize overlay needs review")
+    return b'"""Use the host Python and Playwright environment without upstream machine paths."""\n'
 
 
 def _apply_integration_overlay(relative: str, data: bytes) -> bytes:
@@ -503,6 +513,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             data = _lazy_opencv_grabcut_overlay(str(relative), data)
             data = _project_fonts_overlay(str(relative), data)
             data = _runtime_fonts_overlay(str(relative), data)
+            data = _dazzle_host_environment_overlay(str(relative), data)
             if relative.name == "SKILL.md":
                 data = _apply_host_metadata(data)
             target = staged / relative
@@ -682,7 +693,8 @@ def refresh_host_overlays(output_dir: Path) -> dict:
                    "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay,
                    "lazy-opencv-grabcut": _lazy_opencv_grabcut_overlay,
                    "project-font-sources": _project_fonts_overlay,
-                   "runtime-fonts": _runtime_fonts_overlay}
+                   "runtime-fonts": _runtime_fonts_overlay,
+                   "dazzle-host-environment": _dazzle_host_environment_overlay}
     pending = OVERLAYS[len(applied):]
     if (provenance.get("name") != BUNDLE_NAME
             or provenance.get("revision") != PINNED_REVISION

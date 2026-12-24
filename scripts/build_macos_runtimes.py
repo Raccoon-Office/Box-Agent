@@ -240,9 +240,9 @@ def build_macos_runtimes(
         raise ValueError("ARM and Intel must use separate Python environments")
     python_versions = {info["python"].rsplit(".", 1)[0] for info in environments.values()}
     builder_versions = {info["pyinstaller"] for info in environments.values()}
-    if len(python_versions) != 1 or len(builder_versions) != 1:
+    if python_versions != {"3.12"} or len(builder_versions) != 1:
         raise ValueError(
-            "Use the same Python major/minor and PyInstaller version in both environments"
+            "Use the same Python 3.12.x series and PyInstaller version in both environments"
         )
     print(json.dumps({"version": version, "output": str(output_dir), "dryRun": dry_run,
                       "pythons": {arch: str(python) for arch, python in pythons.items()},

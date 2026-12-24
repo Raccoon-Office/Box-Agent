@@ -434,18 +434,12 @@ def test_unpublished_expert_snapshot_is_not_traversed(tmp_path):
     assert foreign.read_text() == "must not be published"
 
 
-@pytest.mark.parametrize("hide_stdlib_toml", [False, True])
-def test_wheel_omits_expert_snapshots_and_keeps_expert_module(tmp_path, monkeypatch, hide_stdlib_toml):
+def test_wheel_omits_expert_snapshots_and_keeps_expert_module(tmp_path):
     from setuptools import Distribution, find_namespace_packages
     from setuptools.command.build_py import build_py
     from setuptools.config.pyprojecttoml import load_file
 
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    if hide_stdlib_toml:
-        # Initialize setuptools' version-compatible backend, then prohibit a
-        # direct stdlib import by the caller (Python 3.10 has no tomllib).
-        load_file(pyproject)
-        monkeypatch.setitem(sys.modules, "tomllib", None)
     config = load_file(pyproject)
     options = config["tool"]["setuptools"]
     package = tmp_path / "source/box_agent"

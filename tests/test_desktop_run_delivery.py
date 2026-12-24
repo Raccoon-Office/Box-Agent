@@ -268,13 +268,8 @@ async def test_acp_send_failure_does_not_return_normal_completion(tmp_path, monk
     try:
         with pytest.raises(TimeoutError) as caught:
             await asyncio.wait_for(adapter.prompt(**acp_params(request)), 5)
-        # Python 3.11 aliases asyncio.TimeoutError to the built-in class, so
-        # _send wraps this error there; 3.10 propagates the original instance.
-        if asyncio.TimeoutError is TimeoutError:
-            assert caught.value.__cause__ is send_error
-            assert str(caught.value).startswith("ACP session update timed out after ")
-        else:
-            assert caught.value is send_error
+        assert caught.value.__cause__ is send_error
+        assert str(caught.value).startswith("ACP session update timed out after ")
         assert not adapter._sessions[request.sessionId]._run_handle.is_active
     finally:
         await adapter.aclose()

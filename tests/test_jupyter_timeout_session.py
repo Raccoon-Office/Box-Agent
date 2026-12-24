@@ -424,7 +424,7 @@ async def test_outer_execute_discards_session_on_timeout_sentinel(
 
 class _TimingOutSession:
     """Fake kernel session whose execute() always times out (synchronously),
-    landing in the tool's ``except (asyncio.TimeoutError, TimeoutError)`` branch
+    landing in the tool's ``except TimeoutError`` branch
     without the real ~180s wait."""
 
     def __init__(self, workspace: Path):

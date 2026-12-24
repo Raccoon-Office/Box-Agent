@@ -1509,7 +1509,7 @@ except ImportError:
                 await asyncio.to_thread(self._kc.stop_channels)
                 self._kc = None
         finally:
-            active_error = sys.exc_info()[1]
+            active_error = sys.exception()
             try:
                 if self._km:
                     provisioner = getattr(self._km, "provisioner", None)
@@ -2042,7 +2042,7 @@ class JupyterSandboxTool(Tool):
                 logging.getLogger(__name__).warning(
                     "Kernel cleanup after startup failure failed: %s", session_key, exc_info=True,
                 )
-            if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            if isinstance(exc, TimeoutError):
                 raise RuntimeError(
                     f"KERNEL_START_TIMEOUT: kernel startup exceeded {_KERNEL_START_TIMEOUT_SECONDS:g}s"
                 ) from exc
@@ -2239,7 +2239,7 @@ If the user forbids installation, do not install packages or trigger environment
                     raise RuntimeError(
                         "Host reported ready but supplied no usable sandbox Python path."
                     )
-            except (asyncio.TimeoutError, TimeoutError):
+            except TimeoutError:
                 return self._preparation_timeout_result()
             except RuntimeError as exc:
                 has_status = isinstance(exc, PythonRuntimeNotReady)
@@ -2281,7 +2281,7 @@ If the user forbids installation, do not install packages or trigger environment
                     "dependency_install" if "install" in msg.lower() else "environment_probe",
                 )), timeout=_SANDBOX_PREPARE_TIMEOUT_SECONDS,
             )
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             return self._preparation_timeout_result()
         except RuntimeError as e:
             return ToolResult(
@@ -2430,7 +2430,7 @@ If the user forbids installation, do not install packages or trigger environment
         except asyncio.CancelledError:
             await self._discard_session(session_id)
             raise
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             # The kernel is still blocked executing this code in a thread-pool
             # worker we cannot cancel. Discard the session so it is NOT reused
             # (a busy kernel would interleave IOPub output on the next call);
