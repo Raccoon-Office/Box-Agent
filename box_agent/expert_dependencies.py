@@ -203,7 +203,10 @@ def _check_required_skill_dependencies(
                     "reason": f"Required Skill '{dependency.name}' is not enabled for this conversation.",
                     "dependencyName": dependency.name,
                 }
-            skill_loader.verify_skill_source(dependency)
+            # Expert sessions validate the current bytes at read time. Re-reading
+            # here would reject an updated method against an older catalog.
+            if not skill_loader.defer_external:
+                skill_loader.verify_skill_source(dependency)
     except SkillDependencyError as exc:
         failure = {
             "state": {"SKILL_NOT_FOUND": "missing", "SKILL_DISABLED": "disabled",
@@ -225,6 +228,7 @@ def bind_expert_skill_sources(
     builtin_names: set[str] = set()
     package_names: set[str] = set()
     required: set[str] = set()
+    unbound = set(context.skill_names())
     for profile, raw, _ in _profiles(meta, context):
         names = set(profile.default_skills).union(getattr(profile, "required_skills", ()))
         declared = raw.get("skillBindings")
@@ -235,6 +239,8 @@ def bind_expert_skill_sources(
             if not isinstance(name, str) or (name not in names and name not in profile.optional_skills):
                 continue
             source = binding.get("source")
+            if source:
+                unbound.discard(name)
             if source == "TOOL":
                 names.discard(name)
             elif source == "BUILTIN":
@@ -243,7 +249,7 @@ def bind_expert_skill_sources(
                 package_names.add(name)
         required.update(names)
 
-    if builtin_names or package_names:
+    if builtin_names or package_names or unbound:
         paths = context.skill_bindings_by_path
 
         def matches_binding(skill: Skill) -> bool:
@@ -254,7 +260,7 @@ def bind_expert_skill_sources(
                 ))
             )
 
-        loader.restrict_expert_sources(matches_binding)
+        loader.restrict_expert_sources(matches_binding, unbound)
 
     # Inspect only the published metadata. A disabled or broken local method
     # is diagnosed by preflight, not repaired by scanning external directories.

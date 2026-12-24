@@ -409,3 +409,80 @@ def test_ungranted_child_remains_unavailable_instead_of_uploadable_missing(tmp_p
     item = error.value.dependencies[0]
     assert item["state"] == "unavailable" and item["dependencyName"] == "evidence"
     assert "dependencyCode" not in item
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["local", "cloud"])
+@pytest.mark.parametrize("binding, child, expected", [
+    ("BUILTIN", False, "builtin"),
+    (None, False, "user"),
+    (None, True, "builtin"),
+])
+async def test_expert_skill_survives_discovery_and_refresh(
+    host, tmp_path, monkeypatch, location, binding, child, expected,
+):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", location)
+    user, builtin = tmp_path / "user-skills", tmp_path / "builtin"
+    for root, version in ((builtin, "1.0"), (user, "2.0")):
+        path = write_skill(root, "review", required=["missing"] if root == user and child else []) / "SKILL.md"
+        path.write_text(path.read_text().replace("name:", f"version: {version}\nname:") + f"BODY_{version}")
+    # Recommended methods ship on disk but are absent from the ordinary catalog.
+    (builtin / "_manifest.json").write_text('{"skills":[]}')
+    tools, shared = create_skill_tools(sources=[(user, "user"), (builtin, "builtin")], defer_discovery=True)
+    host._base_tools[:], host._skill_loader = tools, shared
+    selected = expert(skillBindings=[{"slug": "review", "source": binding}] if binding else [])
+    for cold in (True, False):
+        response = await host.new_session(cwd=str(tmp_path / "workspace"), expert=selected)
+        state = host._sessions[response.sessionId]
+        if cold:
+            shared.discover_skills()
+        for refresh in (False, True):
+            if refresh:
+                await state.skill_loader.areload()
+            read = await state.agent.tools["get_skill"].execute("review")
+            assert read.success, read.error
+            assert ("BODY_1.0" if expected == "builtin" else "BODY_2.0") in read.content
+            assert state.skill_loader.get_skill("review").source == expected
+            assert shared.get_skill("review").source == "user"
+
+
+@pytest.mark.asyncio
+async def test_cloud_expert_preflight_uses_catalog_then_reads_current_body(host, tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    builtin = tmp_path / "builtin"
+    path = write_skill(builtin, "review") / "SKILL.md"
+    host._base_tools[:], host._skill_loader = create_skill_tools(
+        sources=[(tmp_path / "user-skills", "user"), (builtin, "builtin")],
+    )
+    path.write_text(path.read_text() + "UPDATED_BODY")
+    selected = expert(skillBindings=[{"slug": "review", "source": "BUILTIN"}])
+    session = await host.new_session(cwd=str(tmp_path / "workspace"), expert=selected)
+    read = await host._sessions[session.sessionId].agent.tools["get_skill"].execute("review")
+    assert read.success and "UPDATED_BODY" in read.content
+
+
+@pytest.mark.asyncio
+async def test_cloud_builtin_remains_readable_while_user_catalog_stalls(host, tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    builtin = tmp_path / "builtin"
+    write_skill(builtin, "review")
+    host._base_tools[:], host._skill_loader = create_skill_tools(
+        sources=[(tmp_path / "user-skills", "user"), (builtin, "builtin")], defer_discovery=True,
+    )
+    release = threading.Event()
+    original = SkillLoader._source_signature
+
+    def blocked(loader, source):
+        if source.source == "user":
+            assert release.wait(5)
+        return original(loader, source)
+
+    monkeypatch.setattr(SkillLoader, "_source_signature", blocked)
+    try:
+        session = await asyncio.wait_for(host.new_session(cwd=str(tmp_path / "workspace"), expert=expert()), 2)
+        state = host._sessions[session.sessionId]
+        state.skill_loader.validation_timeout_seconds = 0.1
+        read = await asyncio.wait_for(state.agent.tools["get_skill"].execute("review"), 1)
+        assert read.success and "review method body" in read.content
+    finally:
+        release.set()
