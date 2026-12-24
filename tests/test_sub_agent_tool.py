@@ -496,11 +496,12 @@ def test_sub_agent_prompt_replaces_parent_only_mcp_search_guidance(tmp_path):
     assert "tool_search" not in agent._inherited_tools()
 
 
-async def test_sub_agent_read_ledger_is_local_to_child_context(tmp_path):
+@pytest.mark.parametrize("body", ["CHILD_EXACT_BODY\n", ""], ids=["text", "empty"])
+async def test_sub_agent_read_ledger_is_local_to_child_context(tmp_path, body):
     from box_agent.schema import FunctionCall, ToolCall
 
     path = tmp_path / "reference.md"
-    path.write_text("CHILD_EXACT_BODY\n", encoding="utf-8")
+    path.write_text(body, encoding="utf-8")
     captured_requests: list[list[Message]] = []
     call_count = 0
 
@@ -558,9 +559,10 @@ async def test_sub_agent_read_ledger_is_local_to_child_context(tmp_path):
     child_tool_message = next(
         message for message in captured_requests[1] if message.role == "tool"
     )
-    assert "CHILD_EXACT_BODY" in child_tool_message.content
+    expected = "     1|CHILD_EXACT_BODY" if body else ""
+    assert child_tool_message.content.startswith(f"File: reference.md\n{expected}\n")
     assert "Resource already available" not in child_tool_message.content
-    assert parent.context_resource_ledger.source_ids == ("parent-read",)
+    assert parent.context_resource_ledger.source_ids == (("parent-read",) if body else ())
 
 
 async def test_general_loop_uses_parent_permission_negotiator_and_retries(tmp_path):

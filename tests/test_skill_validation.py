@@ -648,6 +648,7 @@ async def test_refreshed_dependency_conflict_cannot_reuse_cached_success(tmp_pat
     # A published conflict must beat the previous successful body cache, even
     # when the next source scan times out and preparation permits stale reads.
     original_scan = loader._source_signature
+    original_timeout = loader.validation_timeout_seconds
     entered, release, _ = block_scan(loader, monkeypatch)
     try:
         validation = await loader.avalidate_references(("member-root",), allow_stale=True)
@@ -660,6 +661,7 @@ async def test_refreshed_dependency_conflict_cannot_reuse_cached_success(tmp_pat
     finally:
         await finish_worker(loader, release)
     monkeypatch.setattr(loader, "_source_signature", original_scan)
+    loader.validation_timeout_seconds = original_timeout
     write_skill(tmp_path / "user", "member-root", "MEMBER_METHOD", required=())
     restored = await loader.avalidate_references(("member-root",), allow_stale=False)
     assert "MEMBER_METHOD" in restored.resolve("member-root").prompt

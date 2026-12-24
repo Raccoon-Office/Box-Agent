@@ -37,7 +37,7 @@ OVERLAYS = ["metadata.user_visible=false", "metadata.allow_override=false",
             "bounded-image-inspection-recovery", "native-windows-rendering", "workspace-canvas-dimensions",
             "centralized-artifact-metadata", "host-chromium-preparation", "preserve-chat-font-subsets",
             "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer",
-            "lazy-opencv-grabcut", "project-font-sources", "runtime-fonts"]
+            "lazy-opencv-grabcut", "project-font-sources", "runtime-fonts", "background-job-tools"]
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite"
 LICENSE_INPUT_PATH = "scripts/presentation_suite_licenses/echarts-5.5.0"
 LICENSE_INPUT_DIR = Path(__file__).resolve().parents[1] / LICENSE_INPUT_PATH
@@ -107,6 +107,29 @@ def _replace_section(text: str, start: str, end: str, replacement: str) -> str:
     before, remaining = text.split(start, 1)
     _, after = remaining.split(end, 1)
     return before + replacement + end + after
+
+
+def _background_job_tools_overlay(relative: str, data: bytes) -> bytes:
+    """Keep Standard's delegation instructions in sync with Bash and sub_agent."""
+    signature = "sub_agent(task, run_in_background)"
+    if relative == "skills/sn-ppt-standard/SKILL.md":
+        text = _replace_once(data.decode(), "sub_agent(title, task, skills, required_tools, files, write_scope, budget)",
+                             signature)
+        text = _replace_once(text, "使用精确 `write_scope`", "在 `task` 中列出独占输出路径")
+        return _replace_once(text, "`files/write_scope`", "`task`").encode()
+    if relative != "skills/sn-ppt-standard/references/box-agent-tool-contract.md":
+        return data
+    text = _replace_once(data.decode(), "bash(command, timeout)", "bash(command)")
+    text = _replace_once(text, "sub_agent(title, task, required_tools, files, write_scope, budget)", signature)
+    text = _replace_section(text, "`write_scope` 由 Box-Agent", "只有 CLI 明确要求的资产键",
+                            "在 `task` 中列出从同一个 `task_pack.deck_dir` 派生的输入和输出绝对路径。")
+    text = _replace_once(text, "`title` 对应旧 `label`；", "")
+    text = _replace_section(text, "- `required_tools` 只给", "- 父级以子代理自然语言合同",
+                            "- 子任务继承当前会话的工具权限与预算。并行任务要在 `task` 中明确互不重叠的输出路径，"
+                            "独立任务可设置 `run_in_background=true`。\n")
+    text = _replace_section(text, "`sub_agent.files` 只列", "父级读过也不表示子任务已读",
+                            "`task` 中分开列出已有输入和预计 HTML 输出，注明同一组页码与任务根。路径不自动注入文件内容，")
+    return _replace_once(text, "自己 `write_scope` 内的全部首稿", "自己负责的全部首稿").encode()
 
 
 def _image_inspection_batch_overlay(relative: str, data: bytes) -> bytes:
@@ -503,6 +526,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             data = _lazy_opencv_grabcut_overlay(str(relative), data)
             data = _project_fonts_overlay(str(relative), data)
             data = _runtime_fonts_overlay(str(relative), data)
+            data = _background_job_tools_overlay(str(relative), data)
             if relative.name == "SKILL.md":
                 data = _apply_host_metadata(data)
             target = staged / relative
@@ -682,7 +706,8 @@ def refresh_host_overlays(output_dir: Path) -> dict:
                    "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay,
                    "lazy-opencv-grabcut": _lazy_opencv_grabcut_overlay,
                    "project-font-sources": _project_fonts_overlay,
-                   "runtime-fonts": _runtime_fonts_overlay}
+                   "runtime-fonts": _runtime_fonts_overlay,
+                   "background-job-tools": _background_job_tools_overlay}
     pending = OVERLAYS[len(applied):]
     if (provenance.get("name") != BUNDLE_NAME
             or provenance.get("revision") != PINNED_REVISION
