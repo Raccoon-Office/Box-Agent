@@ -153,25 +153,20 @@ of every commit.
 - See [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理)
   and `tests/test_chat_references.py`.
 
-## 2026-12-20 — Cloud assistant storage and output
+## Cloud assistant transport and storage
 
-[CloudService](../design/CLOUD_SERVICE_CN.md) uses a dedicated MongoDB
-execution log. 2c owns user-visible history. PostgreSQL retains input,
-ownership and reliable output records. Live text goes directly to Redis
-without a reliable sequence. A replacement never replays a partial stream.
-Before routing traffic, deploy a [compatible 2c consumer](../design/CLOUD_SERVICE_2C_CN.md)
-and drain old writers. Rollback requires a reader compatible with the
-active MongoDB log generation. Keep pending operations and reliable envelopes.
+[CloudService](../design/CLOUD_SERVICE_CN.md) accepts a trusted WebSocket or
+opens a reverse connection after HTTP initialization. Each connection starts
+with one user binding. Subsequent messages use the same ACP JSON-RPC format
+as the sandbox. 2c routes assistant and sandbox sessions independently and
+owns user-visible history. PostgreSQL holds the inbox, outbox, write
+authority and external operations. MongoDB stores the execution log.
 
-## 2026-12-16 — Cloud assistant
-
-`feat/cloud-service` starts from 2ccb47c7. [Phase B](../design/CLOUD_SERVICE_CN.md)
-adds an opt-in cloud entry point. It supersedes the sandbox-hosted assistant
-proposal. Existing CLI, desktop, sandbox and client ACP methods stay compatible.
-Before routing traffic, verify the 2c event and operation contract, including
-fencing, deduplication, service authorization and receipts, against the cloud
-tests. Roll back by stopping ingress and draining workers. Retain the database,
-pending operations and both streams for replay by a compatible worker.
+A lost binding interrupts outstanding interactive requests. Users can retry
+with a new turn ID. Reconcile delegated operations by operation ID and
+autonomous reports by turn ID. Before switching traffic, complete the
+[2c integration](../design/CLOUD_SERVICE_2C_CN.md), drain writers and verify
+backups. Rollback requires compatible protocol and storage versions.
 
 ## 2026-12-15 — Recoverable write_file chunk conflicts
 
@@ -677,7 +672,7 @@ decision, read those entries together.
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
-| Cloud assistant | `box_agent/cloud` | Independent assistant workers delegate through 2c | Supersedes the proposed sandbox-first rollout | [Phase B](../design/CLOUD_SERVICE_CN.md) |
+| Cloud assistant | `box_agent/cloud` | Per-user ACP connections and local scheduling | Shares ACP handling with the sandbox and delegates work through 2c | [CloudService](../design/CLOUD_SERVICE_CN.md) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
