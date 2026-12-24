@@ -325,8 +325,7 @@ async def prepare_expert_meta(meta: dict[str, Any], *,
             try:
                 profile = await asyncio.wait_for(asyncio.shield(preparation), _PREPARE_TIMEOUT)
             except (asyncio.CancelledError, asyncio.TimeoutError):
-                # Python 3.10 wait_for can finish after a second cancellation
-                # before its inner task. Own that task until its finally exits.
+                # Keep ownership of the shielded task until its cleanup finishes.
                 preparation.cancel()
                 await _finish_task(preparation)
                 raise

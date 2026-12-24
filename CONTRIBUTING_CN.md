@@ -45,7 +45,8 @@
 
 4. 安装开发依赖：
    ```bash
-   uv sync
+   uv sync --locked --all-extras --python 3.12
+   uv run --locked python --version  # Python 3.12.x
    ```
 
 5. 针对本次修改运行相关测试，例如修改核心行为时：

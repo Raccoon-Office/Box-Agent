@@ -9031,7 +9031,7 @@ async def run_acp_server(config: Config | None = None) -> None:
 
         from box_agent.session_assembly import attach_cleanup_error
 
-        primary_error = sys.exc_info()[1]
+        primary_error = sys.exception()
         try:
             # ExitStack runs all releases even when an earlier resource fails.
             async with AsyncExitStack() as shutdown:

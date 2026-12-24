@@ -6,6 +6,12 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## Python 3.12 migration
+
+- The root project, ACP Eval and Trace Viewer now require 3.12.x. This supersedes the earlier Python 3.10 compatibility work. Sync each environment using [the build guide](../PRODUCTION_GUIDE.md#building-from-source).
+- Check the generated locks, runtime builders, MCP cancellation and ACP peer sessions with `tests/test_build_runtime.py`, `tests/test_mcp_connection_lifecycle.py` and `tests/test_acp_mcp_apps.py`.
+- Cloud rollout still requires a new AIO image with matching native packages and a coordinated change to `scripts/dependency_image.py`. To roll back locally, restore the prior release with its locks and rebuild the environment.
+
 ## 2026-12-23 — Local plugin activation on install
 
 - Lab !1523 uses the [native management command](../integration/acp-sdk-0.12.md)
@@ -656,6 +662,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Python | `pyproject.toml`, `uv.lock`, runtime builds | Use Python 3.12.x locally. | Supersedes support for earlier minors. | [Migration](#python-312-migration) |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |

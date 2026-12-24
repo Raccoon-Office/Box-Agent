@@ -136,7 +136,7 @@ def stable_runtime(label: str = "one") -> dict[str, Any]:
     return {
         "python": {
             "executable": "/stable/python",
-            "version": "3.11.15",
+            "version": "3.12.13",
             "implementation": "CPython",
             "status": "available",
         },

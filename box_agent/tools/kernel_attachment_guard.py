@@ -363,7 +363,7 @@ def _box_attachment_restore_openers():
     _box_guard_sys._box_attachment_openers = []
 
 def _box_attachment_track_handles():
-    import builtins, io, pathlib, threading
+    import builtins, io, threading
     if not hasattr(_box_guard_sys, '_box_attachment_write_fds'):
         _box_guard_sys._box_attachment_held_locks = {}
         _box_guard_sys._box_attachment_write_streams = {}
@@ -381,9 +381,6 @@ def _box_attachment_track_handles():
     shell = _box_guard_sys.modules.get('IPython.core.interactiveshell')
     if getattr(shell, 'io_open', None) is io.open:
         _box_attachment_wrap_open(shell, 'io_open')
-    if _box_guard_sys.version_info < (3, 11):
-        # Python 3.10 pathlib cached io.open in its accessor.
-        _box_attachment_wrap_open(pathlib.Path, 'open')
     _box_attachment_wrap_open(builtins, 'open')
     _box_attachment_wrap_open(io, 'open')
 

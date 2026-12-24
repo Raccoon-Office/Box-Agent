@@ -344,8 +344,7 @@ class _NonPathLiterals(ast.NodeVisitor):
                 and self.reaches_sink(node)):
             self.literals.append(node)
             return
-        # Before Python 3.12 the literal parts of an f-string carry the
-        # position of the whole f-string, so only the expressions are visited.
+        # Keep mixed f-strings visible to path checks even when a fragment looks like markup.
         for value in values:
             self.visit(value)
 

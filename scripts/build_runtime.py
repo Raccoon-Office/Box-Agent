@@ -457,6 +457,8 @@ def parse_target(value: str | None) -> tuple[str, str]:
 
 def require_supported_build_process(target_plat: str, target_arch: str) -> None:
     """Avoid producing metadata for a platform this process cannot build."""
+    if sys.version_info[:2] != (3, 12):
+        raise RuntimeError("Build Box-Agent with Python 3.12.x (uv run --python 3.12).")
     current_plat, current_arch = detect_platform()
     if target_plat == current_plat and (
         target_plat == "darwin" or target_arch == current_arch
@@ -845,7 +847,7 @@ def build_runtime(
     uv_bin = shutil.which("uv")
     if not external_python_sandbox:
         if uv_bin:
-            extras_cmd_uv = [uv_bin, "pip", "install", "--quiet", f"{project_root}[runtime]"]
+            extras_cmd_uv = [uv_bin, "pip", "install", "--python", sys.executable, "--quiet", f"{project_root}[runtime]"]
             result = subprocess.run(extras_cmd_uv, cwd=str(project_root), capture_output=True)
         else:
             result = subprocess.CompletedProcess(args=["uv"], returncode=1)

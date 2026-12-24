@@ -60,7 +60,7 @@ class CuaRuntimeManager:
                 return CuaReadiness("disabled")
             try:
                 return await asyncio.wait_for(self._ensure_ready(probe or self._probe), self._timeout)
-            except (OSError, RuntimeError, ValueError, TimeoutError, asyncio.TimeoutError) as error:
+            except (OSError, RuntimeError, ValueError, TimeoutError) as error:
                 return CuaReadiness("unavailable", detail=str(error))
 
     async def _ensure_ready(self, probe: Callable[[str], Awaitable[bool]]) -> CuaReadiness:
@@ -97,9 +97,7 @@ class CuaRuntimeManager:
             try:
                 await daemon.close()
             except BaseException as cleanup_error:
-                add_note = getattr(error, "add_note", None)
-                if callable(add_note):
-                    add_note(f"CUA daemon cleanup failed: {cleanup_error}")
+                BaseException.add_note(error, f"CUA daemon cleanup failed: {cleanup_error}")
                 raise error
             self._owned = None
             raise

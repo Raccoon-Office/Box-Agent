@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from asyncio import timeout as _timeout
 from datetime import date
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -30,56 +31,6 @@ from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 from box_agent.tools.standard_plugin_discovery import load_hints, save_hints
 from box_agent.tools.standard_plugin_projection import PluginFileReader, standard_plugin_root_candidate, standard_plugins_enabled
-
-
-class _MCPDeadline:
-    """Identify a timeout's own cancellation across nested MCP deadlines."""
-
-
-@asynccontextmanager
-async def _timeout_compat(delay: float) -> AsyncIterator[None]:
-    """Apply a Python 3.10 deadline in the task that owns the MCP contexts."""
-    task = asyncio.current_task()
-    assert task is not None
-    deadline = _MCPDeadline()
-    caller_cancelled = False
-    original_cancel = task.cancel
-    default_cancel = original_cancel == type(task).cancel.__get__(task)
-
-    def track_cancel(msg: object = None) -> bool:
-        nonlocal caller_cancelled
-        # Python 3.10 lacks Task.cancelling() and can drop cancellation messages
-        # while forwarding through Task or gather. Track caller requests at the
-        # task boundary for the lifetime of this deadline.
-        if not isinstance(msg, _MCPDeadline):
-            caller_cancelled = True
-        return original_cancel(msg)
-
-    task.cancel = track_cancel  # type: ignore[method-assign]
-    handle = asyncio.get_running_loop().call_later(delay, original_cancel, deadline)
-    try:
-        yield
-    except asyncio.CancelledError as error:
-        if not caller_cancelled:
-            current: BaseException | None = error
-            seen: set[BaseException] = set()
-            while isinstance(current, asyncio.CancelledError) and current not in seen:
-                if current.args == (deadline,):
-                    raise TimeoutError(f"Timed out after {delay}s") from error
-                if current.args:
-                    break
-                seen.add(current)
-                current = current.__context__
-        raise
-    finally:
-        handle.cancel()
-        if default_cancel:
-            del task.cancel
-        else:
-            task.cancel = original_cancel  # type: ignore[method-assign]
-
-
-_timeout = asyncio.timeout if sys.version_info >= (3, 11) else _timeout_compat
 
 from mcp import StdioServerParameters, types
 from mcp.client.sse import sse_client
@@ -1470,7 +1421,7 @@ class MCPTool(Tool):
                                 await close_all_tabs(
                                     leased_session, metadata=call_arguments.get("_meta")
                                 )
-                            except (HttpServerError, TimeoutError, asyncio.TimeoutError) as error:
+                            except (HttpServerError, TimeoutError) as error:
                                 # A later browser_close cannot confirm whether the tab closed.
                                 detail = f"HTTP {error.status_code}" if isinstance(error, HttpServerError) else "timed out"
                                 raise RuntimeError(

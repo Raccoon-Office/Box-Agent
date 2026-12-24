@@ -207,6 +207,19 @@ def test_preflight_rejects_inconsistent_or_shared_build_environments(
     assert not output.exists()
 
 
+@pytest.mark.parametrize("version", ["3.11.9", "3.13.0"])
+def test_dual_build_rejects_matching_unsupported_python(tmp_path, monkeypatch, version):
+    root, output = setup_orchestration(tmp_path, monkeypatch)
+
+    def inspect(python, arch, project_root):
+        return {**python_info(root, arch), "python": version}
+
+    monkeypatch.setattr(dual, "inspect_python", inspect)
+    with pytest.raises(ValueError, match="Python 3.12"):
+        dual.build_macos_runtimes(root, "0.9.13", output, dry_run=True)
+    assert not output.exists()
+
+
 def test_dual_mode_refuses_nonmac_host_before_building(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

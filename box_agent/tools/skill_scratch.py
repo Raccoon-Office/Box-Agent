@@ -190,8 +190,7 @@ class SessionSkillScratch:
             task = self._preparing = asyncio.create_task(self._prepare())
         try:
             result = await asyncio.wait_for(asyncio.shield(task), _PREPARE_TIMEOUT_SECONDS)
-        # Python 3.10's asyncio.TimeoutError is not the builtin TimeoutError.
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._log_failure(("timeout",), {
                 "error_type": "Timeout", "timeout_seconds": _PREPARE_TIMEOUT_SECONDS,
                 "workspace": str(self._workspace), "planned_path": str(self._path),

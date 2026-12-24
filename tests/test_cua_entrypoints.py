@@ -3,16 +3,12 @@ import json
 from pathlib import Path
 import sys
 import textwrap
+import tomllib
 
 import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import pytest
-
-try:
-    import tomllib
-except ImportError:
-    import tomli as tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]

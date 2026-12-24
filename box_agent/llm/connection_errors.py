@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import errno
 import socket
 import ssl
@@ -14,13 +13,6 @@ import httpx
 
 _MAX_DEPTH = 16
 _MAX_NODES = 32
-try:
-    _GROUP_TYPE = builtins.BaseExceptionGroup
-except AttributeError:  # Python 3.10: AnyIO uses the installed exceptiongroup backport.
-    try:
-        from exceptiongroup import BaseExceptionGroup as _GROUP_TYPE
-    except ImportError:
-        _GROUP_TYPE = ()
 _DNS_CODES: dict[int, str] = {}
 for _dns_name in ("EAI_NONAME", "EAI_AGAIN", "EAI_FAIL", "EAI_NODATA"):
     if hasattr(socket, _dns_name):
@@ -81,7 +73,7 @@ def _children(exc: BaseException) -> tuple[BaseException, ...]:
         args = _attr(exc, "args")
         if type(args) is tuple and len(args) == 1 and isinstance(args[0], BaseException):
             return (args[0],)
-    if isinstance(exc, _GROUP_TYPE):
+    if isinstance(exc, BaseExceptionGroup):
         children = _attr(exc, "exceptions")
         if type(children) is tuple:
             return children

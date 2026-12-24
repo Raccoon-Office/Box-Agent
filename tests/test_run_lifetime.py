@@ -374,7 +374,6 @@ async def test_delivered_exception_does_not_close_consumer_waiting_for_next_acti
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not hasattr(asyncio, "eager_task_factory"), reason="requires Python 3.12")
 @pytest.mark.parametrize("failure", [False, True])
 async def test_run_can_finish_during_eager_task_creation(failure):
     async def provider():

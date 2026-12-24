@@ -115,8 +115,15 @@ Windows x64 的 PPT 导出依赖装进 Skill 目录，客户端可离线导出�
 
 #### 从源码构建
 
+Box-Agent、ACP Eval 和 Trace Viewer 仅支持 Python 3.12.x。允许不同的补丁版本，例如开发机使用 3.12.13，Windows 便携环境使用 3.12.6。固定次版本可以让依赖解析、构建和 CI 使用同一套 Python 接口。
+
+已有源码环境可在仓库根目录运行下列命令。uv 会为项目选择 3.12 并同步依赖。旧虚拟环境中手工安装的包可能需要重新安装。如果仍提示 Python 版本不匹配，检查 `UV_PYTHON` 和构建脚本指定的解释器路径。macOS 双架构构建需要分别同步两套环境。
+
+Linux 本地打包使用 manylinux 的 `cp312-cp312` 解释器。云端 AIO 依赖镜像仍声明 `cpython-310`。云端发布前需要升级镜像、重建原生依赖、同步构建校验并验证沙箱。
+
 ```bash
-uv sync --group dev
+uv sync --locked --all-extras --python 3.12
+uv run --locked python --version  # Python 3.12.x
 uv run box-agent-build-runtime
 
 # Apple Silicon 上构建 macOS Intel/x64 runtime：
@@ -311,7 +318,7 @@ services:
 
 **Dockerfile 最佳实践**：
 ```dockerfile
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # 安装必要的系统工具
 RUN apt-get update && apt-get install -y \
@@ -320,11 +327,10 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # 安装 uv
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
-ENV PATH="/root/.cargo/bin:$PATH"
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # 创建非特权用户
-RUN groupadd -r agent && useradd -r -g agent agent
+RUN groupadd -r agent && useradd -r -m -g agent agent
 
 # 设置工作目录
 WORKDIR /app
@@ -340,7 +346,7 @@ RUN git clone https://github.com/Raccoon-Office/Box-Agent.git . && \
 USER agent
 
 # 使用 uv 同步依赖
-RUN uv sync
+RUN uv sync --locked --python 3.12
 
 # 启动应用
 CMD ["uv", "run", "box-agent"]

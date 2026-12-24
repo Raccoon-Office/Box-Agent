@@ -8,6 +8,7 @@ FROM base-${TARGETARCH} AS build
 
 ARG TARGETARCH
 ARG BOX_AGENT_VERSION
+ENV PATH="/opt/python/cp312-cp312/bin:${PATH}"
 
 WORKDIR /workspace
 
@@ -19,9 +20,8 @@ COPY . /workspace
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     test -n "${BOX_AGENT_VERSION}" && \
-    /usr/bin/python3 -m ensurepip && \
-    /usr/bin/python3 -m pip install --disable-pip-version-check --timeout 120 --retries 5 . "pyinstaller>=6.0.0" "pydantic==2.12.3" && \
-    /usr/bin/python3 -c 'import openai; assert openai.__version__ == "2.8.0", openai.__version__'
+    python3.12 -m pip install --disable-pip-version-check --timeout 120 --retries 5 . "pyinstaller>=6.0.0" "pydantic==2.12.3" && \
+    python3.12 -c 'import openai; assert openai.__version__ == "2.8.0", openai.__version__'
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     case "${TARGETARCH}" in \
@@ -29,7 +29,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       arm64) box_arch=arm64 ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac && \
-    /usr/bin/python3 scripts/build_runtime.py \
+    python3.12 scripts/build_runtime.py \
       --version "${BOX_AGENT_VERSION}" \
       --output /workspace/dist/runtime \
       --target "linux-${box_arch}"
@@ -39,7 +39,7 @@ RUN case "${TARGETARCH}" in \
       arm64) box_arch=arm64 ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac && \
-    /usr/bin/python3 scripts/verify_linux_runtime.py \
+    python3.12 scripts/verify_linux_runtime.py \
       "/workspace/dist/runtime/box-agent-runtime-v${BOX_AGENT_VERSION}-linux-${box_arch}.tar.gz" \
       --arch "${box_arch}" && \
     mkdir -p /artifact && \

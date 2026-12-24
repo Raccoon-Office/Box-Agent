@@ -443,13 +443,10 @@ async def test_global_cleanup_stops_recovery_after_waiter_leaves(search_server):
 
 @pytest.mark.parametrize("search_server", ["generic"], indirect=True)
 @pytest.mark.parametrize("waiting_for", ["initialize", "peer"])
-@pytest.mark.parametrize("compat_timeout", [False, True], ids=["default", "py310"])
 async def test_original_deadline_preserves_rejected_outcome_and_background_recovery(
-    search_server, monkeypatch, waiting_for, compat_timeout,
+    search_server, waiting_for,
 ):
     state = search_server
-    if compat_timeout:
-        monkeypatch.setattr(mcp_loader, "_timeout", mcp_loader._timeout_compat)
     release = asyncio.Event()
     accepted = None
     notices = []

@@ -2,7 +2,6 @@
 
 from types import SimpleNamespace
 
-import builtins
 import errno
 import json
 import socket
@@ -831,9 +830,6 @@ def test_connection_diagnostics_respect_explicit_and_suppressed_context():
 def test_anyio_multi_address_exception_group_does_not_pick_an_arbitrary_cause(kind):
     import httpcore
 
-    group_type = getattr(builtins, "ExceptionGroup", None)
-    if group_type is None:
-        group_type = pytest.importorskip("exceptiongroup").ExceptionGroup
     if kind == "same_reason_different_code":
         causes = [socket.gaierror(socket.EAI_NONAME, "private"), socket.gaierror(socket.EAI_AGAIN, "private")]
         expected = {"connectionReason": "dns", "causeType": "gaierror"}
@@ -845,7 +841,7 @@ def test_anyio_multi_address_exception_group_does_not_pick_an_arbitrary_cause(ki
             expected = {"connectionReason": "unknown"}
     # This is the concrete AnyIO -> httpcore -> httpx -> SDK shape for multiple IPs.
     anyio_error = OSError("All connection attempts failed")
-    anyio_error.__cause__ = group_type("multiple connection attempts failed", causes)
+    anyio_error.__cause__ = ExceptionGroup("multiple connection attempts failed", causes)
     details = structured_llm_error(_sdk_connection_error(_transport_connection_error(anyio_error)))
     assert {key: details[key] for key in _CONNECTION_FIELDS if key in details} == expected
 
@@ -981,10 +977,7 @@ def test_connection_diagnostics_bound_cyclic_deep_and_wide_exception_graphs():
     assert details["connectionReason"] == "unknown"
     assert not (_CONNECTION_FIELDS - {"connectionReason"}) & details.keys()
 
-    group_type = getattr(builtins, "ExceptionGroup", None)
-    if group_type is None:
-        group_type = pytest.importorskip("exceptiongroup").ExceptionGroup
-    error.__cause__ = group_type("private", [ConnectionRefusedError("private") for _ in range(1000)])
+    error.__cause__ = ExceptionGroup("private", [ConnectionRefusedError("private") for _ in range(1000)])
     assert structured_llm_error(error)["connectionReason"] == "unknown"
 
 

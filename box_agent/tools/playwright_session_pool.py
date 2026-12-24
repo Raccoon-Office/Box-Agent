@@ -187,7 +187,7 @@ async def _run_client(
         async with exit_stack:
             try:
                 session = await factory(exit_stack)
-            except (TimeoutError, asyncio.TimeoutError):
+            except TimeoutError:
                 # Notify the caller before SDK teardown can block on DELETE.
                 # The existing close task bounds cleanup by this same runner.
                 if not ready.done():

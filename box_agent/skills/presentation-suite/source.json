@@ -32,7 +32,7 @@
       "source_sha256": "a9da9f17d15dc067724b64677ace0f9cd7bf0073954a820735c31b99667cea60"
     },
     "skills/sn-ppt-dazzle/scripts/sitecustomize.py": {
-      "sha256": "fa1306bcf83baf9f6f8c06e20c8019896c60925b44e7f4e12ec8fb4b2df3165b",
+      "sha256": "8e2a9f251dd7aa3998d3c98d1d373e88c8b466ca776d5709358116e440fce4fc",
       "source_path": "skills/sn-ppt-dazzle/scripts/sitecustomize.py",
       "source_sha256": "fa1306bcf83baf9f6f8c06e20c8019896c60925b44e7f4e12ec8fb4b2df3165b"
     },
@@ -455,7 +455,8 @@
     "svg-pymupdf-rasterizer",
     "lazy-opencv-grabcut",
     "project-font-sources",
-    "runtime-fonts"
+    "runtime-fonts",
+    "dazzle-host-environment"
   ],
   "repository": "https://gitlab.sh.sensetime.com/stc-fvg/sensenova-presentation-int.git",
   "revision": "e82cdb296b880a79a50711bc2937bf70b2222dc3",

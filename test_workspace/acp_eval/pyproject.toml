@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "acp-eval"
 version = "0.1.0"
 description = "Offline ACP evaluation capture helpers"
-requires-python = ">=3.10"
+requires-python = ">=3.12,<3.13"
 dependencies = []
 
 [project.scripts]

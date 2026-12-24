@@ -45,7 +45,7 @@ def start_cleanup(
 
 async def await_cleanup(task: asyncio.Task, *, timeout: float) -> None:
     """Never cancel cleanup to enforce a caller deadline, including repeated stop."""
-    active_error = sys.exc_info()[1]
+    active_error = sys.exception()
     cancellation = active_error if isinstance(active_error, asyncio.CancelledError) else None
     deadline = asyncio.get_running_loop().time() + timeout
     while not task.done():
