@@ -2160,10 +2160,14 @@ async def _run_agent_loop_impl(
                 finish_reason = (
                     "content_filter"
                     if finish_event.raw_finish_reason == "content_filter"
-                    # Ordinary chats tolerate provider EOF. A filtered response
-                    # needs explicit completion before rewriting or accepting it.
-                    else finish_event.finish_reason or ("unconfirmed" if response_text_filter else "stop")
+                    else finish_event.finish_reason or "stop"
                 )
+                if response_text_filter and finish_reason in NORMAL_FINISH_REASONS and (
+                    finish_event.finish_reason is None or finish_event.stream_unconfirmed
+                ):
+                    # Ordinary chats tolerate provider EOF. A filtered response
+                    # needs an explicit, terminated completion before rewriting or accepting it.
+                    finish_reason = "unconfirmed"
                 if response_text_filter:
                     allow_repair = (
                         finish_reason in NORMAL_FINISH_REASONS
@@ -2500,7 +2504,7 @@ async def _run_agent_loop_impl(
         # so the frequency is visible in box-agent-stderr.log for triage.
         if (
             not response.tool_calls
-            and response.finish_reason in (None, "stop", "end_turn")
+            and response.finish_reason in (None, "stop", "end_turn", "unconfirmed")
             and response.content
             and reply_is_substantial(
                 len(response.content.strip()),
@@ -3066,7 +3070,7 @@ async def _run_agent_loop_impl(
                 truncation_continuation_enabled
                 and not step_budget_exhausted
                 and truncation_continuations < max_truncation_continuations
-                and response.finish_reason in (None, "stop", "end_turn")
+                and response.finish_reason in (None, "stop", "end_turn", "unconfirmed")
                 and response.content.strip()
                 and reply_is_substantial(
                     len(response.content.strip()),

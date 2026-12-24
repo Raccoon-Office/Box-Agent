@@ -1243,3 +1243,57 @@ async def test_handoff_requires_model_completion_even_when_turn_ends(handoff_ses
 
     monkeypatch.setattr(adapter, "_run_turn", no_output_event)
     assert (await send(adapter, session_id)).field_meta["cloudHandoff"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_stop, handoff, valid", [
+    (False, True, False), (False, True, True), (True, True, False), (False, False, False),
+])
+async def test_handoff_requires_anthropic_message_stop(
+    handoff_session, monkeypatch, include_stop, handoff, valid,
+):
+    from tests.test_anthropic_image_request_preflight import _client
+
+    adapter, session_id, llm = handoff_session
+    malformed = r'{"instruction":"go\n\ndependency_paths":[]}'
+    body = llm.output if valid else malformed
+    captured = []
+    client = await _client(None, captured, stop_reason="end_turn", text=body, include_message_stop=include_stop)
+    try:
+        monkeypatch.setattr(llm, "generate_stream", client.generate_stream)
+        result = await send(adapter, session_id, marker=handoff)
+    finally:
+        await client.client.close()
+    assert len(captured) == 1
+    if handoff:
+        assert result.field_meta["cloudHandoff"] is include_stop
+    else:
+        assert result.field_meta["lastStopReason"] == "end_turn"
+    expected = '{"instruction":"go","dependency_paths":[]}' if (handoff and include_stop and not valid) else body
+    assert _assistant_text(adapter) == expected
+    assert adapter._sessions[session_id].agent.messages[-1].content == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_reason", ["stop", None])
+async def test_handoff_unconfirmed_eof_allows_suspected_truncation_continuation(
+    handoff_session, monkeypatch, second_reason,
+):
+    adapter, session_id, llm = handoff_session
+    part1 = '{"dependency_paths":[],"instruction":"' + "继续处理已完成分析的销售数据并生成完整总结报告，" * 100 + "目前正在整理最后的"
+    part2 = '汇总表格。"}'
+    pieces = [(part1, None), (part2, second_reason)]
+
+    async def stream(*args, **kwargs):
+        llm.calls += 1
+        text, reason = pieces.pop(0)
+        yield StreamEvent(type="text", delta=text)
+        yield StreamEvent(type="finish", finish_reason=reason, raw_finish_reason=reason)
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    result = await send(adapter, session_id)
+    assert llm.calls == 2
+    assert result.field_meta["cloudHandoff"] is (second_reason == "stop")
+    assert _assistant_text(adapter) == part1 + part2
+    assert "".join(m.content for m in adapter._sessions[session_id].agent.messages
+                   if m.role == "assistant") == part1 + part2

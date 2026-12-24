@@ -46,6 +46,9 @@ class StreamEvent(BaseModel):
     # ended without a ``finish_reason`` — i.e. the connection dropped mid
     # tool-call rather than the model hitting an output cap.
     stream_dropped_mid_tool: bool = False
+    # True when a provider stream reached EOF without its explicit protocol
+    # terminator (for example, Anthropic SSE ended without ``message_stop``).
+    stream_unconfirmed: bool = False
     # Tool calls stopped locally while their raw JSON arguments were still
     # streaming. They were never parsed or executed.
     oversized_tool_calls: "list[dict[str, Any]] | None" = None
