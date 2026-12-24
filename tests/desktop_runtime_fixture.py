@@ -274,8 +274,8 @@ class FixtureLLM:
             assert descriptor["name"] == "sub_agent"
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
                 call("call_tool", {
-                    "tool_ref": descriptor["tool_ref"],
-                    "arguments_json": json.dumps({"task": f"fixture-leaf {index}"}),
+                    "name": descriptor["name"],
+                    "arguments": {"task": f"fixture-leaf {index}"},
                 }, index)
                 for index in range(2)
             ])

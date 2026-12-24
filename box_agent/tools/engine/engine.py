@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
@@ -694,8 +695,8 @@ class DefaultToolEngine:
             # A fast job may finish before its startup receipt has been committed.
             producer = replace(call, executed=True, parallel=False)
             self._budget.record_outcome(producer, result)
-            artifacts, after = await run_session_io(
-                self._collect_artifacts, producer, result, result.content, result.content, set(), chunks,
+            artifacts, after = await self._collect_artifacts(
+                producer, result, result.content, result.content, set(), chunks,
             )
             context.background_artifacts.extend(artifacts)
             if call.name in {"bash", "execute_code"}:
@@ -932,7 +933,7 @@ class DefaultToolEngine:
             except asyncio.CancelledError:
                 if not preserve_result_on_cancel or not context.is_cancelled():
                     raise
-        artifacts, after = self._collect_artifacts(call, result, content, outcome.visible_content, emitted_paths)
+        artifacts, after = await self._collect_artifacts(call, result, content, outcome.visible_content, emitted_paths)
         if not call.parallel and not deferred:
             self._observe_script_result(
                 call, result, {Path(artifact.abs_path) for artifact in artifacts},
@@ -943,7 +944,7 @@ class DefaultToolEngine:
         for artifact in artifacts:
             yield artifact
 
-    def _collect_artifacts(
+    async def _collect_artifacts(
         self, call: ToolCallRecord, result: ToolResult, content: str, visible_content: str, emitted_paths: set[str],
         chunks: Iterator[str] | None = None,
     ) -> tuple[list[ArtifactEvent], dict[Path, tuple[int, int]] | None]:
@@ -974,14 +975,14 @@ class DefaultToolEngine:
                     )
                     emitted_paths.update(paths)
             else:
-                after = _snapshot_workspace_signatures(context.workspace_dir)
+                after = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
                 if chunks is not None:
-                    return _detect_artifacts_in_chunks(
-                        call.call_id, call.name, chunks, context.workspace_dir, call.before_files, after,
+                    return await run_session_io(
+                        _detect_artifacts_in_chunks, call.call_id, call.name, chunks, context.workspace_dir, call.before_files, after,
                     ), after
-                artifacts = _detect_tool_artifacts(
-                    call.call_id, call.name, visible_content, result.raw_output,
-                    call.before_files, after, context.workspace_dir,
+                artifacts = await _discover_files(
+                    _detect_tool_artifacts, call.call_id, call.name, visible_content, result.raw_output,
+                    call.before_files, after, context.workspace_dir, fallback=[],
                 )
                 if raw.get("type") == "intermediate_asset":
                     _, protected = _detect_regex_artifacts(

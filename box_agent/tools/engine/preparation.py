@@ -74,12 +74,11 @@ def prepare_tools(
                 direct[delegate.name] = (delegate, ToolDefinitionView.from_tool(delegate))
             elif tool_exposure.is_discoverable(parent):
                 candidates_by_name[delegate.name] = delegate
-        valid_refs = set(tool_exposure._search_refs)
-        for text in tool_exposure._bootstrap_acked:
-            try:
-                valid_refs.add(json.loads(text)["tool_ref"])
-            except (ValueError, KeyError, TypeError):
-                continue
+        # A turn-scoped capability is offered on the next request only. Never
+        # mutate the session's cached prefix or a previously issued definition.
+        for name, (target, _) in direct.items():
+            if getattr(target, "turn_scoped_schema", False):
+                direct[name] = (target, ToolDefinitionView.from_tool(target))
         route_refs, routed_targets, routed_definitions = {}, {}, {}
         generations = dict(tool_exposure._direct_generations)
         for ref in tool_exposure.delivered_refs():

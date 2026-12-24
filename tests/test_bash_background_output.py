@@ -131,6 +131,55 @@ async def test_poll_during_drain_does_not_finish_or_duplicate_job(registry, tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("size", [2047, 2048, 2049])
+@pytest.mark.parametrize("delivery", ["commit", "read", "next_turn"])
+async def test_completion_boundary_delivers_utf8_output_once(registry, size, delivery):
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    job = registry.register_job(kind="bash", label="unicode")
+    payload = "测🧪".encode().rjust(size, b"x")
+    job.append_output(payload)
+    registry.settle(job.job_id, status="completed", cause="producer")
+
+    if delivery == "commit":
+        notice = queue.get_nowait()
+        assert (payload.decode() in notice.content) == (size <= 2048)
+        registry.mark_notice_committed(job.job_id)
+    elif delivery == "next_turn":
+        registry.unbind_run()
+        registry.bind_run(inject_queue=InjectionManager())
+
+    expected = "" if delivery == "commit" and size <= 2048 else payload.decode()
+    assert (await registry.read_output(job.job_id)).output == expected
+    assert not (await registry.read_output(job.job_id)).output
+    assert not job.unread_bytes and not job.notice_pending
+    if delivery == "read":
+        assert queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_one", [False, True])
+async def test_concurrent_waiters_share_one_delivery(registry, cancel_one):
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    job = registry.register_job(kind="bash", label="shared")
+    readers = [asyncio.create_task(registry.read_output(job.job_id, wait=True)) for _ in range(2)]
+    await asyncio.sleep(0)
+    assert job._waiters == 2
+    job.append_output(b"before\nafter")
+    registry.settle(job.job_id, status="failed", cause="producer", exit_code=7)
+    if cancel_one:
+        cancelled = readers.pop()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+    results = await asyncio.wait_for(asyncio.gather(*readers), 2)
+    assert [r.output for r in results if r.output] == ["before\nafter"]
+    assert all(r.job.exit_code == 7 for r in results)
+    assert queue.empty() and not job.unread_bytes and not job._waiters
+
+
+@pytest.mark.asyncio
 async def test_unchanged_result_hook_keeps_full_spool_for_read(registry, tmp_path):
     async def keep(result):
         assert len(result.content) <= 32 * 1024

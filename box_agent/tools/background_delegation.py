@@ -31,7 +31,7 @@ JOB_FIELDS = {
 def wait_instruction(target: str) -> str:
     return (
         f"Use plugin_delegate with only task='wait', wait_for='{target}'. "
-        "If not directly exposed, use call_tool with the current plugin_delegate tool_ref and arguments_json."
+        "For deferred plugin_delegate, follow the tool_search invocation instructions."
     )
 
 

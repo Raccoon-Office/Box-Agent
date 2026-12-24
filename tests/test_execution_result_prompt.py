@@ -133,7 +133,7 @@ _CHILD_DONE = LLMResponse(content="The delegated part is ready.", finish_reason=
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 @pytest.mark.parametrize("child, expected", [
     pytest.param([_call("write_file", path="report.md", content="# r\n"), _CHILD_DONE],
                  True, id="new-file"),
@@ -168,8 +168,11 @@ async def test_child_agent_file_changes_make_the_receipt_tool_direct_for_the_par
              ReportExecutionResultTool()]
     delegate = SubAgentTool(llm=ScriptedLLM(child), parent_tools={tool.name: tool for tool in tools},
                             workspace_dir=root)
-    search = [_call("tool_search", tool_names=["sub_agent"])] if version == 2 else []
-    llm = ScriptedLLM([*search, _call("sub_agent", task="Do the delegated part"),
+    search = [_call("tool_search", tool_names=["sub_agent"])] if version >= 2 else []
+    arguments = {"task": "Do the delegated part"}
+    invoke = (_call("call_tool", name="sub_agent", arguments=arguments) if version == 3
+              else _call("sub_agent", **arguments))
+    llm = ScriptedLLM([*search, invoke,
                        LLMResponse(content="done", finish_reason="stop")])
     agent = Agent(llm_client=llm, system_prompt="sys", workspace_dir=root, tools=[*tools, delegate],
                   tool_interface_version=version)

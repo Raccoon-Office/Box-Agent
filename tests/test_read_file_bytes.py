@@ -34,6 +34,8 @@ async def test_model_read_view_identifies_original_eof_newline(tmp_path, monkeyp
     path.write_bytes(data)
     result = await ReadTool(str(tmp_path)).execute(str(path))
     assert result.success, result.error
+    if not data:
+        assert result.content == "" and not result.raw_output["has_more"]
     assert result.raw_output["eof_newline"] == ending
     outcome = process_tool_result(ToolResultPipelineInput(
         messages=[], tool_call_id="read", tool_name="read_file", arguments={"path": str(path)},
@@ -521,14 +523,6 @@ async def test_read_sources_identify_model_results_without_claiming_artifacts(tm
     for i, (name, text) in enumerate(files.items()):
         assert visible[f"read-{i}"] == f"     1|{text}"
         assert model.replies[f"read-{i}"].startswith(f"File: {name}\n     1|{text}\n")
-
-
-async def test_empty_file_stays_empty_during_sub_agent_prefetch(tmp_path):
-    from box_agent.tools.sub_agent_tool import _read_all_pages
-
-    (tmp_path / "empty.txt").touch()
-    result = await _read_all_pages(ReadTool(str(tmp_path)).invoke, "empty.txt")
-    assert result.success and result.content == ""
 
 
 async def test_read_source_label_stays_on_one_line(tmp_path):

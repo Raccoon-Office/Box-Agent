@@ -38,7 +38,9 @@ from .base import (
     current_tool_run_control,
 )
 from .jobs import BackgroundJobRegistry, format_promoted_notice
-from .jupyter_output import _png_versions, _strip_plot_data
+from .jupyter_output import (
+    _png_versions, append_exception, changed_files, compact_output, render_display,
+)
 from .kernel_attachment_guard import (
     ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
 )
@@ -1870,6 +1872,7 @@ class JupyterSandboxTool(JobAwareTool):
     """
 
     background_capable = True
+    max_result_size_chars = 4_000
     _sessions: dict[str, "JupyterKernelSession | InProcessKernelSession"] = {}
     _busy_kernels: set[str] = set()
     # A discarded busy kernel must never return to the execution pool, even
@@ -1906,9 +1909,10 @@ class JupyterSandboxTool(JobAwareTool):
         self.runtime_env = dict(runtime_env or {})
         self.runtime_env.pop("BOX_AGENT_OUTPUT_DIR", None)
         self._skill_scratch_dir = skill_scratch_dir
-        self.process_owner_id = (process_owner_id or "").strip()
         self.job_registry = job_registry
         self.promote_on_timeout = promote_on_timeout
+        self.process_owner_id = (process_owner_id or "").strip() or f"local-{uuid.uuid4().hex}"
+        self._execution_lock = asyncio.Lock()
         self._session_id: Optional[str] = None
         self._requires_subprocess = False
         # Optional ACP host binding. CLI and older hosts retain their existing behavior.
@@ -2184,7 +2188,7 @@ necessary inputs from files. Code is never automatically replayed."""
                 "run_in_background": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Use a distinct session_id if running another cell concurrently.",
+                    "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Wait for completion before reusing this kernel.",
                 },
             },
             "required": ["code"],
@@ -2358,7 +2362,7 @@ necessary inputs from files. Code is never automatically replayed."""
                 error=(
                     f"KERNEL_BUSY: Jupyter kernel session '{session_id}' is currently busy "
                     "executing another cell (e.g. a background job). Wait for it to finish, "
-                    "stop it with job_kill, or specify a different session_id."
+                    "or stop it with job_kill."
                 ),
                 raw_output={"code": "KERNEL_BUSY", "session_id": session_id},
             )
@@ -2375,7 +2379,7 @@ necessary inputs from files. Code is never automatically replayed."""
         self,
         code: str,
         session_id: Optional[str] = None,
-        timeout: int = 60,
+        timeout: int = DEFAULT_EXECUTE_CODE_TIMEOUT,
         python_path: str | None = None,
         run_in_background: bool = False,
         *,
@@ -2392,7 +2396,7 @@ necessary inputs from files. Code is never automatically replayed."""
         Returns:
             ToolResult with execution output, images, or errors
         """
-        timeout = min(max(1, timeout), 300)
+        timeout = min(max(1, timeout), MAX_EXECUTE_CODE_TIMEOUT)
 
         reserved = _invocation_context.reserved_kernel_id if _invocation_context else None
         kernel = reserved if reserved is not None else self.reserve_kernel(session_id)
@@ -2408,40 +2412,22 @@ necessary inputs from files. Code is never automatically replayed."""
                 return env
             self._session_id = session_id
             session = self._sessions.get(session_key)
-            restart = session is not None and not session.is_alive()
-            if restart:
-                # Retire the old tree before starting a replacement. Keep the
-                # reserved ID as the default until the new kernel is ready.
+            if session is not None and not session.is_alive():
                 await self._discard_session(session_id)
-                session = None
-
+                return ToolResult(
+                    success=False,
+                    error="KERNEL_DIED: Code not started. In-memory state lost. Restore required variables before continuing.",
+                    raw_output={"execution_status": ExecutionStatus.NOT_STARTED.value},
+                )
             if session is None:
-                new_id = str(uuid.uuid4())[:8] if restart else session_id
-                key = self._session_key(new_id)
                 try:
-                    session = await self._start_session(key, self._get_workspace(key), env)
-                except RuntimeError as e:
+                    workspace = await asyncio.to_thread(self._get_workspace, session_key)
+                    session = await self._start_session(session_key, workspace, env)
+                except (OSError, ImportError, RuntimeError, ValueError) as e:
                     return ToolResult(
-                        success=False,
-                        error=f"KERNEL_START_FAILED: {e}",
-                        raw_output={"phase": "kernel_start"},
+                        success=False, error=f"KERNEL_START_FAILED: {e}",
+                        raw_output={"phase": "kernel_start", "execution_status": ExecutionStatus.NOT_STARTED.value},
                     )
-                if restart:
-                    self._session_id = new_id
-                    return ToolResult(
-                        success=False,
-                        error=f"KERNEL_DIED: Sandbox kernel died (old session={session_id}). "
-                              f"Auto-restarted with new session={new_id}. Please retry your code.",
-                    )
-
-            # Snapshot files in workspace BEFORE execution to detect new ones
-            workspace = session.workspace
-            pre_files = set(workspace.iterdir()) if workspace.exists() else set()
-
-            # Execute code — run synchronous kernel execute in a thread to avoid
-            # blocking the event loop (pip installs inside %pip or auto-install can
-            # take minutes).  Wrap with an overall timeout as a safety net.
-            execute_code = self._execute_session_code
 
             registry = self._resolve_registry(_invocation_context)
             can_promote = (
@@ -2455,16 +2441,7 @@ necessary inputs from files. Code is never automatically replayed."""
                 if (run_in_background or can_promote)
                 else timeout
             )
-            cell_kwargs = dict(
-                session=session,
-                session_id=session_id,
-                env=env,
-                workspace=workspace,
-                pre_files=pre_files,
-                execute_code=execute_code,
-                code=code,
-                timeout=cell_timeout,
-            )
+            cell_kwargs = dict(session=session, session_id=session_id, code=code, timeout=cell_timeout)
             if not can_promote:
                 return await self._execute_cell(**cell_kwargs)
 
@@ -2493,10 +2470,7 @@ necessary inputs from files. Code is never automatically replayed."""
                     notice, raw_output = format_promoted_notice(
                         job,
                         timeout_seconds=timeout,
-                        detail=(
-                            f"(session '{session_id}' remains busy until it finishes; "
-                            "use a different session_id for concurrent cells)"
-                        ),
+                        detail="The kernel remains busy until this job finishes.",
                         extra_raw={"session_id": session_id},
                     )
                     return ToolResult(success=True, content=notice, raw_output=raw_output)
@@ -2517,88 +2491,37 @@ necessary inputs from files. Code is never automatically replayed."""
                     await asyncio.gather(cell_task, return_exceptions=True)
                 self.release_kernel(session_id)
 
-    async def _execute_cell(
-        self,
-        *,
-        session: "JupyterKernelSession | InProcessKernelSession",
-        session_id: str,
-        env: SandboxEnvironment,
-        workspace: Path,
-        pre_files: set[Path],
-        execute_code: Callable[..., Any],
-        code: str,
-        timeout: int,
-    ) -> ToolResult:
-        pre_pngs = _png_versions(pre_files)
-        _EXEC_TIMEOUT = timeout + 15  # write-guard setup (10s) and cleanup (5s)
+    async def _execute_cell(self, *, session, session_id: str, code: str, timeout: int) -> ToolResult:
+        workspace = session.workspace
+        notices = []
+        # Older kernel adapters have no write audit. Limit their fallback to
+        # top-level files, and never let optional discovery change execution.
+        before = None
+        if not hasattr(session, "cell_writes"):
+            try:
+                before = await asyncio.to_thread(lambda: set(workspace.iterdir()) if workspace.exists() else set())
+                pre_pngs = await asyncio.to_thread(_png_versions, before)
+            except OSError:
+                before = None
+                notices.append("Warning: File discovery unavailable.")
+        _EXEC_TIMEOUT = timeout + 15
+        execute_code = self._execute_session_code
         try:
             result = await self._execute_owned_code(execute_code, session, code, timeout)
             stdout, error = result.output, result.error
             cleanup_error = getattr(session, "cleanup_error", None)
             if cleanup_error or result.status not in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED):
                 await self._discard_session(session_id)
-                error = (
-                    f"Code execution timed out ({timeout}s). The kernel was "
-                    "reset. If installing packages, run %pip install "
-                    "separately first, or raise the timeout."
-                )
-
-            if error:
-                # Keep an already-bounded file receipt intact, including the
-                # distinction between complete output and persistence failure.
-                error = bound_output_text(error, workspace / ".box-agent" / "tool-results", "error")
-                if not error.startswith("<persisted-output>"):
-                    error = self._simplify_error(error)
-                stdout = bound_output_text(stdout, workspace / ".box-agent" / "tool-results")
-                output = stdout.strip()
-                if install_notice:
-                    error += f"\n\n{install_notice}"
-                return ToolResult(
-                    success=False,
-                    content=output,
-                    error=error,
-                )
-
-            # Detect NEW files created during execution
-            evidence_files = []
-            if isinstance(stdout, CapturedOutput):
-                evidence_files.append(stdout.complete_path)
-            post_files = set(workspace.iterdir()) if workspace.exists() else set()
-            new_files = post_files - pre_files
-            artifact_exts = {
-                ".png", ".jpg", ".jpeg", ".gif", ".svg",
-                ".pdf", ".csv", ".xlsx", ".xls", ".html",
-                ".json", ".txt", ".md", ".zip",
-                ".docx", ".pptx",
-            }
-            for f in sorted(new_files):
-                if f.is_file() and f.suffix.lower() in artifact_exts:
-                    tag = f"[{f.name}]"
-                    if tag not in stdout and not any(tag in image for image in images):
-                        images.append(tag)
-
-            content_parts = []
-            if stdout.strip():
-                content_parts.append(stdout.strip())
-            if images:
-                content_parts.append("\n".join(images))
-
-            content = "\n".join(content_parts) if content_parts else "(No output)"
-            # Also covers custom kernels and many generated file references.
-            content = bound_output_text(content, workspace / ".box-agent" / "tool-results", with_reference=True)
-            if isinstance(content, CapturedOutput):
-                evidence_files.append(content.complete_path)
-            model_context = str(content)
-            if "<!--PLOT_DATA:" in content:
-                generated_pngs = {
-                    name for name, version in _png_versions(post_files).items()
-                    if pre_pngs.get(name) != version
-                }
-                model_context = _strip_plot_data(model_context, generated_pngs=generated_pngs)
-            result = ToolResult(success=True, content=str(content), model_context=model_context)
-            result._artifact_evidence_files = tuple(evidence_files)
-            return result
-
+                if result.status is ExecutionStatus.NOT_STARTED:
+                    error = f"Code not started. {error or 'Kernel unavailable.'}"
+                elif result.status is ExecutionStatus.TIMED_OUT:
+                    detail = f"{error}\n" if error else ""
+                    error = f"{detail}Code execution timed out ({timeout}s). File changes may have occurred."
+                elif result.status is ExecutionStatus.UNKNOWN:
+                    error = f"{error or 'Kernel unavailable.'} Execution outcome unknown. Check effects before retrying."
+                if cleanup_error:
+                    notices.append(f"Warning: Kernel cleanup failed: {cleanup_error}. File changes unconfirmed.")
+                notices.append("Kernel retired. In-memory state unavailable.")
         except asyncio.CancelledError:
             await self._discard_session(session_id)
             raise
@@ -2622,19 +2545,59 @@ necessary inputs from files. Code is never automatically replayed."""
                 raw_output={"execution_status": ExecutionStatus.UNKNOWN.value},
             )
 
-    _MODULE_TO_PIP = {
-        "sklearn": "scikit-learn",
-        "cv2": "opencv-python",
-        "PIL": "Pillow",
-        "bs4": "beautifulsoup4",
-        "yaml": "PyYAML",
-        "skimage": "scikit-image",
-        "dateutil": "python-dateutil",
-        "lxml": "lxml",
-        "xlrd": "xlrd",
-        "sqlalchemy": "SQLAlchemy",
-        "dotenv": "python-dotenv",
-    }
+        generated_pngs = set()
+        parts = []
+        try:
+            if before is not None:
+                def fallback_files():
+                    after = set(workspace.iterdir()) if workspace.exists() else set()
+                    names = {f.name for f in after - before if f.is_file() and not f.name.startswith(".")}
+                    charts = {name for name, version in _png_versions(after).items() if pre_pngs.get(name) != version}
+                    return names, charts
+                names, generated_pngs = await asyncio.to_thread(fallback_files)
+            else:
+                writes = getattr(session, "cell_writes", {})
+                names, generated_pngs = await asyncio.to_thread(changed_files, workspace, writes)
+                if "..." in writes:
+                    notices.append("Warning: Only the first 1024 write targets were tracked.")
+            printed = set(stdout.splitlines())
+            parts.extend(f"[{name}]" for name in sorted(names) if name not in printed and f"[{name}]" not in printed)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            notices.append(f"Warning: File discovery failed ({type(exc).__name__}).")
+        parts.extend(notices)
+        return await asyncio.to_thread(
+            self._format_result, workspace, result.status, stdout, parts,
+            generated_pngs, error, bool(notices), self.runtime_env.get(SKILL_SCRATCH_ENV),
+        )
+
+    @staticmethod
+    def _format_result(
+        workspace: Path, status: ExecutionStatus, stdout: str, extra: list[str],
+        generated_pngs: set[str], error: str | None, has_notices: bool, scratch: str | None = None,
+    ) -> ToolResult:
+        """Keep host evidence separate from the complete cleaned model input."""
+        success = status is ExecutionStatus.COMPLETED
+        parts = [stdout.rstrip("\r\n")] if stdout.strip() else []
+        content = "\n".join(parts + extra) or ("(No output)" if success else "")
+        error = None if success else error or status.value
+        evidence = [stdout.complete_path] if isinstance(stdout, CapturedOutput) else []
+        content = bound_output_text(content, workspace / ".box-agent" / "tool-results", with_reference=True)
+        if isinstance(content, CapturedOutput):
+            evidence.append(content.complete_path)
+        model_context = compact_output(
+            stdout, workspace,
+            generated_pngs=generated_pngs if success else frozenset(),
+            extra=extra, error=error, scratch=scratch,
+        )
+        reply = ToolResult(
+            success=success, content=str(content), error=error,
+            model_context=model_context if isinstance(model_context, str) else None,
+            raw_output={"execution_status": status.value} if has_notices else None,
+        )
+        if callable(model_context):
+            reply._model_context_stream = model_context
+        reply._artifact_evidence_files = tuple(evidence)
+        return reply
 
     @staticmethod
     def _looks_like_python_pptx_new_deck(code: str) -> bool:

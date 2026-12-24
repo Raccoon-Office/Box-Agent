@@ -144,8 +144,10 @@ class ToolEngine:
         self._cancel_grace_seconds = cancel_grace_seconds
         self._max_parallel_tools = max_parallel_tools
         self._batch_timeout_seconds = batch_timeout_seconds
-        self._web_search_concurrency = web_search_concurrency
-        self._web_search_tool_name = web_search_tool_name
+        self._tool_concurrency_limits = dict(tool_concurrency_limits or {})
+        # The public kernel.ToolEngine constructor also accepts the old search-only settings.
+        if web_search_concurrency is not None:
+            self._tool_concurrency_limits[web_search_tool_name] = web_search_concurrency
         self._adopt_job = adopt_job
         self._passthrough_exceptions = (
             SessionLogDurabilityError, *passthrough_exceptions,
@@ -467,10 +469,9 @@ class ToolEngine:
                                 raw_output={"code": "PARALLEL_BATCH_NOT_STARTED"},
                             ),
                         )
-                    async with web_search_semaphore if request.tool_name == self._web_search_tool_name else nullcontext():
-                        result = await self._invoke_with_optional_events(
-                            request, event_queue, window, cancel_scope=cancel_scopes.get(index),
-                        )
+                    result = await self._invoke_with_optional_events(
+                        request, event_queue, window, cancel_scope=cancel_scopes.get(index),
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
