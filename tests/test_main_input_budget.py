@@ -76,12 +76,13 @@ async def wire_llm(context_window=20_000, *, max_output_tokens=1_000, route_log=
 @pytest.mark.parametrize("binding_source", ["builtin", "profile", "default"])
 @pytest.mark.parametrize("restore, idle, host_restores", [
     ("resume_session", False, False),
+    ("load_session", False, False),
     ("resume_session", True, False),
     ("load_session", True, False),
     ("resume_session", True, True),
     ("load_session", True, True),
 ])
-async def test_resumed_smaller_model_summarizes_on_previous_provider_before_target_request(
+async def test_smaller_model_restore_uses_previous_summary_only_for_live_sessions(
     tmp_path, monkeypatch, binding_source, restore, idle, host_restores,
 ):
     from acp import RequestError
@@ -134,17 +135,25 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
                                             executionProfile="deep", idleSessionResume=host_restores)
             assert requests == []  # Restoring a session must not run the model.
             restored = adapter._sessions[created.session_id]
-            assert restored.session_llm.model == llm.model
-            assert restored.pending_llm_binding["model"] == "small-model"
+            if idle:
+                assert restored.llm_binding == target and restored.pending_model is None
+                assert restored.agent.token_limit == target_limit
+            else:
+                assert restored.session_llm.model == llm.model
+                assert restored.pending_llm_binding == target
             result = await adapter.prompt(created.session_id, [{"type": "text", "text": "Continue."}])
 
             assert result.field_meta["ok"] is True
             summary_requests = [r for r in requests if r["messages"][-1]["content"] == summary_prompt]
-            assert len(summary_requests) == 1
-            assert summary_requests[0]["model"] == llm.model
-            assert any(m.get("content") == old_detail for m in summary_requests[0]["messages"])
+            if idle:
+                assert summary_requests and all(r["model"] == "small-model" for r in requests)
+            else:
+                assert len(summary_requests) == 1
+                assert summary_requests[0]["model"] == llm.model
+                assert any(m.get("content") == old_detail for m in summary_requests[0]["messages"])
             assert summary_requests[0].get("max_tokens", summary_requests[0].get("max_completion_tokens")) == 8_192
-            main_requests = [r for r in requests if r["model"] == "small-model" and r.get("stream")]
+            main_requests = [r for r in requests if r["model"] == "small-model" and r.get("stream")
+                             and r not in summary_requests]
             assert len(main_requests) == 1
             assert requests.index(summary_requests[0]) < requests.index(main_requests[0])
             assert any("Summary:" in str(m.get("content")) for m in main_requests[0]["messages"])
@@ -158,14 +167,15 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restore", ["resume_session", "load_session", "prompt"])
-@pytest.mark.parametrize("provider,endpoint,reuse", [
-    ("openai", "https://original.invalid/v1/", True),
-    ("openai", "https://other.invalid/v1", False),
-    ("openai", "https://original.invalid/other", False),
-    ("anthropic", "https://original.invalid/v1", False),
+@pytest.mark.parametrize("restore,provider,endpoint,window,reuse", [
+    ("resume_session", "openai", "https://original.invalid/v1", 48_000, False),
+    ("load_session", "openai", "https://original.invalid/v1", 300_000, False),
+    ("prompt", "openai", "https://original.invalid/v1/", 300_000, True),
+    ("prompt", "openai", "https://other.invalid/v1", 300_000, False),
+    ("prompt", "openai", "https://original.invalid/other", 300_000, False),
+    ("prompt", "anthropic", "https://original.invalid/v1", 300_000, False),
 ])
-async def test_idle_compaction_checks_recovered_profile_route(tmp_path, monkeypatch, restore, provider, endpoint, reuse):
+async def test_idle_compaction_checks_recovered_profile_route(tmp_path, monkeypatch, restore, provider, endpoint, window, reuse):
     from acp import RequestError
     from tests.test_acp import DummyConn
     from tests.test_agent_session import session_config
@@ -173,12 +183,13 @@ async def test_idle_compaction_checks_recovered_profile_route(tmp_path, monkeypa
     registry = tmp_path / "profiles.json"
     monkeypatch.setenv("BOX_AGENT_MODEL_PROFILES_FILE", str(registry))
     old = {"source": "profile", "version": 2, "profileId": "large", "profileRevision": "old",
-           "routingMode": "manual", "model": "large", "contextWindow": 256_000, "maxTokens": 63_999}
-    target = {"source": "builtin", "model": "small", "contextWindow": 180_000, "maxTokens": 80_000}
+           "routingMode": "manual", "model": "large"}
+    target = {"source": "builtin", "model": "small", "contextWindow": 120_000, "maxTokens": 4000}
 
     def publish(revision, protocol, url):
         profile = {"profileId": "large", "profileRevision": revision, "provider": protocol,
-                   "apiBase": url, "apiKey": "test", "defaultModel": "large"}
+                   "apiBase": url, "apiKey": "test", "defaultModel": "large", "maxTokens": 4000,
+                   "contextWindow": 300_000 if revision == "old" else window}
         registry.write_text(json.dumps({"version": 1, "profiles": {revision: profile}}))
 
     publish("old", "openai", "https://original.invalid/v1")
@@ -197,9 +208,14 @@ async def test_idle_compaction_checks_recovered_profile_route(tmp_path, monkeypa
             await adapter._start_retirement(sid, state, idle=True)
             publish("replacement", provider, endpoint)
             if restore != "prompt":
+                def unexpected_lookup(*args, **kwargs):
+                    pytest.fail("Cold restore must not reopen the old profile for compaction")
+
+                monkeypatch.setattr("box_agent.acp.client_for_model_profile", unexpected_lookup)
                 await getattr(adapter, restore)(str(tmp_path), sid, llmBinding=target, idleSessionResume=True)
                 assert not urls
-                assert adapter._sessions[sid].session_llm.model == ("large" if reuse else "small")
+                assert adapter._sessions[sid].pending_model is None
+                assert adapter._sessions[sid].llm_binding == target
             elif not reuse:
                 snapshot = adapter._dormant[sid]
                 with pytest.raises(RequestError) as rejected:

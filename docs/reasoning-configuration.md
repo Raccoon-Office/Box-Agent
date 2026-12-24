@@ -67,7 +67,7 @@ matching LiteLLM support. Local checks do not establish deployment or acceptance
 
 ### Switching and recovery
 
-A smaller target waits for [context preflight](CONTEXT_COMPRESSION.md).
+In a live session, a smaller target waits for [context preflight](CONTEXT_COMPRESSION.md).
 The current model prepares history. The target and its preference commit together,
 including for delegation and batch file synthesis in that turn.
 
@@ -80,12 +80,19 @@ including for delegation and batch file synthesis in that turn.
   overridden. A rejected switch keeps the previous model and preference.
 - Cancelling preflight preserves previously accepted choices across runtime
   replacement. A choice first supplied on the cancelled prompt is discarded.
+  If the previous profile's safe input budget has decreased, treat that route
+  as unavailable for the pending switch and use the verified target directly.
   Pending switches prevent ordinary idle cleanup.
 - Host `session/resume` and `session/load` use the host's preferences. An explicit
   binding wins over a pending target, which wins over the default. Only a committed
   binding change transfers idle recovery to Box-Agent. Preference updates, staging,
   cancellation and rejection preserve `idleSessionResume`. When enabled, the next
   prompt after idle cleanup returns `SESSION_RESUME_REQUIRED`.
+
+After ordinary idle cleanup or process restart, a host restore binds the
+validated target directly. The next request uses that route for ordinary
+bounded compaction. A direct prompt from a legacy host can still wake the
+original session before applying a model change.
 
 On internal wake, preserve the preference and its origin. Reopening a current
 or pending profile requires the same provider and normalized endpoint, even if
