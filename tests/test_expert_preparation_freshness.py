@@ -1,11 +1,11 @@
-"""Uploaded expert dependencies are discovered before session replacement."""
+"""Expert sessions resolve external dependencies on demand."""
 import asyncio
 import json
+import socket
 import threading
 from pathlib import Path
 
 import pytest
-from acp import RequestError
 from acp.schema import SessionNotification
 
 from box_agent.acp import BoxACPAgent
@@ -13,7 +13,7 @@ from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.expert_dependencies import ExpertDependencyError, validate_expert_dependencies
 from box_agent.experts import ExpertSessionContext
 from box_agent.schema import StreamEvent
-from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader, SkillValidation
+from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
 from box_agent.tools.skill_tool import create_skill_tools
 
 
@@ -72,45 +72,49 @@ async def test_same_process_retries_uploaded_skill_for_each_session_entry(host, 
     call = getattr(host, entry)
     params = {} if entry == "new_session" else {"session_id": first.sessionId}
 
-    async def prepare():
-        return await call(cwd=cwd, **params, expert=expert())
-
-    with pytest.raises(RequestError) as error:
-        await prepare()
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert error.value.data["dependencies"][0]["state"] == "missing"
-    assert host._sessions[first.sessionId] is original
+    response = await call(cwd=cwd, **params, expert=expert())
+    current = host._sessions[response.sessionId if entry == "new_session" else first.sessionId]
+    assert current is not original
+    assert current.expert_context.expert.id == "user-editor"
+    assert response.field_meta["expertContext"]["expert"]["id"] == "user-editor"
+    missing = await current.agent.tools["get_skill"].execute("review")
+    assert not missing.success and "review" in missing.error
 
     directory = write_skill(tmp_path / "user-skills", "review")
     (directory / "references").mkdir()
     (directory / "references/style.txt").write_text("UPLOAD_REFERENCE_OK", encoding="utf-8")
     assert host._skill_loader.get_skill("review") is None
-    response = await prepare()
-    current = host._sessions[response.sessionId if entry == "new_session" else first.sessionId]
-    assert current is not original
-    assert current.expert_context.expert.id == "user-editor"
-    assert response.field_meta["expertContext"]["expert"]["id"] == "user-editor"
-    loaded = current.skill_loader.get_skill("review")
-    assert loaded.skill_path == directory / "SKILL.md"
     result = await current.agent.tools["get_skill"].execute("review")
     assert result.success and "review method body" in result.content
+    assert current.skill_loader.get_skill("review").skill_path == directory / "SKILL.md"
+
+
+@pytest.mark.asyncio
+async def test_broken_external_skill_can_be_repaired_without_reopening_chat(host, tmp_path):
+    root = tmp_path / "user-skills"
+    write_skill(root, "review", broken=True)
+    host._skill_loader.discover_skills()
+    assert host._skill_loader.get_skill("review").broken
+    response = await host.new_session(cwd=str(tmp_path / "workspace"), expert=expert())
+    reader = host._sessions[response.sessionId].agent.tools["get_skill"]
+    assert not (await reader.execute("review")).success
+    write_skill(root, "review")
+    assert (await reader.execute("review")).success
 
 
 @pytest.mark.asyncio
 async def test_uploading_a_reported_child_dependency_allows_same_process_retry(host, tmp_path):
     write_skill(tmp_path / "user-skills", "review", required=["evidence"])
     params = {"cwd": str(tmp_path / "workspace"), "expert": expert()}
-    with pytest.raises(RequestError) as error:
-        await host.new_session(**params)
-    item = error.value.data["dependencies"][0]
-    assert item["name"] == "review" and item["dependencyName"] == "evidence"
-    assert item["dependencyCode"] == "SKILL_NOT_FOUND" and item["state"] == "missing"
-    write_skill(tmp_path / "user-skills", "evidence")
     response = await host.new_session(**params)
     state = host._sessions[response.sessionId]
-    assert state.skill_loader.get_skill("evidence") is not None
+    missing = await state.agent.tools["get_skill"].execute("review")
+    assert not missing.success and "evidence" in missing.error
+    assert missing.raw_output["code"] == "SKILL_NOT_FOUND"
+    write_skill(tmp_path / "user-skills", "evidence")
     result = await state.agent.tools["get_skill"].execute("review")
     assert result.success and "review method body" in result.content
+    assert state.skill_loader.get_skill("evidence") is not None
 
 
 @pytest.mark.asyncio
@@ -119,7 +123,8 @@ async def test_initialize_catalog_does_not_hide_later_uploads_from_expert_prepar
     assert initial.field_meta["skills"] == []
     write_skill(tmp_path / "user-skills", "review")
     response = await host.new_session(cwd=str(tmp_path / "workspace"), expert=expert())
-    assert any(item["name"] == "review" for item in response.field_meta["skills"])
+    state = host._sessions[response.sessionId]
+    assert (await state.agent.tools["get_skill"].execute("review")).success
 
 
 @pytest.mark.asyncio
@@ -139,64 +144,119 @@ async def test_initialize_does_not_wait_for_first_skill_discovery(host):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
-async def test_refresh_timeout_never_uses_old_catalog_or_retires_live_session(host, tmp_path, monkeypatch, entry):
-    write_skill(tmp_path / "user-skills", "review")
+async def test_expert_preparation_never_waits_for_shared_discovery(host, tmp_path, monkeypatch, entry):
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, expert=expert())
-    original = host._sessions[first.sessionId]
-    loader = host._skill_loader
-    calls = []
+    first = await host.new_session(cwd=cwd)
+    gate = asyncio.Event()
+    host._skills_loaded = False
+    host._skill_task = asyncio.create_task(gate.wait())
 
-    async def unfinished(names, *, allow_stale=True):
-        calls.append((names, allow_stale))
-        return SkillValidation({}, loader._catalog, timed_out=True)
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("Expert preparation refreshed the shared catalog")
 
-    monkeypatch.setattr(loader, "avalidate_references", unfinished)
-    call = getattr(host, entry)
-    with pytest.raises(RequestError) as error:
-        await call(cwd=cwd, **({} if entry == "new_session" else {"session_id": first.sessionId}),
-                   expert=expert())
-    assert error.value.data["code"] == "SKILL_VALIDATION_TIMEOUT"
-    assert calls == [((), False)]
-    assert loader.get_skill("review") is not None  # An old complete snapshot is deliberately present.
-    assert host._sessions[first.sessionId] is original
-    assert len(host._sessions) == 1
+    monkeypatch.setattr(host._skill_loader, "avalidate_references", unexpected)
+    try:
+        params = {} if entry == "new_session" else {"session_id": first.sessionId}
+        response = await asyncio.wait_for(getattr(host, entry)(cwd=cwd, **params, expert=expert()), 3)
+        session_id = response.sessionId if entry == "new_session" else first.sessionId
+        reply = await asyncio.wait_for(host.prompt(
+            session_id=session_id, prompt=[{"type": "text", "text": "continue"}],
+        ), 3)
+        assert reply.stopReason == "end_turn"
+        assert not host._skill_task.done()
+    finally:
+        gate.set()
+        await host._skill_task
+
+
+def test_cold_package_binding_does_not_add_a_duplicate_builtin_root(tmp_path):
+    builtin = tmp_path / "builtin"
+    write_skill(builtin, "pptx")
+    package = write_skill(tmp_path / "package", "pptx")
+    loader = SkillLoader(sources=[(builtin, "builtin"), (tmp_path / "user", "user")])
+    scoped = loader.with_expert_skill_sources(
+        ["pptx"], skill_directories=[package], defer_external=True,
+        skill_bindings_by_path={package / "SKILL.md": "pptx"},
+    )
+    assert scoped.get_skill("pptx").skill_path == package / "SKILL.md"
+    assert [s.directory for s in scoped._sources if s.source == "builtin"] == [builtin]
+    assert loader.get_skill("pptx") is None
 
 
 @pytest.mark.asyncio
-async def test_slow_scan_times_out_without_blocking_initialize_or_replacing_session(host, tmp_path, monkeypatch):
-    write_skill(tmp_path / "user-skills", "review")
-    cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd)
-    original = host._sessions[first.sessionId]
-    loader = host._skill_loader
-    loader.validation_timeout_seconds = 0.03
-    signature = loader._source_signature
+async def test_external_scan_cannot_hold_local_skills_or_other_acp_conversations(host, tmp_path, monkeypatch):
+    from acp.agent.connection import AgentSideConnection
+    from acp.client.connection import ClientSideConnection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    builtin, external = tmp_path / "builtin", tmp_path / "user-skills"
+    write_skill(builtin, "slides")
+    write_skill(builtin, "pptx")
+    package = tmp_path / "package"
+    bundled = write_skill(package, "pptx")
+    resource = bundled / "template.txt"
+    resource.write_text("package template")
+    selected = expert("pptx", skillBindings=[{"key": "method", "slug": "pptx", "source": "BUNDLED"}],
+                      packageSnapshot={"directory": str(package), "skills": [
+                          {"key": "method", "slug": "pptx", "directory": str(bundled)},
+                      ]})
+    host._base_tools[:], host._skill_loader = create_skill_tools(sources=[(builtin, "builtin"), (external, "user")])
+    write_skill(external, "review")
     entered, release = threading.Event(), threading.Event()
+    signature = SkillLoader._source_signature
 
-    def blocked_signature(source):
-        entered.set()
-        if not release.wait(3):
-            raise AssertionError("Test did not release the background scan")
-        return signature(source)
+    def blocked_signature(loader, source):
+        if source.source == "user" and loader is not host._skill_loader:
+            entered.set()
+            assert release.wait(15)
+        return signature(loader, source)
 
-    monkeypatch.setattr(loader, "_source_signature", blocked_signature)
-    preparation = asyncio.create_task(host.new_session(cwd=cwd, expert=expert()))
+    monkeypatch.setattr(SkillLoader, "_source_signature", blocked_signature)
+    local, remote = socket.socketpair()
+    client_reader, client_writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer))
+    client = ClientSideConnection(Connection(), StdioTransport(client_reader, client_writer))
+    cwd = str(tmp_path / "workspace")
+
+    async def prompt(session_id, text):
+        reply = await asyncio.wait_for(client.prompt(
+            session_id=session_id, prompt=[{"type": "text", "text": text}],
+        ), 3)
+        assert reply.stopReason == "end_turn"
+
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
-        initialized = await asyncio.wait_for(host.initialize(protocol_version=1), timeout=0.25)
-        assert initialized.field_meta["expertPackageDownload"] == 1
-        with pytest.raises(RequestError) as error:
-            await asyncio.wait_for(asyncio.shield(preparation), timeout=1)
-        assert error.value.data["code"] == "SKILL_VALIDATION_TIMEOUT"
-        assert host._sessions[first.sessionId] is original
+        await client.initialize(protocol_version=1)
+        session = await asyncio.wait_for(client.new_session(cwd=cwd, expert=selected), 3)
+        state = host._sessions[session.sessionId]
+        await prompt(session.sessionId, "Read https://example.org/test and use /slides")
+        assert not entered.is_set()
+        state.skill_loader.validation_timeout_seconds = 0.2
+        reader = state.agent.tools["get_skill"]
+        failed = await asyncio.wait_for(reader.execute("review"), 2)
+        assert entered.is_set() and not failed.success
+        assert failed.raw_output["code"] == "SKILL_VALIDATION_TIMEOUT"
+        assert (await reader.execute("slides")).success
+        assert (await reader.execute("pptx")).success
+        assert state.skill_loader.get_skill("pptx").skill_path == bundled / "SKILL.md"
+        assert (await state.agent.tools["list_skills"].execute(query="pptx")).success
+        assert state.skill_loader.get_bound_expert_resource("pptx", "template.txt") == resource
+        await prompt(session.sessionId, "continue")
+        second = await asyncio.wait_for(client.new_session(cwd=cwd), 3)
+        await prompt(second.sessionId, "continue")
+        assert not state.skill_loader._validation_task.done()
+        (bundled / "SKILL.md").unlink()
+        assert state.skill_loader.get_trusted_skill_resource("pptx", "template.txt") is None
+        release.set()
+        await asyncio.wait_for(asyncio.shield(state.skill_loader._validation_task), 2)
+        assert (await reader.execute("review")).success
     finally:
         release.set()
-        if not preparation.done():
-            preparation.cancel()
-        await asyncio.gather(preparation, return_exceptions=True)
-        if loader._validation_task is not None:
-            await asyncio.wait_for(asyncio.shield(loader._validation_task), timeout=2)
+        await client.close()
+        await server.close()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
 
 
 @pytest.mark.asyncio

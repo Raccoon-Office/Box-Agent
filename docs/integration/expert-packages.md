@@ -127,9 +127,9 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 
 准备完成后再检查实际会话能力：
 
-- 必需/default 技能、其传递依赖及请求的工具必须在当前会话可用。依赖声明按完整列表处理，不会因条目数量较多而静默忽略尾部条目；每项必需依赖都参与预检。工具注册、执行模式和连接器选择等限制仍然生效。
-- 专家团的成员、阶段和分工也按完整列表装配，不再截取前 12 项。所有成员的必需依赖都参与预检；必需分工引用未声明的成员时，在执行任务前拒绝装配。
-- 包中 `required: false` 的技能进入所属专家的 `optionalSkills`，缺少它本身不阻止启动；一旦成为必需技能的依赖，仍需通过启动预检。
+- 专家会话直接使用已发布的内置技能和当前专家包。新建、加载、恢复及普通消息不等待外部技能目录刷新。技能缺失、损坏、停用或无权读取只影响对应的技能调用，工具将失败原因返回给 Agent。声明为内置或随包的技能不能由同名用户技能替代。
+- 用户上传和市场技能在明确选择、查询、读取或委派时刷新。即使列为必需项，缺少外部技能或其传递依赖也不阻塞会话。读取失败由对应工具返回，补装后可在原会话重试。
+- 专家团的成员、阶段和分工按完整列表装配。必需分工引用未声明的成员时，在执行任务前拒绝装配。包中 `required: false` 的技能进入所属专家的 `optionalSkills`。
 - 专家包下载不会自动安装 HUB/市场技能。宿主需通过已有安装或资源同步流程，将技能和匹配的 `.skill-installation.json` 安装凭据放入云端实际技能来源；不能只复制同名目录或伪造标记。
 - MARKET 的 `skillId` 在读取、依赖解析及子 Agent 委派时继续校验。可选入口的依赖身份不符时，拒绝该入口，不拿其他专家的同名技能正文替代；目录或安装标记变化后重新判断。
 
@@ -236,12 +236,11 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 | `EXPERT_PACKAGE_INVALID` | 包格式、类型、文件完整性、路径或资源准备失败 | 检查分发包与运行端诊断，修复后再试。 |
 | `EXPERT_PACKAGE_CACHE_INVALID` | 已有缓存被修改、缺失或路径非法 | 通过运维流程处理受影响 digest 的缓存后重试；更换 URL 本身不会修复缓存。 |
 | `EXPERT_PACKAGE_PREPARATION_TIMEOUT` | 包准备超时 | 检查网络、磁盘与包体积，排除原因后有限重试。 |
-| `SKILL_VALIDATION_TIMEOUT` | 会话技能目录刷新超时 | 稍后重试并检查技能存储；不能视为依赖就绪。 |
-| `EXPERT_DEPENDENCIES_NOT_READY` | 必需技能、工具或传递依赖不可用 | 使用 `dependencies` 中的来源、名称、状态和身份信息补齐资源或调整会话能力后重试。 |
+| `EXPERT_DEPENDENCIES_NOT_READY` | 绑定声明冲突、来源不支持或必需工具未注册 | 根据 `dependencies` 中的来源、名称和状态调整会话能力。 |
 | `EXPERT_TEAM_INVALID_WORKSTREAM` | 必需分工缺少有效 `memberId` 或 `title` | 修复团队声明。 |
 | `EXPERT_TEAM_INVALID_MEMBER_REFERENCE` | 必需分工引用了未定义成员 | 根据 `missingMemberIds` 修复团队声明。 |
 
-依赖预检错误的数据结构不同于包错误。例如，下列错误表示当前专家要求的市场技能身份不匹配：
+外部技能读取超时由工具返回 `SKILL_VALIDATION_TIMEOUT`，Agent 可继续处理其他步骤。下列会话预检错误表示专家声明的工具未启用。
 
 ```json
 {
@@ -256,12 +255,11 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
         {
           "expertId": "catalog-reviewer",
           "expertName": "代码审查专家",
-          "name": "review-method",
-          "source": "MARKET",
-          "skillId": "market-review-method-id",
+          "name": "read_file",
+          "source": "TOOL",
           "required": true,
           "state": "unavailable",
-          "reason": "The selected Skill has no matching market installation identity."
+          "reason": "The required tool is not enabled in this session."
         }
       ]
     }

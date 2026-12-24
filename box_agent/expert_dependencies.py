@@ -222,8 +222,9 @@ def validate_expert_dependencies(
     raw_meta: Mapping[str, Any], expert_context: ExpertSessionContext | None,
     skill_loader: SkillLoader | None, tools: Mapping[str, Any] | Iterable[Any],
     *, skill_access_filter: Callable[[Skill], bool] | None = None,
+    defer_skill_reads: bool = False,
 ) -> None:
-    """Reject unavailable client-selected dependencies before session commit.
+    """Check package bindings and known session restrictions before commit.
 
     Only default/required selections and their explicit bindings are checked;
     optionalSkills alone does not expand the required set. Tools are the actual
@@ -236,6 +237,8 @@ def validate_expert_dependencies(
     if expert_context is None:
         return
     failures: list[dict[str, Any]] = []
+    builtin_names: set[str] = set()
+    package_names: set[str] = set()
     available_tools = _tool_names(tools)
     for profile, raw, snapshot in _profiles(raw_meta, expert_context):
         names = dict.fromkeys([*getattr(profile, "required_skills", ()), *profile.default_skills])
@@ -262,6 +265,14 @@ def validate_expert_dependencies(
                     failure = {"state": "unavailable", "reason": "The required tool is not enabled in this session."}
             elif source not in {None, "BUILTIN", "BUNDLED", "MARKET"}:
                 failure = {"state": "unavailable", "reason": "The selected dependency source is not supported."}
+            elif defer_skill_reads:
+                # ACP checks availability and grants when the method is used.
+                # Pin declared sources even when the catalog is still empty.
+                if source == "BUILTIN":
+                    builtin_names.add(name)
+                elif source == "BUNDLED":
+                    package_names.add(name)
+                continue
             else:
                 selected = skill_loader.get_skill(name) if skill_loader is not None else None
                 if selected is None:
@@ -303,3 +314,15 @@ def validate_expert_dependencies(
                 failures.append(item)
     if failures:
         raise ExpertDependencyError(failures)
+    if skill_loader is not None and (builtin_names or package_names):
+        paths = expert_context.skill_bindings_by_path
+
+        def matches_binding(skill: Skill) -> bool:
+            return (
+                (skill.name not in builtin_names or skill.source == "builtin")
+                and (skill.name not in package_names or (
+                    skill.source == "expert" and paths.get(skill.skill_path) == skill.name
+                ))
+            )
+
+        skill_loader.restrict_expert_sources(matches_binding)
