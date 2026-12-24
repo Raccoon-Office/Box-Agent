@@ -448,6 +448,7 @@ class SkillLoader:
         self._last_validated: dict[str, SkillReferenceSnapshot | SkillDependencyError] = {}
         self._force_reload = False
         self.defer_external = False
+        self._unbound_expert_names: set[str] = set()
         self._expert_source_filter: Callable[[Skill], bool] | None = None
         self._market_skill_bindings: dict[str, frozenset[str]] = {}
         self._dependency_market_skill_bindings: dict[str, dict[str, frozenset[str]]] = {}
@@ -495,11 +496,13 @@ class SkillLoader:
         loader._market_skill_bindings = self._market_skill_bindings
         loader._dependency_market_skill_bindings = self._dependency_market_skill_bindings
         loader._expert_source_filter = self._expert_source_filter
+        loader._unbound_expert_names = self._unbound_expert_names
         loader._catalog = self._catalog
         return loader
 
-    def restrict_expert_sources(self, accepts: Callable[[Skill], bool]) -> None:
+    def restrict_expert_sources(self, accepts: Callable[[Skill], bool], unbound: set[str]) -> None:
         """Keep the expert's declared identities across uploads and reloads."""
+        self._unbound_expert_names = unbound
         self._expert_source_filter = accepts
         self._catalog = self._filter_expert_sources(self._catalog)
 
@@ -517,6 +520,17 @@ class SkillLoader:
                 all_skills[name] = builtin
                 if available:
                     enabled[name] = builtin
+        # Only an unbound, enabled user method may yield to a working builtin.
+        # Never substitute for a disabled method or a bound package/market identity.
+        for name in self._unbound_expert_names & enabled.keys() & catalog.builtins.keys():
+            builtin, available = catalog.builtins[name]
+            if enabled[name].source != "user" or not available or builtin.broken:
+                continue
+            try:
+                resolve_required_skills(catalog, [name])
+            except SkillDependencyError as exc:
+                if exc.code in {"SKILL_NOT_FOUND", "SKILL_BROKEN"}:
+                    enabled[name] = all_skills[name] = builtin
         return replace(catalog, enabled=enabled, all_skills=all_skills)
 
     # Keep the existing catalog API; discovery publishes all fields together.
@@ -754,6 +768,20 @@ class SkillLoader:
         local._sources = [s for s in local._sources if s.source in {"builtin", "expert"}]
         return local
 
+    def _needs_user_lookup(self, name: str) -> bool:
+        # Before the first refresh, an unbound builtin may still have a user override.
+        if not self._force_reload or name not in self._unbound_expert_names:
+            return False
+        skill = self.get_skill(name)
+        if not skill or skill.source != "builtin" or not skill.allow_override:
+            return False
+        for entry in self._sources:
+            if entry.source == "builtin" and skill.skill_path and skill.skill_path.is_relative_to(entry.directory):
+                return False
+            if entry.source == "user" and not entry.projected and not entry.signature:
+                return True
+        return False
+
     def can_read_directly(self, names: tuple[str, ...]) -> bool:
         """Only a wholly local dependency tree can bypass external discovery."""
         if not self.defer_external or not names:
@@ -769,7 +797,8 @@ class SkillLoader:
                                    allow_stale: bool = True) -> SkillValidation:
         """Share one in-flight worker; a timeout never cancels or unlocks it."""
         timeout = self.validation_timeout_seconds if timeout is None else timeout
-        if self.can_read_directly(names) and self._has_external_sources:
+        local = self.can_read_directly(names) and self._has_external_sources
+        if local and not any(self._needs_user_lookup(name) for name in names):
             return await self._local_view().avalidate_references(names, timeout=timeout, allow_stale=allow_stale)
         deadline = asyncio.get_running_loop().time() + timeout
         snapshot = self._plugin_snapshot
@@ -803,6 +832,9 @@ class SkillLoader:
                 result = await asyncio.wait_for(asyncio.shield(task), max(0, deadline - asyncio.get_running_loop().time()))
             except asyncio.TimeoutError:
                 _log.info("skill/validation_timeout timeout_ms=%.3f unique_names=%d", timeout * 1000, len(set(names)))
+                if local and self.can_read_directly(names):
+                    # A slow search for an optional override cannot disable a usable builtin.
+                    return await self._local_view().avalidate_references(names, timeout=timeout, allow_stale=allow_stale)
                 if allow_stale:
                     return self._cached_validation(names)
                 error = SkillDependencyError("SKILL_VALIDATION_TIMEOUT", "Skill validation did not finish; retry later.")
@@ -976,12 +1008,17 @@ class SkillLoader:
         # method never needs a second, same-name recommended builtin root.
         seen_names: Set[str] = set((skill_bindings_by_path or {}).values()) if published is not None else set()
         for name in requested_names:
-            current = (published or self).get_skill(name, include_disabled=True)
-            if name.casefold() in self._desktop_names or name in seen_names or (current and not (
-                self._standard_plugin_skills and current.skill_path
-                and current.skill_path.is_relative_to(self._standard_plugin_skills)
-            )):
+            # A user override is not evidence that the recommended builtin was
+            # discovered. Keep its directory on the session loader across reloads.
+            if name.casefold() in self._desktop_names or name in seen_names:
                 continue
+            if published is not None and name in published.builtins:
+                continue
+            if published is None:
+                current = self.get_skill(name, include_disabled=True)
+                if current and not (self._standard_plugin_skills and current.skill_path
+                                    and current.skill_path.is_relative_to(self._standard_plugin_skills)):
+                    continue
             seen_names.add(name)
             for entry in sources:
                 if entry.source != "builtin":
@@ -1534,9 +1571,11 @@ class SkillLoader:
                     if (current and current.source == "connector" and current.owner_id != skill.owner_id
                             and skill.name in loaded and not is_enabled(skill)):
                         continue
-                all_skills[skill.name] = skill
                 if skill.source == "builtin":
                     builtins[skill.name] = (skill, is_enabled(skill))
+                    if published is not None and current and current.source == "user" and skill.allow_override:
+                        continue
+                all_skills[skill.name] = skill
                 if bound_package_skill:
                     selected_bound_names.add(skill.name)
 
