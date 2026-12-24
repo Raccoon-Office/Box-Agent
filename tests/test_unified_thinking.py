@@ -973,6 +973,7 @@ async def test_profile_lookup_reserves_only_its_session_until_settled(tmp_path, 
     (True, "new", "omit", {}, "level_5"),
     (True, "new", "active", {}, "level_3"),
     (True, "old", "active", {}, "level_3"),
+    (True, "old", "active", {"maxTokens": None}, "level_3"),
     (True, "old", "pending", {}, "level_5"),
     (False, "new", "pending", {"contextWindow": 49000}, "level_5"),
     (False, "new", "pending", {"maxTokens": 5000}, "level_5"),
@@ -995,6 +996,8 @@ async def test_deferred_resume_level_belongs_to_target_across_budget_changes_and
             await host.resume_session(str(tmp_path), handle, llmBinding=target, raccoonThinkingLevel="level_5")
             assert host._sessions[handle].pending_llm_binding == target
             selected = {**(old if selection == "active" else target), **change}
+            if selected["maxTokens"] is None:
+                del selected["maxTokens"]
             first = {} if selection == "omit" else {"llmBinding": selected}
             for wake, meta in ((False, first), (True, {})):
                 if wake:
@@ -1007,6 +1010,8 @@ async def test_deferred_resume_level_belongs_to_target_across_budget_changes_and
                 assert body.get("raccoon_thinking_level") == expected
                 state = host._sessions[handle]
                 assert state.llm_binding == selected and state.pending_llm_binding is None
+                if "maxTokens" not in selected:
+                    assert state.session_llm.max_output_tokens == old["maxTokens"]
                 assert state.raccoon_thinking_level == expected
                 assert getattr(state.session_llm._delegate._client, "explicit_hosted_level", False) is (expected is not None)
 
