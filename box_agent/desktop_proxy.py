@@ -3,11 +3,14 @@
 import asyncio
 import ipaddress
 import re
+import socket
 from collections import OrderedDict
 from contextvars import ContextVar
 from typing import Awaitable, Callable
 from urllib.request import getproxies_environment, proxy_bypass_environment
 
+import anyio
+import httpcore
 import httpx
 
 # Bound by the stdio server before creating the model clients. Standalone CLI
@@ -26,17 +29,46 @@ def _local(host: str) -> bool:
         return False
 
 
-def _proxy(rule: str) -> str | None:
-    # Only take the first PAC choice. Replaying a POST on another route can
-    # duplicate model charges or consume an OAuth code twice.
-    choice = rule.split(";", 1)[0].strip()
-    if choice == "DIRECT":
-        return None
-    match = re.fullmatch(r"(PROXY|HTTP|HTTPS|SOCKS5) (\[[0-9a-fA-F:]+\]|[\w.-]+):(\d{1,5})", choice)
-    if not match or not 1 <= int(match[3]) <= 65535:
-        raise httpx.ProxyError("Unsupported system proxy rule")
-    scheme = "http" if match[1] == "PROXY" else match[1].lower()
-    return f"{scheme}://{match[2]}:{match[3]}"
+def share_pending_lookups(resolve: Resolver) -> Resolver:
+    """One in-flight lookup per origin and ACP connection, no cached verdict."""
+    pending: dict[str, asyncio.Task] = {}
+
+    async def lookup(origin: str) -> dict:
+        try:
+            return await asyncio.wait_for(resolve(origin), timeout=4)
+        finally:
+            pending.pop(origin, None)
+
+    async def shared(origin: str) -> dict:
+        task = pending.get(origin)
+        if task is None:
+            task = pending[origin] = asyncio.create_task(lookup(origin))
+            # A cancelled last waiter must not leave an unobserved timeout.
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
+
+    return shared
+
+
+def _proxy(rule: str, *, ipv6_target: bool = False) -> str | None:
+    # Choose before sending. A connection failure never replays the request.
+    if "@" in rule or len(rule) > 4096:
+        raise httpx.ProxyError("Invalid system proxy rule")
+    for candidate in rule.split(";"):
+        choice = candidate.strip()
+        if choice == "DIRECT":
+            return None
+        match = re.fullmatch(
+            r"(PROXY|HTTP|HTTPS|SOCKS|SOCKS4|SOCKS5)\s+(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d{1,5})",
+            choice, re.ASCII,
+        )
+        if not match or not 1 <= int(match[3]) <= 65535:
+            continue
+        scheme = {"PROXY": "http", "SOCKS": "socks4"}.get(match[1], match[1].lower())
+        if scheme == "socks4" and ipv6_target:
+            continue
+        return f"{scheme}://{match[2]}:{match[3]}"
+    raise httpx.ProxyError("Unsupported system proxy rule")
 
 
 async def _route(url: httpx.URL, resolve: Resolver) -> str | None:
@@ -50,13 +82,71 @@ async def _route(url: httpx.URL, resolve: Resolver) -> str | None:
     if explicit:
         return explicit if "://" in explicit else "http://" + explicit
     try:
-        reply = await asyncio.wait_for(resolve(f"{url.scheme}://{host}"), timeout=4)
+        reply = await resolve(f"{url.scheme}://{host}")
     except Exception as exc:
         raise httpx.ProxyError("Desktop proxy resolution failed") from exc
     rule = reply.get("rule") if isinstance(reply, dict) else None
     if not isinstance(rule, str):
         raise httpx.ProxyError("Desktop proxy resolution unavailable")
-    return _proxy(rule)
+    return _proxy(rule, ipv6_target=":" in url.host)
+
+
+class _Socks4Backend(httpcore.AnyIOBackend):
+    """Tunnel the TCP connection only. HTTPcore still owns TLS/SNI and pooling."""
+
+    def __init__(self, proxy: httpx.URL):
+        self.proxy = proxy
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        from socksio import SOCKS4Command, SOCKS4Request
+
+        stream = None
+        try:
+            with anyio.fail_after(timeout if timeout is not None else 10):
+                # Chromium SOCKS/SOCKS4 resolves the target locally and only supports IPv4.
+                addresses = await anyio.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+                request = SOCKS4Request.from_address(
+                    SOCKS4Command.CONNECT, addresses[0][4], user_id=b"",
+                )
+                stream = await super().connect_tcp(
+                    self.proxy.host, self.proxy.port or 1080,
+                    local_address=local_address, socket_options=socket_options,
+                )
+                await stream.write(request.dumps())
+                reply = bytearray()
+                while len(reply) < 8:
+                    part = await stream.read(8 - len(reply))
+                    if not part:
+                        raise httpcore.ProxyError("Incomplete SOCKS4 reply")
+                    reply.extend(part)
+                if reply[:2] != b"\x00\x5a":
+                    raise httpcore.ProxyError("SOCKS4 connection rejected")
+            return stream
+        except BaseException as exc:
+            if stream is not None:
+                with anyio.CancelScope(shield=True):
+                    await stream.aclose()
+            if isinstance(exc, TimeoutError):
+                raise httpcore.ConnectTimeout("SOCKS4 connection timed out") from exc
+            if isinstance(exc, OSError):
+                raise httpcore.ProxyError("SOCKS4 requires an IPv4 destination") from exc
+            raise
+
+
+class Socks4Transport(httpx.AsyncHTTPTransport):
+    """HTTPX only has a SOCKS5 adapter. Use its ordinary HTTP transport over a SOCKS4 stream."""
+
+    def __init__(self, route, *, verify, cert=None, http1=True, http2=False, limits=None):
+        proxy = httpx.URL(route)
+        if proxy.userinfo:
+            raise httpx.ProxyError("Authenticated SOCKS4 proxies are unsupported")
+        limits = limits or httpx.Limits(max_connections=100, max_keepalive_connections=20)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=verify, cert=cert),
+            http1=http1, http2=http2, max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry, network_backend=_Socks4Backend(proxy),
+        )
 
 
 class _RouteStream(httpx.AsyncByteStream):

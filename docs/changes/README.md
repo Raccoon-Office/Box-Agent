@@ -9,6 +9,7 @@ of every commit.
 ## Desktop system proxy and macOS trust
 
 - Paired change `codex/login-vpn-support` adds the [opt-in stdio resolver](../integration/acp-sdk-0.12.md#桌面系统代理). Older hosts omit the flag and keep HTTPX routing. Existing sessions need no data migration.
+- Concurrent lookups for one origin share an in-flight RPC. PAC selection honors ordered DIRECT, HTTP(S), SOCKS4 and SOCKS5 entries before sending. SOCKS4 requires local IPv4 resolution. There is no failover after dispatch.
 - Rebuild the macOS runtime with truststore. Windows loopback tests cover routing and concurrent stream lifetime. Verify native Keychain trust and VPN changes on a Mac before rollout. Reverting the host flag restores the previous proxy path on the next launch. Revert the Agent runtime separately for the previous CA policy.
 
 ## 2026-12-23 — Local plugin activation on install
