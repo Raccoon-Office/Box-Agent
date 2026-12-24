@@ -314,7 +314,11 @@ Session Log 的私有 `contextUsage` 元数据保存快照指纹和聚合计数�
 本地估算会与 provider 的实际分词结果有偏差。Provider 省略 reasoning tokens 时，usage
 计数也可能与实际上下文成本不同。
 
-ACP 切到较小输入预算的模型时，先按目标模型投影完整请求，必要时使用原会话的摘要路由压缩，再按目标预算复检，通过后才提交新绑定。目标预算复检失败返回 `MODEL_SWITCH_CONTEXT_PREPARATION_FAILED`，保留原模型、历史及本次输入和附件。同一运行进程内，通过 `session/resume`、`session/load` 或重复 `session/new` 重建已有会话（例如同时切换执行档位）也遵循此流程：恢复只暂存目标绑定，下一次 prompt 才执行切换，显式传入的新选择优先。恢复本身不会调用模型。进程重启后没有仍存活的原模型客户端时，继续使用传入模型的普通有界压缩流程。
+ACP 切到较小输入预算的模型时，先按目标模型投影完整请求，必要时使用原会话的摘要路由压缩，再按目标预算复检，通过后才提交新绑定。目标预算复检失败返回 `MODEL_SWITCH_CONTEXT_PREPARATION_FAILED`，保留原模型、历史及本次输入和附件。
+
+通过 `session/resume`、`session/load` 或重复 `session/new` 重建仍活跃的会话时，也遵循此流程。恢复只暂存目标绑定，下一次 prompt 才执行切换，显式传入的新选择优先。恢复本身不会调用模型。
+
+同一进程内回收空闲会话后，Box-Agent 仍可依据快照中的原预算，使用原摘要路由压缩历史。若原模型使用 Profile，必须先确认服务商和端点与快照一致。进程重启或原路由不可用时，由宿主显式选定的有效目标模型执行普通有界压缩。详见 [ACP 恢复规则](reasoning-configuration.md#unified-hosted-model-selection)。
 
 普通请求在所需图片未能纳入输入时，返回 `ErrorEvent.error_code = INPUT_IMAGE_NOT_ADOPTED`，ACP 对应 `errorCode`。原始 `INPUT_IMAGE_NOT_ADOPTED:required_image_unavailable_or_over_budget` 文本及 `error_details.reason` 保留用于诊断。宿主应按错误码在展示时翻译，并兼容旧版本仅返回该文本的记录；模型切换失败仍使用上述模型切换错误码。
 

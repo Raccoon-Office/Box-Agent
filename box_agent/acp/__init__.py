@@ -5334,18 +5334,16 @@ class BoxACPAgent:
             requested_llm = prepared_model.client
             requested_target = prepared_model.hosted_target
             preferences = state.pending_model or state
-            # Selecting the active model cancels a pending switch, even with a new budget.
             if state.pending_model and requested_llm_binding:
-                # Legacy sessions can use the process default without an explicit binding.
-                active = state.llm_binding or {
-                    "source": "builtin", "model": state.session_llm.base_client.model,
-                    "contextWindow": state.session_llm.context_window,
-                    "maxTokens": state.session_llm.max_output_tokens,
-                }
+                active = state.llm_binding or {"source": "builtin", "model": state.session_llm.base_client.model}
                 selected = _binding_model_key(requested_llm_binding)
-                if requested_llm_binding == active or (
-                    selected == _binding_model_key(active)
-                    and selected != _binding_model_key(state.pending_model.llm_binding)
+                # For the same model, compare effective limits even when the host omitted maxTokens.
+                same_budget = (
+                    prepared_model.context_window == state.session_llm.context_window
+                    and prepared_model.max_output_tokens == state.session_llm.max_output_tokens
+                )
+                if selected == _binding_model_key(active) and (
+                    same_budget or selected != _binding_model_key(state.pending_model.llm_binding)
                 ):
                     preferences = state
             effort, level, next_hosted_target, target_thinking = _prompt_preferences(
