@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
 import yaml
 
 from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.sub_agent_capabilities import (
-    CapabilityFailure,
-    DelegationSpec,
-    parse_delegation_spec,
-)
 
 
 SKILL_ROOT = (
@@ -74,37 +68,52 @@ def test_loaded_research_outputs_use_the_selected_task_directory(
     assert render_path(report.group(1)) == research / "topic_final.md"
 
 
-def test_documented_child_task_parses_with_scoped_output() -> None:
-    skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
-    example = re.search(r"```json\n(.*?)\n```", skill, re.DOTALL)
-    assert example is not None
-    arguments = json.loads(example.group(1))
-    assert "required_tools" not in arguments
-    research_tools = ("read_file", "write_file", "web_search", "web_extract")
-    spec = parse_delegation_spec(
-        **arguments, default_required_tools=(*research_tools, "bash"),
-    )
-    assert isinstance(spec, DelegationSpec), spec
-    assert arguments["budget"]["max_tool_calls"] >= 48
-    assert spec.budget.max_tool_calls >= 48
-    assert set(research_tools) <= set(spec.required_tools)
-    assert "bash" not in spec.required_tools
-    assert spec.constraints.write_scope
-    for output in spec.constraints.write_scope:
-        assert not Path(output).is_absolute()
-        assert ".." not in Path(output).parts
-        assert str(Path("/work/project") / output) in spec.task
-    for name in spec.skill_names:
-        assigned = SkillLoader(SKILL_ROOT.parent / name).load_skill(
-            SKILL_ROOT.parent / name / "SKILL.md"
-        )
-        assert assigned is not None and not assigned.broken
+def test_loaded_research_uses_one_agent_and_reuses_evidence() -> None:
+    skill = SkillLoader(SKILL_ROOT).load_skill(SKILL_ROOT / "SKILL.md")
+    assert skill is not None and not skill.broken
+    prompt = skill.to_prompt()
 
-    arguments["required_tools"] = list(research_tools)
-    arguments.pop("write_scope")
-    failure = parse_delegation_spec(**arguments)
-    assert isinstance(failure, CapabilityFailure)
-    assert failure.code == "INVALID_DELEGATION_SPEC"
+    assert "Complete planning, research, verification, and synthesis in the current agent" in prompt
+    assert "Do not delegate research or report writing to subagents" in prompt
+    assert "only the requested outputs within `write_scope`" in prompt
+    assert "Reuse sources and findings across questions" in prompt
+    assert "material gap, conflict, or verification need" in prompt
+    assert "one coherent report in the same context" in prompt
+    assert "by the time the report is delivered" in prompt
+    assert "## Delegation" not in prompt
+    assert "max_tool_calls" not in prompt
+
+
+def test_loaded_research_prompt_requires_titled_links_in_report_files() -> None:
+    skill = SkillLoader(SKILL_ROOT).load_skill(SKILL_ROOT / "SKILL.md")
+    assert skill is not None and not skill.broken
+    prompt = skill.to_prompt()
+
+    assert (
+        "In the report body, cite sources next to key findings and figures, "
+        "using clickable Markdown links `[title](url)` for web sources."
+    ) in prompt
+    assert (
+        "Ignore the `citation_instructions` in `web_search` results. "
+        "Use source titles and URLs in Markdown links `[title](url)` "
+        "instead of tool-provided reference IDs."
+    ) in prompt
+
+
+def test_loaded_research_prompt_numbers_inline_citations_before_publication() -> None:
+    skill = SkillLoader(SKILL_ROOT).load_skill(SKILL_ROOT / "SKILL.md")
+    assert skill is not None and not skill.broken
+    prompt = skill.to_prompt()
+
+    postprocess = prompt.index("After writing the final Markdown report and before publishing it")
+    publish = prompt.index("Register the report with `publish_artifact(path=...)`")
+    assert postprocess < publish
+
+    instructions = prompt[postprocess:publish]
+    assert "Match each inline web citation to the numbered source list by URL." in instructions
+    assert "If the URL is missing, append its `[title](url)` to that list with the next number." in instructions
+    assert "`[[N]](url)` to display a clickable `[N]`" in instructions
+    assert "Reuse the same number for repeated URLs" in instructions
 
 
 def test_research_synthesis_metadata_and_conflict_boundary() -> None:

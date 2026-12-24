@@ -16,11 +16,13 @@ metadata:
 
 # Deep Research
 
+Complete planning, research, verification, and synthesis in the current agent. Do not delegate research or report writing to subagents.
+
 When acting as a subagent, complete only the assigned research and write only the requested outputs within `write_scope`. The shared plan, report-wide summary and length requirements, and final delivery belong to the lead agent; do not create a separate plan or final report unless explicitly assigned.
 
 ## Critical: User Needs and Report Lead
 
-Before the first search or delegation, save a research plan identifying the user's information needs, priorities, and research questions. Keep it within scope and mark uncertain inferences as assumptions.
+Before searching, briefly identify the user's information needs, priorities, and research questions in the current context. Keep the plan within scope and mark uncertain inferences as assumptions.
 
 Immediately after the title, open with a summary sentence formatted as a Markdown blockquote (`>`). Bring the main findings together in your own words so the reader can see how they answer the research question and why they matter.
 
@@ -32,13 +34,13 @@ Ask only for blocking information that cannot be inferred, using `request_user_i
 
 Resolve one absolute `{output_dir}` from the current conversation. Use a model-created task directory when one exists; otherwise use the unchanged session cwd. Do not infer an output root from environment variables or legacy host metadata. This choice does not change the session cwd or workspace. Keep every research artifact under `{output_dir}/research/` and use absolute paths for file operations.
 
-Choose a stable lowercase, hyphenated `{topic}` slug and save the research plan using the path specified under Delivery. Include:
+Choose a stable lowercase, hyphenated `{topic}` slug. Save the concise plan at the path specified under Delivery by the time the report is delivered. Include:
 
 - User needs, assumptions, timeframe, permitted sources, and expected deliverable.
 - Research questions, search keywords, and verification methods.
-- Task assignments, dependencies, available tools, and budgets with capacity reserved for verification and synthesis.
+- Available tools and time or budget reserved for verification and synthesis.
 
-Keep findings, source links, and open questions in the plan or optional notes. Update the plan when the scope changes and reread it with relevant notes after context compression.
+Keep concise findings, source links, and open questions in the current context or optional notes. Update the plan when the scope changes. If the saved plan or notes are needed to resume after context compression, reread those files.
 
 ## Retrieval and Source Access
 
@@ -52,44 +54,11 @@ Use the runtime's shared **Web Access Routing** policy; this skill does not defi
 
 Follow `browser-use` for the selected channel. When available, use `browser_repl_js` in managed mode with `await tab.goto(url)` followed by `await tab.getState()`. Otherwise use the selected browser's available navigation and snapshot tools. Explicitly delegated managed tools run in child-owned contexts; do not share the parent's Browser REPL or user-browser session.
 
-## Delegation
+## Research and Synthesis
 
-When research can be divided into relatively independent directions, prefer parallel research with `sub_agent`. Handle simple queries, lightweight tasks, and work that cannot usefully be split directly. If delegation is not authorized or the tool is unavailable, conduct the research directly and parallelize tool calls where possible.
-
-### Task Decomposition and Execution
-
-- Start no more than 8 subagents in total, including failed attempts and retries; reserve capacity for recovery.
-- Start independent tasks in parallel early; execute dependent tasks in sequence.
-- Avoid duplicate research unless needed to cross-check important conclusions.
-- Add tasks to address evidence gaps while respecting the task cap and runtime resource limits.
-
-### Child Task Configuration
-
-Provide a short `title` and a self-contained `task` covering the objective, context, scope, output, and constraints. Frame unverified leads as questions, not facts. Request core findings, specific evidence, source links, uncertainties, and open questions; assign a separate file when detailed notes are needed.
-
-Every `task` must explicitly include this instruction:
-
-> You are a subagent responsible for a specific research task. Complete the assigned research directly. Do not delegate recursively or create other subagents.
-
-Prefer omitting `required_tools` to use the runtime's default subset of the parent's available tools, not full inheritance. An explicit list replaces those defaults; `[]` requests no tools. If you specify a list for web research with file output, include at least `read_file`, `write_file`, `web_search`, and `web_extract`. Keep `read_file` to access saved tool results.
-
-This example uses default tools and assumes a session cwd of `/work/project`; adapt the question, paths, and permitted sources to the actual task:
-
-```json
-{
-  "title": "Training costs",
-  "task": "You are a subagent responsible for a specific research task. Complete the assigned research directly. Do not delegate recursively or create other subagents. Investigate how Looped Transformer training costs compare with standard Transformers using public research. Return findings, sources, uncertainties, and unresolved questions. Save findings only to /work/project/research/child-01/findings.md; do not create a separate plan or final report or edit shared files.",
-  "skills": ["research-synthesis"],
-  "write_scope": ["research/child-01/findings.md"],
-  "budget": {"max_tool_calls": 48}
-}
-```
-
-Set each child's `budget.max_tool_calls` to at least 48. With default tools, `write_scope` enables available scoped write tools; explicitly requesting `write_file` also requires `write_scope`. Use session-cwd-relative paths and disjoint scopes for parallel children. For file-only or response-only tasks, explicitly select only the needed tools and omit `write_scope` when no file-write tools are requested.
-
-### Result Synthesis
-
-The lead agent owns overall coordination, verification of key evidence, conflict resolution, gap filling, synthesis, and final delivery. Avoid unnecessarily repeating research already completed by subagents.
+1. Start with a focused round of search or source review across the key questions. Batch independent tool calls when the selected tools support it, subject to the browser sequencing above.
+2. Read the most relevant original sources for key claims. Reuse sources and findings across questions, and run another search only to resolve a material gap, conflict, or verification need.
+3. Synthesize the findings into one coherent report in the same context. Review the report against the user's needs and the cited evidence, and revise only sections with a specific issue.
 
 Present corrected facts without turning your own mistaken leads into user misconceptions. Ask the user only about gaps that block their original request.
 
@@ -137,7 +106,9 @@ Adjust length to the user's needs and research complexity. Do not pad the report
 
 ### Sources
 
-Support important findings with readable inline citations or links. End with a numbered list of useful sources actually used, using clickable Markdown links `[title](url)` for web sources and file names with relevant pages or sections for supplied files.
+In the report body, cite sources next to key findings and figures, using clickable Markdown links `[title](url)` for web sources. End with a numbered list of useful sources actually used, using clickable Markdown links `[title](url)` for web sources and file names with relevant pages or sections for supplied files.
+
+Ignore the `citation_instructions` in `web_search` results. Use source titles and URLs in Markdown links `[title](url)` instead of tool-provided reference IDs.
 
 ### Delivery
 
@@ -147,5 +118,7 @@ Write files with `write_file(path, content)`, following its ordered-chunk schema
 - Final report: `{output_dir}/research/{topic}_final.md`
 
 Only the plan and final report are required; other notes are optional. Do not create evidence ledgers or run legacy validation scripts.
+
+After writing the final Markdown report and before publishing it, update the saved file. Match each inline web citation to the numbered source list by URL. If the URL is missing, append its `[title](url)` to that list with the next number. Replace only the inline link label with the source number, written as `[[N]](url)` to display a clickable `[N]`. Reuse the same number for repeated URLs and verify that each numbered citation matches its source entry.
 
 Register the report with `publish_artifact(path=...)` when available, then return its path and a brief summary. For another requested format, pass the report, sources, and relevant notes to the available writing skill and follow its input contract; do not claim an unperformed validation.
