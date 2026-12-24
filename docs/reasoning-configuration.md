@@ -96,8 +96,12 @@ rebind and retry the same turn ID.
 
 While a switch is pending, automatic idle cleanup skips the session and
 keeps its log writer open. The session becomes eligible for idle cleanup
-again when the switch commits or the pending choice is cleared. Explicit
-close and runtime replacement after cancellation still work.
+again when the switch commits or the pending choice is cleared. Staging a
+choice, cancelling or rejecting preflight, and reselecting the active binding
+all preserve the existing idle recovery policy. With `idleSessionResume: true`,
+the host must still restore a retired session before a prompt can run.
+A committed change to the model binding makes Box-Agent responsible for
+reopening it with the updated settings.
 During a subsequent `session/resume` or `session/load` in the same
 process, an explicit model takes priority. If omitted, the
 pending model takes precedence over the default. The host can update the
