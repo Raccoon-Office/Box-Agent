@@ -8,7 +8,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from box_agent.browser_host import capabilities, prompt
+from box_agent.browser_host import backend, capabilities
+from box_agent.tools.skill_catalog_tool import ListSkillsTool
+from box_agent.tools.skill_tool import GetSkillTool
+from scripts.browser_worker.browser_tools import browser_skill_loader
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.tools.file_tools import SearchFilesTool
 
@@ -26,17 +29,18 @@ def profile(tmp_path, monkeypatch):
         "BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", "BOX_AGENT_MCP_CONFIG_PATH",
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(prompt, "desktop_path", lambda: tmp_path / "Redirected Desktop")
+    monkeypatch.setattr(backend, "desktop_path", lambda: tmp_path / "Redirected Desktop")
     return home, root, Config(llm=LLMConfig(), agent=AgentConfig(), tools=ToolsConfig())
 
 
 def test_native_prompt_leaves_workspace_and_execution_decisions_to_browser(profile):
     home, root, config = profile
     tools = {"search_files": SearchFilesTool(workspace_dir=str(root))}
-    system = prompt.build_browser_prompt(tools, config)
-    assert str(root) not in system and "Redirected Desktop" not in system
-    assert "{SKILLS_METADATA}" not in system and "{AGENT_ROLE}" not in system
-    assert "标准模式" not in system and "完全访问模式" not in system
+    facts = backend.describe(tools, config, None)
+    assert "systemPrompt" not in facts and facts["skills"] is None
+    assert facts["desktop"] == str(home.parent / "Redirected Desktop")
+    assert "api_key" not in json.dumps(facts)
+    assert facts["tools"][0]["name"] == "search_files"
 
 
 async def test_profile_skills_and_bundled_catalog_are_usable_without_mutating_profile(profile):
@@ -48,16 +52,17 @@ async def test_profile_skills_and_bundled_catalog_are_usable_without_mutating_pr
         encoding="utf-8",
     )
     catalog = await capabilities.prepare_capabilities(root, config)
-    tools = {tool.name: tool for tool in catalog.base_tools}
-    assert all(tool is not tools[tool.name] for tool in catalog.base_tools)
+    facts = json.loads(json.dumps(backend.describe({}, config, catalog.skill_loader)))
+    loader = browser_skill_loader(facts)
+    tools = {"get_skill": GetSkillTool(loader), "list_skills": ListSkillsTool(loader)}
     assert "browser-probe" in catalog.skill_loader.list_skills()
     assert "code-engineering" in catalog.skill_loader.list_skills()
     listing = await tools["list_skills"].execute(query="browser-probe")
     assert listing.success and "browser-probe" in listing.content
     guidance = await tools["get_skill"].execute(skill_name="browser-probe")
     assert guidance.success and "A unique sample method" in guidance.content
-    system = prompt.build_browser_prompt(tools, config)
-    assert "Available Skills" in system and "__BOX_AGENT_SKILLS_SLOT__" not in system
+    system = loader.get_skills_metadata_prompt()
+    assert "Available Skills" in system
     assert "A unique sample method" not in system
     assert not (home / "connectors").exists()
     assert not (home / "config/mcp.json").exists()
@@ -71,7 +76,7 @@ async def test_no_example_or_out_of_profile_mcp_fallback(profile, monkeypatch):
     monkeypatch.setattr(capabilities.mcp_loader, "load_mcp_tools_async", loader)
     (home / "config/mcp-example.json").write_text("{}")
     unavailable = await capabilities.prepare_capabilities(root, config)
-    assert not unavailable.base_tools
+    assert unavailable.skill_loader is None
     (home / "config/mcp.json").write_text("{}")
     monkeypatch.setenv("BOX_AGENT_USER_MCP_CONFIG_PATH", str(root / "outside.json"))
     await capabilities.prepare_capabilities(root, config)
@@ -126,3 +131,27 @@ async def test_explicit_profile_mcp_uses_native_stdio_and_skips_disabled_servers
         assert receipt.success and "native receipt hello" in receipt.content
     finally:
         await catalog.close()
+
+
+def test_worker_registers_mcp_proxies_in_native_catalog_without_retaining_previous_session(profile):
+    from box_agent.tools.mcp_tool_catalog import get_mcp_tool_catalog
+    from scripts.browser_worker.browser_tools import add_browser_tools
+
+    _, workspace, config = profile
+    session = SimpleNamespace(prepared={"tools": [{
+        "name": "probe_echo", "description": "Echo a test string", "parameters": {"type": "object"},
+        "isMcp": True, "serverName": "probe", "mcpToolId": "mcp:probe/probe_echo",
+        "mcp": {"remote_name": "echo", "mcp_connector_id": "probe-id"},
+    }]})
+    tools = []
+    catalog = get_mcp_tool_catalog()
+    try:
+        add_browser_tools(session, tools, config, workspace)
+        entry = catalog.get("mcp:probe/probe_echo")
+        assert entry.tool in tools and entry.generation == entry.tool.mcp_generation
+        assert entry.connector_id == "probe-id" and entry.remote_name == "echo"
+        session.prepared = {"tools": []}
+        add_browser_tools(session, [], config, workspace)
+        assert not catalog.snapshot()
+    finally:
+        catalog.clear()

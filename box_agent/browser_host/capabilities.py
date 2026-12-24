@@ -15,9 +15,7 @@ from ..tools.base import Tool
 from ..tools.mcp_apps import mcp_tool_allows
 from ..tools.mcp_sources import configured_mcp_sources
 from ..tools.setup import register_mcp_tools
-from ..tools.skill_catalog_tool import ListSkillsTool
 from ..tools.skill_loader import SkillLoader
-from ..tools.skill_tool import GetSkillTool
 from ..user_paths import configured_box_agent_home, state_path
 
 _log = logging.getLogger(__name__)
@@ -31,16 +29,13 @@ class BrowserCapabilities:
     mcp_tools: list[Tool] = field(default_factory=list)
     owns_mcp: bool = False
 
-    @property
-    def base_tools(self) -> list[Tool]:
-        if self.skill_loader is None:
-            return []
-        return [GetSkillTool(self.skill_loader), ListSkillsTool(self.skill_loader)]
-
     def bind(self, tools: dict[str, Tool]) -> None:
         register_mcp_tools(tools, [
             tool for tool in self.mcp_tools
-            if tool.name not in tools and tool.name != "sub_agent" and mcp_tool_allows(tool, "model")
+            if tool.name not in tools and tool.name not in {
+                "sub_agent", "todo_read", "todo_write", "report_execution_result",
+                "request_user_input", "request_user_decision", "get_skill", "list_skills",
+            } and mcp_tool_allows(tool, "model")
         ])
 
     async def close(self) -> None:

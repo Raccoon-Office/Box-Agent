@@ -10,10 +10,17 @@ import posixpath
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import uuid4
 
+from box_agent.config import Config
+from box_agent.session_assembly import build_session_permission_policy
+from box_agent.tools.base import ToolResult
+from box_agent.tools.bash_tool import _dangerous_command_permission_request, _path_requires_write_permission
 from box_agent.payload_privacy import redact_diagnostic_value
 from box_agent.tools.chat_references import python_read_paths
 from box_agent.tools.file.patch_parser import parse_patch
-from box_agent.tools.permissions import GrantStore, extract_absolute_paths, extract_relative_shell_paths
+from box_agent.tools.permissions import (
+    FILESYSTEM_READ, FILESYSTEM_WRITE, GrantStore, PermissionEngine, extract_absolute_paths,
+    extract_relative_shell_paths, local_permission_request,
+)
 from box_agent.tools.safety import detect_dangerous_command, detect_scope_escape
 
 MODES = {
@@ -76,6 +83,19 @@ def _operands(name: str, args: dict, workspace: str, env: dict) -> list[str]:
     return list(dict.fromkeys(value for value in paths if value))
 
 
+class _RemoteEngine(PermissionEngine):
+    """Supply the native escalation classifier with the executor's actual path syntax."""
+
+    def _compute_escalation(self, resolved, current_scope, *, requested_path):
+        namespace = Path(Path.cwd().anchor, "browser-grants")
+        if not requested_path.is_relative_to(namespace) or requested_path == namespace:
+            return super()._compute_escalation(resolved, current_scope, requested_path=requested_path)
+        parts = requested_path.relative_to(namespace).parts
+        decoded = [bytes.fromhex(part).decode() for part in parts]
+        path_type = PurePosixPath if decoded[0] == "/" else PureWindowsPath
+        return super()._compute_escalation(resolved, current_scope, requested_path=path_type(*decoded))
+
+
 class BrowserPermissions:
     """Keep ephemeral grants per workspace/session inside a single Web Worker."""
 
@@ -96,15 +116,28 @@ class BrowserPermissions:
 
     def begin(self, session, mode: str) -> None:
         self.change_mode(mode)
+        self.session = session
         self.workspace = session.workspace
         key = session.workspace, session.session_id
         self.grants = self.stores.setdefault(key, GrantStore())
         self.grants.clear_prompt_grants()
+        self.engine = None
+
+    def bind_config(self, config: Config) -> None:
+        workspace = _grant_key(self.workspace)
+        overrides = None if self.mode == "default" else {
+            "allowed_directories": [str(Path(Path.cwd().anchor, "browser-grants"))],
+        }
+        self.policy = build_session_permission_policy(config, workspace, self.mode, overrides)
+        self.engine = _RemoteEngine(self.policy, workspace, self.grants)
+        home = self.session.prepared.get("home")
+        if home:
+            self.engine._home_dir = _grant_key(home)
 
     def system_prompt(self, prepared: dict) -> str:
         self.env = {"HOME": prepared.get("home", "")}
         notes = [
-            prepared["systemPrompt"], "## 本机执行环境", MODES[self.mode], f"- 当前工作目录 `{self.workspace}`",
+            "## 本机执行环境", MODES[self.mode], f"- 当前工作目录 `{self.workspace}`",
             "尊重用户拒绝，不得换工具绕过授权。未收到执行结果时先核实状态，不要重复写入。",
         ]
         if prepared.get("home"):
@@ -137,7 +170,7 @@ class BrowserPermissions:
         request_id = uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.pending = request_id, future
-        session.emit("permission", requestId=request_id, temporary_supported=True, **request)
+        session.emit("permission", requestId=request_id, **request)
         try:
             try:
                 answer = await asyncio.wait_for(future, self.timeout)
@@ -145,7 +178,8 @@ class BrowserPermissions:
                 answer = {"allow": False, "expired": True}
             grant = answer.get("grantScope", "prompt")
             allowed = answer["allow"] and not session.control.cancelled and (
-                grant == "prompt" or grant == "session" and request["persistent_supported"]
+                grant == "prompt" and request.get("temporary_supported", True)
+                or grant == "session" and request.get("persistent_supported", False)
             )
             session.emit(
                 "permissionResolved", requestId=request_id, allow=allowed,
@@ -155,48 +189,69 @@ class BrowserPermissions:
         finally:
             self.pending = None
 
-    async def authorize(self, session, spec: dict, args: dict) -> list[str]:
+    async def negotiate(self, request: dict) -> bool:
+        """Render only requests issued by the shared permission chain in this Worker."""
         async with self.lock:
-            name = spec["name"]
-            if spec.get("isMcp"):
-                if not await self.ask(
-                    session, scope="safety", persistent_supported=False,
-                    command=f"{name} {json.dumps(redact_diagnostic_value(args), ensure_ascii=False)}",
-                    reason="允许将这次调用参数发送给 MCP 服务？",
-                ):
-                    raise ValueError("MCP 操作未获批准，未执行。")
-                return []
+            target = _grant_key(request["path"]) if request.get("scope") == "filesystem" else None
+            if target is not None:
+                if self.grants.prompt_path_denied(target):
+                    return False
+                if self.grants.has_filesystem_dir_grant(target):
+                    return True
+            grant = await self.ask(self.session, **{k: v for k, v in request.items() if k != "type"})
+            if not grant:
+                if target is not None:
+                    self.grants.deny_prompt_path(target)
+                return False
+            if target is None:
+                return self.grants.apply_permission_grant(request, grant)
+            # GrantStore cannot stat remote directories in the Worker filesystem.
+            directory = _grant_key(request["grant_directory"])
+            if directory not in (target, target.parent):
+                return False
+            self.grants.add_filesystem_dir_grant(directory, grant)
+            return True
+
+    async def authorize(self, session, spec: dict, args: dict, approval: dict | None) -> list[str] | ToolResult:
+        name = spec["name"]
+        targets = []
+        safety = None
+        if spec.get("isMcp"):
+            safety = local_permission_request({
+                "type": "permission_request", "scope": "safety", "requested_scope": "mcp",
+                "temporary_supported": True, "persistent_supported": False,
+                "command": f"{name} {json.dumps(redact_diagnostic_value(args), ensure_ascii=False)}",
+                "reason": "允许将这次调用参数发送给 MCP 服务？",
+            })
+        else:
+            if self.engine is None:
+                self.bind_config(Config(llm={}, agent={}, tools={}))
+            operands = _operands(name, args, session.workspace, self.env)
+            rows = await session.resolve_paths(operands) if operands else []
+            for operand, row in zip(operands, rows):
+                path = row["path"]
+                targets.append(path)
+                write = (
+                    name in {"write_file", "append_file", "edit_file", "apply_patch", "publish_artifact"}
+                    or name == "extract_email_attachment" and operand == args.get("output_path")
+                    or name == "bash" and _path_requires_write_permission(args["command"], operand)
+                )
+                decision = self.engine.check(
+                    FILESYSTEM_WRITE if write else FILESYSTEM_READ, {"path": str(_grant_key(path))}, name,
+                )
+                if decision.allowed:
+                    continue
+                if not decision.permission_request:
+                    return ToolResult(success=False, error=f"Access denied for this prompt: {path}")
+                directory = path if row["isDirectory"] else str(_remote_path(path).parent)
+                request = local_permission_request({
+                    **decision.permission_request, "path": path, "grant_directory": directory,
+                })
+                return ToolResult(success=False, error=request["reason"], permission_request=request)
             if name == "bash" and self.mode != "full_access":
                 risk = detect_dangerous_command(args["command"], environment=self.env)
-                if risk and not await self.ask(
-                    session, scope="safety", persistent_supported=False,
-                    command=args["command"], reason=risk, risk=risk, requested_scope="dangerous_command",
-                ):
-                    raise ValueError("高风险命令未获批准，未执行。")
-            operands = _operands(name, args, session.workspace, self.env)
-            if not operands:
-                return []
-            rows = await session.resolve_paths(operands)
-            targets = []
-            root = _grant_key(session.workspace)
-            for row in rows:
-                path = row["path"]
-                key = _grant_key(path)
-                targets.append(path)
-                if self.mode != "default" or key.is_relative_to(root):
-                    continue
-                if self.grants.prompt_path_denied(key):
-                    raise ValueError("本轮已拒绝访问该路径。")
-                if self.grants.has_filesystem_dir_grant(key):
-                    continue
-                directory = path if row["isDirectory"] else str(_remote_path(path).parent)
-                grant = await self.ask(
-                    session, scope="filesystem", requested_scope="user_home",
-                    path=path, grant_directory=directory, reason="目标目录在工作区之外。",
-                    persistent_supported=True, persistent_label="本会话允许此目录",
-                )
-                if not grant:
-                    self.grants.deny_prompt_path(key)
-                    raise ValueError("目录访问未获批准，未执行。")
-                self.grants.add_filesystem_dir_grant(_grant_key(directory), grant)
-            return targets
+                if risk:
+                    safety = _dangerous_command_permission_request(args["command"], risk)
+        if safety and approval != safety:
+            return ToolResult(success=False, error=safety["reason"], permission_request=safety)
+        return targets

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -55,6 +56,10 @@ def run_on_session_loop(callback: Callable[..., _T], /, *args: Any) -> _T:
 
 async def run_session_io(operation: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
     """Settle file work before cancellation can release its session ownership."""
+    # Pyodide's executor runs inline. Marking this thread as a disk worker
+    # would deadlock run_on_session_loop waiting on its own event loop.
+    if sys.platform == "emscripten":
+        return operation(*args, **kwargs)
     loop = asyncio.get_running_loop()
 
     def run() -> _T:
@@ -375,6 +380,13 @@ def _apply_surface_message(
 
 
 def _acquire_writer_lock(path: Path) -> BinaryIO | WindowsSessionLock:
+    if sys.platform == "emscripten":
+        # MEMFS is private to one Worker. The browser holds a Web Lock
+        # across Workers and excludes this ephemeral lease from snapshots.
+        try:
+            return path.open("xb")
+        except FileExistsError as exc:
+            raise SessionLogInUseError("session already has an active writer") from exc
     if os.name == "nt":
         try:
             return WindowsSessionLock(path)
@@ -406,6 +418,10 @@ def _acquire_writer_lock(path: Path) -> BinaryIO | WindowsSessionLock:
 
 def _release_writer_lock(handle: BinaryIO | WindowsSessionLock) -> None:
     if handle.closed:
+        return
+    if sys.platform == "emscripten":
+        handle.close()
+        Path(handle.name).unlink()
         return
     if isinstance(handle, WindowsSessionLock):
         handle.close()
@@ -1213,15 +1229,24 @@ class SessionLog:
                 try:
                     # Linking publishes an already-fsynced inode atomically
                     # without replacing any snapshot that appeared meanwhile.
-                    os.link(temporary, path)
+                    if sys.platform == "emscripten":
+                        # MEMFS has no hard links. There is no yield between the
+                        # existence check and rename in this single-writer FS.
+                        if path.exists():
+                            raise FileExistsError(path)
+                        temporary.rename(path)
+                        temporary = None
+                    else:
+                        os.link(temporary, path)
                 except FileExistsError:
                     self.read_skill_reference(ref)
                     if os.name != "nt":
                         with path.open("rb") as handle:
                             _timed_fsync(handle.fileno())
-                temporary.unlink()
-                temporary = None
-            if os.name != "nt":
+                if temporary is not None:
+                    temporary.unlink()
+                    temporary = None
+            if os.name != "nt" and sys.platform != "emscripten":
                 # Persist both the snapshot name and the newly-created
                 # namespace. Windows does not support opening directory fds.
                 for directory in (path.parent, self.path.parent):

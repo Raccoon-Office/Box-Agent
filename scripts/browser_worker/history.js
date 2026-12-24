@@ -24,14 +24,16 @@
   async function transaction(mode, run) {
     let db;
     try {
-      const request = indexedDB.open(database, 1);
-      request.onupgradeneeded = () => {
+      const request = indexedDB.open(database, 2);
+      request.onupgradeneeded = ({oldVersion}) => {
+        request.result.createObjectStore('files');
+        if (oldVersion >= 1) return;
         const sessions = request.result.createObjectStore('sessions', {keyPath: ['workspace', 'id']});
         sessions.createIndex('workspace', 'workspace');
         request.result.createObjectStore('turns', {keyPath: ['workspace', 'sessionId', 'position']});
       };
       db = await read(request);
-      const tx = db.transaction(['sessions', 'turns'], mode, {durability: 'strict'});
+      const tx = db.transaction(['sessions', 'turns', 'files'], mode, {durability: 'strict'});
       const committed = new Promise(resolve => {
         tx.oncomplete = () => resolve(true);
         tx.onabort = () => resolve(false);
@@ -39,7 +41,7 @@
       let value;
       try {
         // Only await requests from this transaction here; no I/O gaps before commit.
-        value = await run(tx.objectStore('sessions'), tx.objectStore('turns'));
+        value = await run(tx.objectStore('sessions'), tx.objectStore('turns'), tx.objectStore('files'));
       } catch (error) {
         try { tx.abort(); } catch { /* Already aborted. */ }
         throw error;
@@ -161,8 +163,36 @@
     return turn;
   }
 
+  // A random Worker identity tracks process reuse, never grants or mode.
+  // Claim only under the Web Lock, before prepare, including after a crash.
+  function claimResources({workspace, sessionId, revision}, owner, released = false) {
+    return transaction('readwrite', async sessions => {
+      const session = await read(sessions.get([workspaceKey(workspace), sessionId]));
+      if (!session || session.revision !== revision) conflict();
+      if (session.resourceOwner === owner) return true;
+      if (!released && (session.resourceOwner || revision)) return false;
+      session.resourceOwner = owner;
+      sessions.put(session);
+      return true;
+    });
+  }
+
+  // Only the Worker loads binary assets. Keep them out of UI projections and
+  // check the revision under the turn's Web Lock before any host operation.
+  function restore({workspace, sessionId, revision, mounted}) {
+    return transaction('readonly', async (sessions, turns, files) => {
+      const key = [workspaceKey(workspace), sessionId];
+      const session = await read(sessions.get(key));
+      if (!session || session.revision !== revision) conflict();
+      if (mounted) return;
+      const entries = await read(files.get(key));
+      if (session.hasFiles && !entries) throw unavailable();
+      return entries ?? [];
+    });
+  }
+
   function save(payload) {
-    return transaction('readwrite', async (sessions, turns) => {
+    return transaction('readwrite', async (sessions, turns, files) => {
       const {sessionId, turnId, status, messages, revision} = payload;
       const workspace = workspaceKey(payload.workspace);
       const session = await read(sessions.get([workspace, sessionId]));
@@ -194,6 +224,12 @@
       row.messages.push(...delta);
       const endedEarly = status === 'cancelled' || status === 'error';
       if (endedEarly) closeBatch(row.messages);
+      if (payload.files) {
+        files.put(payload.files, [workspace, sessionId]);
+        session.hasFiles = true;
+      } else if (session.hasFiles) {
+        conflict();
+      }
       turns.put(row);
       session.revision++;
       session.updatedAt = Math.max(Date.now(), session.updatedAt + 1);
@@ -205,5 +241,5 @@
     });
   }
 
-  globalThis.BoxHistory = Object.freeze({list, create, open, save});
+  globalThis.BoxHistory = Object.freeze({list, create, open, claimResources, restore, save});
 })();

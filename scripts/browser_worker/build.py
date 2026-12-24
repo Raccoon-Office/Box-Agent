@@ -1,4 +1,4 @@
-"""Build a self-contained Worker directory with the standard library only."""
+"""Build a self-contained Pyodide Worker from the synced project environment."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import shutil
 import tarfile
 import urllib.request
 import zipfile
+from importlib.metadata import distribution
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -17,9 +18,14 @@ SOURCE = HERE.parents[1] / "box_agent"
 VERSION = "0.28.3"
 NPM_SHA256 = "bc3accb122c2c5d840b26ce56b100a21ab94aea4fe387a5b5c072ec6a88b7a62"
 RUNTIME = ("pyodide.js", "pyodide.asm.js", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json")
-PACKAGES = "pydantic pyyaml httpx jsonschema click anyio certifi idna sniffio httpcore h11".split()
-# Skip desktop registration side effects and the file_tools/read_tool import cycle.
-EMPTY_INIT = (".", "tools", "llm", "kernel", "tools/file")
+PACKAGES = "pydantic pyyaml httpx jsonschema click anyio certifi idna sniffio httpcore h11 sqlite3".split()
+
+# The native tool registry imports the MCP SDK even when the executor owns
+# all live connections. Use its installed pure-Python modules and metadata.
+SDK_PACKAGES = (
+    "mcp", "httpx-sse", "starlette", "sse-starlette", "pydantic-settings",
+    "python-dotenv", "python-multipart", "uvicorn", "typing-inspection",
+)
 
 
 def download(url: str, digest: str) -> bytes:
@@ -58,16 +64,20 @@ def assets(output: Path, cache: Path | None) -> None:
 
 
 def bundle(path: Path) -> None:
-    """Package only the kernel, default engine and their Python dependencies."""
+    """Preserve package initializers, native session assembly and bundled prompts."""
     with zipfile.ZipFile(path, "w") as archive:
-        for name in ("browser_permissions.py", "browser_child.py"):
+        for name in sorted(file.name for file in HERE.glob("browser_*.py")):
             archive.writestr(zipfile.ZipInfo(name), (HERE / name).read_bytes(), zipfile.ZIP_DEFLATED)
-        for name in (HERE / "modules.txt").read_text(encoding="utf-8").split():
-            source = SOURCE / f"{name}.py"
-            folder = source.parent.relative_to(SOURCE).as_posix()
-            skip = folder in EMPTY_INIT and source.stem == "__init__"
-            data = b"" if skip else source.read_bytes()
-            archive.writestr(zipfile.ZipInfo(f"box_agent/{name}.py"), data, zipfile.ZIP_DEFLATED)
+        for dependency in SDK_PACKAGES:
+            for file in distribution(dependency).files:
+                if file.is_absolute() or ".." in file.parts:
+                    continue
+                if file.suffix == ".py" or file.name == "METADATA" or file.name.startswith("LICENSE"):
+                    archive.writestr(zipfile.ZipInfo(file.as_posix()), file.read_binary(), zipfile.ZIP_DEFLATED)
+        for pattern in (HERE / "modules.txt").read_text(encoding="utf-8").split():
+            for source in sorted(SOURCE.glob(pattern)):
+                name = source.relative_to(SOURCE.parent).as_posix()
+                archive.writestr(zipfile.ZipInfo(name), source.read_bytes(), zipfile.ZIP_DEFLATED)
 
 
 def build(output: Path, cache: Path | None = None) -> None:

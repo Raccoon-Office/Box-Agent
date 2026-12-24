@@ -71,3 +71,15 @@ def preview(root: Path, path: str) -> str:
     if len(data) > MAX_PREVIEW or b"\0" in data:
         raise ValueError("仅支持预览 128 KiB 以内的 UTF-8 文本。")
     return data.decode("utf-8-sig")
+
+
+def desktop_path() -> Path:
+    """Ask the shell for the redirected Desktop without enumerating it."""
+    if os.name == "nt":
+        import ctypes
+
+        path = ctypes.create_unicode_buffer(260)
+        # CSIDL_DESKTOPDIRECTORY | CSIDL_FLAG_DONT_VERIFY, current user.
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x4010, None, 0, path) == 0 and path.value:
+            return Path(path.value)
+    return Path.home() / "Desktop"

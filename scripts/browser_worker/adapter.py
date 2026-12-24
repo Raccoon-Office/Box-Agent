@@ -4,91 +4,27 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from typing import Any
 
 from box_agent.events import (
     ContentEvent, DoneEvent, ErrorEvent, StopReason, ToolCallResult, ToolCallStart,
 )
-from box_agent.hooks import HookManager
-from box_agent.kernel.loop import AgentLoopKernel
-from box_agent.kernel.ports import KernelServices
-from box_agent.kernel.tool_messages import session_log_messages
+from box_agent.agent_service import AgentService
+from box_agent.api import RunRequest, UserInput
+from box_agent.input_preparation import prepare_user_input
 from box_agent.run_control import RunControl
-from box_agent.schema import Message, StreamEvent
-from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
-from box_agent.tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ReportExecutionResultTool
-from box_agent.tools.request_user_decision_tool import RequestUserDecisionTool
-
+from box_agent.schema import Message
+from box_agent.tools.base import Tool
+from box_agent.tools.skill_preload import web_search_total_limit_for_active_skills
+from box_agent.turn_runtime import sync_skill_cache_fingerprint_context
 
 if __package__:
     from .browser_permissions import BrowserPermissions
+    from .browser_session import WorkerSession, open_browser_session
 else:
     from browser_permissions import BrowserPermissions
-
-
-class HostTool(Tool):
-    """Keep kernel argument validation and delegate the operation to the local host."""
-
-    uses_invocation_context = True
-
-    def __init__(self, session: BrowserSession, spec: dict) -> None:
-        self.session = session
-        self.spec = spec
-        self.aliases = tuple(spec.get("aliases", ()))
-        self.ends_turn_on_success = spec.get("endsTurnOnSuccess", False)
-
-    def ends_turn_after_success(self, result: ToolResult) -> bool:
-        if self.name == "request_user_decision":
-            return RequestUserDecisionTool().ends_turn_after_success(result)
-        return super().ends_turn_after_success(result)
-
-    @property
-    def name(self) -> str:
-        return self.spec["name"]
-
-    @property
-    def description(self) -> str:
-        return self.spec["description"]
-
-    @property
-    def parameters(self) -> dict:
-        return self.spec["parameters"]
-
-    async def _invoke_validated(
-        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
-    ) -> ToolResult:
-        if not context or not context.parent_tool_call_id:
-            return ToolResult(success=False, error="缺少工具调用标识，未执行。")
-        call_id = context.parent_tool_call_id
-        if self.name == "sub_agent":
-            if __package__:
-                from .browser_child import run_child
-            else:
-                from browser_child import run_child
-            return await run_child(self.session, arguments, context)
-        try:
-            targets = await self.session.permissions.authorize(self.session, self.spec, arguments)
-            if self.session.control.cancelled:
-                return ToolResult(success=False, error="任务已停止。")
-            async for row in self.session.request(
-                "tool", id=call_id, name=self.name, arguments=arguments, targets=targets,
-            ):
-                if row.get("type") == "result":
-                    result = ToolResult.model_validate(row["result"])
-                    if result.success and self.ends_turn_after_success(result):
-                        # Browser conversations accept the answer on the next user turn.
-                        # Keep the actual question and options in the restored context.
-                        question = (result.raw_output or {}).get("question")
-                        if self.name == "request_user_input" and question:
-                            result.content = question
-                        self.session.question = result.content
-                        result.model_context = result.content
-                    return result
-        except (RuntimeError, ValueError) as exc:
-            return ToolResult(success=False, error=str(exc))
-        self.session.unconfirmed.add(call_id)
-        return ToolResult(success=False, error="工具连接中断，执行结果未知。请先核实状态，避免重复写入。")
+    from browser_session import WorkerSession, open_browser_session
 
 
 class SaveError(Exception):
@@ -117,14 +53,18 @@ class BrowserSession:
         self.control = RunControl()
         self.results: list[dict] = []
         self.unconfirmed: set[str] = set()
-        self.messages = [Message(role="system", content="")]
+        self.active: WorkerSession | None = None
+        self._resources = AsyncExitStack()
+        self._binding = None
+        self.prepared: dict = {}
+        self.history: list[dict] = []
         self.restore(info["messages"])
 
     def restore(self, messages: list[dict]) -> None:
         history = [Message.model_validate(row) for row in messages]
         if any(message.role not in ("user", "assistant", "tool") for message in history):
             raise ValueError("会话包含不支持的消息类型。")
-        self.messages[1:] = history
+        self.history = messages
 
     def emit(self, kind: str, **fields: Any) -> None:
         self.send(json.dumps({"type": kind, "turnId": self.turn_id, **fields}))
@@ -154,14 +94,22 @@ class BrowserSession:
         raise RuntimeError("无法确认本机工具的目标路径，未执行。")
 
     async def save(self, status: str, **fields: str) -> None:
-        # A provider request can have runtime-only overlays. Persist the kernel's
-        # conversation, including tool call IDs and the origin of user messages.
-        history = []
-        for message in session_log_messages(self.messages):
+        # The Worker snapshots the native log and assets with this UI projection.
+        # Preserve the previous rows verbatim even if the model surface compacts.
+        log = self.active.agent.session_log
+        log.flush()
+        history = self.history.copy()
+        for seq, message, _ in log.history_messages():
+            if seq < self.turn_start:
+                continue
             row = message.model_dump(mode="json", exclude_none=True, exclude={"thinking"})
             if message.role == "user":
                 row["source"] = message.source
             history.append(row)
+            if status == "start":
+                # The IndexedDB turn header owns exactly the submitted input.
+                # Runtime messages materialized with it follow on the next save.
+                break
         snapshot = {
             "turnId": self.turn_id, "status": status, "messages": history, "tools": self.results, **fields,
         }
@@ -169,42 +117,39 @@ class BrowserSession:
             reply = json.loads(await self.persist(json.dumps(snapshot, ensure_ascii=False)))
             if "error" in reply:
                 raise SaveError(reply["error"])
-            if "messages" in reply:
-                self.restore(reply["messages"])
+            if status in {"done", "error", "cancelled"}:
+                self.restore(reply.get("messages", history))
         except SaveError:
             raise
         except Exception as exc:
             raise SaveError("HISTORY_UNAVAILABLE") from exc
 
-    async def generate_stream(
-        self, messages: list[Message], tools: list | None = None, **kwargs: Any,
-    ) -> AsyncIterator[StreamEvent]:
-        wire = [message.model_dump(mode="json") for message in messages]
-        async for row in self.request("model", messages=wire, toolNames=[t.name for t in tools or ()]):
-            if row.get("type") == "thinking_summary":
-                self.emit("thinking", delta=row.get("delta", ""))
-            else:
-                yield StreamEvent.model_validate(row)
-
-    async def prepare(self) -> None:
-        self.tools = {}
-        self.question = ""
-        async for prepared in self.request("prepare"):
-            self.messages[0] = Message(role="system", content=self.permissions.system_prompt(prepared))
-            for spec in prepared["tools"]:
-                name = spec["name"]
-                # The execution review and completion gates live inside the parent kernel.
-                self.tools[name] = (
-                    ReportExecutionResultTool() if name == EXECUTION_RESULT_TOOL_NAME
-                    else HostTool(self, spec)
-                )
-            return
-        if not self.control.cancelled:
-            raise RuntimeError("本机工具准备失败，请检查服务。")
-
     def stop(self) -> None:
         self.control.request_cancel()
+        if self.active:
+            self.active.request_cancel()
         self.permissions.cancel()
+
+    async def aclose(self) -> None:
+        self.active = None
+        self._binding = None
+        await self._resources.aclose()
+
+    async def bind(self) -> WorkerSession:
+        # Preserve the live tool references, token calibration and plugins for
+        # this conversation. A changed catalog or mode requires fresh bindings.
+        binding = (self.prepared, self.settings, self.permissions.mode)
+        if (self.active is None or binding != self._binding
+                or self.active.grant_store is not self.permissions.grants):
+            await self.aclose()
+            self.active = await self._resources.enter_async_context(open_browser_session(self))
+            self._binding = binding
+        else:
+            self.permissions.engine = self.active.permission_engine
+            self.active.cancelled = self.control.cancelled
+            self.active.session_llm.set_request_context(turn_id=self.turn_id)
+            self.active.summary_llm.set_request_context(turn_id=self.turn_id)
+        return self.active
 
     async def prompt(self, turn_id: str, text: str, settings: str) -> None:
         self.turn_id = turn_id
@@ -222,70 +167,118 @@ class BrowserSession:
         self.control = RunControl()
         self.results = []
         self.unconfirmed.clear()
-        self.messages.append(Message(role="user", content=text))
-        partial = []
+        self.tools = {}
+        self.question = ""
+        self.prepared = {"tools": []}
+        failure = "本机工具准备失败，请检查服务。"
         try:
-            await self.save("start")
-            self.emit("saved", sessionId=self.session_id)
+            async for facts in self.request("prepare"):
+                self.prepared = facts
+                failure = ""
+                break
+        except RuntimeError as exc:
+            failure = str(exc)
+        try:
+            session = await self.bind()
+            self.turn_start = session.agent.session_log.event_count
+            value = UserInput.text(text, input_id=turn_id)
+            facts, images = prepare_user_input(
+                value, session.agent.workspace_dir, session.permission_engine,
+                attachment_grants=session.grant_store, allow_full_access=self.permissions.mode != "default",
+            )
+            facts["policy"]["turn_hints"] = True
+            await session.add_user_input(value, input_facts=facts, image_content=images)
+            if not failure:
+                self.tools = session.agent.tools
+            await self.drive_turn(text, failure)
+        except SaveError as exc:
+            self.save_error = str(exc)
+            self.emit("error", code=self.save_error, reload=True, message="浏览器未确认保存，请重新打开会话并核对结果。")
+        finally:
+            if self.save_error or failure:
+                await self.aclose()
+
+    async def drive_turn(self, text: str, failure: str) -> None:
+        await self.save("start")
+        self.emit("saved", sessionId=self.session_id)
+        partial = []
+        if self.control.cancelled:
+            event = DoneEvent(StopReason.CANCELLED, "")
+        elif failure:
+            event = DoneEvent(StopReason.ERROR, failure)
+        else:
             try:
-                event = await self.run(partial)
+                event = await self.run(text, partial)
             except SaveError:
                 raise
             except Exception:
                 event = DoneEvent(StopReason.ERROR, "本地 Python 运行时执行失败。")
-            if event.stop_reason == StopReason.ERROR:
-                await self.save("error", error=event.final_content, content="".join(partial))
-                self.emit("error", message=event.final_content)
-            else:
-                cancelled = event.stop_reason == StopReason.CANCELLED
-                content = "".join(partial) if cancelled else event.final_content
-                await self.save("cancelled" if cancelled else "done", content=content)
-                self.emit("done", content=content, cancelled=cancelled)
-        except SaveError as exc:
-            self.save_error = str(exc)
-            self.emit("error", code=self.save_error, reload=True, message="浏览器未确认保存，请重新打开会话并核对结果。")
+        if event.stop_reason == StopReason.ERROR:
+            await self.save("error", error=event.final_content, content="".join(partial))
+            self.emit("error", message=event.final_content)
+        else:
+            cancelled = event.stop_reason == StopReason.CANCELLED
+            content = "".join(partial) if cancelled else event.final_content
+            await self.save("cancelled" if cancelled else "done", content=content)
+            self.emit("done", content=content, cancelled=cancelled)
 
-    async def run(self, partial: list[str]) -> DoneEvent:
-        if not self.control.cancelled:
-            try:
-                await self.prepare()
-            except RuntimeError as exc:
-                return DoneEvent(StopReason.ERROR, str(exc))
-        if self.control.cancelled:
-            return DoneEvent(StopReason.CANCELLED, "")
-        services = KernelServices(
-            llm=self, summary_llm=None, permission_gateway=None, memory_lookup=None,
-            memory_extraction=None, memory_promotion=None, session_store=None,
-            hook_bus=HookManager(), tool_catalog=self.tools, tool_exposure=None,
-            tool_result_store=None,
+    async def run(self, text: str, partial: list[str]) -> DoneEvent:
+        session = self.active
+        if session.skill_selector:
+            session.agent.update_skill_catalog(session.skill_selector, text)
+        matched = session.skill_selector.matched_skill_names if session.skill_selector else ()
+        sync_skill_cache_fingerprint_context(
+            session.agent.cache_fingerprint_context, matched_skill_names=matched,
+            preloaded_skill_names=session.preloaded_skill_names,
         )
-        kernel = AgentLoopKernel(
-            _services=services, messages=self.messages, turn_id=self.turn_id,
-            session_id=self.session_id, run_control=self.control,
-            thinking_enabled=self.settings.get("thinkingEnabled") is True,
+        options = session.run_handle.build_run_options(
+            session_id=self.session_id, turn_id=self.turn_id, memory_turn_id=self.turn_id,
+            current_turn_text=text, logger=None, permission_negotiator=self.permissions,
+            user_stop_requested=lambda: self.control.cancelled,
+            web_search_total_limit=web_search_total_limit_for_active_skills(
+                matched,
+                tuple(sorted(session.explicitly_allowed_skill_names)),
+                tool_limits=session.config.tool_limits, execution_profile=session.execution_profile,
+            ),
         )
         failure = None
-        async with aclosing(kernel.run()) as events:
-            async for event in events:
+        handle = await AgentService().start(
+            RunRequest(run_id=self.turn_id, session_id=self.session_id),
+            session=session, options=options, control=self.control,
+        )
+        terminal = None
+        async with aclosing(handle.events()) as events:
+            async for envelope in events:
+                event = envelope.payload
                 if isinstance(event, ContentEvent):
                     partial.append(event.content)
                     self.emit("text", delta=event.content)
                 elif isinstance(event, ToolCallStart):
                     self.results.append({"id": event.tool_call_id, "name": event.tool_name, "status": "unknown"})
                     await self.save("progress", content="".join(partial))
+                    session.checkpoint.set()
                     self.emit("tool", id=event.tool_call_id, name=event.tool_name, status="start")
                 elif isinstance(event, ToolCallResult):
+                    payload = event.raw_output or {}
+                    if event.success and payload.get("type") == "user_input_request":
+                        self.question = payload["question"]
+                    elif event.success and payload.get("type") == "user_decision_request":
+                        self.question = event.content
                     result = next(item for item in reversed(self.results) if item["id"] == event.tool_call_id)
                     uncertain = self.control.cancelled or event.tool_call_id in self.unconfirmed
                     if event.success or not uncertain:
                         result.update(status="ok" if event.success else "error", output=event.error or event.content)
                     await self.save("progress", content="".join(partial))
+                    session.checkpoint.set()
                     self.emit("tool", id=event.tool_call_id, name=event.tool_name,
                               status="ok" if event.success else "error", output=event.error or event.content)
                 elif isinstance(event, ErrorEvent) and event.is_fatal:
                     failure = event.message
                 elif isinstance(event, DoneEvent):
                     if event.stop_reason == StopReason.WAITING_FOR_USER and self.question:
-                        return DoneEvent(event.stop_reason, self.question)
-                    return DoneEvent(event.stop_reason, failure or event.final_content)
+                        terminal = DoneEvent(event.stop_reason, self.question)
+                    else:
+                        terminal = DoneEvent(event.stop_reason, failure or event.final_content)
+        if terminal:
+            return terminal
         raise RuntimeError("未收到内核结束事件。")

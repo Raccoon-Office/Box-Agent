@@ -12,6 +12,7 @@ pytestmark = pytest.mark.asyncio
 @pytest.fixture
 def gateway(tmp_path, monkeypatch):
     auth = tmp_path / "auth.json"
+    auth.with_name("config.yaml").write_text(f"api_base: {TEST_GATEWAY}")
     auth.write_text('{"token":"fixture","office_identity":"team"}')
     seen = []
 
@@ -91,8 +92,10 @@ async def test_reject_unavailable_choices(gateway, choice):
 async def test_login_or_org_change_invalidates_cached_catalog(gateway):
     auth, seen = gateway
     await catalog(auth, "plain")
+    auth.with_name("config.yaml").write_text(f"api_base: {TEST_GATEWAY}")
     auth.write_text('{"token":"other","office_identity":"team"}')
     await catalog(auth, "plain")
+    auth.with_name("config.yaml").write_text(f"api_base: {TEST_GATEWAY}")
     auth.write_text('{"token":"other","office_identity":"personal"}')
     await catalog(auth, "plain")
     assert len(seen) == 3

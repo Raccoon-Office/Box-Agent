@@ -6,10 +6,14 @@ import json
 import logging
 import math
 import re
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 from uuid import uuid4
 
 from ..config import derive_context_token_limit
+
+if TYPE_CHECKING:
+    from ..client_info import ClientInfo
+    from .llm_wrapper import SessionBoundLLM
 
 logger = logging.getLogger(__name__)
 
@@ -586,3 +590,34 @@ def resolve_model_client(
     except Exception:
         record("binding_failed", diagnostic, binding_reason="model_clone_failed")
         raise
+
+
+def bind_context_summary_llm(
+    session_llm: SessionBoundLLM, *, session_id: str, title: str,
+    client_info: ClientInfo | None = None, required_input_tokens: int | None = None,
+) -> tuple[SessionBoundLLM, dict[str, Any]]:
+    """Route context compaction with the session's selection and output budget."""
+    from .llm_wrapper import SessionBoundLLM
+    from .task_budgets import SMALL_TASK_MAX_OUTPUT_TOKENS
+
+    summary_client, diagnostic = resolve_model_client(
+        session_llm,
+        task="总结压缩会话上下文，保留关键事实与执行状态",
+        strategy="utility",
+        max_output_tokens_cap=SMALL_TASK_MAX_OUTPUT_TOKENS,
+        task_tags=("summary",),
+        required_ability_level=1,
+        estimated_input_tokens=required_input_tokens,
+    )
+    bound = (
+        summary_client
+        if isinstance(summary_client, SessionBoundLLM)
+        else SessionBoundLLM(summary_client)
+    )
+    bound.set_request_context(
+        session_id=session_id,
+        title=title,
+        call_kind="context_summary",
+        client_info=client_info,
+    )
+    return bound, diagnostic

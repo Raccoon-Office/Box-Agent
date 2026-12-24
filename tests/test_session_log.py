@@ -1485,3 +1485,22 @@ def test_repeated_request_headers_reuse_memory_and_remain_independent_audit_reco
         assert reopened.path.read_bytes() == original
     finally:
         reopened.close()
+
+
+async def test_emscripten_session_io_replays_without_thread_or_stale_writer(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_log_module, "sys", SimpleNamespace(platform="emscripten"))
+    log = SessionLog.create(tmp_path, session_id="browser", cwd=tmp_path)
+    try:
+        with pytest.raises(SessionLogInUseError):
+            SessionLog.open(tmp_path, session_id="browser", cwd=tmp_path)
+        ref = await run_session_write(
+            log, session_log_module.run_on_session_loop, log.store_skill_reference, "snapshot",
+        )
+        assert "contentRef" in ref
+    finally:
+        log.close()
+    reopened = SessionLog.open(tmp_path, session_id="browser", cwd=tmp_path)
+    try:
+        assert reopened.read_skill_reference(ref) == "snapshot"
+    finally:
+        reopened.close()

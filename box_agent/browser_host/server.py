@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import aclosing
@@ -16,7 +17,7 @@ from starlette.types import Receive, Scope, Send
 from ..schema import Message
 from .backend import BrowserBackend
 from .execution import PreparedTurn, run_tool
-from .model import authenticated, catalog, generate
+from .model import authenticated, catalog, generate, wire_tools
 from .picker import pick_folder
 from .workspace import list_files, path_info, paths, preview
 
@@ -62,8 +63,10 @@ class BrowserHost:
         self.auth = auth_file.resolve() if auth_file else None
         self.bash = bash
         self.executor = BrowserBackend(self.auth, self.model, bash, self.web)
-        self.running: dict[asyncio.Task, str] = {}
-        self.stopped: deque[str] = deque(maxlen=256)
+        self.running: dict[asyncio.Task, PreparedTurn] = {}
+        self.changing: dict[str, str] = {}
+        self.validating: dict[asyncio.Task, str] = {}
+        self.stopped: deque[tuple[str, str]] = deque(maxlen=256)
         self.choosing = False
         self.select(workspace)
 
@@ -136,31 +139,15 @@ class BrowserHost:
             if self.choosing or data.get("workspace") != str(self.root):
                 raise HTTPException(409, "工作区已切换，请重新加载。")
             return JSONResponse({"paths": await asyncio.to_thread(path_info, self.root, data.get("paths"))})
-        if path in ("/api/model", "/api/tool", "/api/prepare") and (
+        if path in ("/api/model", "/api/model/stream", "/api/tool", "/api/prepare") and (
             not data.get("sessionId") or "permissionMode" in data
         ):
             raise HTTPException(409, "客户端已更新，请刷新页面。")
-        if path in ("/api/choose", "/api/release", "/api/prepare", "/api/finish"):
-            if self.running or self.choosing:
+        if path == "/api/choose":
+            if self.running or self.choosing or self.changing or self.validating:
                 raise HTTPException(409, "请等待当前操作结束。")
             self.choosing = True
             try:
-                if path != "/api/choose":
-                    sid = required(data, "sessionId")
-                    if data.get("workspace") != str(self.root):
-                        raise HTTPException(409, "工作区已切换，请重新加载。")
-                    if path == "/api/release":
-                        await self.executor.release(self.root, sid)
-                        return JSONResponse({})
-                    turn = required(data, "turnId")
-                    if path == "/api/finish":
-                        current = self.executor.current
-                        if current and (current.session_id, current.turn_id) == (sid, turn):
-                            await self.executor.finish()
-                        return JSONResponse({})
-                    if turn in self.stopped:
-                        raise HTTPException(409, "任务已停止。")
-                    return JSONResponse(await self.executor.prepare(self.root, data))
                 try:
                     chosen = await pick_folder(self.root)
                 except OSError:
@@ -172,62 +159,122 @@ class BrowserHost:
             finally:
                 self.choosing = False
 
-        if path not in ("/api/model", "/api/tool", "/api/cancel"):
-            raise HTTPException(404, "未知操作。")
-        turn = required(data, "turnId")
         if path == "/api/cancel":
-            self.stopped.append(turn)
-            for task, owner in self.running.items():
-                if owner == turn:
-                    task.cancel()
-            return JSONResponse({})
+            return self.cancel(data)
+        if path not in ("/api/model", "/api/model/stream", "/api/tool", "/api/kernel/release",
+                        "/api/prepare", "/api/release", "/api/finish"):
+            raise HTTPException(404, "未知操作。")
         if self.choosing or data.get("workspace") != str(self.root):
             raise HTTPException(409, "工作区已切换，请重新加载。")
-        if turn in self.stopped or any(owner != turn for owner in self.running.values()):
-            raise HTTPException(409, "任务已停止或其他任务正在运行。")
+        sid = required(data, "sessionId")
+        if sid in self.changing:
+            raise HTTPException(409, "请等待当前会话准备或释放完成。")
+        turn = required(data, "turnId") if path != "/api/release" else ""
+        if path in ("/api/prepare", "/api/release", "/api/finish"):
+            if sid in self.validating.values() or any(t.session_id == sid for t in self.running.values()):
+                raise HTTPException(409, "请等待当前会话操作结束。")
+            self.changing[sid] = turn
+            try:
+                if path == "/api/release":
+                    await self.executor.release(self.root, sid)
+                elif path == "/api/finish":
+                    await self.executor.finish(sid, turn)
+                else:
+                    if (sid, turn) in self.stopped:
+                        raise HTTPException(409, "任务已停止。")
+                    return JSONResponse(await self.executor.prepare(self.root, data))
+                return JSONResponse({})
+            finally:
+                del self.changing[sid]
+
+        if (sid, turn) in self.stopped:
+            raise HTTPException(409, "任务已停止。")
         prepared = self.executor.resolve(data)
+        # Path resolution and login checks yield before StreamingResponse
+        # starts. Keep the session fenced during those checks as well.
+        task = asyncio.current_task()
+        self.validating[task] = sid
+        try:
+            return await self.operation(path, data, prepared)
+        finally:
+            del self.validating[task]
+
+    def cancel(self, data: dict) -> JSONResponse:
+        turn = required(data, "turnId")
+        # Older pages send only turnId. Never guess if two sessions used it.
+        owners = {sid for sid, current in self.executor.prepared.items() if current.turn_id == turn}
+        owners.update(sid for sid, pending in self.changing.items() if pending == turn)
+        if "sessionId" in data:
+            owners.intersection_update({required(data, "sessionId")})
+        if len(owners) > 1:
+            raise HTTPException(409, "请指定需要停止的会话。")
+        if owners:
+            sid = owners.pop()
+            self.stopped.append((sid, turn))
+            for task, owner in self.running.items():
+                if (owner.session_id, owner.turn_id) == (sid, turn):
+                    task.cancel()
+        return JSONResponse({})
+
+    async def operation(self, path: str, data: dict, prepared: PreparedTurn) -> Response:
+        turn = prepared.turn_id
         tools = prepared.tools
-        if path == "/api/model":
+        if "childKernel" in data and not re.fullmatch(r"subagent-[0-9a-f]{32}", required(data, "childKernel")):
+            raise HTTPException(400, "子内核标识无效。")
+        if path == "/api/kernel/release":
+            source = prepared.release_kernel(required(data, "childKernel"))
+        elif path in ("/api/model", "/api/model/stream"):
             if not await asyncio.to_thread(authenticated, self.auth):
                 raise HTTPException(401, "尚未登录测试环境。")
             if not isinstance(data.get("messages"), list) or not data["messages"]:
                 raise HTTPException(400, "消息列表无效。")
             messages = [Message.model_validate(m) for m in data["messages"]]
-            names = data.get("toolNames", list(tools))
-            if (not isinstance(names, list) or not all(isinstance(n, str) and n in tools for n in names)
-                    or len(set(names)) != len(names)):
-                raise HTTPException(400, "请求的工具不可用。")
+            if "toolNames" in data:
+                raise HTTPException(400, "请刷新页面并提交本轮工具声明。")
+            schemas = wire_tools(data.get("tools", []))
+            limit = data.get("maxOutputTokens")
+            thinking = data.get("thinking")
+            kind = data.get("callKind", "")
+            if (not isinstance(kind, str) or len(kind) > 128
+                    or limit is not None and (type(limit) is not int or limit <= 0)
+                    or thinking is not None and type(thinking) is not bool):
+                raise HTTPException(400, "模型请求参数无效。")
             source = generate(
-                messages, [tools[n] for n in names], prepared.selection["model"], turn,
-                self.auth, selection=prepared.selection,
+                messages, schemas, prepared.selection["model"], turn, self.auth,
+                selection=prepared.selection, session_id=prepared.session_id,
+                call_kind=kind, thinking=thinking, max_output_tokens=limit,
             )
         else:
             name = required(data, "name")
             required(data, "id")
             if name not in tools or not isinstance(data.get("arguments"), dict):
                 raise HTTPException(400, "工具或参数无效。")
-            if name == "sub_agent":
-                raise HTTPException(400, "子任务只能由浏览器调度。")
             targets = await asyncio.to_thread(paths, self.root, data.get("targets", []), canonical=True)
-            source = run_tool(tools[name], data, targets, lambda: turn in self.stopped)
-        return OperationResponse(self.stream(turn, source, self.root, prepared), media_type="application/x-ndjson")
+            if "writeTargets" in data:
+                await asyncio.to_thread(paths, self.root, data["writeTargets"], canonical=True)
+            tool = tools[name]
+            if "childKernel" in data:
+                if name != "execute_code":
+                    raise HTTPException(400, "该操作不支持子内核。")
+                tool = prepared.child_kernel(data["childKernel"])
+            source = run_tool(tool, data, targets, lambda: (prepared.session_id, turn) in self.stopped)
+        return OperationResponse(self.stream(source, prepared), media_type="application/x-ndjson")
 
-    async def stream(
-        self, turn: str, source: AsyncIterator, root: Path, prepared: PreparedTurn,
-    ) -> AsyncIterator[str]:
+    async def stream(self, source: AsyncIterator, prepared: PreparedTurn) -> AsyncIterator[str]:
         task = asyncio.current_task()
-        if self.executor.current is not prepared or self.root != root or self.choosing or turn in self.stopped or any(
-            owner != turn for owner in self.running.values()
-        ):
+        sid = prepared.session_id
+        key = (sid, prepared.turn_id)
+        if (self.executor.prepared.get(sid) is not prepared or self.choosing
+                or sid in self.changing or key in self.stopped):
             yield json.dumps({"error": "当前任务或工作区已变更。"}) + "\n"
             return
-        self.running[task] = turn
+        self.running[task] = prepared
         try:
             async with aclosing(source):
                 async for item in source:
                     yield (json.dumps(item) if isinstance(item, dict) else item.model_dump_json()) + "\n"
         except asyncio.CancelledError:
-            if turn not in self.stopped:
+            if key not in self.stopped:
                 raise
         except Exception:
             # SDK exception strings may contain request URLs, headers or content.

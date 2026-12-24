@@ -1,8 +1,11 @@
 // Classic Worker. Python owns model scheduling, history and tool dispatch.
+const profile = '/browser-session';
 let runtime;
+let fs;
 let session;
 let permissions;
 let release = Promise.resolve();
+let resourceOwner = crypto.randomUUID();
 let historyKey;
 let initializing = false;
 let turn;
@@ -47,12 +50,39 @@ async function* stream(endpoint, body) {
 async function loadRuntime() {
   importScripts('./history.js', './pyodide.js');
   const base = new URL('./', location.href).href;
-  const py = await loadPyodide({indexURL: base, packageBaseUrl: base});
+  const py = await loadPyodide({indexURL: base, packageBaseUrl: base, env: {BOX_AGENT_HOME: profile}});
+  fs = py.FS;
+  fs.mkdir(profile);
   await py.loadPackage(__PACKAGES__);
   py.unpackArchive(await (await fetch('./kernel.zip')).arrayBuffer(), 'zip');
   py.runPython((await (await fetch('./adapter.py')).text()));
   permissions = py.globals.get('BrowserPermissions')();
   return py.globals.get('BrowserSession');
+}
+
+// Mount a fresh private MEMFS on each open. Capture bytes synchronously with
+// each Python checkpoint, before any later tool can change the session log.
+function restoreFiles(entries) {
+  fs.mount(fs.filesystems.MEMFS, {}, profile);
+  historyKey.mounted = true;
+  for (const [relative, bytes] of entries) {
+    const parts = relative.split('/');
+    if (parts.some(part => !part || part === '.' || part === '..' || part.includes('\0'))
+        || !(bytes instanceof Uint8Array)) throw new Error('HISTORY_UNAVAILABLE');
+    fs.mkdirTree([profile, ...parts.slice(0, -1)].join('/'));
+    fs.writeFile(profile + '/' + relative, bytes);
+  }
+}
+
+function snapshotFiles(directory = profile, entries = []) {
+  for (const name of fs.readdir(directory)) {
+    if (name === '.' || name === '..' || name === '.writer.lock') continue;
+    const path = directory + '/' + name;
+    const {mode} = fs.lstat(path);
+    if (fs.isDir(mode)) snapshotFiles(path, entries);
+    else if (fs.isFile(mode)) entries.push([path.slice(profile.length + 1), fs.readFile(path)]);
+  }
+  return entries;
 }
 
 const historyErrors = {
@@ -67,8 +97,15 @@ function checkpoint(snapshot) {
   const current = turn;
   current.snapshot = snapshot;
   const permissions = [...current.permissions.values()];
+  let files;
+  try {
+    files = snapshotFiles();
+  } catch {
+    current.pending = current.pending.then(() => { throw new Error('HISTORY_UNAVAILABLE'); });
+    return current.pending;
+  }
   current.pending = current.pending.then(async () => {
-    const reply = await BoxHistory.save({...historyKey, ...snapshot, permissions});
+    const reply = await BoxHistory.save({...historyKey, ...snapshot, permissions, files});
     historyKey.revision = reply.revision;
     return reply;
   });
@@ -117,7 +154,9 @@ function emit(line) {
 }
 
 async function initialize(config) {
+  await session?.aclose();
   session?.destroy();
+  if (historyKey?.mounted) fs.unmount(profile);
   session = undefined;
   runtime ??= loadRuntime();
   const Session = await runtime;
@@ -132,11 +171,30 @@ function stop() {
   turn.controller.abort();
 }
 
+function changeMode(mode) {
+  if (permissions.mode !== mode) {
+    permissions.change_mode(mode);
+    resourceOwner = crypto.randomUUID();
+  }
+}
+
+async function claimResources(key, owner) {
+  if (await BoxHistory.claimResources(key, owner)) return;
+  const {workspace, sessionId} = key;
+  const response = await fetch('/api/release', {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Box-Web': '1'},
+    body: JSON.stringify({workspace, sessionId}), redirect: 'error', signal: AbortSignal.timeout(5000),
+  }).catch(() => null);
+  if (!response?.ok) throw new Error('RELEASE_FAILED');
+  await BoxHistory.claimResources(key, owner, true);
+}
+
 async function prompt({turnId, text, settings}) {
   turn = {
     id: turnId, controller: new AbortController(), permissions: new Map(), pending: Promise.resolve(),
   };
   try {
+    await release;
     await navigator.locks.request('box-history:' + historyKey.sessionId, {ifAvailable: true}, async lock => {
       if (!lock) {
         turn.terminal = {type: 'error', turnId, code: 'HISTORY_BUSY', message: historyErrors.HISTORY_BUSY, reload: true};
@@ -145,7 +203,12 @@ async function prompt({turnId, text, settings}) {
       } else {
         turn.started = true;
         try {
-          await release;
+          changeMode(settings?.permissionMode ?? 'default');
+          await claimResources(historyKey, resourceOwner);
+          const entries = await BoxHistory.restore(historyKey);
+          if (!historyKey.mounted) {
+            restoreFiles(entries);
+          }
           if (turn.controller.signal.aborted) {
             turn.terminal = {type: 'done', turnId, cancelled: true, content: ''};
             return;
@@ -164,8 +227,15 @@ async function prompt({turnId, text, settings}) {
         }
       }
     });
-  } catch {
-    turn.terminal = {type: 'error', turnId, message: '本地运行时执行失败，请重新打开会话。', reload: true};
+  } catch (error) {
+    const code = error.message;
+    if (code === 'RELEASE_FAILED') {
+      turn.terminal = {type: 'error', turnId, message: '上次会话资源尚未确认释放，请稍后重试。'};
+    } else if (Object.hasOwn(historyErrors, code)) {
+      turn.terminal = {type: 'error', turnId, code, message: historyErrors[code], reload: true};
+    } else {
+      turn.terminal = {type: 'error', turnId, message: '本地运行时执行失败，请重新打开会话。', reload: true};
+    }
   } finally {
     turn.controller.abort();
     postMessage(turn.terminal);
@@ -181,12 +251,15 @@ self.onmessage = async ({data}) => {
     }
   } else if (type === 'permissionMode') {
     if (turn || !permissions || !historyKey) return;
-    permissions.change_mode(data.permissionMode);
-    const {workspace, sessionId} = historyKey;
-    release = release.then(() => fetch('/api/release', {
-      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Box-Web': '1'},
-      body: JSON.stringify({workspace, sessionId}), redirect: 'error', signal: AbortSignal.timeout(5000),
-    })).catch(() => {});
+    changeMode(data.permissionMode);
+    const key = historyKey;
+    const owner = resourceOwner;
+    // A busy or stale page must leave the active turn alone. The next
+    // prompt always retries unconfirmed cleanup before it can prepare.
+    release = release.then(() => navigator.locks.request(
+      'box-history:' + key.sessionId, {ifAvailable: true},
+      lock => lock && claimResources(key, owner),
+    )).catch(() => {});
   } else if (type === 'stop') {
     if (turn && turn.id === turnId) stop();
   } else if (type === 'init') {
@@ -203,7 +276,7 @@ self.onmessage = async ({data}) => {
       initializing = false;
     }
   } else if (type === 'prompt') {
-    if (!session || turn) {
+    if (!session || turn || initializing) {
       postMessage({type: 'error', turnId, message: '运行时尚未就绪或仍有任务执行中。'});
       return;
     }

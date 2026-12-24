@@ -171,25 +171,25 @@ async def test_login_only_uses_test_profile_and_stream_never_exposes_auth(client
     data = await prepare(client, host)
     data["messages"] = [{"role": "user", "content": "hello"}]
     host.auth.unlink()
-    assert (await client.post("/api/model", json=data)).status_code == 401
+    assert (await client.post("/api/model/stream", json=data)).status_code == 401
     host.auth.write_text('{"token":"fixture-token"}')
     config = host.auth.with_name("config.yaml")
     config.write_text("api_base: https://invalid.example")
-    assert (await client.post("/api/model", json=data)).status_code == 400
+    assert (await client.post("/api/model/stream", json=data)).status_code == 400
     config.write_text(f"api_base: {TEST_GATEWAY}")
     info = await client.post("/api/info", json={})
     assert info.json()["authenticated"] and "fixture-token" not in info.text
 
-    async def generate(messages, tools, model, turn, auth, *, selection):
+    async def generate(messages, tools, model, turn, auth, *, selection, **kwargs):
         assert messages[0].content == "hello"
         assert model == "test-model"
         assert auth == host.auth
-        assert tools == list(host.executor.current.tools.values())
+        assert tools == []
         yield StreamEvent(type="text", delta="ok")
         raise ValueError("fixture-token")
 
     monkeypatch.setattr(server, "generate", generate)
-    res = await client.post("/api/model", json={**data, "api_base": "other"})
+    res = await client.post("/api/model/stream", json={**data, "api_base": "other"})
     first, last = map(json.loads, res.text.splitlines())
     assert first["delta"] == "ok" and "error" in last
     assert "fixture-token" not in res.text
@@ -238,15 +238,17 @@ async def test_native_sdk_only_posts_to_test_gateway(host, client, monkeypatch, 
         )
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", capture)
-    response = await client.post("/api/model", json={
+    response = await client.post("/api/model/stream", json={
         **data, "api_base": "https://invalid.example",
+        "tools": [{"name": "worker_only", "description": "dynamic",
+                   "parameters": {"type": "object", "properties": {}}}],
         "messages": [{"role": "user", "content": "hello"}],
     })
     assert [str(req.url) for req in seen] == [TEST_GATEWAY + "/chat/completions"]
     assert seen[0].headers["authorization"] == "Bearer fixture-token"
     body = json.loads(seen[0].content)
     assert body["model"] == "test-model"
-    assert {t["function"]["name"] for t in body["tools"]} == host.executor.current.tools.keys()
+    assert {t["function"]["name"] for t in body["tools"]} == {"worker_only"}
     assert "fixture-token" not in response.text
     events = list(map(json.loads, response.text.splitlines()))
     if redirect:
@@ -271,7 +273,7 @@ async def test_stop_closes_model_stream_and_releases_workspace(host, client, mon
             closed.set()
 
     monkeypatch.setattr(server, "generate", generate)
-    task = asyncio.create_task(client.post("/api/model", json={
+    task = asyncio.create_task(client.post("/api/model/stream", json={
         **data,
         "messages": [{"role": "user", "content": "hello"}],
     }))

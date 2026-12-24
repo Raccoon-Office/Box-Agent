@@ -160,7 +160,8 @@ test('an aborted write leaves the previous revision usable and never publishes a
       return result;
     };
   });
-  await assert.rejects(tab.invoke('save', start), /HISTORY_UNAVAILABLE/);
+  await assert.rejects(tab.invoke('save', {...start, files: [['asset', []]]}), /HISTORY_UNAVAILABLE/);
+  assert.deepEqual(await tab.invoke('restore', start), []);
   const empty = await tab.invoke('open', {sessionId});
   assert.deepEqual(empty.messages, []);
   assert.equal(empty.revision, 0);
@@ -182,4 +183,63 @@ test('an aborted write leaves the previous revision usable and never publishes a
   assert.deepEqual(result.turns.map(turn => turn.status), ['stopped', 'failed']);
   assert.equal(result.turns[1].error, 'offline');
   assert.deepEqual(result.messages, followup.messages);
+});
+
+test('native log and binary sidecars commit together and migrate an existing v1 session', async t => {
+  const app = await launch(t);
+  const tab = await app.page();
+  await tab.evaluate(workspace => new Promise((resolve, reject) => {
+    const request = indexedDB.open('raccoon-chrome-history', 1);
+    request.onupgradeneeded = () => {
+      const sessions = request.result.createObjectStore('sessions', {keyPath: ['workspace', 'id']});
+      sessions.createIndex('workspace', 'workspace');
+      sessions.put({workspace, id: 'legacy', title: 'old', revision: 1, count: 1, updatedAt: 1, selectedAt: 1});
+      const turns = request.result.createObjectStore('turns', {keyPath: ['workspace', 'sessionId', 'position']});
+      turns.put({workspace, sessionId: 'legacy', position: 0, turn: {id: 'old', status: 'complete'},
+        messages: [{role: 'user', content: 'old'}]});
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => { request.result.close(); resolve(); };
+  }), 'c:/demo/work');
+  const key = {sessionId: 'legacy', revision: 1};
+  const old = await tab.invoke('open', key);
+  assert.equal(old.messages[0].content, 'old');
+  assert.deepEqual(await tab.invoke('restore', key), []);
+  const start = {...key, turnId: 'new', status: 'start', messages: [...old.messages, user('new')]};
+  await tab.evaluate(data => BoxHistory.save({...data, files: [
+    ['sessions/log/session.jsonl', new TextEncoder().encode('session')],
+    ['sessions/log/results/blob', new Uint8Array([0, 255, 42])],
+  ]}), {...start, workspace});
+  await assert.rejects(tab.invoke('restore', key), /HISTORY_CONFLICT/);
+  await assert.rejects(tab.invoke('save', {...start, status: 'done', revision: 2}), /HISTORY_CONFLICT/);
+  const next = await app.restart();
+  const reopened = await next.invoke('open', key);
+  assert.equal(reopened.turns.at(-1).status, 'interrupted');
+  assert(!Object.hasOwn(reopened, 'files'));
+  const entries = await next.evaluate(async data => (await BoxHistory.restore(data))
+    .map(([name, bytes]) => [name, Array.from(bytes)]), {...key, workspace, revision: reopened.revision});
+  assert.deepEqual(entries, [
+    ['sessions/log/session.jsonl', [...Buffer.from('session')]],
+    ['sessions/log/results/blob', [0, 255, 42]],
+  ]);
+});
+
+test('a different Worker needs confirmed cleanup and a fresh revision to claim a process', async t => {
+  const app = await launch(t);
+  const a = await app.page();
+  const b = await app.page();
+  const {id: sessionId} = await a.invoke('create');
+  function claim(tab, owner, revision, released = false) {
+    return tab.evaluate(args => BoxHistory.claimResources(...args),
+      [{workspace, sessionId, revision}, owner, released]);
+  }
+  assert(await claim(a, 'first', 0));
+  await a.invoke('save', {sessionId, turnId: 'a', revision: 0, status: 'start', messages: [user('a')]});
+  await assert.rejects(claim(b, 'second', 0, true), /HISTORY_CONFLICT/);
+  assert.equal(await claim(b, 'second', 1), false);
+  assert(await claim(a, 'first', 1));
+  assert(await claim(b, 'second', 1, true));
+  assert.equal(await claim(a, 'first', 1), false);
+  const projection = await b.invoke('open', {sessionId});
+  assert(!Object.hasOwn(projection, 'resourceOwner'));
 });

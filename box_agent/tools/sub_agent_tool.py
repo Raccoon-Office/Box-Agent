@@ -127,7 +127,8 @@ class _WriteScopedTool(Tool):
 
     def __init__(self, tool: Tool, workspace_dir: str | None, scopes: tuple[str, ...]):
         self._tool = tool
-        self.uses_invocation_context = tool.name == "apply_patch"
+        self._scopes = scopes
+        self.uses_invocation_context = tool.name == "apply_patch" or getattr(tool, "uses_invocation_context", False)
         self._workspace, self._roots = self.resolve_scope(tool, workspace_dir, scopes)
 
     @staticmethod
@@ -161,17 +162,18 @@ class _WriteScopedTool(Tool):
         self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
     ) -> ToolResult:
         kwargs = arguments
+        write_context = FileWriteInvocationContext(
+            parent_tool_call_id=context.parent_tool_call_id if context else "",
+            write_scope=self._scopes,
+            validate_write_target=self._write_scope_error,
+            interruption_receipt=context.interruption_receipt if context else None,
+        )
         if self.name == "apply_patch":
-            return await self._tool.invoke(
-                kwargs, context=FileWriteInvocationContext(
-                    validate_write_target=self._write_scope_error,
-                    interruption_receipt=context.interruption_receipt if context else None,
-                ),
-            )
+            return await self._tool.invoke(kwargs, context=write_context)
         if self.name == "publish_artifact":
-            context = (FileWriteInvocationContext(validate_write_target=self._write_scope_error)
-                       if kwargs.get("action") in {"begin", "commit", "abort"} else None)
-            return await self._tool.invoke(kwargs, context=context)
+            return await self._tool.invoke(
+                kwargs, context=write_context if kwargs.get("action") in {"begin", "commit", "abort"} else context,
+            )
         path_key = "output_path" if self.name == "extract_email_attachment" else "path"
         path = kwargs.get(path_key)
         if not isinstance(path, str) or not path.strip():
@@ -185,9 +187,7 @@ class _WriteScopedTool(Tool):
         target = target.resolve()
         if error := self._write_scope_error(target):
             return error
-        return await self._tool.invoke(
-            kwargs, context=FileWriteInvocationContext(validate_write_target=self._write_scope_error),
-        )
+        return await self._tool.invoke(kwargs, context=write_context)
 
     def _write_scope_error(self, target: Path) -> ToolResult | None:
         if not any(target == root or root in target.parents for root in self._roots):

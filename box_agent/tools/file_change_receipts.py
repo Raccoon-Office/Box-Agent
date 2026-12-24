@@ -27,6 +27,7 @@ _CHECKPOINT_IGNORED_ROOT_SEGMENTS = frozenset({'.box-agent-staging'})
 
 @dataclass(frozen=True, slots=True)
 class FileWriteInvocationContext(ToolInvocationContext):
+    write_scope: tuple[str, ...] | None = None
     validate_write_target: Callable[[Path], ToolResult | None] | None = None
 
 

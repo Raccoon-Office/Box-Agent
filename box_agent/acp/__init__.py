@@ -202,7 +202,7 @@ from box_agent.turn_runtime import sync_skill_cache_fingerprint_context
 from box_agent.client_info import ClientInfo, is_cloud_runtime, scoped_client_info
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.llm.base import closing_llm_stream
-from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_client
+from box_agent.llm.model_routing import bind_context_summary_llm, normalize_auto_routing, resolve_model_client
 from box_agent.llm.task_budgets import (
     SMALL_TASK_MAX_OUTPUT_TOKENS, TITLE_MAX_OUTPUT_TOKENS, lightweight_output_budget,
 )
@@ -1312,7 +1312,6 @@ _prompt_owner: ContextVar[tuple[str, SessionState, str] | None] = ContextVar(
 )
 
 
-_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS = SMALL_TASK_MAX_OUTPUT_TOKENS
 _TITLE_MAX_OUTPUT_TOKENS = TITLE_MAX_OUTPUT_TOKENS
 _CONNECTOR_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _CONNECTOR_STATUS_VALUES = frozenset({"connected", "disconnected"})
@@ -1859,25 +1858,9 @@ class BoxACPAgent:
     ) -> SessionBoundLLM:
         """Return a session-routed, output-bounded client for compaction."""
 
-        summary_client, diagnostic = resolve_model_client(
-            session_llm,
-            task="总结压缩会话上下文，保留关键事实与执行状态",
-            strategy="utility",
-            max_output_tokens_cap=_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS,
-            task_tags=("summary",),
-            required_ability_level=1,
-            estimated_input_tokens=required_input_tokens,
-        )
-        bound = (
-            summary_client
-            if isinstance(summary_client, SessionBoundLLM)
-            else SessionBoundLLM(summary_client)
-        )
-        bound.set_request_context(
-            session_id=session_id,
-            title=title,
-            call_kind="context_summary",
-            client_info=client_info,
+        bound, diagnostic = bind_context_summary_llm(
+            session_llm, session_id=session_id, title=title, client_info=client_info,
+            required_input_tokens=required_input_tokens,
         )
         log.info(
             "context_summary/model_routing",

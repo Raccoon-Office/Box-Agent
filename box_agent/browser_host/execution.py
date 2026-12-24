@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -12,9 +13,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..config import Config
-from ..runtime import invoke_tool_with_permissions
-from ..tools.base import Tool, ToolInvocationContext, ToolResult
+from ..tools.base import Tool, ToolInvocationContext, ToolResult, bind_tool_cancellation
 from ..tools.bash_tool import BASH_LIFETIME_TURN, BackgroundShellManager, BashTool
+from ..tools.file_change_receipts import FileWriteInvocationContext
 from ..tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment
 from ..tools.permissions import (
     FILESYSTEM_READ, FILESYSTEM_WRITE, CapabilityPolicy, PermissionDecision, PermissionEngine,
@@ -58,17 +59,30 @@ class OperationPaths(PermissionEngine):
 async def run_tool(
     tool: Tool, data: dict, targets: list[Path], cancelled: Callable[[], bool],
 ) -> AsyncIterator[dict]:
+    context = ToolInvocationContext(parent_tool_call_id=data["id"])
+    if "writeTargets" in data:
+        destinations = tuple(Path(value) for value in data["writeTargets"])
+
+        def validate(target: Path) -> ToolResult | None:
+            if target.resolve() not in destinations:
+                return ToolResult(success=False, error="WRITE_SCOPE_VIOLATION: output path changed.")
+            return None
+
+        context = FileWriteInvocationContext(parent_tool_call_id=data["id"], validate_write_target=validate)
     token = _targets.set(tuple(targets))
     try:
-        result, _ = await invoke_tool_with_permissions(
-            tool, data["arguments"], is_cancelled=cancelled,
-            invocation_context=ToolInvocationContext(parent_tool_call_id=data["id"]),
-        )
+        # The Worker negotiates and retries. Deliver write restrictions even to
+        # tools whose normal top-level invocation does not need a context.
+        with bind_tool_cancellation(cancelled):
+            result = await tool.invoke(data["arguments"], context=context)
         if result.permission_request:
             result = ToolResult(success=False, error="该工具要求额外确认，本次操作未执行。")
     finally:
         _targets.reset(token)
-    yield {"type": "result", "result": result.model_dump(mode="json", exclude={"permission_request"})}
+    row = {"type": "result", "result": result.model_dump(mode="json", exclude={"permission_request"})}
+    if isinstance(tool, JupyterSandboxTool) and data.get("childKernel"):
+        row["kernelStatus"] = tool.get_status()
+    yield row
 
 
 @dataclass
@@ -97,6 +111,7 @@ class PreparedTurn:
         self.options = {k: data.get(k) for k in OPTIONS}
         self.selection = selection
         self.tools: dict[str, Tool] = {}
+        self.child_kernels: dict[str, JupyterSandboxTool] = {}
         self.client = None
         self.scratch = None
 
@@ -108,7 +123,10 @@ class PreparedTurn:
     def register(
         self, config: Config, caps, bash: Path | None, protected: tuple[Path, ...],
     ) -> SkillRuntimeContext:
-        registered = list(caps.base_tools)
+        registered = []
+        config = config.model_copy(update={"tools": config.tools.model_copy(update={
+            "enable_sub_agent": False, "enable_todo": False,
+        })})
         python = Path(sys.executable)
         runtime = build_skill_runtime_context(
             sandbox_mode=True, shell_python_path=python, sandbox_env=SandboxEnvironment(python_path=python),
@@ -123,13 +141,16 @@ class PreparedTurn:
         )
         # No desktop-owned schedule/config windows or configured Obsidian CLI.
         for tool in registered:
-            if tool.name in ("create_scheduled_task", "mcp_config") or tool.name.startswith("obsidian_"):
+            if tool.name in (
+                "request_user_input", "request_user_decision", "report_execution_result",
+                "create_scheduled_task", "mcp_config", "generate_image",
+            ) or tool.name.startswith("obsidian_"):
                 continue
             if isinstance(tool, BashTool):
                 configure_shell(tool, bash)
             if isinstance(tool, JupyterSandboxTool):
                 tool.update_runtime_env(dict.fromkeys(PRIVATE_ENV, ""))
-            if tool.name in ("todo_read", "todo_write", "execute_code", "sandbox_status"):
+            if tool.name in ("execute_code", "sandbox_status"):
                 tool = self.session.resources.setdefault(tool.name, tool)
             self.tools[tool.name] = tool
         caps.bind(self.tools)
@@ -138,8 +159,29 @@ class PreparedTurn:
             self.session.scratch, self.scratch = self.scratch, None
         return runtime
 
+    def child_kernel(self, key: str) -> JupyterSandboxTool:
+        parent = self.tools.get("execute_code")
+        if not isinstance(parent, JupyterSandboxTool):
+            raise ValueError("当前没有可用内核。")
+        if key not in self.child_kernels:
+            self.child_kernels[key] = parent.fork_for_child(key)
+        return self.child_kernels[key]
+
+    async def release_kernel(self, key: str) -> AsyncIterator[dict]:
+        kernel = self.child_kernels.get(key)
+        if kernel is not None:
+            await kernel.shutdown_owned_sessions()
+            self.child_kernels.pop(key, None)
+        yield {"type": "released"}
+
     async def close(self) -> None:
         async with AsyncExitStack() as stack:
+            for name in ("write_file", "publish_artifact"):
+                cleanup = getattr(self.tools.get(name), "cleanup_pending_writes", None)
+                if cleanup:
+                    stack.push_async_callback(asyncio.to_thread, cleanup)
+            for kernel in self.child_kernels.values():
+                stack.push_async_callback(kernel.shutdown_owned_sessions)
             if self.client:
                 stack.push_async_callback(self.client.aclose)
             if self.scratch:

@@ -26,10 +26,11 @@ def authenticated(auth: Path | None) -> bool:
     if not auth:
         return False
     config = auth.with_name("config.yaml")
-    if config.exists():
-        data = yaml.safe_load(config.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict) or str(data.get("api_base", "")).rstrip("/") != TEST_GATEWAY:
-            raise ValueError("需要专用的测试环境配置。")
+    if not config.is_file():
+        return False
+    data = yaml.safe_load(config.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or str(data.get("api_base", "")).rstrip("/") != TEST_GATEWAY:
+        raise ValueError("需要专用的测试环境配置。")
     return bool(read_auth_token_file(auth))
 
 
@@ -177,14 +178,34 @@ def create_client(auth: Path, selection: dict) -> LLMClient:
     return client
 
 
+def wire_tools(specs: object) -> list[dict]:
+    """Forward Worker schemas without granting any authority to execute their names."""
+    if not isinstance(specs, list):
+        raise ValueError("工具列表无效。")
+    seen = set()
+    tools = []
+    for spec in specs:
+        if (not isinstance(spec, dict) or not _text(spec.get("name")) or spec["name"] in seen
+                or not isinstance(spec.get("description"), str) or not isinstance(spec.get("parameters"), dict)):
+            raise ValueError("工具声明无效。")
+        seen.add(spec["name"])
+        tools.append({"type": "function", "function": {
+            key: spec[key] for key in ("name", "description", "parameters")
+        }})
+    return tools
+
+
 async def generate(
-    messages: list[Message], tools: list[Tool], model: str, turn: str, auth: Path,
-    *, selection: dict | None = None,
+    messages: list[Message], tools: list[Tool] | list[dict], model: str, turn: str, auth: Path,
+    *, selection: dict | None = None, call_kind: str = "", session_id: str = "",
+    thinking: bool | None = None, max_output_tokens: int | None = None,
 ) -> AsyncIterator[StreamEvent]:
     settings = selection or {"model": model}
     async with aclosing(create_client(auth, settings)) as client:
         async with aclosing(client.generate_stream(
-            messages, tools, turn_id=turn, thinking_enabled=settings.get("thinkingEnabled", False),
+            messages, tools, turn_id=turn, session_id=session_id, call_kind=call_kind,
+            thinking_enabled=settings.get("thinkingEnabled", False) if thinking is None else thinking,
+            max_output_tokens=max_output_tokens,
         )) as stream:
             async for event in stream:
                 yield event
