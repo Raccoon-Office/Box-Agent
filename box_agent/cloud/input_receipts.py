@@ -106,14 +106,20 @@ def finish(tx: Tx, batch: Batch) -> list[Json]:
     """Resolve even the controls arriving after the last runtime poll, before the prompt result."""
     packets = []
     sid = batch.lease.key
-    rows = tx.execute("SELECT body FROM agent_inbox WHERE sid=? AND state='pending' "
-                      "AND kind IN ('acp.withdraw','user.supplement') ORDER BY position", sid).fetchall()
+    rows = tx.execute("SELECT eid,kind,body FROM agent_inbox WHERE sid=? AND state='pending' "
+                      "AND (kind IN ('acp.withdraw','user.supplement') OR "
+                      "(kind='run.cancel' AND operation IS NULL)) ORDER BY position", sid).fetchall()
     for row in rows:
         event = json.loads(row["body"])
         data = event["payload"]
-        if data.get("runId") != batch.run_id or "injectionId" not in data:
+        if data.get("runId") != batch.run_id:
             continue
-        if event["type"] == "acp.withdraw":
+        if row["kind"] == "run.cancel":
+            tx.execute("UPDATE agent_inbox SET state='done',run=? WHERE sid=? AND eid=?",
+                       batch.run_id, sid, row["eid"])
+        elif "injectionId" not in data or not batch.events[0]["acp"].get("turnId"):
+            continue
+        elif event["type"] == "acp.withdraw":
             packets.extend(withdraw(tx, batch, event, False))
         else:
             status = InjectionStatus.INJECTED if _committed(tx, sid, data) else InjectionStatus.DISCARDED

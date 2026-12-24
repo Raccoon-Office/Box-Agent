@@ -1,8 +1,7 @@
 """Opt in with BOX_CLOUD_PRESSURE=40 and BOX_CLOUD_TEST_MONGO_URI, run pytest -s.
 
-The private PG cluster and Redis serve both the service and the simulated peer.
-Observe PG from another database. Sample Redis with two INFO commands per boundary.
-Throughput ends at the last validated client ACK, before delayed PG stats sampling.
+Observe the private PG cluster from another database. Throughput ends at the
+last validated ACP response, before delayed PG stats sampling.
 """
 import asyncio
 import json
@@ -22,12 +21,13 @@ from tests.cloud import scheduler_trace
 
 pytestmark = pytest.mark.skipif(not os.getenv("BOX_CLOUD_PRESSURE"), reason="opt-in scheduler benchmark")
 
-_PG_COUNTERS = "xact_commit, xact_rollback, tup_inserted, tup_updated, tup_deleted"
-_NET = ("total_commands_processed", "total_net_input_bytes", "total_net_output_bytes")
-# In this prompt-only workload these commands originate in the stream scripts.
-# Keep raw commandstats so a changed transport can be classified independently.
-_LUA_ONLY = {"time", "zrange", "zrangebyscore", "zadd", "zrem", "xadd", "xdel", "xlen",
-             "persist", "expire", "hget", "hset", "hincrby", "hdel"}
+_PG_COUNTERS = ("xact_commit, xact_rollback, tup_inserted, tup_updated, tup_deleted, "
+                "tup_returned, tup_fetched, blks_hit, blks_read")
+
+
+def _ws(client):
+    """ACP text messages and UTF-8 bytes from the simulated gateway's perspective."""
+    return {key: getattr(client, key) for key in ("ws_rx_frames", "ws_tx_frames", "ws_rx_bytes", "ws_tx_bytes")}
 
 
 def _pg(observer, database):
@@ -59,13 +59,14 @@ def _cpu(processes):
 
 
 def _writes(client, observer, database):
-    """Collect cumulative user-table mutations separately from peer receipts."""
+    """Collect per-relation row and block counters independently of database-wide totals."""
     with client.db.tx(single=True) as tx:
         tables = tx.execute(
             "SELECT s.relname,s.n_tup_ins,s.n_tup_upd,s.n_tup_del,s.n_tup_hot_upd,"
             "s.seq_tup_read,s.idx_tup_fetch,i.heap_blks_read,i.heap_blks_hit,"
             "COALESCE(i.idx_blks_read,0) AS idx_blks_read,COALESCE(i.idx_blks_hit,0) AS idx_blks_hit,"
-            "COALESCE(i.toast_blks_read,0) AS toast_blks_read,COALESCE(i.toast_blks_hit,0) AS toast_blks_hit "
+            "COALESCE(i.toast_blks_read,0) AS toast_blks_read,COALESCE(i.toast_blks_hit,0) AS toast_blks_hit,"
+            "COALESCE(i.tidx_blks_read,0) AS tidx_blks_read,COALESCE(i.tidx_blks_hit,0) AS tidx_blks_hit "
             "FROM pg_stat_user_tables s JOIN pg_statio_user_tables i USING(relid) "
             "WHERE s.schemaname=current_schema() ORDER BY s.relname").fetchall()
     wal = observer.execute(
@@ -80,9 +81,8 @@ async def _drain(client):
     while True:
         with client.db.tx(single=True) as tx:
             if tx.one("SELECT NOT EXISTS (SELECT 1 FROM agent_sessions WHERE owner IS NOT NULL) "
-                      "AND NOT EXISTS (SELECT 1 FROM agent_output_queue) "
-                      "AND NOT EXISTS (SELECT 1 FROM agent_operations WHERE result IS NULL) "
-                      "AND NOT EXISTS (SELECT 1 FROM agent_extractions) AS drained")["drained"]:
+                      "AND NOT EXISTS (SELECT 1 FROM agent_outbox WHERE sent=0) "
+                      "AND NOT EXISTS (SELECT 1 FROM agent_operations WHERE result IS NULL) AS drained")["drained"]:
                 break
         assert time.monotonic() < end, "undrained service work"
         await asyncio.sleep(.05)
@@ -99,109 +99,63 @@ def _settled_writes(client, observer, database, before):
                 cluster=_delta(before[1], wal))
 
 
-async def _redis(redis):
-    async with redis.pipeline(transaction=False) as pipe:
-        pipe.info("stats")
-        pipe.info("commandstats")
-        stats, commands = await pipe.execute()
-    return ({k: stats[k] for k in _NET},
-            {k.removeprefix("cmdstat_"): v["calls"] for k, v in commands.items() if k.startswith("cmdstat_")})
-
-
 def _delta(before, after):
     return {k: v - before.get(k, 0) for k, v in after.items()}
 
 
-def _redis_report(before, after, peer):
-    totals = _delta(before[0], after[0])
-    calls = {k: n for k, n in _delta(before[1], after[1]).items() if n}
-    lua = sum(n for k, n in calls.items() if k in _LUA_ONLY)
-    # With cached reservations only EVALSHA reads a head inside Lua. The
-    # remaining ZRANGEBYSCORE calls are direct, pipelined shard probes.
-    if calls.get("evalsha") or not calls.get("time"):
-        lua -= max(0, calls.get("zrangebyscore", 0) - calls.get("evalsha", 0))
-    # Count client requests at redis-py's command boundary, including XREAD timeouts.
-    # INFO and possible script internals are not extra service round trips.
-    service = sum(calls.values()) - calls.get("info", 0) - lua - sum(peer.values())
-    return dict(**totals, commandstats=calls, peer_direct=peer, info_calls=calls.get("info", 0),
-                lua_calls_estimate=lua, service_direct_estimate=service)
-
-
-def _subscribe(client, shards):
-    """The private benchmark Redis supports a single blocking read across all streams."""
-    client.bus.shards = shards
-    cursors = {client.bus.root(i) + ":out": "0-0" for i in range(shards)}
-
-    async def until(done, timeout=25):
-        end = time.monotonic() + timeout
-        while not done():
-            if client.errors:
-                raise client.errors[0]
-            if time.monotonic() >= end:
-                raise AssertionError(f"missing ACP output across {shards} shards, received={len(client.outputs)}")
-            for stream, rows in await client.bus.redis.xread(cursors, block=200, count=1):
-                for pos, fields in rows:
-                    await client.receive(fields)
-                    cursors[stream] = pos
-
-    client.until = until
+def _target(scope, index):
+    key = f"{scope.session_id}-{index}"
+    return replace(scope, user_id=key, session_id=key)
 
 
 async def _load(client, scope, stage, count):
-    """Send a second prompt at the first model or during the first extraction."""
+    """Overlap the second prompt with the first model call when requested."""
     width = client.parallel_sessions
     sent, first, done, sessions = {}, {}, {}, {}
     inspected, requests = len(client.outputs), len(client.requests)
     overlap = stage == "overlap"
-    during = overlap and client.extract_delay > 0
 
     def received():
         nonlocal inspected
         while inspected < len(client.outputs):
-            route, packet = client.outputs[inspected]
+            source, packet = client.outputs[inspected]
             inspected += 1
+            assert packet["jsonrpc"] == "2.0"
             if packet.get("method") == "session/update":
+                assert set(packet) == {"jsonrpc", "method", "params"}
                 params = packet["params"]
+                assert params["sessionId"] == source.session_id
                 eid = params["_meta"]["turnId"]
                 assert eid not in first and eid not in done
                 assert params["update"]["sessionUpdate"] == "agent_message_chunk"
                 assert params["update"]["content"]["text"] == "reply"
                 first[eid] = time.perf_counter() - sent[eid]
             else:
+                assert set(packet) == {"jsonrpc", "id", "result"}
                 eid = packet["id"]
                 assert eid in first and eid not in done
                 assert packet["result"]["stopReason"] == "end_turn"
                 meta = packet["result"]["_meta"]
-                assert meta["turnId"] == meta["primaryTurnId"] == eid and "sequence" in route
+                assert meta["turnId"] == meta["primaryTurnId"] == eid
                 done[eid] = time.perf_counter() - sent[eid]
-            assert route["scope"] == sessions[eid]
+            assert source == sessions[eid]
         return len(done) == len(sent)
 
     async def send_turn(i, wave):
-        target = replace(scope, session_id=f"{scope.session_id}-{i}")
+        target = _target(scope, i)
         eid = f"{stage}-{wave}-{target.session_id}"
-        if during:
-            if wave:
-                await asyncio.wait_for(client.extract_started[f"{stage}-0-{target.session_id}"].wait(), 25)
-            else:
-                client.extract_started[eid] = asyncio.Event()
-        sessions[eid] = target.wire()
+        sessions[eid] = target
         client.script.append("reply")
         sent[eid] = time.perf_counter()
         if client.trace:
             client.sent[eid] = sent[eid]
-        await client.send(target, eid, dict(
+        await client.send(target, dict(
             id=eid, method="session/prompt",
             params=dict(sessionId=target.session_id, prompt=[dict(type="text", text=eid)], _meta=dict(turnId=eid))))
 
     async def send_wave(start, wave):
-        indices = range(start, start + width)
-        if during and wave:
-            # Each second question follows its own extraction, not the slowest peer.
-            await asyncio.gather(*(send_turn(i, wave) for i in indices))
-        else:
-            for i in indices:
-                await send_turn(i, wave)
+        for i in range(start, start + width):
+            await send_turn(i, wave)
 
     async def first_wave_in_model():
         while len(client.requests) < requests + len(sent):
@@ -210,19 +164,15 @@ async def _load(client, scope, stage, count):
             await asyncio.sleep(.002)
 
     for start in range(0, count, width):
-        if overlap and not during:
+        if overlap:
             client.model_gate.clear()
         try:
             await send_wave(start, 0)
-            if during:
-                expected = len(sent) + width
-                await asyncio.gather(send_wave(start, 1),
-                                     client.until(lambda: received() and len(done) == expected))
-            elif overlap:
+            if overlap:
                 await asyncio.wait_for(first_wave_in_model(), timeout=25)
                 await send_wave(start, 1)
         finally:
-            if overlap and not during:
+            if overlap:
                 if client.trace:
                     client.gate_open.update({key: time.perf_counter() for key in sent if key not in done})
                 client.model_gate.set()
@@ -233,38 +183,21 @@ async def _load(client, scope, stage, count):
     return first, done
 
 
-async def _measure(client, scope, stage, count, observer, database, force_flush):
-    redis = client.bus.redis
+async def _measure(client, scope, stage, count, observer, database):
     client.sent, client.models, client.gate_open = {}, {}, {}
-    peer = Counter()
-    execute = redis.execute_command
-
-    async def counted(command, *args, **kwargs):
-        peer[command.lower()] += 1
-        return await execute(command, *args, **kwargs)
-
+    ws_start = _ws(client)
     pg_start = _pg(observer, database)
     start_pg = time.perf_counter()
-    redis_start = await _redis(redis)
     cpu_start = _cpu(client.processes)
-    with patch.object(redis, "execute_command", counted):
-        start = time.perf_counter()
-        if stage == "idle":
-            await asyncio.sleep(10)
-            first, done = {}, {}
-        else:
-            prior = len(client.outputs)
-            first, done = await _load(client, scope, stage, count)
-        elapsed = time.perf_counter() - start
+    start = time.perf_counter()
+    if stage == "idle":
+        await asyncio.sleep(10)
+        first, done = {}, {}
+    else:
+        first, done = await _load(client, scope, stage, count)
+    elapsed = time.perf_counter() - start
     cpu_end = _cpu(client.processes)
-    redis_end = await _redis(redis)
     pg_end = _pg(observer, database)
-    # pg_stat_force_next_flush only affects the current backend. Use it for
-    # the peer's own receipt connection, never assume it flushes runner pools.
-    flush = int(bool(done) and force_flush)
-    if flush:
-        with client.db.tx(single=True) as tx:
-            tx.one("SELECT pg_stat_force_next_flush()")
     await asyncio.sleep(1.25)
     pg_settled = _pg(observer, database)
     window = time.perf_counter() - start_pg
@@ -275,15 +208,13 @@ async def _measure(client, scope, stage, count, observer, database, force_flush)
     pg["stats_window_s"] = round(window, 4)
     pg["stats_tail_s"] = round(window - elapsed, 4)
     pg["tail_delta"] = _delta(pg_end, pg_settled)
-    pg["peer_flush_xacts"] = flush
-    # The mock opens one transaction per frame but only stores/ACKs reliable frames.
-    # Each enqueue and reliable ACK issues one EVAL. Retries are reliable only.
-    fresh = sum("sequence" in route for route, _ in client.outputs[prior:]) if done else 0
-    pg["peer_receipt_xacts"] = peer["eval"] + len(done) - fresh
-    pg["peer_fresh_inserts"] = fresh
+    wire = _delta(ws_start, _ws(client))
+    assert wire["ws_tx_frames"] == len(done)
+    assert wire["ws_rx_frames"] == len(first) + len(done)
+    assert client.incoming.empty()
     report = dict(stage=stage, wall_s=round(elapsed, 4), turns=len(done), turns_s=round(len(done) / elapsed, 3),
                   cpu_s={k: round(v, 4) for k, v in _delta(cpu_start, cpu_end).items()},
-                  pg=pg, redis=_redis_report(redis_start, redis_end, peer))
+                  pg=pg, **wire)
     if client.trace and done:
         report["trace"] = scheduler_trace.summarize(client.trace, start, start + elapsed, client.sent,
                                                     done, client.models, client.gate_open, client.parallel_sessions)
@@ -327,35 +258,27 @@ async def test_scheduler_pressure(tmp_path, store, scope):
     instances = int(os.getenv("BOX_CLOUD_PRESSURE_INSTANCES", "1"))
     concurrency = int(os.getenv("BOX_CLOUD_PRESSURE_SLOTS", "8"))
     assert 1 <= concurrency <= 192
-    shards = int(os.getenv("BOX_CLOUD_PRESSURE_SHARDS", "1"))
     repeats = int(os.getenv("BOX_CLOUD_PRESSURE_REPEAT", "1"))
-    delay_ms = int(os.getenv("BOX_CLOUD_PRESSURE_EXTRACT_MS", "0"))
     pair = os.getenv("BOX_CLOUD_PRESSURE_PAIR_DIR")
     assert 1 <= width <= 192 and width <= count <= 1000 and count % width == 0
-    assert instances in (1, 2, 3) and shards in (1, 16) and 1 <= repeats <= 10
-    assert 0 <= delay_ms <= 400
+    assert instances in (1, 2, 3) and 1 <= repeats <= 10
     spawn = asyncio.create_subprocess_exec
     trace = tmp_path / "trace.jsonl" if os.getenv("BOX_CLOUD_TRACE") == "1" else None
 
     async def launch(*args, **kwargs):
         if args[-2:] == ("-m", "box_agent.cloud"):
-            kwargs["env"] = dict(kwargs["env"], BOX_CLOUD_SHARDS=str(shards))
             if trace:
                 args = scheduler_trace.command(args, kwargs["env"], trace)
         return await spawn(*args, **kwargs)
 
     async with AsyncExitStack() as stack:
-        # The existing fixture fixes one shard. Override only service launches.
         with patch.object(asyncio, "create_subprocess_exec", launch):
-            client = await stack.enter_async_context(local_client(tmp_path, store, role="all", concurrency=concurrency))
+            client = await stack.enter_async_context(local_client(tmp_path, store, concurrency=concurrency))
             processes = [client.worker]
             for _ in range(instances - 1):
-                processes.append(await client.spawn("all"))
-        client.extract_delay = delay_ms / 1000
+                processes.append(await client.spawn())
         client.parallel_sessions = width
         client.processes = processes
-        if shards > 1:
-            _subscribe(client, shards)
         client.trace = trace
         if trace:
             model = client._model
@@ -386,16 +309,16 @@ async def test_scheduler_pressure(tmp_path, store, scope):
             await asyncio.sleep(2.5)
             initial = _writes(client, observer, database)
             for repeat in range(repeats):
-                # Keep the shard distribution identical across independent launches.
                 target = replace(scope, tenant_id="a" * 32, session_id=f"pressure-{repeat}")
+                await asyncio.gather(*(client.bind(_target(target, i), processes[i % instances]) for i in range(count)))
                 for stage in ("idle", "cold", "followup", "overlap"):
                     if pair:
                         aligned = await _pair_start(Path(pair), os.environ["BOX_CLOUD_PRESSURE_SIDE"], repeat, stage)
-                    data = await _measure(client, target, stage, count, observer, database, force_flush)
+                    data = await _measure(client, target, stage, count, observer, database)
                     if stage == "idle" and data["pg"]["tup_inserted"]:
                         # The first post-start sample can include delayed schema/catalog writes.
                         startup_inserts = data["pg"]["tup_inserted"]
-                        data = await _measure(client, target, stage, count, observer, database, force_flush)
+                        data = await _measure(client, target, stage, count, observer, database)
                         data["resampled_idle_inserts"] = startup_inserts
                     if pair:
                         data["paired_start_s"] = aligned
@@ -405,19 +328,12 @@ async def test_scheduler_pressure(tmp_path, store, scope):
                     # Estimate only the idle polling component of the extra
                     # sampling interval. Late workload publication is not idle.
                     pg["tail_idle_xacts_estimate"] = round(idle_rate * pg["stats_tail_s"], 2)
-                    pg["service_xacts_estimate"] = round(
-                        pg["xacts"] - pg["peer_receipt_xacts"] - pg["peer_flush_xacts"]
-                        - pg["tail_idle_xacts_estimate"], 2)
-                    data.update(instances=instances, shards=shards, layout=layout, repeat=repeat, parallel_sessions=width,
-                                extract_delay_ms=delay_ms)
+                    pg["service_xacts_estimate"] = round(pg["xacts"] - pg["tail_idle_xacts_estimate"], 2)
+                    data.update(instances=instances, layout=layout, repeat=repeat, parallel_sessions=width)
                     if repeat == repeats - 1 and stage == "overlap":
-                        # Read only after all PG/Redis windows, as /metrics can itself query PG.
+                        # Read only after all PG windows, as /metrics can itself query PG.
                         totals = Counter()
                         await _drain(client)
-                        extracted = [eid for call in client.support if call["method"] == "memory.extract"
-                                     for eid in call["params"]["inputIds"]]
-                        assert len(set(extracted)) == len(extracted) == 4 * count * repeats
-                        totals["extracted_inputs"] = len(extracted)
                         async with httpx.AsyncClient(trust_env=False, timeout=3) as http:
                             for process in processes:
                                 response = await http.get(f"http://127.0.0.1:{process.probe_port}/metrics")
@@ -425,16 +341,14 @@ async def test_scheduler_pressure(tmp_path, store, scope):
                                 totals.update({k: counters.get(k, 0) for k in (
                                     "claims", "claims_polls", "processed", "reused_batches", "recoveries",
                                     "received_polls", "published_polls", "worker_restarts", "run_failures",
-                                    "extraction_failures", "lost_lease", "received_failures", "published_failures",
-                                    "extraction_overlap", "extraction_deferred")})
+                                    "lost_lease", "received_failures", "published_failures")})
                         # Idle pool connections may not flush table stats on a timer.
                         # Close all service pools before counting, outside the latency window.
                         await asyncio.gather(*(client.stop(process) for process in processes))
                         data["writes"] = _settled_writes(client, observer, database, initial)
-                        reliable = sum("sequence" in route for route, _ in client.outputs)
-                        assert reliable in (4 * count * repeats, 8 * count * repeats)
-                        assert data["writes"]["tables"]["mock_outputs"]["n_tup_ins"] == reliable
-                        assert data["writes"]["tables"]["agent_outbox"]["n_tup_ins"] == reliable
+                        terminals = sum("result" in packet for _, packet in client.outputs)
+                        assert terminals == 4 * count * repeats
+                        assert data["writes"]["tables"]["agent_outbox"]["n_tup_ins"] == terminals
                         assert not data["writes"]["cluster"]["deadlocks"]
                         totals["operation_lookups"] = sum(call["method"] == "operation.get" for call in client.support)
                         assert not client.errors

@@ -1,4 +1,4 @@
-"""Reverse ACP requests over the same durable Redis stream as ordinary updates."""
+"""Reverse ACP calls with durable IDs and replies across WebSocket reconnects."""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +10,9 @@ from typing import Any
 from uuid import uuid4
 
 from acp import RequestError
+from acp.meta import CLIENT_METHODS
 from acp.schema import RequestPermissionRequest, RequestPermissionResponse
+from acp.utils import serialize_params
 
 from ..acp_content import device_permission
 from ..device_delegation import DeviceDelegations, RPC_TIMEOUT_SECONDS
@@ -19,8 +21,7 @@ from .backend import BackendError
 from .contracts import Batch, Json, Lease, digest, encode
 from .database import Database, Tx
 from .delegation import defer_grant_resume
-from .relay import queue_packet
-from .remote_io import awaiting_reply, tool_io
+from .exchange import queue_packet
 
 # One lease can ask about multiple devices in parallel. Account by lease,
 # without sharing an event-loop primitive between worker processes.
@@ -31,10 +32,10 @@ grant_wait: ContextVar[Callable[[Lease, int], asyncio.Event | None] | None] = Co
 def _permission(session_id: str, tool_call: Any, options: list, **meta: Any) -> Json:
     request = RequestPermissionRequest(session_id=session_id, tool_call=tool_call, options=options,
                                        field_meta=meta or None)
-    return request.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return serialize_params(request)
 
 
-class RedisACPConnection:
+class CloudACPConnection:
     """The agent side of ACP. Response admission does not require the caller's lease."""
 
     def __init__(self, db: Database, batch: Batch):
@@ -61,15 +62,19 @@ class RedisACPConnection:
                    "(SELECT 1 FROM agent_operations o WHERE o.sid=agent_acp_calls.sid "
                    "AND o.operation=agent_acp_calls.operation AND o.result IS NULL)", lease.key, now - 60000)
         rpc_id = "as-" + uuid4().hex
-        tx.execute("INSERT INTO agent_acp_calls(sid,rpc,operation,signature,deadline,binding) VALUES(?,?,?,?,?,?)",
-                   lease.key, rpc_id, operation, signature, deadline, encode(binding) if binding else None)
+        device = method == "_device/request"
+        tx.execute("INSERT INTO agent_acp_calls(sid,rpc,operation,signature,deadline,binding,rid,epoch) "
+                   "VALUES(?,?,?,?,?,?,?,?)", lease.key, rpc_id, operation, signature, deadline,
+                   encode(binding) if binding else None,
+                   self.batch.run_id if device or binding is not None else None,
+                   lease.epoch if device else None)
         # Background cancellation must recheck the current device grant after
         # the prompt is complete. Authorize only this specific directory read.
         if self.batch.reconcile_operation and method == "_device/request" and params["operation"] == "list":
             tx.execute("INSERT INTO agent_stop_probes(sid,operation,target,epoch) VALUES(?,?,?,?)",
                        lease.key, operation, self.batch.reconcile_operation, lease.epoch)
         packet = dict(jsonrpc="2.0", id=rpc_id, method=method, params=params)
-        queue_packet(tx, lease.scope, packet, self.batch.run_id, epoch=lease.epoch, deadline=deadline)
+        queue_packet(tx, lease.scope, packet, self.batch.run_id)
         return deadline
 
     def prepare(self, tx: Tx, payload: Json) -> int:
@@ -85,7 +90,7 @@ class RedisACPConnection:
         scope = self.batch.lease.scope
         params = _permission(**device_permission(scope.session_id, child["deviceId"], approval))
         binding = dict(operationId=child["operationId"], requestId=approval["approvalRequestId"])
-        self._register(tx, "session/request_permission", params, digest("approval", binding), deadline, binding)
+        self._register(tx, CLIENT_METHODS["session_request_permission"], params, digest("approval", binding), deadline, binding)
 
     def _begin(self, payload: Json) -> int:
         with self.db.owned(self.batch.lease) as tx:
@@ -98,7 +103,10 @@ class RedisACPConnection:
         if not row or not row["reply"]:
             return None
         self.db.check(lease)
-        packet = json.loads(row["reply"])
+        return self._result(json.loads(row["reply"]))
+
+    @staticmethod
+    def _result(packet: Json) -> Json:
         if "error" in packet:
             error = packet["error"]
             raise RequestError(error["code"], error["message"], error.get("data"))
@@ -130,9 +138,8 @@ class RedisACPConnection:
         if deadline <= time.time() * 1000:
             raise BackendError("outcome_unknown", uncertain=True)
         # A reply may already have committed before this worker started listening.
-        # Later hints (including ones during a read) bypass the fallback delay.
-        delay = 0.08
-        with wakeup.listen(self.batch.lease.key) as changed:
+        lease = self.batch.lease
+        with wakeup.listen(lease.key, lease, "rpc:" + operation) as changed:
             while True:
                 result = await asyncio.to_thread(self._read, operation)
                 if result is not None:
@@ -140,17 +147,21 @@ class RedisACPConnection:
                 left = deadline / 1000 - time.time()
                 if left <= 0:
                     raise BackendError("outcome_unknown", uncertain=True)
-                awaiting_reply(operation)
-                await wakeup.wait(changed, min(left, delay))
-                delay = min(0.4, delay * 2)
+                await wakeup.wait(changed, left)
+                packets = changed.drain()
+                if packets:
+                    # Admission already matched this RPC and committed the
+                    # exact reply. Still reject a revoked/superseded writer.
+                    await asyncio.to_thread(self.db.check, lease)
+                    return self._result(packets[0])
+                # A repair request or the deadline permits one durable read.
 
     async def ext_method(self, method: str, params: Json) -> Json:
         if method != "device/request":
             raise ValueError("unsupported ACP extension")
         deadline = await asyncio.to_thread(self._begin, params)
-        wakeup.publish()
-        with tool_io(params["operation"], reply=params["operationId"]):
-            return await self._wait(params["operationId"], deadline)
+        wakeup.publish(self.batch.lease.key)
+        return await self._wait(params["operationId"], deadline)
 
     async def request_permission(self, session_id: str, tool_call: Any, options: list,
                                  **kwargs: Any) -> RequestPermissionResponse:
@@ -159,11 +170,11 @@ class RedisACPConnection:
 
         def begin() -> int:
             with self.db.owned(self.batch.lease) as tx:
-                return self._register(tx, "session/request_permission", params, operation,
+                return self._register(tx, CLIENT_METHODS["session_request_permission"], params, operation,
                                       int((tx.now() + 120) * 1000))
 
         deadline = await asyncio.to_thread(begin)
-        wakeup.publish()
+        wakeup.publish(self.batch.lease.key)
         notify = grant_wait.get()
         if notify:
             notify(self.batch.lease, 1)

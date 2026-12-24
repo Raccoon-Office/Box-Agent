@@ -1,16 +1,25 @@
-"""Exercise the same full JSON-RPC packets as the authenticated 2c relay."""
+"""Exercise the same full JSON-RPC packets as the authenticated 2c gateway."""
 import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from acp import RequestError, start_tool_call, text_block, update_agent_message, update_tool_call
+from acp.agent.connection import AgentSideConnection
+from acp.client.connection import ClientSideConnection
 
-from box_agent.cloud.acp import decode
-from box_agent.cloud.relay import admit
+from box_agent.acp import BoxACPAgent
+from box_agent.acp.stdio_compat import StdioTransport
+from box_agent.cloud import wakeup
+from box_agent.cloud.acp import decode, initialize, project
+from box_agent.config import Config
+from box_agent.cloud.exchange import admit
 from test_worker import Gate, setup
 
 
-def route(scope, number, **extra):
-    return dict(scope=scope.wire(), agentKind="assistant", eventId=f"event-{number}", **extra)
+def context(number, **extra):
+    return dict(eventId=f"event-{number}", **extra)
 
 
 def prompt(scope, number, **extra):
@@ -21,13 +30,109 @@ def prompt(scope, number, **extra):
 
 
 def send(db, scope, number, frame=None, payer="p", **extra):
-    event = decode(route(scope, number, payerKey=payer, **extra), json.dumps(frame or prompt(scope, number)))
-    admit(db, scope, [(f"{number:020d}", event)])
+    event = decode(scope, context(number, payerKey=payer, **extra), frame or prompt(scope, number))
+    deliveries = []
+    admit(db, scope, [(f"{number:020d}", event)], deliveries=deliveries)
+    if deliveries:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return event
+        for epoch, channel, body in deliveries:
+            wakeup.deliver(scope.key, None, epoch, channel, body)
     return event
 
 
 def packets(db):
     return [item["packet"] for item in db.unsent(100)]
+
+
+@pytest.mark.asyncio
+async def test_native_acp_sdk_needs_no_cloud_metadata_and_consumes_one_result_per_request(db, scope):
+    reader = asyncio.StreamReader()
+
+    def handle(line):
+        frame = json.loads(line)
+        if frame["method"] == "initialize":
+            reply = initialize(frame)
+        else:
+            event = send(db, scope, frame["id"], frame, turnId="bound-turn")
+            if event["type"] == "user.message":
+                assert "_meta" not in frame["params"]
+                batch = db.start(db.claim("worker", 30), 8)
+                db.finish(batch, "completed", {"text": "done", "stopReason": "max_steps"})
+            reply = packets(db)[-1]
+        assert reply["id"] == frame["id"]
+        reader.feed_data((json.dumps(reply) + "\n").encode())
+
+    transport = StdioTransport(reader, SimpleNamespace(write=handle, drain=AsyncMock()))
+    async with ClientSideConnection(object(), transport, use_unstable_protocol=True) as client:
+        hello = await client.initialize(protocol_version=1)
+        assert hello.protocol_version == 1 and hello.agent_info.name == "box-agent"
+        assert hello.agent_capabilities.session_capabilities.resume is not None
+        assert not hello.agent_capabilities.load_session
+        assert not packets(db)
+        session = await client.new_session(cwd="/")
+        assert session.session_id == scope.session_id
+        await client.resume_session(session.session_id, cwd="/")
+        result = await client.prompt(session.session_id, [text_block("hello")])
+        assert result.stop_reason == "max_turn_requests"
+        expected = dict(turnId="bound-turn", primaryTurnId="bound-turn", ok=True,
+                        completed=True, paused=False, runStatus="completed", lastStopReason="max_steps")
+        assert {k: result.field_meta[k] for k in expected} == expected
+        with pytest.raises(RequestError) as exc:
+            await client.prompt("another-session", [text_block("hello")])
+        assert exc.value.code == -32602
+        assert len([p for p in packets(db) if "id" in p]) == 4
+
+
+def test_invalid_initialize_and_conflicting_or_malformed_prompt_fail_before_admission(scope):
+    packet = dict(jsonrpc="2.0", id=0, method="initialize", params={"protocolVersion": -1})
+    invalid = initialize(packet)
+    assert invalid["id"] == 0 and invalid["error"]["code"] == -32602
+    assert initialize({**packet, "id": True})["error"]["code"] == -32600
+    trusted = context(1, payerKey="p", turnId="bound")
+    for params in (
+        {"_meta": {"turnId": "other"}},
+        {"_meta": {"historyEdit": {}}},
+        {"_meta": {"deviceDelegation": {}}},
+        {"_meta": {}, "prompt": [{"type": "text", "text": "ok"}, {"type": "text", "text": 1}]},
+    ):
+        event = decode(scope, trusted, prompt(scope, 1, **params))
+        assert event["payload"]["packet"]["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("method", ["session/new", "session/resume"])
+def test_cloud_session_cannot_expand_local_workspace_or_install_external_tools(scope, method):
+    base = {"cwd": "/", "mcpServers": []}
+    if method == "session/resume":
+        base["sessionId"] = scope.session_id
+    for values in ({"additionalDirectories": ["/tmp"]},
+                   {"mcpServers": [{"command": "custom", "name": "mcp", "args": [], "env": []}]}):
+        packet = dict(jsonrpc="2.0", id=1, method=method, params={**base, **values})
+        rejected = decode(scope, context(1), packet)
+        assert rejected["payload"]["packet"]["error"]["code"] == -32602
+
+
+@pytest.mark.asyncio
+async def test_text_and_tool_notifications_match_the_stdio_agent_and_sdk(db, scope):
+    send(db, scope, 1)
+    batch = db.start(db.claim("worker", 30), 8)
+    frames = []
+    writer = SimpleNamespace(write=lambda line: frames.append(json.loads(line)), drain=AsyncMock())
+    transport = StdioTransport(asyncio.StreamReader(), writer)
+    async with AgentSideConnection(object(), transport) as conn:
+        agent = BoxACPAgent(conn, Config(llm={}, tools={}, agent={}), None, [], "")
+        for kind, payload, update in [
+            ("text", {"delta": "hello"}, update_agent_message(text_block("hello"))),
+            ("tool.start", {"toolCallId": "t", "tool": "lookup"},
+             start_tool_call("t", "lookup", kind="other", status="in_progress")),
+            ("tool.end", {"toolCallId": "t", "success": True, "receipt": {"ok": True}},
+             update_tool_call("t", status="completed", raw_output={"ok": True})),
+        ]:
+            await agent._send(scope.session_id, "T1", update)
+            assert project(batch, kind, payload) == [frames.pop()]
+        assert not frames
 
 
 def test_late_cancel_cannot_escape_the_acp_turn_or_stop_a_followup(db, scope):
@@ -80,8 +185,8 @@ def test_lifecycle_rejects_cross_session_and_unapproved_resources_without_starti
     assert out[0]["result"]["sessionId"] == scope.session_id and out[1]["result"] == {}
     assert [p["error"]["code"] for p in out[2:]] == [-32602] * 4
     assert db.claim("no-agent", 3) is None
-    with pytest.raises(ValueError):
-        decode({**route(scope, 1), "agentKind": "execution"}, json.dumps(create))
+    wrong_kind = dict(create, params={**create["params"], "_meta": {"agentKind": "execution"}})
+    assert decode(scope, context(7), wrong_kind)["payload"]["packet"]["error"]["code"] == -32602
 
 
 @pytest.mark.asyncio

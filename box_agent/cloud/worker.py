@@ -1,4 +1,4 @@
-"""Claim/renew/drain independently of the model loop and stream transport."""
+"""Run sessions admitted by this instance, fenced by their connection and lease."""
 from __future__ import annotations
 
 import asyncio
@@ -15,11 +15,10 @@ from .coordinator import AgentApplication, RunCoordinator
 from .live import LiveSender
 from .database import Database, LostLease
 from .rpc import grant_wait
-from .supervisor import RunnerPool
-from .transport import EventSource
-from .wait_capacity import remote_wait
+from .supervisor import RunnerChannel, RunnerPool
 
 _log = logging.getLogger(__name__)
+DEFAULT_CONCURRENCY = 32
 
 
 def _fault(exc: Exception) -> str:
@@ -35,14 +34,13 @@ def _fault(exc: Exception) -> str:
 
 class Worker:
     def __init__(self, application: AgentApplication | None, *, lease_seconds: float = 30,
-                 role: str = "all", relay_db: Database | None = None,
+                 gateway_db: Database | None = None,
                  grant_slots: int = 1, tenant_concurrency: int = 0,
-                 concurrency: int = 8, batch_size: int = 16, drain_seconds: float = 30):
+                 concurrency: int = DEFAULT_CONCURRENCY, batch_size: int = 16, drain_seconds: float = 30):
         self.application = application
-        self.role = role
         self.runtime = application.runtime if application else None
-        self.db = self.runtime.db if self.runtime else relay_db
-        if self.db is None or (role in ("runner", "all")) != bool(application):
+        self.db = self.runtime.db if self.runtime else gateway_db
+        if self.db is None:
             raise ValueError("invalid cloud worker dependencies")
         self.coordinator = RunCoordinator(self.db, application, batch_size) if application else None
         self.name = uuid4().hex
@@ -51,77 +49,66 @@ class Worker:
         self.drain_seconds = drain_seconds
         self.stats = self.runtime.stats if self.runtime else Counter()
         self.stopping = asyncio.Event()
-        self._stop_io = asyncio.Event()
         self.grant_slots = grant_slots
         self.tenant_concurrency = tenant_concurrency
-        self._remote: dict[Lease, str] = {}
         self._ready_at: dict[Lease, float] = {}
         self._waiting: set[Lease] = set()
         self._resuming: dict[Lease, asyncio.Event] = {}
         self._reserving = False
         self._capacity = asyncio.Event()
         self.changed = asyncio.Event()
-        self.published = asyncio.Event()
-        self.internal = False
-        self._busy = 0
         self._running: dict[asyncio.Task, Lease] = {}
-        self._hints: dict[str, None] = {}
-        self._refill = True
+        self._hints: dict[str, str | None] = {}
+        self._channel: RunnerChannel | None = None
+        self._deferred: dict[str, tuple[str | None, tuple[str, ...]]] = {}
+        self._reservation: tuple[str, str | None] | None = None
+        self._revoked: dict[Lease, asyncio.Event] = {}
 
     def _limit(self) -> int:
-        # Limit new reservations only. At the ceiling a second blocked run
-        # must still be able to give the first ready run its foreground slot.
-        remote = len(self._remote)
-        grants = len(self._waiting) - remote
-        return self.concurrency + min(self.concurrency, remote) + min(self.grant_slots, grants)
+        # Model and tool I/O keep their slot. Only a human permission prompt
+        # allows another session in, once per lease and within the grant budget.
+        return self.concurrency + min(self.grant_slots, len(self._waiting))
 
     def _tenant_usage(self, releasing: Lease | None = None) -> Counter[str]:
-        # A remote request still spends the tenant's quota. Only the existing
-        # human approval policy relinquishes both quotas.
         return Counter(lease.scope.tenant_id for lease in self._running.values()
-                       if lease != releasing and (lease not in self._waiting or lease in self._remote))
-
-    def _wait_state(self) -> None:
-        self.stats["waiting_grants"] = len(self._waiting) - len(self._remote)
-        self.stats["resuming"] = len(self._resuming)
-        self._refill = True
-        self._capacity.set()
-        self.changed.set()
+                       if lease != releasing and lease not in self._waiting)
 
     def _leave_wait(self, lease: Lease) -> None:
         self._waiting.discard(lease)
-        kind = self._remote.pop(lease, None)
-        if kind:
-            self.stats["waiting_" + kind] -= 1
         self._resuming.pop(lease, None)
         self._ready_at.pop(lease, None)
 
-    def _resume_ready(self) -> None:
-        if not self._resuming:
-            return
-        tenants = self._tenant_usage() if self.tenant_concurrency else Counter()
-        # PG can reserve only one slot. Other slots are still usable while
-        # waiting for the result. Remote calls already hold their tenant quota.
-        used = len(self._running) - len(self._waiting) + int(self._reserving)
-        for lease, ticket in tuple(self._resuming.items()):
-            if used >= self.concurrency:
-                break
-            tenant = lease.scope.tenant_id
-            if lease not in self._remote:
-                if self.tenant_concurrency and (self._reserving or tenants[tenant] >= self.tenant_concurrency):
+    def _resume_grants(self) -> None:
+        """Give answered approvals their slots back before admitting new sessions."""
+        # A reservation counts immediately. Its tenant is unknown until PG
+        # returns, so don't grant a second slot against the same tenant limit.
+        if self._resuming and not (self.tenant_concurrency and self._reserving):
+            used = len(self._running) - len(self._waiting) + int(self._reserving)
+            tenants = self._tenant_usage() if self.tenant_concurrency else Counter()
+            for lease, ticket in tuple(self._resuming.items()):
+                if used >= self.concurrency:
+                    break
+                tenant = lease.scope.tenant_id
+                if self.tenant_concurrency and tenants[tenant] >= self.tenant_concurrency:
                     continue
+                if self._revoked[lease].is_set():
+                    continue
+                self.stats["resume_ms"] += int((time.monotonic() - self._ready_at[lease]) * 1000)
+                self.stats["resumed"] += 1
+                self._leave_wait(lease)
+                ticket.set()
+                used += 1
                 tenants[tenant] += 1
-            self.stats["resume_ms"] += int((time.monotonic() - self._ready_at[lease]) * 1000)
-            self.stats["resumed"] += 1
-            self._leave_wait(lease)
-            ticket.set()
-            used += 1
-        self.stats["waiting_grants"] = len(self._waiting) - len(self._remote)
+        self.stats["waiting_grants"] = len(self._waiting)
         self.stats["resuming"] = len(self._resuming)
 
     async def _renew(self, lease: Lease) -> None:
         while True:
-            await asyncio.sleep(self.lease_seconds / 3)
+            try:
+                await asyncio.wait_for(self._revoked[lease].wait(), self.lease_seconds / 3)
+                raise LostLease(lease.key)
+            except asyncio.TimeoutError:
+                pass
             deadline = await asyncio.to_thread(self.db.renew, lease, self.lease_seconds)
             sender = self.coordinator.sender
             if sender and lease in sender.active:
@@ -137,70 +124,67 @@ class Worker:
         assert self.coordinator is not None
 
         def can_continue() -> bool:
-            # A parked peer uses an in-flight slot, not this turn's foreground
-            # slot. A ready peer still has priority over another prompt.
-            used = len(self._running) - len(self._waiting) + int(self._reserving)
-            if (self.stopping.is_set() or self._resuming or lease in self._waiting
-                    or used > self.concurrency or len(self._running) > self._limit()):
+            if self.stopping.is_set() or self._resuming or lease in self._waiting:
+                return False
+            if self._channel and self._channel.backlogged:
+                return False
+            if any(sid != lease.key for sid in self._hints):
                 return False
             return not self.tenant_concurrency or self._tenant_usage()[lease.scope.tenant_id] <= self.tenant_concurrency
 
-        # Contexts can outlive the run (e.g. a shielded device reply).
-        # A closed owner must never lend or reacquire a slot.
+        # A shielded permission callback can outlive the run.
         live = continuous
-        pending: Counter[str] = Counter()
-
-        def notify(kind: str, change: int) -> asyncio.Event | None:
-            if not live:
-                return None
-            if change > 0:
-                if not pending and lease not in self._waiting:
-                    self._waiting.add(lease)
-                    if kind != "grant":
-                        self._remote[lease] = kind
-                        self.stats["waiting_" + kind] += 1
-                        self.stats[kind + "_yields"] += 1
-                pending[kind] += 1
-            elif change < 0:
-                if not pending[kind]:
-                    return self._resuming.get(lease)
-                pending[kind] -= 1
-                if not pending[kind]:
-                    del pending[kind]
-            elif kind != "model" or self._remote.get(lease) != "model" or lease in self._resuming:
-                return self._resuming.get(lease)
-            # A timed-out read can still be draining when its retry starts.
-            # Re-enter now, but keep the old pending count until cleanup ends.
-            if change <= 0 and lease in self._waiting and lease not in self._resuming:
-                self._resuming[lease] = asyncio.Event()
-                self._ready_at[lease] = time.monotonic()
-            self._resume_ready()
-            self._wait_state()
-            return self._resuming.get(lease)
+        pending = 0
 
         def permission(owner: Lease, change: int) -> asyncio.Event | None:
-            return notify("grant", change) if owner == lease else None
+            nonlocal pending
+            if not live or owner != lease or self._revoked[lease].is_set():
+                return None
+            if change > 0:
+                if not pending:
+                    self._waiting.add(lease)
+                pending += 1
+            elif change < 0 and pending:
+                pending -= 1
+                # The first answer can do work while sibling prompts are
+                # outstanding. All concurrent answers share this same ticket.
+                if lease in self._waiting and lease not in self._resuming:
+                    self._resuming[lease] = asyncio.Event()
+                    self._ready_at[lease] = time.monotonic()
+            else:
+                return self._resuming.get(lease)
+            self._resume_grants()
+            self._capacity.set()
+            self.changed.set()
+            return self._resuming.get(lease)
 
         token = grant_wait.set(permission)
-        io_token = remote_wait.set(notify if continuous else None)
         try:
             await self.coordinator.run(lease, max_batches=4 if continuous else 1,
-                                        can_continue=can_continue, stopping=self.stopping.is_set,
-                                        saturated_after_release=lambda: self._saturated(lease))
+                                        can_continue=can_continue, stopping=self.stopping.is_set)
         finally:
             live = False
-            remote_wait.reset(io_token)
             grant_wait.reset(token)
             if lease in self._resuming:
                 self.stats["resume_abandoned"] += 1
                 self._resuming.pop(lease)
                 self._ready_at.pop(lease)
                 self.stats["resuming"] = len(self._resuming)
-            # A cancelled waiter has no runnable foreground. Keep it excluded
-            # until complete() removes the owner after its fenced release.
+            # A cancelled approval stays excluded until the fenced release.
 
     async def _owned(self, lease: Lease, *, reserved: bool = False) -> None:
+        if not reserved:
+            self._revoked[lease] = asyncio.Event()
+        try:
+            await self._execute(lease, reserved=reserved)
+        finally:
+            self._revoked.pop(lease)
+
+    async def _execute(self, lease: Lease, *, reserved: bool) -> None:
         if reserved:
+            if self.stopping.is_set() or self._revoked[lease].is_set():
+                await asyncio.to_thread(self.db.abandon_reservation, lease)
+                return
             # A slow Mongo claim or cold recovery must not stall other sessions.
             before_bind = time.monotonic()
             try:
@@ -215,7 +199,7 @@ class Worker:
                     self.stats["release_failures"] += 1
                 return
         # Shutdown may race with reservation or a slow log acquisition.
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self._revoked[lease].is_set():
             await self._release(lease, 0)
             return
         work = asyncio.create_task(self._run(lease, continuous=reserved))
@@ -232,6 +216,8 @@ class Worker:
             self.stats["lost_lease"] += 1
         except Exception as exc:
             self.stats["run_failures"] += 1
+            if lease.binding:
+                wakeup.publish(lease.key, lease.binding)
             delay = 1.0
             _log.warning("assistant run deferred (%s)", _fault(exc))
         finally:
@@ -244,220 +230,201 @@ class Worker:
 
     async def _release(self, lease: Lease, delay: float) -> None:
         try:
-            await asyncio.to_thread(self.db.release, lease, delay)
+            ready = await asyncio.to_thread(self.db.release, lease, delay)
+            if ready and not delay and lease in self._revoked and not self._revoked[lease].is_set():
+                if self._channel and lease.binding:
+                    self._channel.requeue(lease.key, lease.binding)
+                else:
+                    self.offer(lease.key, binding=lease.binding)
         except LostLease:
             pass
         except Exception as exc:
             _log.warning("lease release deferred (%s)", type(exc).__name__)
 
-    async def once(self) -> bool:
-        lease = await asyncio.to_thread(self.db.claim, self.name, self.lease_seconds)
-        if not lease:
-            return False
-        await self._owned(lease)
-        return True
-
-    async def _loop(self, name: str, action, pause: float, *, io: bool = False) -> None:
-        stop = self._stop_io if io else self.stopping
-        delay = pause
-        active_until = 0.0
-        while not stop.is_set():
-            try:
-                if name == "published":
-                    self.published.clear()
-                n = await action()
-                self.stats[name + "_polls"] += 1
-                if n:
-                    self.stats[name] += int(n)
-                    delay = pause
-                    if name == "received":
-                        # Short gaps between turns are still interactive traffic.
-                        active_until = time.monotonic() + 2
-                    if name != "published" or n >= 64:
-                        continue
-                if name == "claims" and self.runtime:
-                    self.runtime.cache.evict()
-            except Exception as exc:
-                self.stats[name + "_failures"] += 1
-                _log.warning("%s temporarily unavailable (%s)", name, type(exc).__name__)
-                await asyncio.sleep(0.5)
-            if name == "published":
-                try:
-                    await asyncio.wait_for(self.published.wait(), delay)
-                    delay = pause
-                    await asyncio.sleep(.004)  # coalesce outputs from concurrent sessions
-                except asyncio.TimeoutError:
-                    delay = min(.2, delay * 2)
-            else:
-                await asyncio.sleep(delay)
-                if name == "received" and time.monotonic() > active_until:
-                    delay = min(.12, delay * 2)
-
     @property
     def free(self) -> int:
-        return max(0, self._limit() - self._busy - len(self._hints))
+        if self.stopping.is_set():
+            return 0
+        # Recovery and admission can both offer the same sid. Keep its hint
+        # for a possible follow-up, but charge only independently runnable sids.
+        remaining = self._limit() - len(self._running) - int(self._reserving)
+        if remaining <= 0 or not self._hints:
+            return max(0, remaining)
+        queued = self._hints.keys() - {lease.key for lease in self._running.values()}
+        if self._reservation:
+            queued.discard(self._reservation[0])
+        return max(0, remaining - len(queued))
 
-    def publish(self) -> None:
-        self.published.set()
-        self.changed.set()
+    def queued(self, sid: str) -> bool:
+        # Deferred tenant work can acquire control-only eligibility while
+        # its tenant stays saturated. It still needs deadline discovery.
+        return sid in self._hints
 
-    def offer(self, sid: str, control: bool = False) -> bool:
-        """Hints are disposable. No capacity or ownership is granted over IPC."""
+    def dispatch(self, sid: str, owner: str, binding: str, epoch: int, channel: str, body: dict) -> None:
+        if owner == self.name:
+            wakeup.deliver(sid, binding, epoch, channel, body)
+
+    def offer(self, sid: str, control: bool = False, *, binding: str | None = None) -> bool:
+        """Keep one local ticket per session. Control messages never wait for capacity."""
+        if not sid:
+            return False
         if control:
             wakeup.signal(sid)
             return True
         if self.stopping.is_set():
             return False
-        if sid and sid not in self._hints:
-            if not self.free:
-                self._refill = True
-                self._capacity.set()
+        self._deferred.pop(sid, None)
+        if sid not in self._hints and len(self._hints) + len(self._deferred) >= max(1024, 64 * self.concurrency):
+            self.stats["queue_full"] += 1
+            if not self._deferred:
                 return False
-            self._hints[sid] = None
-        if not sid:
-            self._refill = True
+            # A tenant at its limit must not fill every slot with blocked work.
+            # The connection's repair pass can offer the displaced ticket again.
+            self._deferred.popitem()
+        self._hints[sid] = binding
         self._capacity.set()
+        self.changed.set()
         return True
+
+    def detach(self, sid: str, binding: str) -> None:
+        """A delayed close for the old connection must spare its replacement."""
+        if self._hints.get(sid) == binding:
+            del self._hints[sid]
+        if sid in self._deferred and self._deferred[sid][0] == binding:
+            del self._deferred[sid]
+        if self._reservation == (sid, binding):
+            self._reservation = None
+        for lease, revoked in self._revoked.items():
+            if (lease.key, lease.binding) == (sid, binding):
+                revoked.set()
+        self._capacity.set()
+        self.changed.set()
 
     async def _schedule(self) -> None:
         running = self._running
-        local_streak = 0
-        oldest_first = False
 
         def complete(task: asyncio.Task) -> None:
-            nonlocal oldest_first
-            # Drain the oldest eligible work across all slots released together.
-            # A global miss restores direct hints for idle capacity.
-            oldest_first = True
-            lease = running.pop(task, None)
+            lease = running.pop(task)
+            self._revoked.pop(lease, None)
             if lease in self._waiting:
                 self._leave_wait(lease)
-                self._wait_state()
-            self._resume_ready()
-            self._busy = len(running) + int(self._reserving)
-            self._refill = True
+            self._resume_grants()
             self._capacity.set()
             self.changed.set()
 
-        async def dispatch() -> bool:
-            nonlocal local_streak, oldest_first
-            # An idle process sleeps through normal traffic assigned elsewhere.
-            # Release, deadline recovery and periodic oldest-first turns keep
-            # dropped hints and older sessions runnable under continuous load.
+        try:
             while not self.stopping.is_set():
                 self._capacity.clear()
-                if len(running) < self._limit():
-                    if self._refill or self._hints:
-                        break
+                full = self._saturated()
+                for sid, (binding, blocked) in tuple(self._deferred.items()):
+                    if not set(blocked).issubset(full):
+                        self._hints[sid] = binding
+                        del self._deferred[sid]
+                busy = {lease.key for lease in running.values()}
+                sid = next((key for key in self._hints if key not in busy), None)
+                if sid is None or len(running) >= self._limit():
                     try:
-                        interval = .15 if self.role == "runner" and not self.internal else .8
-                        await asyncio.wait_for(self._capacity.wait(), interval)
+                        await asyncio.wait_for(self._capacity.wait(), 30)
                     except asyncio.TimeoutError:
-                        self._refill = True
-                else:
-                    await self._capacity.wait()
-            if self.stopping.is_set():
-                return False
-            full = self._saturated()
-            sid = None
-            if self._hints and not oldest_first and local_streak < 8:
-                sid = next(iter(self._hints))
-                self._hints.pop(sid)
-                local_streak += 1
-            else:
-                self._refill = False
-                oldest_first = False
-                local_streak = 0
-            self._reserving = True
-            self._busy = len(running) + 1
-            try:
-                lease = await asyncio.to_thread(self.db.reserve, self.name, self.lease_seconds,
-                                                saturated=full, sid=sid)
-                if not lease:
-                    return False
-                self._hints.pop(lease.key, None)
-                if sid is None:
-                    oldest_first = True
-                    self._refill = True  # drain existing backlog while there is room
-                task = asyncio.create_task(self._owned(lease, reserved=True))
-                running[task] = lease
-                task.add_done_callback(complete)
-                return True
-            finally:
-                self._reserving = False
-                self._resume_ready()
-                self._busy = len(running)
-                self.changed.set()
-
-        try:
-            await self._loop("claims", dispatch, 0)
+                        self.runtime.cache.evict()
+                    continue
+                binding = self._hints.pop(sid)
+                self._reserving = True
+                self._reservation = (sid, binding)
+                try:
+                    lease = await asyncio.to_thread(self.db.reserve, self.name, self.lease_seconds,
+                                                    sid=sid, binding=binding, saturated=full)
+                    self.stats["claim_attempts"] += 1
+                    if self._reservation is None:
+                        if lease:
+                            await asyncio.to_thread(self.db.abandon_reservation, lease)
+                    elif lease:
+                        self.stats["claims"] += 1
+                        # Register before scheduling, so an immediate disconnect
+                        # can revoke a lease even before its task starts.
+                        self._revoked[lease] = asyncio.Event()
+                        task = asyncio.create_task(self._owned(lease, reserved=True))
+                        running[task] = lease
+                        task.add_done_callback(complete)
+                    elif full and sid not in self._hints:
+                        self._deferred[sid] = (binding, full)
+                except Exception as exc:
+                    self.stats["claim_failures"] += 1
+                    _log.warning("reservation deferred (%s)", _fault(exc))
+                    if self._reservation and sid not in self._hints:
+                        self.offer(sid, binding=binding)
+                    await asyncio.sleep(.25)
+                finally:
+                    self._reservation = None
+                    self._reserving = False
+                    self._resume_grants()
+                    self.changed.set()
             await asyncio.gather(*running)
         finally:
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
 
-    async def serve(self, transport: EventSource | None, *, runners: RunnerPool | None = None) -> None:
-        tasks = []
-        if self.role != "runner" and transport is None:
-            raise ValueError("missing cloud relay")
-        if runners:
-            self.published = runners.published
-        live_sender = None
-        if isinstance(transport, EventSource):
-            transport.output_stats = self.stats
-            if self.coordinator:
-                self.coordinator.sender = LiveSender(transport, self.concurrency)
-                live_sender = asyncio.create_task(self.coordinator.sender.serve())
-                tasks.append(live_sender)
-
-        def notify(sid: str, owner: str) -> bool:
-            if runners:
-                return runners.offer(sid, owner)
-            if self.runtime and (not owner or owner == self.name):
-                return self.offer(sid, bool(owner))
-            return False
-
-        def admitted(sid: str, owner: str, ready: bool, control: bool) -> str:
-            if control or not ready:
-                self.publish()
-            if owner:
-                if control and not notify(sid, owner):
-                    return owner + ":" + sid
-            elif ready and not notify(sid, ""):
-                return "ready"
-            return ""
-
-        if transport and self.role in ("all", "relay", "receiver"):
-            if isinstance(transport, EventSource):
-                transport.on_admit = admitted
-                if runners or self.runtime:
-                    tasks.append(asyncio.create_task(self._loop(
-                        "notices", lambda: transport.listen(notify, self._stop_io), 1, io=True)))
-            tasks.append(asyncio.create_task(self._loop("received", transport.receive, .04, io=True)))
-            tasks.append(asyncio.create_task(self._loop("authority_checks", transport.answer_authority, .01, io=True)))
-        if transport and self.role in ("all", "relay", "publisher"):
-            tasks.append(asyncio.create_task(self._loop("published", transport.publish, .04, io=True)))
-            if transport.output_ack:
-                tasks.append(asyncio.create_task(self._loop("replayed", transport.reconcile, .5, io=True)))
-        scheduler = None
-        if runners:
-            scheduler = asyncio.create_task(runners.serve(self.stopping))
-        elif self.runtime:
-            scheduler = asyncio.create_task(self._schedule())
-        if scheduler:
-            tasks.append(scheduler)
-        if self.runtime and self.db.mongo is not None and self.db.compact_interval:
-            async def maintain() -> None:
+    async def _maintain(self) -> None:
+        while not self.stopping.is_set():
+            try:
                 outcome = await asyncio.to_thread(log_binding.maintain_one, self.db, self.name, self.lease_seconds)
                 if outcome:
                     self.stats["log_" + outcome] += 1
+            except Exception as exc:
+                self.stats["maintenance_failures"] += 1
+                _log.warning("maintenance deferred (%s)", _fault(exc))
+            try:
+                await asyncio.wait_for(self.stopping.wait(), 1)
+            except asyncio.TimeoutError:
+                pass
 
-            tasks.append(asyncio.create_task(self._loop("maintenance", maintain, 1.0)))
-        unsubscribe = wakeup.on_publish(self.publish)
+    async def serve_runner(self) -> None:
+        """A private subprocess receives only its own parent's commands."""
+        channel = RunnerChannel(self)
+        self._channel = channel
+        channel.listen()
+        await self.serve(channel)
+
+    async def serve(self, transport, *, runners: RunnerPool | None = None) -> None:
+        if bool(self.runtime) == bool(runners):
+            raise ValueError("expected one local execution strategy")
+
+        def admitted(sid: str, owner: str, ready: bool, control: bool) -> None:
+            binding = transport.binding(sid)
+            if not binding:
+                return
+            if control or not ready:
+                transport.notify_output(sid)
+            if ready and not owner:
+                (runners or self).offer(sid, binding=binding)
+
+        tasks = []
+        if transport:
+            if self.coordinator:
+                self.coordinator.sender = LiveSender(transport, self.db)
+            if not isinstance(transport, RunnerChannel):
+                transport.dispatch = (runners or self).dispatch
+                transport.queued = (runners or self).queued
+                transport.on_admit = admitted
+                transport.on_detach = (runners or self).detach
+        if runners:
+            runners.transport = transport
+            tasks.append(asyncio.create_task(runners.serve(self.stopping)))
+        else:
+            tasks.append(asyncio.create_task(self._schedule()))
+            if self.db.mongo is not None and self.db.compact_interval:
+                tasks.append(asyncio.create_task(self._maintain()))
+        heartbeat = None
+        if isinstance(transport, RunnerChannel):
+            heartbeat = asyncio.create_task(transport.report())
+        unsubscribe = wakeup.on_publish(transport.notify_output) if transport else None
         stop = asyncio.create_task(self.stopping.wait())
+        watched = [stop, *tasks]
+        if heartbeat:
+            watched.append(heartbeat)
         try:
-            done, _ = await asyncio.wait([stop, *tasks], return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
             if not self.stopping.is_set():
                 for task in done:
                     task.result()
@@ -466,27 +433,17 @@ class Worker:
             self.stopping.set()
             self._capacity.set()
             stop.cancel()
-            await asyncio.gather(stop, return_exceptions=True)
-            deadline = time.monotonic() + self.drain_seconds
-            # In-flight device requests still need publication, admission checks
-            # and replies while the scheduler drains its current leases.
-            if scheduler:
-                await asyncio.wait([scheduler], timeout=self.drain_seconds)
-            self._stop_io.set()
-            if live_sender:
-                live_sender.cancel()
-                self.coordinator.sender = None
-            unsubscribe()
-            self.published.set()
-            _, running = await asyncio.wait(tasks, timeout=max(0, deadline - time.monotonic()))
-            for task in running:
+            _, pending = await asyncio.wait(tasks, timeout=self.drain_seconds)
+            for task in pending:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(stop, *tasks, return_exceptions=True)
+            if unsubscribe:
+                unsubscribe()
+            if heartbeat:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+                transport.close()
+            if self.coordinator:
+                self.coordinator.sender = None
             if self.runtime:
                 self.runtime.cache.evict(all_logs=True)
-            if transport and self.role in ("all", "relay", "publisher") and time.monotonic() < deadline:
-                try:
-                    count = await asyncio.wait_for(transport.publish(), deadline - time.monotonic())
-                    self.stats["published"] += count
-                except Exception:
-                    self.stats["published_failures"] += 1  # A successor owns the durable backlog.

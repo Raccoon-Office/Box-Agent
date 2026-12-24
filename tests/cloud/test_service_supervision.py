@@ -64,27 +64,39 @@ async def test_one_instance_replaces_failed_runner_and_keeps_serving(tmp_path, s
 
 
 @pytest.mark.asyncio
-async def test_five_slots_hold_at_most_ten_slow_model_calls_across_runners(tmp_path, store, scope):
-    async with local_client(tmp_path, store, concurrency=5) as client:
+async def test_five_slots_admit_only_five_slow_model_calls_across_runners(tmp_path, store, scope):
+    capacity = 5
+    sessions = [f"capacity-{i}" for i in range(2 * capacity + 1)]
+    async with local_client(tmp_path, store, concurrency=capacity) as client:
         client.model_gate.clear()
         try:
-            for i in range(11):
-                key = f"capacity-{i}"
+            for key in sessions:
                 client.script.append("ok")
-                await client.send(replace(scope, session_id=key), key, dict(
+                await client.send(replace(scope, session_id=key, user_id=key), dict(
                     id=key, method="session/prompt", params=dict(sessionId=key,
                         prompt=[dict(type="text", text=key)], _meta=dict(turnId=key))))
-            await client.until(lambda: len(client.requests) >= 10)
+            await client.until(lambda: len(client.requests) >= capacity)
             async with httpx.AsyncClient(trust_env=False) as http:
                 for _ in range(30):
                     reply = await http.get(f"http://127.0.0.1:{client.worker.probe_port}/metrics")
                     metrics = reply.raise_for_status().json()
-                    if metrics.get("waiting_model", 0) >= 10:
+                    if metrics.get("active", 0) >= capacity:
                         break
                     await asyncio.sleep(.1)
-            assert metrics["worker_concurrency"] == 5
-            assert metrics["active"] == metrics["waiting_model"] == len(client.requests) == 10
+            assert metrics["worker_concurrency"] == metrics["active"] == capacity
+            # Give the other accepted sessions time to contend for a slot
+            # while all admitted model requests are still waiting for bytes.
+            await asyncio.sleep(.3)
+            assert len(client.requests) == capacity
+            assert not any("result" in p or "error" in p for _, p in client.outputs)
         finally:
             client.model_gate.set()
-        await client.until(lambda: sum("result" in p for _, p in client.outputs) == 11)
-        assert len(client.requests) == 11
+        await client.until(lambda: sum("result" in p or "error" in p for _, p in client.outputs) >= len(sessions))
+        await client.until(client.all_sent)
+        assert len(client.requests) == len(sessions)
+        replies = [(r, p) for r, p in client.outputs if "result" in p or "error" in p]
+        assert sorted(p["id"] for _, p in replies) == sorted(sessions)
+        for owner, packet in replies:
+            assert owner.user_id == owner.session_id == packet["id"]
+            assert packet["result"]["stopReason"] == "end_turn"
+            assert packet["result"]["_meta"]["turnId"] == packet["id"]

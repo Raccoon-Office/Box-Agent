@@ -4,7 +4,6 @@ from dataclasses import replace
 
 import pytest
 
-from test_acp_relay import send
 from test_lease_reuse import Recorder
 from test_worker import Gate, setup
 
@@ -18,79 +17,50 @@ def older_peer(db, enqueue, scope):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [
-    "pending", "lost", "busy", "delayed", "quarantine", "blocked", "full", "newer", "full_lost_with_stop",
-])
-async def test_new_prompt_yields_only_to_an_older_eligible_session(db, enqueue, scope, mode):
+async def test_an_unrelated_database_row_does_not_preempt_the_local_session(db, enqueue, scope):
     first = enqueue()
     lease = db.claim("host", 60)
     second = enqueue()
-    if mode == "blocked":
-        peer = replace(scope, tenant_id="other", session_id="waiting")
-        send(db, peer, 1)
-    else:
-        peer = older_peer(db, enqueue, scope)
-    if mode in ("lost", "busy", "blocked", "full_lost_with_stop"):
-        other = db.reserve("peer", 60, sid=peer.key)
-        run = db.start(other, 1)
-        if mode == "blocked":
-            for _ in range(3):
-                db.record_failure(run)
-            db.release(other)
-            send(db, peer, 2)
-            with db.tx() as tx:
-                assert tx.one("SELECT state FROM agent_runs WHERE sid=?", peer.key)["state"] == "blocked"
-                tx.execute("UPDATE agent_sessions SET ready=? WHERE sid=?", tx.now() - 2, peer.key)
-        elif mode in ("lost", "full_lost_with_stop"):
-            if mode == "full_lost_with_stop":
-                enqueue("run.cancel", target=peer, runId=run.run_id)
-            with db.tx() as tx:
-                tx.execute("UPDATE agent_sessions SET expires=0 WHERE sid=?", peer.key)
-    if mode == "quarantine":
-        with db.tx() as tx:
-            tx.execute("INSERT INTO agent_log_quarantine VALUES (?, 'invalid', ?)", peer.key, tx.now())
-    if mode in ("delayed", "newer"):
-        with db.tx() as tx:
-            if mode == "newer":
-                tx.execute("UPDATE agent_inbox SET received=received-5000 WHERE sid=?", lease.key)
-            else:
-                tx.execute("UPDATE agent_sessions SET ready=? WHERE sid=?", tx.now() + 60, peer.key)
+    peer = older_peer(db, enqueue, scope)
     app = Recorder(db)
-    loop = asyncio.get_running_loop()
-
-    def saturated():
-        assert asyncio.get_running_loop() is loop
-        return (peer.tenant_id,) if mode in ("full", "full_lost_with_stop") else ()
-
-    await app.coordinator.run(lease, max_batches=4, saturated_after_release=saturated)
-    assert app.batches[0].events == [first]
-    if mode in ("pending", "lost"):
-        assert len(app.batches) == 1
-        db.release(lease)
-        assert db.claim("next", 60).scope == peer
-        assert db.start(db.claim("return", 60), 1).events == [second]
-    else:
-        assert [b.events for b in app.batches] == [[first], [second]]
+    await app.coordinator.run(lease, max_batches=4)
+    assert [batch.events for batch in app.batches] == [[first], [second]]
+    assert db.reserve("peer", 30, sid=peer.key).scope == peer
 
 
-def test_yield_preserves_followup_age_without_overriding_backoff(db, batch, scope, enqueue):
-    db.finish(batch, "completed", {})
-    first = older_peer(db, enqueue, scope)
+@pytest.mark.asyncio
+async def test_local_peer_interrupts_reuse_and_followup_returns_to_the_queue(db, enqueue, scope, monkeypatch):
+    worker = setup(db, Gate())
+    worker.concurrency = 1
+    seen = []
+
+    async def process(batch):
+        seen.append(batch.lease.scope)
+        if len(seen) == 1:
+            peer = older_peer(db, enqueue, scope)
+            enqueue()
+            worker.offer(peer.key)
+        db.finish(batch, "completed", {})
+        if len(seen) == 3:
+            worker.stopping.set()
+
+    monkeypatch.setattr(worker.application, "process", process)
     enqueue()
-    last = replace(scope, session_id="newest")
-    enqueue(target=last)
-    with db.tx() as tx:
-        tx.execute("UPDATE agent_inbox SET received=? WHERE sid=? AND state='pending'",
-                   int((tx.now() - 1) * 1000), scope.key)
-        tx.execute("UPDATE agent_sessions SET ready=? WHERE sid=?", tx.now() - .5, last.key)
-    assert db.start(batch.lease, 1, continuing=True) is None
-    db.release(batch.lease)
-    assert db.claim("first", 60).scope == first
-    middle = db.claim("middle", 60)
-    assert middle.scope == scope
-    db.release(middle, delay=60)
-    assert db.claim("last", 60).scope == last
-    assert db.claim("early", 60) is None
+    worker.offer(scope.key)
+    try:
+        await asyncio.wait_for(worker._schedule(), 4)
+        assert [s.session_id for s in seen] == [scope.session_id, "waiting", scope.session_id]
+    finally:
+        await worker.application.api.close()
+
+
+def test_released_work_is_ready_immediately_unless_delayed(db, batch, scope, enqueue):
+    db.finish(batch, "completed", {})
+    enqueue()
+    assert db.release(batch.lease)
+    lease = db.reserve("next", 30, sid=scope.key)
+    assert not db.release(lease, delay=60)
+    assert db.reserve("early", 30, sid=scope.key) is None
 
 
 @pytest.mark.parametrize("kind", ["memory.revoked", "run.cancel", "acp.decision"])
@@ -121,6 +91,33 @@ async def test_capacity_snapshot_excludes_own_slot_and_waiting_grants(db, scope,
 
 
 @pytest.mark.asyncio
+async def test_duplicate_hint_does_not_hide_a_free_slot_from_the_parent(db, scope, enqueue):
+    worker = setup(db, Gate())
+    worker.concurrency = 2
+    try:
+        enqueue()
+        lease = db.claim("running", 60)
+        # A recovery hint may reach the child while the initial offer is
+        # reserving the very same session or after it started.
+        worker._reserving = True
+        worker._reservation = (scope.key, "ws")
+        worker.offer(scope.key, binding="ws")
+        assert worker.free == 1
+        worker._reserving = False
+        worker._reservation = None
+        worker._running[object()] = lease
+        assert worker.free == 1
+        worker.offer("unrelated", binding="peer")
+        assert worker.free == 0
+        worker._running.clear()
+        assert worker.free == 0  # Both hints are now independently runnable.
+        worker.detach(scope.key, "ws")
+        assert worker.free == 1
+    finally:
+        await worker.application.api.close()
+
+
+@pytest.mark.asyncio
 async def test_released_slot_prefers_waiting_session_over_fresh_local_hint(db, enqueue, scope, monkeypatch):
     worker = setup(db, Gate())
     worker.concurrency = 1
@@ -134,11 +131,11 @@ async def test_released_slot_prefers_waiting_session_over_fresh_local_hint(db, e
         seen.append(lease.scope)
         current = db.start(lease, 1)
         if len(seen) == 1:
-            older_peer(db, enqueue, scope)
+            worker.offer(older_peer(db, enqueue, scope).key)
             peer = replace(scope, session_id="recent")
             enqueue(target=peer)
             # Simulate an IPC hint that was already buffered when capacity filled.
-            worker._hints[peer.key] = None
+            worker.offer(peer.key)
         db.finish(current, "completed", {})
         db.release(lease)
         if len(seen) == 3:
@@ -170,7 +167,7 @@ async def test_two_simultaneous_releases_drain_both_older_sessions_first(db, enq
         if len(seen) == 2:
             for peer in peers[2:]:
                 enqueue(target=peer)
-            worker._hints[peers[-1].key] = None
+                worker.offer(peer.key)
             gate.set()
         await gate.wait()
         db.finish(current, "completed", {})
@@ -185,4 +182,54 @@ async def test_two_simultaneous_releases_drain_both_older_sessions_first(db, enq
         assert set(seen[2:4]) == set(peers[2:4])
         assert seen[-1] == peers[-1]
     finally:
+        await worker.application.api.close()
+
+
+@pytest.mark.asyncio
+async def test_child_yields_followup_to_older_parent_queue_even_without_local_waiters(
+        db, enqueue, scope, monkeypatch):
+    from box_agent.cloud.supervisor import RunnerChannel, RunnerPool, layout
+
+    worker = setup(db, Gate())
+    worker._channel = channel = RunnerChannel(worker)
+    pool = RunnerPool(layout(2, 0, 0, 1))
+    pool._reports[0] = asyncio.get_running_loop().time(), {}
+    monkeypatch.setattr(pool, "_command", lambda i, *args: channel._command(*args) or True)
+    assert pool.offer("older", binding="other")
+    assert channel.backlogged and not worker._hints
+    assert db.bind(scope.user_id, "active", sid=scope.key)
+    enqueue()
+    lease = db.reserve(worker.name, 30, sid=scope.key, binding="active")
+    seen = []
+
+    async def process(batch):
+        seen.append(batch.run_id)
+        if len(seen) == 1:
+            enqueue()
+        db.finish(batch, "completed", {})
+
+    monkeypatch.setattr(worker.application, "process", process)
+    try:
+        worker._revoked[lease] = asyncio.Event()
+        await asyncio.wait_for(worker._owned(lease, reserved=True), 3)
+        assert len(seen) == 1 and not worker._hints
+        sent = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(channel, "_write", lambda data: loop.call_soon_threadsafe(sent.put_nowait, data))
+        reporter = asyncio.create_task(channel.report())
+        try:
+            payload = await asyncio.wait_for(sent.get(), 2)
+        finally:
+            reporter.cancel()
+            await asyncio.gather(reporter, return_exceptions=True)
+        assert payload["requeue"] == {scope.key: "active"}
+        pool._free[0] = 1
+        for sid, binding in payload["requeue"].items():
+            pool.offer(sid, binding=binding)
+        assert list(worker._hints) == ["older"] and channel.backlogged
+        pool._free[0] = 1
+        pool._dispatch()
+        assert list(worker._hints) == ["older", scope.key] and not channel.backlogged
+    finally:
+        channel.close()
         await worker.application.api.close()

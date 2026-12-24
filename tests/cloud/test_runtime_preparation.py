@@ -9,7 +9,7 @@ from box_agent.cloud.backend import BackendError
 from box_agent.cloud.database import SessionStore
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.session_log import SessionLogDurabilityError
-from test_acp_relay import send
+from test_acp_exchange import send
 from test_runtime import Model, backend_for, host
 
 
@@ -147,6 +147,24 @@ async def test_stop_before_build_skips_the_log_entirely(chat, db, enqueue):
     assert (await runtime.run(executor))[0] == "cancelled"
     db.mongo.read.assert_not_called()
     db.mongo.append.assert_not_called()
+
+
+async def test_stop_committed_during_input_without_a_hint_prevents_kernel_start(chat, enqueue):
+    from box_agent.cloud.runtime import AgentSession
+
+    runtime, executor = chat
+    append = AgentSession.add_user_input
+
+    async def stop_after_append(session, *args, **kwargs):
+        await append(session, *args, **kwargs)
+        with patch("cloud_db.wakeup.signal"):
+            enqueue("run.cancel", runId=executor.batch.run_id)
+
+    with (patch.object(AgentSession, "add_user_input", stop_after_append),
+          patch("box_agent.cloud.runtime.AgentService.start") as start):
+        assert (await runtime.run(executor))[0] == "cancelled"
+        start.assert_not_called()
+    assert not runtime.llm.requests
 
 
 async def test_read_failure_propagates_without_model_or_partial_cache(chat, db):

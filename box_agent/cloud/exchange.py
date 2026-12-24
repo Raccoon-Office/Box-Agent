@@ -17,19 +17,36 @@ if TYPE_CHECKING:
     from .database import Database, Tx
 
 
-def _enqueue(tx: Tx, scope: Scope, rid: str, frames: list[Json], *, log_size: int | None = None) -> None:
+def _enqueue(tx: Tx, scope: Scope, rid: str, frames: list[Json], *, log_size: int | None = None,
+             prior: int | None = None) -> str | None:
     """Allocate one contiguous range under the session lock, including the final log size if pending."""
     sid = scope.key
     if not frames:
         if log_size is not None:
             tx.execute("UPDATE agent_sessions SET log_size=? WHERE sid=?", log_size, sid)
-        return
-    if log_size is None:
-        end = tx.one("UPDATE agent_sessions SET outputs=outputs+? WHERE sid=? RETURNING outputs",
-                     len(frames), sid)["outputs"]
-    else:
-        end = tx.one("UPDATE agent_sessions SET outputs=outputs+?,log_size=? WHERE sid=? RETURNING outputs",
-                     len(frames), log_size, sid)["outputs"]
+        return None
+    update = "UPDATE agent_sessions SET outputs=outputs+?"
+    params = [len(frames)]
+    if log_size is not None:
+        update += ",log_size=?"
+        params.append(log_size)
+    update += " WHERE sid=?"
+    if tx.postgres and prior is not None and len(frames) == 1:
+        # Settlement owns the session lock and knows the preceding sequence.
+        from .database import LostLease
+
+        seq = prior + 1
+        eid = digest(sid, seq)
+        body = encode(dict(scope=scope.wire(), sequence=seq, eventId=eid, **frames[0]))
+        inserted = tx.execute(
+            f"WITH counter AS ({update} AND outputs=? RETURNING sid,outputs) "
+            "INSERT INTO agent_outbox(sid,seq,eid,body,rid) SELECT sid,outputs,?,?,? FROM counter",
+            *params, sid, prior, eid, body, rid,
+        )
+        if not inserted.rowcount:
+            raise LostLease("unexpected output sequence")
+        return body
+    end = tx.one(update + " RETURNING outputs", *params, sid)["outputs"]
     # A following live chunk must not pass a reliable tool result or input echo.
     from .live import current
 
@@ -44,19 +61,22 @@ def _enqueue(tx: Tx, scope: Scope, rid: str, frames: list[Json], *, log_size: in
             seq += 1
             eid = digest(sid, seq)
             envelope = dict(scope=scope.wire(), sequence=seq, eventId=eid, **frame)
-            args.extend((sid, seq, eid, encode(envelope), rid))
-        values = ",".join("(?,?,?,?,?)" for _ in group)
-        tx.execute(f"INSERT INTO agent_outbox(sid,seq,eid,body,rid) VALUES {values}", *args)
+            body = encode(envelope)
+            packet = frame["packet"]
+            report = (rid if packet.get("method") == "_session/state_update"
+                      and packet["params"]["update"]["state"] == "idle" else None)
+            args.extend((sid, seq, eid, body, rid, report))
+        values = ",".join("(?,?,?,?,?,?)" for _ in group)
+        tx.execute(f"INSERT INTO agent_outbox(sid,seq,eid,body,rid,report_turn) VALUES {values}", *args)
+    return body if len(frames) == 1 else None
 
 
 def queue_packet(tx: Tx, scope: Scope, packet: Json, rid: str = "", *,
-                 epoch: int | None = None, deadline: int | None = None, boundary: str | None = None) -> None:
+                 boundary: str | None = None) -> None:
     """Non-model RPC responses share the session's durable output sequence."""
     frame: Json = {"packet": packet}
     if boundary:
         frame["boundary"] = boundary
-    if epoch is not None:
-        frame.update(runId=rid, ownerEpoch=epoch, deadlineAtMs=deadline)
     _enqueue(tx, scope, rid, [frame])
 
 
@@ -98,38 +118,6 @@ def queue_outputs(tx: Tx, batch: Batch, outputs: list[tuple[str, Json]]) -> list
     return [frame["packet"] for frame in frames]
 
 
-def queue_text(tx: Tx, batch: Batch, data: Json) -> list[Json]:
-    """PostgreSQL foreground delta. Check the writer and enqueue in one statement."""
-    from .database import LostLease
-
-    lease = batch.lease
-    frame, = _project_outputs(tx, batch, [("text", data)])
-    # Lock the session before testing the clock. A locking read of the Run
-    # also rechecks its state if a finish committed while this statement waited.
-    # The SID is lowercase hex. The hashed UTF-8 array is contracts.digest(sid, seq).
-    # Keep the projected payload as JSON text, including any escaped NULs.
-    row = tx.one("""
-        WITH locked AS MATERIALIZED (
-            SELECT sid,expires FROM agent_sessions WHERE sid=? AND owner=? AND epoch=? FOR UPDATE
-        ), active AS MATERIALIZED (
-            SELECT l.sid,l.expires,r.rid FROM locked l JOIN agent_runs r ON r.sid=l.sid
-            WHERE r.rid=? AND r.state='active' FOR SHARE OF r
-        ), allocated AS (
-            UPDATE agent_sessions s SET outputs=s.outputs+1 FROM active a
-            WHERE s.sid=a.sid AND a.expires>EXTRACT(EPOCH FROM clock_timestamp())
-            RETURNING s.sid,s.outputs AS seq,a.rid
-        ), packet AS (
-            SELECT *,encode(sha256(convert_to('["'||sid||'",'||seq||']','UTF8')),'hex') AS eid FROM allocated
-        )
-        INSERT INTO agent_outbox(sid,seq,eid,body,rid)
-        SELECT sid,seq,eid,?::text || ',"eventId":"' || eid || '","sequence":' || seq || '}',rid
-        FROM packet RETURNING seq
-    """, lease.key, lease.worker, lease.epoch, batch.run_id, encode(dict(scope=lease.scope.wire(), **frame))[:-1])
-    if row is None:
-        raise LostLease("writer expired or run no longer active")
-    return [frame["packet"]]
-
-
 def _has_text(tx: Tx, batch: Batch, *, current_message: bool) -> bool:
     """Legacy SQL streams can only veto a retry, never supply a prefix."""
     rows = tx.execute("SELECT body FROM agent_outbox WHERE sid=? AND rid=? ORDER BY seq DESC",
@@ -152,13 +140,8 @@ def has_prior_text(db: Database, batch: Batch) -> bool:
 
 
 def finish_acp(tx: Tx, batch: Batch, kind: str, payload: Json, silent: bool, *,
-               log_size: int | None = None) -> None:
+               log_size: int | None = None) -> str | None:
     """Settle input, card and output state while the session writer still holds the transaction."""
-    from .database import LostLease
-
-    sid, rid = batch.lease.key, batch.run_id
-    if not tx.one("SELECT 1 FROM agent_runs WHERE sid=? AND rid=? AND state='active'", sid, rid):
-        raise LostLease("run no longer active")
     frames = []
     foreground = batch.events[0]["acp"].get("turnId")
     full_reply = not foreground
@@ -170,6 +153,7 @@ def finish_acp(tx: Tx, batch: Batch, kind: str, payload: Json, silent: bool, *,
             if missing:
                 full_reply = missing == payload["text"]
                 frames.extend(_project_outputs(tx, batch, [("text", {"delta": missing})]))
+    if foreground or kind == "cancelled":
         frames.extend({"packet": packet} for packet in input_receipts.finish(tx, batch))
     if not silent:
         if kind == "waiting":
@@ -204,7 +188,7 @@ def finish_acp(tx: Tx, batch: Batch, kind: str, payload: Json, silent: bool, *,
         elif terminal and display:
             terminal[-1]["packet"]["params"]["_meta"]["messageDisplay"] = display
         frames.extend(terminal)
-    _enqueue(tx, batch.lease.scope, rid, frames, log_size=log_size)
+    return _enqueue(tx, batch.lease.scope, batch.run_id, frames, log_size=log_size, prior=tx.outputs)
 
 
 def _control(db: Database, tx: Tx, scope: Scope, event: Json) -> bool:
@@ -275,7 +259,7 @@ def _control(db: Database, tx: Tx, scope: Scope, event: Json) -> bool:
     return True
 
 
-def _match_response(tx: Tx, sid: str, event: Json) -> bool:
+def _match_response(tx: Tx, sid: str, event: Json, messages: list[tuple[str, Json]]) -> bool:
     """Match outside the Run queue, even when another instance owns the Run."""
     packet = event["payload"]
     result = packet.get("result")
@@ -292,6 +276,7 @@ def _match_response(tx: Tx, sid: str, event: Json) -> bool:
         # Delegated approvals do not retain a worker or block later user turns.
         event.update(type="acp.decision", payload={**json.loads(row["binding"]), "reply": packet["result"]})
         return True
+    messages.append(("rpc:" + row["operation"], packet))
     # A write may have timed out or lost its owner before the receipt arrived.
     updated = tx.execute("UPDATE agent_operations SET check_at=? WHERE sid=? AND operation=? AND result IS NULL",
                          tx.now(), sid, row["operation"])
@@ -319,7 +304,12 @@ def _bind_legacy_turns(tx: Tx, sid: str) -> None:
                            turn, sid, after, sid, turn)
 
 
-def _insert_prompt(tx: Tx, scope: Scope, position: str, event: Json, received: int) -> bool:
+class DuplicateTurn(ValueError):
+    """A new socket request targets an already admitted logical turn."""
+
+
+def _insert_prompt(tx: Tx, scope: Scope, position: str, event: Json, received: int, *,
+                   connected: bool = False) -> bool:
     """One logical ACP prompt per session and turn, even across transport retries."""
     sid, eid, request = scope.key, event["eventId"], event["acp"]
     turn = request["turnId"]
@@ -335,6 +325,8 @@ def _insert_prompt(tx: Tx, scope: Scope, position: str, event: Json, received: i
     )
     if inserted.rowcount:
         return True
+    if connected:
+        raise DuplicateTurn("Turn already accepted")
     # Never answer an already-bound RPC twice or attach a new call to its result.
     old = tx.one("SELECT body FROM agent_inbox WHERE sid=? AND turn_id=?", sid, turn)
     if old and json.loads(old["body"])["acp"]["id"] != request["id"]:
@@ -352,40 +344,57 @@ def _insert_prompt(tx: Tx, scope: Scope, position: str, event: Json, received: i
     return False
 
 
-def admit(db: Database, scope: Scope, entries: list[tuple[str, Json]]) -> tuple[str, bool]:
+def admit(db: Database, scope: Scope, entries: list[tuple[str, Json]], *,
+          binding: str | None = None, deliveries: list[tuple[int, str, Json]] | None = None) -> tuple[str, bool]:
     """Deduplication, immediate replies and any control admission commit together."""
     sid = scope.key
+    messages: list[tuple[str, Json]] = []
     with db.tx() as tx:
-        now = tx.now()
-        # A first plain prompt always creates work. Initialize its ready time
-        # in the insert, keeping duplicates and control-only sessions asleep.
+        # Serialize input order and turn deduplication with the same lock as
+        # session execution. Connection tokens and arrival times are not IDs.
+        prompt = any(event["type"] == "user.message" for _, event in entries)
+        legacy = f",EXISTS(SELECT 1 {_LIVE_LEGACY}) AS legacy" if prompt else ""
+        args = (sid, sid) if prompt else (sid,)
+        # Include the database clock even if this is the first input.
+        lock = (f"WITH locked AS (SELECT owner,expires,inputs,epoch{legacy} "
+                f"FROM agent_sessions WHERE sid=?{tx.lock}) "
+                f"SELECT * FROM (SELECT {tx.clock} AS ts) AS arrival LEFT JOIN locked ON TRUE")
+        session = tx.one(lock, *args)
+        now = float(session["ts"])
         first = entries[0][1] if entries else None
         ready = now if first and first["type"] == "user.message" and "decision" not in first["payload"] else None
-        created = tx.one(
-            "INSERT INTO agent_sessions (sid,scope,created,ready) VALUES (?,?,?,?) "
-            "ON CONFLICT DO NOTHING RETURNING owner,expires",
-            sid, encode(scope.wire()), int(now * 1000), ready,
-        )
-        if not created and any(event["type"] == "user.message" for _, event in entries):
-            session = tx.one(f"SELECT owner,expires,EXISTS(SELECT 1 {_LIVE_LEGACY}) AS legacy "
-                             "FROM agent_sessions WHERE sid=?" + tx.lock, sid, sid)
-            if session["legacy"]:
-                _bind_legacy_turns(tx, sid)
-        else:
-            session = created or tx.one("SELECT owner,expires FROM agent_sessions WHERE sid=?" + tx.lock, sid)
+        allocate = len(entries) if binding is not None or any(not pos for pos, _ in entries) else 0
+        created = False
+        if session["inputs"] is None:
+            inserted = tx.one(
+                "INSERT INTO agent_sessions (sid,scope,created,ready,inputs) VALUES (?,?,?,?,?) "
+                "ON CONFLICT DO NOTHING RETURNING owner,expires,epoch",
+                sid, encode(scope.wire()), int(now * 1000), ready, allocate,
+            )
+            created = inserted is not None
+            # Another writer may have created and committed the first turn while we waited.
+            session = inserted or tx.one(lock, *args)
+        if not created and prompt and session["legacy"]:
+            _bind_legacy_turns(tx, sid)
+        if binding is not None:
+            tx.binding_expiry(scope.user_id, binding)
         wake = False
-        for position, event in entries:
+        for index, (position, event) in enumerate(entries, 1):
+            if allocate:
+                # Legacy positions are numeric. New positions sort after them
+                # and remain stable across reconnects and history cleanup.
+                position = f"ws{(0 if created else session['inputs']) + index:020d}"
             if event["scope"] != scope.wire():
-                raise ValueError("mismatched relay scope")
+                raise ValueError("mismatched event scope")
             eid, kind, data = event["eventId"], event["type"], event["payload"]
             if kind == "acp.response":
-                if not _match_response(tx, sid, event):
+                if not _match_response(tx, sid, event, messages):
                     continue
                 kind, data = event["type"], event["payload"]
             if kind == "timer.triggered":
                 eid = timer_key(data)
             if kind == "user.message":
-                if not _insert_prompt(tx, scope, position, event, int(now * 1000)):
+                if not _insert_prompt(tx, scope, position, event, int(now * 1000), connected=binding is not None):
                     continue
                 if "decision" not in data:
                     wake = True
@@ -398,12 +407,15 @@ def admit(db: Database, scope: Scope, entries: list[tuple[str, Json]]) -> tuple[
                 wake = True
                 continue
             if kind in ("acp.device", "timer.triggered", "memory.revoked", "acp.decision"):
-                # No claim or control resolution remains after deduplication.
+                if kind == "acp.device" and binding is not None:
+                    event = {**event, "replyBinding": binding}
                 inserted = tx.execute(
                     "INSERT INTO agent_inbox (sid,eid,position,body,kind,operation,received,state) "
                     "VALUES (?,?,?,?,?,?,?,'pending') ON CONFLICT DO NOTHING",
                     sid, eid, position, encode(event), kind, data.get("operationId"), int(now * 1000),
                 )
+                if inserted.rowcount and kind == "memory.revoked":
+                    messages.append(("control", event))
                 wake = wake or bool(inserted.rowcount)
                 continue
             received = tx.execute(
@@ -422,13 +434,21 @@ def admit(db: Database, scope: Scope, entries: list[tuple[str, Json]]) -> tuple[
                 continue
             if kind == "acp.control" and not _control(db, tx, scope, event):
                 continue
+            if kind == "acp.control":
+                messages.append(("control", event))
             run = event["payload"]["runId"] if event["type"] == "user.supplement" else None
             tx.execute("UPDATE agent_inbox SET state='pending',kind=?,body=?,run=? WHERE sid=? AND eid=?",
                        event["type"], encode(event), run, sid, eid)
             wake = True
-        if wake and (not created or ready is None):
+        if allocate and not created:
+            tx.execute("UPDATE agent_sessions SET inputs=inputs+?,"
+                       "ready=CASE WHEN ?=1 AND (ready IS NULL OR ready>?) THEN ? ELSE ready END WHERE sid=?",
+                       allocate, int(wake), now, now, sid)
+        elif wake and (not created or ready is None):
             tx.execute("UPDATE agent_sessions SET ready=? WHERE sid=? AND (ready IS NULL OR ready>?)",
                        now, sid, now)
     # Only return a routing hint after commit. A stale hint cannot grant ownership.
     owner = session["owner"] if session["expires"] > now else None
+    if deliveries is not None and owner:
+        deliveries.extend((session["epoch"], channel, body) for channel, body in messages)
     return owner or "", wake

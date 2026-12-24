@@ -10,8 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from box_agent.cloud.__main__ import probe
-from box_agent.cloud.database import Database, LostLease, SessionStore
+from box_agent.cloud.server import health
+from box_agent.cloud.database import LostLease, SessionStore
+from cloud_db import LocalDatabase as Database
 from box_agent.cloud.mongo_log import InvalidLogData, InvalidLogHead
 from box_agent.session_log import SessionLogCorrupted
 from test_log_compaction import _answer
@@ -19,20 +20,9 @@ from test_mongo_log import _event, store as store
 
 
 async def _health(db, path):
-    worker = SimpleNamespace(db=db, stopping=asyncio.Event(), stats={})
-
-    async def ping():
-        return True
-
-    server = await asyncio.start_server(
-        lambda r, w: probe(r, w, worker, SimpleNamespace(ping=ping)), "127.0.0.1", 0)
-    async with server:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
-        writer.write(f"GET /{path} HTTP/1.1\r\n\r\n".encode())
-        status, body = (await reader.read()).split(b"\r\n\r\n")
-        writer.close()
-        await writer.wait_closed()
-        return int(status.split()[1]), json.loads(body)
+    worker = SimpleNamespace(db=db, stopping=asyncio.Event(), stats={}, concurrency=1)
+    response = await health(worker, None, "/" + path)
+    return response.status_code, json.loads(response.body)
 
 
 @pytest.mark.asyncio
@@ -45,7 +35,7 @@ async def test_ineligible_session_reports_age_and_does_not_spin_or_starve_others
     with db.tx() as tx:
         tx.execute("UPDATE agent_sessions SET ready=?", tx.now() - 20)
     db.mongo = store
-    assert db.reserve("worker", 30) is None
+    assert db.reserve("worker", 30, sid=scope.key) is None
     assert (await _health(db, "ready"))[0] == 503
     code, metrics = await _health(db, "metrics")
     assert code == 200 and metrics["migration_blocked"] == 1 and metrics["migration_oldest_seconds"] >= 20
@@ -112,7 +102,7 @@ def test_migration_rejects_conflicting_input_facts_before_binding(db, enqueue, s
         assert tx.one("SELECT reason FROM agent_log_quarantine")["reason"] == "SessionLogCorrupted"
         tx.execute("UPDATE agent_sessions SET expires=0,ready=0")
     assert db.migration_backlog()["blocked"] == 1
-    assert db.reserve("loop", 30) is None
+    assert db.reserve("loop", 30, sid=scope.key) is None
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -330,7 +320,7 @@ def test_renew_waiting_on_postgres_row_lock_cannot_revive_expired_lease(tmp_path
             message = dict(schemaVersion=1, scope=scope.wire(), eventId="first",
                            type="user.message", payload={"text": "hello"})
             db.accept(scope, [("1", message)])
-            lease = db.reserve("slow", 1)
+            lease = db.reserve("slow", 1, sid=scope.key)
             started = threading.Event()
 
             def renew():
@@ -345,6 +335,6 @@ def test_renew_waiting_on_postgres_row_lock_cannot_revive_expired_lease(tmp_path
                 assert not future.done()
             with pytest.raises(LostLease):
                 future.result(3)
-            assert db.reserve("replacement", 30).epoch > lease.epoch
+            assert db.reserve("replacement", 30, sid=scope.key).epoch > lease.epoch
     finally:
         pg.cleanup()

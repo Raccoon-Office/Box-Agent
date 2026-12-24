@@ -1,47 +1,63 @@
-"""Real Redis streams separate live ACP updates from durable prompt results."""
+"""WebSocket connections separate live ACP updates from durable prompt results."""
 import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from types import SimpleNamespace
+
+import uvicorn
+from websockets.asyncio.client import connect
 
 import pytest
 
 from box_agent.cloud.application import AssistantApplication
-from box_agent.cloud.contracts import digest
 from box_agent.cloud.database import LostLease
-from box_agent.cloud.transport import EventSource
+from box_agent.cloud.server import Gateway, _Server
 from box_agent.cloud.worker import Worker
-from test_acp_relay import prompt, route
+from test_acp_exchange import prompt
 from test_completed_turn import ContinuationModel
 from test_runtime import Model, backend_for, discover, host
 from test_stream_capacity import StreamingModel
 
 
+HEADERS = {"Authorization": "Bearer service"}
+
+
+def hello(scope, number=1, **extra):
+    return dict(scope=scope.wire(), payerKey="personal", bindingId=str(number), **extra)
+
+
 class Wire:
-    def __init__(self, bus):
-        self.bus = bus
-        self.stream = bus.root(0) + ":out"
-        self.cursor = "0-0"
-        self.seen = set()
+    def __init__(self, gateway, url):
+        self.gateway, self.url = gateway, url
+        self.links = {}
         self.displays = {}
 
+    async def open(self, scope):
+        ws = await connect(self.url, additional_headers=HEADERS, proxy=None)
+        await ws.send(json.dumps(hello(scope)))
+        await ws.send(json.dumps(dict(jsonrpc="2.0", id=0, method="initialize", params={"protocolVersion": 1})))
+        init = json.loads(await asyncio.wait_for(ws.recv(), 8))
+        assert init["id"] == 0 and init["result"]["protocolVersion"] == 1
+        self.links[scope.key] = ws
+
     async def prompt(self, scope, number):
-        await self.bus.enqueue_packet(route(scope, number, payerKey="personal"), prompt(scope, number))
+        if scope.key not in self.links:
+            await self.open(scope)
+        await self.enqueue_packet(scope, prompt(scope, number))
+
+    async def enqueue_packet(self, scope, packet):
+        await self.links[scope.key].send(json.dumps(packet))
 
     async def read(self, scope):
-        rows = await self.bus.redis.xread({self.stream: self.cursor}, count=1, block=8000)
-        assert rows, f"no output after {self.cursor}"
-        (_, ((self.cursor, fields),)), = rows
-        meta, packet = json.loads(fields["route"]), json.loads(fields["packet"])
-        assert meta["scope"] == scope.wire() and meta["agentKind"] == "assistant"
-        assert "message" not in meta and "message" not in packet
-        assert meta["eventId"] and meta["eventId"] not in self.seen
-        self.seen.add(meta["eventId"])
-        return meta, packet
+        ws = self.links[scope.key]
+        packet = json.loads(await asyncio.wait_for(ws.recv(), 8))
+        assert packet["jsonrpc"] == "2.0"
+        assert packet.keys() <= {"jsonrpc", "method", "id", "params", "result", "error"}
+        return packet
 
     async def update(self, scope, turn, kind):
-        meta, packet = await self.read(scope)
-        assert "sequence" not in meta
+        packet = await self.read(scope)
         assert packet["method"] == "session/update"
         params = packet["params"]
         assert params["sessionId"] == scope.session_id and params["_meta"]["turnId"] == f"T{turn}"
@@ -59,9 +75,8 @@ class Wire:
             assert delta and expected.startswith(delta)
             expected = expected[len(delta):]
 
-    async def terminal(self, scope, turn, sequence, reason="end_turn"):
-        meta, packet = await self.read(scope)
-        assert meta["sequence"] == sequence and meta["eventId"] == digest(scope.key, sequence)
+    async def terminal(self, scope, turn, reason="end_turn"):
+        packet = await self.read(scope)
         assert packet["id"] == f"web/{turn}" and packet["result"]["stopReason"] == reason
         display = packet["result"]["_meta"]["messageDisplay"]
         assert display["version"] == 1
@@ -70,31 +85,47 @@ class Wire:
             assert {message for message, _ in self.displays[scope.key, turn]} == {mid}
         else:
             assert display["finalMessageIds"] == []
-        assert await self.bus.confirm_output(meta)
+        await self.wait_sent(scope)
+
+    async def wait_sent(self, scope):
+        async def wait():
+            while any(item["scope"] == scope.wire() for item in self.gateway.worker.db.unsent(100)):
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(wait(), 5)
+
+    async def disconnect(self, scope):
+        await self.links.pop(scope.key).close()
+        async def wait():
+            while scope.key in self.gateway.transport.links:
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(wait(), 5)
 
 
 @asynccontextmanager
-async def service(db, model):
-    redis = pytest.importorskip("redis.asyncio")
-    server = pytest.importorskip("redislite").Redis()
+async def service(db, model, gateway_url=""):
+    api = backend_for(db, [])
+    worker = Worker(AssistantApplication(api, host(db, model)), concurrency=2, drain_seconds=2)
+    gateway = Gateway(worker, SimpleNamespace(token="service", gateway_url=gateway_url))
+    serving = asyncio.create_task(worker.serve(gateway.transport))
+    recovery = asyncio.create_task(gateway.transport.recover())
+    server = _Server(uvicorn.Config(gateway.app, host="127.0.0.1", port=0, log_config=None, access_log=False,
+                                    ws="websockets-sansio", lifespan="off"))
+    http = asyncio.create_task(server.serve())
     try:
-        async with redis.Redis(unix_socket_path=server.socket_file, decode_responses=True) as client:
-            wire = Wire(EventSource(client, db, shards=1, output_ack=True))
-            api = backend_for(db, [])
-            worker = Worker(AssistantApplication(api, host(db, model)), concurrency=2, drain_seconds=2)
-            serving = asyncio.create_task(worker.serve(wire.bus))
-            try:
-                yield wire
-            finally:
-                worker.stopping.set()
-                try:
-                    await asyncio.wait_for(serving, 6)
-                finally:
-                    await api.close()
-            # Detect any extra sends after the last expected terminal, including drain.
-            assert await client.xlen(wire.stream) == len(wire.seen)
+        while not server.started:
+            if http.done():
+                http.result()
+            await asyncio.sleep(.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        yield Wire(gateway, f"ws://127.0.0.1:{port}/acp/ws")
     finally:
-        server.shutdown()
+        worker.stopping.set()
+        server.should_exit = True
+        recovery.cancel()
+        await gateway.close()
+        await asyncio.gather(recovery, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(http, serving), 8)
+        await api.close()
 
 
 def outbox(db, scope):
@@ -106,7 +137,7 @@ def outbox(db, scope):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_live_deltas_are_isolated_and_only_finished_answers_are_saved(db, scope, cancel):
-    peer = replace(scope, tenant_id="other")
+    peer = replace(scope, tenant_id="other", user_id="peer")
     model = StreamingModel()
     model.begin.set()
     async with service(db, model) as wire:
@@ -115,19 +146,20 @@ async def test_live_deltas_are_isolated_and_only_finished_answers_are_saved(db, 
         # Identical session IDs and request IDs across tenants must never share a cursor.
         await wire.prompt(peer, 2)
         await wire.text(peer, 2, "peer")
-        await wire.terminal(peer, 2, 1)
+        await wire.terminal(peer, 2)
         model.more.set()
         await wire.text(scope, 1, "second third")
         assert not outbox(db, scope)
         if cancel:
-            await wire.bus.enqueue_packet(route(scope, 3, turnId="T1"), {
-                "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": scope.session_id}})
+            await wire.enqueue_packet(scope, {
+                "jsonrpc": "2.0", "method": "session/cancel",
+                "params": {"sessionId": scope.session_id, "_meta": {"turnId": "T1"}}})
         else:
             model.finish.set()
-        await wire.terminal(scope, 1, 1, "cancelled" if cancel else "end_turn")
+        await wire.terminal(scope, 1, "cancelled" if cancel else "end_turn")
         await wire.prompt(scope, 2)
         await wire.text(scope, 2, "peer")
-        await wire.terminal(scope, 2, 2)
+        await wire.terminal(scope, 2)
     first, second = outbox(db, scope)
     assert [first["packet"]["id"], second["packet"]["id"]] == ["web/1", "web/2"]
     assert first.get("message") == (None if cancel else "first second third")
@@ -137,7 +169,7 @@ async def test_live_deltas_are_isolated_and_only_finished_answers_are_saved(db, 
 
 
 @pytest.mark.asyncio
-async def test_tool_progress_does_not_consume_reliable_sequence_numbers(db, scope):
+async def test_live_tool_progress_stays_out_of_the_outbox(db, scope):
     model = Model()
     model.responses = [discover(), "已查询设备"]
     async with service(db, model) as wire:
@@ -147,7 +179,7 @@ async def test_tool_progress_does_not_consume_reliable_sequence_numbers(db, scop
         assert start["toolCallId"] == end["toolCallId"] == "discover"
         assert end["status"] == "completed"
         await wire.text(scope, 1, "已查询设备")
-        await wire.terminal(scope, 1, 1)
+        await wire.terminal(scope, 1)
     only, = outbox(db, scope)
     assert only["message"] == "已查询设备" and only["packet"]["id"] == "web/1"
 
@@ -159,7 +191,6 @@ async def test_takeover_after_committed_turn_does_not_publish_the_visible_text_t
     model.responses = [("已完成", "stop")] if scenario == "plain" else [("已", "length"), ("完成", "stop")]
     expected = "".join(text for text, _ in model.responses)
     calls = len(model.responses)
-    loop = asyncio.get_running_loop()
     epochs = []
     finish = db.finish
 
@@ -168,8 +199,8 @@ async def test_takeover_after_committed_turn_does_not_publish_the_visible_text_t
         if len(epochs) == 1:
             # Session Log has turn/end and the live reply has drained, but no durable result yet.
             if scenario == "lost_marker":
-                key = wire.bus.root(0) + ":live:" + scope.key
-                assert asyncio.run_coroutine_threadsafe(wire.bus.redis.delete(key), loop).result(5) == 1
+                with db.tx() as tx:
+                    tx.execute("UPDATE agent_runs SET stream_started=NULL WHERE rid=?", batch.run_id)
             db.release(batch.lease)
             raise LostLease("handoff before settlement")
         return finish(batch, kind, payload, **kwargs)
@@ -181,10 +212,9 @@ async def test_takeover_after_committed_turn_does_not_publish_the_visible_text_t
         pairs = wire.displays[scope.key, 1]
         assert len({mid for mid, _ in pairs}) == 1
         assert len(pairs) == calls
-        meta, packet = await wire.read(scope)
-        assert meta["sequence"] == 1 and meta["eventId"] == digest(scope.key, 1)
+        packet = await wire.read(scope)
         assert packet["id"] == "web/1" and packet["error"]["code"] == -32603
-        assert await wire.bus.confirm_output(meta)
+        await wire.wait_sent(scope)
     assert len(epochs) == 2 and epochs[1] > epochs[0]
     assert len(model.requests) == len(pairs)
     only, = outbox(db, scope)
@@ -192,16 +222,16 @@ async def test_takeover_after_committed_turn_does_not_publish_the_visible_text_t
 
 
 @pytest.mark.asyncio
-async def test_lost_redis_cursor_after_confirmed_reply_does_not_block_followup(db, scope):
+async def test_reconnect_after_confirmed_reply_does_not_block_followup(db, scope):
     model = Model()
     model.responses = ["first", "second"]
     async with service(db, model) as wire:
         await wire.prompt(scope, 1)
         await wire.text(scope, 1, "first")
-        await wire.terminal(scope, 1, 1)
-        assert await wire.bus.redis.delete(wire.bus.root(0) + ":cursor") == 1
+        await wire.terminal(scope, 1)
+        await wire.disconnect(scope)
         await wire.prompt(scope, 2)
         await wire.text(scope, 2, "second")
-        await wire.terminal(scope, 2, 2)
+        await wire.terminal(scope, 2)
         assert wire.displays[scope.key, 1].isdisjoint(wire.displays[scope.key, 2])
     assert [row["message"] for row in outbox(db, scope)] == ["first", "second"]

@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from box_agent.cloud.contracts import Lease, encode
-from box_agent.cloud.database import Database
+from cloud_db import LocalDatabase as Database
 from box_agent.cloud.log_binding import LogWriter, maintain_one
 from box_agent.session_log import SessionLogIncompatible
 

@@ -35,7 +35,7 @@ def test_fixed_total_concurrency(infrastructure, store, scope):
                     rows = [row for r in results for row in r[0]]
                     times = sorted(row["total"] for row in rows)
                     assert len(times) == count
-                    assert db.reserve("probe", 10) is None
+                    assert db.reserve("probe", 10, sid=scope.key) is None
                     expected += count
                     with db.tx() as tx:
                         assert tx.one("SELECT COUNT(*) AS n FROM agent_runs WHERE state='completed'")["n"] == expected

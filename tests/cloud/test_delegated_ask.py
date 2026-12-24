@@ -7,11 +7,11 @@ import pytest
 from box_agent.cloud.application import AssistantApplication
 from box_agent.cloud.contracts import Batch
 from box_agent.cloud.delegation import DelegationStore
-from box_agent.cloud.worker import Worker
+from cloud_db import LocalWorker as Worker
 from box_agent.schema import FunctionCall, ToolCall
 from box_agent.tools.request_user_input_tool import RequestUserInputTool
 from tests.cloud.conftest import directory
-from test_acp_relay import packets, prompt, send
+from test_acp_exchange import packets, prompt, send
 from test_reverse_acp import SupportingServices, accepted, answer, callback, delegate, outbound
 from test_runtime import Model, discover, host
 

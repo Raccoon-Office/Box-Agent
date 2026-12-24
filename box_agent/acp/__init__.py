@@ -52,7 +52,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from acp import (
-    PROTOCOL_VERSION,
     InitializeResponse,
     NewSessionRequest,
     NewSessionResponse,
@@ -68,8 +67,8 @@ from acp import (
 )
 from acp.agent.connection import AgentSideConnection
 from ..acp_content import (
-    ask_device_grant, device_permission, device_state, input_update,
-    message_chunk, permission_choice, prompt_input, prompt_stop_reason, session_state, with_turn_id,
+    ask_device_grant, device_permission, device_state, initialize_response, input_update,
+    message_chunk, permission_choice, prompt_input, prompt_outcome, prompt_stop_reason, session_state, turn_update,
 )
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
 from acp.schema import LoadSessionResponse, SessionInfoUpdate, UserMessageChunk
@@ -2130,13 +2129,9 @@ class BoxACPAgent:
             log.warn("initialize/input_policy", message="Ignoring invalid optional input_policy metadata")
         self._default_llm_binding = _normalize_llm_binding(meta)
         self._start_memory_bootstrap()
-        kwargs: dict[str, Any] = dict(
-            protocol_version=PROTOCOL_VERSION,
-            agent_capabilities=AgentCapabilities(
-                load_session=True, prompt_capabilities=PromptCapabilities(image=True),
-                session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities(), close=SessionCloseCapabilities()),
-            ),
-            agent_info=Implementation(name="box-agent", title="Box-Agent", version=__version__),
+        capabilities = AgentCapabilities(
+            load_session=True, prompt_capabilities=PromptCapabilities(image=True),
+            session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities(), close=SessionCloseCapabilities()),
         )
         skills = self._skills_meta()
         response_meta: dict[str, Any] = {
@@ -2163,9 +2158,7 @@ class BoxACPAgent:
                 "enabled": self._config.agent.enable_memory,
                 "attempt_log_v1": True,
             }
-        if response_meta:
-            kwargs["field_meta"] = response_metadata(response_meta)
-        resp = InitializeResponse(**kwargs)
+        resp = initialize_response(capabilities, response_metadata(response_meta))
         log.info("initialize", message=f"Initialized box-agent v{__version__}, skills={len(skills) if skills else 0}")
         return resp
 
@@ -5726,29 +5719,17 @@ class BoxACPAgent:
             acp_stop_reason = "max_turn_requests"
         # ACP has no generic error stop reason. Keep stopReason protocol-valid
         # and expose the internal outcome in stable response metadata instead.
+        status = (
+            "cancelled" if cancelled_during_preparation
+            else "waiting_for_user" if waiting_for_user
+            else "error" if failed
+            else "incomplete" if wrap_up_incomplete
+            else "completed"
+        )
         response_meta: dict[str, Any] = {
             "turnId": turn_id,
-            "ok": not failed,
+            **prompt_outcome(stop_reason, status, failed=failed),
             "error": (state.last_error or "Agent execution failed.") if failed else None,
-            "lastStopReason": stop_reason,
-            "runStatus": (
-                "cancelled"
-                if cancelled_during_preparation
-                else "waiting_for_user"
-                if waiting_for_user
-                else "error"
-                if failed
-                else "incomplete"
-                if wrap_up_incomplete
-                else "completed"
-            ),
-            "completed": (
-                not failed
-                and not cancelled_during_preparation
-                and not waiting_for_user
-                and not wrap_up_incomplete
-            ),
-            "paused": False,
             "usage": {
                 "totalTokens": turn_total_tokens,
                 "sessionId": billing_session_id,
@@ -8164,7 +8145,7 @@ class BoxACPAgent:
             wake_turn = (state.device_delegations.current_wake_turn()
                          if state.device_delegations is not None else None)
             turn_id = wake_turn or owner_turn_id
-        update = with_turn_id(update, turn_id)
+        update, metadata = turn_update(update, turn_id)
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         update_type = getattr(update, "session_update", type(update).__name__)
         warning = None
@@ -8186,7 +8167,7 @@ class BoxACPAgent:
             warning = loop.call_later(self._SESSION_UPDATE_SLOW_SECONDS, report_stall)
         try:
             await asyncio.wait_for(
-                self._conn.session_update(session_id=session_id, update=update, turnId=turn_id),
+                self._conn.session_update(session_id=session_id, update=update, **metadata),
                 timeout=timeout,
             )
         except asyncio.TimeoutError as exc:

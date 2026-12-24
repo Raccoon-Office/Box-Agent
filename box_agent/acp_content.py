@@ -5,9 +5,20 @@ import json
 from typing import Any
 from uuid import uuid4
 
-from acp import text_block, update_agent_message
+from acp import PROTOCOL_VERSION, InitializeResponse, text_block, update_agent_message
+from acp.schema import AgentCapabilities, Implementation
 
+from . import __version__
 from .api.input import UserInput
+
+
+def initialize_response(capabilities: AgentCapabilities, meta: dict[str, Any] | None = None) -> InitializeResponse:
+    return InitializeResponse(
+        protocol_version=PROTOCOL_VERSION,
+        agent_info=Implementation(name="box-agent", title="Box-Agent", version=__version__),
+        agent_capabilities=capabilities,
+        field_meta=meta,
+    )
 
 
 def prompt_input(blocks: Any, context: dict[str, Any], input_id: str | None) -> UserInput:
@@ -23,11 +34,18 @@ def message_chunk(text: str):
     return update_agent_message(text_block(text))
 
 
-def with_turn_id(update: Any, turn_id: str) -> Any:
-    """Keep ACP update metadata identical across stream and stdio hosts."""
+def turn_update(update: Any, turn_id: str, **extra: Any) -> tuple[Any, dict[str, Any]]:
+    """Build the SDK update and its matching outer session/update metadata."""
+    outer = {**extra, "turnId": turn_id}
     metadata = dict(getattr(update, "field_meta", None) or {})
     metadata.pop("turn_id", None)
-    return update.model_copy(update={"field_meta": {**metadata, "turnId": turn_id}})
+    return update.model_copy(update={"field_meta": {**metadata, **outer}}), outer
+
+
+def prompt_outcome(reason: str, status: str, *, failed: bool = False) -> dict[str, Any]:
+    """Keep the internal outcome distinct from the limited ACP StopReason enum."""
+    return dict(ok=not failed, lastStopReason=reason, runStatus=status,
+                completed=status == "completed" and not failed, paused=False)
 
 
 def prompt_stop_reason(reason: str) -> str:

@@ -33,6 +33,8 @@ async def test_same_device_contract_discovery_deadlines_and_distinct_operations(
     try:
         # Operational syntax belongs to the registered tool, not a second list in the persona.
         assert all(name not in PROMPT for name in tools)
+        assert "tool_search" not in tools and "tool_search" not in tools["device_list"].description
+        assert TOOL_NAMES["artifact.upload"] not in tools["device_list"].description
         for action, name in TOOL_NAMES.items():
             if action == "artifact.upload":
                 assert name not in tools
@@ -40,7 +42,7 @@ async def test_same_device_contract_discovery_deadlines_and_distinct_operations(
             tool = tools[name]
             assert type(tool) is DeviceTool
             assert tool.parameters == DeviceTool(None, action).parameters
-            assert tool.description == DeviceTool(None, action).description
+            assert tool.description == DeviceTool(None, action, on_demand=False).description
             assert "deviceId" not in json.dumps(tool.parameters) + tool.description
             if action.startswith("session."):
                 schema = tool.parameters

@@ -1,4 +1,4 @@
-"""Prompt control tests through the same JSON-RPC boundary as the 2c relay."""
+"""Prompt control tests through the same JSON-RPC boundary as the 2c gateway."""
 import asyncio
 
 import pytest
@@ -10,7 +10,7 @@ from box_agent.cloud.delegation import DelegationStore, SessionExecutor
 from box_agent.schema import FunctionCall, ToolCall
 from tests.cloud.conftest import directory
 from tests.cloud.fake_backend import FakeBackend
-from test_acp_relay import packets, prompt, send
+from test_acp_exchange import packets, prompt, send
 from test_runtime import Model, discover, host
 
 

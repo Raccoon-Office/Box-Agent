@@ -1,5 +1,6 @@
 """ACP append-only clients must be able to identify exactly what finished."""
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,15 +12,14 @@ from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.live import LiveTurn, current
 from box_agent.events import ContentEvent, DoneEvent, LLMOutputEvent, StopReason, ToolCallResult, ToolCallStart
 from box_agent.run_result import RunResultCollector
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_runtime import Model, backend_for, host
 
 
 async def stream(db, scope, events, text, reason="end_turn"):
     send(db, scope, 1)
     batch = db.start(db.claim("worker", 30), 8)
-    source = SimpleNamespace(root=lambda _: "box", shard=lambda _: 0, db=db)
-    sender = SimpleNamespace(source=source, execute=AsyncMock(return_value=1))
+    sender = SimpleNamespace(db=db, transport=SimpleNamespace(send_live=AsyncMock()))
     turn = LiveTurn(sender, batch)
     runtime = host(db, Model())
 
@@ -36,7 +36,7 @@ async def stream(db, scope, events, text, reason="end_turn"):
         db.finish(batch, kind, result)
     finally:
         current.reset(token)
-    return [json.loads(call.args[1][-2]) for call in sender.execute.await_args_list] + packets(db)
+    return [call.args[2] for call in sender.transport.send_live.await_args_list] + packets(db)
 
 
 @pytest.mark.asyncio
@@ -130,13 +130,12 @@ async def test_interrupted_partial_from_shared_collector_never_marks_the_turn_su
 async def test_recovered_budget_stop_never_republishes_a_partial_delta(db, scope, reason):
     send(db, scope, 1)
     batch = db.start(db.claim("worker", 30), 8)
-    source = SimpleNamespace(root=lambda _: "box", shard=lambda _: 0, db=db)
-    sender = SimpleNamespace(source=source, execute=AsyncMock(return_value="started"))
-    turn = LiveTurn(sender, batch)
+    db.mark_stream_started(batch)
+    turn = LiveTurn(SimpleNamespace(db=db), replace(batch, attempt=2))
     await turn.open()
     kind, payload = await turn.settle("completed", dict(text="partial", stopReason=reason, restored=True))
     db.finish(batch, kind, payload)
     terminal, = packets(db)
     assert terminal["result"]["_meta"]["lastStopReason"] == reason
     assert terminal["result"]["_meta"]["messageDisplay"]["finalMessageIds"] == []
-    sender.execute.assert_awaited_once()
+    assert turn.prior == "started"

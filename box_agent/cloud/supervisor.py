@@ -1,4 +1,4 @@
-"""Divide an instance's capacity at startup. PostgreSQL remains the only work queue."""
+"""One WS owner and a bounded set of local runners sharing its concurrency budget."""
 from __future__ import annotations
 
 import asyncio
@@ -8,13 +8,13 @@ import os
 import sys
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from .database import LostLease
 
 if TYPE_CHECKING:
     from .worker import Worker
@@ -44,8 +44,7 @@ def process_budget(root: Path = Path("/sys/fs/cgroup")) -> int:
         limit = root / "memory.max"
         if not limit.is_file():
             limit = root / "memory" / "memory.limit_in_bytes"
-        # Local baselines were ~102 MiB for relay and ~126 MiB per runner.
-        # Allow headroom per process, including the extra relay when split.
+        # Reserve headroom for the process that owns all sockets.
         available = min(available, int(limit.read_text()) // (256 * 1024**2) - 1)
     except (OSError, ValueError):
         pass
@@ -70,8 +69,16 @@ def layout(total: int, grants: int, tenant: int, budget: int) -> list[Capacity]:
     return [Capacity(share(total, i), share(grants, i), share(tenant, i)) for i in range(count)]
 
 
+_MAX_LINE = 16 * 1024**2
+_REPORT_OUTPUT_CHARS = 64 * 1024
+
+
+def _line(payload) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
 class RunnerPool:
-    """Send bounded, disposable wakeups. Only a runner can obtain a durable lease."""
+    """The parent sends targeted work and forwards live output to its own sockets."""
 
     def __init__(self, slots: list[Capacity]):
         self.slots = slots
@@ -84,34 +91,134 @@ class RunnerPool:
         self._names: dict[int, str] = {}
         self._free: dict[int, int] = {}
         self._next = 0
-        self.published = asyncio.Event()
+        self.transport = None
+        self._issued: Counter[int] = Counter()
+        self._pending: dict[str, str] = {}
+        self._backlogged: set[int] = set()
+        self._repair: set[int] = set()
+        self._affinity: OrderedDict[str, int] = OrderedDict()
+        self._max_pending = max(1024, 64 * sum(slot.concurrency for slot in slots))
 
-    def offer(self, sid: str = "", owner: str = "") -> bool:
-        """Wake the existing owner even when full, or choose one available runner."""
-        if self._draining or (sid and (len(sid) != 64 or not sid.isascii())):
+    def _command(self, index: int, *args) -> bool:
+        process = self._children.get(index)
+        if not process or not process.stdin or process.stdin.is_closing():
             return False
-        now = time.monotonic()
-        for offset in range(len(self.slots)):
-            index = (self._next + offset) % len(self.slots)
-            if owner:
-                if self._names.get(index) != owner:
-                    continue
-            elif self._free.get(index, 0) <= 0:
-                continue
-            child = self._children.get(index)
-            if not child or not child.stdin or child.stdin.is_closing():
-                continue
-            if now - self._reports[index][0] >= 5 or child.stdin.transport.get_write_buffer_size() >= 16384:
-                continue
-            try:
-                child.stdin.write((("C" if owner else "T") + sid).encode("ascii") if sid else b"G")
-            except (OSError, RuntimeError):
-                continue
-            if not owner:
-                self._free[index] -= 1
-                self._next = (index + 1) % len(self.slots)
+        try:
+            # Reserve a separate allowance for ACKs and revocations. A large
+            # payload already exists in the inbox and can use a targeted hint.
+            frame = _line(args)
+            if args[0] == "deliver" and len(frame) > 32768:
+                frame = _line(("control", args[1]))
+            limit = 262144 if args[0] in ("result", "detach", "repair") else 65536
+            if process.stdin.transport.get_write_buffer_size() + len(frame) > limit:
+                return False
+            process.stdin.write(frame)
             return True
-        return False
+        except (OSError, RuntimeError):
+            return False
+
+    def queued(self, sid: str) -> bool:
+        return sid in self._pending
+
+    def dispatch(self, sid: str, owner: str, binding: str, epoch: int, channel: str, body: dict) -> None:
+        for index, name in self._names.items():
+            if name == owner:
+                # A full pipe must not lose a stop. Coalesce missed deliveries
+                # into one snapshot request on the next capacity report.
+                if index not in self._repair and not self._command(
+                        index, "deliver", sid, owner, binding, epoch, channel, body):
+                    self._repair.add(index)
+                return
+
+    def offer(self, sid: str, owner: str = "", *, binding: str) -> bool:
+        if not binding or not sid:
+            return False
+        if owner:
+            # Control and device replies must reach a full or draining runner.
+            for index, name in self._names.items():
+                if name == owner and time.monotonic() - self._reports[index][0] < 5:
+                    return self._command(index, "control", sid)
+            return False
+        if self._draining or (sid not in self._pending and len(self._pending) >= self._max_pending):
+            return False
+        self._pending[sid] = binding
+        self._dispatch()
+        return True
+
+    async def _retry(self, index: int, *args) -> None:
+        # Bound the drain and never deliver to a replacement child.
+        process = self._children.get(index)
+        if process and process.stdin and not process.stdin.is_closing():
+            try:
+                await asyncio.wait_for(process.stdin.drain(), 1)
+                if self._children.get(index) is process and self._command(index, *args):
+                    return
+            except (OSError, asyncio.TimeoutError):
+                pass
+        _log.warning("runner command unavailable after drain: %s", args[0])
+
+    def detach(self, sid: str, binding: str) -> asyncio.Future | None:
+        if self._pending.get(sid) == binding:
+            del self._pending[sid]
+            self._dispatch()
+        retries = [self._retry(index, "detach", sid, binding) for index in self._children
+                   if not self._command(index, "detach", sid, binding)]
+        return asyncio.gather(*retries) if retries else None
+
+    def _dispatch(self) -> None:
+        while self._pending and not self._draining:
+            sid = next(iter(self._pending))
+            binding = self._pending[sid]
+            if self.transport and self.transport.binding(sid) != binding:
+                del self._pending[sid]
+                continue
+            # A tenant can be full on one runner while another has room.
+            # Keep rotation for explicit quotas, including deferred retries.
+            preferred = None if self.slots[0].tenant else self._affinity.get(sid)
+            order = [(self._next + offset) % len(self.slots) for offset in range(len(self.slots))]
+            if preferred is not None:
+                order.remove(preferred)
+                order.insert(0, preferred)
+            for index in order:
+                if self._free.get(index, 0) <= 0 or time.monotonic() - self._reports[index][0] >= 5:
+                    continue
+                if self._command(index, "run", sid, binding):
+                    # An older heartbeat may already be in transit. Charge
+                    # each offer until a report includes its receipt.
+                    self._affinity[sid] = index
+                    self._affinity.move_to_end(sid)
+                    if len(self._affinity) > 32 * len(self.slots):
+                        self._affinity.popitem(last=False)
+                    self._issued[index] += 1
+                    self._free[index] -= 1
+                    self._next = (index + 1) % len(self.slots)
+                    del self._pending[sid]
+                    break
+            else:
+                break
+
+        # A child sees its own local tickets only. Share pressure changes so
+        # lease reuse cannot bypass users waiting on the parent's FIFO.
+        waiting = bool(self._pending)
+        for index in self._reports:
+            if waiting != (index in self._backlogged) and self._command(index, "backlog", waiting):
+                if waiting:
+                    self._backlogged.add(index)
+                else:
+                    self._backlogged.discard(index)
+
+    async def _deliver(self, index: int, request: dict) -> None:
+        result = "failed"
+        try:
+            await asyncio.wait_for(self.transport.send_live(
+                request["sid"], request["binding"], request["packet"], request["floor"], request["expires"]), 10)
+            result = "sent"
+        except LostLease:
+            result = "expired"
+        except Exception as exc:
+            _log.debug("live send interrupted (%s)", type(exc).__name__)
+        if not self._command(index, "result", request["live"], result):
+            await self._retry(index, "result", request["live"], result)
 
     @property
     def ready_count(self) -> int:
@@ -127,25 +234,35 @@ class RunnerPool:
                     worker_timeouts=self._timeouts)
 
     async def _watch(self, index: int, slot: Capacity, stopping: asyncio.Event) -> None:
-        env = dict(os.environ, BOX_CLOUD_ROLE="runner", BOX_CLOUD_CONCURRENCY=str(slot.concurrency),
+        env = dict(os.environ, BOX_CLOUD_CONCURRENCY=str(slot.concurrency),
                    BOX_CLOUD_GRANT_SLOTS=str(slot.grants), BOX_CLOUD_TENANT_CONCURRENCY=str(slot.tenant))
         if index:
             # Every worker records log candidates. Keep maintenance single-lane.
             env.update(BOX_CLOUD_LOG_COMPACT_INTERVAL="0", BOX_CLOUD_LOG_GC="off")
         delay = .25
         while not stopping.is_set():
+            deliveries: set[asyncio.Task] = set()
             try:
                 process = await asyncio.create_subprocess_exec(
                     sys.executable, "-B", "-m", "box_agent.cloud", "--internal-runner",
-                    env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+                    env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=_MAX_LINE)
                 self._children[index] = process
                 assert process.stdin and process.stdout
                 if self._draining:
-                    process.stdin.write(b"S")
+                    process.stdin.write(_line(["stop"]))
                 timeout = 60  # Imports, storage initialization and schema checks.
                 started = time.monotonic()
                 while line := await asyncio.wait_for(process.stdout.readline(), timeout):
                     payload = json.loads(line)
+                    if isinstance(payload, dict) and "live" in payload:
+                        # Do not let a slow client stall reports, controls or other users.
+                        if len(deliveries) >= slot.concurrency + slot.grants:
+                            self._command(index, "result", payload["live"], "failed")
+                        else:
+                            delivery = asyncio.create_task(self._deliver(index, payload))
+                            deliveries.add(delivery)
+                            delivery.add_done_callback(deliveries.discard)
+                        continue
                     if not isinstance(payload, dict) or not isinstance(payload.get("name"), str):
                         raise ValueError("invalid worker identity")
                     counters = payload.get("stats")
@@ -153,11 +270,20 @@ class RunnerPool:
                         raise ValueError("invalid worker report")
                     if type(payload.get("free")) is not int:
                         raise ValueError("invalid worker capacity")
-                    self._free[index] = payload["free"]
+                    received = payload.get("received")
+                    if type(received) is not int or not 0 <= received <= self._issued[index]:
+                        raise ValueError("invalid worker receipt")
+                    self._free[index] = payload["free"] - (self._issued[index] - received)
                     self._names[index] = payload["name"]
-                    if payload.get("publish"):
-                        self.published.set()
+                    if index in self._repair and self._command(index, "repair"):
+                        self._repair.discard(index)
+                    for sid, (binding, output) in payload.get("publish", {}).items():
+                        self.transport.notify_output(sid, binding, output)
                     self._reports[index] = time.monotonic(), counters
+                    for sid, binding in payload.get("requeue", {}).items():
+                        if self.transport.binding(sid) == binding:
+                            self.offer(sid, binding=binding)
+                    self._dispatch()
                     timeout = 15
                     if time.monotonic() - started > 30:
                         delay = .25
@@ -169,10 +295,20 @@ class RunnerPool:
                 _log.warning("cloud worker %d unavailable (%s)", index, type(exc).__name__)
             finally:
                 self._free.pop(index, None)
+                self._repair.discard(index)
+                for sid in list(self._affinity):
+                    if self._affinity[sid] == index:
+                        del self._affinity[sid]
+                self._backlogged.discard(index)
+                self._issued.pop(index, None)
+                for delivery in deliveries:
+                    delivery.cancel()
+                await asyncio.gather(*deliveries, return_exceptions=True)
                 self._names.pop(index, None)
                 _, last = self._reports.pop(index, (0, {}))
+                self._backlogged.discard(index)
                 # A restarted runner retains cumulative work, never the old live sessions.
-                gauges = {"active", "waiting_grants", "waiting_model", "waiting_tool", "resuming"}
+                gauges = {"active", "waiting_grants", "resuming"}
                 self._retired.update({k: v for k, v in last.items() if k not in gauges})
                 process = self._children.pop(index, None)
                 if process:
@@ -202,7 +338,7 @@ class RunnerPool:
             self._draining = True
             for process in self._children.values():
                 if process.stdin and not process.stdin.is_closing():
-                    process.stdin.write(b"S")
+                    process.stdin.write(_line(["stop"]))
             await asyncio.gather(*tasks)
         finally:
             stop.cancel()
@@ -211,49 +347,118 @@ class RunnerPool:
             await asyncio.gather(stop, *tasks, return_exceptions=True)
 
 
-def watch_parent(stopping: asyncio.Event, offer: Callable[[str, bool], None]) -> None:
-    """The parent holds stdin open through drain. EOF means it disappeared."""
-    loop = asyncio.get_running_loop()
+class RunnerChannel:
+    """Runner side of a private duplex pipe. Only the parent owns a network connection."""
 
-    def watch() -> None:
+    def __init__(self, worker: Worker):
+        self.worker = worker
+        self._published: dict[str, tuple[str | None, str | None]] = {}
+        self._output_chars = 0
+        self._requeue: dict[str, str] = {}
+        self.backlogged = False
+        self.received = 0
+        self._next = 0
+        self._pending: dict[int, asyncio.Future] = {}
+        self._sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-pipe")
+
+    def requeue(self, sid: str, binding: str) -> None:
+        self._requeue[sid] = binding
+        self.worker.changed.set()
+
+    def notify_output(self, sid: str, binding: str | None = None, output: str | None = None) -> None:
+        # Keep the capacity report small. Coalesced notifications need an ordered page.
+        if (binding and output and sid not in self._published
+                and self._output_chars + len(output) <= _REPORT_OUTPUT_CHARS):
+            self._published[sid] = binding, output
+            self._output_chars += len(output)
+        else:
+            self._published[sid] = None, None
+        self.worker.changed.set()
+
+    def close(self) -> None:
+        self._sender.shutdown(wait=False, cancel_futures=True)
+
+    def _command(self, command: str, *args) -> None:
+        if command == "stop":
+            self.worker.stopping.set()
+        elif command == "backlog":
+            self.backlogged, = args
+        elif command == "run":
+            sid, binding = args
+            self.received += 1
+            self.worker.offer(sid, binding=binding)
+            self.worker.changed.set()
+        elif command == "detach":
+            self.worker.detach(*args)
+        elif command == "deliver":
+            self.worker.dispatch(*args)
+        elif command == "repair":
+            for lease in tuple(self.worker._running.values()):
+                self.worker.offer(lease.key, control=True)
+        elif command == "control":
+            self.worker.offer(*args, control=True)
+        elif command == "result":
+            request, result = args
+            future = self._pending.get(request)
+            if future and not future.done():
+                future.set_result(result)
+
+    def listen(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        def watch() -> None:
+            pending = b""
+            try:
+                while data := os.read(0, 65536):
+                    *commands, pending = (pending + data).split(b"\n")
+                    if len(pending) > 65536:
+                        return
+                    for command in commands:
+                        loop.call_soon_threadsafe(self._command, *json.loads(command))
+            finally:
+                # The parent retains stdin throughout drain. EOF means it died.
+                os._exit(1)
+
+        threading.Thread(target=watch, name="cloud-parent", daemon=True).start()
+
+    @staticmethod
+    def _write(payload: dict) -> None:
+        data = _line(payload)
+        if len(data) > _MAX_LINE:
+            raise ValueError("runner output too large")
+        sys.__stdout__.buffer.write(data)
+        sys.__stdout__.buffer.flush()
+
+    async def send_live(self, sid: str, binding: str | None, packet: dict, floor: int, expires: float) -> None:
+        loop = asyncio.get_running_loop()
+        self._next += 1
+        request = self._next
+        future = self._pending[request] = loop.create_future()
         try:
-            while kind := os.read(0, 1):
-                if kind == b"S":
-                    loop.call_soon_threadsafe(stopping.set)
-                elif kind == b"G":
-                    loop.call_soon_threadsafe(offer, "", False)
-                elif kind in (b"T", b"C"):
-                    sid = b""
-                    while len(sid) < 64:
-                        chunk = os.read(0, 64 - len(sid))
-                        if not chunk:
-                            return
-                        sid += chunk
-                    loop.call_soon_threadsafe(offer, sid.decode("ascii"), kind == b"C")
-                else:
-                    return
+            payload = dict(live=request, sid=sid, binding=binding, packet=packet, floor=floor, expires=expires)
+            await loop.run_in_executor(self._sender, self._write, payload)
+            status = await asyncio.wait_for(future, 12)
+            if status == "expired":
+                raise LostLease(sid)
+            if status != "sent":
+                raise ConnectionError("live WebSocket send failed")
         finally:
-            os._exit(1)
+            del self._pending[request]
 
-    threading.Thread(target=watch, daemon=True).start()
-
-
-async def report(worker: Worker) -> None:
-    """Coalesce capacity changes and publication hints into the existing heartbeat."""
-    loop = asyncio.get_running_loop()
-    # Report from the event loop, but never queue the pipe write behind DB calls.
-    sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-heartbeat")
-    try:
+    async def report(self) -> None:
+        """Coalesce capacity, receipt counts and wakeups outside the DB thread pool."""
+        worker = self.worker
+        loop = asyncio.get_running_loop()
         while True:
             worker.changed.clear()
-            payload = json.dumps(dict(name=worker.name, stats=worker.stats, free=worker.free,
-                                      publish=worker.published.is_set()))
-            worker.published.clear()
-            await loop.run_in_executor(sender, partial(print, payload, file=sys.__stdout__, flush=True))
+            payload = dict(name=worker.name, stats=dict(worker.stats), free=worker.free,
+                           received=self.received, publish=self._published, requeue=self._requeue)
+            self._requeue = {}
+            self._published = {}
+            self._output_chars = 0
+            await loop.run_in_executor(self._sender, self._write, payload)
             await asyncio.sleep(.005)
             try:
                 await asyncio.wait_for(worker.changed.wait(), .245)
             except asyncio.TimeoutError:
                 pass
-    finally:
-        sender.shutdown(wait=False, cancel_futures=True)

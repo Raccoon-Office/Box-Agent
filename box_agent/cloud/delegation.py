@@ -5,11 +5,10 @@ import asyncio
 import json
 import random
 import re
-from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from uuid import uuid4
 
 from acp import RequestError
@@ -22,7 +21,7 @@ from ..device_delegation import (
     READY, RESULT_FIELDS, TERMINAL, TOOL_NAMES, DeviceDelegations, DeviceNames, definitive_device_failure,
     permission_decision, turn_identity, valid_session_title, valid_start_receipt,
 )
-from .backend import BackendClient, BackendError, READS
+from .backend import BackendClient, BackendError, READS, WRITES
 from .contracts import Batch, Json, Lease, checked, digest, encode
 from .device_input import current_request, release_undelivered_answer, reply_args
 from .plans import ScheduleDrafts, context_params
@@ -158,7 +157,6 @@ def finish_receipts(tx: Tx, batch: Batch, kind: str, payload: Json, silent: bool
             if DeviceDelegations.confirmed_seq(json.loads(row["body"]), device_receipts) >= row["read_seq"]:
                 tx.execute("UPDATE agent_delegations SET consumed=read_seq WHERE sid=? AND operation=?",
                            sid, row["operation"])
-    tx.execute("UPDATE agent_delegations SET reader=NULL,read_seq=NULL WHERE sid=? AND reader=?", sid, rid)
     sources = batch.events if replied or kind == "approval" else ()
     if not silent and kind == "waiting" and batch.events[0]["type"].startswith("session."):
         # Only a model question published by this run reports its triggering callback.
@@ -174,53 +172,9 @@ def finish_receipts(tx: Tx, batch: Batch, kind: str, payload: Json, silent: bool
                        "AND version=?", sid, data["operationId"], data["seq"])
 
 
-@dataclass
-class ExtractionWindow:
-    """One lease can overlap one post-reply candidate RPC with its next foreground turn."""
-
-    lease: Lease
-    task: asyncio.Task[None] | None = None
-    active: tuple[str, str] | None = None
-    queued: tuple[str, ...] = ()
-    resume_idle: bool = False
-    older: bool = False
-
-
-_extractions: ContextVar[ExtractionWindow | None] = ContextVar("cloud_extractions", default=None)
-
-
-def current_extraction(lease: Lease) -> ExtractionWindow | None:
-    window = _extractions.get()
-    return window if window is not None and window.lease == lease else None
-
-
-@asynccontextmanager
-async def extraction_window(lease: Lease, enabled: bool) -> AsyncIterator[ExtractionWindow | None]:
-    window = ExtractionWindow(lease) if enabled else None
-    token = _extractions.set(window)
-    try:
-        yield window
-    finally:
-        _extractions.reset(token)
-        if window is not None and window.task is not None:
-            # Never detach an issued write across revocation or ownership transfer.
-            await window.task
-
-
 class DelegationStore:
     def __init__(self, db: Database):
         self.db = db
-
-    @staticmethod
-    def _retire_extraction(tx: Tx, batch: Batch, params: Json) -> bool:
-        # Only the exact candidate set may close the post-reply dispatch window.
-        if params.keys() != {"inputIds", "candidatesOnly"} or params["candidatesOnly"] is not True:
-            return False
-        sid = batch.lease.key
-        row = tx.one("DELETE FROM agent_extractions WHERE sid=? AND rid=? AND input_ids=? "
-                     "RETURNING EXISTS (SELECT 1 FROM agent_inbox WHERE sid=? AND state='pending') AS backlog",
-                     sid, batch.run_id, encode(params["inputIds"]), sid)
-        return bool(row and row["backlog"])
 
     def reserve(self, batch: Batch, operation: str, method: str, params: Json,
                 prepare=None, packet: Json | None = None) -> tuple[str, bool, Json | None]:
@@ -271,41 +225,19 @@ class DelegationStore:
                                   sid, method, request)
                 if previous:
                     return previous["operation"], False, json.loads(previous["result"]) if previous["result"] else None
-            values = "VALUES(?,?,?,?,?,?)"
-            args = (sid, operation, batch.run_id, method, request, tx.now() + 2)
-            if method == "memory.extract":
-                # Check consent and the main stop after acquiring the same session
-                # lock as admission. Recheck even when this operation already exists.
-                target = ("body::jsonb->'payload'->>'runId'" if self.db.pg else "json_extract(body,'$.payload.runId')")
-                blocked = ("SELECT kind FROM agent_inbox WHERE sid=? AND state IN ('pending','active') "
-                           f"AND (kind='memory.revoked' OR (kind='run.cancel' AND operation IS NULL AND {target}=?))")
-                values = f"SELECT ?,?,?,?,?,? WHERE NOT EXISTS ({blocked})"
-                args += (sid, batch.run_id)
             inserted = tx.execute(
                 "INSERT INTO agent_operations(sid,operation,rid,method,request,check_at) "
-                f"{values} ON CONFLICT DO NOTHING", *args,
+                "VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                sid, operation, batch.run_id, method, request, tx.now() + 2,
             )
             if inserted.rowcount:
                 if prepare is not None:
                     prepare(tx, packet)
                 return operation, True, None
-            if method == "memory.extract":
-                veto = tx.one(blocked + " ORDER BY kind LIMIT 1", sid, batch.run_id)
-                if veto:
-                    raise BackendError("memory_revoked" if veto["kind"] == "memory.revoked" else "run_cancelled")
-            row = tx.one("SELECT rid,method,request,result,checks,check_at FROM agent_operations "
+            row = tx.one("SELECT method,request,result FROM agent_operations "
                          "WHERE sid=? AND operation=?", sid, operation)
             if not row or row["method"] != method or row["request"] != request:
                 raise BackendError("operation_conflict")
-            if method == "memory.extract":
-                if row["rid"] != batch.run_id:
-                    raise BackendError("operation_conflict")
-                if row["result"] is not None:
-                    # A pre-upgrade worker could crash between resolve and hand-off.
-                    self._retire_extraction(tx, batch, params)
-                elif row["checks"] and row["check_at"] is not None and row["check_at"] > tx.now():
-                    # The idle reconciler just checked this reservation. Respect its backoff.
-                    raise BackendError("extraction_deferred", uncertain=True)
             return operation, False, json.loads(row["result"]) if row["result"] else None
 
     def resolve(self, batch: Batch, operation: str, method: str, params: Json, result: Json,
@@ -317,8 +249,7 @@ class DelegationStore:
             ):
                 raise BackendError("outcome_unknown", uncertain=True)
             if method.startswith("memory."):
-                # Initialization and extraction are service-side. Only keep the receipt,
-                # including when recovering a write from operation.get after a timeout.
+                # Persist only the receipt, including on recovery through operation.get.
                 result = ({"error": "operation_rejected"} if result.get("error") else
                           scalar_fields(result, "applied", "accepted", "status", "revision", "version", "path"))
             if method in ("session.start", "session.send") and not result.get("error"):
@@ -368,38 +299,21 @@ class DelegationStore:
                         child["status"] = "cancellation_pending"
                         tx.execute("UPDATE agent_delegations SET body=?,consumed=version WHERE sid=? AND operation=?",
                                    encode(child), sid, target)
-            if method != "memory.extract":
-                updated = tx.execute("UPDATE agent_operations SET result=?,check_at=0,"
-                                     "cancel_requested=CASE WHEN ?=1 THEN 0 ELSE cancel_requested END "
-                                     "WHERE sid=? AND operation=? AND result IS NULL",
-                                     encode(result), int(bool(result.get("error"))), sid, operation)
-                if updated.rowcount and method == "input.respond" and isinstance(result.get("error"), dict):
-                    error = result["error"]
-                    detail = error.get("data")
-                    if (isinstance(detail, dict) and detail.get("delivery") == "not_sent"
-                            and detail.get("deviceId") == params["deviceId"]
-                            and definitive_device_failure(error, params["deviceId"])):
-                        # Reconciliation may receive this proof after the originating Run has finished.
-                        release_undelivered_answer(tx, sid, operation)
-                tx.execute("UPDATE agent_inbox SET state='pending' WHERE sid=? AND operation=? AND state='held'",
-                           sid, operation)
-                return result
-            # Close the extraction grant and store the receipt together. Only a
-            # session dispatch can release held device events.
-            key = sid, operation, batch.run_id, encode(params)
-            match = "sid=? AND operation=? AND rid=? AND method='memory.extract' AND request=?"
-            saved = tx.execute(f"UPDATE agent_operations SET result=?,check_at=0 WHERE {match} AND result IS NULL",
-                               encode(result), *key)
-            if not saved.rowcount:
-                prior = tx.one(f"SELECT result FROM agent_operations WHERE {match}", *key)
-                if not prior or prior["result"] is None:
-                    raise BackendError("operation_conflict")
-                result = json.loads(prior["result"])
-            backlog = self._retire_extraction(tx, batch, params)
-        if backlog:
-            # Publish after commit. start() still checks eligibility under the lease.
-            self.db.note_extraction_backlog(batch)
-        return result
+            updated = tx.execute("UPDATE agent_operations SET result=?,check_at=0,"
+                                 "cancel_requested=CASE WHEN ?=1 THEN 0 ELSE cancel_requested END "
+                                 "WHERE sid=? AND operation=? AND result IS NULL",
+                                 encode(result), int(bool(result.get("error"))), sid, operation)
+            if updated.rowcount and method == "input.respond" and isinstance(result.get("error"), dict):
+                error = result["error"]
+                detail = error.get("data")
+                if (isinstance(detail, dict) and detail.get("delivery") == "not_sent"
+                        and detail.get("deviceId") == params["deviceId"]
+                        and definitive_device_failure(error, params["deviceId"])):
+                    # Reconciliation may receive this proof after the originating Run has finished.
+                    release_undelivered_answer(tx, sid, operation)
+            tx.execute("UPDATE agent_inbox SET state='pending' WHERE sid=? AND operation=? AND state='held'",
+                       sid, operation)
+            return result
 
     def schedule_check(self, lease: Lease, operation: str) -> None:
         with self.db.owned(lease) as tx:
@@ -480,20 +394,26 @@ class DelegationStore:
         return self._sessions(rows)
 
     def context_facts(self, lease: Lease) -> tuple[list[Json], list[Json]]:
-        """Read bounded local facts under one lease check, independently of external calls."""
+        """Read bounded local facts under the current execution and connection grants."""
         from .database import LostLease
 
         sid = lease.key
         pending = f"SELECT operation,method {self._PENDING}{self._PENDING_ORDER}"
         if self.db.pg:
             # Independent aggregates avoid a cross product and share the statement snapshot.
+            clock = "EXTRACT(EPOCH FROM statement_timestamp())"
+            binding, args = "binding IS NULL", ()
+            if lease.binding is not None:
+                binding = ("binding=? AND EXISTS (SELECT 1 FROM agent_bindings b "
+                           f"WHERE b.binding=agent_sessions.binding AND b.user_id=? AND b.expires>{clock})")
+                args = lease.binding, lease.scope.user_id
             with self.db.tx(single=True) as tx:
                 row = tx.one(
                     f"SELECT (SELECT json_agg(d) FROM ({self._sessions_sql()}) d) AS children, "
                     f"(SELECT json_agg(p) FROM ({pending}) p) AS unresolved "
                     "FROM agent_sessions WHERE sid=? AND owner=? AND epoch=? "
-                    "AND expires>EXTRACT(EPOCH FROM statement_timestamp())",
-                    sid, 24, sid, sid, lease.worker, lease.epoch,
+                    f"AND expires>{clock} AND {binding}",
+                    sid, 24, sid, sid, lease.worker, lease.epoch, *args,
                 )
             if not row:
                 raise LostLease("expired or superseded session writer")
@@ -502,12 +422,8 @@ class DelegationStore:
             with self.db.owned(lease) as tx:
                 children = tx.execute(self._sessions_sql(), sid, 24).fetchall()
                 unresolved = tx.execute(pending, sid).fetchall()
-        window = current_extraction(lease)
-        # An in-flight candidate RPC is not a lost operation for the model to repair.
-        active = window.active if window else None
         return (self._sessions(children),
-                [{"operationId": op["operation"], "method": op["method"]} for op in unresolved
-                 if not (active and op["method"] == "memory.extract" and op["operation"] == active[1])])
+                [{"operationId": op["operation"], "method": op["method"]} for op in unresolved])
 
     def find_turn(self, lease: Lease, target: Json) -> Json | None:
         device, session, turn = self._identity_columns()
@@ -555,7 +471,7 @@ class DelegationStore:
                                batch.lease.key, batch.run_id))
 
     def request_stop(self, lease: Lease, operation: str) -> bool:
-        """Persist stops before a late binding and identify controls from the relay."""
+        """Persist stops before a late binding and identify controls from the gateway."""
         with self.db.owned(lease) as tx:
             row = tx.execute("UPDATE agent_operations SET cancel_requested=1, "
                              "check_at=CASE WHEN cancel_requested=0 THEN ? ELSE check_at END, "
@@ -652,6 +568,18 @@ def defer_grant_resume(ticket: asyncio.Event) -> bool:
 
 
 class _CloudDevices(DeviceDelegations):
+    async def _wait(self, targets: list[dict[str, str]], timeout_ms: int) -> Json:
+        # session.wait has a fixed deadline around grant checks. Even one target
+        # can time out while reacquiring a slot and return to the model too early.
+        # With multiple targets, another branch may also still be running.
+        from .rpc import grant_wait
+
+        token = grant_wait.set(None)
+        try:
+            return await super()._wait(targets, timeout_ms)
+        finally:
+            grant_wait.reset(token)
+
     async def check_grant(self, operation: str, device_id: str, *, upload: bool = False) -> None:
         recovery = _GrantResume()
         token = _grant_resume.set(recovery)
@@ -690,7 +618,6 @@ class SessionExecutor:
         self.batch = batch
         self.store = DelegationStore(backend.db)
         self.memory_allowed = True
-        self.memory_unavailable = False
         self.drafts = ScheduleDrafts()
         self.names = DeviceNames()
         self.devices: DeviceDelegations | None = None
@@ -996,6 +923,8 @@ class SessionExecutor:
                 self.observe_artifacts(result)
                 return {k: result[k] for k in (*RESULT_FIELDS, "operationId", "artifacts") if k in result}
             return result
+        if method not in WRITES and method not in _DEVICE_WRITES:
+            raise BackendError("unsupported_operation")
         operation_id = wire["operationId"] if wire else None
         operation = operation_id or digest(batch.lease.key, key or batch.run_id, method, params)
         if method == "session.cancel":
@@ -1027,14 +956,7 @@ class SessionExecutor:
                 elif wire is not None:
                     result = await self.connection.ext_method("device/request", wire)
                 else:
-                    window = current_extraction(batch.lease) if method == "memory.extract" and first else None
-                    if window is not None:
-                        window.active = (batch.run_id, operation)
-                    try:
-                        result = await self.backend.call(batch, method, params, operation)
-                    finally:
-                        if window is not None:
-                            window.active = None
+                    result = await self.backend.call(batch, method, params, operation)
             except RequestError as error:
                 result = self._rejection(error, method, params)
             except BackendError as exc:

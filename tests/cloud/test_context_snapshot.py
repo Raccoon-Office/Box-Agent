@@ -1,12 +1,15 @@
 """Lease-fenced, bounded device and unresolved operation facts for a single assistant turn."""
+import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from box_agent.cloud.context import AssistantContextBuilder
 from box_agent.cloud.contracts import encode
-from box_agent.cloud.database import Database, LostLease, Tx
+from box_agent.cloud.database import LostLease, Tx
+from cloud_db import LocalDatabase as Database
 from box_agent.cloud.delegation import DelegationStore, SessionExecutor
 from tests.cloud.fake_backend import FakeBackend
 
@@ -79,6 +82,14 @@ def _check_snapshot(db, lease, monkeypatch):
     with pytest.raises(LostLease):
         store.context_facts(lease)
 
+    assert db.bind(lease.scope.user_id, "first")
+    bound = db.reserve("worker", 60, sid=lease.key, binding="first")
+    store.context_facts(bound)
+    db.unbind(lease.scope.user_id, "first")
+    assert db.bind(lease.scope.user_id, "second")
+    with pytest.raises(LostLease):
+        store.context_facts(bound)
+
 
 def test_local_facts_share_one_transaction_and_preserve_order_limits_and_identity(db, batch, monkeypatch):
     _check_snapshot(db, batch.lease, monkeypatch)
@@ -119,3 +130,34 @@ async def test_context_keeps_memory_and_approval_checks_independent_of_local_sna
         assert "receipts" not in ctx.facts
     finally:
         await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["yield", "retry", "write", "other_batch", "used"])
+async def test_startup_check_never_authorizes_a_later_request(db, batch, cause):
+    calls = []
+
+    def reply(op):
+        calls.append(op["method"])
+        if cause == "retry":
+            db.renew(batch.lease, -1)
+            return httpx.Response(503)
+        return {}
+
+    api = FakeBackend(db, reply)
+    try:
+        await api.startup_controls(batch, before="context.get")
+        if cause == "yield":
+            await asyncio.sleep(0)
+        if cause == "used":
+            await api.call(batch, "context.get", {})
+        if cause != "retry":
+            db.renew(batch.lease, -1)
+        with pytest.raises(LostLease):
+            if cause == "write":
+                await api.call(batch, "memory.write", {}, "op")
+            else:
+                await api.call(replace(batch) if cause == "other_batch" else batch, "context.get", {})
+        assert calls == (["context.get"] if cause in ("retry", "used") else [])
+    finally:
+        await api.close()

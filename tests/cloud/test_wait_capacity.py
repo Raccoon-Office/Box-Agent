@@ -1,4 +1,4 @@
-"""Deterministic foreground scheduling, independent of provider latency."""
+"""Total session capacity, tenant limits and human permission waits."""
 import asyncio
 import threading
 from contextlib import asynccontextmanager
@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from box_agent.cloud.wait_capacity import remote_wait
+from box_agent.cloud.rpc import grant_wait
 from test_worker import Gate, setup
 
 
@@ -19,13 +19,14 @@ async def until(condition):
 
 
 @asynccontextmanager
-async def scheduler(db, monkeypatch, process, *, slots=1, tenant=0):
+async def scheduler(db, monkeypatch, process, target, *, slots=1, tenant=0, grants=0):
     worker = setup(db, Gate())
     worker.concurrency = slots
     worker.tenant_concurrency = tenant
-    worker.grant_slots = 0
+    worker.grant_slots = grants
     worker.lease_seconds = 30
     monkeypatch.setattr(worker.application, "process", process)
+    worker.offer(target.key)
     job = asyncio.create_task(worker._schedule())
     try:
         yield worker
@@ -35,64 +36,64 @@ async def scheduler(db, monkeypatch, process, *, slots=1, tenant=0):
         await asyncio.wait_for(job, 5)
         await worker.application.api.close()
     assert not worker._running and not worker._resuming and not worker._waiting
-    assert not worker.stats["waiting_model"] and not worker.stats["waiting_tool"]
+    assert not worker.stats["waiting_grants"] and not worker.stats["resuming"]
     assert not worker.stats["run_failures"] and not worker.stats["lost_lease"]
 
 
 @pytest.mark.asyncio
-async def test_at_capacity_new_wait_frees_the_last_slot_for_a_ready_owner_during_shutdown(
+async def test_worker_defaults_to_32_sessions_including_remote_waits(db):
+    worker = setup(db, Gate())
+    try:
+        assert worker.concurrency == worker.free == 32
+    finally:
+        await worker.application.api.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_permissions_lend_once_until_the_first_answer_resumes(
         db, scope, enqueue, monkeypatch):
-    """A cannot resume until B parks. The cap must stop C, never B's transition."""
     peer = replace(scope, session_id="peer")
-    ready, park_peer, finish, release = (asyncio.Event() for _ in range(4))
-    signals = {}
-    resumed = []
+    active = {}
+    finish = {scope: asyncio.Event(), peer: asyncio.Event()}
 
     async def process(batch):
-        mine = batch.lease.scope
-        notify = signals[mine] = remote_wait.get()
-        if mine == scope:
-            notify("model", 1)
-            await ready.wait()
-            ticket = notify("model", -1)
-            assert ticket is notify("tool", 0)
-            await ticket.wait()
-            resumed.append(mine)
-            await release.wait()
-        else:
-            await park_peer.wait()
-            notify("tool", 1)
-            await finish.wait()
-            ticket = notify("tool", -1)
-            if ticket:
-                await ticket.wait()
-            resumed.append(mine)
+        active[batch.lease.scope] = (batch.lease, grant_wait.get())
+        await finish[batch.lease.scope].wait()
         db.finish(batch, "completed", {})
 
     enqueue()
-    async with scheduler(db, monkeypatch, process) as worker:
-        await until(lambda: scope in signals)
-        enqueue(target=peer)
-        worker.offer(peer.key)
-        await until(lambda: peer in signals)
-        enqueue(target=replace(scope, session_id="third"))
-        ready.set()
-        await until(lambda: worker.stats["resuming"] == 1)
-        assert not resumed and worker.free == 0
-        worker.stopping.set()
-        worker._capacity.set()
-        park_peer.set()
-        await until(lambda: resumed == [scope])
-        assert worker.free == 0 and len(worker._running) == 2
-        finish.set()
-        await until(lambda: worker.stats["resuming"] == 1)
-        assert resumed == [scope]
-        release.set()
-    assert resumed == [scope, peer]
-    for notify in signals.values():
-        assert notify("model", 1) is None
-    assert not worker._waiting and worker.stats["resumed"] == 2
-    assert db.claim("another", 30).scope.session_id == "third"
+    async with scheduler(db, monkeypatch, process, scope, grants=3) as worker:
+        try:
+            await until(lambda: scope in active)
+            lease, notify = active[scope]
+            for _ in range(3):
+                notify(lease, 1)
+            assert worker.free == worker.stats["waiting_grants"] == 1
+            enqueue(target=peer)
+            worker.offer(peer.key)
+            await until(lambda: peer in active)
+            assert worker.free == 0
+            assert notify(active[peer][0], 1) is None
+            ticket = notify(lease, -1)
+            assert ticket is not None and not ticket.is_set()
+            assert ticket is notify(lease, -1)
+            assert worker.stats["resuming"] == 1
+            finish[peer].set()
+            await until(ticket.is_set)
+            assert worker.stats["resumed"] == 1 and worker.free == 0
+            # A sibling is still waiting. Another permission cannot lend this
+            # same session's slot while the first answer is being processed.
+            notify(lease, 1)
+            assert worker.free == 0 and not worker._waiting
+            notify(lease, -1)
+            notify(lease, -1)
+            notify(lease, 1)
+            assert worker.free == 1
+            assert notify(lease, -1) is None and worker.free == 0
+        finally:
+            for event in finish.values():
+                event.set()
+    assert notify(lease, 1) is None and not worker._waiting
 
 
 @pytest.mark.asyncio
@@ -113,10 +114,10 @@ async def test_slow_pg_reservation_holds_exactly_one_slot(db, scope, enqueue, mo
 
     async def process(batch):
         if batch.lease.scope == scope:
-            notify = remote_wait.get()
-            notify("model", 1)
+            notify = grant_wait.get()
+            notify(batch.lease, 1)
             await deliver.wait()
-            ticket = notify("model", -1)
+            ticket = notify(batch.lease, -1)
             if ticket:
                 await ticket.wait()
             order.append("resumed")
@@ -128,8 +129,8 @@ async def test_slow_pg_reservation_holds_exactly_one_slot(db, scope, enqueue, mo
 
     monkeypatch.setattr(db, "reserve", hold_reservation)
     enqueue()
-    async with scheduler(db, monkeypatch, process, slots=slots, tenant=2) as worker:
-        await until(lambda: worker.stats["waiting_model"])
+    async with scheduler(db, monkeypatch, process, scope, slots=slots, grants=1) as worker:
+        await until(lambda: worker.stats["waiting_grants"])
         enqueue(target=peer)
         worker.offer(peer.key)
         try:
@@ -150,68 +151,45 @@ async def test_slow_pg_reservation_holds_exactly_one_slot(db, scope, enqueue, mo
 
 
 @pytest.mark.asyncio
-async def test_model_and_tool_replies_resume_in_ready_order_before_new_work(
+async def test_permission_answers_resume_in_order_before_new_work_even_during_drain(
         db, scope, enqueue, monkeypatch):
-    tool = replace(scope, session_id="tool")
-    blocker = replace(scope, session_id="blocker")
-    newcomer = replace(scope, session_id="newcomer")
-    gates = {target: asyncio.Event() for target in (scope, tool, blocker)}
-    active = asyncio.Event()
+    second, blocker, newcomer = (replace(scope, session_id=sid) for sid in ("second", "busy", "next"))
+    gates = {target: asyncio.Event() for target in (scope, second, blocker)}
     order = []
 
     async def process(batch):
         target = batch.lease.scope
-        if target in (scope, tool):
-            signal = remote_wait.get()
-            kind = "model" if target == scope else "tool"
-            signal(kind, 1)
+        if target in (scope, second):
+            signal = grant_wait.get()
+            signal(batch.lease, 1)
             await gates[target].wait()
-            ticket = signal(kind, -1)
+            ticket = signal(batch.lease, -1)
             if ticket:
                 await ticket.wait()
         elif target == blocker:
-            active.set()
-            await gates[target].wait()
+            await gates[blocker].wait()
         order.append(target)
         db.finish(batch, "completed", {})
 
     enqueue()
-    async with scheduler(db, monkeypatch, process, slots=2) as worker:
-        await until(lambda: worker.stats["waiting_model"])
-        enqueue(target=tool)
-        worker.offer(tool.key)
-        await until(lambda: worker.stats["waiting_tool"])
-        enqueue(target=blocker)
-        worker.offer(blocker.key)
-        await until(active.is_set)
-        # Consume the second foreground slot with an independent PG claim.
-        release = threading.Event()
-        reserved = threading.Event()
-        reserve = db.reserve
-
-        def hold(*args, **kwargs):
-            lease = reserve(*args, **kwargs)
-            if lease and lease.scope == newcomer:
-                reserved.set()
-                assert release.wait(5)
-            return lease
-
-        monkeypatch.setattr(db, "reserve", hold)
-        enqueue(target=newcomer)
-        worker.offer(newcomer.key)
+    async with scheduler(db, monkeypatch, process, scope, grants=2) as worker:
         try:
-            await until(reserved.is_set)
-            gates[tool].set()
+            for target in (second, blocker, newcomer):
+                enqueue(target=target)
+                worker.offer(target.key)
+            await until(lambda: worker.stats["active"] == 3 and worker.stats["waiting_grants"] == 2)
+            assert not order and not worker.free
+            gates[second].set()
             await until(lambda: worker.stats["resuming"] == 1)
             gates[scope].set()
             await until(lambda: worker.stats["resuming"] == 2)
-            gates[blocker].set()
-            await until(lambda: len(order) == 3)
-            assert order == [blocker, tool, scope]
+            worker.stopping.set()
+            worker._capacity.set()
         finally:
-            release.set()
-        await until(lambda: len(order) == 4)
-    assert order[-1] == newcomer
+            for gate in gates.values():
+                gate.set()
+    assert order == [blocker, second, scope]
+    assert db.claim("another", 30).scope == newcomer
 
 
 @pytest.mark.asyncio
@@ -225,20 +203,16 @@ async def test_waiting_remote_keeps_tenant_quota_without_blocking_another_tenant
     async def process(batch):
         seen.append(batch.lease.scope)
         if batch.lease.scope == scope:
-            notify = remote_wait.get()
-            notify("tool", 1)
             await deliver.wait()
-            ticket = notify("tool", -1)
-            if ticket:
-                await ticket.wait()
         db.finish(batch, "completed", {})
 
     enqueue()
-    async with scheduler(db, monkeypatch, process, tenant=1) as worker:
-        await until(lambda: worker.stats["waiting_tool"])
+    async with scheduler(db, monkeypatch, process, scope, slots=2, tenant=1) as worker:
+        await until(lambda: seen == [scope])
         enqueue(target=peer)
         enqueue(target=other)
-        worker.offer("")
+        worker.offer(peer.key)
+        worker.offer(other.key)
         await until(lambda: len(seen) == 2 and len(worker._running) == 1)
         assert seen == [scope, other]
         deliver.set()
@@ -248,7 +222,7 @@ async def test_waiting_remote_keeps_tenant_quota_without_blocking_another_tenant
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ready", [False, True])
-async def test_parked_peer_allows_handoff_but_ready_peer_goes_first(db, scope, enqueue, monkeypatch, ready):
+async def test_approval_wait_allows_handoff_but_answered_peer_goes_first(db, scope, enqueue, monkeypatch, ready):
     peer = replace(scope, session_id="peer")
     parked, resume, answered = (asyncio.Event() for _ in range(3))
     order = []
@@ -256,11 +230,11 @@ async def test_parked_peer_allows_handoff_but_ready_peer_goes_first(db, scope, e
 
     async def process(batch):
         if batch.lease.scope == peer:
-            notify = remote_wait.get()
-            notify("model", 1)
+            notify = grant_wait.get()
+            notify(batch.lease, 1)
             parked.set()
             await resume.wait()
-            ticket = notify("model", -1)
+            ticket = notify(batch.lease, -1)
             if ticket:
                 await ticket.wait()
             order.append("peer")
@@ -277,7 +251,7 @@ async def test_parked_peer_allows_handoff_but_ready_peer_goes_first(db, scope, e
         db.finish(batch, "completed", {})
 
     enqueue(target=peer)
-    async with scheduler(db, monkeypatch, process) as worker:
+    async with scheduler(db, monkeypatch, process, peer, grants=1) as worker:
         try:
             await asyncio.wait_for(parked.wait(), 3)
             enqueue()

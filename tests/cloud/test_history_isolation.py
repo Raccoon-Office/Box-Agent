@@ -84,16 +84,29 @@ async def test_original_search_is_unavailable_even_after_general_search(db, batc
 
 
 @pytest.mark.asyncio
-async def test_memory_service_mutations_keep_only_receipts_including_recovery(db, batch):
+async def test_unknown_memory_action_cannot_reserve_a_write(db, batch):
+    api = FakeBackend(db, lambda op: pytest.fail(f"unexpected RPC {op['method']}"))
+    try:
+        with pytest.raises(BackendError, match="unsupported_operation"):
+            await SessionExecutor(api, batch).call("memory.import", {})
+        with db.tx() as tx:
+            assert not tx.one("SELECT 1 FROM agent_operations")
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_write_keeps_only_receipts_including_recovery(db, batch):
     receipt = {"accepted": True, "history": ["display-only"], "candidates": ["display-only"]}
     api = FakeBackend(db, lambda op: ({"state": "recorded", "result": receipt}
                                      if op["method"] == "operation.get" else receipt))
     executor = SessionExecutor(api, batch)
     try:
-        saved = await executor.call("memory.extract", {"inputIds": ["e"], "candidatesOnly": True})
+        params = {"path": "memory.md", "content": "Chinese"}
+        saved = await executor.call("memory.write", params)
         assert saved == {"accepted": True, "operationId": saved["operationId"]}
-        executor.store.reserve(batch, "op", "memory.initialize", {})
-        recovered = await executor.reconcile("op", "memory.initialize", {})
+        executor.store.reserve(batch, "op", "memory.write", params)
+        recovered = await executor.reconcile("op", "memory.write", params)
         assert recovered == {"accepted": True}
         with db.tx() as tx:
             receipts = [r["result"] for r in tx.execute("SELECT result FROM agent_operations")]

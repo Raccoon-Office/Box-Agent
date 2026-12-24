@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from box_agent.cloud.database import Database, LostLease, SessionStore
+from box_agent.cloud.database import LostLease, SessionStore
+from cloud_db import LocalDatabase as Database
 from box_agent.cloud.log_binding import maintain_one
 from box_agent.session_log import SessionLogDurabilityError
 from test_device_reliability import test_full_tool_response_is_consumed_only_after_the_model_sees_it as _consume
@@ -14,7 +15,7 @@ from test_input_reliability import test_duplicate_and_conflicting_ids_do_not_blo
 from test_log_compaction import _answer
 from test_mongo_log import store as store
 from test_recovery_fixes import (
-    test_background_failure_notifies_relay_and_unstarted_timer_can_resume_after_chat as _resume,
+    test_background_failure_notifies_gateway_and_unstarted_timer_can_resume_after_chat as _resume,
     test_replacement_does_not_append_a_tail_even_with_logged_final_answer as _recover,
 )
 
@@ -229,7 +230,7 @@ def test_no_log_writes_leave_business_watermarks_untouched(db, batch):
 
 @pytest.mark.parametrize("silent", [False, True])
 def test_acp_settlement_advances_log_and_output_counter_with_one_session_write(db, scope, silent):
-    from test_acp_relay import send
+    from test_acp_exchange import send
 
     send(db, scope, 1)
     batch = db.start(db.claim("worker", 60), 1)

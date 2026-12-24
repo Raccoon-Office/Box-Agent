@@ -5,10 +5,10 @@ from dataclasses import replace
 import pytest
 
 from box_agent.cloud.application import AssistantApplication
-from box_agent.cloud.rpc import RedisACPConnection
+from box_agent.cloud.rpc import CloudACPConnection
 from box_agent.cloud.worker import Worker
 from box_agent.schema import FunctionCall, ToolCall
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_reverse_acp import SupportingServices, accepted, answer, outbound
 from test_runtime import Model, discover, host
 from test_worker import Gate
@@ -27,17 +27,18 @@ async def terminal(db, number):
 
 
 def runner(db, api, model):
-    return Worker(AssistantApplication(api, host(db, model)), role="runner",
+    return Worker(AssistantApplication(api, host(db, model)),
                   concurrency=1, grant_slots=1, drain_seconds=1)
 
 
-async def request_grant(db, scope, number, model, index=0):
+async def request_grant(worker, db, scope, number, model, index=0):
     start = [ToolCall(id="start", type="function", function=FunctionCall(
         name="session_start", arguments=dict(deviceName="云沙盒", title="Report", instruction="work")))]
     model.responses.extend([discover(), start])
     denied = directory()
     denied["devices"][0]["authorization"]["execute"] = False
     send(db, scope, number)
+    worker.offer(scope.key)
     for i in range(2):
         request = await outbound(db, "_device/request", index * 2 + i)
         assert request["params"]["operation"] == "list"
@@ -48,25 +49,26 @@ async def request_grant(db, scope, number, model, index=0):
 
 
 @pytest.mark.asyncio
-async def test_slow_models_can_lend_capacity_but_cannot_use_the_extra_approval_budget(db, scope):
+async def test_model_waits_count_towards_total_concurrency_and_never_borrow_approval_slots(db, scope):
     api, model = SupportingServices(db), Gate()
     worker = runner(db, api, model)
+    worker.concurrency = 2
     serving = asyncio.create_task(worker.serve(None))
     try:
-        send(db, scope, 1)
-        await asyncio.wait_for(model.requested.wait(), 6)
-        model.requested.clear()
-        send(db, replace(scope, session_id="peer"), 2)
-        await asyncio.wait_for(model.requested.wait(), 6)
-        send(db, replace(scope, session_id="third"), 3)
-        for _ in range(200):
-            if worker.stats["waiting_model"] == 2:
-                break
-            await asyncio.sleep(.01)
-        assert worker.stats["waiting_model"] == 2 and not worker.stats["waiting_grants"]
-        assert worker.free == 0 and len(model.requests) == 2
+        for index in range(1, 4):
+            target = replace(scope, session_id=f"peer-{index}")
+            send(db, target, index)
+            worker.offer(target.key)
+            if index <= worker.concurrency:
+                await asyncio.wait_for(model.requested.wait(), 6)
+                model.requested.clear()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(model.requested.wait(), .15)
+        assert len(model.requests) == worker.stats["active"] == 2
+        assert not worker.stats["waiting_grants"] and worker.free == 0
         model.open.set()
-        assert await terminal(db, 1) == await terminal(db, 2) == await terminal(db, 3) == "end_turn"
+        for index in range(1, 4):
+            assert await terminal(db, index) == "end_turn"
         assert len(model.requests) == 3
     finally:
         model.open.set()
@@ -83,7 +85,7 @@ async def test_human_grant_wait_allows_other_sessions_without_releasing_original
     worker = runner(db, api, model)
     expired = asyncio.Event()
     if outcome == "timeout":
-        wait = RedisACPConnection._wait
+        wait = CloudACPConnection._wait
 
         async def expire_grant(self, operation, deadline):
             if operation.startswith("device-grant-"):
@@ -91,13 +93,15 @@ async def test_human_grant_wait_allows_other_sessions_without_releasing_original
                 deadline = 0
             return await wait(self, operation, deadline)
 
-        monkeypatch.setattr(RedisACPConnection, "_wait", expire_grant)
+        monkeypatch.setattr(CloudACPConnection, "_wait", expire_grant)
     serving = asyncio.create_task(worker.serve(None))
     try:
-        grant, denied = await request_grant(db, scope, 1, model)
+        grant, denied = await request_grant(worker, db, scope, 1, model)
         model.responses.append("peer reply")
         send(db, scope, 4)
-        send(db, replace(scope, session_id="peer"), 5)
+        peer = replace(scope, session_id="peer")
+        send(db, peer, 5)
+        worker.offer(peer.key)
         assert await terminal(db, 5) == "end_turn"
         assert worker.stats["waiting_grants"] == 1
         assert "question-5" in str(model.requests[-1][0])
@@ -158,9 +162,11 @@ async def test_multiple_human_waits_cannot_grow_worker_without_bound(db, scope):
     serving = asyncio.create_task(worker.serve(None))
     second = replace(scope, session_id="second")
     try:
-        first_grant, _ = await request_grant(db, scope, 1, model)
-        second_grant, _ = await request_grant(db, second, 4, model, index=1)
-        send(db, replace(scope, session_id="third"), 7)
+        first_grant, _ = await request_grant(worker, db, scope, 1, model)
+        second_grant, _ = await request_grant(worker, db, second, 4, model, index=1)
+        third = replace(scope, session_id="third")
+        send(db, third, 7)
+        worker.offer(third.key)
         await asyncio.sleep(.2)
         assert worker.stats["waiting_grants"] == worker.stats["active"] == 2
         assert len(model.requests) == 4

@@ -1,14 +1,12 @@
-"""Only background reports carry business references in their private 2c route."""
-import json
+"""Only completed autonomous turns enter business reconciliation."""
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from box_agent.cloud.application import AssistantApplication
-from box_agent.cloud.transport import EventSource
-from box_agent.cloud.worker import Worker
-from test_acp_relay import packets, send
+from box_agent.cloud.reports import reconcile_reports
+from cloud_db import LocalWorker as Worker
+from test_acp_exchange import packets, send
 from test_ask_user import ask, cards
 from test_reverse_acp import SupportingServices, callback, delegate
 from test_runtime import Model, host
@@ -23,25 +21,12 @@ def sources(db):
 
 def test_delivery_receipt_is_not_an_assistant_input(db, scope):
     frame = dict(jsonrpc="2.0", method="_session/event", params={
-        "sessionId": scope.session_id, "type": "delivery.updated",
+        "sessionId": scope.session_id, "type": "unknown.receipt",
         "payload": {"outputEventId": "event-1", "status": "delivered"},
     })
     with pytest.raises(ValueError, match="invalid ACP notification"):
         send(db, scope, 1, frame, source="system")
     assert db.claim("worker", 30) is None
-
-
-@pytest.mark.asyncio
-async def test_pre_upgrade_delivery_receipt_drains_without_tools_or_reply(db, enqueue):
-    api, model = FakeBackend(db, lambda _: pytest.fail("unexpected backend call")), Model()
-    worker = Worker(AssistantApplication(api, host(db, model)))
-    try:
-        enqueue("delivery.updated", outputEventId="legacy", status="delivered")
-        assert await worker.once()
-        assert not await worker.once()
-        assert not model.requests and not db.unsent(1)
-    finally:
-        await api.close()
 
 
 @pytest.mark.asyncio
@@ -72,7 +57,7 @@ async def test_granted_capabilities_visible_but_recommendation_never_reflected(d
 
 
 @pytest.mark.asyncio
-async def test_question_replay_uses_acp_card_identity_without_route_hint(db, scope):
+async def test_foreground_question_uses_acp_card_identity_without_a_report(db, scope):
     api, model = FakeBackend(db, lambda op: {}), Model()
     worker = Worker(AssistantApplication(api, host(db, model)))
     model.responses = [ask()]
@@ -81,24 +66,10 @@ async def test_question_replay_uses_acp_card_identity_without_route_hint(db, sco
         assert await worker.once()
         card, = cards(db)
         assert not sources(db)
-        redis = MagicMock()
-        pipeline = redis.pipeline.return_value.__aenter__.return_value
-        pipeline.evalsha = MagicMock()
-        pipeline.execute = AsyncMock(return_value=[1])
-        source = EventSource(redis, db, output_ack=True)
-        rows = db.unsent(100)
-        await source._publish(rows, retry=False)
-        await source._publish(rows, retry=True)
-        questions = []
-        for call in pipeline.evalsha.call_args_list:
-            for pos in range(5, len(call.args), 4):
-                packet, route = json.loads(call.args[pos + 2]), json.loads(call.args[pos + 3])
-                assert "notification" not in str(packet)
-                assert not {"notification", "triggerEventId", "operationId", "seq"}.intersection(route)
-                if packet.get("params", {}).get("update", {}).get("rawOutput") == card:
-                    questions.append((packet, route))
-        first, replay = questions
-        assert replay == first and first[1]["eventId"] != "event-1"
+        questions = [p for p in packets(db) if p.get("params", {}).get("update", {}).get("rawOutput") == card]
+        assert len(questions) == 1
+        assert questions[0]["params"]["update"]["toolCallId"]
+        assert reconcile_reports(db, dict(scope=scope.wire(), completed=[])) == {"reports": []}
     finally:
         worker.runtime.cache.evict(all_logs=True)
         await api.close()

@@ -10,13 +10,16 @@ from types import SimpleNamespace
 import pytest
 
 from box_agent.cloud import wakeup
+from box_agent.cloud.acp import receive
 from box_agent.cloud.context import RunContext
 from box_agent.cloud.contracts import digest
-from box_agent.cloud.database import Database, LostLease
-from box_agent.cloud.relay import admit, queue_outputs
+from box_agent.cloud.database import LostLease, Tx
+from cloud_db import LocalDatabase as Database
+from box_agent.cloud.exchange import DuplicateTurn, admit, queue_outputs
 from box_agent.events import ContentEvent, TokenUsageEvent
-from test_acp_relay import packets, prompt, send
+from test_acp_exchange import packets, prompt, send
 from test_ask_user import answer, ask, cards
+from test_ingress import message
 from test_runtime import Model, host
 from test_worker import setup
 
@@ -37,9 +40,54 @@ def test_plain_prompt_is_inserted_ready_once_and_duplicate_does_not_wake(db, sco
     assert db.claim("other", 60) is None
 
 
+def test_connected_followup_updates_position_and_eligibility_together(db, scope):
+    assert db.bind(scope.user_id, "ws")
+    first = message(scope, 1)
+    assert admit(db, scope, [("", first)], binding="ws") == ("", True)
+    with db.tx() as tx:
+        tx.execute("UPDATE agent_sessions SET ready=NULL")
+    with pytest.raises(DuplicateTurn):
+        admit(db, scope, [("", first)], binding="ws")
+    with db.tx() as tx:
+        row = tx.one("SELECT inputs,ready FROM agent_sessions")
+        assert row["inputs"] == 1 and row["ready"] is None
+    before = db.local.total_changes
+    assert admit(db, scope, [("", message(scope, 2))], binding="ws") == ("", True)
+    assert db.local.total_changes - before == 2
+    with db.tx() as tx:
+        row = tx.one("SELECT inputs,ready FROM agent_sessions")
+        assert row["ready"] <= tx.now()
+        assert tx.one("SELECT position FROM agent_inbox WHERE eid='e2'")["position"] == f"ws{row['inputs']:020d}"
+    assert admit(db, scope, [("", message(scope, 3))], binding="ws") == ("", True)
+    with db.tx() as tx:
+        assert tx.one("SELECT ready FROM agent_sessions")["ready"] == row["ready"]
+
+
+def test_settlement_retires_only_the_main_stop_and_rolls_back_on_a_stale_run(db, scope):
+    send(db, scope, 1)
+    batch = db.start(db.claim("worker", 60), 8)
+    stops = [dict(runId=batch.run_id), dict(runId=batch.run_id, operationId="child"), dict(runId="other")]
+    db.accept(scope, [(str(i), dict(scope=scope.wire(), eventId=f"stop-{i}", type="run.cancel", payload=data))
+                      for i, data in enumerate(stops)])
+    reply = dict(text="done", live=True, streamed=True)
+    body = db.finish(batch, "completed", reply)
+    assert json.loads(body)["message"] == "done"
+    with pytest.raises(LostLease):
+        db.finish(batch, "completed", reply)
+    with db.tx() as tx:
+        pending = tx.execute("SELECT eid FROM agent_inbox WHERE state='pending' ORDER BY eid")
+        assert [r["eid"] for r in pending] == ["stop-1", "stop-2"]
+        assert tx.one("SELECT outputs FROM agent_sessions")["outputs"] == 1
+        only, = tx.execute("SELECT body FROM agent_outbox")
+        assert only["body"] == body
+
+
 def test_retry_by_turn_does_not_execute_twice_or_emit_a_second_terminal(db, scope):
-    first = send(db, scope, 1)
-    send(db, scope, 2, prompt(scope, 1))
+    first = receive(scope, "p", prompt(scope, 1), {})
+    retry = receive(scope, "p", prompt(scope, 1), {})
+    assert first["eventId"] != retry["eventId"]
+    assert admit(db, scope, [("1", first)]) == ("", True)
+    assert admit(db, scope, [("2", retry)]) == ("", False)
     batch = db.start(db.claim("first", 60), 8)
     assert batch.events == [first]
     send(db, scope, 3, prompt(scope, 1, prompt=[{"type": "text", "text": "changed"}]))
@@ -98,19 +146,18 @@ def test_execution_only_prompt_never_reaches_the_assistant(db, scope, field):
 def test_cancel_rejects_ambiguous_target_and_accepts_metadata_alone(db, scope):
     send(db, scope, 1)
     batch = db.start(db.claim("worker", 60), 1)
-    cancel = dict(jsonrpc="2.0", method="session/cancel", params={
-        "sessionId": scope.session_id, "_meta": {"turnId": "T1"},
-    })
-    with pytest.raises(ValueError):
-        send(db, scope, 2, cancel, turnId="T2")
-    cancel["params"]["_meta"]["turn_id"] = "different"
-    with pytest.raises(ValueError):
-        send(db, scope, 3, cancel, turnId="T1")
+    send(db, scope, 2)
+    turns = {"web/1": "T1", "web/2": "T2"}
+    cancel = dict(jsonrpc="2.0", method="session/cancel", params={"sessionId": scope.session_id})
+    assert receive(scope, "p", cancel, turns) is None
+    cancel["params"]["_meta"] = {"turnId": "T1", "turn_id": "different"}
+    assert receive(scope, "p", cancel, turns) is None
     send(db, scope, 4, prompt(scope, 4, _meta={"turnId": "T4", "turn_id": "T1"}))
     assert packets(db)[0]["error"]["code"] == -32602
     assert not db.controls(batch)
     del cancel["params"]["_meta"]["turn_id"]
-    send(db, scope, 5, cancel)
+    stop_event = receive(scope, "p", cancel, turns)
+    admit(db, scope, [("5", stop_event)])
     stop, = db.controls(batch)
     assert stop["type"] == "run.cancel" and stop["payload"]["runId"] == batch.run_id
 
@@ -172,7 +219,6 @@ def test_acp_frame_group_allocates_one_range_and_rolls_back_as_a_unit(db, scope)
     assert not db.unsent(200)
     with db.tx() as tx:
         assert tx.one("SELECT outputs FROM agent_sessions")["outputs"] == 0
-        assert not tx.one("SELECT 1 FROM agent_output_queue")
         tx.execute("DROP TRIGGER bad_output")
     db.emit_many(batch, frames)
     db.finish(batch, "completed", {"text": "done"})
@@ -198,13 +244,14 @@ def pg_turn(tmp_path, scope):
         pg.cleanup()
 
 
-def test_postgres_turn_is_unique_across_concurrent_private_retries(pg_turn):
+def test_postgres_turn_is_unique_across_concurrent_acp_retries(pg_turn):
     db, batch = pg_turn
     scope = replace(batch.lease.scope, session_id="peer")
     packet = prompt(scope, 1, prompt=[{"type": "text", "text": "a\x00b"}])
-    # Redis may re-envelope the same original request under a different event id.
+    # Independent connections assign different internal input IDs to the same prompt.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        retries = [pool.submit(send, db, scope, index, packet) for index in (10, 11)]
+        retries = [pool.submit(admit, db, scope, [(position, receive(scope, "p", packet, {}))])
+                   for position in ("10", "11")]
         for result in retries:
             result.result(timeout=10)
     with db.tx() as tx:
@@ -213,6 +260,28 @@ def test_postgres_turn_is_unique_across_concurrent_private_retries(pg_turn):
     assert lease.scope == scope
     only, = db.start(lease, 8).events
     assert only["acp"]["turnId"] == "T1"
+
+
+def test_postgres_followup_and_streamed_terminal_bound_sql_round_trips(pg_turn, monkeypatch):
+    db, batch = pg_turn
+    scope = batch.lease.scope
+    assert db.bind(scope.user_id, "ws")
+    execute = Tx.execute
+    statements = []
+
+    def trace(tx, sql, *args):
+        statements.append(sql)
+        return execute(tx, sql, *args)
+
+    monkeypatch.setattr(Tx, "execute", trace)
+    assert admit(db, scope, [("", message(scope, 2))], binding="ws")[1]
+    assert len(statements) <= 4
+    statements.clear()
+    body = db.finish(batch, "completed", dict(text="ok", live=True, streamed=True))
+    assert len(statements) <= 5
+    assert json.loads(body)["sequence"] == 1
+    with db.tx() as tx:
+        assert tx.one("SELECT body FROM agent_outbox")["body"] == body
 
 
 def test_postgres_single_text_matches_queued_acp_packets_across_sequence_widths(pg_turn):
@@ -249,7 +318,6 @@ def test_postgres_rejected_text_never_consumes_a_sequence(pg_turn):
     with pytest.raises(psycopg.errors.CheckViolation):
         db.emit(batch, "text", {"delta": "abort"})
     with db.tx() as tx:
-        assert not tx.one("SELECT 1 FROM agent_output_queue")
         assert tx.one("SELECT outputs FROM agent_sessions")["outputs"] == 0
         tx.execute("ALTER TABLE agent_outbox DROP CONSTRAINT fail_first")
 
@@ -297,7 +365,6 @@ def test_postgres_text_rechecks_run_and_clock_after_waiting_on_session(pg_turn, 
     with db.tx() as tx:
         assert tx.one("SELECT outputs FROM agent_sessions")["outputs"] == 0
         assert not tx.one("SELECT 1 FROM agent_outbox")
-        assert not tx.one("SELECT 1 FROM agent_output_queue")
 
 
 @pytest.mark.asyncio
@@ -364,10 +431,9 @@ async def test_control_between_last_read_and_model_start_reaches_monitor(db, bat
         enqueue("run.cancel", runId=batch.run_id)
         if notify:
             wakeup.signal(batch.lease.key)
-        deadline = asyncio.get_running_loop().time() + (60 if notify else .05)
         task = asyncio.create_task(runtime._control(
             executor, SimpleNamespace(cancel=cancel), RunContext(), {}, asyncio.Queue(),
-            changed=changed, next_poll=deadline))
+            changed=changed, initial=[] if notify else None))
         try:
             await asyncio.wait_for(stopped.wait(), 2)
         finally:

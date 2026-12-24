@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 
 from acp import RequestError
@@ -13,14 +12,12 @@ from ..session_context import HostBindings
 from . import wakeup
 from .backend import BackendClient, BackendError
 from .context import AssistantContextBuilder, ContextClient
-from .contracts import Batch, Json, Lease, digest, encode
-from .delegation import DelegationStore, SessionExecutor, current_extraction
+from .contracts import Batch, Json, Lease, encode
+from .delegation import DelegationStore, SessionExecutor
 from .device_events import accept_device_event, request_approval
 from .inbox import assistant_prefix
 from .plans import InactiveTrigger
-from .profile import PROMPT, assistant_tools, bind_remote_tools
-from .remote_io import SummaryClient
-from .wait_capacity import remote_wait
+from .profile import PROMPT, assistant_tools
 from .runtime import AgentRuntime
 
 
@@ -44,13 +41,6 @@ class AssistantProfile:
 
     def bind(self, executor: SessionExecutor, log: Any, llm: Any, context: Any, stack: Any) -> HostBindings:
         tools = assistant_tools(executor, log)
-        summary = llm
-        if remote_wait.get() is not None:
-            if executor.background or executor.batch.events[0]["type"] not in ("user.message", "user.supplement"):
-                stack.callback(remote_wait.reset, remote_wait.set(None))
-            else:
-                bind_remote_tools(tools, stack)
-                summary = SummaryClient(llm)
         if executor.names.context:
             # Names are hints for the model. Never project stale online or authorization flags.
             context.facts["knownDevices"] = sorted(executor.names.context.values())[:24]
@@ -64,7 +54,7 @@ class AssistantProfile:
             stack.callback(setattr, executor, "before_memory", None)
         prompt = PROMPT + "\n## Current Workspace\nRemote resources only. Use their opaque references."
         host = HostBindings(llm_client=ContextClient(llm, context, executor.devices, refresh),
-                            summary_llm=summary,
+                            summary_llm=llm,
                             tools=tools, system_prompt=prompt, session_log=log, hooks=[])
         return host
 
@@ -92,25 +82,21 @@ class AssistantApplication:
         event = batch.events[0]
         kind, data = event["type"], event["payload"]
         if event.get("acp", {}).get("cancelRequested"):
-            await asyncio.to_thread(self.db.finish, batch, "cancelled", {"stopReason": "cancelled"})
-            wakeup.publish()
+            output = await asyncio.to_thread(self.db.finish, batch, "cancelled", {"stopReason": "cancelled"})
+            wakeup.publish(batch.lease.key, batch.lease.binding, output)
             return
         executor = SessionExecutor(self.api, batch)
         store, lease = executor.store, batch.lease
 
-        async def finish(status: str = "completed", payload: Json | None = None, silent: bool = False, *,
-                         extraction_ids: list[str] | None = None, clear_extractions: bool = False) -> bool:
+        async def finish(status: str = "completed", payload: Json | None = None, silent: bool = False) -> None:
             receipts = (executor.devices.consumed if executor.devices is not None
                         else executor.restored_device_receipts)
-            queued = await asyncio.to_thread(self.db.finish, batch, status, payload or {}, silent=silent,
-                                             device_receipts=receipts, extraction_ids=extraction_ids,
-                                             clear_extractions=clear_extractions)
+            output = await asyncio.to_thread(self.db.finish, batch, status, payload or {}, silent=silent,
+                                             device_receipts=receipts)
             if not silent:
-                wakeup.publish()
-            return queued
+                wakeup.publish(batch.lease.key, batch.lease.binding, output)
 
-        # Drain any receipt already admitted before upgrade without opening a model turn.
-        if kind in ("acp.recorded", "delivery.updated"):
+        if kind == "acp.recorded":
             await finish(silent=True)
             return
         if kind == "memory.revoked":
@@ -210,127 +196,7 @@ class AssistantApplication:
             else:
                 await finish("error", {"state": exc.code})
             return
-        # A replay has no fresh memory permission or context.
-        ids = []
-        clear = False
-        if status == "completed" and not payload.get("restored"):
-            clear = (not self.runtime.contexts.memory_enabled
-                     or (not executor.memory_allowed and not executor.memory_unavailable))
-            if payload.get("stopReason", "end_turn") == "end_turn":
-                ids = self.runtime.contexts.extraction_ids(executor)
-        if await finish(status, payload, extraction_ids=ids, clear_extractions=clear):
-            await self._serve_extraction(lease, batch, ids)
-
-    async def _serve_extraction(self, lease: Lease, batch: Batch | None = None,
-                                ids: list[str] | None = None) -> None:
-        """Let a slow, already reserved write finish under this same ownership."""
-        window = current_extraction(lease)
-        if window is None:
-            await self._extract(lease, batch, ids)
-            return
-        # At most one candidate call per owner. When a previous holder
-        # deferred work, drain its oldest candidate before this new one.
-        if window.task is None or window.task.done():
-            if window.older:
-                window.task = asyncio.create_task(self._extract(lease))
-            else:
-                window.task = asyncio.create_task(self._extract(lease, batch, ids))
-        elif batch is not None:
-            window.queued += (batch.run_id,)
-            self.stats["extraction_deferred"] += 1
-        task = window.task
-
-        # Normal acknowledgements already carry the backlog bit. Probe only
-        # slow calls, with a bounded fallback for dropped cross-instance hints.
-        with wakeup.listen(lease.key) as changed:
-            for delay in (.025, .05, .1, .15):
-                signal = asyncio.create_task(wakeup.wait(changed, delay))
-                try:
-                    await asyncio.wait((task, signal), return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    signal.cancel()
-                    await asyncio.gather(signal, return_exceptions=True)
-                if task.done():
-                    break
-                if window.active is None:
-                    continue
-                try:
-                    ready = await asyncio.to_thread(self.db.extraction_backlog, lease, batch)
-                except Exception:
-                    # A lost hint must not fail a turn whose reply already committed.
-                    self.stats["extraction_probe_failures"] += 1
-                    break
-                if ready:
-                    self.stats["extraction_overlap"] += 1
-                    if batch is not None:
-                        self.db.note_extraction_backlog(batch)
-                    else:
-                        window.resume_idle = True
-                    return
-        await task
-
-    async def _extract(self, lease: Lease, batch: Batch | None = None, ids: list[str] | None = None) -> None:
-        """An extraction fault must never reopen an already settled user turn."""
-        contexts = self.runtime.contexts
-
-        def pick():
-            with self.db.owned(lease) as tx:
-                if not contexts.memory_enabled or tx.one(
-                        "SELECT 1 FROM agent_inbox WHERE sid=? AND kind='memory.revoked' "
-                        "AND state IN ('pending','active')", lease.key):
-                    tx.execute("DELETE FROM agent_extractions WHERE sid=?", lease.key)
-                    return None
-                # Bound the exemption for deferred candidates. A larger backlog
-                # forces a yield after one turn, while still advancing the oldest.
-                return tx.execute(
-                    "SELECT e.rid,e.input_ids FROM agent_extractions e JOIN agent_runs r "
-                    "ON r.sid=e.sid AND r.rid=e.rid WHERE e.sid=? AND r.state='completed' "
-                    "ORDER BY r.finished,e.rid LIMIT 8", lease.key,
-                ).fetchall()
-
-        def hand_off(run_id: str, input_ids: list[str], discard: bool) -> bool:
-            # Once reserved, only operation.get may resolve an ambiguous write.
-            params = {"inputIds": input_ids, "candidatesOnly": True}
-            operation = digest(lease.key, run_id, "memory.extract", params)
-            with self.db.owned(lease) as tx:
-                retired = tx.execute("DELETE FROM agent_extractions WHERE sid=? AND rid=? AND input_ids=? "
-                                     "AND (?=1 OR EXISTS (SELECT 1 FROM agent_operations WHERE sid=? "
-                                     "AND operation=? AND rid=? AND method='memory.extract' AND request=?))",
-                                     lease.key, run_id, encode(input_ids), int(discard), lease.key,
-                                     operation, run_id, encode(params))
-                return bool(retired.rowcount)
-
-        retired = False
-        try:
-            if batch is None:
-                rows = await asyncio.to_thread(pick)
-                if not rows:
-                    return
-                window = current_extraction(lease)
-                if window is not None:
-                    window.queued = tuple(row["rid"] for row in rows[1:])
-                batch = Batch(lease, rows[0]["rid"], [], 1)
-                ids = json.loads(rows[0]["input_ids"])
-            executor = SessionExecutor(self.api, batch)
-            if ids is None:
-                ids = contexts.extraction_ids(executor)
-            # A successful resolve already retired this exact queue entry in its transaction.
-            # On interruption, keep unsent work and leave reserved writes to operation.get.
-            extracted = discard = False
-            try:
-                extracted = await asyncio.wait_for(contexts.extract(executor, ids), timeout=0.5)
-                discard = not extracted
-            finally:
-                if not extracted:
-                    retired = await asyncio.to_thread(hand_off, batch.run_id, ids, discard)
-        except Exception:
-            self.stats["extraction_failures"] += 1
-            if not retired:
-                try:
-                    await asyncio.to_thread(self.db.defer_extraction, lease, batch.run_id if batch else None)
-                except Exception:
-                    # A lost lease or database outage must not reopen a settled run.
-                    self.stats["extraction_backoff_failures"] += 1
+        await finish(status, payload)
 
     async def reconcile(self, lease: Lease, *, due_only: bool, single: bool = False) -> None:
         store = DelegationStore(self.db)
@@ -342,8 +208,6 @@ class AssistantApplication:
         else:
             pending = await asyncio.to_thread(store.pending, lease, due_only=due_only)
         for op in pending:
-            if op["method"] == "memory.extract" and not due_only:
-                continue
             executor = SessionExecutor(self.api, Batch(lease, op["runId"], [], 1,
                                                        reconcile_operation=op["operationId"]))
             try:
@@ -354,5 +218,3 @@ class AssistantApplication:
             except BackendError:
                 await asyncio.to_thread(store.schedule_check, lease, op["operationId"])
                 self.stats["unconfirmed"] += 1
-        if due_only and not (single or restricted):
-            await self._serve_extraction(lease)

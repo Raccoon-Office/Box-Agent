@@ -128,8 +128,14 @@ def acquire(db: Database, lease: Lease, seconds: float) -> LogWriter:
     assert backend is not None
     sid = lease.key
     started = time.monotonic()
-    row = db.snapshot(lease, "binding")[0]
-    deadline = started + min(seconds, float(row["remaining"]))
+    reservation = lease.log
+    if reservation and reservation.lease == lease and reservation.deadline > started:
+        deadline = min(started + seconds, reservation.deadline)
+        row = dict(log_version=SESSION_LOG_VERSION, generation=reservation.generation,
+                   log_size=reservation.size, last_non_device=reservation.last_non_device, replacing_size=None)
+    else:
+        row = db.snapshot(lease, "binding")[0]
+        deadline = started + min(seconds, float(row["remaining"]))
     if row["log_version"] != SESSION_LOG_VERSION:
         raise SessionLogIncompatible("unsupported session log version")
     new = row["generation"] is None
@@ -230,7 +236,7 @@ def maintain_one(db: Database, worker: str, seconds: float) -> str | None:
         if _busy(tx, sid):
             return "deferred"
         lease = Lease(Scope.parse(json.loads(row["scope"])), worker, row["epoch"] + 1)
-        tx.execute("UPDATE agent_sessions SET owner=?,epoch=?,expires=? WHERE sid=?",
+        tx.execute("UPDATE agent_sessions SET owner=?,epoch=?,expires=?,binding=NULL WHERE sid=?",
                    worker, lease.epoch, now + seconds, sid)
     try:
         db.bind_log(lease, seconds)
@@ -349,7 +355,7 @@ def _busy(tx: Tx, sid: str) -> bool:
         "SELECT 1 FROM agent_inbox WHERE sid=? AND state IN ('held','pending','active') LIMIT 1",
     )):
         return True
-    # Match RedisACPConnection._register's retention of transient reads and
+    # Match CloudACPConnection._register's retention of transient reads and
     # grants. Unresolved writes above remain protected regardless of deadline.
     return bool(tx.one("SELECT 1 FROM agent_acp_calls WHERE sid=? AND reply IS NULL AND deadline>=? LIMIT 1",
                        sid, int(tx.now() * 1000) - 60000))

@@ -11,9 +11,9 @@ from box_agent.agent_run import InactiveRunError
 from box_agent.cloud import wakeup
 from box_agent.cloud.backend import BackendError
 from box_agent.cloud.context import RunContext
-from box_agent.cloud.rpc import RedisACPConnection
+from box_agent.cloud.rpc import CloudACPConnection
 from box_agent.events import ContentEvent
-from test_acp_relay import packets
+from test_acp_exchange import packets
 from test_reverse_acp import answer
 from test_runtime import Model, host
 
@@ -37,8 +37,6 @@ async def test_session_hints_coalesce_per_listener_and_release_the_last_registra
 async def test_control_arriving_during_read_revokes_before_stop_even_if_hint_is_lost(
         db, batch, enqueue, monkeypatch, hint):
     runtime = host(db, Model())
-    if hint:
-        runtime.control_interval = 60
     executor = SimpleNamespace(batch=batch, memory_allowed=True, memory=None)
     context = RunContext(memory={"instructions": "private"})
     loop = asyncio.get_running_loop()
@@ -85,7 +83,7 @@ def request(batch, operation):
 
 @pytest.mark.asyncio
 async def test_parallel_rpc_calls_reread_only_their_own_durable_replies(db, batch, scope, monkeypatch):
-    conn = RedisACPConnection(db, batch)
+    conn = CloudACPConnection(db, batch)
     waiting = asyncio.Queue()
     original = wakeup.wait
 
@@ -116,10 +114,11 @@ async def test_parallel_rpc_calls_reread_only_their_own_durable_replies(db, batc
 
 @pytest.mark.asyncio
 async def test_rpc_reply_committed_during_publish_needs_no_poll_or_resend(db, batch, scope, monkeypatch):
-    conn = RedisACPConnection(db, batch)
+    conn = CloudACPConnection(db, batch)
     published = []
 
-    def publish():
+    def publish(sid, *_):
+        assert sid == scope.key
         published.extend(packets(db))
         answer(db, scope, 2, published[0], {"ok": True})
 
@@ -144,9 +143,9 @@ async def test_rpc_reply_committed_during_publish_needs_no_poll_or_resend(db, ba
 @pytest.mark.asyncio
 async def test_grant_reply_during_first_read_is_not_lost_or_treated_as_authorization(
         db, batch, scope, monkeypatch):
-    conn = RedisACPConnection(db, batch)
+    conn = CloudACPConnection(db, batch)
     published = []
-    remove = wakeup.on_publish(lambda: published.extend(packets(db)))
+    remove = wakeup.on_publish(lambda sid, *_: published.extend(packets(db)))
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
     release = threading.Event()
@@ -183,7 +182,7 @@ async def test_grant_reply_during_first_read_is_not_lost_or_treated_as_authoriza
 
 @pytest.mark.asyncio
 async def test_lost_rpc_hint_rechecks_and_timeout_or_cancellation_cleans_up(db, batch, scope, monkeypatch):
-    conn = RedisACPConnection(db, batch)
+    conn = CloudACPConnection(db, batch)
     waiting = asyncio.Event()
     original = wakeup.wait
 
@@ -192,7 +191,11 @@ async def test_lost_rpc_hint_rechecks_and_timeout_or_cancellation_cleans_up(db, 
         await original(event, timeout)
 
     monkeypatch.setattr(wakeup, "wait", wait)
-    task = asyncio.create_task(conn.ext_method("device/request", request(batch, "lost")))
+    # Suppress the direct IPC and force a timeout-bound final reconciliation.
+    monkeypatch.setattr(wakeup, "deliver", lambda *a: None)
+    params = request(batch, "lost")
+    conn._begin(params)
+    task = asyncio.create_task(conn._wait("lost", int(time.time() * 1000) + 300))
     try:
         await asyncio.wait_for(waiting.wait(), 3)
         answer(db, scope, 2, packets(db)[0], {"recovered": True})
@@ -219,7 +222,7 @@ async def test_stream_signals_after_commit_and_ignores_publisher_failure(db, bat
     runtime = host(db, Model())
     observed = []
 
-    def broken():
+    def broken(sid, *_):
         raise OSError("publisher offline")
 
     def failed(*args):
@@ -230,11 +233,11 @@ async def test_stream_signals_after_commit_and_ignores_publisher_failure(db, bat
             yield SimpleNamespace(payload=ContentEvent(text))
 
     remove_broken = wakeup.on_publish(broken)
-    remove = wakeup.on_publish(lambda: observed.append(len(db.unsent(10))))
+    remove = wakeup.on_publish(lambda sid, *_: observed.append((sid, len(db.unsent(10)))))
     try:
         stream = SimpleNamespace(events=events)
         await runtime._stream(batch, stream, None, {})
-        assert observed == [1, 2]
+        assert observed == [(batch.lease.key, 1), (batch.lease.key, 2)]
         monkeypatch.setattr(db, "emit_many", lambda *a: [])
         await runtime._stream(batch, stream, None, {})
         monkeypatch.setattr(db, "emit_many", failed)
@@ -244,5 +247,5 @@ async def test_stream_signals_after_commit_and_ignores_publisher_failure(db, bat
         remove_broken()
         remove()
         remove()
-    wakeup.publish()
-    assert observed == [1, 2]
+    wakeup.publish(batch.lease.key)
+    assert observed == [(batch.lease.key, 1), (batch.lease.key, 2)]

@@ -150,7 +150,7 @@ def test_old_suspended_batch_never_reopens_over_later_history(db, batch, enqueue
 
 @pytest.mark.parametrize("concurrent_main_stop", [False, True])
 def test_blocked_run_allows_only_targeted_child_stop_and_keeps_original_position(db, scope, concurrent_main_stop):
-    from test_acp_relay import send
+    from test_acp_exchange import send
     from test_control_recovery import bind_child
     from test_input_reliability import cancel
 
@@ -161,7 +161,7 @@ def test_blocked_run_allows_only_targeted_child_stop_and_keeps_original_position
         db.record_failure(original)
     db.release(original.lease)
     send(db, scope, 2)
-    assert db.reserve("no-prompts", 30) is None
+    assert db.reserve("no-prompts", 30, sid=scope.key) is None
     cancel(db, scope, 3, "T1", operationId="op")
     stop = db.start(db.claim("targeted", 30), 8)
     assert len(stop.events) == 1 and stop.events[0]["type"] == "run.cancel"
@@ -172,7 +172,7 @@ def test_blocked_run_allows_only_targeted_child_stop_and_keeps_original_position
     db.finish(stop, "status", {"state": "not_active"})
     db.release(stop.lease)
     if not concurrent_main_stop:
-        assert db.reserve("still-blocked", 30) is None
+        assert db.reserve("still-blocked", 30, sid=scope.key) is None
         assert db.resume(scope, original.run_id)
     resumed = db.start(db.claim("resume", 30), 8)
     assert resumed.run_id == original.run_id and resumed.events == original.events
