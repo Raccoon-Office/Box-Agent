@@ -4,6 +4,14 @@
 SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 仍使用整数 `1`。
 本次按 Lab / Box-Agent 配套版本验收，不提供与旧组件混装的兼容层。
 
+## 桌面系统代理
+
+支持反向查询的桌面宿主启动 stdio 子进程时设置 `BOX_AGENT_DESKTOP_PROXY=1`。Agent 启动时消费该变量，独立 CLI 和未声明能力的宿主沿用 HTTPX 自身的代理选择。macOS 通过 truststore 使用钥匙串信任策略并保留 certifi 根证书，Windows 沿用系统 CA 扩展。显式 CA 配置与 `RACCOON_DISABLE_SYSTEM_CA=1` 继续生效。
+
+模型、认证和 HTTP MCP 的共享客户端保留调用方指定的传输、代理和 `trust_env=False`。本机回环及 .local、NO_PROXY 命中项直连。其余请求优先采用显式环境代理，否则通过 ACP 发送 `_network/resolve_proxy`，参数如 `{"origin":"https://model.example"}`，不含路径、查询串和凭据。宿主返回 `{"rule":"PROXY 127.0.0.1:7890"}` 或 `{"rule":"DIRECT"}` 等 Chromium 规则。
+
+按请求查询并按出口复用连接池。只采用首条 DIRECT、PROXY、HTTP、HTTPS 或 SOCKS5 规则，不在传输层重放请求。等待最多 4 秒，缺失或无法支持的规则让当前请求返回代理错误。已有流可继续读取，关闭客户端后迟到的结果不能新建连接。
+
 ## 接口与职责
 
 - Agent Python 接口为 `initialize`、`new_session`、`load_session`、`resume_session`、`prompt`、`cancel`、`ext_method`，
