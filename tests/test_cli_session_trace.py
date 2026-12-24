@@ -241,10 +241,8 @@ async def test_cli_background_memory_failure_is_file_only(
             raise asyncio.TimeoutError()
         return httpx.Response(200, json={"ok": True, "data": {"content": ""}})
 
-    original_client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(
-        transport=httpx.MockTransport(respond), **kwargs,
-    ))
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request)
     original_save = MemoryRuntime._save
 
     async def track_save(self, turn):

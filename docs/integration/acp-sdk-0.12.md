@@ -4,6 +4,16 @@
 SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 仍使用整数 `1`。
 本次按 Lab / Box-Agent 配套版本验收，不提供与旧组件混装的兼容层。
 
+## 桌面系统代理
+
+支持反向查询的桌面宿主启动 stdio 子进程时设置 `BOX_AGENT_DESKTOP_PROXY=1`。Agent 启动时消费该变量，独立 CLI 和未声明能力的宿主沿用 HTTPX 自身的代理选择。macOS 通过 truststore 使用钥匙串信任策略并保留 certifi 根证书，Windows 沿用系统 CA 扩展。显式 CA 配置与 `RACCOON_DISABLE_SYSTEM_CA=1` 继续生效。
+
+模型、认证和 HTTP MCP 的共享客户端保留调用方指定的传输、代理和 `trust_env=False`。本机回环及 .local、按 HTTPX 规则命中 NO_PROXY 的目标直连。后台经验学习保留当前宿主的代理解析器。IPv6 地址使用压缩小写形式查询。其余请求优先采用显式环境代理，否则通过 ACP 发送 `_network/resolve_proxy`，参数如 `{"origin":"https://model.example"}`，不含路径、查询串和凭据。宿主返回 `{"rule":"PROXY 127.0.0.1:7890"}` 或 `{"rule":"DIRECT"}` 等 Chromium 规则。
+
+同一 ACP 连接内仅合并同源、尚未完成的查询，查询完成后不缓存结果。单个等待方取消不影响其他请求。解析最多等待 4 秒，按出口复用连接池。
+
+发出请求前依次检查规则，采用首个可用的 DIRECT、PROXY、HTTP、HTTPS、SOCKS、SOCKS4 或 SOCKS5。SOCKS 和 SOCKS4 使用本机解析的 IPv4 目标，遇到 IPv6 字面地址时跳过该候选。没有可用规则时向当前请求返回代理错误。选定后连接失败不切换线路，不重放请求。已有流可继续读取，关闭客户端后迟到的结果不能新建连接。
+
 ## 接口与职责
 
 - Agent Python 接口为 `initialize`、`new_session`、`load_session`、`resume_session`、`prompt`、`cancel`、`ext_method`，

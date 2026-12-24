@@ -41,8 +41,8 @@ def test_windows_requests_add_system_trust_to_the_bundled_ca(windows_trust):
     assert network_tls.build_ssl_context() is verify
 
 
-def test_non_windows_keeps_each_clients_default_policy(monkeypatch):
-    monkeypatch.setattr(network_tls, "platform", "darwin")
+def test_linux_keeps_each_clients_default_policy(monkeypatch):
+    monkeypatch.setattr(network_tls, "platform", "linux")
     factory = Mock()
     network_tls.async_http_client(factory=factory, timeout=17)
     factory.assert_called_once_with(timeout=17)

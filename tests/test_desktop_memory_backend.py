@@ -125,8 +125,10 @@ def host(tmp_path, monkeypatch):
             pytest.fail("Unexpected operation: " + operation)
         return httpx.Response(200, json={"protocol": 2, "identity_epoch": bootstrap["identity_epoch"], "ok": True, "data": data})
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    monkeypatch.setattr(
+        "box_agent.desktop_memory.transport.async_http_client",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs),
+    )
     return state
 
 

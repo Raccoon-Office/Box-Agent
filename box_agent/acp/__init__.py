@@ -8871,6 +8871,16 @@ async def run_acp_server(config: Config | None = None) -> None:
             continue
         installed_signal_handlers.append(shutdown_signal)
 
+    from ..desktop_proxy import desktop_resolver, share_pending_lookups
+
+    async def resolve_proxy(origin: str) -> dict:
+        if connection is None:
+            raise RuntimeError("Desktop proxy resolver not connected")
+        return await connection.ext_method("network/resolve_proxy", {"origin": origin})
+
+    proxy_token = desktop_resolver.set(
+        share_pending_lookups(resolve_proxy) if _os.environ.pop("BOX_AGENT_DESKTOP_PROXY", None) == "1" else None
+    )
     try:
         rcfg = config.llm.retry
         provider = LLMProvider.ANTHROPIC if config.llm.provider.lower() == "anthropic" else LLMProvider.OPENAI
@@ -8999,6 +9009,7 @@ async def run_acp_server(config: Config | None = None) -> None:
         log.exception("server/error", exc, message="ACP server failed to start")
         raise
     finally:
+        desktop_resolver.reset(proxy_token)
         from box_agent.session_assembly import close_owned_clients
         from box_agent.tools.mcp_loader import cleanup_mcp_connections
         from box_agent.tools.jupyter_tool import JupyterSandboxTool
