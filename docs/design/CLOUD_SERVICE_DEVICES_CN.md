@@ -1,4 +1,4 @@
-# 方案 B · 云沙盒作为设备参与委派
+# 云沙盒作为设备参与委派
 
 [助理整体设计](CLOUD_SERVICE_CN.md) · [双向 ACP 与运行](CLOUD_SERVICE_OPERATIONS_CN.md) · [既有设备委派约定](../DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md)
 
@@ -12,7 +12,7 @@ flowchart LR
     assistant[Assistant Service] --> tool
     tool --> common[DeviceDelegations · 选择、授权预检、委派、回执]
     common --> acp[普通宿主 · ACP 适配]
-    common --> rpc[助理宿主 · Redis ACP 传输]
+    common --> rpc[助理宿主 · 用户专属 WebSocket 上的 ACP]
     acp --> router[2c 设备目录与路由]
     rpc --> router
     router --> sandbox[云沙盒设备 · 按需开机]
@@ -28,13 +28,21 @@ flowchart LR
 | --- | --- |
 | [device_delegation.py](../../box_agent/device_delegation.py) | 用同一个工厂从 `TOOL_NAMES` 注册同一类 `DeviceTool`。由 `DeviceDelegations` 处理模型发起的设备操作，复用名称解析、授权预检、操作记录、回执校验、等待、取消及模型视图。新增可自动启动的判断和分场景超时。 |
 | [普通 ACP 入口](../../box_agent/acp/__init__.py) | 已有 `ext_method`、授权卡、状态通知、Session Log 和工作区解析沿用原路径。保留普通会话的能力开关和同机路径。 |
-| [助理工具](../../box_agent/cloud/profile.py) 与 [运行时](../../box_agent/cloud/runtime.py) | 移除自定义的 `device_list` 和同名 `session_*` 工具表、`_TARGET`、独立参数校验和按 cloud / desktop 分流的提示词。组装共享工厂，绑定当前主会话、Run、Session Log 和 2c 适配器。记忆和计划也通过共享工厂装配，详见[宿主分工](CLOUD_SERVICE_CN.md)。 |
-| [助理委派存储](../../box_agent/cloud/delegation.py) 与 [Redis ACP 连接](../../box_agent/cloud/rpc.py) | 复用 `DeviceDelegations` 已有的请求回调。把作用域、租约、工作空间、审批和事件通道接到宿主边界。共享委派生成操作号并写 Session Log。PG 保存外部操作日志、待核对请求、异步回执快照与消费游标。按同一操作号恢复，不能根据文字相同就重新执行。 |
+| [助理工具](../../box_agent/cloud/profile.py) 与 [运行时](../../box_agent/cloud/runtime.py) | 将共享工具绑定到当前主会话、Run、Session Log 和 2c 适配器。记忆和计划也通过共享工厂装配，详见[宿主分工](CLOUD_SERVICE_CN.md)。 |
+| [助理委派存储](../../box_agent/cloud/delegation.py) 与 [CloudACPConnection](../../box_agent/cloud/rpc.py) | 复用 `DeviceDelegations` 的请求回调。共享委派生成操作号并写 Session Log。PostgreSQL 保存操作记录、待核对的 RPC、异步回执快照和已处理的设备事件序号。换实例后沿用原操作号核对，禁止按文字相同重新执行。 |
 | 2c | 统一设备视图，校验用户、设备、能力、授权及操作幂等。只在服务端将设备 ID 解析到桌面通道或云运行时。处理开机、跨实例路由、回执与失败。助理不接触沙盒实例、地址、路径或生命周期接口。 |
+
+### 连接和回执
+
+2c 通过 `POST /internal/assistant/initialize` 让选中的实例反向连接，也可直接连接 `/acp/ws`。两种方式都用[同一套鉴权和握手](CLOUD_SERVICE_OPERATIONS_CN.md#2c-生产输入)。一条助理连接只绑定一个用户的一个主会话。助理与沙盒分别管理连接，使用同一套 ACP 消息代理。
+
+1. 助理将 `_device/request` 和 `session/request_permission` 存入 Outbox，经[当前连接](../../box_agent/cloud/transport.py)发送。2c 根据作用域和操作号去重。设备接单需有原请求 id 对应的 JSON-RPC 应答。
+2. 2c 以已验证的连接 scope、请求 id 和 `params.operationId` [校验派发写权](CLOUD_SERVICE_OPERATIONS_CN.md#派发写权校验)。授权仅对原请求及其短时窗口有效。拒绝、超时或连接失效时停止派发。遇到结果不明的外部操作，核对已发生的业务事实。
+3. 2c 校验回应方与原请求，恢复原始 id 后回复。进度和结果使用带独立 id 的 `_device/event`，以 `operationId` 和 `seq` 标识业务进度。后台模型授权的 `triggerEventId` 取 `digest("device", operationId, seq)`，以通过校验且连续处理到的序号为准。重复送达的 RPC id 不参与授权身份计算。例如，对 UTF-8 紧凑 JSON 数组 `["device","start-1",2]` 计算 SHA-256，结果为 `c579e97e2e37c9ec95a10a48d1e97f77a2863f5d092e724f785a27229f881193`。
 
 ### 工具定义
 
-- 共用 `device_list`、`session_list`、`session_read`、`session_start`、`session_send`、`session_get_turn`、`session_wait`、`session_cancel`。CloudService 设置 `allow_pickup=False`，不注册 `device_artifact_upload`。已发布的成果通过 `artifact_get` 兑换授权引用，禁止向 Worker 本机取件。
+- 共用 `device_list`、`session_list`、`session_read`、`session_start`、`session_send`、`session_get_turn`、`session_wait`、`session_cancel`。CloudService 用 `on_demand=False` 直接提供当前可用的工具，不依赖桌面端的 `tool_search`。设置 `allow_pickup=False`，不注册 `device_artifact_upload`。已发布的成果通过 `artifact_get` 兑换授权引用，禁止向 Worker 本机取件。
 - 保留单独的只读 `session_search`。2c 必须在服务端限定为已授权的设备执行任务索引，按权限返回设备、执行会话与主题。禁止接入助理展示历史。助理拒绝将主会话作为执行目标，`session.read` 和 `session.get_turn` 只允许读取授权执行任务。检索结果不能代替首次派发所需的设备发现。
 - `session_start` 要求 `deviceName`、单行非空白 `title`（最多 32 个字符）和非空白 `instruction`（最多 4096 字符）。可选 `artifactDelivery: "cloud"`。后者约束**输出**交付，须有 `artifact.upload` 能力，保留原交付确认规则。禁止模型传 `target`、工作空间、超时、开机标志或操作号。
 - **输入**附件沿用已授权引用。把原型的可选 `artifacts` 放入共享定义的能力扩展，仅在宿主支持引用传递且当前有合法引用时暴露。2c 校验引用归属，旧执行端不能传递时明确报错，不静默丢附件或把路径拼进指令。未携带附件时工具结构和既有定义相同。
@@ -158,21 +166,21 @@ sequenceDiagram
 **超时如何落实**
 
 1. 共享授权预检 `check_grant` 仅为上述可启动操作放行离线状态。能力、授权、租户、工作空间和当前写者仍需校验。用户交互授权独立于开机计时。2c 以受信目录为准，缺失或撤销授权时不得开机。
-2. 共享层 `DeviceDelegations` 按单调时钟建立一次派发截止时间。助理 [Redis ACP 连接](../../box_agent/cloud/rpc.py) 将剩余预算换算为 route.deadlineAtMs。2c 核对当前时间，排队、开机、建会话和接单共享预算。模型无权设置期限。
+2. 共享层 `DeviceDelegations` 按单调时钟建立一次派发截止时间。[助理反向 RPC](../../box_agent/cloud/rpc.py) 持久化原始请求的截止时间和写者代次。排队、开机、建会话和接单共享预算。2c 在真正接单前通过原始 RPC id 和操作号核验写权与剩余预算。模型无权设置期限。
 3. 2c 以账号和运行时合并同时到达的开机请求，分别保留每个任务的操作号和接单期限。开机后再次校验身份及停止状态。复用现有云端运行时、网关和会话创建路径，续接时恢复原会话。等待中 Worker 保持续租和取消能力，不持有数据库事务或连接，不阻塞其他主会话。
-4. 只有执行端已接收工作并有真实绑定时返回 `accepted`。不为冷启动预分配对外会话 ID，不引入待开机占位 Session。仅启动成功、`session/new` 成功、网关广播用户消息或写入请求流均不足以证明接单。开机耗时 22 秒、接单再需 3 秒时约在第 25 秒返回，任务可以继续运行数分钟。
+4. 只有执行端已接收工作并建立真实绑定时才返回设备受理结果 `status=accepted`。开机、创建会话和网关回显都不能证明已经接单。开机耗时 22 秒、接单再需 3 秒时约在第 25 秒返回，任务可以继续运行数分钟。
 5. **30 秒到期**。确认尚未派发时，2c 关闭本次投递并返回 `delivery=not_sent`，后续开机完成也不得补发。若已发送但回执未知，或调用方无法判断发送状态，返回 `DEVICE_DELIVERY_UNKNOWN` 与 `delivery=unknown`。沿用原操作号关联原 ACP 应答或可信的迟到设备事件核对，禁止另建会话或盲重试。已建会话尚未投递时保留其关联供核对。明确停止优先，迟到接单按原操作处理停止。单项失败不终止整个主 Run。
 
 ## 4. 数据边界与协议变更
 
 | 边界 | 设计 |
 | --- | --- |
-| 模型工具 | 共享同一份 Schema 和工具实现。移除助理原型的 `target.type`、必填的 `target` 及模型可见的操作号。模型只传 `deviceName`。旧目录和旧回执的 ID 兼容由共享工具处理，ACP 的设备字段保持不变。 |
+| 模型工具 | 共享一份 Schema 和工具实现。模型按 `deviceName` 选择设备，宿主核验设备身份、权限和能力后发送真实设备 ID。 |
 | **ACP 设备目录** | 在 `_device/request` 的 `operation=list` 结果中增加可选 `devices[].autoStartOnDispatch`。不新增开机方法，不增加模型传入的设备类型。旧客户端忽略额外字段，旧目录按不可自动启动处理。注册端与普通桌面无需声明此字段。ACP 路径由 2c 按受管设备及其在线状态设置等待上限，沿用连接和请求取消机制，无需模型或客户端传超时参数。 |
 | **ACP 接单确认** | 既有设备受理结构沿用。云端 ACP v1 的 `session/prompt` 最终响应表示执行结束，不能拿它同步等接单。2c 应从执行端获得可核对的受理证据，例如绑定本轮且非回放的执行端进度或成功终态。不得采用 2c 自己回显的用户消息。若现有链路缺少及时证据，建议仅为委派轮在输入持久接收后复用 `_session/state_update` 的 running 通知。此时属于 **ACP 行为扩展，需联调确认**，普通轮保持原逻辑。 |
 | **ACP 附件** | 原有 `artifactDelivery` 不变。若已授权的输入引用需要跨端传到旧桌面，先核对现有资源通道。确需增加 `args.artifacts` 时仅按协商能力启用，单独评审。 |
 | 助理与 2c | 复用 `_device/request` 的 `params.operation`、`params.deviceId` 与 `params.args`。父会话取 `params.sessionId`，子会话取 `params.args.sessionId`。授权用 `session/request_permission`，回传选择用 `permission.apply_decision`。 |
-| 持久化与通知 | 委派按作用域及操作号去重，绑定 `deviceId + sessionId + turnId`。稳定绑定持久化后才能发布受理。执行事件校验设备、会话、轮次、操作号及递增序号。进度事件先于接单回执时沿用已有归并规则。内部 `delegation`、`inbox_event`、操作回执和上下文投影同步迁移，旧实验数据库和事件流先排空并隔离，当前服务不自动推断旧目标对应的设备 ID。 |
+| 持久化与通知 | 委派按作用域及操作号去重，绑定 `deviceId + sessionId + turnId`。稳定绑定持久化后才能发布受理。执行事件校验设备、会话、轮次、操作号及递增序号。进度事件先于接单回执时按原委派归并。正式汇报按[后台 turnId 核对](CLOUD_SERVICE_SCHEDULE_NOTIFICATIONS_CN.md#后台汇报核对)。 |
 
 ### 主助理处理委派卡片
 
@@ -233,20 +241,20 @@ CloudService 校验委派归属、付款绑定、进度序号和卡片字段。�
 2. **执行端待接入。** 桌面复用 `DecisionResolutionService`，云沙盒接入同样的 ACP 续接流程。原子认领原待答，核对实际等待轮及工具调用，在同一执行会话构造带 `deviceDelegation` 和 `userDecision` 的新一轮 `session/prompt`。不得通过普通 `session.send` 另开任务。
 3. **回执。** 原问题已受理才返回 `{"jsonrpc":"2.0","id":"rpc-7","result":{"applied":true}}`。任务完成另走原进度事件。明确 `delivery=not_sent` 时可让用户重新提交。回执未知时保留认领，接管者只核对原请求，禁止再次下发。
 
-[主助理路由与并发测试](../../tests/cloud/test_delegated_ask.py) · [真实执行端 ACP 续接测试](../../tests/cloud/test_device_input_continuation.py) · [PostgreSQL 与 Redis 跨实例测试](../../tests/cloud/test_infrastructure.py)
+[主助理路由与并发测试](../../tests/cloud/test_delegated_ask.py) · [真实执行端 ACP 续接测试](../../tests/cloud/test_device_input_continuation.py) · [跨实例连接及写权测试](../../tests/cloud/test_connections.py) · [反向 RPC 测试](../../tests/cloud/test_reverse_acp.py)
 
 ### 代码依据与交付顺序
 
-早期对照使用 Box-Agent `2ccb47c7` 和 2c `22c5ca09d`。本版按 [CloudService 工具装配](../../box_agent/cloud/profile.py) 和 [2c 接入任务](CLOUD_SERVICE_2C_CN.md)核对。真实设备与生产授权仍需联合验证。
+本版按 [CloudService 工具装配](../../box_agent/cloud/profile.py) 和 [2c 接入任务](CLOUD_SERVICE_2C_CN.md)核对。真实设备与生产授权仍需联合验证。
 
 1. **2c 先提供设备目录及受理路径**。复用 `internal/biz/sub_agent_device.go` 的 `List` 和 `internal/pkg/acp/relay_devices.go` 的目录投影。为受管设备合并云端可达性。复用 `internal/setup/cloud_agent.go` 的启动入口、`EnsureBoxUserRuntime`、网关就绪检查和 `relay_gateway.go` 的 `NewSessionCallback` 真实绑定。助理 ACP 接入按可信 scope 鉴权，不能把主助理 ID 冒充已绑定的云会话。现有 `AgentCallExtension` 对设备目录有专门处理，仍需接入无前端连接的委派及回执路径。
-2. **Box-Agent 共享注册与接入**。[既有设备回归](../../tests/test_device_delegation.py)与[共享工具测试](../../tests/cloud/test_shared_capabilities.py)覆盖定义、授权、回执、停止和超时核对。同步更新 [cloud 契约](../../box_agent/cloud/contracts)、[委派测试](../../tests/cloud/test_delegation.py)与[运行时测试](../../tests/cloud/test_runtime.py)。原型尚未上线，先排空旧实验事件。若有存量，旧回执能确定 ID 时按原绑定读取，无法确认时保留待核对，禁止按显示名猜测或重派。
-3. **Lab 与模型验收**。更新 2c helper 的目录和接单回执、[场景集](../../tests/cloud/assistant_cases.json)及[判定器](../../tests/cloud/evaluate_assistant.py)。用 Test 1214 核对真实工具顺序和服务端写入。[模型评测](CLOUD_SERVICE_VALIDATION_CN.md)分开记录共享工具与旧原型的结果。
+2. **共享工具与助理宿主**　[设备委派](../../box_agent/device_delegation.py)与[共享工具测试](../../tests/cloud/test_shared_capabilities.py)覆盖定义、授权、回执、停止和超时核对。依照[助理契约](../../box_agent/cloud/contracts)、[委派测试](../../tests/cloud/test_delegation.py)与[运行时测试](../../tests/cloud/test_runtime.py)验证原始绑定和回执。无法确认时保留待核对结果，禁止按显示名猜测或重派。
+3. **模型验收**　联合验证 2c 测试对端的目录和接单回执、[场景集](../../tests/cloud/assistant_cases.json)与[判定器](../../tests/cloud/evaluate_assistant.py)。核对实际工具调用顺序和服务端操作记录，按模型及服务版本分别记录[验证结果](CLOUD_SERVICE_VALIDATION_CN.md)。
 
 | 重点场景 | 可观察的验收标准 |
 | --- | --- |
 | 首次云端委派、两台设备并行 | 无已知设备时先 list 后 start，已有目标可直接 start，查目录不启动。五条消息拆三项可复用一次列表，两个云任务各有自己的会话，同一次冷启动只触发一次开机。 |
 | 设备边界 | 普通离线桌面、伪造自动启动标志、缺少权限、能力不符、设备重名、游标翻页、原设备改名、实例回收后重建均不会误派。 |
-| 接单预算 | 用可控时钟验证 10 秒以上且 30 秒以内接单成功，超过限时按发送证据区分未发送与未知。测试 2c 与 Redis 传输层的实际超时配置。普通在线请求仍按 10 秒，已接单长任务不受 30 秒限制。 |
+| 接单预算 | 用可控时钟验证 10 秒以上且 30 秒以内接单成功，超过限时按发送证据区分未发送与未知。分别测试 WebSocket 写入超时和设备接单超时。普通在线请求仍按 10 秒，已接单长任务不受 30 秒限制。 |
 | 停止与接管 | 等待开机时取消、失租换实例、接单响应丢失、迟到事件及并发重复请求，最多一次有效派发。不能确认的结果可核对。 |
 | 任务与文件 | 确认后才向选中设备续接，多候选歧义时无写入。输入附件授权与输出文件回传分别验收。旧版设备列表、普通 ACP 和同机调用不回归。 |
