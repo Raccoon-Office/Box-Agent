@@ -42,7 +42,7 @@ import sys
 import weakref
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from hashlib import sha256
@@ -2016,8 +2016,10 @@ class BoxACPAgent:
             # A rotated profile can keep its endpoint but lose the budget needed
             # to resume a cancelled switch. Use the verified target in that case.
             if profile and sleeping.pending_after_cancel is not None:
-                limits = self._context_capabilities_for_binding(sleeping.llm_binding, llm=client)
-                if derive_context_token_limit(*limits) < sleeping.token_limit:
+                window, output = self._context_capabilities_for_binding(sleeping.llm_binding, llm=client)
+                # An explicit window on the saved binding can exceed the replacement revision.
+                window = min(window, getattr(client, "recovered_profile_context_window", window))
+                if derive_context_token_limit(window, output) < sleeping.token_limit:
                     raise ValueError("Previous profile input budget decreased")
             return client
         except (ValueError, RequestError) as exc:
@@ -2405,18 +2407,12 @@ class BoxACPAgent:
             mcp_servers=mcp_servers or [], additional_directories=additional_directories,
             field_meta=request_metadata(meta) or None,
         )
-        return await self._start_session_binding(params, str(uuid7()))
+        return await self._start_session_binding(self._new_session_with_binding(params, session_id=str(uuid7())))
 
     def _start_session_binding(
-        self, params: NewSessionRequest, session_id: str, *, stored_id: str | None = None,
-        replay_backup: dict[str, _DormantSession] | None = None,
+        self, operation: Coroutine[Any, Any, NewSessionResponse],
     ) -> asyncio.Task[NewSessionResponse]:
-        task = asyncio.create_task(
-            self._new_session_with_binding(
-                params, session_id=session_id, stored_id=stored_id, replay_backup=replay_backup,
-            ),
-            name="acp-session-binding",
-        )
+        task = asyncio.create_task(operation, name="acp-session-binding")
         self._session_creation_tasks.add(task)
         task.add_done_callback(self._session_creation_tasks.discard)
         return task
@@ -4003,7 +3999,11 @@ class BoxACPAgent:
                                    field_meta=meta)
         backup: dict[str, _DormantSession] = {}
         try:
-            response = await self._start_session_binding(params, session_id, stored_id=upstream, replay_backup=backup)
+            # Stay in the caller's managed task. A separate binding task could publish
+            # the new route and finish just before cancellation reaches its waiter.
+            response = await self._new_session_with_binding(
+                params, session_id=session_id, stored_id=upstream, replay_backup=backup,
+            )
         except SessionLogInUseError as exc:
             data = {"code": "SESSION_BUSY", "resource": "writer_lock"}
             winerror = getattr(exc.__cause__, "winerror", None)
@@ -4094,9 +4094,14 @@ class BoxACPAgent:
             running = await self._resume_running_session(cwd, session_id, meta)
             if running is not None:
                 return running
-        async with self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta) as response:
-            if replay_from is not None:
-                await self._replay_session_history(session_id, replay_from_turn_id=replay_from)
+
+        async def restore_and_replay() -> NewSessionResponse:
+            async with self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta) as response:
+                if replay_from is not None:
+                    await self._replay_session_history(session_id, replay_from_turn_id=replay_from)
+                return response
+
+        response = await self._start_session_binding(restore_and_replay())
         state = self._sessions[session_id]
         self._start_session_title(session_id, state)
         if state.device_delegations is not None:

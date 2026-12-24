@@ -1534,6 +1534,58 @@ async def test_model_change_keeps_profile_route_until_revision_changes(tmp_path,
         assert [(r.url.host, json.loads(r.content)["model"]) for r in requests] == [("other.invalid", "small")]
 
 
+@pytest.mark.parametrize("method,alias", [("load", False), ("load", True), ("resume", True)])
+async def test_cancel_at_replay_boundary_keeps_original_route(tmp_path, monkeypatch, method, alias):
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        publish(("host", "original", "https://active.invalid/v1", "openai"),
+                ("host", "cancelled", "https://cancelled.invalid/v1", "openai"))
+        sid = await new(rpc, tmp_path, llmBinding=_profile_binding("large", "original"))
+        assert (await prompt(rpc, sid, turnId="first"))["_meta"]["ok"]
+        await host._start_retirement(sid, host._sessions[sid], idle=True)
+        snapshot = host._dormant[sid]
+        requests.clear()
+        handle = _legacy_handle(sid) if alias else sid
+        bind = host._new_session_with_binding
+        bound = asyncio.Event()
+
+        async def signal_bound(*args, **kwargs):
+            result = await bind(*args, **kwargs)
+            bound.set()
+            return result
+
+        async def cancel_after_binding():
+            # Resume directly on the signal, before a separate binding task's waiter could run.
+            await bound.wait()
+            if method == "load":
+                await host.ext_method("cancel_session_replay", {"sessionId": handle, "requestId": 42})
+            else:
+                task.cancel()
+
+        target = _profile_binding("large", "cancelled")
+        with monkeypatch.context() as patch:
+            patch.setattr(host, "_new_session_with_binding", signal_bound)
+            task = asyncio.create_task(
+                host.load_session(str(tmp_path), handle, llmBinding=target, replayRequestId=42)
+                if method == "load" else
+                host.resume_session(str(tmp_path), handle, llmBinding=target, replayFromTurnId="first")
+            )
+            try:
+                await asyncio.wait_for(cancel_after_binding(), 5)
+                if method == "load":
+                    with pytest.raises(RequestError) as cancelled:
+                        await task
+                    assert cancelled.value.data["code"] == "SESSION_REPLAY_CANCELLED"
+                else:
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert handle not in host._sessions and host._dormant.get(sid) is snapshot
+        assert (await prompt(rpc, sid, turnId="next"))["_meta"]["ok"]
+        assert [req.url.host for req in requests] == ["active.invalid"]
+
+
 @pytest.mark.parametrize("source,replace", [
     ("session/resume", False), ("session/load", False), ("local", False),
     ("session/resume", True), ("session/load", True),
@@ -1680,10 +1732,11 @@ async def cancel_preflight(rpc, host, handle, monkeypatch, *, retire, **meta):
 
 
 @pytest.fixture
-async def cancelled_profile(tmp_path, monkeypatch):
+async def cancelled_profile(tmp_path, monkeypatch, request):
     async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
         active = _profile_binding("large", "original", profile_id="large", maxTokens=4000)
-        del active["contextWindow"]
+        if not getattr(request, "param", False):
+            del active["contextWindow"]
         small = {**active, "profileId": "small", "profileRevision": "chosen", "model": "gpt-5", "contextWindow": 48000}
         target = ("small", "chosen", "https://chosen.invalid/v1", "openai")
 
@@ -1745,6 +1798,7 @@ async def test_cancelled_wake_validates_route_before_binding(cancelled_profile, 
 
 
 @pytest.mark.parametrize("restore", ["session/prompt", "session/resume"])
+@pytest.mark.parametrize("cancelled_profile", [False, True], indirect=True, ids=["implicit", "explicit"])
 async def test_cancelled_switch_uses_verified_target_when_previous_budget_shrinks(
     tmp_path, cancelled_profile, restore,
 ):

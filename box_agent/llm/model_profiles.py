@@ -87,6 +87,9 @@ def load_model_profile_revision(
                 validated = _validate_model_profile(key, candidate)
             except (TypeError, ValueError):
                 continue
+            # A default filled by validation is not evidence of a smaller window.
+            if candidate.get("contextWindow") is not None:
+                validated["recoveredContextWindow"] = validated["contextWindow"]
             created_at = candidate.get("createdAt")
             # OfficeV3 writes createdAt in UTC ISO format; registry order breaks ties.
             candidates.append((created_at if isinstance(created_at, str) else "", order, validated))
@@ -212,6 +215,11 @@ def client_for_model_profile(
             else {}
         ),
     )
+
+    # Keep the recovered revision's capacity for old-route compaction checks.
+    # Normal requests still use the host's explicit window above.
+    if "recoveredContextWindow" in profile:
+        client.recovered_profile_context_window = profile["recoveredContextWindow"]
 
     # The native host freezes catalog metadata in the credential profile. Never
     # trust a renderer/ACP flag or infer hosted routing from the model's name.
