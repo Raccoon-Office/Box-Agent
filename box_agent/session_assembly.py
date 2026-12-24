@@ -247,7 +247,8 @@ async def prepare_tools(resources: SessionResources) -> None:
         await _bind_skill_runtime(resources)
         return
     expert = resources.state.get("expert_context")
-    if expert is not None and resources.skill_loader is not None:
+    if (expert is not None and resources.skill_loader is not None
+            and not resources.skill_loader.defer_external):
         resources.skill_loader = await resources.skill_loader.awith_expert_skill_sources(expert.skill_names())
     runtime_context = resources.state.get("skill_runtime_context") or build_skill_runtime_context(
         sandbox_mode=options.sandbox_mode,

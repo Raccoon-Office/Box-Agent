@@ -129,7 +129,7 @@ class GetSkillTool(Tool):
         requirement = self.component_requirement(name, catalog=loader)
         if requirement is not None:
             return requirement
-        if self.allowed_skill_names is not None or self.skill_access_filter is not None:
+        if self.allowed_skill_names is not None or self.skill_access_filter is not None or self.blocked_skill_names:
             try:
                 dependencies = resolve_required_skills(loader, [name])
             except SkillDependencyError as exc:
@@ -137,6 +137,9 @@ class GetSkillTool(Tool):
             if self.allowed_skill_names is not None and any(skill.name not in self.allowed_skill_names for skill in dependencies):
                 return ToolResult(success=False, error="Required Skill is outside this task's assigned scope.")
             for skill in dependencies:
+                if is_skill_blocked((skill.declared_skill or skill).name, self.blocked_skill_names,
+                                    self.explicitly_allowed_skill_names):
+                    return ToolResult(success=False, error=f"Required Skill '{skill.name}' is disabled by the active execution profile.")
                 # Session grants use the exact selector, even when two Skills share a declared name.
                 if self.skill_access_filter is not None and not self.skill_access_filter(skill):
                     return ToolResult(success=False, error=(
@@ -184,6 +187,9 @@ class GetSkillTool(Tool):
                    or SkillRuntime(self.skill_loader))
         callers = runtime._caller_references((name,)) if isinstance(runtime, SkillRuntime) else {}
         validation = await self.skill_loader.avalidate_references(() if callers else (name,), allow_stale=False)
+        if validation.timed_out and self.skill_loader.defer_external and not callers:
+            return ToolResult(success=False, error=f"Skill '{name}' validation did not finish; retry later.",
+                              raw_output={"code": "SKILL_VALIDATION_TIMEOUT"})
         if callers:
             if validation.timed_out and (self.allowed_skill_names is not None or self.skill_access_filter is not None):
                 return ToolResult(success=False, error="Skill scope validation did not finish; retry later.",

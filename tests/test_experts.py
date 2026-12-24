@@ -1,7 +1,6 @@
 
 from tests.acp_helpers import acp_params
 from acp.schema import SessionNotification
-from acp import RequestError
 from types import SimpleNamespace
 
 import pytest
@@ -307,16 +306,10 @@ async def test_fast_expert_can_read_required_research_unless_globally_disabled(
             },
         },
     ))
-    if globally_disabled:
-        with pytest.raises(RequestError) as error:
-            await agent.new_session(**params)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-        assert not agent._sessions
-    else:
-        expert_session = await agent.new_session(**params)
-        expert_state = agent._sessions[expert_session.sessionId]
-        assert expert_state.execution_profile == "fast"
-        assert (await expert_state.agent.tools["get_skill"].execute(skill_name)).success
+    expert_session = await agent.new_session(**params)
+    expert_state = agent._sessions[expert_session.sessionId]
+    assert expert_state.execution_profile == "fast"
+    assert (await expert_state.agent.tools["get_skill"].execute(skill_name)).success is not globally_disabled
 
     params.pop("expert")
     session = await agent.new_session(**params)
@@ -923,10 +916,10 @@ async def test_lab_package_binding_selects_exact_key_and_team_inherits_snapshot(
                         SKILL_SLOT_SENTINEL, skill_loader=loader)
     params = acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={package_kind: profile}))
     if initial_failure:
-        with pytest.raises(RequestError) as error:
-            await agent.new_session(**params)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-        assert not agent._sessions
+        session = await agent.new_session(**params)
+        reader = agent._sessions[session.sessionId].agent.tools["get_skill"]
+        result = await reader.execute("pptx")
+        assert not result.success and "content" not in (result.content or "")
         assert loader.get_skill("pptx").source == "builtin"
         await agent.aclose()
         return

@@ -22,7 +22,7 @@ import re
 import sys
 import threading
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISREG
@@ -444,6 +444,8 @@ class SkillLoader:
         self.validation_timeout_seconds = SKILL_VALIDATION_TIMEOUT_SECONDS
         self._last_validated: dict[str, SkillReferenceSnapshot | SkillDependencyError] = {}
         self._force_reload = False
+        self.defer_external = False
+        self._expert_source_filter: Callable[[Skill], bool] | None = None
         self._market_skill_bindings: dict[str, frozenset[str]] = {}
         self._dependency_market_skill_bindings: dict[str, dict[str, frozenset[str]]] = {}
         self._sources = [
@@ -489,8 +491,22 @@ class SkillLoader:
         loader = SkillLoader(sources=[], skill_settings_path=self._skill_settings_path, **options)
         loader._market_skill_bindings = self._market_skill_bindings
         loader._dependency_market_skill_bindings = self._dependency_market_skill_bindings
+        loader._expert_source_filter = self._expert_source_filter
         loader._catalog = self._catalog
         return loader
+
+    def restrict_expert_sources(self, accepts: Callable[[Skill], bool]) -> None:
+        """Keep the expert's declared identities across uploads and reloads."""
+        self._expert_source_filter = accepts
+        self._catalog = self._filter_expert_sources(self._catalog)
+
+    def _filter_expert_sources(self, catalog: _SkillCatalog) -> _SkillCatalog:
+        accepts = self._expert_source_filter
+        if accepts is None:
+            return catalog
+        return replace(catalog,
+                       enabled={k: v for k, v in catalog.enabled.items() if accepts(v)},
+                       all_skills={k: v for k, v in catalog.all_skills.items() if accepts(v)})
 
     # Keep the existing catalog API; discovery publishes all fields together.
     @property
@@ -593,7 +609,8 @@ class SkillLoader:
             self._record_time("lock_wait", queued)
             # Keep the extra package check in batched validation, off the
             # synchronous catalog lookup path. A reload already reads manifests.
-            if not self.maybe_reload() and any(self._package_manifest_changed(entry) for entry in self._sources):
+            refreshed = self._maybe_reload() if self.defer_external else self.maybe_reload()
+            if not refreshed and any(self._package_manifest_changed(entry) for entry in self._sources):
                 self.discover_skills()
             previous = getattr(self._validation_local, "in_transaction", False)
             self._validation_local.in_transaction = True
@@ -713,11 +730,36 @@ class SkillLoader:
             if snapshot.signature != self._sources[-1].signature:
                 self._maybe_reload()
 
+    @property
+    def _has_external_sources(self) -> bool:
+        return any(entry.source not in {"builtin", "expert"} for entry in self._sources)
+
+    def _local_view(self) -> "SkillLoader":
+        # A stalled external scan owns the session's refresh lock. Keep local
+        # path, settings and revision checks independent of that lock.
+        local = self.detached_copy()
+        local._standard_plugin_skills = None
+        local._desktop_names = self._desktop_names
+        local._sources = [s for s in local._sources if s.source in {"builtin", "expert"}]
+        return local
+
+    def can_read_directly(self, names: tuple[str, ...]) -> bool:
+        """Only a wholly local dependency tree can bypass external discovery."""
+        if not self.defer_external or not names:
+            return False
+        try:
+            return all(skill.source in {"builtin", "expert"}
+                       for skill in resolve_required_skills(self._catalog, names))
+        except SkillDependencyError:
+            return False
+
     async def avalidate_references(self, names: tuple[str, ...], *,
                                    timeout: float | None = None,
                                    allow_stale: bool = True) -> SkillValidation:
         """Share one in-flight worker; a timeout never cancels or unlocks it."""
         timeout = self.validation_timeout_seconds if timeout is None else timeout
+        if self.can_read_directly(names) and self._has_external_sources:
+            return await self._local_view().avalidate_references(names, timeout=timeout, allow_stale=allow_stale)
         deadline = asyncio.get_running_loop().time() + timeout
         snapshot = self._plugin_snapshot
         if snapshot is not None:
@@ -740,7 +782,8 @@ class SkillLoader:
         while True:
             task = self._validation_task
             if task is None or task.done():
-                worker = (self._run_catalog_worker(lambda: self.validate_references(())) if not names and not allow_stale
+                worker = (self._run_catalog_worker(lambda: self.validate_references(names))
+                          if self.defer_external or (not names and not allow_stale)
                           else asyncio.to_thread(self.validate_references, names))
                 task = asyncio.create_task(worker)
                 self._validation_task = task
@@ -801,6 +844,8 @@ class SkillLoader:
 
     def get_bound_expert_resource(self, name: str, relative_path: str) -> Optional[Path]:
         """返回当前选中且明确绑定的专家技能资源；每次使用时复核目录边界。"""
+        if self.defer_external and self._has_external_sources:
+            return self._local_view().get_bound_expert_resource(name, relative_path)
         self.maybe_reload()
         skill = self.get_skill(name)
         if skill is None or skill.source != "expert" or skill.broken:
@@ -825,6 +870,8 @@ class SkillLoader:
         Resolve on every use so a host manifest update cannot leave a trusted
         command pointing at an earlier snapshot. User Skills never grant this trust.
         """
+        if self.defer_external and self._has_external_sources:
+            return self._local_view().get_trusted_skill_resource(name, relative_path)
         self.maybe_reload()
         skill = self.get_skill(name)
         if skill is None or skill.broken or skill.skill_path is None:
@@ -848,14 +895,18 @@ class SkillLoader:
 
     def with_expert_skill_sources(
         self, skill_names: List[str], *, skill_directories: Optional[List[Path]] = None,
+        defer_external: bool = False,
         skill_bindings_by_directory: Mapping[Path, Collection[str]] | None = None,
         skill_bindings_by_path: Mapping[Path, str] | None = None,
         market_skill_bindings: Mapping[str, Collection[str]] | None = None,
         dependency_market_skill_bindings: Mapping[str, Mapping[str, Collection[str]]] | None = None,
     ) -> "SkillLoader":
-        with self._reload_lock:
+        # Published catalogs are replaced atomically. An expert overlay can
+        # reuse one without waiting for a shared discovery worker.
+        with nullcontext() if defer_external else self._reload_lock:
             return self._with_expert_skill_sources(
                 skill_names, skill_directories=skill_directories,
+                published=self._catalog if defer_external else None,
                 skill_bindings_by_directory=skill_bindings_by_directory,
                 skill_bindings_by_path=skill_bindings_by_path,
                 market_skill_bindings=market_skill_bindings,
@@ -864,6 +915,7 @@ class SkillLoader:
 
     async def awith_expert_skill_sources(
         self, skill_names: List[str], *, skill_directories: Optional[List[Path]] = None,
+        defer_external: bool = False,
         skill_bindings_by_directory: Mapping[Path, Collection[str]] | None = None,
         skill_bindings_by_path: Mapping[Path, str] | None = None,
         market_skill_bindings: Mapping[str, Collection[str]] | None = None,
@@ -871,6 +923,7 @@ class SkillLoader:
     ) -> "SkillLoader":
         return await asyncio.to_thread(
             self.with_expert_skill_sources, skill_names, skill_directories=skill_directories,
+            defer_external=defer_external,
             skill_bindings_by_directory=skill_bindings_by_directory,
             skill_bindings_by_path=skill_bindings_by_path,
             market_skill_bindings=market_skill_bindings,
@@ -879,6 +932,7 @@ class SkillLoader:
 
     def _with_expert_skill_sources(
         self, skill_names: List[str], *, skill_directories: Optional[List[Path]] = None,
+        published: _SkillCatalog | None = None,
         skill_bindings_by_directory: Mapping[Path, Collection[str]] | None = None,
         skill_bindings_by_path: Mapping[Path, str] | None = None,
         market_skill_bindings: Mapping[str, Collection[str]] | None = None,
@@ -901,21 +955,24 @@ class SkillLoader:
             for name in skill_names
             if isinstance(name, str) and _SKILL_NAME_RE.match(name.strip())
         ]
-        if (not requested_names and not skill_directories and not market_skill_bindings
+        if (published is None and not requested_names and not skill_directories and not market_skill_bindings
                 and not update_dependency_bindings):
             return self
 
+        sources = published.sources if published is not None else self._sources
         extra_sources: List[Tuple[Path, SkillSource]] = []
-        seen_names: Set[str] = set()
+        # At cold start the shared catalog can still be empty. A bound package
+        # method never needs a second, same-name recommended builtin root.
+        seen_names: Set[str] = set((skill_bindings_by_path or {}).values()) if published is not None else set()
         for name in requested_names:
-            current = self.get_skill(name, include_disabled=True)
+            current = (published or self).get_skill(name, include_disabled=True)
             if name.casefold() in self._desktop_names or name in seen_names or (current and not (
                 self._standard_plugin_skills and current.skill_path
                 and current.skill_path.is_relative_to(self._standard_plugin_skills)
             )):
                 continue
             seen_names.add(name)
-            for entry in self._sources:
+            for entry in sources:
                 if entry.source != "builtin":
                     continue
                 candidate = entry.directory / name
@@ -928,12 +985,12 @@ class SkillLoader:
                     break
 
         package_directories = [Path(directory).resolve() for directory in skill_directories or []]
-        if (not extra_sources and not package_directories and not market_skill_bindings
+        if (published is None and not extra_sources and not package_directories and not market_skill_bindings
                 and not update_dependency_bindings):
             return self
 
         # 仅调整会话副本的顺序；普通会话仍使用原加载器和原优先级。
-        ordinary = self._sources if self._standard_plugin_skills is None else self._sources[:-1]
+        ordinary = sources if self._standard_plugin_skills is None else sources[:-1]
         loader = SkillLoader(
             sources=[
                 *((directory, "expert") for directory in package_directories),
@@ -977,7 +1034,15 @@ class SkillLoader:
             entry.manifest_entries = original.manifest_entries
             entry.package_versions = original.package_versions
             entry.package_manifest = original.package_manifest
-        loader.discover_skills()
+        if published is None:
+            loader.discover_skills()
+        else:
+            loader.defer_external = True
+            loader._plugin_snapshot = self._plugin_snapshot
+            loader._discover_skills(published)
+            # The first external request must include uploads made after the
+            # snapshot, even if their directory signature was already sampled.
+            loader._force_reload = loader._has_external_sources
         return loader
 
     def _default_skill_settings_path(self) -> Optional[Path]:
@@ -1271,9 +1336,9 @@ class SkillLoader:
         skills = {path: self.load_skill(path, source="user") for path in projected_skill_files(directory)}
         return skills, self.parse_errors
 
-    def _discover_skills(self) -> List[Skill]:
-        loaded: Dict[str, Skill] = {}
-        all_skills: Dict[str, Skill] = {}
+    def _discover_skills(self, published: _SkillCatalog | None = None) -> List[Skill]:
+        loaded: Dict[str, Skill] = dict(published.enabled) if published else {}
+        all_skills: Dict[str, Skill] = dict(published.all_skills) if published else {}
         connector_names: dict[str, dict[Path, Skill]] = {}
         sources = [
             replace(entry, bound_skill_paths=dict(entry.bound_skill_paths), unavailable_skills={})
@@ -1297,6 +1362,18 @@ class SkillLoader:
             )
             return not skill.disabled and (package_owned or skill.name not in disabled_skill_names)
 
+        if published is not None:
+            # Keep source descriptors for later reads. At startup reuse the
+            # published entries, plus any new package or recommended roots.
+            inherited = {(s.directory, s.source, s.projected): s for s in published.sources
+                         if s.source != "builtin" or s.signature}
+            for index, entry in enumerate(sources):
+                original = inherited.get((entry.directory, entry.source, entry.projected))
+                if original is not None:
+                    sources[index] = original
+            if settings_signature != published.settings_signature:
+                loaded = {name: skill for name, skill in all_skills.items() if is_enabled(skill)}
+
         # Reverse order: load lower-priority sources first, then higher-priority
         # ones overwrite by dict assignment.
         # The projection is appended by the constructor. Visit it only after all
@@ -1304,6 +1381,8 @@ class SkillLoader:
         order = (reversed(sources) if self._standard_plugin_skills is None
                  else [*reversed(sources[:-1]), sources[-1]])
         for entry in order:
+            if published is not None and (entry.directory, entry.source, entry.projected) in inherited:
+                continue
             is_projection = entry.projected
             if is_projection:
                 occupied = {name.casefold() for name in (*all_skills, *RESERVED_BUILTIN_SKILL_NAMES)}
@@ -1468,7 +1547,16 @@ class SkillLoader:
                 if is_enabled(skill):
                     loaded[selector] = qualified
 
-        if self._market_skill_bindings:
+        if published is not None:
+            # Market identities require fresh installation receipts. Do not
+            # expose an unchecked same-name method, even transitively.
+            pending = set(self._market_skill_bindings)
+            for bindings in self._dependency_market_skill_bindings.values():
+                pending.update(bindings)
+            for name in pending:
+                loaded.pop(name, None)
+                all_skills.pop(name, None)
+        elif self._market_skill_bindings:
             from .skillhub_install_tool import is_installed_market_skill
 
             for name, identities in self._market_skill_bindings.items():
@@ -1482,9 +1570,11 @@ class SkillLoader:
                     if name in loaded:
                         loaded[name] = unavailable
 
-        catalog = _SkillCatalog(loaded, all_skills, sources, self.parse_errors, settings_signature)
+        catalog = self._filter_expert_sources(
+            _SkillCatalog(loaded, all_skills, sources, self.parse_errors, settings_signature)
+        )
         dependency_errors: dict[str, SkillDependencyError] = {}
-        if self._dependency_market_skill_bindings:
+        if published is None and self._dependency_market_skill_bindings:
             from .skillhub_install_tool import is_installed_market_skill
 
             # Resolve against one candidate catalog before publishing any root
@@ -1506,7 +1596,7 @@ class SkillLoader:
                         )
                         break
         self._catalog = replace(catalog, dependency_errors=dependency_errors)
-        discovered = list(loaded.values())
+        discovered = list(catalog.enabled.values())
 
         # Aggregate diagnostics: one line total, not one per broken file. The
         # first few offending paths are attached to help operators locate them
@@ -1553,6 +1643,10 @@ class SkillLoader:
         """
         if entry.projected:
             return projected_skill_files(entry.directory)
+        if entry.source == "expert" and entry.directory / "SKILL.md" in entry.bound_skill_paths:
+            # A package binding already identifies the method. Do not walk
+            # its templates, examples and other resources as Skill sources.
+            return [entry.directory / "SKILL.md"]
         if entry.source == "connector":
             try:
                 return self._connector_skill_files(entry.directory)
@@ -1879,6 +1973,8 @@ class SkillLoader:
             True if a reload was performed, False otherwise.
         """
         if getattr(self._validation_local, "in_transaction", False):
+            return False
+        if self.defer_external and self._has_external_sources:
             return False
         # Synchronous catalog readers may use the last complete publication
         # while a worker refreshes; never wait for its lock on the event loop.
