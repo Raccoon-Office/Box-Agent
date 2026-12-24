@@ -644,6 +644,62 @@ async def test_preference_only_prompt_preserves_idle_resume_owner(tmp_path, host
         assert main["model"] == model and main[key] == value
 
 
+@pytest.mark.parametrize("source,outcome", [
+    ("session/resume", "reject"), ("session/load", "reject"), ("local", "reject"),
+    ("session/resume", "reselect"), ("session/load", "cancel"),
+])
+async def test_uncommitted_switch_preserves_host_resume(tmp_path, monkeypatch, source, outcome):
+    from box_agent.context_input import DefaultContextEngine, PreparedContext
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
+        old = _builtin_binding("large", maxTokens=4000)
+        original = {"llmBinding": old, "raccoonThinkingLevel": "level_2", "idleSessionResume": True}
+        choice = {"llmBinding": {**old, "model": "small", "contextWindow": 48000},
+                  "raccoonThinkingLevel": "off"}
+        sid = await new(rpc, tmp_path, **original)
+        assert (await prompt(rpc, sid, turnId="first"))["_meta"]["ok"]
+        restore = {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}
+        if source == "local":
+            host._input_policy = InputPolicy(("blocked",), {"zh": "local"})
+            await rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "blocked"}],
+                                         "_meta": {"turnId": "local", **choice}})
+        else:
+            await rpc(source, {**restore, "_meta": {**choice, "idleSessionResume": True}})
+        state = host._sessions[sid]
+        assert state.pending_llm_binding == choice["llmBinding"]
+        assert state.llm_binding == old and state.resume_params.field_meta["llm_binding"]["model"] == "large"
+        assert state.resume_params.field_meta["raccoon_thinking_level"] == "level_2"
+        requests.clear()
+        if outcome == "cancel":
+            await cancel_preflight(rpc, host, sid, monkeypatch, retire=True)
+            assert host._dormant[sid].pending_after_cancel.llm_binding == choice["llmBinding"]
+        else:
+            if outcome == "reject":
+                async def blocked(self, messages, **kwargs):
+                    return PreparedContext(messages, messages, blocked_reason="does not fit")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(DefaultContextEngine, "apreview_request", blocked)
+                    failed = await prompt(rpc, sid, turnId="switch")
+                assert failed["_meta"]["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+                assert not requests
+            else:
+                assert (await prompt(rpc, sid, turnId="switch", llmBinding=old))["_meta"]["ok"]
+                requests.clear()
+            assert state.pending_model is None and state.llm_binding == old
+            await host._start_retirement(sid, state, idle=True)
+
+        with pytest.raises(RequestError) as cold:
+            await prompt(rpc, sid, turnId="retry")
+        assert cold.value.code == -32012 and cold.value.data["code"] == "SESSION_RESUME_REQUIRED"
+        assert not requests
+        await rpc("session/resume", {**restore, "_meta": original})
+        assert (await prompt(rpc, sid, turnId="retry"))["_meta"]["ok"]
+        body = _stream_body(requests)
+        assert body["model"] == "large" and body["raccoon_thinking_level"] == "level_2"
+
+
 @pytest.mark.parametrize("target,explicit,expected", [
     ("unknown", False, None),
     ("unknown", True, "level_4"),
@@ -1698,12 +1754,16 @@ async def test_cancel_during_preflight_keeps_only_previously_accepted_choice(tmp
                 "_meta": {"turnId": "local", **choice},
             })
         elif source != "current_prompt":
-            await rpc(source, {"sessionId": handle, "cwd": str(tmp_path), "mcpServers": [], "_meta": choice})
+            await rpc(source, {"sessionId": handle, "cwd": str(tmp_path), "mcpServers": [],
+                               "_meta": {**choice, "idleSessionResume": True}})
 
         requests.clear()
         meta = choice if source == "current_prompt" else {}
         await cancel_preflight(rpc, host, handle, monkeypatch, retire=retire, **meta)
         assert not any(json.loads(req.content).get("stream") for req in requests)
+        if source in ("session/resume", "session/load"):
+            assert host._sessions[handle].host_can_resume
+            assert host._sessions[handle].resume_params.field_meta["idle_session_resume"] is True
 
         assert (await prompt(rpc, handle, turnId="next"))["_meta"]["ok"]
         model, level = ("large", "level_2") if source == "current_prompt" else ("small", "off")

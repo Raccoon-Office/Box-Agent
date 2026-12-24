@@ -37,9 +37,12 @@ The same preflight applies when `session/resume`, `session/load`, or repeated
 `session/new` rebinds an existing live session with a smaller model (for example,
 while changing its execution profile). Restore keeps the accepted model and
 defers the requested binding to the next prompt, which may override that choice.
-Restore itself does not call a model. A cold restore without a live previous
-session has no previous client to reuse and retains the ordinary bounded
-compaction path with the supplied model.
+Restore itself does not call a model. After idle cleanup in the same process,
+Box-Agent can still use the previous budget and summary route from a session
+snapshot if it can verify the saved profile's provider and endpoint. After a
+process restart, or if the previous route is unavailable, an explicitly
+selected valid target handles ordinary bounded compaction. See the
+[ACP restore rules](reasoning-configuration.md#unified-hosted-model-selection).
 
 ## Request lifecycle
 

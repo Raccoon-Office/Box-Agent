@@ -1391,9 +1391,13 @@ class SessionState(AgentSession):
         if self.raccoon_thinking_level is not None:
             meta["raccoon_thinking_level"] = self.raccoon_thinking_level
 
-    def remember_model_binding(self) -> None:
+    def remember_model_binding(self, *, changed: bool) -> None:
+        """Snapshot the active model. Only a committed change transfers idle recovery."""
         self.remember_thinking_preferences()
-        self.remember_binding_change(llm_binding=self.llm_binding)
+        if changed:
+            self.remember_binding_change(llm_binding=self.llm_binding)
+        elif self.resume_params is not None:
+            self.resume_params.field_meta["llm_binding"] = self.llm_binding
 
     def remember_binding_change(self, **values: Any) -> None:
         # Later prompts may revoke a connector or switch models after the initial
@@ -3873,8 +3877,8 @@ class BoxACPAgent:
         state.resume_params = params.model_copy(update={"field_meta": binding})
         state.host_can_resume = meta.get("idle_session_resume") is True
         if pending_model is not None or wake_target:
-            # The next wake must reopen the route actually bound above.
-            state.remember_model_binding()
+            # A deferred restore still uses the old model. A direct wake already switched.
+            state.remember_model_binding(changed=wake_target)
         state.last_used = perf_counter()
         # Only a successful bind supersedes the previous wake snapshot. A
         # prompt on the former handle must never revive its old configuration.
@@ -5335,9 +5339,10 @@ class BoxACPAgent:
                 state.session_llm.max_output_tokens = requested_max_output_tokens
                 state.session_llm.set_auto_model_candidates(candidates)
                 state.agent.token_limit = requested_token_limit
+                changed = state.llm_binding != requested_llm_binding
                 state.llm_binding = requested_llm_binding
                 state.pending_model = None
-                state.remember_model_binding()
+                state.remember_model_binding(changed=changed)
                 log.info(
                     "session/model_binding",
                     session_id=session_id,
@@ -5446,7 +5451,6 @@ class BoxACPAgent:
                     requested_llm_binding, effort, level, target_thinking, next_hosted_target,
                     route_fingerprint=_model_route_fingerprint(requested_llm),
                 )
-                state.remember_model_binding()
             state.current_turn_id = turn_id
             await self._send(session_id, turn_id, update_agent_message(text_block(policy_reply)))
             return PromptResponse(stop_reason="end_turn", field_meta={
