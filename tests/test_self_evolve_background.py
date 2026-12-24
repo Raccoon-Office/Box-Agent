@@ -19,6 +19,7 @@ from box_agent.plugins.self_evolve.extractor import learning_route
 from box_agent.retry import RetryConfig
 from box_agent.schema import LLMProvider, Message
 from box_agent.tools.skill_loader import SkillLoader
+from tests.self_evolve_test_support import PROGRESS_TIMEOUT, STALL_TIMEOUT
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from tests.test_skill_entry_boundaries import loader_at
@@ -216,25 +217,27 @@ async def test_stalled_publication_does_not_delay_skill_use_switch_or_session_cl
     loader, app = loader_at(tmp_path / "skills"), create_runtime()
     session, runtime = await open_session(app, config_at(tmp_path), loader, LearningProvider())
     path = seed_experience(runtime, loader.get_skill("demo"))
-    started, release = Event(), Event()
+    started, release, resumed = Event(), Event(), Event()
     sync = runtime.documents.sync
 
     def blocked_sync(*args):
         started.set()
-        release.wait(10)
+        release.wait(STALL_TIMEOUT)
+        resumed.set()
         return sync(*args)
 
     monkeypatch.setattr(runtime.documents, "sync", blocked_sync)
     try:
-        await asyncio.wait_for(chat(session), 2)
-        assert await asyncio.to_thread(started.wait, 1)
+        await asyncio.wait_for(chat(session), PROGRESS_TIMEOUT)
+        assert await asyncio.to_thread(started.wait, PROGRESS_TIMEOUT)
         assert "PUBLISHED" in session.skill_loader.get_skill("demo").content
-        await asyncio.wait_for(chat(session, learn=False, use_experience=True), 2)
+        await asyncio.wait_for(chat(session, learn=False, use_experience=True), PROGRESS_TIMEOUT)
         assert "PUBLISHED" in session.skill_loader.get_skill("demo").content
-        await asyncio.wait_for(session.aclose(), 2)
+        await asyncio.wait_for(session.aclose(), PROGRESS_TIMEOUT)
+        assert not resumed.is_set()
         assert "PUBLISHED" in path.read_text()
         release.set()
-        await asyncio.wait_for(runtime.drain(), 3)
+        await asyncio.wait_for(runtime.drain(), PROGRESS_TIMEOUT)
         assert "先核对已安装的名称。" in path.read_text()
     finally:
         release.set()
@@ -320,12 +323,14 @@ async def test_learning_faults_leave_the_foreground_available(tmp_path, monkeypa
     try:
         await chat(session)
         await chat(session)
-        await asyncio.wait_for(runtime.drain(), 3)
+        await asyncio.wait_for(runtime.drain(), PROGRESS_TIMEOUT)
         if failure == "storage":
             assert runtime.store is None
         else:
             first, second = runtime.store.jobs()
             assert first["state"] == ("completed" if failure == "sync" else "failed")
+            if failure == "timeout":
+                assert first["error"] == "TimeoutError"
             if failure == "sync":
                 assert first["attempts"] == 1
                 assert provider.learning == ["experience_extract", "experience_consolidate"]
