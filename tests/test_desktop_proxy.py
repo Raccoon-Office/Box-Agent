@@ -100,10 +100,11 @@ async def test_pac_pool_switch_and_bounded_cleanup(resolver):
 
 @pytest.mark.asyncio
 async def test_local_bypass_manual_configuration_and_errors(resolver, monkeypatch):
+    monkeypatch.setenv("no_proxy", ".intranet.example")
     monkeypatch.setattr(desktop_proxy, "getproxies_environment", lambda: {
         "no": ".intranet.example", "https": "http://explicit.test:80",
     })
-    for host in ["127.0.0.2", "localhost", "[::1]", "agent.local", "files.intranet.example"]:
+    for host in ["127.0.0.2", "127.1", "localhost", "[::1]", "[::ffff:127.0.0.1]", "agent.local", "files.intranet.example"]:
         assert await desktop_proxy._route(httpx.URL(f"https://{host}"), resolver) is None
     assert await desktop_proxy._route(httpx.URL("https://service.example"), resolver) == "http://explicit.test:80"
     resolver.assert_not_called()
@@ -242,3 +243,59 @@ def test_keychain_plus_bundled_roots_respects_overrides(monkeypatch):
         assert network_tls.build_ssl_context(trust_env=False) is None
     finally:
         network_tls._macos_trust.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule, target", [
+    ("https://model.invalid", "https://model.invalid"),
+    ("localhost,*", "https://model.invalid"),
+    ("2001:db8::1", "https://[2001:db8::1]"),
+    (".example.com", "https://example.com"),
+    (".example.com", "https://sub.example.com"),
+    ("example.com:9443", "https://example.com:9443"),
+    ("example.com:9443", "https://example.com:8443"),
+])
+async def test_desktop_preserves_httpx_no_proxy_matching(monkeypatch, rule, target):
+    proxy = "http://proxy.invalid:8080"
+    monkeypatch.setenv("no_proxy", rule)
+    monkeypatch.setenv("https_proxy", proxy)
+    url = httpx.URL(target)
+    resolve = AsyncMock()
+    async with httpx.AsyncClient() as original:
+        direct = original._transport_for_url(url) is original._transport
+    assert await desktop_proxy._route(url, resolve) == (None if direct else proxy)
+    resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_desktop_sends_canonical_ipv6_origin(resolver):
+    url = httpx.URL("https://[2001:0DB8:0000::1]:5501/model")
+    assert await desktop_proxy._route(url, resolver) is None
+    resolver.assert_awaited_once_with("https://[2001:db8::1]:5501")
+
+
+@pytest.mark.asyncio
+async def test_learning_worker_keeps_desktop_proxy_without_turn_context(resolver):
+    from contextvars import ContextVar
+    from box_agent.llm import LLMClient
+    from box_agent.plugins.self_evolve.background import LearningWorker
+
+    turn = ContextVar("turn", default=None)
+    turn.set("active")
+    seen = []
+
+    async def recover():
+        transport = queue.model.llm._client.client._client._transport
+        seen.append((getattr(transport, "resolve", None), turn.get()))
+
+    queue = SimpleNamespace(publish=AsyncMock(), collect_registered=AsyncMock(),
+                            recover=recover, diagnose=Mock())
+    client = LLMClient("fixture", api_base="https://model.invalid")
+    try:
+        worker = LearningWorker(queue, client, SimpleNamespace(skill_sync_interval_seconds=60))
+        worker.finish()
+        await asyncio.wait_for(worker.drain(), timeout=5)
+        queue.diagnose.assert_not_called()
+        assert seen == [(resolver, None)]
+    finally:
+        await client.aclose()

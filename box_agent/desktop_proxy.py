@@ -7,11 +7,12 @@ import socket
 from collections import OrderedDict
 from contextvars import ContextVar
 from typing import Awaitable, Callable
-from urllib.request import getproxies_environment, proxy_bypass_environment
+from urllib.request import getproxies_environment
 
 import anyio
 import httpcore
 import httpx
+from httpx._utils import URLPattern, get_environment_proxies
 
 # Bound by the stdio server before creating the model clients. Standalone CLI
 # and clients with explicit transports retain HTTPX's own proxy configuration.
@@ -24,9 +25,14 @@ def _local(host: str) -> bool:
     if host == "localhost" or host.endswith((".localhost", ".local")):
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
-        return False
+        # Numeric IPv4 aliases such as 127.1 also work in local MCP URLs.
+        try:
+            address = ipaddress.ip_address(socket.inet_aton(host))
+        except (OSError, ValueError):
+            return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
 def share_pending_lookups(resolve: Resolver) -> Resolver:
@@ -74,13 +80,20 @@ def _proxy(rule: str, *, ipv6_target: bool = False) -> str | None:
 async def _route(url: httpx.URL, resolve: Resolver) -> str | None:
     if _local(url.host):
         return None
-    host = url.netloc.decode("ascii")
     env = getproxies_environment()
-    if proxy_bypass_environment(host, env):
-        return None
+    if env.get("no"):
+        # HTTPX treats "*" anywhere in NO_PROXY as a global bypass (empty
+        # mounts). A leading dot matches subdomains only, unlike urllib.
+        mounts = get_environment_proxies()
+        if not mounts or any(URLPattern(key).matches(url) for key, value in mounts.items() if value is None):
+            return None
     explicit = env.get(url.scheme) or env.get("all")
     if explicit:
         return explicit if "://" in explicit else "http://" + explicit
+    # Electron requires the canonical URL.origin, including compressed IPv6.
+    if ":" in url.host:
+        url = url.copy_with(host=ipaddress.IPv6Address(url.host).compressed)
+    host = url.netloc.decode("ascii")
     try:
         reply = await resolve(f"{url.scheme}://{host}")
     except Exception as exc:
