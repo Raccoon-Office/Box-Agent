@@ -57,6 +57,37 @@ def _run(script, *args):
     return subprocess.run(["bash", str(script), *args], cwd=ROOT, capture_output=True, text=True, timeout=10)
 
 
+def test_github_only_adds_older_python_versions_for_release_prs():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
+    assert jobs["test"]["strategy"]["matrix"]["python-version"] == ["3.12"]
+    smoke = jobs["release-smoke"]
+    assert smoke["if"] == (
+        "github.event_name == 'pull_request' && github.base_ref == 'main' && "
+        "startsWith(github.head_ref, 'feat/agent-')"
+    )
+    assert smoke["strategy"]["matrix"]["python-version"] == ["3.10", "3.11"]
+    assert smoke["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
+
+
+@pytest.mark.parametrize("branch", ["feat/agent-1.0.11", "feat/agent-tools"])
+def test_release_smoke_runs_only_focused_tests_on_version_branches(fake_uv, monkeypatch, branch):
+    # 直接执行工作流中的 Bash，验证同前缀的普通分支不会安装依赖或启动测试。
+    monkeypatch.setenv("GITHUB_HEAD_REF", branch)
+    job = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["release-smoke"]
+    script = next(step["run"] for step in job["steps"] if "run" in step)
+    result = subprocess.run(["bash", "-e", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    if branch == "feat/agent-tools":
+        assert not fake_uv.exists()
+        return
+    sync, imports, cli, tests = [json.loads(line)["args"] for line in fake_uv.read_text().splitlines()]
+    assert sync[0] == "sync" and "--no-default-groups" in sync
+    assert "box_agent.acp.server" in imports[-1]
+    assert cli[-2:] == ["box-agent", "--help"]
+    assert "tests/test_desktop_run_delivery.py::test_acp_send_failure_does_not_return_normal_completion" in tests
+    assert "tests/" not in tests
+
+
 @pytest.mark.parametrize("entry", ["local", "preflight", "github"])
 def test_full_suite_entries_share_bounded_parallelism_and_original_coverage(fake_uv, entry):
     if entry == "github":
