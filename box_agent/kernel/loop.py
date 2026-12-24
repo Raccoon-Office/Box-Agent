@@ -79,7 +79,7 @@ from .context_types import (
     CompactionInput, CompactionOutcome, ContextCompactionState, InitialContextTransition,
     RequestInputMeasurement, project_ordered_history,
 )
-from .ports import KernelServices, NORMAL_FINISH_REASONS, ResponseTextFilter
+from .ports import KernelServices
 from .tool_messages import ToolMessageCommitter, session_log_messages
 from ..injections import InjectionKind, InjectionManager, MessageInjection, parse_queued_injection
 from ..tools.engine.call_contracts import (
@@ -612,7 +612,6 @@ async def _run_agent_loop_impl(
     run_control: Any | None = None,
     initial_context_transition: InitialContextTransition | None = None,
     completion_checks_enabled: bool = True,
-    response_text_filter: ResponseTextFilter | None = None,
     tool_run_context_sink: Callable[[ToolRunContext], None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Execute the agent loop, yielding structured events.
@@ -1970,8 +1969,6 @@ async def _run_agent_loop_impl(
                 # emitted as separate events, so visible text does not need a
                 # leading buffer to protect host UI ordering.
                 text_content = ""
-                if response_text_filter:
-                    response_text_filter.begin()
                 pending_prefix = ""
                 thinking_content = ""
                 finish_event: StreamEvent | None = None
@@ -2051,14 +2048,9 @@ async def _run_agent_loop_impl(
                             if stream_repeat_pattern is not None:
                                 break
                             text_content = candidate
-                            # Filter delivery only after guards have consumed the
-                            # same provider chunk as an unfiltered conversation.
-                            if response_text_filter:
-                                ready = response_text_filter.push(visible_delta)
-                                if ready:
-                                    yield ContentEvent(content=ready, _streaming=True)
-                            # Otherwise hold only a possible ellipsis after tool use.
-                            elif (visible_tool_call_total and len(candidate) <= 8
+                            # Hold only a possible ellipsis after tool use. As soon as
+                            # real text arrives, stream the complete prefix once.
+                            if (visible_tool_call_total and len(candidate) <= 8
                                     and candidate.strip() in {"", ".", "..", "...", "…", "……"}):
                                 pending_prefix = candidate
                             elif visible_delta:
@@ -2073,17 +2065,10 @@ async def _run_agent_loop_impl(
                     final_visible_delta = signed_image_url_rewriter.flush()
                     if final_visible_delta:
                         text_content += final_visible_delta
-                        if response_text_filter:
-                            ready = response_text_filter.push(final_visible_delta)
-                            if ready:
-                                yield ContentEvent(content=ready, _streaming=True)
-                        else:
-                            yield ContentEvent(content=pending_prefix + final_visible_delta, _streaming=True)
-                            pending_prefix = ""
+                        yield ContentEvent(content=pending_prefix + final_visible_delta, _streaming=True)
+                        pending_prefix = ""
 
                 if stream_repeat_pattern is not None:
-                    if response_text_filter:
-                        response_text_filter.release()
                     closer = getattr(llm_stream, "aclose", None)
                     if closer is not None:
                         try:
@@ -2133,10 +2118,6 @@ async def _run_agent_loop_impl(
                     return
 
                 if cancelled():
-                    if response_text_filter:
-                        tail = response_text_filter.release()
-                        if tail:
-                            yield ContentEvent(content=tail, _streaming=True)
                     _cleanup_incomplete_messages(messages)
                     if hook_mgr.hooks:
                         await hook_mgr.fire_done(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
@@ -2144,10 +2125,6 @@ async def _run_agent_loop_impl(
                     return
 
                 if finish_event is None:
-                    if response_text_filter:
-                        tail = response_text_filter.release()
-                        if tail:
-                            yield ContentEvent(content=tail, _streaming=True)
                     msg = "LLM stream ended without a finish event"
                     if hook_mgr.hooks:
                         await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
@@ -2162,25 +2139,6 @@ async def _run_agent_loop_impl(
                     if finish_event.raw_finish_reason == "content_filter"
                     else finish_event.finish_reason or "stop"
                 )
-                if response_text_filter and finish_reason in NORMAL_FINISH_REASONS and (
-                    finish_event.finish_reason is None or finish_event.stream_unconfirmed
-                ):
-                    # Ordinary chats tolerate provider EOF. A filtered response
-                    # needs an explicit, terminated completion before rewriting or accepting it.
-                    finish_reason = "unconfirmed"
-                if response_text_filter:
-                    allow_repair = (
-                        finish_reason in NORMAL_FINISH_REASONS
-                        and not (
-                            finish_event.tool_calls or finish_event.truncated_tool_calls
-                            or finish_event.oversized_tool_calls or finish_event.stream_dropped_mid_tool
-                        )
-                    )
-                    filtered = response_text_filter.finish(text_content, allow_repair=allow_repair)
-                    text_content = filtered.history_text
-                    if filtered.remaining_delta:
-                        yield ContentEvent(content=filtered.remaining_delta, _streaming=True)
-
                 # Build LLMResponse equivalent from streamed data
                 response = LLMResponse(
                     content=text_content,
@@ -2221,10 +2179,6 @@ async def _run_agent_loop_impl(
                 from ..llm.image_payload import RequestBodyTooLargeError
                 from ..retry import StreamInterrupted
 
-                if response_text_filter:
-                    tail = response_text_filter.release()
-                    if tail:
-                        yield ContentEvent(content=tail, _streaming=True)
                 provider_request_id = None
                 if (isinstance(exc, RequestBodyTooLargeError) and exc.can_retry_images
                         and pending_transient_followup_blocks and request_size_recoveries < 3
@@ -2504,7 +2458,7 @@ async def _run_agent_loop_impl(
         # so the frequency is visible in box-agent-stderr.log for triage.
         if (
             not response.tool_calls
-            and response.finish_reason in (None, "stop", "end_turn", "unconfirmed")
+            and response.finish_reason in (None, "stop", "end_turn")
             and response.content
             and reply_is_substantial(
                 len(response.content.strip()),
@@ -3070,7 +3024,7 @@ async def _run_agent_loop_impl(
                 truncation_continuation_enabled
                 and not step_budget_exhausted
                 and truncation_continuations < max_truncation_continuations
-                and response.finish_reason in (None, "stop", "end_turn", "unconfirmed")
+                and response.finish_reason in (None, "stop", "end_turn")
                 and response.content.strip()
                 and reply_is_substantial(
                     len(response.content.strip()),
@@ -3481,7 +3435,6 @@ class AgentLoopKernel:
             **self._run_arguments,
         )
         bounded = _provider_error_boundary(events, self._services.hook_bus)
-        text_filter = self._run_arguments.get("response_text_filter")
         try:
             control = self._run_arguments.get("run_control")
             if not hasattr(control, "read_kernel_event"):
@@ -3508,10 +3461,6 @@ class AgentLoopKernel:
                     _cleanup_incomplete_messages(self._run_arguments["messages"])
                     interrupted = True
                     event = DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
-                if text_filter and isinstance(event, (DoneEvent, ErrorEvent)):
-                    pending = text_filter.release()
-                    if pending:
-                        yield ContentEvent(content=pending, _streaming=True)
                 if isinstance(event, DoneEvent):
                     if control is not None and event.stop_reason == StopReason.CANCELLED:
                         await control.finish_cancelled_turn()

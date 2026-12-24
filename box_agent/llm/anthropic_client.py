@@ -644,8 +644,7 @@ class AnthropicClient(LLMClientBase):
         text_content = ""
         thinking_content = ""
         tool_calls: list[ToolCall] = []
-        finish_reason: str | None = None
-        saw_message_stop = False
+        finish_reason = "stop"
 
         # Token tracking
         input_tokens = 0
@@ -672,8 +671,7 @@ class AnthropicClient(LLMClientBase):
             text_content = ""
             thinking_content = ""
             tool_calls = []
-            finish_reason = None
-            saw_message_stop = False
+            finish_reason = "stop"
             input_tokens = 0
             output_tokens = 0
             cache_read_tokens = 0
@@ -809,13 +807,9 @@ class AnthropicClient(LLMClientBase):
                         # ── Message delta (stop reason + output tokens) ──
                         elif event.type == "message_delta":
                             if hasattr(event, "delta") and hasattr(event.delta, "stop_reason"):
-                                finish_reason = event.delta.stop_reason or finish_reason
+                                finish_reason = event.delta.stop_reason or "stop"
                             if hasattr(event, "usage") and event.usage:
                                 output_tokens = getattr(event.usage, "output_tokens", 0) or 0
-
-                        # ── Message stop (explicit protocol terminator) ──
-                        elif event.type == "message_stop":
-                            saw_message_stop = True
             except Exception as exc:
                 await stream_stack.aclose()
                 log_llm_error_meta(provider="anthropic", mode="stream", exc=exc)
@@ -874,10 +868,9 @@ class AnthropicClient(LLMClientBase):
         # upstream stop_reason is visible in box-agent-stderr.log for
         # truncation triage regardless of provider.
         logger.info(
-            "anthropic stream finished: finish_reason=%r message_stop=%s "
-            "completion_tokens=%s text_len=%d request_id=%s",
+            "anthropic stream finished: finish_reason=%r completion_tokens=%s "
+            "text_len=%d request_id=%s",
             finish_reason,
-            saw_message_stop,
             usage.completion_tokens,
             len(text_content),
             provider_request_id,
@@ -892,5 +885,4 @@ class AnthropicClient(LLMClientBase):
             provider_request_id=provider_request_id,
             oversized_tool_calls=oversized_info or None,
             raw_finish_reason=None if oversized_info else finish_reason,
-            stream_unconfirmed=not (oversized_info or saw_message_stop),
         )

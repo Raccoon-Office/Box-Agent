@@ -8,7 +8,6 @@ import pytest
 
 import box_agent.agent as agent_module
 from box_agent.agent import Agent, AgentRunOptions, InitialContextTransition
-from box_agent.cloud_handoff import CloudHandoffStreamNormalizer
 from box_agent.config import ToolLimitsConfig
 from box_agent.context_resources import ResourceClass, ResourceDescriptor
 from box_agent.events import ContentEvent, DoneEvent, StopReason, SummarizationEvent
@@ -88,9 +87,7 @@ async def test_agent_run_forwards_core_execution_options(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filter_enabled", [False, True])
 async def test_agent_run_events_forwards_host_run_options(
-    filter_enabled: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -161,11 +158,6 @@ async def test_agent_run_events_forwards_host_run_options(
         user_stop_requested=lambda: False,
     )
 
-    if filter_enabled:
-        options = replace(options, response_text_filter=CloudHandoffStreamNormalizer())
-    else:
-        assert options.response_text_filter is None
-
     events = [event async for event in agent.run_events(options=options)]
 
     assert len(events) == 1
@@ -197,13 +189,6 @@ async def test_agent_run_events_forwards_host_run_options(
         if option_field.name == "user_stop_requested":
             # The Agent consumes this after the kernel's terminal event.
             assert option_field.name not in captured
-            continue
-        if option_field.name == "response_text_filter":
-            assert option_field.name not in captured
-            if filter_enabled:
-                assert captured["_response_text_filter"] is options.response_text_filter
-            else:
-                assert "_response_text_filter" not in captured
             continue
         actual = captured[option_field.name]
         expected = getattr(options, option_field.name)

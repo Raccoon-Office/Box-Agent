@@ -19,26 +19,6 @@ if TYPE_CHECKING:
 from .context_types import CompactionInput, CompactionOutcome
 
 
-NORMAL_FINISH_REASONS = frozenset({"stop", "end_turn"})
-
-
-@dataclass(frozen=True, slots=True)
-class FilteredResponse:
-    """One provider output after optional single-stream tail normalization."""
-
-    remaining_delta: str
-    history_text: str
-
-
-class ResponseTextFilter(Protocol):
-    """Per-run single-output display and history filter. Never filters provider reads."""
-
-    def begin(self) -> None: ...
-    def push(self, chunk: str) -> str: ...
-    def finish(self, text: str, *, allow_repair: bool) -> FilteredResponse: ...
-    def release(self) -> str: ...
-
-
 @runtime_checkable
 class SummaryLLMPort(Protocol):
     """Non-streaming model operation used to summarize context."""

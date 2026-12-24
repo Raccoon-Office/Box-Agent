@@ -78,10 +78,7 @@ from box_agent import __version__
 from box_agent.auth import current_request_org, normalize_request_org, scoped_request_org
 from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
-from box_agent.cloud_handoff import (
-    CloudHandoffStreamNormalizer, NORMAL_FINISH_REASONS,
-    cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff,
-)
+from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
 from box_agent.acp.message_display import MessageDisplay
 from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
 from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
@@ -5539,7 +5536,8 @@ class BoxACPAgent:
                         pending_llm=pending_llm,
                         pending_summary_llm=pending_summary_llm,
                         initial_context_transition=initial_context_transition,
-                        cloud_handoff=cloud_handoff,
+                        max_tool_calls=0 if cloud_handoff else None,
+                        completion_checks_enabled=not cloud_handoff,
                     )
                     while (
                         auto_enabled
@@ -5674,8 +5672,6 @@ class BoxACPAgent:
             and not state.cancelled
         ):
             try:
-                if message_display.last_finish_reason not in NORMAL_FINISH_REASONS:
-                    raise ValueError("Cloud handoff did not finish normally")
                 validate_cloud_handoff(message_display.final_content)
             except ValueError as exc:
                 cause = exc.__cause__
@@ -7058,7 +7054,8 @@ class BoxACPAgent:
         pending_llm: SessionBoundLLM | None = None,
         pending_summary_llm: SessionBoundLLM | None = None,
         initial_context_transition: InitialContextTransition | None = None,
-        cloud_handoff: bool = False,
+        max_tool_calls: int | None = None,
+        completion_checks_enabled: bool = True,
     ) -> str:
         """Consume the shared execution core and translate events to ACP updates."""
         message_display = message_display or MessageDisplay()
@@ -7572,14 +7569,12 @@ class BoxACPAgent:
                 fingerprint,
             ),
             current_turn_text=plan_start_text,
-            completion_checks_enabled=not cloud_handoff,
+            completion_checks_enabled=completion_checks_enabled,
         )
-        if cloud_handoff:
+        if max_tool_calls is not None:
             # A summary-only request must reject model tool calls at execution,
             # including when the model ignores the handoff instruction.
-            run_options = replace(
-                run_options, max_tool_calls=0, response_text_filter=CloudHandoffStreamNormalizer(),
-            )
+            run_options = replace(run_options, max_tool_calls=max_tool_calls)
         # start() creates the producer task. Bind its trace before task creation;
         # wrapping only the event consumer cannot propagate ContextVars to it.
         trace_token = (

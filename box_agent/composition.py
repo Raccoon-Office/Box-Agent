@@ -15,7 +15,7 @@ from .events import AgentEvent
 from .hooks import HookBus, HookManager, HookRegistration, LegacyHookAdapter, HookConfigError
 from .dsml_fallback import DsmlToolCallRecoveryHook
 from .kernel.loop import AgentLoopKernel
-from .kernel.ports import KernelServices, ResponseTextFilter
+from .kernel.ports import KernelServices
 from .plugins.defaults import (
     compose_default_services,
     create_default_plugin_host,
@@ -50,9 +50,7 @@ _SERVICE_OWNED_RUN_ARGUMENTS = frozenset(
     }
 )
 
-_AGENT_RUN_BINDINGS: ContextVar[tuple[
-    Callable[[ToolRunContext], None], UserBrowserTarget | None, ResponseTextFilter | None,
-] | None] = ContextVar(
+_AGENT_RUN_BINDINGS: ContextVar[tuple[Callable[[ToolRunContext], None], UserBrowserTarget | None] | None] = ContextVar(
     "agent_run_bindings", default=None,
 )
 
@@ -60,11 +58,10 @@ _AGENT_RUN_BINDINGS: ContextVar[tuple[
 async def with_tool_run_context_sink(
     events: AsyncGenerator[AgentEvent, None], sink: Callable[[ToolRunContext], None],
     memory_browser_target: UserBrowserTarget | None = None,
-    response_text_filter: ResponseTextFilter | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Pass the owning Agent's private state through the stable loop entry point."""
     async with aclosing(events):
-        token = _AGENT_RUN_BINDINGS.set((sink, memory_browser_target, response_text_filter))
+        token = _AGENT_RUN_BINDINGS.set((sink, memory_browser_target))
         try:
             first = await anext(events)
         except StopAsyncIteration:
@@ -432,7 +429,7 @@ async def run_agent_loop_with_default_services(
     runtime_defaults: Any,
 ) -> AsyncIterator[AgentEvent]:
     """Bind run hooks to default or borrowed managed capabilities, then run the kernel."""
-    tool_run_context_sink, memory_browser_target, response_text_filter = _AGENT_RUN_BINDINGS.get() or (None, None, None)
+    tool_run_context_sink, memory_browser_target = _AGENT_RUN_BINDINGS.get() or (None, None)
     if tool_run_context_sink is not None:
         # A plugin may start a nested run during activation.
         _AGENT_RUN_BINDINGS.set(None)
@@ -517,8 +514,6 @@ async def run_agent_loop_with_default_services(
         kernel_arguments = _kernel_run_arguments(run_arguments)
         if tool_run_context_sink is not None:
             kernel_arguments["tool_run_context_sink"] = tool_run_context_sink
-        if response_text_filter is not None:
-            kernel_arguments["response_text_filter"] = response_text_filter
         kernel = AgentLoopKernel(
             _services=services,
             _runtime_defaults=runtime_defaults,

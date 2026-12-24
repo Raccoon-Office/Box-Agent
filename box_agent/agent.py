@@ -45,7 +45,7 @@ from .logger import AgentLogger
 from .project_context import WORKSPACE_STATEMENT_PREFIX
 from .kernel.context_engine import ContextTokenCalibration
 from .kernel.context_types import ContextCompactionState, InitialContextTransition
-from .kernel.ports import KernelServices, ResponseTextFilter
+from .kernel.ports import KernelServices
 from .injections import InjectionManager
 from .runtime import run_agent_loop
 from .schema import Message
@@ -127,7 +127,6 @@ class AgentRunOptions:
     # Non-task turns leave capability gates and pending checkpoints untouched.
     completion_checks_enabled: bool = True
     user_stop_requested: Callable[[], bool] | None = None
-    response_text_filter: ResponseTextFilter | None = None
 
     def pending_plan_approval(self, event: DoneEvent) -> dict[str, Any] | None:
         """A completed written proposal needs consent before execution."""
@@ -1603,8 +1602,6 @@ class Agent:
             _tool_run_context_sink=bind_tool_run_context,
             _memory_browser_target=self._memory_browser_target,
         )
-        if effective_options.response_text_filter is not None:
-            run_arguments["_response_text_filter"] = effective_options.response_text_filter
         if effective_options.kernel_services is not None:
             run_arguments["kernel_services"] = effective_options.kernel_services
         own_injections = (

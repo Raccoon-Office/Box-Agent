@@ -1,12 +1,9 @@
 """Instructions and result validation for a local conversation handoff."""
 
 import json
-import logging
-import re
 from pathlib import Path
 
 from box_agent.config import Config
-from box_agent.kernel.ports import FilteredResponse, NORMAL_FINISH_REASONS
 
 MAX_HANDOFF_FILES = 20
 
@@ -24,49 +21,6 @@ def cloud_handoff_template(ui_language: str) -> str:
 
 def cloud_handoff_instruction(template: str, workspace: Path) -> str:
     return template.replace("{{workspace}}", repr(str(workspace)))
-
-
-class CloudHandoffStreamNormalizer:
-    """Keep only the tail of one model output that may contain a misplaced empty dependency list."""
-
-    _TAIL_LIMIT = 64
-
-    def __init__(self) -> None:
-        self._tail = ""
-
-    def begin(self) -> None:
-        self._tail = ""
-
-    def release(self) -> str:
-        pending, self._tail = self._tail, ""
-        return pending
-
-    def push(self, chunk: str) -> str:
-        text = self._tail + chunk
-        self._tail = text[-self._TAIL_LIMIT:]
-        return text[:-self._TAIL_LIMIT]
-
-    def finish(self, text: str, *, allow_repair: bool) -> FilteredResponse:
-        """Flush the buffered tail, repairing only on a confirmed single-stream completion."""
-        tail = self.release()
-        if not allow_repair:
-            return FilteredResponse(tail, text)
-        ready = self._correct(tail)
-        history_text = text[:len(text) - len(tail)] + ready if tail else text
-        return FilteredResponse(ready, history_text)
-
-    @staticmethod
-    def _correct(tail: str) -> str:
-        # A model can continue a long instruction with two escaped newlines
-        # instead of closing it and opening the next key. Never infer files,
-        # complete a truncated array, or relax the final object validator.
-        corrected, count = re.subn(
-            r'\\n\\ndependency_paths"\s*:\s*\[\s*\]\s*\}\s*\Z',
-            '","dependency_paths":[]}', tail,
-        )
-        if count:
-            logging.getLogger(__name__).info("Cloud handoff normalized empty dependency list separator")
-        return corrected
 
 
 def validate_cloud_handoff(content: str) -> None:
