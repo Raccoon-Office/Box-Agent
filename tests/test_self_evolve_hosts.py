@@ -15,6 +15,7 @@ from box_agent.plugins.self_evolve import run_qa
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.plugins.self_evolve.skill_documents import BEGIN
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
+from tests.self_evolve_test_support import PROGRESS_TIMEOUT
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from box_agent.sdk import AgentClient
@@ -95,20 +96,20 @@ async def test_acp_can_prompt_and_close_during_extraction_then_publish(tmp_path,
         runtime = state.plugin_session.activation.registry.require(ExperienceRuntime)
         path = seed_experience(runtime, loader.get_skill("demo"))
         await adapter.prompt(session.session_id, [{"type": "text", "text": "Try the method."}])
-        await asyncio.wait_for(started.wait(), 3)
+        await asyncio.wait_for(started.wait(), PROGRESS_TIMEOUT)
         result = await asyncio.wait_for(adapter.prompt(
             session.session_id, [{"type": "text", "text": "Show me the available advice."}],
             selectedSkillNames=["demo"], selfEvolve={"learn": keep_learning, "useExperience": True},
-        ), 2)
+        ), PROGRESS_TIMEOUT)
         assert result.stop_reason == "end_turn"
         assert any("PENDING" in str(m.content) for m in llm.requests[-1] if m.source == "runtime")
         assert len(list(state.agent.session_log.events_of_type("experience/subjects"))) == 1 + keep_learning
         assert config.plugins["self_evolve"]["learn"] is True
-        await asyncio.wait_for(adapter.close_session(session.session_id), 2)
+        await asyncio.wait_for(adapter.close_session(session.session_id), PROGRESS_TIMEOUT)
         assert session.session_id not in adapter._sessions
         assert not llm.learning
         release.set()
-        await asyncio.wait_for(runtime.drain(), 3)
+        await asyncio.wait_for(runtime.drain(), PROGRESS_TIMEOUT)
         assert llm.learning == ["experience_extract", "experience_consolidate"]
         assert [job["state"] for job in runtime.store.jobs()] == ["completed"] * (1 + keep_learning)
         assert "先核对已安装的名称。" in path.read_text()
