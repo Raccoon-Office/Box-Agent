@@ -369,6 +369,8 @@ def test_missing_revision_uses_latest_valid_same_profile(tmp_path, monkeypatch, 
     fallback = _fallback_client()
     binding = {"profileId": "hosted", "profileRevision": "missing", "model": "chosen-model"}
 
+    with pytest.raises(ModelProfileUnavailable, match="revision is unavailable"):
+        client_for_model_profile(binding, fallback_client=fallback, allow_revision_recovery=False)
     client = client_for_model_profile(binding, fallback_client=fallback)
 
     assert (client.provider, client.api_base, client.model) == (
@@ -381,7 +383,7 @@ def test_missing_revision_uses_latest_valid_same_profile(tmp_path, monkeypatch, 
     assert "resolved_revision=rev-new" in caplog.text
     assert "new-key" not in caplog.text
     exact = client_for_model_profile(
-        {**binding, "profileRevision": "rev-hosted"}, fallback_client=fallback
+        {**binding, "profileRevision": "rev-hosted"}, fallback_client=fallback, allow_revision_recovery=False
     )
     assert exact.api_key == "hosted-key"
 
