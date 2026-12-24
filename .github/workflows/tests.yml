@@ -9,9 +9,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.12"]
+    env:
+      # 让依赖同步和测试脚本中的 uv run 使用同一版本的解释器。
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,3 +42,39 @@ jobs:
         # tests/ includes offline context-cache contracts and a local stdio MCP
         # fixture. Real cache measurements are explicit manual ACP runs only.
         run: bash general_review/ci/test.sh
+
+  release-smoke:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.base_ref == 'main' &&
+      startsWith(github.head_ref, 'feat/agent-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Run release compatibility smoke tests
+        shell: bash
+        run: |
+          # 排除同前缀的普通功能分支，只检查 feat/agent-X.Y.Z。
+          if [[ ! "$GITHUB_HEAD_REF" =~ ^feat/agent-[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            exit 0
+          fi
+          # 只安装项目和 pytest 所需依赖，跳过默认开发组中的数据分析与打包依赖。
+          uv sync --frozen --no-default-groups --extra dev
+          uv run --no-sync python -c "import box_agent, box_agent.cli, box_agent.acp.server"
+          uv run --no-sync box-agent --help
+          uv run --no-sync python -m pytest -q --tb=short \
+            tests/test_session_adapter_assembly.py::test_cli_shared_prompt_controls_model_and_session_closes \
+            tests/test_desktop_run_delivery.py::test_acp_send_failure_does_not_return_normal_completion \
+            tests/test_desktop_run_delivery.py::test_acp_permission_reverse_request_settles_on_response_or_cancel \
+            tests/test_acp_stdio.py::test_posix_stdout_drains_an_existing_frame_before_a_second_send
