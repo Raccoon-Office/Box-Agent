@@ -238,12 +238,15 @@ the new runtime has no recovered conversation history. Missing logs can be creat
 in leftover directories, while existing logs and active writer locks are protected.
 Failed construction or resume preparation releases the session writer immediately.
 
-When a model profile revision is missing, session binding resolves the newest
-valid local revision of the same profile ID, provided its provider/endpoint is
-unambiguous. Existing revisions remain pinned; the selected model is preserved.
-Resolution logs only profile/revision identifiers and does not rewrite the
-registry or persisted binding. Profiles with no valid revision or conflicting
-provider routes still require a model configuration update.
+On initial binding, including reopening a log after restart without a snapshot,
+a missing profile revision may fall back to the newest valid local revision of
+the same profile ID if its provider and endpoint are unambiguous. With a live
+session or idle snapshot, reopening a current or pending profile requires a
+match on the previously accepted provider and normalized endpoint. A newly
+selected profile must match the requested ID and revision exactly.
+Existing revisions stay pinned and the selected model is preserved. Resolution
+logs only profile and revision IDs and leaves the registry and persisted binding
+unchanged. See [model routing on wake](reasoning-configuration.md#switching-and-recovery).
 
 A Session owns one normalized cwd for its entire lifetime. Opening the same
 Session with another workspace fails before the log is repaired or mutated.
