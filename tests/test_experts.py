@@ -261,7 +261,7 @@ async def test_acp_expert_context_is_session_scoped(tmp_path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("globally_disabled", [True, False])
-async def test_expert_profile_conflict_is_rejected_without_changing_ordinary_explicit_selection(
+async def test_fast_expert_can_read_required_research_unless_globally_disabled(
     tmp_path, globally_disabled,
 ) -> None:
     from box_agent.tools.skill_catalog_tool import ListSkillsTool
@@ -303,23 +303,29 @@ async def test_expert_profile_conflict_is_rejected_without_changing_ordinary_exp
             "expert": {
                 "id": "research-expert",
                 "name": "研究专家",
-                "defaultSkills": [skill_name],
+                "requiredSkills": [skill_name],
             },
         },
     ))
-    with pytest.raises(RequestError) as error:
-        await agent.new_session(**params)
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert not agent._sessions
-    # Ordinary Fast sessions retain the existing per-turn explicit override.
+    if globally_disabled:
+        with pytest.raises(RequestError) as error:
+            await agent.new_session(**params)
+        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
+        assert not agent._sessions
+    else:
+        expert_session = await agent.new_session(**params)
+        expert_state = agent._sessions[expert_session.sessionId]
+        assert expert_state.execution_profile == "fast"
+        assert (await expert_state.agent.tools["get_skill"].execute(skill_name)).success
+
     params.pop("expert")
     session = await agent.new_session(**params)
 
     state = agent._sessions[session.sessionId]
     get_skill = state.agent.tools["get_skill"]
     catalog = state.agent.tools["list_skills"]
-    assert not (await get_skill.execute(skill_name)).success
-    assert not (await catalog.execute(query=skill_name)).raw_output["skills"][0]["available"]
+    assert (await get_skill.execute(skill_name)).success is not globally_disabled
+    assert (await catalog.execute(query=skill_name)).raw_output["skills"][0]["available"] is not globally_disabled
     if globally_disabled:
         assert skill_name not in state.skill_selector.matched_skill_names
 
@@ -547,7 +553,8 @@ def test_expert_package_ignores_global_disable_but_preserves_builtin_protection(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("package_kind", ["expert", "expert_team"])
 @pytest.mark.parametrize("disabled", [False, True])
-async def test_expert_source_keeps_local_bindings_but_rejects_fast_profile_conflict(tmp_path, package_kind, disabled):
+@pytest.mark.parametrize("execution_profile", ["fast", "standard"])
+async def test_expert_source_keeps_local_bindings_across_profiles(tmp_path, package_kind, disabled, execution_profile):
     user, package = tmp_path / "user", tmp_path / "package"
     user.mkdir()
     package.mkdir()
@@ -584,14 +591,8 @@ async def test_expert_source_keeps_local_bindings_but_rejects_fast_profile_confl
         DummyConn(), config, DoneLLM(), [GetSkillTool(loader), ListSkillsTool(loader)],
         f"base system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader,
     )
-    with pytest.raises(RequestError) as error:
-        await agent.new_session(**acp_params(SimpleNamespace(
-            cwd=str(tmp_path), field_meta={**meta, "execution_profile": "fast"},
-        )))
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert not agent._sessions
     session = await agent.new_session(**acp_params(SimpleNamespace(
-        cwd=str(tmp_path), field_meta={**meta, "execution_profile": "standard"},
+        cwd=str(tmp_path), field_meta={**meta, "execution_profile": execution_profile},
     )))
     state = agent._sessions[session.sessionId]
     for _ in range(2):
