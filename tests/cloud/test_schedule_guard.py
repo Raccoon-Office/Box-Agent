@@ -8,10 +8,10 @@ from box_agent.cloud.application import AssistantApplication
 from box_agent.cloud.context import AssistantContextBuilder
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.profile import assistant_tools
-from box_agent.cloud.worker import Worker
+from cloud_db import LocalWorker as Worker
 from box_agent.schema import FunctionCall, ToolCall
 from box_agent.tools.schedule_tool import create_schedule_tools
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_runtime import Model, host
 from tests.cloud.fake_backend import FakeBackend
 

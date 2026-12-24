@@ -64,7 +64,7 @@
     "method": {
       "enum": [
         "context.get", "model.authorize", "operation.get", "artifact.get",
-        "memory.snapshot", "memory.initialize", "memory.extract", "memory.read",
+        "memory.snapshot", "memory.read",
         "memory.search", "memory.write",
         "schedule.list", "schedule.draft"
       ]

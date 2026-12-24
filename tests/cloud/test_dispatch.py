@@ -1,5 +1,6 @@
 """Cloud dispatch hints are advisory, bounded, and separate from control delivery."""
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -15,11 +16,18 @@ async def test_full_instance_routes_control_without_an_extra_execution_slot(db, 
     try:
         worker.concurrency = 1
         assert worker.offer(scope.key) and worker.offer(scope.key)
-        assert not worker.offer("a" * 64)
-        assert worker.free == 0 and len(worker._hints) == 1
+        assert not worker.offer("")
+        assert worker.offer("a" * 64)
+        assert worker.free == 0 and len(worker._hints) == 2
+        for i in range(1022):
+            assert worker.offer(str(i))
+        assert not worker.offer("overflow")
         with wakeup.listen(scope.key) as event:
             assert worker.offer(scope.key, True)
             assert event.is_set() and worker.free == 0
+        worker._hints.popitem()
+        worker._deferred["blocked"] = (None, ("tenant",))
+        assert worker.offer("other") and not worker._deferred
     finally:
         await worker.application.api.close()
 
@@ -36,30 +44,30 @@ def test_parent_uses_live_capacity_and_addresses_controls_to_the_current_owner()
         pool._reports[i] = time.monotonic(), {}
         pool._free[i] = 1
         pool._names[i] = name
-    assert pool.offer("a" * 64) and pool.offer("b" * 64)
-    assert not pool.offer("c" * 64)
-    assert pool.offer("d" * 64, "second") and not pool.offer("d" * 64, "former")
-    assert sent == [[b"T" + b"a" * 64], [b"T" + b"b" * 64, b"C" + b"d" * 64]]
+    assert pool.offer("a", binding="one") and pool.offer("b", binding="two")
+    assert pool.offer("c", binding="three")
+    assert pool.offer("d", "second", binding="four") and not pool.offer("d", "former", binding="four")
+    assert [list(map(json.loads, pipe)) for pipe in sent] == [
+        [["run", "a", "one"], ["backlog", True]],
+        [["run", "b", "two"], ["backlog", True], ["control", "d"]]]
+    pool._free[0] = 1
+    pool._dispatch()
+    assert json.loads(sent[0][-2]) == ["run", "c", "three"]
+    assert all(json.loads(pipe[-1]) == ["backlog", False] for pipe in sent)
     pool._reports[0] = time.monotonic() - 6, {}
-    assert not pool.offer("e" * 64, "first")
+    assert not pool.offer("e", "first", binding="five")
 
 
 @pytest.mark.asyncio
-async def test_direct_wakeup_and_lost_hint_recover_with_the_same_scheduler(db, scope, enqueue, monkeypatch):
+async def test_only_local_notifications_trigger_a_targeted_reservation(db, scope, enqueue, monkeypatch):
     worker = setup(db, Gate())
-    worker.concurrency = 1
     calls = []
-    idle = asyncio.Event()
     completed = asyncio.Event()
     original = db.reserve
-    loop = asyncio.get_running_loop()
 
     def reserve(*args, **kwargs):
-        lease = original(*args, **kwargs)
-        calls.append(kwargs.get("sid"))
-        if not lease:
-            loop.call_soon_threadsafe(idle.set)
-        return lease
+        calls.append(kwargs["sid"])
+        return original(*args, **kwargs)
 
     async def process(lease, **kwargs):
         batch = db.start(lease, 1)
@@ -71,19 +79,19 @@ async def test_direct_wakeup_and_lost_hint_recover_with_the_same_scheduler(db, s
     monkeypatch.setattr(worker, "_owned", process)
     task = asyncio.create_task(worker._schedule())
     try:
-        await asyncio.wait_for(idle.wait(), 2)
-        await asyncio.sleep(.17)
-        assert calls == [None]
-        idle.clear()
         enqueue()
+        await asyncio.sleep(.17)
+        assert not calls
         assert worker.offer(scope.key)
         await asyncio.wait_for(completed.wait(), 2)
-        assert calls[1] == scope.key
-        await asyncio.wait_for(idle.wait(), 2)
+        assert calls == [scope.key]
         completed.clear()
-        enqueue()  # No IPC notification. Recover from the durable queue.
-        await asyncio.wait_for(completed.wait(), 3)
-        assert calls[-1] is None and worker.stats["claims"] == 2
+        enqueue()
+        await asyncio.sleep(.05)
+        assert not completed.is_set() and calls == [scope.key]
+        worker.offer(scope.key)
+        await asyncio.wait_for(completed.wait(), 2)
+        assert calls == [scope.key, scope.key] and worker.stats["claims"] == 2
     finally:
         worker.stopping.set()
         worker._capacity.set()
@@ -107,10 +115,10 @@ async def test_oldest_work_gets_a_turn_during_continuous_local_traffic(db, monke
     task = asyncio.create_task(worker._schedule())
     try:
         for _ in range(200):
-            if len(calls) >= 13:
+            if len(calls) >= 12:
                 break
             await asyncio.sleep(.01)
-        assert calls[8] is None and sum(s is not None for s in calls) == 12
+        assert calls == [f"{i:064x}" for i in range(12)]
     finally:
         worker.stopping.set()
         worker._capacity.set()
@@ -125,7 +133,7 @@ async def test_simultaneous_permission_answers_resume_one_at_a_time(
     from dataclasses import replace
 
     from box_agent.acp_content import ask_device_grant
-    from box_agent.cloud.rpc import RedisACPConnection
+    from box_agent.cloud.rpc import CloudACPConnection
 
     worker = setup(db, Gate())
     worker.concurrency, worker.tenant_concurrency, worker.grant_slots = concurrency, tenant, extra
@@ -140,16 +148,18 @@ async def test_simultaneous_permission_answers_resume_one_at_a_time(
         return {"outcome": {"outcome": "selected", "optionId": "decline"}}
 
     async def process(batch):
-        await ask_device_grant(RedisACPConnection(db, batch), batch.lease.scope.session_id,
+        await ask_device_grant(CloudACPConnection(db, batch), batch.lease.scope.session_id,
                                "en", "d1", "desktop", "execute")
         resumed.put_nowait(batch.lease.key)
         await release.get()
         db.finish(batch, "completed", {})
 
-    monkeypatch.setattr(RedisACPConnection, "_wait", answer)
+    monkeypatch.setattr(CloudACPConnection, "_wait", answer)
     monkeypatch.setattr(worker.application, "process", process)
     for i in range(3):
-        enqueue(target=replace(scope, session_id=f"session-{i}"))
+        target = replace(scope, session_id=f"session-{i}")
+        enqueue(target=target)
+        worker.offer(target.key)
     task = asyncio.create_task(worker._schedule())
     try:
         expected = {await asyncio.wait_for(waiting.get(), 3) for _ in range(3)}
@@ -188,8 +198,9 @@ async def test_worker_heartbeat_does_not_queue_behind_the_database_pool(monkeypa
     def report(*args, **kwargs):
         loop.call_soon_threadsafe(received.set)
 
-    monkeypatch.setattr(supervisor, "print", report, raising=False)
-    task = asyncio.create_task(supervisor.report(worker))
+    channel = supervisor.RunnerChannel(worker)
+    monkeypatch.setattr(channel, "_write", report)
+    task = asyncio.create_task(channel.report())
     try:
         await asyncio.wait_for(received.wait(), 2)
         assert not slow_call.done()
@@ -198,11 +209,12 @@ async def test_worker_heartbeat_does_not_queue_behind_the_database_pool(monkeypa
         await slow_call
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        channel.close()
 
 
 @pytest.mark.asyncio
 async def test_postgres_saturated_tenant_reconciles_a_stop_without_starting_queued_chat(tmp_path, scope):
-    from box_agent.cloud.database import Database
+    from cloud_db import LocalDatabase as Database
     from test_lease_reuse import pending_stop
 
     pg = pytest.importorskip("pgserver").get_server(tmp_path / "dispatch")
@@ -224,12 +236,12 @@ async def test_postgres_saturated_tenant_reconciles_a_stop_without_starting_queu
         api.receipts[scope.key, "stop"] = {"accepted": True}
         full = (scope.tenant_id,)
         lease = db.reserve("control", 30, saturated=full, sid=scope.key)
-        assert lease and db.reserve("racing", 30) is None
+        assert lease and db.reserve("racing", 30, sid=scope.key) is None
         await worker.coordinator.run(lease, max_batches=4)
         assert api.recoveries == ["stop"]
         assert store.child(lease, "op")["status"] == "cancellation_pending"
         db.release(lease)
-        assert db.reserve("full", 30, saturated=full) is None
+        assert db.reserve("full", 30, sid=scope.key, saturated=full) is None
         lease = db.reserve("free", 30, sid=scope.key)
         assert db.start(lease, 1).events == [second]
         db.release(lease)
@@ -237,3 +249,63 @@ async def test_postgres_saturated_tenant_reconciles_a_stop_without_starting_queu
         await api.close()
         db.close()
         pg.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["reserving", "binding", "running"])
+async def test_detaching_a_connection_revokes_only_the_matching_lease(
+        db, scope, enqueue, monkeypatch, phase):
+    import threading
+
+    worker = setup(db, Gate())
+    binding = "current"
+    assert db.bind(scope.user_id, binding)
+    entered, released = asyncio.Event(), asyncio.Event()
+    resume = threading.Event()
+    loop = asyncio.get_running_loop()
+    action_release = "abandon_reservation" if phase == "reserving" else "release"
+    original_release = getattr(db, action_release)
+    processed = []
+
+    def release(*args, **kwargs):
+        ready = original_release(*args, **kwargs)
+        loop.call_soon_threadsafe(released.set)
+        return ready
+
+    async def process(batch):
+        processed.append(batch.lease.binding)
+        entered.set()
+        await asyncio.Event().wait()
+
+    if phase != "running":
+        action = "reserve" if phase == "reserving" else "bind_log"
+        original = getattr(db, action)
+
+        def hold(*args, **kwargs):
+            result = original(*args, **kwargs)
+            loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(5)
+            return result
+
+        monkeypatch.setattr(db, action, hold)
+    monkeypatch.setattr(db, action_release, release)
+    monkeypatch.setattr(worker.application, "process", process)
+    transport = SimpleNamespace(binding=lambda sid: binding, notify_output=lambda sid: None)
+    serving = asyncio.create_task(worker.serve(transport))
+    try:
+        await asyncio.sleep(0)
+        enqueue()
+        transport.on_admit(scope.key, "", True, False)
+        transport.on_detach(scope.key, "old")
+        await asyncio.wait_for(entered.wait(), 3)
+        assert not released.is_set()
+        transport.on_detach(scope.key, binding)
+        resume.set()
+        await asyncio.wait_for(released.wait(), 3)
+        assert processed == ([binding] if phase == "running" else [])
+        assert not worker._hints and not worker.stats["run_failures"]
+    finally:
+        resume.set()
+        worker.stopping.set()
+        await asyncio.wait_for(serving, 5)
+        await worker.application.api.close()

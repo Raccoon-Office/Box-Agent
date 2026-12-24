@@ -1006,8 +1006,8 @@ async def test_device_history_discovery_preserves_execution_grants(tmp_path, ver
         async def ext_method(self, method, params):
             calls.append(params)
             if params["operation"] == "list":
-                return {"devices": [{"deviceId": "d", "online": True, "capabilities": ["session.history"],
-                                     "authorization": {"execute": granted}}]}
+                return {"devices": [{"deviceId": "d", "deviceName": "Work PC", "online": True,
+                                     "capabilities": ["session.history"], "authorization": {"execute": granted}}]}
             return {"sessionId": "child", "messages": [{"text": "history result"}]}
 
         async def request_permission(self, **kwargs):
@@ -1022,12 +1022,16 @@ async def test_device_history_discovery_preserves_execution_grants(tmp_path, ver
     adapter = BoxACPAgent(Conn(), config, Model(), [], "test")
     try:
         sid = (await adapter.new_session(str(tmp_path), [], device={"version": 1})).session_id
-        prompt = {"operation": "session.read", "deviceId": "d", "args": {"sessionId": "child"}}
+        prompt = {"operation": "session.read", "deviceName": "Work PC", "args": {"sessionId": "child"}}
         await adapter.prompt(sid, [text_block(json.dumps(prompt))], sourceDeviceId="d")
         first_messages, first_tools = requests[0]
         device_names = set(TOOL_NAMES.values())
         history = requests[-1][0]
         results = [m for m in history if m.role == "tool"]
+        assert results[0].name == "device_list"
+        device, = json.loads(results[0].content)["devices"]
+        assert device["deviceName"] == prompt["deviceName"] and "deviceId" not in device
+        assert device["authorization"]["execute"] is granted
         if granted:
             assert not cards
             assert [call["operation"] for call in calls] == ["list", "session.read"]
@@ -1035,21 +1039,22 @@ async def test_device_history_discovery_preserves_execution_grants(tmp_path, ver
             assert "history result" in results[-1].content
         else:
             assert cards == [{"action": "grant_device_permission", "deviceId": "d", "permission": "execute"}]
-            assert [call["operation"] for call in calls] == ["list"]
+            # A negative discovery result is rechecked before requesting a grant.
+            assert [call["operation"] for call in calls] == ["list", "list"]
             assert "DEVICE_PERMISSION_DENIED" in results[-1].content
 
         if not on_demand:
             assert device_names <= first_tools.keys()
             assert "tool_search" not in first_tools["device_list"].description
-            assert [m.name for m in results] == ["session_read"]
+            assert [m.name for m in results] == ["device_list", "session_read"]
             return
         assert device_names.intersection(first_tools) == {"device_list"}
         assert "tool_search" in first_tools
         for name in device_names - {"device_list"}:
             assert name in first_tools["device_list"].description
             assert not any(name in str(m.content) for m in first_messages if m.name == "tool_descriptions")
-        assert [m.name for m in results] == ["tool_search", "session_read"]
-        found = json.loads(results[0].content)["activated"]
+        assert [m.name for m in results] == ["device_list", "tool_search", "session_read"]
+        found = json.loads(results[1].content)["activated"]
         assert [row["name"] for row in found] == ["session_read"]
         if version == 2:
             assert all(tools.keys() == first_tools.keys() for _, tools in requests)

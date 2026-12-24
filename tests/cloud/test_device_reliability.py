@@ -9,13 +9,13 @@ from box_agent.cloud.application import AssistantApplication
 from box_agent.cloud.backend import BackendError
 from box_agent.cloud.database import LostLease, SessionStore
 from box_agent.cloud.delegation import DelegationStore
-from box_agent.cloud.rpc import RedisACPConnection
-from box_agent.cloud.worker import Worker
+from box_agent.cloud.rpc import CloudACPConnection
+from cloud_db import LocalWorker as Worker
 from box_agent.device_delegation import DeviceDelegations
 from box_agent.schema import FunctionCall, ToolCall
 from tests.cloud.conftest import directory
 from tests.cloud.fake_backend import FakeBackend
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_reverse_acp import SupportingServices, accepted, answer, callback, delegate, outbound
 from test_runtime import Model, discover, host
 
@@ -30,14 +30,14 @@ async def test_original_receipt_arriving_after_reconciliation_cannot_drop_a_devi
 ):
     api, model = SupportingServices(db), Model()
     worker = Worker(AssistantApplication(api, host(db, model)))
-    wait = RedisACPConnection._wait
+    wait = CloudACPConnection._wait
 
     async def delay_start(self, operation, deadline):
         if len([p for p in packets(db) if p.get("method") == "_device/request"]) > 1:
             raise BackendError("outcome_unknown", uncertain=True)
         return await wait(self, operation, deadline)
 
-    monkeypatch.setattr(RedisACPConnection, "_wait", delay_start)
+    monkeypatch.setattr(CloudACPConnection, "_wait", delay_start)
     send(db, scope, 1)
     model.responses = [discover(), tool("session_start", deviceName="办公电脑", title="Device task", instruction="report"), "uncertain"]
     try:

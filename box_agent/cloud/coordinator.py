@@ -7,7 +7,6 @@ from typing import Callable, Protocol
 
 from .contracts import Batch, Json, Lease
 from .database import ControlLease, Database, LostLease, watch_settlement
-from .delegation import extraction_window
 from .live import LiveSender, LiveTurn, current
 from .runtime import AgentRuntime
 
@@ -33,8 +32,7 @@ class RunCoordinator:
 
     async def run(self, lease: Lease, *, max_batches: int = 1,
                   can_continue: Callable[[], bool] | None = None,
-                  stopping: Callable[[], bool] | None = None,
-                  saturated_after_release: Callable[[], tuple[str, ...]] | None = None) -> None:
+                  stopping: Callable[[], bool] | None = None) -> None:
         """Admit another batch only at a clean boundary. Never preempt a running turn."""
         if max_batches < 1:
             raise ValueError("max_batches must be positive")
@@ -45,37 +43,30 @@ class RunCoordinator:
             # This predicate also runs under the session lock on the SQL thread.
             return time.monotonic() < deadline and not (stopping and stopping())
 
-        async with extraction_window(lease, enabled=limit > 1) as window:
-            for index in range(limit):
-                # Read mutable worker capacity on the event loop, never on the DB thread.
-                saturated = saturated_after_release() if index and saturated_after_release else ()
-                batch = await asyncio.to_thread(self.db.start, lease, self.batch_size, self.application.select,
-                                                continuing=bool(index), admit=admit, saturated=saturated)
-                if not batch:
-                    if index == 0:
-                        if isinstance(lease, ControlLease):
-                            await self.application.reconcile(lease, due_only=True, single=True)
-                        else:
-                            await self.application.reconcile(lease, due_only=True)
-                            if (window and window.resume_idle and admit()
-                                    and (can_continue is None or can_continue())):
-                                continue
-                    return
-                if index:
-                    self.stats["reused_batches"] += 1
-                with watch_settlement(batch) as outcome:
-                    await self._process(batch)
-                if outcome.due and not (stopping and stopping()):
-                    # Give each settled turn one check, then yield even if more are due.
-                    await self.application.reconcile(lease, due_only=True, single=True)
-                    return
-                # Give a long first turn one handoff opportunity. Count extraction
-                # and lock waits against it and never extend it on later turns.
-                if index == 0 and outcome.completed_at is not None:
-                    deadline = outcome.completed_at + _REUSE_SECONDS
-                if (index + 1 == limit or batch.attempt > 1 or not outcome.pending or not admit()
-                        or can_continue is not None and not can_continue()):
-                    return
+        for index in range(limit):
+            batch = await asyncio.to_thread(self.db.start, lease, self.batch_size, self.application.select,
+                                            continuing=bool(index), admit=admit)
+            if not batch:
+                if index == 0:
+                    if isinstance(lease, ControlLease):
+                        await self.application.reconcile(lease, due_only=True, single=True)
+                    else:
+                        await self.application.reconcile(lease, due_only=True)
+                return
+            if index:
+                self.stats["reused_batches"] += 1
+            with watch_settlement(batch) as outcome:
+                await self._process(batch)
+            if outcome.due and not (stopping and stopping()):
+                # Give each settled turn one check, then yield even if more are due.
+                await self.application.reconcile(lease, due_only=True, single=True)
+                return
+            # The first settlement opens one bounded handoff window.
+            if index == 0 and outcome.completed_at is not None:
+                deadline = outcome.completed_at + _REUSE_SECONDS
+            if (index + 1 == limit or batch.attempt > 1 or not outcome.pending or not admit()
+                    or can_continue is not None and not can_continue()):
+                return
 
     async def _process(self, batch: Batch) -> None:
         self.stats["queue_ms"] += batch.queue_ms

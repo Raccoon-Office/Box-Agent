@@ -1,6 +1,4 @@
-"""Linux opt-in integration tests with independent temporary database and Redis."""
-import asyncio
-import json
+"""Linux opt-in integration tests with independent temporary database."""
 import os
 import statistics
 import threading
@@ -11,271 +9,27 @@ from dataclasses import replace
 
 import pytest
 
-from box_agent.cloud.database import Database, LostLease, SessionStore
+from box_agent.cloud.database import SessionStore
+from cloud_db import LocalDatabase as Database
 from box_agent.cloud.delegation import DelegationStore
-from box_agent.cloud.transport import EventSource
 
 pgserver = pytest.importorskip("pgserver")
-redislite = pytest.importorskip("redislite")
-redis = pytest.importorskip("redis.asyncio")
 
 
 @pytest.fixture
 def infrastructure(tmp_path):
     pg = pgserver.get_server(tmp_path / "pgdata")
-    server = redislite.Redis()
     db = Database(pg.get_uri(), pool_size=int(os.getenv("BOX_CLOUD_BENCH_POOL", "3")))
     try:
-        yield db, server
+        yield db, pg
     finally:
         db.close()
-        server.shutdown()
         pg.cleanup()
 
 
 def message(scope, number):
     return dict(schemaVersion=1, eventId=str(number), type="user.message", scope=scope.wire(),
                 payload={"text": str(number)})
-
-
-@pytest.mark.asyncio
-async def test_assistant_stream_is_ordered_per_session_and_independent_of_gateway(infrastructure, scope):
-    from test_acp_relay import prompt, route
-
-    db, server = infrastructure
-    other = replace(scope, session_id="sibling")
-    async with redis.Redis(unix_socket_path=server.socket_file, decode_responses=True) as client:
-        first, second = (EventSource(client, db, shards=1) for _ in range(2))
-        root = first.root(0)
-        gateway = "cloudagent:{users:user}:acp:stdin"
-        ordinary = await client.xadd(gateway, {"packet": "ordinary-session"})
-        for n in range(12):
-            await first.enqueue_packet(route(scope, n, payerKey="personal"), prompt(scope, n))
-        assert await first.receive(3) == 3
-        await first.enqueue_packet(route(other, 20, payerKey="personal"), prompt(other, 20, sessionId="wrong"))
-        stream = f"{root}:in:{scope.key}"
-        # A newly arriving peer cannot jump ahead of a session awaiting its next page.
-        assert await second.receive(3) == 3
-        assert await client.xlen(stream) == 6 and await client.xlen(f"{root}:in:{other.key}") == 1
-        assert await client.zcard(root + ":ready") == 2
-        for _ in range(3):
-            await asyncio.gather(first.receive(3), second.receive(3))
-        assert await client.zcard(root + ":ready") == 0
-        assert await client.xlen(stream) == 0
-        lease = db.claim("first", 15)
-        assert lease.scope == scope and db.claim("second", 15) is None
-        batch = db.start(lease, 16)
-        assert [e["acp"]["turnId"] for e in batch.events] == [f"T{n}" for n in range(12)]
-        db.emit(batch, "text", {"delta": "shared reply"})
-        db.finish(batch, "completed", {"text": "shared reply"})
-        db.release(lease)
-        await asyncio.gather(first.publish(), second.publish())
-        output = await client.xrange(root + ":out")
-        packets = [(json.loads(row["route"]), json.loads(row["packet"])) for _, row in output]
-        mine = [(r, p) for r, p in packets if r["scope"] == scope.wire()]
-        assert [r["sequence"] for r, _ in mine] == list(range(1, 14))
-        assert mine[0][1]["method"] == "session/update"
-        assert [p["id"] for _, p in mine[1:]] == [f"web/{n}" for n in range(12)]
-        assert any(p.get("error", {}).get("code") == -32602 for _, p in packets)
-        assert await client.xrange(gateway) == [(ordinary, {"packet": "ordinary-session"})]
-        assert not await client.exists(gateway.replace("stdin", "stdout"))
-
-
-@pytest.mark.asyncio
-async def test_reverse_response_received_by_a_different_process_owner(infrastructure, scope):
-    from box_agent.cloud.rpc import RedisACPConnection
-    from test_acp_relay import prompt, route
-
-    db, server = infrastructure
-    peer = Database(db.pool.conninfo)
-    try:
-        async with redis.Redis(unix_socket_path=server.socket_file, decode_responses=True) as client:
-            sender, receiver = (EventSource(client, store, shards=1) for store in (db, peer))
-            await sender.enqueue_packet(route(scope, 1, payerKey="personal"), prompt(scope, 1))
-            assert await receiver.receive() == 1
-            lease = db.claim("owner", 15)
-            batch = db.start(lease, 1)
-            connection = RedisACPConnection(db, batch)
-            call = asyncio.create_task(connection.ext_method("device/request", dict(
-                version=1, sessionId=scope.session_id, operation="list", operationId="discover", args={})))
-            async with asyncio.timeout(5):
-                while not await receiver.publish():
-                    await asyncio.sleep(.02)
-            (_, fields), = await client.xrange(sender.root(0) + ":out")
-            packet = json.loads(fields["packet"])
-            assert packet["method"] == "_device/request"
-            await sender.enqueue_packet(route(scope, 2, source="system"), dict(
-                jsonrpc="2.0", id=packet["id"], result={"devices": []}))
-            assert await receiver.receive() == 1
-            assert await asyncio.wait_for(call, 3) == {"devices": []}
-            db.finish(batch, "completed", {})
-            db.release(lease)
-            assert peer.claim("no-echo", 10) is None
-    finally:
-        peer.close()
-
-
-@pytest.mark.asyncio
-async def test_postgres_redis_replay_fencing_and_output_retries(infrastructure, scope):
-    from test_acp_relay import prompt, route
-
-    db, server = infrastructure
-    async with redis.Redis(unix_socket_path=server.socket_file, decode_responses=True) as client:
-        source = EventSource(client, db, shards=2)
-        root = source.root(source.shard(scope.key))
-        for n in [0, 1, 2, 3, 4, 0]:
-            if n == 2:
-                await client.xadd(f"{root}:in:{scope.key}", {"packet": b"\xff", "route": "{}"})
-            await source.enqueue_packet(dict(route(scope, n, payerKey="p"), eventId=str(n)), prompt(scope, n))
-        await client.xadd(f"{root}:in:{scope.key}", {"event": json.dumps(message(scope, 91))})
-        assert await source.receive() == 8
-        assert await client.xlen(root + ":rejected") == 2
-        assert await source.receive() == 0
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            leases = list(pool.map(lambda i: db.claim(str(i), 20), range(32)))
-        assert len([l for l in leases if l]) == 1
-        lease = next(l for l in leases if l)
-        batch = db.start(lease, 10)
-        assert batch.request()["inputIds"] == list("01234")
-        first = SessionStore(db, lease).open()
-        first.append("turn/start", {"turn": 1})
-        first.flush()
-        first.close()
-        db.renew(lease, -1)
-        new = db.claim("replacement", 20)
-        with pytest.raises(LostLease):
-            db.emit(batch, "text", {"delta": "stale"})
-        assert SessionStore(db, new).open().events[0]["type"] == "turn/start"
-        batch = db.start(new, 10)
-        with pytest.raises(KeyError):
-            db.emit_many(batch, [("text", {"delta": "draft"}), ("tool.start", {})])
-        db.emit(batch, "text", {"delta": "ok"})
-        db.finish(batch, "completed", {"text": "ok"})
-        db.release(new)
-        await asyncio.gather(source.publish(), source.publish())
-        stream = source.root(source.shard(scope.key)) + ":out"
-        output = [(json.loads(r["route"]), json.loads(r["packet"])) for _, r in await client.xrange(stream)]
-        assert [r["sequence"] for r, _ in output] == list(range(1, 7))
-        assert [p["id"] for _, p in output[1:]] == [f"web/{n}" for n in range(5)]
-        assert not db.unsent(5)
-        db.accept(scope, [("9", message(scope, 0))])
-        assert db.claim("duplicate", 20) is None
-        db.accept(scope, [("10", message(scope, 10))])
-        later = db.start(db.claim("followup", 20), 5)
-        group = db.emit_many(later, [("text", {"delta": "next"}), ("usage", {"totalTokens": 2})])
-        assert [(e["sequence"], e["event"]["sequence"]) for e in group] == [(7, 1), (8, 2)]
-        assert db.controls(later) == []
-        for stale_read in (lambda: db.controls(batch), lambda: db.check(new), SessionStore(db, new).open):
-            with pytest.raises(LostLease):
-                stale_read()
-        db.finish(later, "completed", {})
-        db.release(later.lease)
-
-
-@pytest.mark.asyncio
-async def test_ask_user_redis_restart_and_two_clients_submit_the_same_card(infrastructure, scope):
-    from test_acp_relay import prompt, route
-    from test_ask_user import ask
-    from test_runtime import Model
-    from test_worker import setup
-
-    db, server = infrastructure
-    peer = Database(db.pool.conninfo)
-    model = Model()
-    model.responses = [ask(), "PDF selected"]
-    workers = [setup(store, model) for store in (db, peer)]
-    try:
-        async with redis.Redis(unix_socket_path=server.socket_file, decode_responses=True) as client:
-            sender, receiver = (EventSource(client, store, shards=1) for store in (db, peer))
-            await sender.enqueue_packet(route(scope, 1, payerKey="p"), prompt(scope, 1))
-            assert await sender.receive() == 1 and await workers[0].once()
-            workers[0].runtime.cache.evict(all_logs=True)
-            assert await receiver.publish() == 3
-            stream = sender.root(0) + ":out"
-            packets = [json.loads(row["packet"]) for _, row in await client.xrange(stream)]
-            raw = packets[1]["params"]["update"]["rawOutput"]
-            assert raw["status"] == "waiting"
-            for number, selected in ((2, "pdf"), (3, "doc")):
-                meta = {"turnId": f"T{number}", "userDecision": {
-                    "requestId": raw["requestId"], "decisionKind": raw["decisionKind"],
-                    "toolCallId": "choose", "selectedOptionId": selected, "trigger": "user"}}
-                await sender.enqueue_packet(route(scope, number, payerKey="p"), prompt(scope, number, _meta=meta))
-            assert await receiver.receive() == 2
-            assert await workers[1].once() and not await workers[0].once()
-            assert len(model.requests) == 2 and "PDF" in model.requests[-1][0][-1].content
-            await sender.publish()
-            packets = [json.loads(row["packet"]) for _, row in await client.xrange(stream)]
-            replies = {p["id"]: p for p in packets if "id" in p}
-            assert replies["web/2"]["result"]["stopReason"] == "end_turn"
-            assert replies["web/3"]["error"]["code"] == -32602
-            assert sum("PDF selected" in str(p) for p in packets) == 1
-    finally:
-        for worker in workers:
-            worker.runtime.cache.evict(all_logs=True)
-            await worker.application.api.close()
-        peer.close()
-
-
-@pytest.mark.asyncio
-async def test_delegated_card_and_reply_use_main_redis_stream_across_instances(infrastructure, scope):
-    from box_agent.cloud.application import AssistantApplication
-    from box_agent.cloud.worker import Worker
-    from test_acp_relay import prompt, route
-    from test_delegated_ask import choice
-    from test_reverse_acp import SupportingServices, accepted, delegate
-    from test_runtime import Model, host
-
-    db, server = infrastructure
-    peer, model = Database(db.pool.conninfo), Model()
-    workers = [Worker(AssistantApplication(SupportingServices(store), host(store, model))) for store in (db, peer)]
-    pending = None
-    try:
-        start = await delegate(db, scope, workers[0], model)
-        async with redis.Redis(unix_socket_path=server.socket_file, decode_responses=True) as client:
-            sender, receiver = (EventSource(client, store, shards=1) for store in (db, peer))
-            stream = sender.root(0) + ":out"
-
-            async def frames():
-                await sender.publish()
-                return [json.loads(fields["packet"]) for _, fields in await client.xrange(stream)]
-
-            event = dict(accepted(start), operationId=start["params"]["operationId"], seq=1,
-                         status="waiting_input", inputRequest=choice())
-            await sender.enqueue_packet(route(scope, 4, payerKey="p", source="system"), dict(
-                jsonrpc="2.0", id="device/4", method="_device/event",
-                params=dict(version=1, sessionId=scope.session_id, event=event)))
-            assert await receiver.receive() == 1 and await workers[1].once()
-            workers[1].runtime.cache.evict(all_logs=True)
-            [params] = [p["params"] for p in await frames() if p.get("params", {}).get("update", {})
-                        .get("rawOutput", {}).get("type") == "user_decision_request"]
-            assert params["sessionId"] == scope.session_id
-            card = params["update"]
-            decision = dict(requestId=card["rawOutput"]["requestId"], toolCallId=card["toolCallId"],
-                            decisionKind="delivery_format", selectedOptionId="pdf", trigger="user")
-            await receiver.enqueue_packet(route(scope, 5, payerKey="p"), prompt(
-                scope, 5, _meta={"turnId": "T5", "userDecision": decision}))
-            assert await sender.receive() == 1
-            pending = asyncio.create_task(workers[0].once())
-            async with asyncio.timeout(6):
-                while not (commands := [p for p in await frames()
-                                        if p.get("params", {}).get("operation") == "input.respond"]):
-                    await asyncio.sleep(.02)
-            [command] = commands
-            assert command["params"]["args"]["userDecision"]["requestId"] == "local-id"
-            assert command["params"]["args"]["parentOperationId"] == event["operationId"]
-            await sender.enqueue_packet(route(scope, 6, source="system"),
-                                        dict(jsonrpc="2.0", id=command["id"], result={"applied": True}))
-            assert await receiver.receive() == 1 and await asyncio.wait_for(pending, 5)
-            reply = next(p for p in await frames() if p.get("id") == "web/5")
-            assert reply["result"]["stopReason"] == "end_turn" and len(model.requests) == 3
-    finally:
-        if pending:
-            pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
-        for worker in workers:
-            worker.runtime.cache.evict(all_logs=True)
-            await worker.application.api.close()
-        peer.close()
 
 
 def test_postgres_resume_consumes_result_and_records_delivery_atomically(infrastructure, scope):
@@ -351,7 +105,9 @@ def _measure(db, scope, count, workers, barrier=None, *, flushes=2):
         current = replace(scope, session_id=f"{scope.session_id}-{workers}-{index}")
         db.accept(current, [("1", message(current, index))])
         mark("accept")
-        lease = db.claim(str(index), 30)
+        lease = db.reserve(str(index), 30, sid=current.key)
+        assert lease is not None
+        db.bind_log(lease, 30)
         mark("claim")
         batch = db.start(lease, 8)
         mark("start")
@@ -392,20 +148,6 @@ def _measure(db, scope, count, workers, barrier=None, *, flushes=2):
         cpu = time.process_time()
         rows = list(pool.map(run, range(count)))
         return rows, started, time.perf_counter(), time.process_time() - cpu
-
-
-def test_high_sequence_output_precedes_new_conversations(infrastructure, scope):
-    db, _ = infrastructure
-    db.accept(scope, [("1", message(scope, 1))])
-    batch = db.start(db.claim("old", 30), 8)
-    db.emit_many(batch, [("text", {"delta": "progress"}) for _ in range(70)])
-    db.mark_sent(db.unsent(69))
-    for i in range(4):
-        new = replace(scope, session_id=f"new-{i}")
-        db.accept(new, [("1", message(new, i))])
-        peer = db.start(db.claim("next", 30), 8)
-        db.emit(peer, "text", {"delta": "new"})
-    assert [row["sequence"] for row in db.unsent(5)] == [70, 1, 1, 1, 1]
 
 
 def _measure_replica(dsn, scope, count, workers, barrier, mongo_db=None, flushes=2):

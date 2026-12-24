@@ -1,11 +1,10 @@
-"""A retained provider read cannot hand its old foreground loan to a retry."""
+"""A stale provider read can close concurrently without releasing the retry's session slot."""
 import asyncio
 from contextlib import aclosing
 from dataclasses import replace
 
 import pytest
 
-from box_agent.cloud import remote_io
 from box_agent.cloud.context import ContextClient, RunContext
 from box_agent.kernel import stream_controller
 from box_agent.schema import StreamEvent
@@ -13,9 +12,9 @@ from test_wait_capacity import scheduler, until
 
 
 @pytest.mark.asyncio
-async def test_retry_waits_for_peer_even_when_stale_read_is_still_closing(
+async def test_retry_keeps_its_slot_while_the_old_read_closes(
         db, scope, enqueue, monkeypatch):
-    peer = replace(scope, session_id="peer")
+    peer = replace(scope, user_id="peer", session_id="peer")
     reading, closing, retire = (asyncio.Event() for _ in range(3))
     occupied, release_peer, finish = (asyncio.Event() for _ in range(3))
     now = 0.0
@@ -59,33 +58,28 @@ async def test_retry_waits_for_peer_even_when_stale_read_is_still_closing(
         db.finish(batch, "completed", {})
 
     enqueue()
-    async with scheduler(db, monkeypatch, process) as worker:
+    async with scheduler(db, monkeypatch, process, scope) as worker:
         try:
-            await until(lambda: reading.is_set() and worker.stats["waiting_model"] == 1)
+            await until(reading.is_set)
             enqueue(target=peer)
             worker.offer(peer.key)
-            await until(occupied.is_set)
-            now = 11.0  # Expire only after the peer owns the sole foreground slot.
-            await until(lambda: closing.is_set() and (worker.stats["resuming"] or provider.calls > 1))
+            now = 11.0
+            await until(lambda: closing.is_set() and results[-1] == "B")
             assert not retained[0].done()
-            assert results == ["A", "provider_stale"]
-            assert provider.calls == 1 and worker.stats["resuming"] == 1
+            assert results == ["A", "provider_stale", "B"]
+            assert provider.calls == 2 and worker.free == 0
+            assert not occupied.is_set()
 
-            release_peer.set()
-            await until(lambda: results[-1] == "B")
-            # A second slow read must not lend again while the first is draining.
-            await asyncio.sleep(remote_io._DELAY * 2)
-            assert worker.stats["model_yields"] == 1 and worker.free == 0
-            assert provider.calls == 2 and worker.stats["resumed"] == 1
-
-            # The old read now returns its loan while the retry owns the slot.
+            # Cleanup belongs to the first read, not to the session.
             retire.set()
             await asyncio.wait_for(asyncio.gather(*retained), 2)
-            assert worker.free == 0 and not worker._waiting and not worker._resuming
-            assert worker.stats["resumed"] == 1
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(occupied.wait(), .15)
+            assert worker.free == 0 and not finish.is_set()
             finish.set()
-            await until(lambda: results[-1] == "stop")
+            await until(occupied.is_set)
             assert results == ["A", "provider_stale", "B", "stop"]
+            assert provider.calls == 2
         finally:
             retire.set()
             release_peer.set()

@@ -62,10 +62,23 @@ class Lease:
     scope: Scope
     worker: str
     epoch: int
+    binding: str | None = None
+    log: LogReservation | None = field(default=None, compare=False, repr=False)
 
     @property
     def key(self) -> str:
         return self.scope.key
+
+
+@dataclass(frozen=True)
+class LogReservation:
+    """PG log boundary and monotonic deadline observed when this writer was granted."""
+
+    lease: Lease
+    deadline: float
+    generation: int
+    size: int
+    last_non_device: int
 
 
 @dataclass(frozen=True)

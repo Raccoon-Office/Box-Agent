@@ -1,18 +1,19 @@
 """One public concurrency budget, independent of the number of local processes."""
 import asyncio
+import json
 import os
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from box_agent.cloud.supervisor import RunnerPool, layout, process_budget
+from box_agent.cloud.supervisor import RunnerChannel, RunnerPool, layout, process_budget
 
 
 @pytest.mark.parametrize("total,cpus,expected", [
     (1, 8, [1]), (2, 8, [2]), (3, 8, [3]), (4, 4, [2, 2]),
     (8, 1, [8]), (8, 2, [4, 4]), (8, 8, [2] * 4), (10, 16, [3, 3, 2, 2]),
-    (512, 16, [128] * 4),
+    (32, 4, [8] * 4), (64, 4, [16] * 4), (128, 4, [32] * 4), (512, 16, [128] * 4),
 ])
 def test_cpu_and_concurrency_only_change_slot_distribution(total, cpus, expected):
     slots = layout(total, 1, 0, cpus)
@@ -90,7 +91,7 @@ async def test_stop_during_runner_start_does_not_double_signal_or_leave_it_runni
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     await asyncio.wait_for(pool.serve(stopping), 2)
-    assert sent == [b"S"]
+    assert list(map(json.loads, sent)) == [["stop"]]
     assert calls == ["kill", "wait"] and not pool._children
     assert pool.metrics()["worker_restarts"] == 0
 
@@ -104,3 +105,57 @@ async def test_monitor_failure_stops_pool_instead_of_silently_losing_capacity(mo
     monkeypatch.setattr(pool, "_watch", fail)
     with pytest.raises(RuntimeError, match="failed monitor"):
         await asyncio.wait_for(pool.serve(asyncio.Event()), 1)
+
+
+@pytest.mark.asyncio
+async def test_runner_waits_for_actual_send_without_blocking_peers_or_control(monkeypatch):
+    from box_agent.cloud.database import LostLease
+
+    pool = RunnerPool(layout(3, 0, 0, 1))
+    controls = []
+    worker = SimpleNamespace(offer=lambda sid, control=False: controls.append((sid, control)))
+    channel = RunnerChannel(worker)
+    loop = asyncio.get_running_loop()
+    sent = asyncio.Queue()
+    pending = asyncio.Event()
+    started = asyncio.Event()
+
+    async def send(sid, binding, packet, floor, expires):
+        assert binding == sid and packet == {"id": sid} and floor == 8 and expires == 123.0
+        if sid == "slow":
+            started.set()
+            await pending.wait()
+        elif sid == "expired":
+            raise LostLease(sid)
+        elif sid == "broken":
+            raise ConnectionError
+
+    monkeypatch.setattr(channel, "_write", lambda msg: loop.call_soon_threadsafe(sent.put_nowait, msg))
+    pool.transport = SimpleNamespace(send_live=send)
+    pipe = SimpleNamespace(is_closing=lambda: False, write=lambda data: channel._command(*json.loads(data)),
+                           transport=SimpleNamespace(get_write_buffer_size=lambda: 0))
+    pool._children[0] = SimpleNamespace(stdin=pipe)
+
+    async def forward(sid):
+        task = asyncio.create_task(channel.send_live(sid, sid, {"id": sid}, 8, 123.0))
+        request = await asyncio.wait_for(sent.get(), 2)
+        assert not task.done()
+        await pool._deliver(0, request)
+        await task
+
+    slow = asyncio.create_task(forward("slow"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert pool._command(0, "control", "slow")
+        assert controls == [("slow", True)]
+        await asyncio.wait_for(forward("fast"), 2)
+        with pytest.raises(LostLease):
+            await forward("expired")
+        with pytest.raises(ConnectionError):
+            await forward("broken")
+        assert not slow.done()
+    finally:
+        pending.set()
+        await slow
+        channel.close()
+    assert not channel._pending

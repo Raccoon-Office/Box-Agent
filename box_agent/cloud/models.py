@@ -13,6 +13,7 @@ from ..config import LLMConfig
 from ..llm.llm_wrapper import LLMClient
 from ..schema import LLMProvider
 from .backend import BackendError
+from .contracts import digest
 from .delegation import SessionExecutor
 
 
@@ -44,14 +45,21 @@ async def run_model(client: Any, config: LLMConfig, executor: SessionExecutor) -
     if config.provider != "openai" or not hosted_gateway(config.api_base):
         raise BackendError("untrusted_model_gateway")
     # Only 2c chooses the billing principal. Never accept a credential, endpoint
-    # or organization from a prompt, a Redis event or the process owner's home.
+    # or organization from a prompt, an inbound event or the process owner's home.
     params: dict[str, Any] = {"model": config.model}
     events = getattr(executor.batch, "events", ())
     if events and events[0].get("acp", {}).get("turnId"):
         # 2c rechecks the *original* turn bindings. Never forward client _meta or a payer claim.
         params["turnIds"] = [event["acp"]["turnId"] for event in events]
     elif events and events[0].get("acp", {}).get("background"):
-        params["triggerEventId"] = events[0]["eventId"]
+        event = events[0]
+        if event.get("type") == "session.updated":
+            # Use the verified contiguous device state, not the incoming RPC
+            # (a gap-filling response may have advanced several sequence numbers).
+            state = event["payload"]
+            params["triggerEventId"] = digest("device", state["operationId"], state["seq"])
+        else:
+            params["triggerEventId"] = event["eventId"]
     auth = await executor.backend.call(executor.batch, "model.authorize", params)
     token = auth.get("accessToken")
     if (not isinstance(token, str) or not token or not token.isascii()

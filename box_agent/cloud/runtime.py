@@ -31,7 +31,7 @@ from .delegation import SessionExecutor
 from .interactions import waiting_cards
 from .live import current
 from .models import run_model
-from .relay import has_prior_text
+from .exchange import has_prior_text
 from .tool_updates import tool_update
 
 class RuntimeProfile(Protocol):
@@ -179,14 +179,13 @@ def completed_turn(log: SessionLog, batch: Batch, *,
 
 class AgentRuntime:
     def __init__(self, db: Database, llm: Any, config: Config, profile: RuntimeProfile,
-                 *, cache_size: int = 32, idle_seconds: float = 120, control_interval: float = 0.15):
+                 *, cache_size: int = 32, idle_seconds: float = 120):
         self.db = db
         self.llm = llm
         self.config = config
         self.profile = profile
         self.contexts = profile.contexts
         self.cache = LogCache(db, cache_size, idle_seconds)
-        self.control_interval = control_interval
         self.stats: Counter[str] = Counter()
         self._opening: dict[SessionExecutor, asyncio.Task[tuple[SessionStore, SessionLog]]] = {}
 
@@ -285,9 +284,8 @@ class AgentRuntime:
                                                    max_steps=self.config.agent.max_steps,
                                                    device_receipts=executor.restored_device_receipts)
                 turn = current.get()
-                # The input is committed before the model starts. A missing
-                # Redis fence alone cannot distinguish an unstarted run from
-                # lost streaming state once any input has been committed.
+                # A pre-migration run may lack a first-write marker.
+                # Treat any committed input on such a run conservatively.
                 interrupted = turn is not None and (
                     turn.prior == "started" or turn.prior == "unknown" and any(
                         committed.has_committed_input(e["eventId"]) for e in batch.events))
@@ -296,7 +294,7 @@ class AgentRuntime:
             if batch.events[0].get("acp", {}).get("turnId"):
                 recovered = await asyncio.to_thread(self.db.recover_inputs, batch)
                 if recovered:
-                    wakeup.publish()
+                    wakeup.publish(batch.lease.key)
                 for supplement in recovered:
                     executor.observe_artifacts(supplement["payload"])
                 # Keep durable cards, cancellation and budget stops. A
@@ -309,10 +307,11 @@ class AgentRuntime:
                     return "error", {"state": "stream_interrupted"}
             if previous:
                 return previous
-        if await self.contexts.check_controls(executor, context):
-            return "cancelled", {"text": "", "stopReason": "cancelled"}
         async with AsyncExitStack() as listeners:
             if context is None:
+                events = await executor.backend.startup_controls(batch, before="context.get")
+                if self.contexts.apply_controls(executor, context, events):
+                    return "cancelled", {"text": "", "stopReason": "cancelled"}
                 opening = None
                 if (batch.attempt == 1 and self.db.mongo is not None and batch.events[0]["type"] == "user.message"
                         and batch.lease.key not in self.cache.items):
@@ -326,8 +325,9 @@ class AgentRuntime:
                 self.stats["context_ms"] += int((time.monotonic() - building) * 1000)
                 if opening is not None and not opening.done():
                     await asyncio.wait([opening])
-                if await self.contexts.check_controls(executor, context):
-                    return "cancelled", {"text": "", "stopReason": "cancelled"}
+            events = await executor.backend.startup_controls(batch, before="model.authorize")
+            if self.contexts.apply_controls(executor, context, events):
+                return "cancelled", {"text": "", "stopReason": "cancelled"}
             session = await listeners.enter_async_context(self.open_session(executor, context))
             log = session.agent.session_log
             committed_ids = {e["eventId"] for e in batch.events if log.has_committed_input(e["eventId"])}
@@ -338,10 +338,8 @@ class AgentRuntime:
                     value = self.profile.input(event, executor)
                     source = "user" if event["type"].startswith("user.") else "runtime"
                     await session.add_user_input(value, input_source=source)
-            # Subscribe before reading. A control arriving during startup must
-            # interrupt the wait even if the first snapshot was empty.
-            changed = listeners.enter_context(wakeup.listen(batch.lease.key))
-            deadline = time.monotonic() + self.control_interval
+            # A stop may have committed without an IPC hint while the session opened.
+            changed = listeners.enter_context(wakeup.listen(batch.lease.key, batch.lease))
             initial = await asyncio.to_thread(self.db.controls, batch)
             if self.contexts.apply_controls(executor, context, initial):
                 return "cancelled", {"text": "", "stopReason": "cancelled"}
@@ -354,8 +352,7 @@ class AgentRuntime:
             pending_inputs: dict[str, Json] = {}
             stops: asyncio.Queue[Json] = asyncio.Queue()
             controls = asyncio.create_task(self._control(
-                executor, handle, context, pending_inputs, stops, changed=changed,
-                next_poll=0 if initial else deadline))
+                executor, handle, context, pending_inputs, stops, changed=changed, initial=initial))
             cancel_device = asyncio.create_task(self._cancel_devices(executor, stops))
             stream = asyncio.create_task(self._stream(batch, handle, executor, pending_inputs, started))
             tasks = (stream, controls, cancel_device)
@@ -396,23 +393,27 @@ class AgentRuntime:
             except RequestError:
                 receipt = {"state": "rejected"}
             if await asyncio.to_thread(self.db.emit, executor.batch, "status", receipt):
-                wakeup.publish()
+                wakeup.publish(executor.batch.lease.key)
             await asyncio.to_thread(self.db.ack_control, executor.batch, event)
 
     async def _control(self, executor: SessionExecutor, handle: Any, context: RunContext,
                        pending_inputs: dict[str, Json], stops: asyncio.Queue[Json], *,
-                       changed: asyncio.Event | None = None, next_poll: float = 0) -> None:
+                       changed: wakeup.Mailbox | None = None, initial: list[Json] | None = None) -> None:
         batch = executor.batch
         sent = set()
-        subscription = nullcontext(changed) if changed is not None else wakeup.listen(batch.lease.key)
+        subscription = nullcontext(changed) if changed is not None else wakeup.listen(batch.lease.key, batch.lease)
         with subscription as changed:
-            if next_poll > time.monotonic():
-                await wakeup.wait(changed, max(0, next_poll - time.monotonic()))
+            events = initial
             while True:
-                events = await asyncio.to_thread(self.db.controls, batch)
+                if events is None:
+                    # Startup or a missed IPC delivery. Never poll while idle.
+                    events = await asyncio.to_thread(self.db.controls, batch)
                 # Apply revocations before any control that might end the poller.
                 for event in sorted(events, key=lambda e: e["type"] != "memory.revoked"):
                     eid, kind = event["eventId"], event["type"]
+                    if (kind != "memory.revoked" and event["payload"].get("runId") != batch.run_id
+                            and not (kind == "run.cancel" and event["payload"].get("operationId"))):
+                        continue
                     if eid in sent:
                         continue
                     if kind == "acp.withdraw":
@@ -420,7 +421,7 @@ class AgentRuntime:
                         if removed:
                             pending_inputs.pop(event["payload"]["injectionId"], None)
                         await asyncio.to_thread(self.db.withdraw, batch, event, removed)
-                        wakeup.publish()
+                        wakeup.publish(batch.lease.key)
                         sent.add(eid)
                         continue
                     control = {k: v for k, v in event.items() if k != "acp"}
@@ -443,7 +444,7 @@ class AgentRuntime:
                             if "injectionId" in event["payload"]:
                                 discarded = {"control": event, "status": "discarded"}
                                 if await asyncio.to_thread(self.db.emit, batch, "input", discarded):
-                                    wakeup.publish()
+                                    wakeup.publish(batch.lease.key)
                             else:
                                 await asyncio.to_thread(self.db.ack_control, batch, event)
                         except InactiveRunError:
@@ -452,7 +453,8 @@ class AgentRuntime:
                         else:
                             pending_inputs[value.input_id] = event
                     sent.add(eid)
-                await wakeup.wait(changed, self.control_interval)
+                await wakeup.wait(changed)
+                events = changed.drain()
 
     async def _stream(self, batch: Batch, handle: Any, executor: SessionExecutor,
                       pending_inputs: dict[str, Json], run_started: float | None = None) -> None:
@@ -485,7 +487,7 @@ class AgentRuntime:
                         turn.boundary()
                     outputs.append(extra)
             if outputs and await asyncio.to_thread(self.db.emit_many, batch, outputs):
-                wakeup.publish()
+                wakeup.publish(batch.lease.key)
             if chunks:
                 if not last:
                     elapsed = int((time.monotonic() - (run_started or started)) * 1000)

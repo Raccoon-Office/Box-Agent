@@ -1,5 +1,6 @@
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -8,11 +9,12 @@ from box_agent.cloud.context import AssistantContextBuilder
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.runtime import AgentRuntime, cloud_config
 from box_agent.cloud.application import AssistantApplication, AssistantProfile
-from box_agent.cloud.worker import Worker
+from cloud_db import LocalWorker as Worker
 from box_agent.config import LLMConfig
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from tests.cloud.conftest import directory
 from tests.cloud.fake_backend import FakeBackend
+from test_acp_exchange import packets, send
 
 
 def discover():
@@ -49,6 +51,69 @@ def backend_for(db, calls):
 
 def host(db, model):
     return AgentRuntime(db, model, cloud_config(LLMConfig()), AssistantProfile(AssistantContextBuilder()))
+
+
+@pytest.mark.asyncio
+async def test_chat_uses_authorized_snapshot_and_settles_without_a_memory_write(db, scope):
+    calls = []
+    api = backend_for(db, calls)
+    model = Model()
+    app = AssistantApplication(api, host(db, model))
+    worker = Worker(app)
+    try:
+        for n in (1, 2):
+            send(db, scope, n)
+            assert await worker.once()
+            assert not await worker.once()
+        assert [op["method"] for op in calls] == ["context.get", "memory.snapshot"] * 2
+        assert calls[-1]["params"] == {"ifVersion": "1"}
+        assert len(model.requests) == 2
+        assert all("private-memory-marker" in str(request[0][0]) for request in model.requests)
+        assert [p["id"] for p in packets(db) if "result" in p] == ["web/1", "web/2"]
+        with db.tx() as tx:
+            assert not tx.one("SELECT 1 FROM agent_operations")
+            assert not tx.one("SELECT 1 FROM agent_sessions WHERE ready IS NOT NULL")
+    finally:
+        app.runtime.cache.evict(all_logs=True)
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_warm_chat_checks_control_and_model_authority_without_duplicate_lease_reads(db, scope, monkeypatch):
+    from test_models import config
+
+    send(db, scope, 1)
+    batch = db.start(db.claim("worker", 60), 1)
+    model = Model()
+    model.aclose = AsyncMock()
+    monkeypatch.setattr("box_agent.cloud.models.model_client", lambda *args, **kw: model)
+    calls = []
+
+    def respond(op):
+        calls.append(op["method"])
+        if op["method"] == "model.authorize":
+            return {"accessToken": "test-token", "orgCode": None}
+        return {"enabled": True}
+
+    api = FakeBackend(db, respond)
+    runtime = AgentRuntime(db, None, cloud_config(config()), AssistantProfile(AssistantContextBuilder()))
+    try:
+        runtime.cache.release(*await runtime.cache.borrow(batch))
+        read, controls = db.controls, []
+
+        def check(current):
+            controls.append(current.run_id)
+            return read(current)
+
+        monkeypatch.setattr(db, "controls", check)
+        monkeypatch.setattr(db, "check", lambda *_: pytest.fail("unexpected standalone lease read"))
+        assert (await runtime.run(SessionExecutor(api, batch)))[0] == "completed"
+        assert calls == ["context.get", "memory.snapshot", "model.authorize"]
+        assert len(model.requests) == 1
+        assert controls == [batch.run_id] * 4
+    finally:
+        runtime.cache.evict(all_logs=True)
+        await api.close()
 
 
 @pytest.mark.asyncio

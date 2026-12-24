@@ -11,20 +11,19 @@ import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from uuid import uuid4
 
 from ..session_log import KNOWN_EVENT_TYPES, SESSION_LOG_VERSION, SessionLog, SessionLogCorrupted, SessionLogIncompatible
-from .contracts import Batch, Json, Lease, Scope, checked, digest, encode
-from .delegation import current_extraction, finish_receipts
+from .contracts import Batch, Json, Lease, LogReservation, Scope, checked, digest, encode
+from .delegation import finish_receipts
 from .inbox import assistant_prefix
 from .interactions import SCHEMA as QUESTION_SCHEMA
 from .mongo_log import InvalidLogHead
-from .plans import timer_key
 from .recovery import can_resume, interruption
-from .relay import finish_acp, queue_outputs, queue_packet, queue_text
+from .exchange import finish_acp, queue_outputs, queue_packet
 from . import input_receipts, log_binding
 
 if TYPE_CHECKING:
@@ -38,9 +37,9 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     owner TEXT, expires DOUBLE PRECISION NOT NULL DEFAULT 0,
     ready DOUBLE PRECISION, log_size BIGINT NOT NULL DEFAULT 0,
     outputs BIGINT NOT NULL DEFAULT 0, created BIGINT NOT NULL,
-    log_version INTEGER NOT NULL DEFAULT 1
+    log_version INTEGER NOT NULL DEFAULT 1, binding TEXT, inputs BIGINT NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS agent_ready ON agent_sessions (ready, expires);
+CREATE INDEX IF NOT EXISTS agent_recoverable_sessions ON agent_sessions(sid) WHERE ready IS NOT NULL;
 CREATE TABLE IF NOT EXISTS agent_inbox (
     sid TEXT NOT NULL, eid TEXT NOT NULL, position TEXT NOT NULL, body TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending', run TEXT, kind TEXT NOT NULL, received BIGINT NOT NULL, operation TEXT,
@@ -57,7 +56,7 @@ CREATE INDEX IF NOT EXISTS agent_committed_inputs ON agent_session_events(sid,in
 CREATE TABLE IF NOT EXISTS agent_runs (
     sid TEXT NOT NULL, rid TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL,
     started BIGINT NOT NULL, finished BIGINT, base_seq BIGINT NOT NULL,
-    outputs BIGINT NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, suspend_seq BIGINT,
+    outputs BIGINT NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, suspend_seq BIGINT, stream_started INTEGER,
     PRIMARY KEY(sid,rid)
 );
 CREATE TABLE IF NOT EXISTS agent_delegations (
@@ -70,7 +69,7 @@ CREATE TABLE IF NOT EXISTS agent_delegations (
 CREATE INDEX IF NOT EXISTS agent_recent_delegations ON agent_delegations (sid,updated DESC);
 CREATE TABLE IF NOT EXISTS agent_acp_calls (
     sid TEXT NOT NULL, rpc TEXT NOT NULL, operation TEXT NOT NULL, signature TEXT NOT NULL,
-    deadline BIGINT NOT NULL, binding TEXT, reply TEXT,
+    deadline BIGINT NOT NULL, binding TEXT, reply TEXT, rid TEXT, epoch BIGINT,
     PRIMARY KEY(sid,rpc), UNIQUE(sid,operation)
 );
 CREATE INDEX IF NOT EXISTS agent_acp_expiry ON agent_acp_calls(sid,deadline);
@@ -80,9 +79,6 @@ CREATE TABLE IF NOT EXISTS agent_stop_probes (
     FOREIGN KEY(sid,operation) REFERENCES agent_acp_calls(sid,operation) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS agent_device_subscriptions (sid TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS agent_extractions (
-    sid TEXT NOT NULL, rid TEXT NOT NULL, input_ids TEXT NOT NULL, PRIMARY KEY(sid,rid)
-);
 CREATE TABLE IF NOT EXISTS agent_operations (
     sid TEXT NOT NULL, operation TEXT NOT NULL, rid TEXT NOT NULL, method TEXT NOT NULL,
     request TEXT NOT NULL, result TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
@@ -91,21 +87,15 @@ CREATE TABLE IF NOT EXISTS agent_operations (
 );
 CREATE TABLE IF NOT EXISTS agent_outbox (
     sid TEXT NOT NULL, seq BIGINT NOT NULL, eid TEXT NOT NULL, body TEXT NOT NULL,
-    sent INTEGER NOT NULL DEFAULT 0, rid TEXT NOT NULL, PRIMARY KEY(sid,seq)
+    sent INTEGER NOT NULL DEFAULT 0, rid TEXT NOT NULL, report_turn TEXT, PRIMARY KEY(sid,seq)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS agent_output_delivery ON agent_outbox(eid);
 CREATE INDEX IF NOT EXISTS agent_output_run ON agent_outbox(sid,rid,seq);
 CREATE INDEX IF NOT EXISTS agent_output_prefix ON agent_outbox(sid,seq) WHERE sent=0;
-CREATE TABLE IF NOT EXISTS agent_output_queue (
-    sid TEXT PRIMARY KEY, ready DOUBLE PRECISION NOT NULL, owner TEXT
+CREATE TABLE IF NOT EXISTS agent_bindings (
+    user_id TEXT PRIMARY KEY, binding TEXT NOT NULL UNIQUE, expires DOUBLE PRECISION NOT NULL, sid TEXT
 );
-CREATE INDEX IF NOT EXISTS agent_output_ready ON agent_output_queue(ready,sid);
-CREATE TABLE IF NOT EXISTS agent_output_progress (
-    sid TEXT PRIMARY KEY, published BIGINT NOT NULL, confirmed BIGINT NOT NULL DEFAULT 0,
-    retry_at DOUBLE PRECISION NOT NULL
-);
-CREATE INDEX IF NOT EXISTS agent_missing_output ON agent_output_progress(retry_at,sid)
-    WHERE confirmed < published;
+CREATE INDEX IF NOT EXISTS agent_expired_bindings ON agent_bindings(expires);
 CREATE TABLE IF NOT EXISTS agent_dispatch_grants (
     sid TEXT PRIMARY KEY, until_at DOUBLE PRECISION NOT NULL
 );
@@ -132,7 +122,6 @@ class _Settlement:
     batch: Batch
     pending: bool = False
     due: bool = False
-    extraction_queued: bool = False
     completed_at: float | None = None
 
 
@@ -141,7 +130,7 @@ _settlement: ContextVar[_Settlement | None] = ContextVar("cloud_settlement", def
 
 @contextmanager
 def watch_settlement(batch: Batch) -> Iterator[_Settlement]:
-    """asyncio.to_thread forwards the context to finish without changing its extraction result."""
+    """Expose scheduling hints only after this batch commits."""
     outcome = _Settlement(batch)
     token = _settlement.set(outcome)
     try:
@@ -169,6 +158,22 @@ class Tx:
                          if self.postgres else time.time())
         return self._now
 
+    @property
+    def clock(self) -> str:
+        return "EXTRACT(EPOCH FROM clock_timestamp())" if self.postgres else str(self.now())
+
+    @property
+    def user(self) -> str:
+        return "(scope::jsonb->>'userId')" if self.postgres else "json_extract(scope,'$.userId')"
+
+    def binding_expiry(self, user_id: str, binding: str, sid: str | None = None) -> float:
+        lock = " FOR SHARE" if self.postgres else ""
+        row = self.one(f"SELECT sid,expires,{self.clock} AS ts FROM (SELECT sid,expires FROM agent_bindings "
+                       f"WHERE user_id=? AND binding=?{lock}) AS locked", user_id, binding)
+        if not row or row["expires"] <= float(row["ts"]) or (sid and row["sid"] not in (None, sid)):
+            raise LostLease("connection expired or replaced")
+        return row["expires"]
+
 
 class Database:
     def __init__(self, dsn: str, pool_size: int = 3, *, mongo: MongoLog | None = None,
@@ -190,31 +195,32 @@ class Database:
             from psycopg.rows import dict_row
             from psycopg_pool import ConnectionPool
 
+            # A paused runner may hold session and binding locks between SQL
+            # statements. Roll it back before the gateway's lock wait expires.
             self.pool = ConnectionPool(
                 dsn, min_size=1, max_size=pool_size, timeout=8, open=True,
                 kwargs={"row_factory": dict_row, "connect_timeout": 5,
-                        "options": "-c statement_timeout=10000 -c lock_timeout=5000"},
+                        "options": ("-c statement_timeout=10000 -c lock_timeout=5000 "
+                                    "-c idle_in_transaction_session_timeout=3000")},
             )
         else:
             self.local = sqlite3.connect(dsn, check_same_thread=False, isolation_level=None)
             self.local.row_factory = sqlite3.Row
+        try:
+            self._initialize()
+        except Exception:
+            self.close()
+            raise
+
+    def _initialize(self) -> None:
         with self.tx() as tx:
             if self.pg:
                 tx.execute("SELECT pg_advisory_xact_lock(271639821)")
             for statement in (_SCHEMA + QUESTION_SCHEMA + log_binding.SCHEMA).split(";"):
                 if statement.strip():
                     tx.execute(statement)
-            if self.pg and not tx.one("SELECT 1 FROM pg_attribute WHERE attrelid='agent_outbox'::regclass "
-                                      "AND attname='dispatch_order' AND NOT attisdropped"):
-                # Existing unsent rows precede new traffic. A constant default
-                # avoids rewriting the message history during the upgrade.
-                tx.execute("CREATE SEQUENCE IF NOT EXISTS agent_dispatch_order")
-                tx.execute("ALTER TABLE agent_outbox ADD COLUMN dispatch_order BIGINT NOT NULL DEFAULT 0")
-                tx.execute("ALTER TABLE agent_outbox ALTER COLUMN dispatch_order "
-                           "SET DEFAULT nextval('agent_dispatch_order')")
-                tx.execute("CREATE INDEX agent_dispatch_queue ON agent_outbox(dispatch_order,sid,seq) WHERE sent=0")
+            self._install_connections(tx)
             self._install_prompt_turns(tx)
-            self._install_output_queue(tx)
             # Older workers stopped polling unknown outcomes after four attempts.
             # Re-arm only those rows, preserving earlier wakes and completed writes.
             pending = "check_at IS NULL AND (result IS NULL OR cancel_requested=1)"
@@ -269,17 +275,28 @@ class Database:
     @contextmanager
     def owned(self, lease: Lease) -> Iterator[Tx]:
         with self.tx() as tx:
-            clock = "EXTRACT(EPOCH FROM clock_timestamp())" if self.pg else "0"
-            # PostgreSQL can evaluate a target expression before FOR UPDATE
-            # waits. Sample the clock only after the locked row is returned.
-            row = tx.one(f"SELECT expires,outputs,{clock} AS ts FROM (SELECT expires,outputs FROM agent_sessions "
-                         "WHERE sid=? AND owner=? AND epoch=?" + tx.lock + ") AS locked",
-                         lease.key, lease.worker, lease.epoch)
+            join, guard, lock = "", "s.binding IS NULL", tx.lock
+            binding_until = "NULL"
+            expiry = "s.expires"
+            args = ()
+            if lease.binding is not None:
+                join = " JOIN agent_bindings b ON b.binding=s.binding"
+                binding_until = "b.expires"
+                guard = "b.user_id=? AND s.binding=?"
+                args = (lease.scope.user_id, lease.binding)
+                lock = " FOR UPDATE OF s FOR SHARE OF b" if self.pg else ""
+                expiry = "LEAST(s.expires,b.expires)" if self.pg else "MIN(s.expires,b.expires)"
+            # The clock must be sampled after both row locks were granted.
+            row = tx.one(
+                f"SELECT expires,outputs,bound_until,{tx.clock} AS ts FROM (SELECT {expiry} AS expires,"
+                f"s.outputs,{binding_until} AS bound_until "
+                f"FROM agent_sessions s{join} WHERE s.sid=? AND s.owner=? AND s.epoch=? AND {guard}{lock}) AS locked",
+                lease.key, lease.worker, lease.epoch, *args)
             if self.pg and row:
                 tx._now = float(row["ts"])
             if not row or row["expires"] <= tx.now():
                 raise LostLease("expired or superseded session writer")
-            tx.expires, tx.outputs = row["expires"], row["outputs"]
+            tx.expires, tx.outputs, tx.bound_until = row["expires"], row["outputs"], row["bound_until"]
             yield tx
 
     def check(self, lease: Lease) -> None:
@@ -302,77 +319,177 @@ class Database:
             columns += ",e.body"
         with self.tx(single=True) as tx:
             clock = "EXTRACT(EPOCH FROM statement_timestamp())" if self.pg else str(tx.now())
+            args = ()
+            guard = "s.binding IS NULL"
+            expires = "s.expires"
+            if lease.binding is not None:
+                guard = f"s.binding=? AND b.user_id=? AND b.expires>{clock}"
+                args = (lease.binding, lease.scope.user_id)
+                joins[source] += " JOIN agent_bindings b ON b.binding=s.binding"
+                expires = "LEAST(s.expires,b.expires)" if self.pg else "MIN(s.expires,b.expires)"
             if source in ("binding", "check"):
-                columns += f",s.expires-{clock} AS remaining,s.ready"
+                columns += f",{expires}-{clock} AS remaining,s.ready"
             rows = tx.execute(
                 f"SELECT {columns} FROM agent_sessions s{joins[source]} "
-                f"WHERE s.sid=? AND s.owner=? AND s.epoch=? AND s.expires>{clock}{order[source]}",
-                lease.key, lease.worker, lease.epoch,
+                f"WHERE s.sid=? AND s.owner=? AND s.epoch=? AND s.expires>{clock} AND {guard}{order[source]}",
+                lease.key, lease.worker, lease.epoch, *args,
             ).fetchall()
         if not rows:
             raise LostLease("expired or superseded session writer")
         return rows
 
-    def accept(self, scope: Scope, entries: list[tuple[str, Json]]) -> None:
-        """Commit transport input before removing it from the sharded Redis stream."""
-        sid = scope.key
-        if not entries:
-            return
-        items = []
-        for position, event in entries:
-            if event["scope"] != scope.wire():
-                raise ValueError("inbox scope mismatch")
-            eid, data = event["eventId"], event["payload"]
-            if event["type"] == "timer.triggered":
-                eid = timer_key(data)
-            items.append((sid, eid, position, encode(event), event["type"], data.get("operationId")))
-        if self.pg:
-            # No session lock is needed for duplicate input. Only a newly
-            # inserted event may wake the session. Both writes commit together.
-            values = ",".join("(?,?,?,?,?,?,floor(extract(epoch FROM statement_timestamp())*1000))"
-                              for _ in items)
-            with self.tx(single=True) as tx:
-                tx.execute(
-                    "WITH received AS (INSERT INTO agent_inbox (sid,eid,position,body,kind,operation,received) "
-                    f"VALUES {values} ON CONFLICT DO NOTHING RETURNING received) "
-                    "INSERT INTO agent_sessions (sid,scope,created,ready) "
-                    "SELECT ?,?,received,extract(epoch FROM statement_timestamp()) FROM received LIMIT 1 "
-                    "ON CONFLICT (sid) DO UPDATE SET ready=LEAST(agent_sessions.ready,excluded.ready)",
-                    *(v for item in items for v in item), sid, encode(scope.wire()),
-                )
-            return
-        with self.tx() as tx:
-            now = tx.now()
-            tx.execute("INSERT INTO agent_sessions (sid,scope,created) VALUES (?,?,?) ON CONFLICT DO NOTHING",
-                       sid, encode(scope.wire()), int(now * 1000))
-            tx.one("SELECT sid FROM agent_sessions WHERE sid=?" + tx.lock, sid)
-            for item in items:
-                inserted = tx.execute(
-                    "INSERT INTO agent_inbox (sid,eid,position,body,kind,operation,received) VALUES (?,?,?,?,?,?,?) "
-                    "ON CONFLICT DO NOTHING", *item, int(now * 1000),
-                )
-                if inserted.rowcount:
-                    tx.execute("UPDATE agent_sessions SET ready=? WHERE sid=? AND (ready IS NULL OR ready>?)",
-                               now, sid, now)
+    @staticmethod
+    def _install_connections(tx: Tx) -> None:
+        # Historical attempts have no trustworthy stream marker. Leave them
+        # NULL so recovery never treats an ambiguous send as a fresh turn.
+        for table, column, definition in (
+            ("agent_sessions", "binding", "TEXT"),
+            ("agent_sessions", "inputs", "BIGINT NOT NULL DEFAULT 0"),
+            ("agent_runs", "stream_started", "INTEGER"),
+            ("agent_bindings", "sid", "TEXT"),
+            ("agent_acp_calls", "rid", "TEXT"),
+            ("agent_acp_calls", "epoch", "BIGINT"),
+            ("agent_outbox", "report_turn", "TEXT"),
+        ):
+            exists = (tx.one("SELECT 1 FROM pg_attribute WHERE attrelid=?::regclass "
+                             "AND attname=? AND NOT attisdropped", table, column)
+                      if tx.postgres else tx.one(f"SELECT 1 FROM pragma_table_info('{table}') WHERE name=?", column))
+            if not exists:
+                tx.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        tx.execute("CREATE INDEX IF NOT EXISTS agent_output_reports ON agent_outbox(sid,seq) "
+                   "WHERE report_turn IS NOT NULL")
+        tx.execute(f"CREATE INDEX IF NOT EXISTS agent_user_sessions ON agent_sessions ({tx.user},sid)")
 
-    def claim(self, worker: str, seconds: float) -> Lease | None:
-        lease = self.reserve(worker, seconds)
-        if lease is None:
-            return None
-        try:
-            self.bind_log(lease, seconds)
-            return lease
-        except Exception:
-            # Never hand a partially acquired lease to a worker. The next
-            # claimant uses a higher epoch, even after an ambiguous timeout.
-            # An ambiguous Mongo claim/import can still be in flight. Let the
-            # original PG grant expire instead of exposing the slot early.
-            if self.mongo is None:
-                try:
-                    self._release(lease, delay=1)
-                except LostLease:
-                    pass
-            raise
+        # Switch over only after the legacy senders are stopped and all their
+        # acknowledgement windows closed. Never discard pending logical output.
+        legacy = (tx.one("SELECT to_regclass('agent_output_progress') AS name")["name"]
+                  if tx.postgres else tx.one("SELECT 1 FROM sqlite_master WHERE name='agent_output_progress'"))
+        if legacy and tx.one("SELECT 1 FROM agent_output_progress WHERE confirmed<published LIMIT 1"):
+            raise RuntimeError("drain outstanding output acknowledgements before the WebSocket migration")
+        if tx.postgres:
+            if tx.one("SELECT 1 FROM pg_attribute WHERE attrelid='agent_outbox'::regclass "
+                      "AND attname='dispatch_order' AND NOT attisdropped"):
+                tx.execute("DROP TRIGGER IF EXISTS agent_output_enqueued ON agent_outbox")
+                tx.execute("DROP FUNCTION IF EXISTS agent_enqueue_output()")
+                tx.execute("ALTER TABLE agent_outbox DROP COLUMN dispatch_order")
+                tx.execute("DROP SEQUENCE IF EXISTS agent_dispatch_order")
+        else:
+            tx.execute("DROP TRIGGER IF EXISTS agent_output_enqueued")
+        tx.execute("DROP TABLE IF EXISTS agent_output_progress")
+        tx.execute("DROP TABLE IF EXISTS agent_output_queue")
+        tx.execute("DROP INDEX IF EXISTS agent_ready")
+
+    def bind(self, user_id: str, binding: str, seconds: float = 30, *, sid: str | None = None) -> bool:
+        """Only the first connection for a user, or a successor after expiry, wins."""
+        if not user_id or not binding or seconds <= 0:
+            raise ValueError("invalid connection binding")
+        with self.tx(single=True) as tx:
+            return bool(tx.one(
+                f"INSERT INTO agent_bindings(user_id,binding,expires,sid) VALUES (?,?,{tx.clock}+?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET binding=excluded.binding,expires=excluded.expires,sid=excluded.sid "
+                f"WHERE agent_bindings.expires<={tx.clock} RETURNING user_id", user_id, binding, seconds, sid))
+
+    def open_socket(self, scope: Scope, binding: str) -> bool:
+        """Fence leftovers from an expired connection before accepting new RPC IDs."""
+        with self.tx() as tx:
+            session = tx.one("SELECT sid FROM agent_sessions WHERE sid=?" + tx.lock, scope.key)
+            tx.binding_expiry(scope.user_id, binding, scope.key)
+            if not session:
+                return False
+            self._interrupt_socket(tx, scope.key)
+            return bool(tx.one(f"SELECT 1 FROM agent_sessions WHERE sid=? AND {self._recoverable(tx)}", scope.key))
+
+    def close_socket(self, scope: Scope, binding: str) -> None:
+        """Only the connection still owning this exact scope may interrupt its turns."""
+        with self.tx() as tx:
+            tx.one("SELECT sid FROM agent_sessions WHERE sid=?" + tx.lock, scope.key)
+            if tx.one("DELETE FROM agent_bindings WHERE user_id=? AND binding=? AND sid=? RETURNING sid",
+                      scope.user_id, binding, scope.key):
+                self._interrupt_socket(tx, scope.key)
+
+    @staticmethod
+    def _interrupt_socket(tx: Tx, sid: str) -> None:
+        # Lifecycle of the RPC is independent of the effects it may have started.
+        # Do not release the writer here. Mongo revocation or expiry fences handoff.
+        rows = tx.execute(
+            "UPDATE agent_inbox SET state='done' WHERE sid=? AND state IN ('active','pending','suspended') "
+            "AND (kind IN ('user.message','user.supplement','acp.withdraw') "
+            "OR (kind='run.cancel' AND operation IS NULL)) RETURNING run,eid,kind", sid,
+        ).fetchall()
+        for rid in {r["run"] for r in rows if r["kind"] == "user.message" and r["run"]}:
+            answer = tx.one("SELECT i.eid,i.body FROM agent_inbox i JOIN agent_questions q "
+                            "ON q.sid=i.sid AND q.answer=i.eid WHERE i.sid=? AND i.run=? AND i.kind='user.message'",
+                            sid, rid)
+            if answer:
+                eid = answer["eid"]
+                if "deviceInput" in json.loads(answer["body"])["payload"]:
+                    if not tx.one("SELECT 1 FROM agent_operations WHERE sid=? AND rid=? AND method='input.respond'",
+                                  sid, rid):
+                        tx.execute("UPDATE agent_questions SET answer=NULL WHERE sid=? AND answer=?", sid, eid)
+                elif tx.one("SELECT 1 FROM agent_mongo_sessions WHERE sid=?", sid):
+                    # An old Mongo write may still be in flight. Only the next
+                    # fenced writer can prove the input was never committed.
+                    tx.execute("UPDATE agent_inbox SET state='checking' WHERE sid=? AND eid=?", sid, eid)
+                elif input_receipts.input_facts(tx, sid, eid) is None:
+                    tx.execute("UPDATE agent_questions SET answer=NULL WHERE sid=? AND answer=?", sid, eid)
+            tx.execute("UPDATE agent_runs SET state='interrupted',finished=? WHERE sid=? AND rid=? "
+                       "AND state IN ('active','blocked','suspended')", int(tx.now() * 1000), sid, rid)
+            tx.execute("UPDATE agent_delegations SET reader=NULL,read_seq=NULL WHERE sid=? AND reader=?", sid, rid)
+            tx.execute("DELETE FROM agent_suspended_logs WHERE sid=? AND rid=?", sid, rid)
+        if rows:
+            # A queued answer can be submitted again. A submitted device decision
+            # stays bound until the operation's outcome is known.
+            pending = [r["eid"] for r in rows if r["kind"] == "user.message" and not r["run"]]
+            for start in range(0, len(pending), 128):
+                ids = pending[start:start + 128]
+                slots = ",".join("?" for _ in ids)
+                tx.execute(f"UPDATE agent_questions SET answer=NULL WHERE sid=? AND answer IN ({slots})", sid, *ids)
+            tx.execute("UPDATE agent_sessions SET ready=CASE WHEN EXISTS (SELECT 1 FROM agent_inbox "
+                       "WHERE sid=? AND state IN ('active','pending','checking')) THEN ? ELSE "
+                       "(SELECT MIN(check_at) FROM agent_operations WHERE sid=? "
+                       "AND (result IS NULL OR cancel_requested=1)) END WHERE sid=?", sid, tx.now(), sid, sid)
+        tx.execute("UPDATE agent_outbox SET sent=-1 WHERE sid=? AND sent=0", sid)
+
+        def field(column: str, path: str) -> str:
+            if tx.postgres:
+                return f"({column}::json #>> '{{{path.replace('.', ',')}}}')"
+            return f"json_extract({column},'$.{path}')"
+
+        # A socket write doesn't settle a child approval. Find its original RPC
+        # by the live call's run, even if the previous socket finished writing.
+        tx.execute(
+            "UPDATE agent_outbox SET sent=0 WHERE sid=? AND seq IN ("
+            "SELECT o.seq FROM agent_acp_calls a JOIN agent_delegations d ON d.sid=a.sid "
+            f"AND d.operation={field('a.binding', 'operationId')} "
+            "JOIN agent_outbox o ON o.sid=a.sid AND o.rid=a.rid "
+            "WHERE a.sid=? AND a.deadline>? AND a.binding IS NOT NULL AND a.reply IS NULL "
+            f"AND d.stopped=0 AND {field('d.body', 'status')}='waiting_approval' "
+            f"AND {field('d.body', 'progress.approval.approvalRequestId')}={field('a.binding', 'requestId')} "
+            f"AND {field('o.body', 'packet.method')}='session/request_permission' "
+            f"AND {field('o.body', 'packet.id')}=a.rpc)", sid, sid, int(tx.now() * 1000))
+        tx.execute("DELETE FROM agent_device_subscriptions WHERE sid=?", sid)
+
+    def refresh_binding(self, user_id: str, binding: str, seconds: float = 30) -> bool:
+        if seconds <= 0:
+            raise ValueError("invalid connection duration")
+        with self.tx(single=True) as tx:
+            return bool(tx.one(
+                f"UPDATE agent_bindings SET expires={tx.clock}+? WHERE user_id=? AND binding=? "
+                f"AND expires>{tx.clock} RETURNING user_id", seconds, user_id, binding))
+
+    def unbind(self, user_id: str, binding: str) -> None:
+        with self.tx(single=True) as tx:
+            tx.execute("DELETE FROM agent_bindings WHERE user_id=? AND binding=?", user_id, binding)
+
+    def collect_bindings(self, limit: int = 64) -> int:
+        """Bound cleanup after crashes. Reattachment never depends on this sweep."""
+        with self.tx(single=True) as tx:
+            clock = "EXTRACT(EPOCH FROM statement_timestamp())" if self.pg else str(tx.now())
+            lock = " FOR UPDATE SKIP LOCKED" if self.pg else ""
+            return tx.execute(
+                "DELETE FROM agent_bindings WHERE user_id IN (SELECT user_id FROM agent_bindings "
+                f"WHERE expires<={clock} ORDER BY expires LIMIT ?{lock}) AND expires<={clock}", limit,
+            ).rowcount
 
     def bind_log(self, lease: Lease, seconds: float) -> None:
         if self.mongo is not None:
@@ -400,7 +517,7 @@ class Database:
             return {"blocked": row["blocked"], "oldest_seconds": age}
 
     def _candidate_filter(self, tx: Tx, saturated: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
-        """Use the same eligibility rules for a real claim and the reuse fairness check."""
+        """Direct reservations and missed-wake discovery share eligibility checks."""
         filters = f"AND NOT {self._unavailable_log()} "
         params = saturated
         clock = "EXTRACT(EPOCH FROM statement_timestamp())" if self.pg else str(tx.now())
@@ -428,49 +545,125 @@ class Database:
             )
         return eligible + filters, params
 
-    def reserve(self, worker: str, seconds: float, *, saturated: tuple[str, ...] = (),
-                sid: str | None = None) -> Lease | None:
-        """A local hint only narrows the same scheduler selection. Bind the log before use."""
+    def reserve(self, worker: str, seconds: float, *, sid: str, saturated: tuple[str, ...] = (),
+                binding: str | None = None) -> Lease | None:
+        """Fence exactly the session selected by this connection's local scheduler."""
         with self.tx(single=True) as tx:
             filters, params = self._candidate_filter(tx, saturated)
-            if sid is not None:
-                filters += "AND agent_sessions.sid=? "
-                params = (*params, sid)
-            if self.pg:
-                row = tx.one(
-                    "WITH candidate AS (SELECT sid FROM agent_sessions "
-                    "WHERE ready<=EXTRACT(EPOCH FROM statement_timestamp()) "
-                    "AND expires<=EXTRACT(EPOCH FROM statement_timestamp()) "
-                    f"{filters}ORDER BY ready,sid LIMIT 1 FOR UPDATE SKIP LOCKED) "
-                    "UPDATE agent_sessions SET owner=?,epoch=epoch+1,expires=EXTRACT(EPOCH FROM clock_timestamp())+? "
-                    "WHERE sid=(SELECT sid FROM candidate) RETURNING scope,epoch", *params, worker, seconds,
-                )
+            share = " FOR SHARE" if self.pg else ""
+            if binding is None:
+                guard = (f"NOT EXISTS (SELECT 1 FROM agent_bindings WHERE user_id={tx.user} "
+                         f"AND expires>{tx.clock})")
             else:
-                now = tx.now()
-                row = tx.one(
-                    "UPDATE agent_sessions SET owner=?,epoch=epoch+1,expires=? WHERE sid=("
-                    "SELECT sid FROM agent_sessions WHERE ready<=? AND expires<=? "
-                    f"{filters}ORDER BY ready,sid LIMIT 1) RETURNING scope,epoch",
-                    worker, now + seconds, now, now, *params,
+                guard = (f"EXISTS (SELECT 1 FROM agent_bindings WHERE user_id={tx.user} "
+                         f"AND binding=? AND (sid IS NULL OR sid=agent_sessions.sid) AND expires>{tx.clock}{share})")
+                params = (*params, binding)
+            lock = " FOR UPDATE SKIP LOCKED" if self.pg else ""
+            returning = "scope,epoch"
+            with_log = self.pg and self.mongo is not None and binding is not None
+            if with_log:
+                # Lock the matching generation and binding in the claim statement.
+                # A new log, migration or interrupted replacement needs full recovery.
+                returning += (
+                    ",log_size,log_version,(SELECT json_build_array(m.generation,m.last_non_device,"
+                    f"LEAST(agent_sessions.expires,b.expires)-{tx.clock}) "
+                    "FROM agent_mongo_sessions m JOIN agent_bindings b ON b.binding=agent_sessions.binding "
+                    "WHERE m.sid=agent_sessions.sid AND m.replacing_size IS NULL FOR SHARE OF m,b) AS log"
                 )
+            started = time.monotonic()
+            row = tx.one(
+                f"UPDATE agent_sessions SET owner=?,binding=?,epoch=epoch+1,expires={tx.clock}+? "
+                "WHERE sid=(SELECT sid FROM agent_sessions WHERE sid=? "
+                f"AND ready<={tx.clock} AND expires<={tx.clock} {filters}AND {guard}{lock}) RETURNING {returning}",
+                worker, binding, seconds, sid, *params,
+            )
             if not row:
                 return None
             scope = Scope.parse(json.loads(row["scope"]))
             grant = ControlLease if scope.tenant_id in saturated else Lease
-            return grant(scope, worker, row["epoch"])
+            lease = grant(scope, worker, row["epoch"], binding)
+            if with_log and row["log"] and row["log_version"] == SESSION_LOG_VERSION:
+                generation, last, remaining = row["log"]
+                snapshot = LogReservation(lease, started + float(remaining), generation, row["log_size"], last)
+                lease = replace(lease, log=snapshot)
+            return lease
+
+    def _recoverable(self, tx: Tx, exclude: str = "") -> str:
+        filters, _ = self._candidate_filter(tx, ())
+        return (f"(({exclude}ready<={tx.clock} AND expires<={tx.clock} {filters}) OR EXISTS "
+                "(SELECT 1 FROM agent_outbox o WHERE o.sid=agent_sessions.sid AND o.sent=0))")
+
+    def recovery_scopes(self, limit: int = 64, *, after: str = "", unbound_only: bool = False,
+                        local_sids: tuple[str, ...] | None = None, queued: frozenset[str] = frozenset()) -> list[Scope]:
+        """Discover missed wakes and unsent output without claiming or mutating any session."""
+        if local_sids is not None:
+            if unbound_only:
+                raise ValueError("choose either local or unbound scopes")
+            # Point lookups never read another replica's queue. Limit both
+            # the bind parameters and the time each page holds a connection.
+            keys = sorted({sid for sid in local_sids if sid > after})
+            found = []
+            for start in range(0, len(keys), 256):
+                group = keys[start:start + 256]
+                slots = ",".join("?" for _ in group)
+                skip = [sid for sid in group if sid in queued]
+                exclude = "sid NOT IN (" + ",".join("?" for _ in skip) + ") AND " if skip else ""
+                with self.tx(single=True) as tx:
+                    rows = tx.execute(f"SELECT scope FROM agent_sessions WHERE sid IN ({slots}) "
+                                      f"AND {self._recoverable(tx, exclude)} ORDER BY sid LIMIT ?",
+                                      *group, *skip, limit - len(found))
+                    found.extend(Scope.parse(json.loads(row["scope"])) for row in rows)
+                if len(found) == limit:
+                    break
+            return found
+        with self.tx(single=True) as tx:
+            filters, _ = self._candidate_filter(tx, ())
+            clock = "EXTRACT(EPOCH FROM statement_timestamp())" if self.pg else str(tx.now())
+            # Only a connection serving this scope can suppress its routing
+            # request. Legacy bindings without a scope retain user-wide coverage.
+            unbound = (f"AND NOT EXISTS (SELECT 1 FROM agent_bindings b WHERE b.user_id={tx.user} "
+                       f"AND b.expires>{clock} AND (b.sid IS NULL OR b.sid=agent_sessions.sid))"
+                       if unbound_only else "")
+            join = " JOIN agent_sessions ON agent_sessions.sid=o.sid" if unbound_only else ""
+            # Filter before paging so live users cannot obscure offline work.
+            # Each branch contributes at most one page to the final union.
+            rows = tx.execute(
+                "WITH due AS (SELECT sid FROM agent_sessions WHERE sid>? "
+                f"AND ready IS NOT NULL AND ready<={clock} AND expires<={clock} {filters}{unbound} ORDER BY sid LIMIT ?), "
+                f"pending AS (SELECT DISTINCT o.sid FROM agent_outbox o{join} WHERE o.sent=0 AND o.sid>? "
+                f"{unbound} ORDER BY o.sid LIMIT ?), "
+                "page AS (SELECT sid FROM due UNION SELECT sid FROM pending ORDER BY sid LIMIT ?) "
+                "SELECT scope FROM page JOIN agent_sessions USING (sid) ORDER BY sid",
+                after, limit, after, limit, limit,
+            )
+            return [Scope.parse(json.loads(row["scope"])) for row in rows]
+
+    def user_scopes(self, user_id: str, binding: str) -> list[Scope]:
+        """On reconnect, look up only this user's due scopes and durable replies."""
+        with self.tx() as tx:
+            tx.binding_expiry(user_id, binding)
+            rows = tx.execute(f"SELECT scope FROM agent_sessions WHERE {tx.user}=? "
+                              f"AND {self._recoverable(tx)} ORDER BY sid", user_id)
+            return [Scope.parse(json.loads(row["scope"])) for row in rows]
 
     def renew(self, lease: Lease, seconds: float) -> float:
         # Count connection checkout, row lock and commit against the Mongo budget.
-        deadline = time.monotonic() + seconds
+        started = time.monotonic()
+        deadline = started + seconds
         if seconds <= 0 and self.mongo is not None:
             self.mongo.release(lease)
             self._writers.pop(lease, None)
         with self.owned(lease) as tx:
             if seconds <= 0:
-                tx.execute("UPDATE agent_sessions SET owner=NULL,expires=COALESCE("
+                tx.execute("UPDATE agent_sessions SET owner=NULL,binding=NULL,expires=COALESCE("
                            "(SELECT until_at FROM agent_dispatch_grants WHERE sid=?),0) WHERE sid=?",
                            lease.key, lease.key)
             else:
+                if tx.bound_until is not None:
+                    # A fresh heartbeat may have extended the binding since
+                    # the previous execution grant. Never write beyond it.
+                    seconds = min(seconds, tx.bound_until - tx.now())
+                    deadline = started + seconds
                 tx.execute("UPDATE agent_sessions SET expires=COALESCE((SELECT until_at FROM agent_dispatch_grants "
                            "WHERE sid=? AND until_at>?),?) WHERE sid=?", lease.key, tx.now() + seconds,
                            tx.now() + seconds, lease.key)
@@ -478,44 +671,55 @@ class Database:
             self.mongo.renew(lease, deadline - time.monotonic(), deadline=deadline)
         return deadline
 
-    def release(self, lease: Lease, delay: float = 0) -> None:
+    def release(self, lease: Lease, delay: float = 0) -> bool:
         if self.mongo is not None:
             writer = self._writers.pop(lease, None)
             # Missing binding or an ambiguous revocation cannot justify an
             # early handoff. PG expires naturally even if the worker dies.
             if writer is None:
-                return
+                return False
             writer.backend.release(lease)
-        self._release(lease, delay)
+        try:
+            return self._release(lease, delay)
+        except LostLease:
+            # The socket may already be gone. After Mongo release, relinquish
+            # this exact grant without changing business state or retry delays.
+            if lease.binding is None:
+                raise
+            self.abandon_reservation(lease)
+            return False
 
-    def defer_extraction(self, lease: Lease, run_id: str | None) -> None:
-        """Back off an unsent candidate without postponing a prompt or control."""
-        with self.owned(lease) as tx:
-            tx.execute("UPDATE agent_sessions SET ready=? WHERE sid=? "
-                       "AND EXISTS (SELECT 1 FROM agent_extractions WHERE sid=? AND (?='' OR rid=?)) "
-                       "AND NOT EXISTS (SELECT 1 FROM agent_inbox WHERE sid=? AND state IN ('pending','active'))",
-                       tx.now() + 1, lease.key, lease.key, run_id or "", run_id or "", lease.key)
+    def abandon_reservation(self, lease: Lease) -> None:
+        """Give up an unused SQL grant before log binding, or after confirmed log release."""
+        if lease in self._writers:
+            raise RuntimeError("cannot abandon a bound log writer")
+        with self.tx() as tx:
+            # A receiver may have just committed a short grant. Acquire the
+            # session lock before taking the grant snapshot for handoff.
+            tx.one("SELECT sid FROM agent_sessions WHERE sid=?" + tx.lock, lease.key)
+            guard = "binding IS NULL" if lease.binding is None else "binding=?"
+            args = () if lease.binding is None else (lease.binding,)
+            tx.execute("UPDATE agent_sessions SET owner=NULL,binding=NULL,expires=COALESCE("
+                       "(SELECT until_at FROM agent_dispatch_grants WHERE sid=?),0) "
+                       f"WHERE sid=? AND owner=? AND epoch=? AND {guard}",
+                       lease.key, lease.key, lease.worker, lease.epoch, *args)
 
-    def _release(self, lease: Lease, delay: float) -> None:
+    def _release(self, lease: Lease, delay: float) -> bool:
         # Take the row lock before taking the inbox snapshot. An overlapping
         # producer may have just committed while we waited for this row.
         with self.owned(lease) as tx:
             # A queued follow-up retains its own arrival across a voluntary yield.
             # Active recovery and explicit backoff still use the release deadline.
-            # Only a deferred extraction can leave a future ready time on a
-            # claimed session. An earlier operation check still takes priority.
             ready = tx.now() + delay
-            tx.execute("UPDATE agent_sessions SET owner=NULL,expires=COALESCE("
+            row = tx.one("UPDATE agent_sessions SET owner=NULL,binding=NULL,expires=COALESCE("
                        "(SELECT until_at FROM agent_dispatch_grants WHERE sid=?),0),ready=COALESCE("
                        "(SELECT CASE WHEN state='pending' AND kind='user.message' AND ?=0 "
                        "THEN received/1000.0 ELSE ? END FROM agent_inbox "
-                       "WHERE sid=? AND state IN ('pending','active') ORDER BY state,position LIMIT 1),"
-                       "CASE WHEN EXISTS (SELECT 1 FROM agent_extractions WHERE sid=?) "
-                       "THEN CASE WHEN ready>? THEN COALESCE((SELECT MIN(check_at) FROM agent_operations "
-                       "WHERE sid=? AND (result IS NULL OR cancel_requested=1) AND check_at<agent_sessions.ready),"
-                       "ready) ELSE ? END ELSE (SELECT MIN(check_at) FROM agent_operations "
-                       "WHERE sid=? AND (result IS NULL OR cancel_requested=1)) END) WHERE sid=?",
-                       lease.key, delay, ready, lease.key, lease.key, ready, lease.key, ready, lease.key, lease.key)
+                       "WHERE sid=? AND state IN ('pending','active','checking') ORDER BY state,position LIMIT 1),"
+                       "(SELECT MIN(check_at) FROM agent_operations "
+                       "WHERE sid=? AND (result IS NULL OR cancel_requested=1))) WHERE sid=? RETURNING ready,expires",
+                       lease.key, delay, ready, lease.key, lease.key, lease.key)
+            return row["ready"] is not None and max(row["ready"], row["expires"]) <= tx.now()
 
     def hold_receipt(self, batch: Batch, operation: str) -> bool:
         """Retain an early event until the original ACP response confirms the child binding."""
@@ -565,34 +769,22 @@ class Database:
         if writer is not None and (writer.pending or writer.uncertain):
             return False
         sid = lease.key
-        window = current_extraction(lease)
-        # Only this holder's live candidate call and locally queued follow-ups
-        # can overlap. Unknown writes, including other extractions, still block.
-        active = window.active if window else None
-        queued = (window.queued if window else ()) + (active[:1] if active else ())
-        live = ("AND NOT (method='memory.extract' AND cancel_requested=0 AND rid=? AND operation=?)"
-                if active else "")
-        deferred = f"AND rid NOT IN ({','.join('?' for _ in queued)})" if queued else ""
         return bool(tx.one(
             f"SELECT 1 FROM agent_sessions WHERE sid=? AND ready<=? AND NOT {self._unavailable_log()} "
             "AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE sid=? AND state IN ('active','blocked','suspended')) "
-            "AND NOT EXISTS (SELECT 1 FROM agent_operations WHERE sid=? AND (result IS NULL OR cancel_requested=1) "
-            f"{live}) AND NOT EXISTS (SELECT 1 FROM agent_extractions WHERE sid=? {deferred}) "
+            "AND NOT EXISTS (SELECT 1 FROM agent_operations WHERE sid=? AND (result IS NULL OR cancel_requested=1)) "
             "AND NOT EXISTS (SELECT 1 FROM agent_inbox WHERE sid=? AND state='held')",
-            sid, tx.now(), sid, sid, *(active or ()), sid, *queued, sid,
+            sid, tx.now(), sid, sid, sid,
         ))
 
     def start(self, lease: Lease, limit: int, select: Callable[[list[Json]], int] = assistant_prefix,
-              *, continuing: bool = False, admit: Callable[[], bool] | None = None,
-              saturated: tuple[str, ...] = ()) -> Batch | None:
+              *, continuing: bool = False, admit: Callable[[], bool] | None = None) -> Batch | None:
         """One active batch per main session, including recovery after eviction."""
         sid = lease.key
         with self.owned(lease) as tx:
             if self.mongo is not None and lease not in self._writers:
                 raise LostLease("Mongo writer not acquired")
             if continuing:
-                window = current_extraction(lease)
-                before = window.active if window else None
                 if not self._can_reuse(tx, lease):
                     return None
                 active = None
@@ -629,12 +821,20 @@ class Database:
             # Filter before LIMIT. A control-only reservation cannot take a model slot.
             allowed = ("AND kind IN ('run.cancel','memory.revoked','acp.decision') "
                        if isinstance(lease, ControlLease) else "")
-            rows = tx.execute("SELECT eid,body,received FROM agent_inbox WHERE sid=? AND state='pending' "
+            rows = tx.execute("SELECT eid,body,received,state FROM agent_inbox WHERE sid=? AND state IN ('pending','checking') "
                               f"{allowed}AND ((kind='run.cancel' AND operation IS NOT NULL) OR NOT EXISTS "
                               "(SELECT 1 FROM agent_runs WHERE sid=? AND state='blocked')) "
                               "ORDER BY CASE WHEN kind IN ('run.cancel','memory.revoked') THEN 0 "
                               "WHEN kind='acp.decision' THEN 1 ELSE 2 END, "
                               "position LIMIT ?", sid, sid, limit).fetchall()
+            if any(row["state"] == "checking" for row in rows):
+                for row in rows:
+                    if row["state"] == "checking":
+                        eid = row["eid"]
+                        if input_receipts.input_facts(tx, sid, eid) is None:
+                            tx.execute("UPDATE agent_questions SET answer=NULL WHERE sid=? AND answer=?", sid, eid)
+                        tx.execute("UPDATE agent_inbox SET state='done' WHERE sid=? AND eid=?", sid, eid)
+                rows = [row for row in rows if row["state"] == "pending"]
             if not rows:
                 return None
             rid = uuid4().hex
@@ -643,25 +843,20 @@ class Database:
             if not 1 <= count <= len(pending):
                 raise ValueError("invalid batch selection")
             events = pending[:count]
-            if continuing and events[0]["type"] not in _CONTROLS:
-                # A second prompt competes from its own arrival, not from the
-                # original lease's ready time. Never lock a second session here.
-                filters, params = self._candidate_filter(tx, saturated)
-                if tx.one("SELECT 1 FROM agent_sessions WHERE ready<=? AND expires<=? AND sid<>? "
-                          f"{filters}LIMIT 1", min(rows[0]["received"] / 1000, tx.now()), tx.now(), sid, *params):
-                    return None
             slots = ",".join("?" for _ in events)
             # A long thread-pool or row-lock wait can outlast the reuse window.
-            if continuing and before and window.active != before and not self._can_reuse(tx, lease):
-                # The previous request may have timed out while selecting the batch.
-                return None
             if continuing and admit is not None and not admit():
                 return None
-            tx.execute(f"UPDATE agent_inbox SET state='active',run=? WHERE sid=? AND eid IN ({slots})",
-                       rid, sid, *(row["eid"] for row in rows[:len(events)]))
-            tx.execute("INSERT INTO agent_runs(sid,rid,state,attempt,started,base_seq) "
-                       "SELECT sid,?,'active',1,?,log_size FROM agent_sessions WHERE sid=?",
-                       rid, int(tx.now() * 1000), sid)
+            activate = f"UPDATE agent_inbox SET state='active',run=? WHERE sid=? AND eid IN ({slots})"
+            selected = (rid, sid, *(row["eid"] for row in rows[:count]))
+            start = ("INSERT INTO agent_runs(sid,rid,state,attempt,started,base_seq,stream_started) "
+                     "SELECT sid,?,'active',1,?,log_size,0 FROM agent_sessions WHERE sid=?")
+            args = rid, int(tx.now() * 1000), sid
+            if tx.postgres:
+                tx.execute(f"WITH claimed AS ({activate}) {start}", *selected, *args)
+            else:
+                tx.execute(activate, *selected)
+                tx.execute(start, *args)
             return Batch(lease, rid, events, 1, max(0, int(tx.now() * 1000) - rows[0]["received"]),
                          output_floor=tx.outputs, expires=tx.expires)
 
@@ -746,12 +941,7 @@ class Database:
         """Persist already available events together, retaining each delivery ID."""
         if not outputs:
             return []
-        acp = batch.events and "acp" in batch.events[0]
-        if (self.pg and acp and batch.events[0]["acp"].get("turnId")
-                and len(outputs) == 1 and outputs[0][0] == "text"):
-            with self.tx(single=True) as tx:
-                return queue_text(tx, batch, outputs[0][1])
-        with (self.tx() if self.pg and not acp else self.owned(batch.lease)) as tx:
+        with self.owned(batch.lease) as tx:
             return self._emit(tx, batch, outputs)
 
     def emit(self, batch: Batch, kind: str, payload: Json) -> Json | None:
@@ -759,20 +949,17 @@ class Database:
         return outputs[0] if outputs else None
 
     def finish(self, batch: Batch, kind: str, payload: Json, *, silent: bool = False,
-               device_receipts: dict[str, int] | None = None, extraction_ids: list[str] | None = None,
-               clear_extractions: bool = False) -> bool:
-        """Commit the reply and return whether its candidate extraction was queued."""
+               device_receipts: dict[str, int] | None = None) -> str | None:
         sid, rid = batch.lease.key, batch.run_id
-        candidate = None
         writer = self._writers.get(batch.lease)
         outcome = _settlement.get()
-        pending = None
+        pending = envelope = None
         with self.owned(batch.lease) as tx:
             if self.mongo is not None and writer is None:
                 raise LostLease("Mongo writer not acquired")
             if kind == "error" and batch.events[0].get("acp", {}).get("background"):
                 self._suspend(tx, batch)
-                return False
+                return
             # A control-only batch must not rewrite unchanged log metadata.
             acp = "acp" in batch.events[0]
             log_size = None
@@ -783,26 +970,22 @@ class Database:
                 if acp:
                     log_size = writer.size
             if acp:
-                finish_acp(tx, batch, kind, payload, silent, log_size=log_size)
+                envelope = finish_acp(tx, batch, kind, payload, silent, log_size=log_size)
             elif not silent:
                 self._emit(tx, batch, [(kind, payload)])
-            if clear_extractions or batch.events[0]["type"] == "memory.revoked":
-                tx.execute("DELETE FROM agent_extractions WHERE sid=?", sid)
-            elif extraction_ids and kind == "completed" and not silent:
-                # Check this particular run's stop before _retire_stops consumes it.
-                target = ("body::jsonb->'payload'->>'runId'" if self.pg else "json_extract(body,'$.payload.runId')")
-                candidate = tx.one(
-                    "INSERT INTO agent_extractions(sid,rid,input_ids) SELECT ?,?,? WHERE NOT EXISTS "
-                    "(SELECT 1 FROM agent_inbox WHERE sid=? AND state IN ('pending','active') "
-                    f"AND (kind='memory.revoked' OR (kind='run.cancel' AND operation IS NULL AND {target}=?))) "
-                    "ON CONFLICT DO NOTHING RETURNING EXISTS (SELECT 1 FROM agent_extractions "
-                    "WHERE sid=? AND rid<>?) AS older", sid, rid, encode(extraction_ids), sid, rid, sid, rid,
-                )
-            if kind == "cancelled" or batch.events[0].get("acp", {}).get("turnId"):
+            if not acp and kind == "cancelled":
                 self._retire_stops(tx, sid, rid)
             finish_receipts(tx, batch, kind, payload, silent, device_receipts)
+            retire = "UPDATE agent_inbox SET state='done' WHERE sid=? AND run=? AND state='active'"
+            clear = "UPDATE agent_delegations SET reader=NULL,read_seq=NULL WHERE sid=? AND reader=?"
             finish = "UPDATE agent_runs SET state=?,finished=? WHERE sid=? AND rid=? AND state='active'"
             args = kind, int(tx.now() * 1000), sid, rid
+            if tx.postgres:
+                finish = f"WITH retired AS ({retire}), cleared AS ({clear}) {finish}"
+                args = sid, rid, sid, rid, *args
+            else:
+                tx.execute(retire, sid, rid)
+                tx.execute(clear, sid, rid)
             # A control can borrow a saturated tenant's slot. Do not turn it into a chat slot.
             if (outcome is not None and outcome.batch is batch
                     and batch.events[0]["type"] not in _CONTROLS):
@@ -812,9 +995,11 @@ class Database:
                     "AND (result IS NULL OR cancel_requested=1)) AS due",
                     *args, sid, sid, tx.now(),
                 )
+                settled = pending is not None
             else:
-                tx.execute(finish, *args)
-            tx.execute("UPDATE agent_inbox SET state='done' WHERE sid=? AND run=? AND state='active'", sid, rid)
+                settled = tx.execute(finish, *args).rowcount == 1
+            if not settled:
+                raise LostLease("run no longer active")
             if batch.events[0]["type"] == "run.cancel" and batch.events[0]["payload"].get("operationId"):
                 # A concurrent main stop could not activate the blocked run
                 # while the independent child cancellation was active.
@@ -832,25 +1017,7 @@ class Database:
                 outcome.completed_at = time.monotonic()
                 outcome.pending = bool(pending["backlog"])
             outcome.due = bool(pending["due"])
-            outcome.extraction_queued = candidate is not None
-        if candidate is not None and (window := current_extraction(batch.lease)) is not None:
-            window.older = bool(candidate["older"])
-        return candidate is not None
-
-    def extraction_backlog(self, lease: Lease, batch: Batch | None) -> bool:
-        """A scheduling hint only. start() rechecks all admission conditions."""
-        outcome = _settlement.get()
-        if outcome is not None and outcome.batch is batch and outcome.pending:
-            return True
-        with self.tx(single=True) as tx:
-            return bool(tx.one("SELECT 1 FROM agent_inbox WHERE sid=? AND state='pending' LIMIT 1", lease.key))
-
-    @staticmethod
-    def note_extraction_backlog(batch: Batch) -> None:
-        """Only the original, committed turn may extend its own reuse hint."""
-        outcome = _settlement.get()
-        if outcome is not None and outcome.batch is batch and outcome.extraction_queued:
-            outcome.pending = True
+        return envelope
 
     @staticmethod
     def _pending_stops(tx: Tx, sid: str, rid: str) -> list[str]:
@@ -865,10 +1032,24 @@ class Database:
             tx.execute("UPDATE agent_inbox SET state='done',run=? WHERE sid=? AND eid=?", rid, sid, eid)
 
     def _suspend(self, tx: Tx, batch: Batch) -> None:
-        if self.mongo is not None:
-            self._writers[batch.lease].suspend(tx, batch.run_id)
         sid, rid = batch.lease.key, batch.run_id
         state, notice = interruption(batch)
+        if state == "blocked" and batch.lease.binding is not None:
+            # An interactive RPC cannot wait for operator replay. A disputed
+            # Mongo commit must be resolved before reaching this boundary.
+            if self.mongo is not None:
+                self._writers[batch.lease].settle(tx)
+            submitted = "deviceInput" in batch.events[0]["payload"] and tx.one(
+                "SELECT 1 FROM agent_operations WHERE sid=? AND rid=? AND method='input.respond'", sid, rid)
+            kind = "device_input_error" if submitted else "error"
+            finish_acp(tx, batch, kind, {"uncertain": bool(submitted)}, False)
+            tx.execute("UPDATE agent_runs SET state='interrupted',finished=? WHERE sid=? AND rid=?",
+                       int(tx.now() * 1000), sid, rid)
+            tx.execute("UPDATE agent_inbox SET state='done' WHERE sid=? AND run=? AND state='active'", sid, rid)
+            tx.execute("UPDATE agent_delegations SET reader=NULL,read_seq=NULL WHERE sid=? AND reader=?", sid, rid)
+            return
+        if self.mongo is not None:
+            self._writers[batch.lease].suspend(tx, rid)
         self._emit(tx, batch, [("interrupted", notice)])
         tx.execute("UPDATE agent_runs SET state=?,suspend_seq="
                    "(SELECT log_size FROM agent_sessions WHERE sid=?) WHERE sid=? AND rid=?", state, sid, sid, rid)
@@ -903,7 +1084,7 @@ class Database:
             if not can_resume(tx, sid, rid, row["log_size"]):
                 return False
             self.activate_run(tx, sid, rid, row["log_size"])
-            tx.execute("UPDATE agent_sessions SET owner=NULL,expires=0,ready=? WHERE sid=?", tx.now(), sid)
+            tx.execute("UPDATE agent_sessions SET owner=NULL,binding=NULL,expires=0,ready=? WHERE sid=?", tx.now(), sid)
             return True
 
     @staticmethod
@@ -914,239 +1095,97 @@ class Database:
                    log_size, log_size, sid, rid)
         tx.execute("UPDATE agent_inbox SET state='active' WHERE sid=? AND run=? AND state='suspended'", sid, rid)
 
-    @staticmethod
-    def _install_output_queue(tx: Tx) -> None:
-        """Register pending sessions in the transaction that inserts each outbox packet."""
-        if tx.postgres:
-            if tx.one("SELECT 1 FROM pg_trigger WHERE tgrelid='agent_outbox'::regclass "
-                      "AND tgname='agent_output_enqueued'"):
-                return
-            # Lock an existing queue row without rewriting it. A publisher can
-            # remove that row when drained, so DO NOTHING alone can lose a wake.
-            tx.execute("""
-                CREATE OR REPLACE FUNCTION agent_enqueue_output() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN
-                    INSERT INTO agent_output_queue(sid,ready)
-                    VALUES (NEW.sid,EXTRACT(EPOCH FROM clock_timestamp()))
-                    ON CONFLICT (sid) DO UPDATE SET ready=excluded.ready WHERE FALSE;
-                    RETURN NULL;
-                END;
-                $$
-            """)
-            tx.execute("CREATE TRIGGER agent_output_enqueued AFTER INSERT ON agent_outbox "
-                       "FOR EACH ROW WHEN (NEW.sent=0) EXECUTE FUNCTION agent_enqueue_output()")
-        else:
-            if tx.one("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='agent_output_enqueued'"):
-                return
-            tx.execute("""
-                CREATE TRIGGER agent_output_enqueued AFTER INSERT ON agent_outbox WHEN NEW.sent=0 BEGIN
-                    INSERT INTO agent_output_queue(sid,ready) VALUES (NEW.sid,(julianday('now')-2440587.5)*86400)
-                    ON CONFLICT (sid) DO NOTHING;
-                END
-            """)
-        # Only the initial upgrade needs a backfill. Sent history stays untouched.
-        tx.execute("INSERT INTO agent_output_queue(sid,ready) "
-                   "SELECT DISTINCT sid,0 FROM agent_outbox WHERE sent=0 ON CONFLICT (sid) DO NOTHING")
+    def stream_state(self, batch: Batch) -> str:
+        """A previous run attempt may have emitted text, even if no terminal was committed."""
+        with self.owned(batch.lease) as tx:
+            row = tx.one("SELECT stream_started FROM agent_runs WHERE sid=? AND rid=? AND state='active'",
+                         batch.lease.key, batch.run_id)
+            if not row:
+                raise LostLease("run no longer active")
+            return {0: "ready", 1: "started"}.get(row["stream_started"], "unknown")
 
-    def claim_outputs(self, limit: int, seconds: float = 3) -> tuple[str, list[Json]]:
-        """Lease whole sessions, returning a bounded prefix of each before any network I/O."""
-        if limit < 1:
-            return "", []
-        owner = uuid4().hex
-        events, empty = [], []
-        with self.tx(single=self.pg) as tx:
-            if self.pg:
-                rows = tx.execute("""
-                    WITH due AS (
-                        SELECT sid FROM agent_output_queue
-                        WHERE ready<=EXTRACT(EPOCH FROM statement_timestamp())
-                        ORDER BY ready,sid LIMIT ? FOR UPDATE SKIP LOCKED
-                    ), claimed AS (
-                        UPDATE agent_output_queue SET owner=?, ready=EXTRACT(EPOCH FROM clock_timestamp())+?
-                        WHERE sid IN (SELECT sid FROM due) RETURNING sid
-                    )
-                    SELECT c.sid,page.body FROM claimed c LEFT JOIN LATERAL (
-                        SELECT seq,body FROM agent_outbox WHERE sid=c.sid AND sent=0 ORDER BY seq
-                        LIMIT (SELECT ? / NULLIF(COUNT(*),0) FROM claimed)
-                    ) page ON TRUE ORDER BY c.sid,page.seq
-                """, limit, owner, seconds, limit)
-                for row in rows:
-                    if row["body"] is None:
-                        empty.append(row["sid"])
-                    else:
-                        events.append(json.loads(row["body"]))
-            else:
-                sessions = tx.execute("UPDATE agent_output_queue SET owner=?,ready=? WHERE sid IN "
-                                      "(SELECT sid FROM agent_output_queue WHERE ready<=? ORDER BY ready,sid LIMIT ?) "
-                                      "RETURNING sid", owner, tx.now() + seconds, tx.now(), limit).fetchall()
-                for session in sessions:
-                    rows = tx.execute("SELECT body FROM agent_outbox WHERE sid=? AND sent=0 ORDER BY seq LIMIT ?",
-                                      session["sid"], limit // len(sessions)).fetchall()
-                    if not rows:
-                        empty.append(session["sid"])
-                    events.extend(json.loads(row["body"]) for row in rows)
-        if empty:
-            # An older publisher can drain a session without retiring its queue entry.
-            self._settle_outputs({sid: [] for sid in empty}, owner, None)
-        return owner, events
+    def mark_stream_started(self, batch: Batch) -> None:
+        """Fence the first live write once. No chunk or byte cursor is persisted."""
+        with self.owned(batch.lease) as tx:
+            if not tx.one("UPDATE agent_runs SET stream_started=1 WHERE sid=? AND rid=? "
+                          "AND state='active' AND COALESCE(stream_started,0)=0 RETURNING rid", batch.lease.key, batch.run_id):
+                raise LostLease("run no longer active or stream already started")
 
-    def unsent(self, limit: int) -> list[Json]:
+    def pending_outputs(self, sid: str, binding: str, limit: int = 64) -> list[Json]:
         with self.tx(single=True) as tx:
-            # Session locks serialize inserts. Sequence numbers from different
-            # sessions are unrelated and must not determine priority.
-            order = "dispatch_order,sid,seq" if self.pg else "rowid"
-            rows = tx.execute(f"SELECT body FROM agent_outbox WHERE sent=0 ORDER BY {order} LIMIT ?", limit)
+            rows = tx.execute(
+                f"SELECT o.body FROM agent_sessions s JOIN agent_bindings b ON b.user_id={tx.user} "
+                f"JOIN agent_outbox o ON o.sid=s.sid WHERE s.sid=? AND b.binding=? AND b.expires>{tx.clock} "
+                "AND (b.sid IS NULL OR b.sid=s.sid) AND o.sent=0 ORDER BY o.seq LIMIT ?", sid, binding, limit)
             return [json.loads(row["body"]) for row in rows]
 
-    def extend_outputs(self, owner: str, events: list[Json]) -> bool:
-        """Keep a slow Redis page live without reclaiming an expired lease."""
-        sids = sorted({Scope.parse(event["scope"]).key for event in events})
-        slots = ",".join("?" for _ in sids)
+    def confirm_output(self, sid: str, binding: str, seq: int, event_id: str) -> bool:
+        """Only the current connection may confirm; never skip a still-pending predecessor."""
+        with self.tx(single=True) as tx:
+            share = " FOR SHARE OF b" if self.pg else ""
+            return bool(tx.one(
+                "UPDATE agent_outbox SET sent=1 WHERE sid=? AND seq=? AND eid=? AND sent>=0 "
+                "AND NOT EXISTS (SELECT 1 FROM agent_outbox WHERE sid=? AND seq<? AND sent=0) "
+                f"AND EXISTS (SELECT 1 FROM agent_sessions s JOIN agent_bindings b ON b.user_id={tx.user} "
+                f"WHERE s.sid=? AND b.binding=? AND (b.sid IS NULL OR b.sid=s.sid) AND b.expires>{tx.clock}{share}) "
+                "RETURNING seq",
+                sid, seq, event_id, sid, seq, sid, binding))
+
+    def rpc_authority(self, scope: Scope, rpc_id: str, operation: str) -> float:
+        """Use the original call's generation, never the latest writer's identity."""
         with self.tx() as tx:
-            rows = tx.execute(f"SELECT sid,ready FROM agent_output_queue WHERE sid IN ({slots}) AND owner=? "
-                              "ORDER BY sid" + tx.lock, *sids, owner).fetchall()
-            now = tx.now()
-            live = [row["sid"] for row in rows if row["ready"] > now]
-            if live:
-                slots = ",".join("?" for _ in live)
-                tx.execute(f"UPDATE agent_output_queue SET ready=? WHERE sid IN ({slots})", now + 3, *live)
-            return bool(live)
-
-    def release_outputs(self, owner: str, events: list[Json]) -> None:
-        """Return only this owner's sessions without settling any packet or ACK."""
-        if events:
-            self._settle_outputs({Scope.parse(e["scope"]).key: [] for e in events}, owner, None)
-
-    def mark_sent(self, events: list[Json], retry_seconds: float | None = None, *, owner: str | None = None) -> int:
-        """Fence stale publishers and advance the repair watermark with the same commit."""
-        if not events:
-            return 0
-        grouped: dict[str, list[Json]] = {}
-        for event in events:
-            grouped.setdefault(Scope.parse(event["scope"]).key, []).append(event)
-        return self._settle_outputs(grouped, owner, retry_seconds)
-
-    def _settle_outputs(self, grouped: dict[str, list[Json]], owner: str | None, retry_seconds: float | None) -> int:
-        with self.tx() as tx:
-            slots = ",".join("?" for _ in grouped)
-            fence = "owner IS NULL" if owner is None else "owner=?"
-            args = () if owner is None else (owner,)
-            rows = tx.execute(f"SELECT sid,ready FROM agent_output_queue WHERE sid IN ({slots}) AND {fence} "
-                              "ORDER BY sid" + tx.lock, *grouped, *args).fetchall()
-            # Read the database clock only after waiting for any concurrent enqueue.
-            now = tx.now()
-            sids = [r["sid"] for r in rows if owner is None or r["ready"] > now]
-            if not sids:
-                return 0
-            eids = [e["eventId"] for sid in sids for e in grouped[sid]]
-            sent = 0
-            if eids:
-                slots = ",".join("?" for _ in eids)
-                sent = tx.execute(f"UPDATE agent_outbox SET sent=1 WHERE sent=0 AND eid IN ({slots})", *eids).rowcount
-            slots = ",".join("?" for _ in sids)
-            drained = tx.execute(f"DELETE FROM agent_output_queue WHERE sid IN ({slots}) AND NOT EXISTS "
-                                 "(SELECT 1 FROM agent_outbox WHERE sid=agent_output_queue.sid AND sent=0)",
-                                 *sids).rowcount
-            if drained < len(sids):
-                tx.execute(f"UPDATE agent_output_queue SET owner=NULL,ready=? WHERE sid IN ({slots})", now, *sids)
-            if retry_seconds is None:
-                return sent
-            # One row per session, updated once per publication batch. A busy
-            # session must not keep postponing repair of its first gap.
-            high = {sid: max(e["sequence"] for e in grouped[sid]) for sid in sids}
-            due = now + retry_seconds
-            values = ",".join("(?,?,?)" for _ in high)
-            tx.execute("INSERT INTO agent_output_progress(sid,published,retry_at) VALUES " + values +
-                       " ON CONFLICT(sid) DO UPDATE SET published=excluded.published,retry_at=CASE "
-                       "WHEN agent_output_progress.confirmed=agent_output_progress.published "
-                       "THEN excluded.retry_at ELSE agent_output_progress.retry_at END "
-                       "WHERE excluded.published>agent_output_progress.published",
-                       *(v for sid in sorted(high) for v in (sid, high[sid], due)))
-            return sent
-
-    def due_outputs(self, limit: int, retry_seconds: float) -> dict[str, int]:
-        """Reserve a bounded set of lagging sessions. No SQL lock during Redis I/O."""
-        with self.tx(single=self.pg) as tx:
-            if self.pg:
-                rows = tx.execute("WITH due AS (SELECT sid FROM agent_output_progress WHERE confirmed<published "
-                                  "AND retry_at<=EXTRACT(EPOCH FROM statement_timestamp()) "
-                                  "ORDER BY retry_at,sid LIMIT ? FOR UPDATE SKIP LOCKED) "
-                                  "UPDATE agent_output_progress SET retry_at=EXTRACT(EPOCH FROM clock_timestamp())+? "
-                                  "WHERE sid IN (SELECT sid FROM due) RETURNING sid,confirmed", limit, retry_seconds)
-                return {r["sid"]: r["confirmed"] for r in rows}
-            rows = tx.execute("SELECT sid,confirmed FROM agent_output_progress WHERE confirmed<published AND retry_at<=? "
-                              "ORDER BY retry_at,sid LIMIT ?",
-                              tx.now(), limit).fetchall()
-            keys = [r["sid"] for r in rows]
-            if keys:
-                slots = ",".join("?" for _ in keys)
-                tx.execute(f"UPDATE agent_output_progress SET retry_at=? WHERE sid IN ({slots})",
-                           tx.now() + retry_seconds, *keys)
-            return {r["sid"]: r["confirmed"] for r in rows}
-
-    def reconcile_outputs(self, received: dict[str, int], limit: int) -> list[Json]:
-        """Persist cumulative ACKs, then replay the oldest unconfirmed prefix per session."""
-        if not received:
-            return []
-        with self.tx() as tx:
-            # One cumulative update for the batch. In the normal case no
-            # packet bodies are loaded. Limit reads independently for each gap.
-            values = ",".join("(?,?)" for _ in received)
-            slots = ",".join("?" for _ in received)
-            if tx.postgres:
-                # Match the publisher's SID order even if UPDATE ... FROM uses a hash join.
-                tx.execute(f"SELECT sid FROM agent_output_progress WHERE sid IN ({slots}) ORDER BY sid FOR UPDATE",
-                           *received)
-            tx.execute(f"WITH a(sid,seq) AS (VALUES {values}) UPDATE agent_output_progress AS p "
-                       "SET confirmed=a.seq FROM a WHERE p.sid=a.sid AND a.seq>p.confirmed AND a.seq<=p.published",
-                       *(v for sid in sorted(received) for v in (sid, received[sid])))
-            gaps = tx.execute("SELECT sid,confirmed,published FROM agent_output_progress "
-                              f"WHERE confirmed<published AND sid IN ({slots})", *received).fetchall()
-            events = []
-            for row in gaps:
-                rows = tx.execute("SELECT body FROM agent_outbox WHERE sid=? AND seq>? AND seq<=? "
-                                  "AND sent=1 ORDER BY seq LIMIT ?", row["sid"], row["confirmed"],
-                                  row["published"], limit)
-                events.extend(json.loads(r["body"]) for r in rows)
-            return events
+            owner = tx.one("SELECT expires,binding,epoch FROM agent_sessions WHERE sid=? AND owner IS NOT NULL"
+                           + tx.lock, scope.key)
+            if not owner:
+                return 0.0
+            call = tx.one("SELECT rid,epoch,deadline FROM agent_acp_calls WHERE sid=? AND rpc=? "
+                          "AND operation=? AND binding IS NULL AND reply IS NULL", scope.key, rpc_id, operation)
+            if not call or call["epoch"] != owner["epoch"] or not call["rid"]:
+                return 0.0
+            return self._dispatch_grant(tx, scope, call["rid"], call["epoch"], operation, owner, call["deadline"])
 
     def dispatch_remaining(self, scope: Scope, rid: str, epoch: int, operation: str) -> float:
         """Adjudicate at the receiver's request, even before a new writer sends its first RPC."""
         with self.tx() as tx:
-            row = tx.one("SELECT expires FROM agent_sessions WHERE sid=? AND epoch=? AND owner IS NOT NULL"
+            row = tx.one("SELECT expires,binding FROM agent_sessions WHERE sid=? AND epoch=? AND owner IS NOT NULL"
                          + tx.lock, scope.key, epoch)
-            # Run settlement may have completed while the session lock was
-            # contended. Read its state in a new statement under that lock.
-            clock = "EXTRACT(EPOCH FROM clock_timestamp())" if self.pg else str(tx.now())
-            target = ("i.body::jsonb->'payload'->>'runId'" if self.pg else "json_extract(i.body,'$.payload.runId')")
-            if not row or not tx.one(
-                "SELECT 1 FROM agent_runs r WHERE r.sid=? AND r.rid=? AND "
-                "(r.state='active' OR EXISTS (SELECT 1 FROM agent_operations o WHERE o.sid=r.sid "
-                "AND o.rid=r.rid AND o.operation=? AND o.method='session.cancel' AND o.result IS NULL) "
-                "OR (r.state='completed' AND EXISTS (SELECT 1 FROM agent_operations o JOIN agent_extractions e "
-                "ON e.sid=o.sid AND e.rid=o.rid WHERE o.sid=r.sid AND o.rid=r.rid AND o.operation=? "
-                "AND o.method='memory.extract' AND o.result IS NULL "
-                "AND o.request=('{\"candidatesOnly\":true,\"inputIds\":' || e.input_ids || '}')) AND NOT EXISTS "
-                "(SELECT 1 FROM agent_inbox i WHERE i.sid=r.sid AND i.state IN ('pending','active') "
-                f"AND (i.kind='memory.revoked' OR (i.kind='run.cancel' AND i.operation IS NULL AND {target}=r.rid)))) "
-                "OR EXISTS (SELECT 1 FROM agent_stop_probes p JOIN agent_acp_calls a "
-                "ON a.sid=p.sid AND a.operation=p.operation JOIN agent_operations o "
-                "ON o.sid=p.sid AND o.operation=p.target WHERE p.sid=r.sid AND o.rid=r.rid "
-                f"AND p.operation=? AND p.epoch=? AND a.reply IS NULL AND a.deadline>1000*{clock} "
-                "AND o.method IN ('session.start','session.send') AND o.cancel_requested=1))",
-                scope.key, rid, operation, operation, operation, epoch,
-            ):
+            return self._dispatch_grant(tx, scope, rid, epoch, operation, row)
+
+    def _dispatch_grant(self, tx: Tx, scope: Scope, rid: str, epoch: int, operation: str,
+                        row: Any, deadline: int | None = None) -> float:
+        # Run settlement may have completed while the session lock was
+        # contended. Read its state in a new statement under that lock.
+        clock = "EXTRACT(EPOCH FROM clock_timestamp())" if self.pg else str(tx.now())
+        if not row or not tx.one(
+            "SELECT 1 FROM agent_runs r WHERE r.sid=? AND r.rid=? AND "
+            "(r.state='active' OR EXISTS (SELECT 1 FROM agent_operations o WHERE o.sid=r.sid "
+            "AND o.rid=r.rid AND o.operation=? AND o.method='session.cancel' AND o.result IS NULL) "
+            "OR EXISTS (SELECT 1 FROM agent_stop_probes p JOIN agent_acp_calls a "
+            "ON a.sid=p.sid AND a.operation=p.operation JOIN agent_operations o "
+            "ON o.sid=p.sid AND o.operation=p.target WHERE p.sid=r.sid AND o.rid=r.rid "
+            f"AND p.operation=? AND p.epoch=? AND a.reply IS NULL AND a.deadline>1000*{clock} "
+            "AND o.method IN ('session.start','session.send') AND o.cancel_requested=1))",
+            scope.key, rid, operation, operation, epoch,
+        ):
+            return 0.0
+        # The receiver measures from BEFORE queueing the request. Never
+        # hand off the epoch during the remaining life of a positive reply.
+        # A fixed window lets the peer enforce the same deadline through
+        # its transaction commit. Never grant a shorter undisclosed TTL.
+        expiry = row["expires"]
+        if deadline is not None:
+            expiry = min(expiry, deadline / 1000)
+        if row["binding"] is not None:
+            try:
+                expiry = min(expiry, tx.binding_expiry(scope.user_id, row["binding"], scope.key))
+            except LostLease:
                 return 0.0
-            # The receiver measures from BEFORE queueing the request. Never
-            # hand off the epoch during the remaining life of a positive reply.
-            # A fixed window lets the peer enforce the same deadline through
-            # its transaction commit. Never grant a shorter undisclosed TTL.
-            if row["expires"] - tx.now() < DISPATCH_SECONDS:
-                return 0.0
-            tx.execute("INSERT INTO agent_dispatch_grants(sid,until_at) VALUES(?,?) ON CONFLICT(sid) "
-                       "DO UPDATE SET until_at=excluded.until_at WHERE agent_dispatch_grants.until_at<excluded.until_at",
-                       scope.key, tx.now() + DISPATCH_SECONDS)
-            return DISPATCH_SECONDS
+        if expiry - tx.now() < DISPATCH_SECONDS:
+            return 0.0
+        tx.execute("INSERT INTO agent_dispatch_grants(sid,until_at) VALUES(?,?) ON CONFLICT(sid) "
+                   "DO UPDATE SET until_at=excluded.until_at WHERE agent_dispatch_grants.until_at<excluded.until_at",
+                   scope.key, tx.now() + DISPATCH_SECONDS)
+        return DISPATCH_SECONDS
 
 
 class SessionStore:

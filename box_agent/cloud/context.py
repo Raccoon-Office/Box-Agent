@@ -4,12 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import OrderedDict
-from contextlib import aclosing
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Awaitable, Callable
 
 from ..device_delegation import DeviceDelegations, TOOL_NAMES
+from ..llm.base import closing_llm_stream
 from ..llm.llm_wrapper import LLMClient
 from ..memory import external_memory_block, project_memory_system
 from ..schema import Message
@@ -18,7 +18,6 @@ from .contracts import Json, encode
 from .delegation import SessionExecutor, memory_entries, scalar_fields
 from .notifications import capability_catalog
 from .plans import check_trigger
-from .remote_io import model_chunks, resume
 
 
 def _runtime_facts(snapshot: Json) -> Json:
@@ -157,10 +156,9 @@ class ContextClient:
         return getattr(self.client, key)
 
     async def generate_stream(self, *, messages: list[Message], **kwargs: Any):
-        await resume("model")
         if self._clear_estimates is not None:
             self._clear_estimates()
-        # A subsequent model step may start before the periodic control poll.
+        # A model step can race with delivery of a stop or revocation.
         if self.refresh and await self.refresh():
             raise BackendError("run_cancelled")
         projected = list(messages)
@@ -180,7 +178,7 @@ class ContextClient:
                 and not self.devices.has_current_directory and kwargs.get("tools")):
             kwargs["tools"] = [t for t in kwargs["tools"] if t.name != TOOL_NAMES["session.start"]]
         source = self.client.generate_stream(messages=projected, **kwargs)
-        async with aclosing(model_chunks(source, stream_text=True)) as stream:
+        async with closing_llm_stream(source) as stream:
             async for chunk in stream:
                 yield chunk
 
@@ -196,7 +194,6 @@ class AssistantContextBuilder:
 
     def revoke(self, executor: SessionExecutor, context: RunContext | None) -> None:
         executor.memory_allowed = False
-        executor.memory_unavailable = False
         if executor.memory is not None:
             executor.memory.revoke()
         self._cache.pop(executor.batch.lease.key, None)
@@ -224,9 +221,6 @@ class AssistantContextBuilder:
             if result.get("enabled") is not True:
                 self.revoke(executor, context)
                 return
-            if result.get("needsInitialization") is True:
-                if await self.check_controls(executor, context) or not executor.memory_allowed:
-                    return
             if result.get("unchanged") and cached and result.get("version") == cached.get("version"):
                 context.memory = dict(cached)
             else:
@@ -238,31 +232,17 @@ class AssistantContextBuilder:
                 self._cache.move_to_end(sid)
                 if len(self._cache) > self.cache_size:
                     self._cache.popitem(last=False)
-            if result.get("needsInitialization") is True:
-                # The memory service applies consent, resolves references and extracts candidates.
-                await executor.call("memory.initialize", {
-                    "days": 30, "sources": ["authorized_cloud_inputs", "questionnaire"], "candidatesOnly": True,
-                }, key="initial:" + str(result.get("version")))
-        except BackendError as exc:
+        except BackendError:
             self.revoke(executor, context)
-            # A transient outage disables memory for this run, but cannot
-            # withdraw consent for already queued candidates from earlier turns.
-            executor.memory_unavailable = exc.code == "backend_unavailable"
             context.facts["memoryUnavailable"] = True
 
     async def build(self, executor: SessionExecutor) -> RunContext:
         ctx = RunContext(input_ids=frozenset(e["eventId"] for e in executor.batch.events))
         if len(ctx.input_ids) > 1:
             ctx.facts["newUserMessages"] = len(ctx.input_ids)
-        # Overlap the local snapshot with 2c without holding a connection across HTTP.
-        local = asyncio.create_task(asyncio.to_thread(executor.store.context_facts, executor.batch.lease))
-        try:
-            await self._snapshot(executor, ctx)
-            children, pending = await local
-        finally:
-            if not local.done():
-                local.cancel()
-            await asyncio.gather(local, return_exceptions=True)
+        await self._snapshot(executor, ctx)
+        children, pending = await executor.backend.startup_facts(executor)
+        await self._memory(executor, ctx)
         for child in children:
             device_id = child["deviceId"]
             label = executor.names.label(device_id, child["progress"].get("deviceName"))
@@ -289,28 +269,3 @@ class AssistantContextBuilder:
             if event["type"] == "timer.triggered" or exc.code in ("permission_denied", "stale_operation"):
                 raise
             ctx.facts["contextUnavailable"] = True
-        await self._memory(executor, ctx)
-
-    def extraction_ids(self, executor: SessionExecutor) -> list[str]:
-        if not self.memory_enabled or not executor.memory_allowed:
-            return []
-        return [e["eventId"] for e in executor.batch.events
-                if e["type"] in ("user.message", "user.supplement")
-                and not e.get("acp", {}).get("background")
-                and not {"decision", "deviceInput", "userDecision"}.intersection(e["payload"])]
-
-    async def extract(self, executor: SessionExecutor, ids: list[str] | None = None) -> bool:
-        if ids is None:
-            ids = self.extraction_ids(executor)
-        if not self.memory_enabled or not ids or not executor.memory_allowed:
-            return False
-        try:
-            # The reservation checks pending controls under the session lock.
-            await executor.call("memory.extract", {"inputIds": ids, "candidatesOnly": True})
-        except BackendError as exc:
-            if exc.code == "memory_revoked":
-                self.revoke(executor, None)
-            elif exc.code not in ("run_cancelled", "extraction_deferred"):
-                raise
-            return False
-        return True

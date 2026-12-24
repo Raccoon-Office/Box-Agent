@@ -66,21 +66,15 @@ def api_with(db, replies, calls):
 
 
 @pytest.mark.asyncio
-async def test_refresh_cache_cold_start_extraction_and_revocation(db, batch, enqueue):
+async def test_authorized_snapshot_version_cache_and_revocation(db, batch, enqueue):
     calls = []
     replies = {"memory.snapshot": dict(enabled=True, version="1", instructions="English",
-                                        index=["finance"], needsInitialization=True)}
+                                        index=["finance"])}
     api = api_with(db, replies, calls)
     builder = AssistantContextBuilder()
     current = SessionExecutor(api, batch)
     first = await builder.build(current)
-    init = next(op for op in calls if op["method"] == "memory.initialize")
-    assert init["params"] == {"days": 30, "sources": ["authorized_cloud_inputs", "questionnaire"],
-                              "candidatesOnly": True}
-    await current.call("memory.write", {"path": "instructions.md", "content": "Chinese"})
-    await builder.extract(current)
-    assert calls[-1]["method"] == "memory.extract"
-    assert calls[-1]["params"]["inputIds"] == [batch.events[0]["eventId"]]
+    assert [op["method"] for op in calls] == ["context.get", "memory.snapshot"]
     db.finish(batch, "completed", {})
     db.release(batch.lease)
     enqueue(text="another")

@@ -1,7 +1,7 @@
 """Match sandbox ACP terminal metadata on both user and autonomous assistant turns."""
 import pytest
 
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_ask_user import answer, ask, cards
 from test_runtime import Model
 from test_worker import setup

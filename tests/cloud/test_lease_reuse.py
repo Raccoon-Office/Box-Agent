@@ -11,7 +11,7 @@ from box_agent.cloud.coordinator import RunCoordinator
 from box_agent.cloud.database import LostLease
 from box_agent.cloud.inbox import assistant_prefix
 from box_agent.cloud.log_binding import LogWriter
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_input_reliability import cancel
 from test_worker import Gate, setup
 
@@ -49,7 +49,7 @@ def test_local_hint_only_narrows_reservation(db, scope, enqueue):
     assert db.reserve("busy", 30, sid=peer.key) is None
     db.release(preferred, delay=60)
     assert db.reserve("early", 30, sid=peer.key) is None
-    assert db.reserve("global", 30).scope == scope
+    assert db.reserve("next", 30, sid=scope.key).scope == scope
 
 
 def test_local_hint_respects_recovery_and_log_isolation(db, scope):
@@ -140,18 +140,17 @@ async def test_control_admission_cannot_lend_a_saturated_slot_to_chat(db, enqueu
     await app.coordinator.run(lease, max_batches=4)
     assert [b.events for b in app.batches] == [[priority]]
     db.release(lease)
-    assert db.reserve("full", 30, saturated=(scope.tenant_id,)) is None
+    assert db.reserve("full", 30, sid=scope.key, saturated=(scope.tenant_id,)) is None
     assert db.start(db.claim("free", 30), 1).events == [chat]
 
 
-@pytest.mark.parametrize("targeted", [True, False])
-def test_arrival_while_binding_recovery_slot_cannot_consume_saturated_capacity(db, scope, batch, enqueue, targeted):
+def test_arrival_while_binding_recovery_slot_cannot_consume_saturated_capacity(db, scope, batch, enqueue):
     db.finish(batch, "completed", {})
     with db.tx() as tx:
         tx.execute("INSERT INTO agent_operations(sid,operation,rid,method,request,cancel_requested,check_at) "
                    "VALUES (?, 'op', ?, 'session.start', '{}', 1, 0)", scope.key, batch.run_id)
     db.release(batch.lease)
-    lease = db.reserve("recovery", 30, sid=scope.key if targeted else None, saturated=(scope.tenant_id,))
+    lease = db.reserve("recovery", 30, sid=scope.key, saturated=(scope.tenant_id,))
     assert lease is not None
     chat = enqueue()
     assert db.start(lease, 1) is None
@@ -341,7 +340,7 @@ async def test_saturated_control_priority_then_due_stop_then_no_empty_claims(db,
         await worker.coordinator.run(lease, max_batches=4)
         db.release(lease)
         assert not calls and not api.recoveries
-        lease = db.reserve("stop", 30, saturated=full)
+        lease = db.reserve("stop", 30, sid=scope.key, saturated=full)
         assert lease is not None
         await worker.coordinator.run(lease, max_batches=4)
         assert store.child(lease, "op")["status"] == "cancellation_pending"
@@ -414,7 +413,7 @@ async def test_lost_control_checks_its_own_write_only(db, scope, batch, enqueue,
     enqueue(control, **data)
     enqueue()
     full = (scope.tenant_id,)
-    first = db.start(db.reserve("old", 30, saturated=full), 1)
+    first = db.start(db.reserve("old", 30, sid=scope.key, saturated=full), 1)
     writes = []
 
     def lose_reply(op):
@@ -455,8 +454,8 @@ async def test_lost_control_checks_its_own_write_only(db, scope, batch, enqueue,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saturated", [False, True])
-async def test_blocked_session_recovers_one_due_stop_without_unrelated_reads_or_extraction(
-        db, scope, monkeypatch, saturated):
+async def test_blocked_session_recovers_one_due_stop_without_unrelated_reads(
+        db, scope, saturated):
     from box_agent.cloud.delegation import DelegationStore
     from test_control_recovery import bind_child
 
@@ -475,16 +474,11 @@ async def test_blocked_session_recovers_one_due_stop_without_unrelated_reads_or_
         tx.execute("UPDATE agent_operations SET check_at=1 WHERE operation='stop'")
         tx.execute("INSERT INTO agent_operations(sid,operation,rid,method,request,check_at) "
                    "VALUES (?, 'later-stop', ?, 'session.cancel', '{}', 2)", scope.key, original.run_id)
-        tx.execute("INSERT INTO agent_extractions VALUES (?, ?, '[]')", scope.key, original.run_id)
     db.release(original.lease)
     send(db, scope, 2)
     worker = setup(db, Gate())
     api = worker.application.api
 
-    async def unexpected(*args):
-        pytest.fail("blocked session cannot run memory extraction")
-
-    monkeypatch.setattr(worker.application, "_extract", unexpected)
     try:
         lease = db.reserve("recovery", 30, sid=scope.key, saturated=(scope.tenant_id,) if saturated else ())
         assert lease is not None
@@ -493,7 +487,6 @@ async def test_blocked_session_recovers_one_due_stop_without_unrelated_reads_or_
         with db.tx() as tx:
             assert tx.one("SELECT state FROM agent_runs WHERE rid=?", original.run_id)[0] == "blocked"
             assert tx.one("SELECT state FROM agent_inbox WHERE eid='event-2'")[0] == "pending"
-            assert tx.one("SELECT COUNT(*) FROM agent_extractions")[0] == 1
             assert tx.one("SELECT SUM(checks) FROM agent_operations")[0] == 1
     finally:
         await api.close()

@@ -3,7 +3,7 @@ from uuid import uuid4
 import pytest
 
 from box_agent.cloud.contracts import Scope
-from box_agent.cloud.database import Database
+from cloud_db import LocalDatabase as Database
 
 
 @pytest.fixture

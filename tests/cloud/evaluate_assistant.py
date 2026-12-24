@@ -310,7 +310,6 @@ def stop(proc):
 @contextlib.contextmanager
 def experiment(args):
     import pgserver
-    import redislite
 
     grant = test_grant(args.test_profile, args.model) if args.test_profile else None
     with contextlib.ExitStack() as stack:
@@ -318,14 +317,14 @@ def experiment(args):
         pg = pgserver.get_server(folder / "pgdata")
         stack.callback(pg.cleanup)
         token = secrets.token_hex(32)
-        redis_port = port()
-        server = redislite.Redis(serverconfig={"bind": "127.0.0.1", "port": str(redis_port)})
-        stack.callback(server.shutdown)
-        server.ping()
-        redis_url = f"redis://127.0.0.1:{redis_port}"
+        # The local 2C helper owns the synthetic ACP peer and device scenarios.
+        # It starts before CloudService and connects on the first /lab/input.
+        probe = port()
+        helper_env = {k: v for k, v in os.environ.items() if not k.startswith("ACP_LAB_")}
+        helper_env.update(ACP_LAB_ASSISTANT_WS=f"ws://127.0.0.1:{probe}/acp/ws",
+                          ACP_LAB_ASSISTANT_TOKEN=token, ACP_LAB_MODEL_TEST="1" if grant else "0")
         helper = subprocess.Popen([args.helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                  env=dict(os.environ, ACP_LAB_REDIS=redis_url, ACP_LAB_ASSISTANT_TOKEN=token,
-                                           ACP_LAB_MODEL_TEST="1" if grant else "0"))
+                                  env=helper_env)
         stack.callback(stop, helper)
         if grant:
             helper.stdin.write(json.dumps(grant) + "\n")
@@ -333,7 +332,7 @@ def experiment(args):
             del grant
         origin = helper.stdout.readline().strip()
         if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", origin):
-            raise RuntimeError("lab helper unavailable")
+            raise RuntimeError("requires a local 2C helper supporting ACP_LAB_ASSISTANT_WS")
         client = stack.enter_context(httpx.Client(base_url=origin, timeout=6, trust_env=False))
         if client.get("/lab/output").status_code != 401:
             raise RuntimeError("missing lab auth gate")
@@ -348,10 +347,9 @@ def experiment(args):
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             stack.callback(fixture.shutdown)
             model_url = f"http://127.0.0.1:{fixture.server_port}/v1"
-        probe = port()
-        env = dict(os.environ, BOX_CLOUD_PORT=str(probe), BOX_CLOUD_BIND="127.0.0.1",
-                   BOX_CLOUD_PREFIX="lab", BOX_CLOUD_SHARDS="1", BOX_CLOUD_DRAIN_SECONDS="3",
-                   BOX_CLOUD_DATABASE_URL=pg.get_uri(), BOX_CLOUD_REDIS_URL=redis_url, BOX_CLOUD_LOG_BACKEND="sql",
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BOX_CLOUD_")}
+        env.update(BOX_CLOUD_PORT=str(probe), BOX_CLOUD_BIND="127.0.0.1", BOX_CLOUD_DRAIN_SECONDS="3",
+                   BOX_CLOUD_DATABASE_URL=pg.get_uri(), BOX_CLOUD_LOG_BACKEND="sql",
                    BOX_CLOUD_BACKEND_URL=origin, BOX_CLOUD_SERVICE_TOKEN=token, BOX_CLOUD_MODEL_URL=model_url,
                    BOX_CLOUD_MODEL=args.model or "fixture", BOX_CLOUD_MODEL_KEY="synthetic",
                    BOX_CLOUD_MODEL_AUTH="2c" if args.test_profile else "key",
@@ -376,19 +374,30 @@ def experiment(args):
         with psycopg.connect(pg.get_uri(), autocommit=True) as conn:
             yield client, conn
 
-def send(client, scope, events):
-    response = client.post("/lab/input", json={"scope": scope, "events": events})
-    response.raise_for_status()
-    if response.json()["accepted"] != len(events):
-        raise RuntimeError("lab input count mismatch")
+def prompt_packet(session_id, text, artifacts=()):
+    turn = secrets.token_hex(8)
+    blocks = [{"type": "text", "text": text}]
+    meta = {"turnId": turn}
+    if artifacts:
+        meta["resources"] = {}
+        for index, artifact in enumerate(artifacts):
+            uri = f"asset://lab/{index}"
+            meta["resources"][uri] = artifact
+            blocks.append(dict(type="resource_link", name=artifact, uri=uri))
+    return dict(jsonrpc="2.0", id=turn, method="session/prompt",
+                params=dict(sessionId=session_id, prompt=blocks, _meta=meta))
+
+
+def send(client, scope, packets):
+    client.post("/lab/input", json={"scope": scope, "events": packets}).raise_for_status()
 
 
 def collect(client, scope, cursor, inputs):
-    """Collect every correlated prompt result, or a device ACK and an autonomous turn."""
+    """Collect every prompt result, or a device response and an autonomous turn."""
     started = time.monotonic()
-    pending = {item["eventId"] for item in inputs}
-    background = inputs[0]["type"] == "session.completed"
-    turn = None if background else inputs[0]["eventId"]
+    pending = {item["id"] for item in inputs}
+    background = inputs[0]["method"] == "_device/event"
+    turn = None if background else inputs[0]["params"]["_meta"]["turnId"]
     chunks, tools, active = [], [], {}
     outcome = None
     cancelled = False
@@ -397,11 +406,9 @@ def collect(client, scope, cursor, inputs):
         response.raise_for_status()
         body = response.json()
         cursor = body["after"]
-        for outer in body["events"]:
-            route, packet = outer["route"], outer["packet"]
-            if (route["scope"] != scope or route["agentKind"] != "assistant"
-                    or packet.get("jsonrpc") != "2.0"):
-                raise RuntimeError("misrouted ACP output")
+        for packet in body["events"]:
+            if packet.get("jsonrpc") != "2.0":
+                raise RuntimeError("expected a JSON-RPC packet from the ACP lab helper")
             method = packet.get("method")
             if method is None:
                 rpc_id = packet["id"]
@@ -458,8 +465,8 @@ def collect(client, scope, cursor, inputs):
                 raise RuntimeError("incomplete ACP tool calls")
             return {"type": outcome, "payload": {"text": "".join(chunks)}}, tools, cursor
         if not background and not cancelled and (len(tools) + len(active) > 12 or time.monotonic() - started > 200):
-            send(client, scope, [{"type": "run.cancel", "eventId": secrets.token_hex(8),
-                                  "payload": {"turnId": turn}}])
+            send(client, scope, [dict(jsonrpc="2.0", method="session/cancel",
+                                      params=dict(sessionId=scope["sessionId"], _meta={"turnId": turn}))])
             cancelled = True
     raise TimeoutError("no terminal assistant event")
 
@@ -496,13 +503,13 @@ def run_case(client, conn, case, cursor):
                 rows.append({"issues": ["missing prerequisite"]})
                 break
             data = {k: binding[k] for k in ("deviceId", "sessionId", "turnId", "operationId")}
-            inputs = [{"type": "session.completed", "payload": dict(data, seq=1, summary=step["callback"])}]
+            event = dict(data, status="succeeded", seq=1, summary=step["callback"])
+            inputs = [dict(jsonrpc="2.0", id=secrets.token_hex(8), method="_device/event",
+                           params=dict(version=1, sessionId=scope["sessionId"], event=event))]
         else:
-            inputs = [{"type": "user.message", "payload": {"text": m}} for m in step["messages"]]
-            if "artifacts" in step:
-                inputs[0]["payload"]["artifacts"] = step["artifacts"]
+            inputs = [prompt_packet(scope["sessionId"], text, step.get("artifacts", ()) if index == 0 else ())
+                      for index, text in enumerate(step["messages"])]
         started = time.monotonic()
-        inputs = [dict(item, eventId=secrets.token_hex(8)) for item in inputs]
         send(client, scope, inputs)
         final, tools, cursor = collect(client, scope, cursor, inputs)
         trace = client.get("/lab/trace", params={"id": case["id"]}).raise_for_status().json()
@@ -532,7 +539,7 @@ def run_case(client, conn, case, cursor):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--helper", required=True)
+    parser.add_argument("--helper", required=True, help="2C lab helper with ACP_LAB_ASSISTANT_WS support")
     parser.add_argument("--commit", required=True)
     parser.add_argument("--model")
     parser.add_argument("--model-url")
@@ -560,7 +567,7 @@ def main():
               "model": args.model, "llama_cpp": args.llama_cpp,
               "cases_sha256": hashlib.sha256(CASES.read_bytes()).hexdigest(),
               "evaluator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "results": []}
-    cursor = "0-0"
+    cursor = 0
     with args.report.open("x", encoding="utf-8") as report, experiment(args) as (client, conn):
         for case in cases:
             if selected and case["id"] not in selected:

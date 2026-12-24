@@ -3,17 +3,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..desktop_memory.tools import DesktopMemoryTool, create_desktop_memory_tools
-from ..device_delegation import DeviceTool, create_device_tools
+from ..desktop_memory.tools import create_desktop_memory_tools
+from ..device_delegation import create_device_tools
 from ..tools.request_user_decision_tool import RequestUserDecisionTool
 from ..tools.request_user_input_tool import RequestUserInputTool
-from ..tools.schedule_tool import CreateScheduledTaskTool, ScheduleTool, create_schedule_tools
+from ..tools.schedule_tool import ScheduleTool, create_schedule_tools
 from ..tools.base import Tool, ToolResult
 from .backend import BackendError
 from .contracts import Json, encode
 from .delegation import SessionExecutor, scalar_fields
 from .memory import AssistantMemorySearch, ServiceMemory
-from .remote_io import bind_tool
 
 PROMPT = """你是用户的长期个人助理。用用户的语言直接回答问题，替用户协调需要实际执行的工作，并跟进结果。
 
@@ -102,24 +101,6 @@ class DeviceTaskTool(Tool):
         return ToolResult(success=True, content=encode(result), raw_output=result)
 
 
-def bind_remote_tools(tools: list[Tool], stack: Any) -> None:
-    """Only named serial operations may claim that the whole foreground is waiting."""
-    for tool in tools:
-        if tool.parallel_safe:
-            continue
-        if isinstance(tool, DeviceTool) and tool.operation != "session.cancel":
-            bind_tool(tool, tool.operation, stack)
-        elif isinstance(tool, DeviceTaskTool):
-            bind_tool(tool, tool.method, stack)
-        elif isinstance(tool, SessionSearchTool):
-            bind_tool(tool, "session.search", stack)
-        elif isinstance(tool, (ScheduleTool, CreateScheduledTaskTool)):
-            listing = isinstance(tool, ScheduleTool) and tool.action == "list"
-            bind_tool(tool, "schedule.list" if listing else "schedule.draft", stack)
-        elif isinstance(tool, DesktopMemoryTool):
-            bind_tool(tool, "memory." + ("write" if tool.operation == "edit" else tool.operation), stack)
-
-
 def assistant_tools(executor: SessionExecutor, log=None) -> list[Tool]:
     async def schedule(action: str, params: Json) -> Json:
         if action == "list":
@@ -146,7 +127,8 @@ def assistant_tools(executor: SessionExecutor, log=None) -> list[Tool]:
             return {**response, "draft": response.get("draft") or params}
         return response
 
-    tools: list[Tool] = list(create_device_tools(executor.bind_devices(log), allow_pickup=False))
+    # The assistant exposes its tools directly and has no desktop tool_search.
+    tools: list[Tool] = list(create_device_tools(executor.bind_devices(log), allow_pickup=False, on_demand=False))
     tools.append(SessionSearchTool(executor))
     tools.extend(DeviceTaskTool(executor, method) for method in ("session.pause", "session.resume", "artifact.get"))
     routes = [e.get("acp", {}) for e in executor.batch.events]

@@ -9,7 +9,7 @@ from box_agent.cloud.models import run_model
 from box_agent.cloud.tool_updates import tool_update
 from box_agent.events import ToolCallResult
 from box_agent.schema import FunctionCall, ToolCall
-from test_acp_relay import packets, prompt, send
+from test_acp_exchange import packets, prompt, send
 from test_models import bound_executor, config
 from test_runtime import Model
 from test_worker import setup
@@ -232,8 +232,8 @@ async def test_cancel_before_answer_enters_the_log_reopens_the_request(db, scope
 @pytest.mark.asyncio
 async def test_legacy_tools_and_background_without_trusted_payer_cannot_open_unanswerable_cards(db, scope):
     from box_agent.cloud.acp import decode
-    from box_agent.cloud.relay import admit
-    from test_acp_relay import route
+    from box_agent.cloud.exchange import admit
+    from test_acp_exchange import context
 
     model = Model()
     worker = setup(db, model)
@@ -245,7 +245,7 @@ async def test_legacy_tools_and_background_without_trusted_payer_cannot_open_una
         frame = dict(jsonrpc="2.0", method="_session/event", params={
             "sessionId": scope.session_id, "type": "timer.triggered",
             "payload": {"scheduleId": "s", "scheduledAt": "2030-01-01", "payerKey": "untrusted"}})
-        event = decode(route(scope, 2, source="system"), json.dumps(frame))
+        event = decode(scope, context(2, source="system"), frame)
         admit(db, scope, [("2", event)])
         assert await worker.once()
         assert "request_user_decision" not in str(model.requests[-1][1])
@@ -260,3 +260,17 @@ def test_draft_receipt_does_not_expose_internal_details():
         "draftId": "d", "secret": "hidden", "draft": {"name": "job", "secret": "private"}})
     _, data = tool_update(event, None)
     assert data["receipt"] == {"draftId": "d", "kind": "officev3_schedule_draft", "draft": {"name": "job"}}
+
+
+@pytest.mark.asyncio
+async def test_device_model_grant_uses_the_resolved_operation_and_sequence():
+    from box_agent.cloud.contracts import digest
+
+    ex = bound_executor({"accessToken": "token", "orgCode": None})
+    ex.batch = SimpleNamespace(events=[{"acp": {"background": True}, "type": "session.updated",
+                                        "eventId": "incoming", "payload": {"operationId": "op", "seq": 7}}])
+    async with run_model(None, config(), ex):
+        pass
+    ex.backend.call.assert_awaited_once_with(ex.batch, "model.authorize", {
+        "model": "test-chat", "triggerEventId": digest("device", "op", 7),
+    })

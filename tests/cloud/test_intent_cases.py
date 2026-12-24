@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from tests.cloud.evaluate_assistant import CASES, WRITES, collect, evaluate, llama_tools, record_attempts
+from tests.cloud.evaluate_assistant import CASES, WRITES, collect, evaluate, llama_tools, prompt_packet, record_attempts
 
 
 def scenario(name, index=0):
@@ -241,9 +241,20 @@ def test_ambiguity_requires_visible_candidates_and_a_manual_decision_without_wri
         assert evaluate(step, [], final, [dict(card, card=invalid)]) == ["unexpected or invalid clarification"]
 
 
+def test_lab_uses_the_same_acp_attachment_grant_as_a_gateway(scope):
+    from box_agent.cloud.acp import receive
+
+    step = scenario("attachment")
+    packet = prompt_packet(scope.session_id, step["messages"][0], step["artifacts"])
+    event = receive(scope, "personal", packet, {})
+    assert event["type"] == "user.message"
+    assert event["payload"]["artifacts"] == step["artifacts"]
+    assert event["acp"]["turnId"] == packet["id"]
+
+
 @pytest.mark.asyncio
 async def test_lab_grades_a_real_ask_user_packet_without_fabricating_reply_text(db, scope):
-    from test_acp_relay import packets, prompt, route, send
+    from test_acp_exchange import packets, send
     from test_ask_user import ask
     from test_runtime import Model
     from test_worker import setup
@@ -252,12 +263,13 @@ async def test_lab_grades_a_real_ask_user_packet_without_fabricating_reply_text(
     model.responses = [ask("request_user_input", question="你要改销售还是库存？", missing_fields=["任务"])]
     worker = setup(db, model)
     try:
-        send(db, scope, 1, dict(prompt(scope, 1), id="T1"))
+        packet = prompt_packet(scope.session_id, "请继续")
+        send(db, scope, 1, packet)
         assert await worker.once()
-        events = [{"route": route(scope, 1), "packet": p} for p in packets(db)]
-        transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"events": events, "after": "1-0"}))
+        events = packets(db)
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"events": events, "after": len(events)}))
         with httpx.Client(transport=transport, base_url="http://localhost") as client:
-            final, tools, _ = collect(client, scope.wire(), "0-0", [{"eventId": "T1", "type": "user.message"}])
+            final, tools, _ = collect(client, scope.wire(), 0, [packet])
         assert not final["payload"]["text"]
         assert tools[0]["card"]["status"] == "waiting"
         assert evaluate({"writes": [], "clarify": ["销售", "库存"]}, [], final, tools) == []

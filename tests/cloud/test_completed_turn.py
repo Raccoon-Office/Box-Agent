@@ -6,7 +6,7 @@ import pytest
 from box_agent.cloud.context import RunContext
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.schema import StreamEvent
-from test_acp_relay import send
+from test_acp_exchange import send
 from test_input_reliability import inject
 from test_runtime import Model, backend_for, discover, host
 

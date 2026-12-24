@@ -1,4 +1,4 @@
-"""Recovery and permission boundaries for controls coming from the ACP relay."""
+"""Recovery and permission boundaries for controls coming from the ACP gateway."""
 import asyncio
 
 import pytest
@@ -11,7 +11,7 @@ from box_agent.cloud.delegation import DelegationStore, SessionExecutor
 from box_agent.schema import FunctionCall, ToolCall
 from tests.cloud.conftest import directory
 from tests.cloud.fake_backend import FakeBackend
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_delegated_ask import choice, questions, service, submit
 from test_input_reliability import cancel
 from test_reverse_acp import answer, callback, delegate, outbound
@@ -37,14 +37,14 @@ def bind_child(db, batch):
 def test_settled_run_can_only_probe_for_its_pending_stop_on_this_lease(db, batch):
     from dataclasses import replace
 
-    from box_agent.cloud.rpc import RedisACPConnection
+    from box_agent.cloud.rpc import CloudACPConnection
 
     bind_child(db, batch)
     lease = batch.lease
     store = DelegationStore(db)
     db.finish(batch, "completed", {"text": "accepted"})
     store.request_stop(lease, "op")
-    rpc = RedisACPConnection(db, replace(batch, events=[], reconcile_operation="op"))
+    rpc = CloudACPConnection(db, replace(batch, events=[], reconcile_operation="op"))
     with db.owned(lease) as tx:
         for name, method in (("probe", "list"), ("read", "session.get_turn"), ("late", "list")):
             rpc.prepare(tx, dict(sessionId=lease.scope.session_id, operation=method, operationId=name, args={}))
@@ -60,7 +60,7 @@ def test_settled_run_can_only_probe_for_its_pending_stop_on_this_lease(db, batch
 
 
 def test_reopen_rearms_legacy_unknown_operations_and_preserves_prior_wakes(tmp_path, db, batch):
-    from box_agent.cloud.database import Database
+    from cloud_db import LocalDatabase as Database
 
     store = DelegationStore(db)
     store.reserve(batch, "unresolved", "session.start", {"deviceId": "d1", "instruction": "test"})
@@ -169,7 +169,7 @@ async def test_takeover_honors_stop_after_streaming_without_replaying_logged_rep
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["blocked", "snapshot", "tool"])
-async def test_revocation_fences_memory_initialization_next_step_and_extraction(db, scope, stage):
+async def test_revocation_fences_memory_at_recovery_snapshot_and_next_step(db, scope, stage):
     send(db, scope, 1)
     batch = db.start(db.claim("old", 60), 8)
     calls = []
@@ -180,8 +180,7 @@ async def test_revocation_fences_memory_initialization_next_step_and_extraction(
         if method == "memory.snapshot":
             if stage == "snapshot":
                 revoke(db, scope, 2)
-            return {"enabled": True, "version": "2", "instructions": "private-note",
-                    "needsInitialization": stage != "tool"}
+            return {"enabled": True, "version": "2", "instructions": "private-note"}
         if method == "device.list":
             revoke(db, scope, 2)
             return directory()
@@ -199,7 +198,6 @@ async def test_revocation_fences_memory_initialization_next_step_and_extraction(
     if stage == "tool":
         model.responses = [discover(), "ok"]
     runtime = host(db, model)
-    runtime.control_interval = 30
     api = FakeBackend(db, respond)
     try:
         await AssistantApplication(api, runtime).process(batch)
@@ -232,7 +230,6 @@ async def test_memory_tool_rechecks_revocation_during_model_generation(db, scope
     api = FakeBackend(db, lambda op: calls.append(op["method"]) or {
         "enabled": True, "version": "1", "instructions": "private-note"})
     runtime = host(db, model)
-    runtime.control_interval = 30
     try:
         await AssistantApplication(api, runtime).process(batch)
         assert len(model.requests) == 2
@@ -307,7 +304,6 @@ async def test_device_cancel_wait_cannot_block_main_stop_or_revocation(db, scope
 
     api = FakeBackend(db, respond)
     runtime = host(db, gate)
-    runtime.control_interval = .01
     executor = SessionExecutor(api, batch)
     running = asyncio.create_task(runtime.run(executor))
     try:
@@ -451,7 +447,6 @@ async def test_inflight_revoked_memory_never_reaches_model_or_log(db, scope, too
 
     api, model = FakeBackend(db, respond), Model()
     runtime = host(db, model)
-    runtime.control_interval = 30
     model.responses = [[ToolCall(id="lookup", type="function", function=FunctionCall(name=tool, arguments=args))], "ok"]
     try:
         await AssistantApplication(api, runtime).process(batch)
@@ -482,7 +477,6 @@ async def test_stop_during_discovery_prevents_next_step_and_device_writes_withou
 
     api, model = FakeBackend(db, respond), Model()
     runtime = host(db, model)
-    runtime.control_interval = 30
     model.responses = [discover(), "should never run"]
     try:
         await AssistantApplication(api, runtime).process(batch)

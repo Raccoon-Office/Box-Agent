@@ -2,11 +2,37 @@
 import time
 from contextlib import closing
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 
-from box_agent.cloud.database import Database
+from cloud_db import LocalDatabase as Database
 from test_mongo_log import store as store
+
+
+@pytest.mark.parametrize(("binding_seconds", "renewals"), [(25, 0), (20, 1)])
+def test_warm_reservation_only_revisits_pg_when_renewal_is_due(tmp_path, store, scope, binding_seconds, renewals):
+    pg = pytest.importorskip("pgserver").get_server(tmp_path / "pgdata")
+    try:
+        with closing(Database(pg.get_uri(), mongo=store)) as db:
+            assert db.bind(scope.user_id, "socket", binding_seconds)
+            for turn in ("first", "second"):
+                event = dict(schemaVersion=1, scope=scope.wire(), eventId=turn, type="user.message",
+                             payload={"text": turn})
+                db.accept(scope, [(turn, event)])
+                lease = db.reserve("worker", 30, sid=scope.key, binding="socket")
+                with (patch.object(db, "tx", wraps=db.tx) as transactions,
+                      patch.object(db, "renew", wraps=db.renew) as renew):
+                    db.bind_log(lease, 30)
+                    if turn == "second":
+                        assert time.monotonic() < lease.log.deadline <= time.monotonic() + binding_seconds
+                        assert transactions.call_count == renew.call_count == renewals
+                batch = db.start(lease, 8)
+                assert batch.events == [event]
+                db.finish(batch, "completed", {})
+                db.release(lease)
+    finally:
+        pg.cleanup()
 
 
 @pytest.mark.parametrize("renew", [False, True], ids=["bind", "renew"])
@@ -17,7 +43,7 @@ def test_reserved_successor_stops_inflight_append_before_mongo_bind(tmp_path, st
             message = dict(schemaVersion=1, scope=scope.wire(), eventId="first",
                            type="user.message", payload={"text": "hello"})
             db.accept(scope, [("1", message)])
-            lease = db.reserve("old", 30 if renew else 1)
+            lease = db.reserve("old", 30 if renew else 1, sid=scope.key)
             if renew:
                 db.bind_log(lease, 30)
             # A primary two seconds ahead stamps the expiry. The subsequent
@@ -46,7 +72,7 @@ def test_reserved_successor_stops_inflight_append_before_mongo_bind(tmp_path, st
                 result = insert(*args, **kwargs)
                 stop = time.monotonic() + 3
                 while time.monotonic() < stop:
-                    successor = db.reserve("new", 30)
+                    successor = db.reserve("new", 30, sid=scope.key)
                     if successor is not None:
                         reservations.append(successor)
                         return result
@@ -101,10 +127,10 @@ def test_ambiguous_mongo_release_does_not_free_pg_during_append(tmp_path, store,
                     patch.setattr(store._heads, "update_one", uncertain)
                     with pytest.raises(TimeoutError, match="ambiguous revoke"):
                         db.release(lease)
-                attempts.append(db.reserve("premature", 30))
+                attempts.append(db.reserve("premature", 30, sid=scope.key))
                 # A second release must not infer success from a missing local writer.
                 db.release(lease)
-                attempts.append(db.reserve("premature", 30))
+                attempts.append(db.reserve("premature", 30, sid=scope.key))
                 return result
 
             event = dict(seq=0, time=123, type="turn/start", data={"turn": 1})
@@ -119,7 +145,7 @@ def test_ambiguous_mongo_release_does_not_free_pg_during_append(tmp_path, store,
             assert lease not in store._deadlines
             stop = time.monotonic() + 3
             while time.monotonic() < stop:
-                next_lease = db.reserve("new", 30)
+                next_lease = db.reserve("new", 30, sid=scope.key)
                 if next_lease is not None:
                     break
                 time.sleep(0.01)

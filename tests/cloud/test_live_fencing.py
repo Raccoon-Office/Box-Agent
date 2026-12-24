@@ -1,46 +1,24 @@
-"""Prove the send boundary with real Redis, including lost pipeline replies."""
-import asyncio
-from contextlib import asynccontextmanager
+"""Only the first live text write requires a durable marker."""
 
 import pytest
 
 from box_agent.cloud.database import LostLease
 from box_agent.cloud.live import LiveSender, LiveTurn
-from box_agent.cloud.transport import EventSource
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_ask_user import answer, ask, cards
 from test_runtime import Model
 from test_worker import setup
 
-redis = pytest.importorskip("redis.asyncio")
-redislite = pytest.importorskip("redislite")
 
+class Socket:
+    def __init__(self):
+        self.writes = []
+        self.lose_at = None
 
-@pytest.fixture(scope="module")
-def server():
-    instance = redislite.Redis()
-    try:
-        yield instance
-    finally:
-        instance.shutdown()
-
-
-@asynccontextmanager
-async def sender_for(db, server, scope):
-    from redis.asyncio.retry import Retry
-    from redis.backoff import NoBackoff
-
-    # Reliable traffic may opt into retries. The live sender must not inherit them.
-    async with redis.Redis(unix_socket_path=server.socket_file, decode_responses=True,
-                           retry=Retry(NoBackoff(), 2)) as client:
-        source = EventSource(client, db, prefix=scope.key, shards=1)
-        sender = LiveSender(source, 1)
-        task = asyncio.create_task(sender.serve())
-        try:
-            yield sender, client
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+    async def send_live(self, sid, binding, packet, floor, expires):
+        self.writes.append((sid, binding, packet, floor, expires))
+        if len(self.writes) == self.lose_at:
+            raise TimeoutError("connection lost after write")
 
 
 def text(value):
@@ -48,138 +26,98 @@ def text(value):
 
 
 @pytest.mark.asyncio
-async def test_only_first_text_changes_marker_and_delayed_old_packets_cannot_cross_takeover(
-        db, scope, server, monkeypatch):
-    from redis.asyncio.client import Pipeline
+async def test_only_first_text_marks_stream_and_takeover_never_replays_it(db, scope):
     send(db, scope, 1)
-    async with sender_for(db, server, scope) as (sender, client):
-        old = LiveTurn(sender, db.start(db.claim("A", 60), 1))
-        await old.open()
-        stream, marker, _ = old.keys
-        await old.send("tool.start", {"toolCallId": "d", "tool": "lookup"})
-        assert (await client.get(marker)).endswith(":ready")
-        await old.send("text", text("abc"))
-        started = await client.get(marker)
-        assert started == f"{old.batch.lease.epoch}:{old.batch.run_id}:started"
-        await old.send("text", text("def"))
-        await old.send("tool.end", dict(toolCallId="d", tool="lookup", success=True))
-        assert await client.get(marker) == started
-        # Delay an already constructed write until after transfer, keeping
-        # A's original deadline valid. The server must reject that write.
-        entered, release = asyncio.Event(), asyncio.Event()
-        execute = Pipeline._execute_pipeline
-
-        async def pause_once(pipe, *args, **kwargs):
-            if not entered.is_set():
-                entered.set()
-                await release.wait()
-            return await execute(pipe, *args, **kwargs)
-
-        monkeypatch.setattr(Pipeline, "_execute_pipeline", pause_once)
-        late = asyncio.create_task(old.send("text", text("late")))
-        try:
-            await asyncio.wait_for(entered.wait(), 3)
-            db.release(old.batch.lease)
-            async with sender_for(db, server, scope) as (peer, _):
-                replacement = LiveTurn(peer, db.start(db.claim("B", 60), 1))
-                await replacement.open()
-                assert replacement.prior == "started"
-                db.finish(replacement.batch, "error", {"state": "stream_interrupted"})
-        finally:
-            release.set()
-            await asyncio.gather(late, return_exceptions=True)
-        with pytest.raises(LostLease):
-            await late
-        with pytest.raises(LostLease):
-            await old.open()
-        assert await client.xlen(stream) == 4
-        assert (await client.get(marker)).startswith(str(replacement.batch.lease.epoch) + ":")
+    socket = Socket()
+    sender = LiveSender(socket, db)
+    old = LiveTurn(sender, db.start(db.claim("A", 60), 1))
+    await old.open()
+    await old.send("tool.start", {"toolCallId": "d", "tool": "lookup"})
+    assert db.stream_state(old.batch) == "ready"
+    await old.send("text", text("abc"))
+    assert db.stream_state(old.batch) == "started"
+    await old.send("text", text("def"))
+    await old.send("tool.end", dict(toolCallId="d", tool="lookup", success=True))
+    assert not db.unsent(1)
+    with pytest.raises(LostLease):
+        db.mark_stream_started(old.batch)
+    db.release(old.batch.lease)
+    replacement = LiveTurn(sender, db.start(db.claim("B", 60), 1))
+    await replacement.open()
+    assert replacement.prior == "started"
+    with pytest.raises(LostLease):
+        await replacement.send("text", text("duplicate"))
+    with pytest.raises(LostLease):
+        db.mark_stream_started(old.batch)
+    assert len(socket.writes) == 4
 
 
 @pytest.mark.asyncio
-async def test_expired_packet_cannot_change_ready_marker(db, scope, server):
+async def test_expired_packet_cannot_change_ready_marker(db, scope):
     send(db, scope, 1)
-    async with sender_for(db, server, scope) as (sender, client):
-        turn = LiveTurn(sender, db.start(db.claim("A", 60), 1))
-        await turn.open()
-        turn.expires = 1
-        with pytest.raises(LostLease):
-            await turn.send("text", text("late"))
-        assert not await client.xlen(turn.keys[0])
-        assert (await client.get(turn.keys[1])).endswith(":ready")
+    socket = Socket()
+    turn = LiveTurn(LiveSender(socket, db), db.start(db.claim("A", 60), 1))
+    await turn.open()
+    turn.expires = 1
+    with pytest.raises(LostLease):
+        await turn.send("text", text("late"))
+    assert not socket.writes
+    assert db.stream_state(turn.batch) == "ready"
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_response_on_second_chunk_does_not_replay_redis_pipeline(db, scope, server, monkeypatch):
-    from redis.asyncio.client import Pipeline
-    from redis.exceptions import TimeoutError as RedisTimeout
-
+@pytest.mark.parametrize("lose_at", [1, 2])
+async def test_ambiguous_socket_write_does_not_replay_text_on_recovery(db, scope, lose_at):
     send(db, scope, 1)
-    async with sender_for(db, server, scope) as (sender, client):
-        turn = LiveTurn(sender, db.start(db.claim("A", 60), 1))
-        await turn.open()
+    socket = Socket()
+    sender = LiveSender(socket, db)
+    turn = LiveTurn(sender, db.start(db.claim("A", 60), 1))
+    await turn.open()
+    socket.lose_at = lose_at
+    if lose_at == 2:
         await turn.send("text", text("a"))
-        execute = Pipeline._execute_pipeline
-        attempts = []
-
-        async def lose_reply(pipe, *args, **kwargs):
-            result = await execute(pipe, *args, **kwargs)
-            attempts.append(result)
-            if len(attempts) == 1:
-                raise RedisTimeout("lost reply after XADD")
-            return result
-
-        monkeypatch.setattr(Pipeline, "_execute_pipeline", lose_reply)
-        with pytest.raises(RedisTimeout):
-            await turn.send("text", text("b"))
-        assert attempts == [[1]]
-        assert await client.xlen(turn.keys[0]) == 2
-        db.release(turn.batch.lease)
-        model = Model()
-        worker = setup(db, model)
-        worker.coordinator.sender = sender
-        try:
-            assert await worker.once()
-            assert not model.requests and await client.xlen(turn.keys[0]) == 2
-            assert packets(db)[-1]["error"]["code"] == -32603
-        finally:
-            worker.runtime.cache.evict(all_logs=True)
-            await worker.application.api.close()
+    with pytest.raises(TimeoutError):
+        await turn.send("text", text("b"))
+    db.release(turn.batch.lease)
+    model = Model()
+    worker = setup(db, model)
+    worker.coordinator.sender = sender
+    try:
+        assert await worker.once()
+        assert not model.requests and len(socket.writes) == lose_at
+        assert packets(db)[-1]["error"]["code"] == -32603
+    finally:
+        worker.runtime.cache.evict(all_logs=True)
+        await worker.application.api.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("before", ["no_open", "ready", "tool", "legacy_partial", "legacy_reset"])
-async def test_only_unstarted_replies_can_begin_on_replacement(db, scope, server, before):
+@pytest.mark.parametrize("before", ["no_open", "ready", "tool"])
+async def test_only_unstarted_replies_can_begin_on_replacement(db, scope, before):
     send(db, scope, 1)
-    async with sender_for(db, server, scope) as (sender, client):
-        old = LiveTurn(sender, db.start(db.claim("A", 60), 1))
-        if before != "no_open":
-            await old.open()
-        if before == "tool":
-            await old.send("tool.start", {"toolCallId": "d", "tool": "lookup"})
-        if before.startswith("legacy"):
-            tail = "3:abc:message:output" if before == "legacy_partial" else ""
-            await client.set(old.keys[1], f"{old.batch.lease.epoch}:{old.batch.run_id}:2:{tail}")
-        db.release(old.batch.lease)
-        model = Model()
-        worker = setup(db, model)
-        worker.coordinator.sender = sender
-        try:
-            assert await worker.once()
-            terminal, = packets(db)
-            if before.startswith("legacy"):
-                assert terminal["error"]["code"] == -32603 and not model.requests
-                assert not await client.xlen(old.keys[0])
-            else:
-                assert terminal["result"]["stopReason"] == "end_turn" and len(model.requests) == 1
-                assert await client.xlen(old.keys[0]) == 1 + int(before == "tool")
-        finally:
-            worker.runtime.cache.evict(all_logs=True)
-            await worker.application.api.close()
+    socket = Socket()
+    sender = LiveSender(socket, db)
+    old = LiveTurn(sender, db.start(db.claim("A", 60), 1))
+    if before != "no_open":
+        await old.open()
+    if before == "tool":
+        await old.send("tool.start", {"toolCallId": "d", "tool": "lookup"})
+    db.release(old.batch.lease)
+    model = Model()
+    worker = setup(db, model)
+    worker.coordinator.sender = sender
+    try:
+        assert await worker.once()
+        terminal, = packets(db)
+        assert terminal["result"]["stopReason"] == "end_turn" and len(model.requests) == 1
+        assert len(socket.writes) == 1 + int(before == "tool")
+    finally:
+        worker.runtime.cache.evict(all_logs=True)
+        await worker.application.api.close()
 
 
 @pytest.mark.asyncio
-async def test_committed_waiting_card_survives_interrupted_stream_and_can_be_answered(db, scope, server, monkeypatch):
+async def test_committed_waiting_card_survives_interrupted_stream_and_can_be_answered(db, scope, monkeypatch):
     from box_agent.schema import StreamEvent
 
     class Asking(Model):
@@ -203,22 +141,23 @@ async def test_committed_waiting_card_survives_interrupted_stream_and_can_be_ans
         return finish(batch, kind, payload, **kwargs)
 
     monkeypatch.setattr(db, "finish", lose_after_log)
-    async with sender_for(db, server, scope) as (sender, client):
-        worker.coordinator.sender = sender
-        try:
-            assert await worker.once()
-            assert not cards(db)
-            assert await worker.once()
-            assert attempts == ["waiting", "waiting"] and len(model.requests) == 1
-            card, = cards(db)
-            assert packets(db)[-1]["result"]["_meta"]["runStatus"] == "waiting_for_user"
-            answer(db, scope, 2, card, selectedOptionId="pdf")
-            # Simulate publication of the reliable card before the next prompt.
-            db.mark_sent(db.unsent(100))
-            assert await worker.once()
-            assert packets(db)[-1]["result"]["_meta"]["runStatus"] == "completed"
-            assert len(model.requests) == 2
-            assert await client.xlen(sender.source.root(0) + ":out") == 3
-        finally:
-            worker.runtime.cache.evict(all_logs=True)
-            await worker.application.api.close()
+    socket = Socket()
+    sender = LiveSender(socket, db)
+    worker.coordinator.sender = sender
+    try:
+        assert await worker.once()
+        assert not cards(db)
+        assert await worker.once()
+        assert attempts == ["waiting", "waiting"] and len(model.requests) == 1
+        card, = cards(db)
+        assert packets(db)[-1]["result"]["_meta"]["runStatus"] == "waiting_for_user"
+        answer(db, scope, 2, card, selectedOptionId="pdf")
+        # Simulate publication of the reliable card before the next prompt.
+        db.mark_sent(db.unsent(100))
+        assert await worker.once()
+        assert packets(db)[-1]["result"]["_meta"]["runStatus"] == "completed"
+        assert len(model.requests) == 2
+        assert len(socket.writes) == 3
+    finally:
+        worker.runtime.cache.evict(all_logs=True)
+        await worker.application.api.close()

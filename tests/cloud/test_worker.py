@@ -7,7 +7,7 @@ from box_agent.cloud.context import AssistantContextBuilder
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.runtime import AgentRuntime, cloud_config
 from box_agent.cloud.application import AssistantApplication, AssistantProfile
-from box_agent.cloud.worker import Worker
+from cloud_db import LocalWorker as Worker
 from box_agent.config import LLMConfig
 from box_agent.schema import StreamEvent
 from tests.cloud.fake_backend import FakeBackend
@@ -43,7 +43,7 @@ def setup(db, model, calls=None):
         return result
 
     api = FakeBackend(db, respond)
-    runtime = AgentRuntime(db, model, cloud_config(LLMConfig()), AssistantProfile(AssistantContextBuilder()), control_interval=.01)
+    runtime = AgentRuntime(db, model, cloud_config(LLMConfig()), AssistantProfile(AssistantContextBuilder()))
     return Worker(AssistantApplication(api, runtime), lease_seconds=5)
 
 

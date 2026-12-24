@@ -19,12 +19,11 @@ def command(args, env, path):
 
 
 def main():
-    from box_agent.cloud import relay
+    from box_agent.cloud import exchange
     from box_agent.cloud.__main__ import main as run_service
     from box_agent.cloud.context import AssistantContextBuilder, ContextClient
     from box_agent.cloud.database import Database, SessionStore, Tx
     from box_agent.cloud.runtime import AgentRuntime
-    from box_agent.cloud.transport import EventSource
     from box_agent.cloud.worker import Worker
     from box_agent.llm.llm_wrapper import LLMClient
 
@@ -65,23 +64,25 @@ def main():
         if tx.statements:
             record("tx", site, tx.statements if single else 1)
 
-    admit, start, finish, publish = relay.admit, Database.start, Database.finish, EventSource._publish
+    admit, start, finish = exchange.admit, Database.start, Database.finish
     build, open_session = AssistantContextBuilder.build, AgentRuntime.open_session
     commit, generate = SessionStore.commit, ContextClient.generate_stream
     estimate = LLMClient.estimate_text_tokens
     counting = ContextVar("counting", default=None)
     active = {}
+    turns = {}
 
     async def context(builder, executor):
         result = await build(builder, executor)
-        record("context", executor.batch.events[0]["eventId"])
+        record("context", executor.batch.events[0]["acp"]["turnId"])
         return result
 
     @asynccontextmanager
     async def session(runtime, executor, ctx):
         async with open_session(runtime, executor, ctx) as value:
             sid = executor.batch.lease.key
-            active[sid] = executor.batch.events[0]["eventId"]
+            event = executor.batch.events[0]
+            active[sid] = turns[event["eventId"]] = event["acp"]["turnId"]
             record("opened", active[sid])
             token = counting.set([0.0, 0.0, set()])
             try:
@@ -89,6 +90,7 @@ def main():
             finally:
                 counting.reset(token)
                 active.pop(sid, None)
+                turns.pop(event["eventId"], None)
 
     def committed(store, start, events):
         eid = active.get(store.lease.key)
@@ -113,48 +115,42 @@ def main():
         return result
 
     async def generating(client, **kwargs):
-        for eid in client.context.input_ids:
-            record("generating", eid)
+        for event_id in client.context.input_ids:
+            turn = turns[event_id]
+            record("generating", turn)
             if (stats := counting.get()) is not None:
-                record("estimate", eid, stats[:2])
+                record("estimate", turn, stats[:2])
         async with aclosing(generate(client, **kwargs)) as stream:
             async for chunk in stream:
                 yield chunk
 
-    def received(db, scope, entries):
-        result = admit(db, scope, entries)
+    def received(db, scope, entries, **kwargs):
+        result = admit(db, scope, entries, **kwargs)
         for _, event in entries:
-            record("admitted", event["eventId"])
+            record("admitted", event["acp"]["turnId"])
         return result
 
     def started(db, *args, **kwargs):
         batch = start(db, *args, **kwargs)
         if batch:
-            record("started", batch.events[0]["eventId"], bool(kwargs.get("continuing")))
+            record("started", batch.events[0]["acp"]["turnId"], bool(kwargs.get("continuing")))
         return batch
 
     def finished(db, batch, *args, **kwargs):
         result = finish(db, batch, *args, **kwargs)
-        record("finished", batch.events[0]["eventId"])
+        record("finished", batch.events[0]["acp"]["turnId"])
         return result
-
-    async def published(bus, events, **kwargs):
-        accepted = await publish(bus, events, **kwargs)
-        for event in accepted:
-            if "result" in event["packet"]:
-                record("published", event["packet"]["id"])
-        return accepted
 
     serve, to_thread = Worker.serve, asyncio.to_thread
 
     async def serving(worker, *args, **kwargs):
         loop = asyncio.get_running_loop()
-        role = "runner" if worker.runtime else "relay"
+        component = "runner" if worker.runtime else "gateway"
 
         def sample(deadline):
             nonlocal timer
             now = loop.time()
-            record("lag", role, max(0, now - deadline))
+            record("lag", component, max(0, now - deadline))
             timer = loop.call_at(now + .02, sample, now + .02)
 
         at = loop.time() + .02
@@ -168,8 +164,8 @@ def main():
         # Separate pool wait, blocking wall time and thread CPU. A DB call's
         # entire wall time cannot be attributed to the Python scheduler.
         target = getattr(fn, "__func__", fn)
-        if target not in (Database.reserve, Database.bind_log, started, received, Database.mark_sent,
-                          Database.claim_outputs, Database.release):
+        if target not in (Database.reserve, Database.bind_log, started, received, Database.confirm_output,
+                          Database.pending_outputs, Database.release):
             return await to_thread(fn, *args, **kwargs)
         submitted = time.perf_counter()
 
@@ -179,8 +175,7 @@ def main():
             result = fn(*args, **kwargs)
             end = time.perf_counter()
             label = target.__name__
-            if (target in (Database.reserve, started) and not result
-                    or target is Database.claim_outputs and not result[1]):
+            if target in (Database.reserve, started, Database.pending_outputs) and not result:
                 label += "_empty"
             record("pool", label, [begin - submitted, end - begin, time.thread_time() - cpu])
             return result
@@ -193,12 +188,12 @@ def main():
     SessionStore.commit, ContextClient.generate_stream = committed, generating
     LLMClient.estimate_text_tokens = measured
     AssistantContextBuilder.build, AgentRuntime.open_session = context, session
-    relay.admit, Database.start, Database.finish, EventSource._publish = received, started, finished, published
+    exchange.admit, Database.start, Database.finish = received, started, finished
     run_service()
 
 
 def summarize(path: Path, start, stop, sent, done, models, gate_open, width=8):
-    """Count completed service transactions only. Track work beyond the last client ACK separately."""
+    """Count completed transactions with a separate tail after the final ACP response."""
     marks = defaultdict(dict)
     counters = Counter()
     late = Counter()
@@ -229,13 +224,13 @@ def summarize(path: Path, start, stop, sent, done, models, gate_open, width=8):
     for eid, t0 in sent.items():
         m = marks[eid]
         model = models[eid]
-        ack = t0 + done[eid]
+        terminal = t0 + done[eid]
         group = "second" if eid.startswith("overlap-1-") else "first"
         open_at = max(model, gate_open.get(eid, 0))
         intervals = dict(input=m["admitted"] - t0, queue=m["started"] - m["admitted"],
                          context=m["context"] - m["started"], session=m["opened"] - m["context"],
                          prepare=model - m["opened"], gate=open_at - model, settle=m["finished"] - open_at,
-                         publish=m["published"] - m["finished"], peer=ack - m["published"], terminal=ack - t0)
+                         delivery=terminal - m["finished"], terminal=terminal - t0)
         # Another thread can observe a commit just before its marker is written.
         # These components subdivide 'prepare'. Do not add them to it again.
         commits = [(name, duration) for stamp, name, duration in m.get("logs", ()) if stamp <= model]
@@ -251,11 +246,11 @@ def summarize(path: Path, start, stop, sent, done, models, gate_open, width=8):
             if eid in slow:
                 timings["slow"][key].append(seconds * 1000)
         wave = "initial" if int(eid.rsplit("-", 1)[1]) < width else "warm"
-        timings[group][wave].append((ack - t0) * 1000)
+        timings[group][wave].append(done[eid] * 1000)
         if group == "second":
             previous = marks[eid.replace("overlap-1-", "overlap-0-", 1)]
             timings[group]["admit_after_finish"].append(float(m["admitted"] > previous["finished"]))
-            timings[group]["reused" if m["reuse"] else "reacquired"].append((ack - t0) * 1000)
+            timings[group]["reused" if m["reuse"] else "reacquired"].append(done[eid] * 1000)
 
     def stats(values):
         return [len(values), round(sum(values) / len(values), 2),

@@ -12,7 +12,7 @@ from .acp import error, response
 from .contracts import Json, encode
 from .delegation import SessionExecutor
 from .device_input import dispatch_payer
-from .relay import queue_packet
+from .exchange import queue_packet
 
 if TYPE_CHECKING:
     from .runtime import AgentRuntime
@@ -115,7 +115,9 @@ async def accept_device_event(runtime: AgentRuntime, executor: SessionExecutor) 
 
     def commit() -> bool:
         with runtime.db.owned(lease) as tx:
-            queue_packet(tx, lease.scope, reply, batch.run_id)
+            # The operation survives reconnection, the JSON-RPC ID does not.
+            if event.pop("replyBinding", None) == lease.binding:
+                queue_packet(tx, lease.scope, reply, batch.run_id)
             if state and tx.one("SELECT sid FROM agent_device_subscriptions WHERE sid=?", lease.key):
                 queue_packet(tx, lease.scope, dict(jsonrpc="2.0", method="_session/device_state_update",
                                                    params=state), batch.run_id)

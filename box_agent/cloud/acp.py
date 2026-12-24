@@ -1,13 +1,25 @@
-"""ACP on 2c's trusted service leg. Never consume the owner's gateway group."""
+"""Cloud policy and durable routing around the same ACP SDK models as stdio."""
 from __future__ import annotations
 
-import json
 from typing import Any
+from uuid import uuid4
 
-from acp import start_tool_call, update_tool_call
+from acp import RequestError, start_tool_call, update_tool_call
+from acp.meta import CLIENT_METHODS
+from acp.schema import (
+    AgentCapabilities, CancelNotification, InitializeRequest, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionNotification, SessionResumeCapabilities,
+)
+from acp.utils import serialize_params
+from pydantic import BaseModel
 
-from ..acp_content import input_update, message_chunk, prompt_input, prompt_stop_reason, session_state, with_turn_id
-from .contracts import Batch, Json, Scope, encode, parse_event
+from ..acp_content import (
+    initialize_response, input_update, message_chunk, prompt_input, prompt_outcome, prompt_stop_reason,
+    session_state, turn_update,
+)
+from .contracts import Batch, Json, Scope, digest, encode, parse_event
+from .plans import timer_key
 from .interactions import read_answer
 
 
@@ -24,15 +36,15 @@ def _turn(value: Any) -> str:
     return turn
 
 
-def _target_turn(meta: Json, route: Json, *, prompt: bool = False) -> str:
-    """A control can use the private route or ACP metadata, never conflicting targets."""
-    turn = _turn(meta.get("turnId", meta.get("turn_id", None if prompt else route.get("turnId"))))
-    if meta.get("turn_id", turn) != turn or route.get("turnId", turn) != turn:
+def _target_turn(meta: Json, context: Json) -> str:
+    """The authenticated context may supply a missing turn ID, never override an explicit one."""
+    turn = _turn(meta.get("turnId", meta.get("turn_id", context.get("turnId"))))
+    if meta.get("turn_id", turn) != turn or context.get("turnId", turn) != turn:
         raise ValueError("conflicting turn identifiers")
     return turn
 
 
-def _input(params: Json, route: Json, eid: str, inject: bool) -> Json:
+def _input(params: Json, context: Json, eid: str, inject: bool) -> Json:
     """Local file preparation must never run against a service worker's disk."""
     blocks = params.get("prompt")
     if inject and "text" in params:
@@ -43,23 +55,26 @@ def _input(params: Json, route: Json, eid: str, inject: bool) -> Json:
         raise ValueError("invalid structured injection")
     if not isinstance(blocks, list) or not blocks:
         raise ValueError("empty prompt")
-    refs = route.get("resources", {})
+    # The SDK accepts extensions. Never silently drop a block or pass through
+    # metadata that could grant access to files on the cloud host.
+    prompt = PromptRequest.model_validate({**params, "prompt": blocks})
+    if len(prompt.prompt) != len(blocks):
+        raise ValueError("invalid content block")
+    refs = context.get("resources", {})
     if not isinstance(refs, dict) or len(refs) > 32:
         raise ValueError("invalid authorized resources")
     safe, artifacts = [], []
-    for block in blocks:
-        if not isinstance(block, dict):
-            raise ValueError("invalid content block")
-        if block.get("type") == "text":
-            safe.append({"type": "text", "text": block.get("text")})
-        elif block.get("type") == "resource_link":
-            uri = _id(block.get("uri"), 4096)
+    for block in prompt.prompt:
+        if block.type == "text":
+            safe.append({"type": "text", "text": block.text})
+        elif block.type == "resource_link":
+            uri = _id(block.uri, 4096)
             if uri.lower().startswith("file:") or uri not in refs:
                 raise ValueError("unauthorized resource")
             artifact = _id(refs[uri])
             artifacts.append(artifact)
             safe.append({"type": "text", "text": encode({
-                "artifactId": artifact, "name": _id(block.get("name")),
+                "artifactId": artifact, "name": _id(block.name),
             })})
         else:
             raise ValueError("unsupported block")
@@ -69,40 +84,89 @@ def _input(params: Json, route: Json, eid: str, inject: bool) -> Json:
     return {"prompt": list(value.blocks), "artifacts": artifacts}
 
 
-def response(request: Json, result: Json) -> Json:
+def _request(packet: Json) -> Json:
+    if not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0":
+        raise ValueError("invalid ACP envelope")
+    if "id" not in packet:
+        return {}
+    rpc_id = packet["id"]
+    if type(rpc_id) not in (int, str):
+        raise ValueError("invalid request ID")
+    if isinstance(rpc_id, str):
+        _id(rpc_id, 4096)
+    return {"id": rpc_id}
+
+
+def response(request: Json, result: Json | BaseModel) -> Json:
+    # Match the SDK's request handler while retaining the original durable RPC ID.
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True)
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
 
 def error(request: Json, code: int, message: str) -> Json:
-    return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": code, "message": message}}
+    return {"jsonrpc": "2.0", "id": request["id"], "error": RequestError(code, message).to_error_obj()}
 
 
-def decode(route: Json, raw: str) -> Json:
-    """Only the authenticated relay supplies route, ownership and resource grants."""
-    if route.get("agentKind") != "assistant":
-        raise ValueError("not routed to this application")
-    scope = Scope.parse(route["scope"])
-    for value in scope.wire().values():
-        _id(value)
-    eid = _id(route["eventId"])
-    packet = json.loads(raw)
-    if not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0":
-        raise ValueError("invalid ACP envelope")
+def initialize(packet: Json) -> Json:
+    """Negotiate on the socket, without creating a session, run or outbox record."""
+    try:
+        request = _request(packet)
+        if not request or packet.get("method") != "initialize" or "result" in packet or "error" in packet:
+            raise ValueError("invalid initialize request")
+    except ValueError:
+        return error({"id": None}, -32600, "Invalid request")
+    try:
+        InitializeRequest.model_validate(packet.get("params"))
+    except ValueError:
+        return error(request, -32602, "Invalid ACP parameters")
+    capabilities = AgentCapabilities(session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities()))
+    return response(request, initialize_response(capabilities))
+
+
+def receive(scope: Scope, payer_key: str, packet: Json, turns: dict[str | int, str]) -> Json | None:
+    """Decode a packet from the authenticated gateway, never a public client socket.
+
+    The gateway validates organization and artifact grants and reserves system
+    methods for its own producers. No packet can change the connection scope.
+    """
+    method = packet.get("method")
+    if method == "$/cancel_request" or (
+            "id" not in packet and method not in ("session/cancel", "_session/event")):
+        return None
+    params = packet.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    meta = meta if isinstance(meta, dict) else {}
+    context = {"payerKey": payer_key, "eventId": uuid4().hex}
+    if method in ("_device/event", "_session/event") or method is None:
+        context["source"] = "system"
+    if method == "session/prompt":
+        context["turnId"] = meta.get("turnId", meta.get("turn_id", context["eventId"]))
+    elif method in ("session/cancel", "_inject", "_cancel_inject") and len(turns) == 1:
+        if not {"turnId", "turn_id"}.intersection(meta):
+            context["turnId"] = next(iter(turns.values()))
+    try:
+        event = decode(scope, context, packet)
+    except (KeyError, TypeError, ValueError):
+        if "id" not in packet or method is None:
+            return None
+        raise
+    if event["type"] == "timer.triggered":
+        event["eventId"] = timer_key(event["payload"])
+    return event
+
+
+def decode(scope: Scope, context: Json, packet: Json) -> Json:
+    """Apply session policy and build an internal event before admission."""
+    eid = _id(context["eventId"])
+    request = _request(packet)
     method, params = packet.get("method"), packet.get("params", {})
-    request: Json = {}
-    if "id" in packet:
-        if type(packet["id"]) not in (int, str):
-            raise ValueError("invalid request ID")
-        if isinstance(packet["id"], str):
-            _id(packet["id"], 4096)
-        request["id"] = packet["id"]
     event = dict(schemaVersion=1, scope=scope.wire(), eventId=eid, type="acp.reply", payload={})
 
     if "result" in packet or "error" in packet:
-        # A response must never be answered with another response. The trusted
-        # relay binds the responder and restores our original reverse-call ID.
+        # Replies must match an outstanding reverse call in this scope.
         problem = packet.get("error")
-        if (route.get("source") != "system" or not isinstance(request.get("id"), str)
+        if (context.get("source") != "system" or not isinstance(request.get("id"), str)
                 or "method" in packet or "params" in packet or ("result" in packet) == ("error" in packet)
                 or ("result" in packet and not isinstance(packet["result"], dict))
                 or ("error" in packet and (not isinstance(problem, dict) or type(problem.get("code")) is not int
@@ -121,20 +185,24 @@ def decode(route: Json, raw: str) -> Json:
         return {**event, "payload": data}
 
     try:
-        if len(raw.encode()) > 8 * 1024 * 1024:
-            raise ValueError("oversized packet")
         if not isinstance(params, dict) or not isinstance(method, str) or "result" in packet or "error" in packet:
             raise ValueError("invalid request")
         meta = params.get("_meta", {})
         if not isinstance(meta, dict) or meta.get("agentKind", "assistant") != "assistant":
             raise ValueError("agent mismatch")
+        if "org" in meta:
+            context = dict(context, payerKey=digest("org", _id(meta["org"])))
+        if "resources" in meta:
+            context = dict(context, resources=meta["resources"])
+        if "richCards" in meta:
+            context = dict(context, richCards=meta["richCards"] is True)
         background = {"background": True}
-        if method in ("_device/event", "_session/event") and "payerKey" in route:
-            background["payerKey"] = _id(route["payerKey"])
-            if route.get("richCards") is True:
+        if method in ("_device/event", "_session/event") and "payerKey" in context:
+            background["payerKey"] = _id(context["payerKey"])
+            if context.get("richCards") is True:
                 background["richCards"] = True
         if method == "_device/event":
-            if (route.get("source") != "system" or not request or params.get("sessionId") != scope.session_id
+            if (context.get("source") != "system" or not request or params.get("sessionId") != scope.session_id
                     or type(params.get("version")) is not int or params["version"] != 1):
                 raise ValueError("invalid device envelope")
             data = params["event"]
@@ -151,7 +219,7 @@ def decode(route: Json, raw: str) -> Json:
                     "acp": {**request, **background}}
         if method == "_session/event":
             # Only 2c may originate background events. No client-to-service passthrough.
-            if route.get("source") != "system" or request or params.get("sessionId") != scope.session_id:
+            if context.get("source") != "system" or request or params.get("sessionId") != scope.session_id:
                 raise ValueError("invalid system event")
             internal = parse_event(encode({**event, "type": params["type"], "payload": params["payload"]}))
             if internal["type"] not in ("timer.triggered", "memory.revoked"):
@@ -161,20 +229,26 @@ def decode(route: Json, raw: str) -> Json:
         if method != "session/cancel" and not request:
             raise ValueError("missing request ID")
         if method == "session/new":
-            if ("sessionId" in params or meta.get("agentKind") != "assistant"
-                    or not isinstance(params.get("cwd"), str) or params.get("mcpServers") != []):
+            creation = NewSessionRequest.model_validate(params)
+            if "sessionId" in params or creation.additional_directories or params.get("mcpServers") != []:
                 raise ValueError("invalid creation")
-            return reply(response(request, {"sessionId": scope.session_id, "_meta": {"agentKind": "assistant"}}))
+            return reply(response(request, NewSessionResponse(
+                session_id=scope.session_id, field_meta={"agentKind": "assistant"},
+            )))
         if params.get("sessionId") != scope.session_id:
             raise ValueError("session mismatch")
         if method == "session/resume":
-            return reply(response(request, {}))
+            # Existing 2c clients omit cwd. Cloud never opens a local workspace.
+            resume = ResumeSessionRequest.model_validate({"cwd": "/", **params})
+            if resume.additional_directories or resume.mcp_servers:
+                raise ValueError("unapproved workspace")
+            return reply(response(request, ResumeSessionResponse()))
         if method == "session/prompt":
-            turn = _target_turn(meta, route, prompt=True)
-            for fields in (meta, params, route):
+            turn = _target_turn(meta, context)
+            for fields in (meta, params, context):
                 if {"historyEdit", "history_edit", "deviceDelegation", "device_delegation"}.intersection(fields):
                     raise ValueError("unsupported assistant input")
-            data = _input(params, route, eid, False)
+            data = _input(params, context, eid, False)
             answer = read_answer(meta)
             if answer is not None:
                 if data["artifacts"]:
@@ -182,24 +256,29 @@ def decode(route: Json, raw: str) -> Json:
                 data["decision"] = answer
             encode(data).encode()
             return {**event, "type": "user.message", "payload": data, "acp": {
-                **request, "turnId": turn, "payerKey": _id(route["payerKey"]),
-                **({"richCards": True} if route.get("richCards") is True else {}),
+                **request, "turnId": turn, "payerKey": _id(context["payerKey"]),
+                **({"richCards": True} if context.get("richCards") is True else {}),
             }}
         if method in {"_inject", "_cancel_inject", "session/cancel"}:
             if "userDecision" in meta or "user_decision" in meta:
                 raise ValueError("decisions require their own session/prompt")
-            if method == "session/cancel" and request:
-                raise ValueError("cancel must be a notification")
-            data = {"turnId": _target_turn(meta, route)}
-            if method == "session/cancel" and "operationId" in params:
-                data["operationId"] = _id(params["operationId"])
+            if method == "session/cancel":
+                if request:
+                    raise ValueError("cancel must be a notification")
+                CancelNotification.model_validate(params)
+            data = {"turnId": _target_turn(meta, context)}
+            if method == "session/cancel" and ("operationId" in params or "operationId" in meta):
+                target = _id(params.get("operationId", meta.get("operationId")))
+                if meta.get("operationId", target) != target:
+                    raise ValueError("conflicting cancellation targets")
+                data["operationId"] = target
             if method != "session/cancel":
                 data["injectionId"] = _id(params.get("injectionId", eid) if method == "_inject"
                                           else params.get("injectionId"))
                 if "]" in data["injectionId"]:
                     raise ValueError("invalid injection ID")
             if method == "_inject":
-                data.update(_input(params, route, eid, True))
+                data.update(_input(params, context, eid, True))
                 encode(data).encode()
             return {**event, "type": "acp.control", "payload": data, "acp": {**request, "method": method}}
         return reply(error(request, -32601, "Unsupported ACP method"))
@@ -209,20 +288,15 @@ def decode(route: Json, raw: str) -> Json:
         return reply(error(request, -32602, "Invalid ACP parameters or unapproved content"))
 
 
-def _update(sid: str, turn: str, update: Any) -> Json:
-    return {"jsonrpc": "2.0", "method": "session/update", "params": {
-        "sessionId": sid, "_meta": {"turnId": turn},
-        "update": with_turn_id(update, turn).model_dump(mode="json", by_alias=True, exclude_none=True),
-    }}
+def _update(sid: str, turn: str, update: Any, **extra: Any) -> Json:
+    update, meta = turn_update(update, turn, **extra)
+    params = SessionNotification(session_id=sid, update=update, field_meta=meta)
+    return {"jsonrpc": "2.0", "method": CLIENT_METHODS["session_update"], "params": serialize_params(params)}
 
 
 def shared_reply(sid: str, turn: str, primary: str) -> Json:
     """A running batch has one shared reply. Point a secondary turn at its owner."""
-    update = message_chunk("")
-    update.field_meta = {"primaryTurnId": primary}
-    packet = _update(sid, turn, update)
-    packet["params"]["_meta"]["primaryTurnId"] = primary
-    return packet
+    return _update(sid, turn, message_chunk(""), primaryTurnId=primary)
 
 
 def project(batch: Batch, kind: str, data: Json) -> list[Json]:
@@ -232,7 +306,7 @@ def project(batch: Batch, kind: str, data: Json) -> list[Json]:
     background = first.get("background")
     turn = batch.run_id if background else first["turnId"]
     if kind == "interrupted" and data.get("state") == "needs_recovery":
-        # The relay must see recovery notices even when no user-visible turn was opened.
+        # The gateway must see recovery notices even when no user-visible turn was opened.
         return [{"jsonrpc": "2.0", "method": "_session/event", "params": {
             "sessionId": sid, "type": "run.interrupted", "payload": {**data, "turnId": turn},
         }}]
@@ -249,14 +323,15 @@ def project(batch: Batch, kind: str, data: Json) -> list[Json]:
         status = "waiting_for_user" if kind == "waiting" else kind
         last = data.get("stopReason", "end_turn") if kind == "completed" else status
         reason = prompt_stop_reason(last)
-        outcome = dict(ok=True, lastStopReason=last, runStatus=status, completed=kind == "completed", paused=False)
+        outcome = prompt_outcome(last, status)
         if not background:
-            return interactions + [response(e["acp"], {"stopReason": reason, "_meta": {
-                "turnId": e["acp"]["turnId"], "primaryTurnId": turn, **outcome,
-            }}) for e in batch.events]
+            return interactions + [response(e["acp"], PromptResponse(
+                stop_reason=reason,
+                field_meta={"turnId": e["acp"]["turnId"], "primaryTurnId": turn, **outcome},
+            )) for e in batch.events]
         if kind == "cancelled" or not (data.get("text", "").strip() or interactions):
             return []
-        # The relay projects an autonomous turn from the notification's outer metadata.
+        # The gateway projects an autonomous turn from the notification's outer metadata.
         idle = session_state(sid, turn, "idle", stopReason=reason)
         idle["_meta"].update(outcome)
         return [

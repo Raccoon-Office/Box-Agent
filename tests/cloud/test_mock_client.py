@@ -1,43 +1,80 @@
 """With BOX_CLOUD_TEST_MONGO_URI set, run pytest -s tests/cloud/test_mock_client.py."""
 import json
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
+import httpx
 import pytest
+from websockets.asyncio.server import serve
 
+import mock_client
 from box_agent.cloud.contracts import encode
+from box_agent.cloud.plans import timer_key
 from mock_client import MockClient, local_client
+from test_live_service import HEADERS, service
 from test_mongo_log import store as store
+from test_runtime import Model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_peer_counts_only_acp_packets_on_the_bound_socket(db, scope, reverse, monkeypatch):
+    peer = MockClient(db, reverse=reverse)
+    monkeypatch.setattr(mock_client, "_HEADERS", HEADERS)
+    async with AsyncExitStack() as stack:
+        gateway_url = ""
+        if reverse:
+            gateway = await stack.enter_async_context(serve(peer.callback, "127.0.0.1", 0))
+            gateway_url = f"ws://127.0.0.1:{gateway.sockets[0].getsockname()[1]}/acp/ws"
+        wire = await stack.enter_async_context(service(db, Model(), gateway_url))
+        peer.worker = SimpleNamespace(probe_port=urlsplit(wire.url).port)
+        peer.control = await stack.enter_async_context(httpx.AsyncClient(headers=HEADERS, trust_env=False))
+        stack.push_async_callback(peer.disconnect, scope.key)
+        params = dict(sessionId=scope.session_id, prompt=[dict(type="text", text="你好")])
+        reply = await peer.request(scope, "rpc", "session/prompt", params, turnId="t1")
+        await peer.until(peer.all_sent)
+        assert reply["result"]["_meta"]["turnId"] == "t1"
+        assert peer.updates(scope, "t1")[0]["content"]["text"] == "hello back"
+        packet = dict(jsonrpc="2.0", id="rpc", method="session/prompt", params=dict(params, _meta={"turnId": "t1"}))
+        assert peer.ws_tx_frames == 1 and peer.ws_tx_bytes == len(encode(packet).encode())
+        assert peer.ws_rx_frames == len(peer.outputs) == 2
+        assert peer.ws_rx_bytes == sum(len(encode(p).encode()) for _, p in peer.outputs)
 
 
 def test_mock_peer_only_confirms_known_writes_in_the_same_scope(db, scope):
-    client = MockClient(db, MagicMock())
+    client = MockClient(db)
 
     def lookup(target, operation):
         reply = client._support(dict(method="operation.get", scope=target.wire(),
                                      operationId="lookup", params=dict(operationId=operation)))
         return json.loads(reply)["result"]
 
-    assert lookup(scope, "extract") == {"state": "unknown"}
-    client._support(dict(method="memory.extract", scope=scope.wire(), operationId="extract", params={}))
-    assert lookup(scope, "extract") == {"state": "recorded", "result": {}}
+    assert lookup(scope, "write") == {"state": "unknown"}
+    client._support(dict(method="memory.write", scope=scope.wire(), operationId="write",
+                         params={"path": "memory.md", "content": "Chinese"}))
+    assert lookup(scope, "write") == {"state": "recorded", "result": {"applied": True}}
     assert lookup(scope, "other") == {"state": "unknown"}
-    assert lookup(replace(scope, tenant_id="other"), "extract") == {"state": "unknown"}
+    assert lookup(replace(scope, tenant_id="other"), "write") == {"state": "unknown"}
 
 
 async def _chat(client, scope):
-    peer = replace(scope, tenant_id="peer")
+    peer = replace(scope, tenant_id="peer", user_id="other-user")
     await client.prompt(scope, "hello", "项目代号是 Blue-Finch", "已记下项目代号。")
-    await client.prompt(peer, "hold-ack", "另一租户的 Red-Panda", "另一个会话。")
+    await client.prompt(peer, "peer", "另一租户的 Red-Panda", "另一个会话。")
     other = encode(client.requests[-1])
     assert "Red-Panda" in other and "Blue-Finch" not in other and "private-peer" in other
     await client.prompt(scope, "follow-up", "刚才的代号是什么？", "Blue-Finch")
     current = encode(client.requests[-1])
     assert current.count("Blue-Finch") == 1 and "Red-Panda" not in current
     assert "private-peer" not in current and "private-" + scope.tenant_id in current
-    assert client.lost
-    print("Chat verified scoped history and memory, follow-up and a delayed receipt")
+    await client.bind(peer)
+    await client.prompt(peer, "peer-follow-up", "还记得吗？", "Red-Panda")
+    assert sum(owner == peer and packet.get("id") == "peer" for owner, packet in client.outputs) == 1
+    assert "Red-Panda" in encode(client.requests[-1]) and "Blue-Finch" not in encode(client.requests[-1])
+    print("Chat verified scoped history and memory across follow-up and reconnect")
 
 
 async def _approval(client, scope, child):
@@ -46,16 +83,16 @@ async def _approval(client, scope, child):
                     options=[dict(optionId="once", kind="allow_once", name="允许一次")])
     event = dict(child, status="waiting_approval", seq=1, approval=approval)
     params = dict(version=1, sessionId=scope.session_id, event=event)
-    callback = await client.request(scope, "approve", "_device/event", params, source="system")
+    callback = await client.request(scope, "approve", "_device/event", params)
     assert callback["result"]["recorded"]
     await client.until(lambda: any(p.get("method") == "session/request_permission" for _, p in client.outputs))
-    route, card = client.outputs[-1]
-    assert not {"notification", "operationId", "seq", "triggerEventId"}.intersection(route)
+    owner, card = client.outputs[-1]
+    assert owner == scope and card["method"] == "session/request_permission"
     assert card["params"]["options"] == approval["options"]
     decision = {"outcome": "selected", "optionId": "once"}
     answer = dict(id=card["id"], result={"outcome": decision})
-    await client.send(scope, "allow", answer, source="system")
-    await client.send(scope, "allow-retry", answer, source="system")
+    await client.send(scope, answer)
+    await client.send(scope, answer)
     await client.until(lambda: any(p["operation"] == "permission.apply_decision" for p, _ in client.devices))
     applied, = [p for p, _ in client.devices if p["operation"] == "permission.apply_decision"]
     assert applied["operationId"] == "export" and applied["args"]["outcome"] == decision
@@ -64,17 +101,17 @@ async def _approval(client, scope, child):
 
 async def _cancel(client, scope, stop, target):
     cancel = dict(method="session/cancel", params=dict(sessionId=scope.session_id, operationId=stop["operationId"]))
-    await client.send(scope, "wrong-turn", cancel, turnId="aside")
+    await client.send(scope, cancel, turnId="aside")
     await client.prompt(scope, "barrier", "继续", "好的。")
     assert not any(p["operation"] == "session.cancel" for p, _ in client.devices)
     start = len(client.outputs)
     client.offline_once = target["deviceId"]
-    await client.send(scope, "stop", cancel, turnId="dispatch")
+    await client.send(scope, cancel, turnId="dispatch")
     await client.until(lambda: any(p["operation"] == "session.cancel" for p, _ in client.devices))
-    probes = [route for route, packet in client.outputs[start:]
-              if packet.get("method") == "_device/request" and packet["params"]["operation"] == "list"]
-    assert len(probes) == 2 and probes[0]["ownerEpoch"] < probes[1]["ownerEpoch"]
-    await client.send(scope, "duplicate-stop", cancel, turnId="dispatch")
+    probes = [packet["id"] for owner, packet in client.outputs[start:] if owner == scope
+              and packet.get("method") == "_device/request" and packet["params"]["operation"] == "list"]
+    assert len(probes) == len(set(probes)) == 2
+    await client.send(scope, cancel, turnId="dispatch")
 
 
 async def _delegate(client, scope):
@@ -94,10 +131,10 @@ async def _delegate(client, scope):
     assert all(p["parentTurnId"] == "dispatch" for p, _ in children.values())
     receipts = [u["rawOutput"] for u in updates if u.get("rawOutput", {}).get("status") == "accepted"]
     assert {r["operationId"] for r in receipts} == operations
-    for route, packet in client.outputs:
+    for owner, packet in client.outputs:
         if packet.get("method") == "_device/request" and packet["params"]["operationId"] in operations:
-            assert not await client.bus.check_authority(scope, route["runId"], route["ownerEpoch"],
-                                                        packet["params"]["operationId"])
+            assert owner == scope
+            assert not await client.check_authority(scope, packet["id"], packet["params"]["operationId"])
     p, result = children["d1"]
     task = dict(deviceName="办公电脑", sessionId=result["sessionId"], turnId=result["turnId"])
     await client.prompt(scope, "pause", "暂停销售分析", [("session_pause", task)], "已暂停。")
@@ -115,14 +152,11 @@ async def _delegate(client, scope):
     params = dict(version=1, sessionId=scope.session_id, event=event)
     start = len(client.outputs)
     client.script.append("销售合计42万元。")
-    callback = await client.request(scope, "done", "_device/event", params, source="system")
+    callback = await client.request(scope, "done", "_device/event", params)
     assert callback["result"]["recorded"]
     await client.background(scope, start, "销售合计42万元。")
-    route = client.outputs[-1][0]
-    assert route["operationId"] == p["operationId"] and route["seq"] == 2
-    assert "notification" not in route and "triggerEventId" not in route
     assert "销售合计42万元" in encode(client.requests[-1])
-    duplicate = await client.request(scope, "done-again", "_device/event", params, source="system")
+    duplicate = await client.request(scope, "done-again", "_device/event", params)
     assert duplicate["result"]["recorded"]
     preview = [("artifact_get", dict(task, artifactId="report-1", action="preview"))]
     updates = await client.prompt(scope, "preview", "预览销售报告", preview, "可以预览了。")
@@ -157,19 +191,16 @@ async def _same_device(client, scope):
     for i, child in enumerate(children):
         event = dict(child, status="succeeded", seq=2, summary=f"outcome-{i}")
         reply = await client.request(scope, f"early-{i}", "_device/event",
-                                     dict(version=1, sessionId=scope.session_id, event=event), source="system")
+                                     dict(version=1, sessionId=scope.session_id, event=event))
         assert reply["result"]["nextSeq"] == 1
     for i in (1, 0):
         start = len(client.outputs)
         event = dict(children[i], status="running", seq=1)
         client.script.append(f"结果 {i}")
         reply = await client.request(scope, f"gap-{i}", "_device/event",
-                                     dict(version=1, sessionId=scope.session_id, event=event), source="system")
+                                     dict(version=1, sessionId=scope.session_id, event=event))
         assert reply["result"]["recorded"] and reply["result"]["throughSeq"] == 2
         await client.background(scope, start, f"结果 {i}")
-        route = client.outputs[-1][0]
-        assert route["operationId"] == children[i]["operationId"] and route["seq"] == 2
-        assert "notification" not in route and "triggerEventId" not in route
         assert f"outcome-{i}" in encode(client.requests[-1])
     print("Same-device tasks kept distinct bindings and recovered both out-of-order completions")
 
@@ -213,16 +244,13 @@ async def _memory_and_timer(client, scope):
                 expiresAt=(now + timedelta(minutes=5)).isoformat(), timezone="Asia/Shanghai")
     client.schedules[scope.key] = [dict(tick, executionMode="assistant", status="active", confirmed=True)]
     local = now.astimezone(timezone(timedelta(hours=8)))
-    for eid, stamp in (("tick", now), ("tick-retry", local)):
+    for stamp in (now, local):
         event = dict(method="_session/event", params=dict(sessionId=scope.session_id, type="timer.triggered",
                      payload=dict(tick, scheduledAt=stamp.isoformat())))
-        await client.send(scope, eid, event, source="system")
+        await client.send(scope, event)
     await client.background(scope, start, "定时任务提醒。")
-    route = client.outputs[-1][0]
-    assert route["triggerEventId"] == "tick"
-    assert not {"notification", "operationId", "seq", "scheduleId", "triggerId"}.intersection(route)
     assert [op["params"] for op in client.support if op["method"] == "context.get" and op["params"]] == [
-        {"triggerEventId": "tick"}]
+        {"triggerEventId": timer_key(tick)}]
     await client.prompt(scope, "after", "继续讨论", "可以。")
     print("Memory write carried the read revision, schedule created a draft and two deliveries fired once")
 
@@ -231,22 +259,21 @@ async def _memory_and_timer(client, scope):
 async def test_mock_client_acceptance(tmp_path, scope, store):
     async with local_client(tmp_path, store) as client:
         await _chat(client, scope)
-        await _delegate(client, replace(scope, session_id="delegated"))
-        await _same_device(client, replace(scope, session_id="delegated"))
+        await _delegate(client, replace(scope, user_id="delegator", session_id="delegated"))
+        await _same_device(client, replace(scope, user_id="delegator", session_id="delegated"))
         await _decision(client, scope)
         await _memory_and_timer(client, scope)
-        await client.until(lambda: client.recovered, timeout=45)
+        await client.until(client.all_sent)
         with client.db.tx() as tx:
             assert not tx.one("SELECT 1 FROM agent_session_events")
+            writes = tx.execute("SELECT method,result FROM agent_operations WHERE method LIKE ?", "memory.%").fetchall()
+            assert len(writes) == 1 and writes[0]["method"] == "memory.write"
+            assert json.loads(writes[0]["result"])["applied"] is True
             assert not tx.one("SELECT 1 FROM agent_runs WHERE state IN ('active','blocked','suspended')")
             assert not tx.one("SELECT 1 FROM agent_log_quarantine")
-            assert tx.one("SELECT count(*) AS n FROM agent_output_progress")["n"] == 3
-            rows = tx.execute("SELECT sid,COUNT(*) AS n,MAX(seq) AS last FROM mock_outputs GROUP BY sid").fetchall()
-            assert len(rows) == 3
-            for row in rows:
-                assert row["n"] == row["last"]
-                assert store._heads.find_one({"_id": row["sid"]})["size"] > 0
-                assert int(await client.bus.redis.hget(client.bus.root(0) + ":confirmed", row["sid"])) == row["last"]
-        assert not await client.bus.redis.xlen(client.bus.root(0) + ":rejected")
-        print(f"Delivery verified {len(client.outputs)} unique ACP outputs, recovered missing final ACK, "
+        sessions = {owner.key for owner, _ in client.outputs}
+        assert len(sessions) == 3
+        for sid in sessions:
+            assert store._heads.find_one({"_id": sid})["size"] > 0
+        print(f"Delivery verified {len(client.outputs)} ACP outputs, "
               f"{len(client.requests)} model calls, 3 isolated Mongo histories")

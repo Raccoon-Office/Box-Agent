@@ -97,7 +97,7 @@ def test_cloud_gateway_defaults_to_per_run_authorization(monkeypatch):
     monkeypatch.setenv("BOX_CLOUD_MONGO_URI", "mongodb://logs")
     monkeypatch.setenv("BOX_CLOUD_MONGO_DATABASE", "agent_logs")
     for name, value in {"MODEL_URL": GATEWAY, "MODEL": "test", "DATABASE_URL": "postgres://db",
-                        "REDIS_URL": "redis://redis", "BACKEND_URL": "https://two-c",
+                        "BACKEND_URL": "https://two-c",
                         "SERVICE_TOKEN": "reserved", "CONCURRENCY": "50"}.items():
         monkeypatch.setenv("BOX_CLOUD_" + name, value)
     for name in ("MODEL_KEY", "MODEL_AUTH", "DB_POOL_SIZE", "PROVIDER", "LOG_BACKEND", "LOG_COMPACT_MODE",
@@ -106,6 +106,8 @@ def test_cloud_gateway_defaults_to_per_run_authorization(monkeypatch):
     settings = Settings.load()
     assert settings.model_auth == "2c" and not settings.llm.api_key
     assert settings.pool_size == 3 and settings.concurrency == 50
+    monkeypatch.delenv("BOX_CLOUD_CONCURRENCY")
+    assert Settings.load().concurrency == 32
     assert settings.mongo_database == "agent_logs" and "mongodb://" not in repr(settings)
     assert settings.compact_mode == "preview" and not settings.compact_interval and not settings.collect_retired
     monkeypatch.setenv("BOX_CLOUD_LOG_GC", "on")
@@ -120,19 +122,25 @@ def test_cloud_gateway_defaults_to_per_run_authorization(monkeypatch):
         Settings.load()
     monkeypatch.setenv("BOX_CLOUD_LOG_BACKEND", "sql")
     assert not Settings.load().mongo_uri
+    for invalid in ("ws://example.org", "wss://user:pw@example.org", "wss://example.org/?secret=1"):
+        monkeypatch.setenv("BOX_CLOUD_GATEWAY_URL", invalid)
+        with pytest.raises(ValueError, match="GATEWAY_URL"):
+            Settings.load()
+    monkeypatch.setenv("BOX_CLOUD_GATEWAY_URL", "wss://example.org/gateway")
+    assert Settings.load().gateway_url == "wss://example.org/gateway"
     monkeypatch.setenv("BOX_CLOUD_BACKEND_URL", "http://untrusted")
     with pytest.raises(ValueError, match="TLS"):
         Settings.load()
 
 
-@pytest.mark.parametrize("internal,role,provider", [
-    (True, "runner", "openai"), (True, "runner", "anthropic"), (False, "all", "openai"), (False, "runner", "openai"),
+@pytest.mark.parametrize("internal,provider", [
+    (True, "openai"), (True, "anthropic"), (False, "openai"),
 ])
-def test_only_dedicated_runner_freezes_imports_before_serving(monkeypatch, internal, role, provider):
+def test_only_dedicated_runner_freezes_imports_before_serving(monkeypatch, internal, provider):
     from box_agent.cloud import __main__ as main
 
     order = []
-    settings = SimpleNamespace(role=role, llm=SimpleNamespace(provider=provider),
+    settings = SimpleNamespace(llm=SimpleNamespace(provider=provider),
                                mongo_uri="test" if provider == "openai" else "")
     monkeypatch.setattr(main, "import_module", order.append)
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "test")
@@ -150,5 +158,5 @@ def test_only_dedicated_runner_freezes_imports_before_serving(monkeypatch, inter
     main.main()
     modules = (["pymongo", "box_agent.llm.openai_client", "openai.resources.chat.completions"]
                if provider == "openai" else ["box_agent.llm.anthropic_client"])
-    assert order == (["redis.asyncio", "psycopg_pool", *modules, "collect", "freeze", "serve"]
+    assert order == (["psycopg_pool", *modules, "collect", "freeze", "serve"]
                      if internal else ["serve"])

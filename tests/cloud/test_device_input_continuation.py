@@ -1,4 +1,4 @@
-"""Exercise both ACP endpoints with an in-process stand-in for 2c's device relay."""
+"""Exercise both ACP endpoints with an in-process stand-in for 2c's device gateway."""
 import asyncio
 
 import pytest
@@ -9,7 +9,7 @@ from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from examples.device_parent_demo import DeterministicLLM
 from tests.cloud.conftest import directory
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_delegated_ask import questions, service, submit
 from test_reverse_acp import answer, callback, outbound
 from test_runtime import discover

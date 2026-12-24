@@ -7,7 +7,7 @@ from box_agent import device_delegation
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.profile import assistant_tools
 from box_agent.cloud.rpc import grant_wait
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_reverse_acp import SupportingServices, accepted, answer, outbound
 from tests.cloud.conftest import directory
 

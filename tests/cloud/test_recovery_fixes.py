@@ -6,9 +6,9 @@ import pytest
 from box_agent.cloud.application import AssistantApplication
 from box_agent.cloud.database import LostLease, SessionStore
 from box_agent.cloud.delegation import SessionExecutor
-from box_agent.cloud.worker import Worker
+from cloud_db import LocalWorker as Worker
 from box_agent.schema import Message, StreamEvent
-from test_acp_relay import packets, send
+from test_acp_exchange import packets, send
 from test_reverse_acp import SupportingServices, callback, delegate
 from test_runtime import Model, backend_for, discover, host
 
@@ -130,7 +130,7 @@ def test_expired_owner_cannot_strand_a_blocked_prompt_after_last_failure(db, sco
 
 
 @pytest.mark.parametrize("failure", ["backend", "exception"])
-def test_background_failure_notifies_relay_and_unstarted_timer_can_resume_after_chat(db, scope, failure):
+def test_background_failure_notifies_gateway_and_unstarted_timer_can_resume_after_chat(db, scope, failure):
     timer = start_timer(db, scope)
     if failure == "backend":
         db.finish(timer, "error", {"state": "backend_unavailable"})

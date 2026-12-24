@@ -4,21 +4,26 @@ import json
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from acp import RequestError
+from acp.agent.connection import AgentSideConnection
 
+from box_agent.acp.stdio_compat import StdioTransport
+from box_agent.acp_content import device_permission
 from box_agent.cloud.acp import decode
 from box_agent.cloud.application import AssistantApplication
 from box_agent.cloud.backend import BackendClient, BackendError
 from box_agent.cloud.delegation import SessionExecutor
 from box_agent.cloud.profile import assistant_tools
-from box_agent.cloud.rpc import RedisACPConnection
-from box_agent.cloud.worker import Worker
+from box_agent.cloud.rpc import CloudACPConnection
+from cloud_db import LocalWorker as Worker
 from box_agent.schema import FunctionCall, ToolCall
 from tests.cloud.conftest import directory
 from tests.cloud.fake_backend import FakeBackend
-from test_acp_relay import packets, route, send
+from test_acp_exchange import context, packets, send
 from test_ask_user import ask, cards
 from test_runtime import Model, discover, host
 
@@ -64,7 +69,7 @@ def callback(db, scope, n, start, seq, status, **extra):
 async def test_reverse_calls_are_correlated_by_scope_and_id_without_starting_a_run(db, scope):
     send(db, scope, 1)
     batch = db.start(db.claim("worker", 30), 8)
-    conn = RedisACPConnection(db, batch)
+    conn = CloudACPConnection(db, batch)
 
     async def query(op):
         return await conn.ext_method("device/request", dict(
@@ -77,7 +82,7 @@ async def test_reverse_calls_are_correlated_by_scope_and_id_without_starting_a_r
     for bad in (dict(id=a["id"], result={}, error={}), dict(id=a["id"], error={"code": 5}),
                 dict(id=a["id"], result={}, method="session/new")):
         with pytest.raises(ValueError):
-            decode(route(scope, 9, source="system"), json.dumps(dict(jsonrpc="2.0", **bad)))
+            decode(scope, context(9, source="system"), dict(jsonrpc="2.0", **bad))
     with pytest.raises(ValueError):
         send(db, scope, 2, dict(jsonrpc="2.0", id=a["id"], result={}))
     answer(db, replace(scope, tenant_id="other"), 3, a, {"forged": True})
@@ -122,6 +127,33 @@ async def test_late_start_response_survives_caller_loss_and_cannot_repeat_dispat
 
 
 @pytest.mark.asyncio
+async def test_approval_reuses_stdio_permission_packet_with_a_durable_id(db, scope):
+    send(db, scope, 1)
+    batch = db.start(db.claim("grant", 30), 1)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=5)
+    approval = dict(approvalRequestId="approval", expiresAt=expires.isoformat(), title="Submit draft",
+                    options=[dict(optionId="allow", kind="allow_once", name="Allow")])
+    child = dict(operationId="start", deviceId="d1")
+    cloud = CloudACPConnection(db, batch)
+    with db.owned(batch.lease) as tx:
+        for _ in range(2):
+            cloud.defer_approval(tx, child, approval, int(expires.timestamp() * 1000))
+    durable, = packets(db)
+    assert durable["id"].startswith("as-")
+    reader = asyncio.StreamReader()
+
+    def handle(line):
+        request = json.loads(line)
+        assert durable == {**request, "id": durable["id"]}
+        reply = dict(jsonrpc="2.0", id=request["id"], result={"outcome": {"outcome": "cancelled"}})
+        reader.feed_data((json.dumps(reply) + "\n").encode())
+
+    writer = SimpleNamespace(write=handle, drain=AsyncMock())
+    async with AgentSideConnection(object(), StdioTransport(reader, writer)) as conn:
+        await conn.request_permission(**device_permission(scope.session_id, "d1", approval))
+
+
+@pytest.mark.asyncio
 async def test_device_grant_uses_acp_and_rechecks_the_directory(db, scope):
     send(db, scope, 1)
     batch = db.start(db.claim("grant", 30), 8)
@@ -145,8 +177,9 @@ async def test_device_grant_uses_acp_and_rechecks_the_directory(db, scope):
         answer(db, scope, 5, check, directory())
         start = await outbound(db, "_device/request", 3)
         assert start["params"]["parentTurnId"] == "T1"
-        route_info = db.unsent(20)[-1]
-        assert 25000 < route_info["deadlineAtMs"] - time.time() * 1000 <= 30000
+        with db.tx() as tx:
+            call = tx.one("SELECT deadline FROM agent_acp_calls WHERE sid=? AND rpc=?", scope.key, start["id"])
+        assert 25000 < call["deadline"] - time.time() * 1000 <= 30000
         assert "timeoutMs" not in start["params"]
         answer(db, scope, 6, start, accepted(start))
         assert (await task).success
@@ -289,7 +322,7 @@ async def test_trusted_device_event_can_confirm_ambiguous_delivery_without_reiss
         running = asyncio.create_task(worker.once())
         answer(db, scope, 2, await outbound(db, "_device/request"), directory())
         start = await outbound(db, "_device/request", 1)
-        send(db, scope, 3, dict(jsonrpc="2.0", id=start["id"], error=dict(code=-32603, message="relay failure")),
+        send(db, scope, 3, dict(jsonrpc="2.0", id=start["id"], error=dict(code=-32603, message="device failure")),
              source="system")
         assert await running
         with db.tx() as tx:
