@@ -218,6 +218,63 @@ def _check_required_skill_dependencies(
     return None
 
 
+def bind_expert_skill_sources(
+    meta: Mapping[str, Any], context: ExpertSessionContext, loader: SkillLoader,
+) -> bool:
+    """Pin sources on the session clone and report whether required Skills need external discovery."""
+    builtin_names: set[str] = set()
+    package_names: set[str] = set()
+    required: set[str] = set()
+    for profile, raw, _ in _profiles(meta, context):
+        names = set(profile.default_skills).union(getattr(profile, "required_skills", ()))
+        declared = raw.get("skillBindings")
+        for binding in declared if isinstance(declared, list) else ():
+            if not isinstance(binding, dict):
+                continue
+            name = binding.get("slug")
+            if not isinstance(name, str) or (name not in names and name not in profile.optional_skills):
+                continue
+            source = binding.get("source")
+            if source == "TOOL":
+                names.discard(name)
+            elif source == "BUILTIN":
+                builtin_names.add(name)
+            elif source == "BUNDLED":
+                package_names.add(name)
+        required.update(names)
+
+    if builtin_names or package_names:
+        paths = context.skill_bindings_by_path
+
+        def matches_binding(skill: Skill) -> bool:
+            return (
+                (skill.name not in builtin_names or skill.source == "builtin")
+                and (skill.name not in package_names or (
+                    skill.source == "expert" and paths.get(skill.skill_path) == skill.name
+                ))
+            )
+
+        loader.restrict_expert_sources(matches_binding)
+
+    # Inspect only the published metadata. A disabled or broken local method
+    # is diagnosed by preflight, not repaired by scanning external directories.
+    seen: set[str] = set()
+    while required:
+        name = required.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        skill = loader.get_skill(name, include_disabled=True)
+        if skill is None:
+            if name not in builtin_names and name not in package_names:
+                return True
+        elif skill.source not in {"builtin", "expert"}:
+            return True
+        else:
+            required.update(skill.required_skills or ())
+    return False
+
+
 def validate_expert_dependencies(
     raw_meta: Mapping[str, Any], expert_context: ExpertSessionContext | None,
     skill_loader: SkillLoader | None, tools: Mapping[str, Any] | Iterable[Any],
@@ -237,8 +294,6 @@ def validate_expert_dependencies(
     if expert_context is None:
         return
     failures: list[dict[str, Any]] = []
-    builtin_names: set[str] = set()
-    package_names: set[str] = set()
     available_tools = _tool_names(tools)
     for profile, raw, snapshot in _profiles(raw_meta, expert_context):
         names = dict.fromkeys([*getattr(profile, "required_skills", ()), *profile.default_skills])
@@ -266,12 +321,6 @@ def validate_expert_dependencies(
             elif source not in {None, "BUILTIN", "BUNDLED", "MARKET"}:
                 failure = {"state": "unavailable", "reason": "The selected dependency source is not supported."}
             elif defer_skill_reads:
-                # ACP checks availability and grants when the method is used.
-                # Pin declared sources even when the catalog is still empty.
-                if source == "BUILTIN":
-                    builtin_names.add(name)
-                elif source == "BUNDLED":
-                    package_names.add(name)
                 continue
             else:
                 selected = skill_loader.get_skill(name) if skill_loader is not None else None
@@ -314,15 +363,3 @@ def validate_expert_dependencies(
                 failures.append(item)
     if failures:
         raise ExpertDependencyError(failures)
-    if skill_loader is not None and (builtin_names or package_names):
-        paths = expert_context.skill_bindings_by_path
-
-        def matches_binding(skill: Skill) -> bool:
-            return (
-                (skill.name not in builtin_names or skill.source == "builtin")
-                and (skill.name not in package_names or (
-                    skill.source == "expert" and paths.get(skill.skill_path) == skill.name
-                ))
-            )
-
-        skill_loader.restrict_expert_sources(matches_binding)

@@ -275,7 +275,7 @@ from box_agent.run_observer import (
 )
 from box_agent.experts import ExpertSessionContext, ExpertTeamValidationError
 from box_agent.expert_dependencies import (
-    ExpertDependencyError, expert_dependency_market_bindings, expert_market_skill_bindings,
+    ExpertDependencyError, bind_expert_skill_sources, expert_dependency_market_bindings, expert_market_skill_bindings,
     resolve_optional_market_conflicts,
     validate_expert_dependencies,
 )
@@ -3068,6 +3068,8 @@ class BoxACPAgent:
             runtime_environment_tool = RuntimeEnvironmentTool(_runtime_request)
             tools.append(runtime_environment_tool)
         session_skill_loader = self._skill_loader
+        # Desktop offers cloud Skill sync only before a session exists.
+        check_cloud_skills = is_cloud_runtime() and not load_existing
         if expert_context is not None and session_skill_loader is not None:
             session_skill_loader = await session_skill_loader.awith_expert_skill_sources(
                 expert_context.skill_names(), skill_directories=expert_context.skill_directories,
@@ -3077,6 +3079,15 @@ class BoxACPAgent:
                 market_skill_bindings=expert_market_skill_bindings(meta, expert_context),
                 dependency_market_skill_bindings=expert_dependency_market_bindings(meta, expert_context),
             )
+            needs_external = bind_expert_skill_sources(meta, expert_context, session_skill_loader)
+            if check_cloud_skills and needs_external:
+                # An upload may have completed since the shared catalog was
+                # published. Never report an inconclusive scan as "missing".
+                refreshed = await session_skill_loader.avalidate_references((), allow_stale=False)
+                if refreshed.timed_out:
+                    raise RequestError(-32602, "Expert Skill catalog refresh timed out", {
+                        "code": "SKILL_VALIDATION_TIMEOUT",
+                    })
         connector_skill_grants: set[str] = set()
         skillhub_search_tool: SkillHubSearchTool | None = None
         if skillhub_search_enabled and not utility:
@@ -3183,7 +3194,7 @@ class BoxACPAgent:
             try:
                 validate_expert_dependencies(
                     meta, expert_context, session_skill_loader, expert_tools,
-                    defer_skill_reads=True,
+                    defer_skill_reads=not check_cloud_skills,
                 )
             except ExpertDependencyError as exc:
                 raise RequestError(-32602, "Expert dependencies are not ready", {
@@ -5256,7 +5267,11 @@ class BoxACPAgent:
         # An expert's ordinary turns use its published catalog. Explicit
         # selections, list_skills and get_skill can request fresh sources.
         requested_host_skills = _meta_string_list(prompt_meta, "selected_skill_names", limit=8)
-        slash_skill = explicit_skill_name(plan_detection_text)
+        # Use the same case-insensitive selector for the refresh decision and
+        # the actual invocation. Unknown names can still be newly uploaded.
+        explicit_skill = (resolve_explicit_skill_invocation(state.skill_loader, plan_detection_text)
+                          if state.expert_context is not None else None)
+        slash_skill = explicit_skill.name if explicit_skill else explicit_skill_name(plan_detection_text)
         requested_skills = (*requested_host_skills, *((slash_skill,) if slash_skill else ()))
         if state.skill_loader and (
             state.expert_context is None
@@ -5266,11 +5281,7 @@ class BoxACPAgent:
                 await state.skill_loader.areload()
             except Exception as exc:
                 log.warn("skills/reload_error", session_id=session_id, message=str(exc))
-
-        explicit_skill = resolve_explicit_skill_invocation(
-            state.skill_loader,
-            plan_detection_text,
-        )
+            explicit_skill = resolve_explicit_skill_invocation(state.skill_loader, plan_detection_text)
         if (
             explicit_skill is not None
             and getattr(explicit_skill, "source", None) == "connector"

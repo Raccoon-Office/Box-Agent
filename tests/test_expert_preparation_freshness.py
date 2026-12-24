@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from acp import RequestError
 from acp.schema import SessionNotification
 
 from box_agent.acp import BoxACPAgent
@@ -18,6 +19,9 @@ from box_agent.tools.skill_tool import create_skill_tools
 
 
 class Connection:
+    async def ext_method(self, method, payload):
+        raise AssertionError(f"Skill preparation must not dispatch device requests: {method}")
+
     async def session_update(self, session_id, update, **meta):
         SessionNotification(session_id=session_id, update=update, field_meta=meta or None)
 
@@ -183,12 +187,35 @@ def test_cold_package_binding_does_not_add_a_duplicate_builtin_root(tmp_path):
     assert loader.get_skill("pptx") is None
 
 
-@pytest.mark.asyncio
-async def test_external_scan_cannot_hold_local_skills_or_other_acp_conversations(host, tmp_path, monkeypatch):
+@pytest.fixture
+async def wire_client(host):
     from acp.agent.connection import AgentSideConnection
     from acp.client.connection import ClientSideConnection
     from box_agent.acp.stdio_compat import StdioTransport
 
+    local, remote = socket.socketpair()
+    client_reader, client_writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer))
+    host._conn = server
+    client = ClientSideConnection(Connection(), StdioTransport(client_reader, client_writer))
+    try:
+        await client.initialize(protocol_version=1)
+        yield client
+    finally:
+        await client.close()
+        await server.close()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["local", "cloud"])
+async def test_external_scan_cannot_hold_local_skills_or_other_acp_conversations(
+    host, tmp_path, monkeypatch, location, wire_client,
+):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", location)
     builtin, external = tmp_path / "builtin", tmp_path / "user-skills"
     write_skill(builtin, "slides")
     write_skill(builtin, "pptx")
@@ -212,24 +239,20 @@ async def test_external_scan_cannot_hold_local_skills_or_other_acp_conversations
         return signature(loader, source)
 
     monkeypatch.setattr(SkillLoader, "_source_signature", blocked_signature)
-    local, remote = socket.socketpair()
-    client_reader, client_writer = await asyncio.open_connection(sock=local)
-    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
-    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer))
-    client = ClientSideConnection(Connection(), StdioTransport(client_reader, client_writer))
     cwd = str(tmp_path / "workspace")
 
     async def prompt(session_id, text):
-        reply = await asyncio.wait_for(client.prompt(
+        reply = await asyncio.wait_for(wire_client.prompt(
             session_id=session_id, prompt=[{"type": "text", "text": text}],
         ), 3)
         assert reply.stopReason == "end_turn"
 
     try:
-        await client.initialize(protocol_version=1)
-        session = await asyncio.wait_for(client.new_session(cwd=cwd, expert=selected), 3)
+        session = await asyncio.wait_for(wire_client.new_session(cwd=cwd, expert=selected), 3)
         state = host._sessions[session.sessionId]
-        await prompt(session.sessionId, "Read https://example.org/test and use /slides")
+        await prompt(session.sessionId, "Read https://example.org/test and use /PPTX")
+        assert "pptx" in state.explicitly_allowed_skill_names
+        await prompt(session.sessionId, "use /SLIDES")
         assert not entered.is_set()
         state.skill_loader.validation_timeout_seconds = 0.2
         reader = state.agent.tools["get_skill"]
@@ -242,7 +265,7 @@ async def test_external_scan_cannot_hold_local_skills_or_other_acp_conversations
         assert (await state.agent.tools["list_skills"].execute(query="pptx")).success
         assert state.skill_loader.get_bound_expert_resource("pptx", "template.txt") == resource
         await prompt(session.sessionId, "continue")
-        second = await asyncio.wait_for(client.new_session(cwd=cwd), 3)
+        second = await asyncio.wait_for(wire_client.new_session(cwd=cwd), 3)
         await prompt(second.sessionId, "continue")
         assert not state.skill_loader._validation_task.done()
         (bundled / "SKILL.md").unlink()
@@ -252,11 +275,70 @@ async def test_external_scan_cannot_hold_local_skills_or_other_acp_conversations
         assert (await reader.execute("review")).success
     finally:
         release.set()
-        await client.close()
-        await server.close()
-        client_writer.close()
-        agent_writer.close()
-        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True])
+@pytest.mark.parametrize("child", [False, True])
+async def test_cloud_sync_error_then_upload_and_retry(host, tmp_path, monkeypatch, team, child, wire_client):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    root = tmp_path / "user-skills"
+    if child:
+        write_skill(root, "review", required=["evidence"])
+    profile = expert()
+    selection = {"expertTeam": {"id": "editors", "name": "Editors",
+                                  "leader": {"id": "lead", "name": "Lead"},
+                                  "members": [profile]}} if team else {"expert": profile}
+    cwd = str(tmp_path / "workspace")
+    with pytest.raises(RequestError) as error:
+        await wire_client.new_session(cwd=cwd, **selection)
+    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
+    dependency, = error.value.data["dependencies"]
+    assert dependency["expertId"] == "user-editor" and dependency["name"] == "review"
+    assert dependency["source"] is None and dependency["state"] == "missing" and dependency["required"]
+    if child:
+        assert dependency["dependencyName"] == "evidence"
+        assert dependency["dependencyCode"] == "SKILL_NOT_FOUND"
+    assert not host._sessions
+    write_skill(root, "evidence" if child else "review")
+    response = await wire_client.new_session(cwd=cwd, **selection)
+    state = host._sessions[response.sessionId]
+    assert (await state.agent.tools["get_skill"].execute("review")).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["load_session", "resume_session"])
+async def test_cloud_restore_does_not_require_missing_user_skill(host, tmp_path, monkeypatch, entry):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    cwd = str(tmp_path / "workspace")
+    first = await host.new_session(cwd=cwd)
+    await getattr(host, entry)(cwd=cwd, session_id=first.sessionId, expert=expert())
+    state = host._sessions[first.sessionId]
+    missing = await state.agent.tools["get_skill"].execute("review")
+    assert not missing.success and missing.raw_output["code"] == "SKILL_NOT_FOUND"
+    reply = await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "continue"}])
+    assert reply.stopReason == "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["local", "cloud"])
+async def test_declared_builtin_wins_only_in_expert_session_even_after_refresh(host, tmp_path, monkeypatch, location):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", location)
+    user, builtin = tmp_path / "user-skills", tmp_path / "builtin"
+    write_skill(user, "review")
+    method = write_skill(builtin, "review") / "SKILL.md"
+    method.write_text(method.read_text().replace("review method body", "OFFICIAL_REVIEW"))
+    host._base_tools[:], host._skill_loader = create_skill_tools(sources=[(user, "user"), (builtin, "builtin")])
+    selected = expert(skillBindings=[{"slug": "review", "source": "BUILTIN"}], optionalSkills=["absent"])
+    response = await host.new_session(cwd=str(tmp_path / "workspace"), expert=selected)
+    state = host._sessions[response.sessionId]
+    for refresh in (False, True):
+        if refresh:
+            await state.skill_loader.areload()
+        read = await state.agent.tools["get_skill"].execute("review")
+        assert read.success and "OFFICIAL_REVIEW" in read.content
+        assert state.skill_loader.get_skill("review").source == "builtin"
+        assert host._skill_loader.get_skill("review").source == "user"
 
 
 @pytest.mark.asyncio

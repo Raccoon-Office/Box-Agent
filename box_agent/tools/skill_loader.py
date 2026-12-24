@@ -370,6 +370,9 @@ class _SkillCatalog:
     parse_errors: List[Tuple[Path, str]]
     settings_signature: tuple[str, int, int] | None = None
     dependency_errors: dict[str, SkillDependencyError] = field(default_factory=dict)
+    # Keep the manifest-selected builtin even when a user method wins the
+    # ordinary lookup. An expert may explicitly require that builtin.
+    builtins: dict[str, tuple[Skill, bool]] = field(default_factory=dict)
 
     def get_skill(self, name: str, *, include_disabled: bool = False) -> Optional[Skill]:
         pool = (self.all_skills or self.enabled) if include_disabled else self.enabled
@@ -504,9 +507,17 @@ class SkillLoader:
         accepts = self._expert_source_filter
         if accepts is None:
             return catalog
-        return replace(catalog,
-                       enabled={k: v for k, v in catalog.enabled.items() if accepts(v)},
-                       all_skills={k: v for k, v in catalog.all_skills.items() if accepts(v)})
+        enabled = {k: v for k, v in catalog.enabled.items() if accepts(v)}
+        all_skills = {k: v for k, v in catalog.all_skills.items() if accepts(v)}
+        for name in catalog.all_skills.keys() - all_skills.keys():
+            if name not in catalog.builtins or name in self._market_skill_bindings:
+                continue
+            builtin, available = catalog.builtins[name]
+            if accepts(builtin):
+                all_skills[name] = builtin
+                if available:
+                    enabled[name] = builtin
+        return replace(catalog, enabled=enabled, all_skills=all_skills)
 
     # Keep the existing catalog API; discovery publishes all fields together.
     @property
@@ -1339,6 +1350,7 @@ class SkillLoader:
     def _discover_skills(self, published: _SkillCatalog | None = None) -> List[Skill]:
         loaded: Dict[str, Skill] = dict(published.enabled) if published else {}
         all_skills: Dict[str, Skill] = dict(published.all_skills) if published else {}
+        builtins = dict(published.builtins) if published else {}
         connector_names: dict[str, dict[Path, Skill]] = {}
         sources = [
             replace(entry, bound_skill_paths=dict(entry.bound_skill_paths), unavailable_skills={})
@@ -1373,6 +1385,7 @@ class SkillLoader:
                     sources[index] = original
             if settings_signature != published.settings_signature:
                 loaded = {name: skill for name, skill in all_skills.items() if is_enabled(skill)}
+                builtins = {name: (skill, is_enabled(skill)) for name, (skill, _) in builtins.items()}
 
         # Reverse order: load lower-priority sources first, then higher-priority
         # ones overwrite by dict assignment.
@@ -1522,6 +1535,8 @@ class SkillLoader:
                             and skill.name in loaded and not is_enabled(skill)):
                         continue
                 all_skills[skill.name] = skill
+                if skill.source == "builtin":
+                    builtins[skill.name] = (skill, is_enabled(skill))
                 if bound_package_skill:
                     selected_bound_names.add(skill.name)
 
@@ -1571,7 +1586,7 @@ class SkillLoader:
                         loaded[name] = unavailable
 
         catalog = self._filter_expert_sources(
-            _SkillCatalog(loaded, all_skills, sources, self.parse_errors, settings_signature)
+            _SkillCatalog(loaded, all_skills, sources, self.parse_errors, settings_signature, builtins=builtins)
         )
         dependency_errors: dict[str, SkillDependencyError] = {}
         if published is None and self._dependency_market_skill_bindings:
