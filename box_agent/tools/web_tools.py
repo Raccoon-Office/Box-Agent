@@ -26,10 +26,12 @@ _WEB_SERVERS = {
 
 
 class FirstPartyWebTool(Tool):
-    """Expose a local contract and resolve its MCP implementation when called."""
+    """Expose read-only web tools and resolve their MCP implementations on demand."""
 
     reserved_mcp_entrypoint = True
     uses_invocation_context = True
+    parallel_safe = True
+
     def __init__(self, name: str) -> None:
         self._name = name
         self._server_name = _WEB_SERVERS[name]

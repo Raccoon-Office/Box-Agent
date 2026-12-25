@@ -76,10 +76,13 @@ tool_limits:
     max_delegated_tool_calls: 512
     wrapup_remaining_steps: 10
   web_search:
-    batch_size: 8
-    concurrency: 2
+    concurrency: 5
     total_calls: 80
     deep_research_total_calls: 150
+  inspect_images:
+    concurrency: 5
+  read_video:
+    concurrency: 5
   search_files:
     consecutive_empty_limit: 8
   sub_agent:

@@ -719,8 +719,6 @@ async def _run_agent_loop_impl(
             or (parent_cancelled is not None and parent_cancelled())
         )
     effective_tool_limits = tool_limits or ToolLimitsConfig()
-    web_search_batch_size = effective_tool_limits.web_search.batch_size
-    web_search_concurrency = effective_tool_limits.web_search.concurrency
     search_files_empty_result_limit = (
         effective_tool_limits.search_files.consecutive_empty_limit
     )
@@ -1093,8 +1091,7 @@ async def _run_agent_loop_impl(
             tool_call_limits=tool_call_limits, max_tool_calls=max_tool_calls,
             max_delegated_tool_calls=max_delegated_tool_calls,
             search_files_empty_result_limit=search_files_empty_result_limit,
-            web_search_batch_size=web_search_batch_size,
-            web_search_concurrency=web_search_concurrency,
+            tool_concurrency_limits=effective_tool_limits.concurrency_limits(),
             max_parallel_tools=max_parallel_tools,
             batch_timeout_seconds=parallel_tool_timeout_seconds,
             activity_interval_seconds=_runtime_defaults.tool_activity_interval_seconds,

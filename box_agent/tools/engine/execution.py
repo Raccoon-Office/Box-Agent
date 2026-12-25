@@ -171,8 +171,7 @@ async def stream_tool_invocation(
         cancel_grace_seconds=2.0,
         max_parallel_tools=1,
         batch_timeout_seconds=None,
-        web_search_concurrency=1,
-        web_search_tool_name="web_search",
+        tool_concurrency_limits={},
         passthrough_exceptions=passthrough_exceptions,
     )
     request = ToolInvocationRequest(

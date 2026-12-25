@@ -145,10 +145,13 @@ max_truncation_continuations: 1 # Max continuations per turn (loop guard)
 #     max_delegated_tool_calls: 512 # 1..4096; aggregate child-tool budget
 #     wrapup_remaining_steps: 10 # 0..50, only for explicitly step-limited runs
 #   web_search:
-#     batch_size: 8 # 1..32; web searches allowed in one agent step
-#     concurrency: 2 # 1..batch_size; parallel searches in a search-only agent step
+#     concurrency: 5 # 1..32, simultaneous searches within a tool group
 #     total_calls: 80 # 0..512; ordinary per-turn web-search budget
 #     deep_research_total_calls: 150 # 0..512; deep-research per-turn web-search budget
+#   inspect_images:
+#     concurrency: 5 # 1..32, simultaneous image inspection calls
+#   read_video:
+#     concurrency: 5 # 1..32, simultaneous video reads including frame analysis
 #   search_files:
 #     consecutive_empty_limit: 8 # 1..50; stop repeated file searches after empty results
 #   sub_agent:

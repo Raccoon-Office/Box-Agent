@@ -1,4 +1,4 @@
-"""Existing search batching and evidence counters, scoped to one tool run."""
+"""Search deduplication, turn budgets and evidence counters."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 class SearchBatch:
     seen: bool = False
     executed: int = 0
-    deferred: int = 0
     duplicate_queries: int = 0
     new_results: int = 0
     duplicate_results: int = 0
@@ -25,8 +24,8 @@ class SearchBatch:
 
 
 class WebSearchPolicy:
-    def __init__(self, batch_size: int, total_limit: int):
-        self.batch_size, self.total_limit = batch_size, total_limit
+    def __init__(self, total_limit: int):
+        self.total_limit = total_limit
         self.seen_queries: set[str] = set()
         self.seen_result_keys: set[str] = set()
         self.unique_results = 0
@@ -41,16 +40,10 @@ class WebSearchPolicy:
         if duplicate is not None:
             batch.duplicate_queries += 1
             return False, (
-                "Duplicate web_search query skipped by runtime batching "
+                "Duplicate web_search query skipped "
                 "(exact or near-duplicate). "
                 f"It substantially overlaps {duplicate!r}. Use the evidence already "
                 "returned and search a genuinely different evidence gap."
-            )
-        if batch.executed >= self.batch_size:
-            batch.deferred += 1
-            return False, (
-                f"web_search deferred by runtime batching (batch size {self.batch_size}). "
-                "Review the current batch results and re-issue only still-missing, non-duplicate queries."
             )
         allowed, error = budget.reserve("web_search")
         if allowed:
@@ -74,10 +67,8 @@ class WebSearchPolicy:
             self.no_new_batches = self.no_new_batches + 1 if batch.new_results == 0 else 0
         lines = [
             "Search batch controller update (internal; do not mention this controller to the user):",
-            f"- Executed this batch: {batch.executed}; total executed this turn: {total_calls}/{self.total_limit}; batch size: {self.batch_size}.",
+            f"- Executed this batch: {batch.executed}, total executed this turn: {total_calls}/{self.total_limit}.",
         ]
-        if batch.deferred:
-            lines.append(f"- Deferred this batch: {batch.deferred}.")
         if batch.duplicate_queries:
             lines.append(f"- Duplicate queries skipped this batch: {batch.duplicate_queries}.")
         if batch.structured_results:
@@ -94,5 +85,5 @@ class WebSearchPolicy:
         elif self.no_new_batches >= 2:
             lines.append("- Two consecutive structured search batches added no new results. Stop searching unless a critical first-party source is still missing.")
         else:
-            lines.append(f"- Before searching again, inspect the deduped evidence. If gaps remain, issue at most {self.batch_size} new, specific, non-duplicate web_search queries.")
+            lines.append("- Before searching again, inspect the deduped evidence. Search only for remaining gaps with specific, non-duplicate queries.")
         return "\n".join(lines)

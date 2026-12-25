@@ -66,6 +66,50 @@ def make_tool(tmp_path, llm=None, **kwargs):
                          allow_full_access=False, runtime_env={}, **kwargs)
 
 
+@pytest.mark.parametrize("video_first", [False, True])
+@pytest.mark.parametrize("limits, expected", [(None, (5, 5)), ((2, 1), (2, 1))])
+async def test_image_and_video_calls_fill_independent_slots(tmp_path, media, video_first, limits, expected):
+    from box_agent.config import ToolLimitsConfig
+    from box_agent.tools.image_inspection_tool import ImageInspectionTool
+    from tests.test_tool_concurrency import batch
+
+    (tmp_path / "photo.png").write_bytes(PNG)
+    active = [0, 0]
+    peak = [0, 0]
+    full = asyncio.Event()
+
+    class WaitingVision(Vision):
+        def __init__(self, index):
+            self.index = index
+
+        async def generate(self, **kwargs):
+            i = self.index
+            active[i] += 1
+            peak[i] = max(peak[i], active[i])
+            try:
+                if tuple(active) == expected:
+                    full.set()
+                await asyncio.wait_for(full.wait(), 3)
+                return LLMResponse(content="Reviewed", finish_reason="stop")
+            finally:
+                active[i] -= 1
+
+    image = ImageInspectionTool(WaitingVision(0), workspace_dir=str(tmp_path))
+    video = make_tool(tmp_path, WaitingVision(1))
+    images = [(image, {"image_paths": ["photo.png"], "question": f"Image {i}", "strategy": "proxy"})
+              for i in range(expected[0] + 1)]
+    videos = [(video, {"path": "clip.mp4", "instruction": f"Video {i}", "strategy": "proxy",
+                       "frame_count": 1, "start_seconds": i}) for i in range(expected[1] + 1)]
+    options = {} if limits is None else {"tool_limits": ToolLimitsConfig(
+        inspect_images={"concurrency": limits[0]}, read_video={"concurrency": limits[1]},
+    )}
+    # One extra call of the first kind queues before the other kind can start.
+    calls = videos + images if video_first else images + videos
+    results = await asyncio.wait_for(batch(calls, max_parallel_tools=sum(expected), **options), 6)
+    assert tuple(peak) == expected
+    assert all(r.success for r in results), [r.error for r in results]
+
+
 async def test_video_uses_native_images_with_actual_timestamps_and_explicit_audio_status(tmp_path, media):
     llm = Vision()
     tool = make_tool(tmp_path, llm)
@@ -307,6 +351,43 @@ async def test_missing_vision_preserves_context_without_audio_processing(tmp_pat
     assert reply["duration_seconds"] == 12 and len(reply["frames"]) == 6
     assert reply["visual"] == {"status": "unavailable", "text": "No image-capable model is configured"}
     assert reply["audio"]["status"] == status
+
+
+async def test_overlapping_video_reads_keep_their_own_progress_queues(tmp_path, media, monkeypatch):
+    tool = make_tool(tmp_path)
+    queues = [asyncio.Queue(), asyncio.Queue()]
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    run = module._run_process
+
+    async def controlled_probe(args):
+        if args[0] == "ffprobe":
+            index = int(entered[0].is_set())
+            entered[index].set()
+            await asyncio.wait_for(release[index].wait(), 3)
+        return await run(args)
+
+    monkeypatch.setattr(module, "_run_process", controlled_probe)
+
+    async def read(index):
+        return await tool.invoke(
+            {"path": "clip.mp4", "instruction": "Read", "start_seconds": index, "frame_count": 1},
+            context=ToolInvocationContext(event_queue=queues[index], parent_tool_call_id=str(index)),
+        )
+
+    # Finish the first call while the second still owns its progress stream.
+    first = asyncio.create_task(read(0))
+    await asyncio.wait_for(entered[0].wait(), 2)
+    second = asyncio.create_task(read(1))
+    await asyncio.wait_for(entered[1].wait(), 2)
+    release[0].set()
+    assert (await first).success
+    release[1].set()
+    assert (await second).success
+    for queue in queues:
+        assert [queue.get_nowait().activity["code"] for _ in range(queue.qsize())] == [
+            "videoMetadata", "videoFrames", "videoAnalysis",
+        ]
 
 
 async def test_read_video_emits_progress_and_honors_cancellation_before_io(tmp_path, media):

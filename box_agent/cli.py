@@ -490,8 +490,11 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
         f"{tool_limits['general']['max_delegated_tool_calls']} delegated, "
         f"web {tool_limits['web_search']['total_calls']}/"
         f"{tool_limits['web_search']['deep_research_total_calls']} "
-        f"(batch {tool_limits['web_search']['batch_size']}, "
-        f"concurrency {tool_limits['web_search']['concurrency']})"
+        f"(concurrency {tool_limits['web_search']['concurrency']})"
+    )
+    print(
+        f"  media concurrency : inspect_images {tool_limits['inspect_images']['concurrency']}, "
+        f"read_video {tool_limits['read_video']['concurrency']}"
     )
     print(
         "  sub-agent         : "
@@ -1448,6 +1451,8 @@ def cmd_config(
         try:
             data = _load_config_yaml(config_path)
             yaml_parts = _normalize_config_path(key)
+            if yaml_parts == ["tool_limits", "web_search", "batch_size"]:
+                raise ValueError(f"{key} is retired. Web searches have no per-response cap.")
             if ".".join(yaml_parts) in {
                 "max_steps", "goal_autopilot_max_seconds", "agent.goal_autopilot_max_seconds",
                 "tool_limits.general.max_tool_calls", "tool_limits.general.final_summary_after_calls",

@@ -231,6 +231,15 @@ class Tool:
     # ``ToolResult.persistence_content``.
     max_result_size_chars: float | None = None
 
+    def is_concurrency_safe(self, arguments: dict[str, Any]) -> bool:
+        """Can this invocation overlap compatible peers in the same response?
+
+        This must be a side-effect-free decision, including for unvalidated
+        arguments. The engine rechecks it after hooks and owns group boundaries.
+        It grants neither permission to execute nor permission to deduplicate.
+        """
+        return self.parallel_safe
+
     def invocation_may_require_user_input(self, arguments: dict[str, Any]) -> bool:
         """Classify an invocation before scheduling a potentially interactive batch."""
         return self.may_require_user_input

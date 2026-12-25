@@ -6,6 +6,39 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-25 — Concurrent tool groups
+
+The [tool workflow](../design/tool-skill-workflows.md#同一条回复中的工具调度)
+extends the ordering rules from `b5f8e27f`. Built-in reads, including `todo_read`,
+can overlap first-party `web_search` and `web_extract` without a plugin offer.
+`todo_write` still separates read groups. The `batchChecks` offer still
+controls optional collaboration hints and result compaction.
+
+`inspect_images` and `read_video` can join compatible read groups. Each defaults
+to five concurrent calls under the shared group limit of eight. Configure them
+independently with `tool_limits.inspect_images.concurrency` and
+`tool_limits.read_video.concurrency`. Engine plugins can read the per-tool
+capacities from `ToolExecutionOptions.tool_concurrency_limits`. The existing
+`web_search_concurrency` accessor remains available. Older engines can still
+read `web_search_batch_size` as the former default of eight, raised to the
+search concurrency if higher. The default engine ignores this compatibility
+hint. Use `tool_concurrency_limits` for new integrations.
+
+Web search now defaults to five concurrent calls. Additional eligible searches
+in the same response queue automatically within the remaining turn budget.
+Remove `tool_limits.web_search.batch_size` from YAML and SDK inputs when convenient.
+The loader ignores this retired key and the CLI rejects new assignments.
+Consumers of the configuration summary should read `tool_limits.web_search.concurrency`
+for capacity and `total_calls` for the ordinary turn budget.
+
+Existing `parallel_safe` declarations remain valid. Custom tools previously
+relying on the name `web_search` alone must opt in after verifying compatibility.
+Argument-dependent tools can override `is_concurrency_safe(arguments)`.
+Explicit deduplication keeps one reply per original position.
+See `tests/test_tool_concurrency.py` and `tests/test_long_task_efficiency.py`.
+Roll back the tool declarations and engine changes together. No session
+or host schema migration is required.
+
 ## Desktop system proxy and macOS trust
 
 - Paired change `codex/login-vpn-support` adds the [opt-in stdio resolver](../integration/acp-sdk-0.12.md#桌面系统代理). Older hosts omit the flag and keep HTTPX routing. Existing sessions need no data migration.
@@ -689,6 +722,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Tool concurrency | `is_concurrency_safe`, `tools/engine/` | Group compatible neighbors and commit in order. | Separates read concurrency from plugin offers. | [Concurrent tool groups](#2026-12-25--concurrent-tool-groups) |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
