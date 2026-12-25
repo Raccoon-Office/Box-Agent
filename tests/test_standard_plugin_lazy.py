@@ -22,7 +22,7 @@ async def test_selection_starts_only_one_plugin_and_cancelled_waiter_does_not_st
     primary, projected = profile
     write_servers(projected, {"weather": SERVER, "other": SERVER})
     search = await discover(primary)
-    result = await search.execute(query="weather")
+    result = await search.execute(queries=["weather"])
     assert result.success and json.loads(result.content)["plugin_candidates"][0]["server_name"] == "weather"
     assert not mcp_loader._mcp_connections
     started, release = asyncio.Event(), asyncio.Event()
@@ -62,7 +62,7 @@ async def test_hints_help_search_but_never_launch_changed_or_removed_plugin(prof
     await mcp_loader.cleanup_mcp_connections()
     search = await discover(primary)
     await asyncio.gather(*tuple(mcp_loader._mcp_recovery_jobs))
-    result = await search.execute(query="supplied")
+    result = await search.execute(queries=["supplied"])
     assert json.loads(result.content)["plugin_candidates"][0]["cached_tool_names"] == ["mcp__weather__echo"]
     assert not mcp_loader._mcp_connections
     definition["x-raccoon-standard-package"]["version"] = "2"
@@ -72,7 +72,7 @@ async def test_hints_help_search_but_never_launch_changed_or_removed_plugin(prof
     await mcp_loader.cleanup_mcp_connections()
     search = await discover(primary)
     await asyncio.gather(*tuple(mcp_loader._mcp_recovery_jobs))
-    assert "plugin_candidates" not in json.loads((await search.execute(query="supplied")).content)
+    assert "plugin_candidates" not in json.loads((await search.execute(queries=["supplied"])).content)
     write_servers(projected, {})
     assert not (await search.execute(server_name="weather")).success
     assert not mcp_loader._mcp_connections

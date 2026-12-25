@@ -59,21 +59,12 @@ async def test_selected_skill_is_durable_runtime_user_message_after_request(tmp_
         assert len(skill_messages) == 1
         skill_message = skill_messages[0]
         assert (skill_message.role, skill_message.source) == ("user", "runtime")
-        request_index = next(index for index, message in enumerate(agent.messages)
-                             if message.content == "Use the selected method")
-        assert agent.messages[request_index + 1] is skill_message
-        assert _skill_messages(provider.requests[0])[0].content == skill_message.content
-
-        durable_users = provider.durable_user_messages[0]
-        assert durable_users[0]["content"] == "Use the selected method"
-        assert durable_users[0]["source"] == "user"
-        assert durable_users[1]["content"] == skill_message.content
-        assert durable_users[1]["source"] == "runtime"
-        replayed = log.replay().messages
-        assert [(message.role, message.source, message.content) for message in replayed[:2]] == [
-            ("user", "user", "Use the selected method"),
-            ("user", "runtime", skill_message.content),
-        ]
+        expected = [("user", "Use the selected method"), ("runtime", skill_message.content)]
+        for messages in (agent.messages, provider.requests[0], log.replay().messages):
+            assert [(m.source, m.content) for m in messages
+                    if m.role == "user" and m.runtime_kind != "tool_descriptions"] == expected
+        assert [(m["source"], m["content"]) for m in provider.durable_user_messages[0]
+                if m.get("runtime_kind") != "tool_descriptions"] == expected
 
         agent.add_user_message("Continue")
         _ = [event async for event in agent.run_events()]

@@ -29,6 +29,7 @@ from .skill_context import (
 )
 from .tools.base import ToolResult
 from .tools.engine.contracts import PreparedTools
+from .tool_interface import without_native_descriptions
 
 _log = logging.getLogger(__name__)
 
@@ -601,6 +602,7 @@ class DefaultContextEngine:
         memory = self._memory_history
         memory_updates = memory.updates(messages) if memory is not None and memory.system_day is None else ()
         history = [*messages, *history_updates] if history_updates else messages
+        history = without_native_descriptions(history, prepared_tools.native_route_names)
         input_records = [m.input_facts for m in messages
                          if m.input_facts and requires_input_contract(m.input_facts)
                          and "local_reply" not in m.input_facts.get("policy", {})]
@@ -655,7 +657,7 @@ class DefaultContextEngine:
                              and message.role == "user" and message.name == update.name), None)
             if accepted is not None:
                 history_updates += (accepted,)
-            history = [*messages, *history_updates]
+                history = [*history, accepted]
         references: tuple[dict[str, Any], ...] = ()
         materialized_skill_messages: tuple[Message, ...] = ()
         self._request_reference_tokens = 0

@@ -647,7 +647,8 @@ async def test_native_preview_defaults_to_jpeg_and_can_reread_the_original_png(t
 
 
 @pytest.mark.asyncio
-async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_path, provider):
+@pytest.mark.parametrize("version", [2, 3])
+async def test_acp_calls_inspect_images_directly_on_the_first_request(tmp_path, provider, version):
     from box_agent.acp import BoxACPAgent
     from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
     from tests.test_acp import DummyConn
@@ -657,7 +658,7 @@ async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_pat
     question = "What color is the badge?"
 
     provider.steps.extend([_call("read-badge", ["badge.png"], question), "The badge is orange."])
-    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(max_steps=2),
+    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(max_steps=2, tool_interface_version=version),
                     tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False, enable_skills=False))
     model = _model(provider, vision=True)
     model.capabilities = {"image_input": True}
@@ -666,7 +667,7 @@ async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_pat
         session = await host.new_session(cwd=str(tmp_path))
         await host.prompt(session_id=session.sessionId, prompt=[{"type": "text", "text": question}])
         state = host._sessions[session.sessionId]
-        assert state.agent.tool_interface_version == 2
+        assert state.agent.tool_interface_version == version
         history = state.agent.session_log.replay().messages
         tool_i = next(i for i, m in enumerate(history) if m.tool_call_id == "read-badge")
         assert history[tool_i].role == "tool" and history[tool_i].name == "inspect_images"

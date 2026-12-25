@@ -51,7 +51,7 @@ async def test_direct_agent_passes_current_thinking_to_children_across_turns(tmp
     llm = DelegatingLLM([str(source)] if batch else [])
     read = ReadTool(workspace_dir=str(tmp_path))
     child = SubAgentTool(llm=llm, parent_tools={"read_file": read}, workspace_dir=str(tmp_path))
-    agent = Agent(llm_client=llm, system_prompt="Be concise", tools=[read, child],
+    agent = Agent(llm_client=llm, system_prompt="Be concise", tools=[read, child], tool_interface_version=1,
                   workspace_dir=str(tmp_path), thinking_enabled=initial, max_steps=3)
     for enabled in (initial, not initial):
         agent.thinking_enabled = enabled

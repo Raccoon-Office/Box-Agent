@@ -14,8 +14,6 @@ class ReplTool(Tool):
     def __init__(self, runtime, capability: str, *, reset: bool = False):
         self.runtime, self.capability, self.reset = runtime, capability, reset
         self.name = f"{capability}_repl_{'reset' if reset else 'js'}"
-        route = ("With a tool_ref, use call_tool and serialize target fields inside arguments_json. "
-                 "If the reference is missing or expired, discover this tool first. ")
         if capability == "browser":
             init = "var browser = await cua.getBrowser('managed'); var tab;"
             self.call_example_arguments = {"mode": "managed"}
@@ -34,8 +32,8 @@ class ReplTool(Tool):
             self.call_example_arguments = {"code": "await cua.listApps()", "title": "List apps"}
             action = ("Run persistent native App JS as directed by computer-use. Standalone HTML page checks use the browser. Bind the requested app with "
                       "cua.getApp(name), or first list candidates with await cua.listApps(). Await every action. "
-                      "For call_tool, put optional title alongside code inside arguments_json.")
-        self.description = route + action
+                      "Put optional title alongside code in the target input.")
+        self.description = action
         properties = {} if reset else {
             "code": {"type": "string", "minLength": 1, "maxLength": 100000},
             "title": {"type": "string"},

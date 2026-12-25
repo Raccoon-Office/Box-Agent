@@ -419,7 +419,7 @@ async def test_desktop_capabilities_are_searchable_without_changing_direct_web_a
 
     for name, phrases in queries.items():
         for phrase in phrases:
-            result = await search.execute(query=phrase, top_k=1)
+            result = await search.execute(queries=[phrase], top_k=1)
             assert result.success
             descriptor, = json.loads(result.content)["activated"]
             assert descriptor["name"] == name

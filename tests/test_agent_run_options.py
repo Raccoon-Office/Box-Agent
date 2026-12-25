@@ -400,8 +400,9 @@ def test_agent_public_runtime_configuration_and_history_reset(tmp_path: Path) ->
     assert agent.context_resource_ledger.source_ids == ()
 
 
+@pytest.mark.parametrize("version", [1, 3])
 async def test_agent_preserves_deduplicated_references_across_prompt_updates(
-    tmp_path: Path,
+    tmp_path: Path, version,
 ) -> None:
     llm = ReferenceCapturingLLM()
     agent = Agent(
@@ -409,6 +410,7 @@ async def test_agent_preserves_deduplicated_references_across_prompt_updates(
         system_prompt="system",
         tools=[],
         workspace_dir=str(tmp_path),
+        tool_interface_version=version,
     )
 
     agent.activate_skill_instructions("pptx", "# Skill: pptx\n\nOld instructions.")
@@ -419,7 +421,8 @@ async def test_agent_preserves_deduplicated_references_across_prompt_updates(
     assert "Old instructions." not in agent.system_prompt
     assert str(llm.requests[0]).count("Old instructions.") == 1
     assert llm.requests[0][-1].role == "user"
-    assert "Host-provided method material" in str(llm.requests[0][-1].content)
+    marker = "Host-provided method material" if version == 1 else "[Skill reference]"
+    assert marker in str(llm.requests[0][-1].content)
     assert str(agent.messages).count("Old instructions.") == 1
     assert agent.messages[1].content == "first input"
     assert agent.messages[2].source == "runtime"

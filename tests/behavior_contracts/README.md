@@ -1,6 +1,6 @@
 # 首批跨引擎行为基线
 
-真实运行 `python -m box_agent.acp.server` 子进程，经 ACP 调用真实工具、权限协商与会话落盘。模型是本地 loopback OpenAI 协议服务，不调用付费模型，不导入或 monkeypatch 生产 Agent/Tool。默认工具接口保持 v2，按真实模型请求里的 schema/tool_ref 发起调用。
+真实运行 `python -m box_agent.acp.server` 子进程，经 ACP 调用真实工具、权限协商与会话落盘。模型是本地 loopback OpenAI 协议服务，不调用付费模型，不导入或 monkeypatch 生产 Agent/Tool。默认使用版本 3，模型夹具读取真实请求中的工具定义，并通过 `call_tool(name, arguments)` 调用延迟工具。
 
 从仓库根目录运行（使用全新证据目录，已有目录会报错，防止覆盖）：
 

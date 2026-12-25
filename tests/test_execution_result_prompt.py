@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from box_agent.events import ArtifactEvent
@@ -63,7 +65,7 @@ async def _run(tmp_path, responses):
 
     llm = _ToolRecordingLLM(responses)
     agent = Agent(
-        llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path),
+        llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path), tool_interface_version=1,
         tools=[WriteTool(workspace_dir=str(tmp_path)), ReadTool(workspace_dir=str(tmp_path)),
                ReportExecutionResultTool()],
     )
@@ -109,7 +111,7 @@ async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path, 
         LLMResponse(content="done", finish_reason="stop"),
     ])
     agent = Agent(
-        llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path),
+        llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path), tool_interface_version=1,
         tools=[BashTool(workspace_dir=str(tmp_path)), ReportExecutionResultTool()],
     )
     agent.add_user_message("append a line")
@@ -121,9 +123,9 @@ async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path, 
     assert EXECUTION_RESULT_TOOL_NAME in llm.offered[1]
 
 
-def _call(name: str, **arguments) -> LLMResponse:
+def _call(tool_name: str, **arguments) -> LLMResponse:
     return LLMResponse(content="", finish_reason="tool", tool_calls=[ToolCall(
-        id=f"{name}-1", type="function", function=FunctionCall(name=name, arguments=arguments),
+        id=f"{tool_name}-1", type="function", function=FunctionCall(name=tool_name, arguments=arguments),
     )])
 
 
@@ -131,7 +133,7 @@ _CHILD_DONE = LLMResponse(content="The delegated part is ready.", finish_reason=
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 @pytest.mark.parametrize("child, delegation, expected", [
     pytest.param([_call("write_file", path="report.md", content="# r\n"), _CHILD_DONE],
                  {"write_scope": ["."]}, True, id="new-file"),
@@ -156,9 +158,9 @@ async def test_child_agent_file_changes_make_the_receipt_tool_direct_for_the_par
                 raise self._responses.pop(0)
             async for event in super().generate_stream(messages, tools, **kwargs):
                 yield event
-            if any(message.name == "tool_descriptions" and EXECUTION_RESULT_TOOL_NAME in str(message.content)
+            if any(message.name == "tool_descriptions" and json.loads(message.content).get("name") == EXECUTION_RESULT_TOOL_NAME
                    for message in messages):
-                self.offered[-1].add(EXECUTION_RESULT_TOOL_NAME)  # v2 delivers it as a message
+                self.offered[-1].add(EXECUTION_RESULT_TOOL_NAME)  # Stable sessions deliver it as a message.
 
     (tmp_path / "app.py").write_text("x = 1\n")
     root = str(tmp_path)
@@ -166,8 +168,11 @@ async def test_child_agent_file_changes_make_the_receipt_tool_direct_for_the_par
              ReportExecutionResultTool()]
     delegate = SubAgentTool(llm=ScriptedLLM(child), parent_tools={tool.name: tool for tool in tools},
                             workspace_dir=root)
-    search = [_call("tool_search", tool_names=["sub_agent"])] if version == 2 else []
-    llm = ScriptedLLM([*search, _call("sub_agent", task="Do the delegated part", **delegation),
+    search = [_call("tool_search", tool_names=["sub_agent"])] if version >= 2 else []
+    arguments = {"task": "Do the delegated part", **delegation}
+    invoke = (_call("call_tool", name="sub_agent", arguments=arguments) if version == 3
+              else _call("sub_agent", **arguments))
+    llm = ScriptedLLM([*search, invoke,
                        LLMResponse(content="done", finish_reason="stop")])
     agent = Agent(llm_client=llm, system_prompt="sys", workspace_dir=root, tools=[*tools, delegate],
                   tool_interface_version=version)
@@ -346,7 +351,7 @@ async def test_rerunning_the_failed_test_command_answers_the_reported_check(tmp_
         LLMResponse(content="done", finish_reason="stop"),
     ])
     agent = Agent(
-        llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path),
+        llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path), tool_interface_version=1,
         tools=[WriteTool(workspace_dir=str(tmp_path)), BashTool(workspace_dir=str(tmp_path)),
                ReportExecutionResultTool()],
     )

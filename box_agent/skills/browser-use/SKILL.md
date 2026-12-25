@@ -76,16 +76,13 @@ with the parent. Do not bypass those limits through shell or code tools.
 ## Browser REPL
 
 Look for the current description of `browser_repl_js` in the conversation.
-If it contains a `tool_ref`, call **`call_tool`** with that exact reference now.
-The descriptor's `name` identifies the target. The model's function call is
-named `call_tool`. If the reference is missing or expired, use `tool_search`
-with `{"tool_names":["browser_repl_js"]}`, wait for its result and use the
-returned reference on the next model step. Reuse a current reference across
-cells. On a legacy interface that offers names directly and has no call_tool,
-use only the name actually offered in that model step. Apply the same rule to `browser_repl_reset` if a reset is needed.
+If the definition is missing or stale, use `tool_search` with
+`{"tool_names":["browser_repl_js"]}`. Follow the current invocation instructions.
+When `call_tool` takes `name` and `arguments`, pass the exact name and the input
+object. Apply the same rule to `browser_repl_reset`.
 
-For example, replace the placeholder with the returned reference.
-The outer object has two fields. All Browser inputs, including an optional
+Only when `call_tool` requires `tool_ref`, replace the placeholder below with
+the returned reference. All Browser inputs, including an optional
 `title`, belong inside the serialized JSON string.
 
 ```json
@@ -98,7 +95,7 @@ independent authorized work. If no REPL is offered after discovery, search the
 selected backend with `tool_search({"server_name":"browser-gateway"})` for user
 mode or `tool_search({"server_name":"playwright"})` for managed mode. These are
 MCP server names, not connector IDs: do not put them in `connector`. Use the
-returned schema and tool_ref through call_tool. An empty keyword search alone
+returned schema and the current discovery instructions. An empty keyword search alone
 does not establish that a browser is unavailable. Distinguish missing tools,
 disabled servers, disconnected or paused extensions, permission denials and
 page-load errors. A missing REPL can use the same browser's legacy entrypoint;

@@ -206,6 +206,50 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
 
 
 @pytest.mark.asyncio
+async def test_v3_combines_connected_and_unavailable_services_in_one_tool_catalog(tmp_path, monkeypatch):
+    llm = CaptureLLM()
+    host = BoxACPAgent(DummyConn(), config(tmp_path, interface=3), llm, [], "system")
+    items = [
+        entry("erp", name="业务平台", kind="mcp", skills=[], description="订单和库存", configured=True,
+              enabled=True, status="connected", execution_ready=True),
+        entry("archive", name="归档", description="历史资料查询", configured=True, status="unauthorized"),
+        entry("market", name="仅市场可见"),
+    ]
+    metadata = {"connector_discovery": snapshot(items), "selected_connector_ids": ["erp"]}
+    monkeypatch.setattr(acp_module, "_connected_connector_ids", lambda ids: frozenset(ids))
+    server = "erp-service"
+    catalog = get_mcp_tool_catalog()
+    try:
+        session = await create(host, tmp_path, catalog=snapshot(items), recommendations=True)
+        catalog.replace_server(server, [FakeMCPTool("lookup_order", server, "查订单", connector_id="erp"),
+                                       FakeMCPTool("private", server, "敏感内容", connector_id="archive")])
+        for i in range(2):
+            await prompt(host, session.sessionId, f"查询{i}", metadata=metadata)
+            messages = llm.requests[-1]["messages"]
+            assert not any("<connector-status>" in str(m["content"]) for m in messages)
+            directory, = [json.loads(m["content"])["tool_catalog"] for m in messages
+                          if m.get("name") == "tool_descriptions" and "tool_catalog" in m["content"]]
+            assert "search_connectors" in directory["local"]
+            assert server not in directory.get("mcp", {})
+            assert set(directory["connectors"]) == {"erp", "archive"}
+            erp = directory["connectors"]["erp"]
+            assert erp["status"] == "connected" and erp["name"] == "业务平台"
+            assert erp["description"] == "订单和库存" and erp["tool_count"] == 1
+            assert erp["tools"] == {"lookup_order": "查订单"}
+            archive = directory["connectors"]["archive"]
+            assert archive["status"] == "unauthorized" and archive["tool_count"] == 0
+            assert archive["description"] == "历史资料查询" and "tools" not in archive
+        await prompt(host, session.sessionId, "关闭", metadata={**metadata, "selected_connector_ids": []})
+        changed = [json.loads(m["content"])["tool_catalog"] for m in llm.requests[-1]["messages"]
+                   if m.get("name") == "tool_descriptions" and "tool_catalog" in m["content"]][-1]
+        assert changed["connectors"]["erp"]["status"] == "not-selected"
+        assert changed["connectors"]["erp"]["tool_count"] == 0 and "tools" not in changed["connectors"]["erp"]
+    finally:
+        catalog.remove_server(server)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_named_service_reports_one_effective_state_per_turn(tmp_path, monkeypatch):
     llm = CaptureLLM()
     host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")

@@ -95,6 +95,7 @@ from box_agent.session_assembly import (
 )
 from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
+from box_agent.tool_interface import discovery_guidance
 from box_agent.tools.base import bind_tool_cancellation
 from box_agent.agent_runtime import (
     build_agent,
@@ -6531,12 +6532,14 @@ class BoxACPAgent:
                 or not session.mcp_runtime_updates_requested
             ):
                 continue
-            if state == "ready" and getattr(session.agent, "stable_prefix", False):
+            stable = getattr(session.agent, "stable_prefix", False)
+            guidance = discovery_guidance(getattr(session.agent, "tool_interface_version", 2)) if stable else ""
+            if state == "ready" and stable:
                 content = (
                     f"[MCP runtime update] Initial MCP catalog discovery is complete "
                     f"with {tool_count} registered tools. Retry tool_search if an earlier "
-                    "search reported loading. Use returned tool_ref with call_tool; "
-                    "alwaysLoad tool descriptions and references will be delivered in runtime messages."
+                    f"search reported loading. {guidance}"
+                    "alwaysLoad tool descriptions will be delivered in runtime messages."
                 )
             elif state == "ready":
                 visibility = (
@@ -6551,11 +6554,11 @@ class BoxACPAgent:
                     "ordinary deferred schemas remain hidden until selected by tool_search."
                 )
             elif state == "connected":
-                if getattr(session.agent, "stable_prefix", False):
+                if stable:
                     detail = (
                         f"{tool_count} tools are registered in the catalog. Use tool_search "
-                        "to discover a tool and pass its returned tool_ref to call_tool. "
-                        "alwaysLoad tool descriptions and references will be delivered in runtime messages."
+                        f"to discover a tool. {guidance}"
+                        "alwaysLoad tool descriptions will be delivered in runtime messages."
                     )
                 elif session.agent.mcp_tool_exposure is not None:
                     visibility = (

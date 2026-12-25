@@ -126,6 +126,11 @@ class PreparedTools:
             MappingProxyType({definition.name: definition for definition in self.definitions}),
         )
 
+    @property
+    def native_route_names(self) -> frozenset[str]:
+        """Discovered tools listed in this provider request, with their routed checks intact."""
+        return frozenset(self._definitions_by_name.keys() & self.routed_definitions.keys())
+
     def canonicalize_calls(self, calls: Iterable[ToolCall]) -> list[ToolCall]:
         """Normalize execution copies without altering provider responses."""
 
@@ -145,7 +150,7 @@ class PreparedTools:
             return result, False, None
         if result.function.name != "call_tool":
             name = result.function.name
-            # A tool whose tool_ref this conversation already received (search or
+            # A tool whose definition this conversation already received (search or
             # runtime delivery) may also be called by its own name: the same
             # validation applies, and the model is not sent on another search round.
             if (name not in self.targets and name not in self.call_names
@@ -153,6 +158,21 @@ class PreparedTools:
                 return result, True, self.validate_routed_call(name)
             return result, False, None
         args = result.function.arguments
+        if self._tool_exposure.by_name:
+            if (not isinstance(args, dict) or args.keys() != {"name", "arguments"}
+                    or not isinstance(args["name"], str) or not args["name"].strip()
+                    or not isinstance(args["arguments"], dict)):
+                return result, True, "Invalid call_tool arguments: expected only name (string) and arguments (object)."
+            name = args["name"]
+            if name not in self.routed_targets:
+                return result, True, f"Tool '{name}' is unavailable. Search by exact name and use the returned schema on the next step."
+            try:
+                result.function.arguments = copy_data(freeze_data(args["arguments"]))
+            except (ValueError, TypeError, RecursionError):
+                return result, True, "Invalid arguments: expected a JSON object matching input_schema."
+            result.function.name = name
+            return result, True, self.validate_routed_call(name)
+
         required = {"tool_ref", "arguments_json"}
         if not isinstance(args, dict) or not required.issubset(args):
             return result, True, "Invalid call_tool arguments: expected tool_ref string and arguments_json string or object."
