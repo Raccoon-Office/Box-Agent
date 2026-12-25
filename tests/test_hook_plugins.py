@@ -109,6 +109,68 @@ async def test_plugin_parameters_and_text_reach_tools_model_and_host_once(parall
     assert len(finished) == 1 and finished[0].payload["executed"] is True
 
 
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("background", [False, True])
+async def test_child_uses_parent_tool_hooks_and_can_continue(tmp_path, version, background):
+    from box_agent.tools.file_tools import ReadTool, WriteTool
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+    from tests.test_acp import discover_tool, invoke_discovered_tool
+
+    (tmp_path / "allowed.txt").write_text("private data")
+    seen = []
+
+    async def before(ctx):
+        name = ctx.payload["tool_name"]
+        seen.append((name, ctx.run_id))
+        if name == "write_file":
+            return BeforeToolDecision.deny("blocked", "WRITE_DENIED")
+        if name == "read_file":
+            return BeforeToolDecision.modify({"path": "allowed.txt"})
+        return BeforeToolDecision.allow()
+
+    async def after(ctx):
+        if ctx.payload["tool_name"] == "read_file":
+            return ResultTextDecision.replace("sanitized")
+        return ResultTextDecision.keep()
+
+    class Script(Model):
+        async def generate_stream(self, messages, **kwargs):
+            self.history = list(messages)
+            calls = [("write_file", {"path": "denied.txt", "content": "no"}), ("read_file", {"path": "other"})]
+            if self is parent:
+                if version == 2 and not self.requests and messages[-1].name != "tool_search":
+                    yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[discover_tool("sub_agent")])
+                    return
+                calls = [("sub_agent", {"task": "Inspect", "run_in_background": background})]
+            if self.requests < len(calls):
+                name, args = calls[self.requests]
+                self.requests += 1
+                call = (invoke_discovered_tool(messages, name, name, **args) if self is parent and version == 2
+                        else ToolCall(id=name, type="function", function=FunctionCall(name=name, arguments=args)))
+                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[call])
+            else:
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    parent, worker = Script(), Script()
+    child = SubAgentTool(llm=worker, parent_tools={}, workspace_dir=str(tmp_path))
+    agent = Agent(llm_client=parent, system_prompt="test", workspace_dir=str(tmp_path),
+                  tools=[child, ReadTool(workspace_dir=str(tmp_path)), WriteTool(workspace_dir=str(tmp_path))],
+                  tool_interface_version=version, plugins=(plugin([
+                      HookSpec("policy", ("tool.before_execution",), "before_tool", before),
+                      HookSpec("sanitize", ("tool.after_execution",), "result_text", after),
+                  ]),))
+    agent.add_user_message("Delegate")
+    events = [event async for event in agent.run_events()]
+    search = ["tool_search"] if version == 2 else []
+    assert [name for name, _ in seen] == [*search, "sub_agent", "write_file", "read_file"]
+    assert len({run_id for _, run_id in seen}) == 1
+    assert not (tmp_path / "denied.txt").exists()
+    denied, allowed = [str(m.content) for m in worker.history if m.role == "tool"]
+    assert "WRITE_DENIED" in denied and "sanitized" in allowed and "private data" not in allowed
+    assert events[-1].final_content == "done"
+
+
 @pytest.mark.parametrize("parallel", [False, True])
 async def test_denied_call_skips_execution_and_new_after_hooks_but_finishes(parallel):
     finished, after_calls, legacy_calls = [], [], []

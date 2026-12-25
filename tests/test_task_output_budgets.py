@@ -354,9 +354,8 @@ async def test_memory_maintenance_caps_requests_and_keeps_data_on_truncation(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("automatic", [False, True])
-async def test_both_subagent_execution_strategies_keep_the_original_output_budget(tmp_path, batch, automatic):
+async def test_subagent_keeps_the_original_output_budget(tmp_path, automatic):
     llm = BudgetLLM()
     if automatic:
         llm.auto_model_candidates = [{
@@ -368,8 +367,7 @@ async def test_both_subagent_execution_strategies_keep_the_original_output_budge
     source.write_text("Revenue is 42.")
     child = SubAgentTool(llm=llm, parent_tools={"read_file": read}, workspace_dir=str(tmp_path))
     result = await child.execute(
-        task="Summarize the material", required_tools=[],
-        **({"files": [str(source)]} if batch else {}),
+        task=f"Summarize {source}",
     )
     assert result.success, result.error
     executions = [call for call in llm.calls if call.get("call_kind") == "subagent_step"]

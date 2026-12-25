@@ -15,10 +15,8 @@ from box_agent.tools.file_tools import EditTool, WriteTool
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.request_user_input_tool import RequestUserInputTool
 from box_agent.tools.skill_tool import GetSkillTool
-from box_agent.tools.sub_agent_tool import (
-    SubAgentTool,
-    _WriteScopedTool,
-)
+from box_agent.tools.sub_agent_tool import SubAgentTool
+from box_agent.tools.background_delegation import _WriteScopedTool
 
 
 class SequenceLLM:

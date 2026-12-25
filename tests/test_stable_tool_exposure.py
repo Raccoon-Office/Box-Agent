@@ -468,12 +468,12 @@ def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():
         async def execute(self):
             return ToolResult(success=True, content="ok")
     _, manager, search, engine = make()
-    for tool in [Local("read_file"), Local("query_jsonl"), Local("bash_output"),
-                 Local("bash_kill"), Local("memory_search", explicit=True), Local("append_file")]:
+    for tool in [Local("read_file"), Local("query_jsonl"), Local("job_output"),
+                 Local("job_list"), Local("job_kill"), Local("memory_search", explicit=True), Local("append_file")]:
         engine._tools[tool.name] = tool
     first = engine.prepare_tools()
     names = {definition.name for definition in first.definitions}
-    assert {"read_file", "memory_search", "bash_output", "bash_kill"} <= names
+    assert {"read_file", "memory_search", "job_output", "job_list", "job_kill"} <= names
     assert names.isdisjoint({"query_jsonl", "append_file"})
     engine._tools["append_file"]._model_exposure_direct = True
     assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == [definition.to_schema() for definition in first.definitions]
@@ -482,9 +482,6 @@ def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():
 @pytest.mark.parametrize("stable", [False, True])
 def test_child_inheritance_excludes_gateways_and_preserves_scoped_capabilities(stable):
     from tests.test_mcp_tool_search import FakeCoreTool, FakeMCPTool
-    from box_agent.tools.sub_agent_capabilities import (
-        CapabilityFailure, CapabilityResolver, parse_delegation_spec,
-    )
 
     catalog = MCPToolCatalog()
     active = OrderedDict()
@@ -507,12 +504,10 @@ def test_child_inheritance_excludes_gateways_and_preserves_scoped_capabilities(s
     inherited = manager.inherited_tools(tools)
     assert inherited == {"read_file": local, "active_remote": active_remote, "eager_remote": eager_remote}
     assert {"tool_search", "call_tool", "hidden_remote", "denied_remote"}.isdisjoint(inherited)
-    spec = parse_delegation_spec(task="read", required_tools=["read_file"])
-    resolved = CapabilityResolver().resolve(spec, parent_tools=inherited)
-    assert not isinstance(resolved, CapabilityFailure)
-    assert resolved.tools == {"read_file": local}
-    hidden_spec = parse_delegation_spec(task="read", required_tools=["hidden_remote"])
-    assert isinstance(CapabilityResolver().resolve(hidden_spec, parent_tools=inherited), CapabilityFailure)
+    from box_agent.tools.sub_agent_capabilities import can_delegate_tool
+    assert {k for k, t in inherited.items() if can_delegate_tool(k, t)} == {"read_file"}
+    manager.model_tool_filter = lambda tool: tool is not local
+    assert "read_file" not in manager.inherited_tools(tools)
 
 
 def test_scoped_child_freezes_definitions_and_rejects_reconnect_and_revocation():
@@ -539,6 +534,9 @@ def test_scoped_child_freezes_definitions_and_rejects_reconnect_and_revocation()
     assert {definition.name for definition in before.definitions} == {"read_file", "remote"}
     assert before.validate_call("remote") is None
     assert before.validate_call("hidden") is not None
+    parent.model_tool_filter = lambda tool: tool is not local
+    assert before.validate_call("read_file") is not None
+    parent.model_tool_filter = None
     assert child.pending_bootstrap_descriptions() == ()
     assert set(child.inherited_tools({**child_tools, "hidden": hidden})) == {"read_file", "remote"}
     remote._description = "changed presentation"
@@ -728,7 +726,7 @@ async def test_subagent_executes_scoped_fork_after_sandbox_replacement(tmp_path,
     child = SubAgentTool(llm=LLM(), parent_tools=parent_tools, workspace_dir=str(tmp_path))
     child.set_tool_provider(lambda: manager.inherited_tools(parent_tools))
     child.set_tool_exposure_provider(lambda: manager)
-    result = await child.execute(task="Run a calculation", required_tools=["execute_code"])
+    result = await child.execute(task="Run a calculation")
     assert result.success and len(observed) == 1
     tool, code, owner, subprocess_required = observed[0]
     assert tool is not parent_sandbox and code == "print(1)"

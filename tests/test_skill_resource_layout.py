@@ -432,7 +432,6 @@ async def test_bash_executes_relocated_skill_script_with_sibling_reference(relea
     )
     result = await tool.execute(
         command=" ".join(shlex.quote(str(value)) for value in (_EXECUTION_PYTHON, helper, output)),
-        timeout=15,
     )
     assert result.success, result.error
     assert not result.permission_request

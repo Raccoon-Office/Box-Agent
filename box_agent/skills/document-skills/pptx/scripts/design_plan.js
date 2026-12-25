@@ -451,9 +451,6 @@ function main() {
       advisory: researchAdvisory, status: researchStatus, issues: [],
       warnings: researchWarnings });
     const designerTask = {
-      title: "Choose the presentation theme and page layouts",
-      required_tools: ["read_file", "search_files"],
-      budget: { max_steps: 24, max_tool_calls: 48 },
       task: [
         `Read the designer role instructions: ${path.resolve(__dirname, "../references/design-role.md")}`,
         `Read the designer brief: ${input.request_file}`,

@@ -60,6 +60,7 @@ from .tools.mcp_tool_search import (
     MCPToolExposureManager,
     ToolSearchTool,
 )
+from .tools.sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, delegation_depth
 from .skill_runtime import SkillRuntime
 from .skill_dependencies import SkillDependencyError
 from .skill_restore import select_restore_records
@@ -580,6 +581,9 @@ class Agent:
             if (not deferred_mcp_loading_enabled or getattr(tool, "mcp_tool_id", None) is None)
             and (enable_builtin_tools or allowed(tool))
         }
+        if delegation_depth(session_log) >= MAX_DELEGATION_DEPTH:
+            for name in DELEGATION_TOOLS:
+                self.tools.pop(name, None)
         self.max_steps = max_steps
         self.tool_limits = tool_limits or ToolLimitsConfig()
         self.max_parallel_tools = max_parallel_tools
@@ -1481,13 +1485,6 @@ class Agent:
         set_child_thinking = getattr(sub_agent_tool, "set_thinking_enabled", None)
         if callable(set_child_thinking):
             set_child_thinking(self.thinking_enabled)
-        set_child_negotiator = getattr(
-            sub_agent_tool,
-            "set_permission_negotiator",
-            None,
-        )
-        if callable(set_child_negotiator):
-            set_child_negotiator(effective_options.permission_negotiator)
 
         self._restore_session_surface_after_replay_failure()
 

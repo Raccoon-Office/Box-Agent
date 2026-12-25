@@ -1191,11 +1191,17 @@ class MCPToolExposureManager:
                 return self._scope_local_tools[name] is tool and self._live_candidates().get(name) is tool
             upstream = self._scope_upstreams.get(name)
             return (self._live_candidates().get(name) is tool and upstream is not None
+                    and self._scope_parent.is_model_tool_allowed(upstream)
                     and self._scope_parent.is_current_target(name, upstream))
         if getattr(tool, "mcp_tool_id", None) is not None:
             current = self._catalog.get_by_model_name(name)
             return current is not None and current.tool is tool and self._entry_is_allowed(current)
-        return self._live_candidates().get(name) is tool
+        live = self._live_candidates()
+        if name == "plugin_delegate" and name not in live:
+            parent = live.get("sub_agent")
+            return (getattr(parent, "plugin_delegate", None) is tool and self.is_model_tool_allowed(parent)
+                    and ("sub_agent" in (self._stable_direct or {}) or self._stable_candidates.get(name) is tool))
+        return live.get(name) is tool
 
     def pending_bootstrap_descriptions(
         self,
@@ -1434,8 +1440,8 @@ class MCPToolExposureManager:
             tool.name: tool
             for tool in [*tool_map.values(), *exposure.tools]
             if tool.name not in {TOOL_SEARCH_NAME, "call_tool"} and (
-                getattr(tool, "mcp_tool_id", None) is None
-                or tool.name in exposure.offered_names
+                tool.name in exposure.offered_names
+                or (getattr(tool, "mcp_tool_id", None) is None and self.is_model_tool_allowed(tool))
             )
         }
 

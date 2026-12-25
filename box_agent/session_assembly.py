@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import os
 from contextlib import AbstractAsyncContextManager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -327,6 +328,13 @@ async def prepare_tools(resources: SessionResources) -> None:
             for tool in resources.tools
         ]
     workspace_tools_factory = host.workspace_tools_factory or add_workspace_tools
+    if workspace_tools_factory is add_workspace_tools:
+        # A host-supplied factory (notably ACP) owns its registry across rebinds.
+        from .tools.jobs import BackgroundJobRegistry
+
+        jobs = BackgroundJobRegistry()
+        resources.cleanup.push_async_callback(jobs.aclose)
+        workspace_tools_factory = partial(add_workspace_tools, job_registry=jobs)
     log_path = getattr(host.session_log, "path", None)
     log_header = getattr(host.session_log, "header", None)
     log_id = log_header.get("id") if isinstance(log_header, dict) else None
@@ -337,7 +345,6 @@ async def prepare_tools(resources: SessionResources) -> None:
         non_interactive=options.non_interactive, output=host.output,
         llm=resources.llm_client, permission_engine=permission_engine,
         skill_runtime_context=runtime_context, skill_loader=resources.skill_loader,
-        skill_access_filter=host.skill_access_filter,
         env_context=resources.state.get("env_context"),
         **(dict(session_dir=log_path.parent)
            if isinstance(log_path, Path) and _accepts_keyword(workspace_tools_factory, "session_dir") else {}),
@@ -350,10 +357,6 @@ async def prepare_tools(resources: SessionResources) -> None:
            and _accepts_keyword(workspace_tools_factory, "auto_resolve_decisions") else {}),
         **(dict(skill_entry=options.profile)
            if _accepts_keyword(workspace_tools_factory, "skill_entry") else {}),
-        capability_state_provider=host.capability_state_provider or (lambda: (
-            "loading" if resources.mcp_task is not None and not resources.mcp_task.done()
-            else "ready"
-        )),
         # full_access means the same thing for every entry point (ACP _meta,
         # CLI --permission-mode): skip the dangerous-command approval prompt.
         **(dict(bypass_dangerous_command_approval=True)

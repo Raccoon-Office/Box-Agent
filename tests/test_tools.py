@@ -1214,14 +1214,13 @@ def test_code_workspace_falls_back_when_ripgrep_is_unavailable(tmp_path, monkeyp
     assert "glob" not in tool_names
 
 
-def test_add_workspace_tools_applies_configured_bash_timeouts(tmp_path):
+def test_add_workspace_tools_applies_configured_bash_timeout(tmp_path):
     config = Config(
         llm=LLMConfig(api_key="test"),
         agent=AgentConfig(workspace_dir=str(tmp_path)),
         tools=ToolsConfig(
             enable_bash=True,
             bash_default_timeout_seconds=450,
-            bash_max_timeout_seconds=1800,
             enable_file_tools=False,
             enable_todo=False,
             enable_sub_agent=False,
@@ -1240,9 +1239,8 @@ def test_add_workspace_tools_applies_configured_bash_timeouts(tmp_path):
     )
 
     bash_tool = next(tool for tool in tools if tool.name == "bash")
-    timeout_schema = bash_tool.parameters["properties"]["timeout"]
-    assert timeout_schema["default"] == 450
-    assert timeout_schema["maximum"] == 1800
+    assert bash_tool.default_timeout_seconds == 450
+    assert "timeout" not in bash_tool.parameters["properties"]
 
 
 @pytest.mark.asyncio
@@ -1959,7 +1957,7 @@ async def test_bash_tool_allows_obsidian_diagnostics():
         "obsidian help",
         "obsidian version",
     ]:
-        result = await tool.execute(command=command, timeout=1)
+        result = await tool.execute(command=command)
         # The command may fail when Obsidian CLI is not installed; the point is
         # that BashTool itself must not block diagnostics with the native-tool policy.
         assert "Blocked:" not in (result.error or "")

@@ -257,12 +257,8 @@ def _repeatable_framework_error(
     if result.success or not visible_error:
         return None
     raw_output = result.raw_output if isinstance(result.raw_output, dict) else {}
-    if (
-        tool_name == "sub_agent"
-        and raw_output.get("type") == "sub_agent_delegation_error"
-    ):
-        code = str(raw_output.get("code") or "SUB_AGENT_DELEGATION_ERROR")
-        return f"{tool_name}:{visible_error}", code
+    if tool_name == "sub_agent" and raw_output.get("code") == "INVALID_TOOL_ARGUMENTS":
+        return f"{tool_name}:{visible_error}", "INVALID_TOOL_ARGUMENTS"
     if visible_error.startswith("INTERNAL_MODEL_HISTORY_PLACEHOLDER:"):
         return f"{tool_name}:{visible_error}", "INTERNAL_MODEL_HISTORY_PLACEHOLDER"
     if visible_error.startswith("BROAD_HOME_SEARCH_BLOCKED:"):

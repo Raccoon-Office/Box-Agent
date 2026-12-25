@@ -503,14 +503,8 @@ async def test_concurrent_reads_preserve_inflight_frames(tmp_path, media, monkey
 
 
 def test_video_delegation_is_rejected_until_image_delivery_can_bind_to_child_model(tmp_path):
-    from box_agent.tools.sub_agent_capabilities import CapabilityResolver, CapabilityFailure
-    from tests.test_sub_agent_capabilities import _parse
-
-    tool = make_tool(tmp_path)
-    spec = _parse(required_tools=["read_video"])
-    result = CapabilityResolver().resolve(spec, parent_tools={"read_video": tool})
-    assert isinstance(result, CapabilityFailure)
-    assert result.details["denied_reason"] == "process_not_delegable"
+    from box_agent.tools.sub_agent_capabilities import can_delegate_tool
+    assert not can_delegate_tool("read_video", make_tool(tmp_path))
 
 
 async def test_frame_cache_does_not_cache_model_analysis(tmp_path, media):

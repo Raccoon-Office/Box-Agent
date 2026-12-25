@@ -78,7 +78,7 @@
       "source_sha256": "a29eba114f6916a15edd8c855ccc8c19150d117505ab37a442d33216ed1c9dc3"
     },
     "skills/sn-ppt-standard/SKILL.md": {
-      "sha256": "00cf3a6b829a864c79272715b8a295d055e5c6c922fa648dedb79c429a6fc91c",
+      "sha256": "47c2b5bdb7c49a4e5fc40db8f2037638e9353933355046f123e87539fb3ac493",
       "source_path": "skills/sn-ppt-standard/SKILL.md",
       "source_sha256": "6e32143cd1fcf07bca4fdb4414cff586fc2bfbe68e6684c213347782795fae5a"
     },
@@ -124,7 +124,7 @@
       "source_sha256": "568e6c5249c360de868395eaf64bd7b19e2d91cd0722092abb0c59813224314c"
     },
     "skills/sn-ppt-standard/references/box-agent-tool-contract.md": {
-      "sha256": "6cac29b4b1e262df1d69508dd29e72b6c914e160af29682163825d6f85def692",
+      "sha256": "75eda3e2a1176a38cc1bb5316a76916b9367f220d1e6456099cfa6c1ba92d828",
       "source_path": "skills/sn-ppt-standard/references/box-agent-tool-contract.md",
       "source_sha256": "a267a0f0ac1ce31ef4e1e0e44d7c7c77d333c43b51e7a41812dcaf0fc16f4b64"
     },
@@ -455,7 +455,8 @@
     "svg-pymupdf-rasterizer",
     "lazy-opencv-grabcut",
     "project-font-sources",
-    "runtime-fonts"
+    "runtime-fonts",
+    "background-job-tools"
   ],
   "repository": "https://gitlab.sh.sensetime.com/stc-fvg/sensenova-presentation-int.git",
   "revision": "e82cdb296b880a79a50711bc2937bf70b2222dc3",

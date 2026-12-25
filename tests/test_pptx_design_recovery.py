@@ -41,7 +41,8 @@ async def test_ppt_fast_discovers_both_roles_or_keeps_fallback_when_disabled(des
     class RoleLLM(DoneLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
             names = {t.name for t in tools}
-            if "bash" not in names:
+            is_child = kwargs.get("call_kind") == "subagent_step"
+            if is_child:
                 assert {"read_file", "search_files"} <= names
                 children.append(next(m.content for m in messages if m.role == "user"))
             elif not lookups:
@@ -51,7 +52,7 @@ async def test_ppt_fast_discovers_both_roles_or_keeps_fallback_when_disabled(des
                     yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("sub_agent")])
                     return
                 lookups.append(json.loads(search.content))
-            if "bash" in names and lookups[0]["activated"] and len(children) < len(roles):
+            if not is_child and lookups[0]["activated"] and len(children) < len(roles):
                 role, args = roles[len(children)]
                 call = invoke_discovered_tool(messages, "sub_agent", role, **args)
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])

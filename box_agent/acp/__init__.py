@@ -135,10 +135,11 @@ from box_agent.tools.setup import (
 from box_agent.tools.skill_execution_env import bind_user_source_text
 from box_agent.tools.bash_tool import (
     BASH_LIFETIME_TURN,
-    BackgroundShellManager,
-    BashKillTool,
-    BashOutputTool,
     BashTool,
+)
+from box_agent.tools.jobs import (
+    BackgroundJobRegistry,
+    default_job_registry,
 )
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
@@ -1182,6 +1183,7 @@ def _prompt_blocks_for_trace(prompt: list[Any]) -> list[Any]:
 class SessionState(AgentSession):
     """ACP metadata layered over the independent Agent session state."""
 
+    job_registry: BackgroundJobRegistry | None = field(default=None, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
@@ -1304,7 +1306,7 @@ class _RetiredCleanup:
     requested_attempt: asyncio.Task[None] | None = None
     retired: bool = False
     complete: bool = False
-    failed: bool = False
+    settled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 _prompt_owner: ContextVar[tuple[str, SessionState, str] | None] = ContextVar(
@@ -1651,6 +1653,7 @@ class BoxACPAgent:
         # Background services belong to a product session within this adapter,
         # not its replaceable ACP handle. No per-session owner cache is needed.
         self._process_owner_namespace = uuid4()
+        self._job_registries: dict[str, BackgroundJobRegistry] = {}
         self._session_bindings_in_progress: dict[str, _SessionBinding] = {}
         self._session_creation_tasks: set[asyncio.Task[Any]] = set()
         self._session_title_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1766,6 +1769,7 @@ class BoxACPAgent:
             except BaseException as error:
                 errors.append(error)
             if state._closed:
+                self._detach_jobs(state)
                 if state.agent.session_log is not None:
                     await run_session_write(state.agent.session_log, state.agent.session_log.close)
                 self._sessions.pop(handle, None)
@@ -2009,12 +2013,6 @@ class BoxACPAgent:
 
         self._mcp_status_notice = asyncio.create_task(publish(), name="mcp-status-notice")
 
-    def _sub_agent_capability_state(self) -> str:
-        """Expose MCP readiness without leaking configuration or permissions."""
-        if self._mcp_loaded or self._mcp_task is None:
-            return "ready"
-        return "loading"
-
     async def _finalize_mcp_load(self) -> None:
         """Background drain of the MCP task after the prompt has already started."""
         if self._mcp_loaded or self._mcp_task is None:
@@ -2229,13 +2227,27 @@ class BoxACPAgent:
         for handle, state in idle[:-self._MAX_IDLE_SESSIONS]:
             self._start_retirement(handle, state, idle=True)
 
-    async def _release_session(self, handle: str, state: SessionState, *, close_browser: bool) -> None:
+    def _detach_jobs(self, state: SessionState, *, rebinding: bool = False) -> None:
+        registry = state.job_registry
+        if registry is None:
+            return
+        registry.attach_session_log(None)
+        # Preserve unread output across a handle replacement, including when
+        # the service finishes just before the new writer is attached.
+        if not rebinding and not registry.has_live_jobs():
+            self._job_registries.pop(registry.default_owner_id, None)
+            registry.release_completed()
+
+    async def _release_session(
+        self, handle: str, state: SessionState, *, close_browser: bool, rebinding: bool = False,
+    ) -> None:
         await self._mcp_apps.close_session(handle)
         await state.aclose()
         for tool in state.agent.tools.values():
             shutdown = getattr(tool, "shutdown_owned_sessions", None)
             if callable(shutdown) and getattr(tool, "process_owner_id", ""):
                 await shutdown()
+        self._detach_jobs(state, rebinding=rebinding)
         store = state.agent.session_log
         if store is not None:
             try:
@@ -2279,6 +2291,20 @@ class BoxACPAgent:
             except asyncio.TimeoutError as exc:
                 raise _session_busy_error(handle, rebinding=True) from exc
 
+    async def _wait_for_cancelled_cleanup(self, handle: str, upstream_id: str | None = None) -> None:
+        """A sealed log releases the writer, but old tools may still be running."""
+        for (owner, _), record in tuple(self._retired_cleanups.items()):
+            if record.complete or (owner != handle and (
+                not upstream_id or record.state is None or record.state.upstream_session_id != upstream_id
+            )):
+                continue
+            try:
+                await asyncio.wait_for(record.settled.wait(), timeout=5)
+            except asyncio.TimeoutError as exc:
+                raise _session_busy_error(handle) from exc
+            if not record.complete:
+                raise _session_busy_error(handle)
+
     async def _bound_session(self, handle: str, *, device_event: bool = False) -> SessionState | None:
         await self._wait_for_retirement(handle)
         state = self._sessions.get(handle)
@@ -2290,6 +2316,7 @@ class BoxACPAgent:
             # the saved history into a new runtime instead of reusing those tools.
             self._start_cancelled_retirement(handle, state)
             await self._wait_for_retirement(handle)
+        await self._wait_for_cancelled_cleanup(handle)
         binding = self._dormant.get(handle)
         if binding is not None:
             if not device_event and (binding.params.field_meta or {}).get("idle_session_resume") is True:
@@ -2324,9 +2351,7 @@ class BoxACPAgent:
                     if not done.cancelled():
                         done.exception()
                 attempt.add_done_callback(finished)
-                # Only this background retry loop waits. Dispatch never joins
-                # it; shutdown cancels the loop without cancelling the owned
-                # attempt. A slow failure still gets the remaining retries.
+                # Shutdown can stop the retry loop without cancelling the owned attempt.
                 await asyncio.wait((attempt,))
                 if key not in self._failed_cancelled_cleanup:
                     break
@@ -2348,7 +2373,7 @@ class BoxACPAgent:
             if record.complete and not complete:
                 return
             record.complete = complete
-            record.failed = not complete
+            record.settled.set()
         log.info("session/cancel_cleanup_status", session_id=handle, turn_id=turn_id,
                  status="complete" if complete else "failed")
         if self._closing:
@@ -2399,6 +2424,7 @@ class BoxACPAgent:
 
         async def finish_resource_attempt() -> None:
             async with cleanup_lock:
+                record.settled.clear()
                 for owner, cleanup in cleanups.items():
                     if owner not in pending:
                         task = pending[owner] = asyncio.create_task(cleanup())
@@ -2502,6 +2528,7 @@ class BoxACPAgent:
 
         async def retire() -> None:
             try:
+                self._detach_jobs(state)
                 store = state.agent.session_log
                 if store is not None and not store._closed:
                     def seal_history() -> None:
@@ -2604,6 +2631,7 @@ class BoxACPAgent:
                 raise _session_busy_error(session_id)
             self._start_retirement(session_id, state)
         await self._wait_for_retirement(session_id)
+        await self._wait_for_cancelled_cleanup(session_id)
         self._dormant.pop(session_id, None)
         return CloseSessionResponse()
 
@@ -2641,6 +2669,7 @@ class BoxACPAgent:
                 if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
                         or state._history_edit_in_progress or state.extension_calls):
                     raise _session_busy_error(handle)
+            await self._wait_for_cancelled_cleanup(session_id, upstream_session_id)
             return await self._new_session(params, upstream_session_id, session_id, load_existing=stored_id is not None)
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
@@ -3236,6 +3265,9 @@ class BoxACPAgent:
         session_log_restored = False
         auto_title_pending, session_title = not utility, None
         resumed = False
+        session_jobs = self._job_registries.get(bash_process_owner_id) or BackgroundJobRegistry(
+            owner_id=bash_process_owner_id,
+        )
         if upstream_session_id:
             for existing_handle, existing_state in list(self._sessions.items()):
                 if existing_state.upstream_session_id != upstream_session_id and existing_handle != session_id:
@@ -3243,7 +3275,7 @@ class BoxACPAgent:
                 existing_log = existing_state.agent.session_log
                 if existing_log is not None:
                     existing_log.assert_workspace(workspace)
-                await self._release_session(existing_handle, existing_state, close_browser=True)
+                await self._release_session(existing_handle, existing_state, close_browser=True, rebinding=True)
 
             def open_log():
                 # Retain ownership even if cancellation arrives before the
@@ -3280,12 +3312,16 @@ class BoxACPAgent:
                     await SkillRuntime(restore_loader, allow_partial_restore=True).arestore_records(session_projection.skills)
                     session_log_restored = session_projection.has_messages
                     try:
+                        session_jobs.attach_session_log(session_log)
+                        owned_jobs = session_jobs.recovery_snapshot()
                         session_projection = await run_session_write(
                             session_log, session_log.prepare_resume_projection, session_projection,
+                            **({"owned_jobs": owned_jobs} if owned_jobs else {}),
                         )
                     except OSError as exc:
                         raise _session_storage_error(exc, "restore") from exc
             except BaseException as error:
+                session_jobs.attach_session_log(None)
                 if session_log is not None:
                     try:
                         await run_session_write(session_log, session_log.close)
@@ -3340,8 +3376,7 @@ class BoxACPAgent:
                     memory_manager=self._memory, hooks=self._hooks,
                     skill_loader=session_skill_loader, mcp_task=self._mcp_task,
                     skill_task=self._skill_task, session_log=session_log,
-                    workspace_tools_factory=add_workspace_tools,
-                    capability_state_provider=self._sub_agent_capability_state,
+                    workspace_tools_factory=partial(add_workspace_tools, job_registry=session_jobs),
                     skill_access_filter=skill_access_filter,
                     skill_catalog_filter=lambda skill: _connector_skill_is_available(
                         skill, selected_connector_ids, connector_discovery
@@ -3439,9 +3474,10 @@ class BoxACPAgent:
                         state.device_delegations, action, on_demand=self._config.tools.on_demand_tool_exposure,
                     )
                     agent.tools[tool.name] = tool
+            from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
             tools = list(agent.tools.values())
             if runtime_environment_tool is not None:
-                from box_agent.tools.jupyter_tool import JupyterSandboxTool
 
                 def _apply_runtime_environment(values: dict[str, str]) -> dict[str, str] | None:
                     shell = None
@@ -3466,10 +3502,6 @@ class BoxACPAgent:
                         runtime_environment_tool.runtime_env.update(runtime_tool.runtime_env)
                         runtime_tool.runtime_preparer = runtime_environment_tool.ensure_python
             for tool in tools:
-                # Keep Bash ownership across a rebind while other process-backed
-                # tools (notably Python kernels) remain handle-scoped.
-                if isinstance(tool, (BashTool, BashOutputTool, BashKillTool)):
-                    tool.process_owner_id = bash_process_owner_id
                 if isinstance(tool, SkillHubInstallTool):
                     tool._skill_loader = session_skill_loader
 
@@ -3580,6 +3612,7 @@ class BoxACPAgent:
             response = NewSessionResponse(**kwargs)
             state.session_capabilities = response.field_meta["capabilities"].copy()
         except BaseException as error:
+            session_jobs.attach_session_log(None)
             from box_agent.session_assembly import attach_cleanup_error
 
             # Until publication, this initializer owns both the managed session
@@ -3616,6 +3649,9 @@ class BoxACPAgent:
         if dormant is not None and dormant.device_wake_orgs is not None and state.device_delegations is not None:
             for turn, org in dormant.device_wake_orgs.items():
                 state.device_delegations.bind_turn_org(turn, org)
+        session_jobs.attach_session_log(session_log)
+        state.job_registry = session_jobs
+        self._job_registries[bash_process_owner_id] = session_jobs
         self._sessions[session_id] = state
         if not load_existing:
             self._start_session_title(session_id, state)
@@ -3971,6 +4007,7 @@ class BoxACPAgent:
                     await state.aclose()
                 finally:
                     try:
+                        self._detach_jobs(state)
                         await run_session_write(state.agent.session_log, state.agent.session_log.close)
                     finally:
                         self._sessions.pop(session_id, None)
@@ -4111,7 +4148,7 @@ class BoxACPAgent:
                 and next_turn != (current._last_prompt_turn_id or current.current_turn_id)
                 and (current._prompt_in_progress or current.run_handle.is_active)):
             # The host may have completed the old RPC after its cancel grace.
-            # Replace that cancelled execution without joining its pending cleanup.
+            # Begin retirement now. Binding still waits for confirmed cleanup.
             self._start_cancelled_retirement(session_id, current)
         if (current is not None and not current._retired_after_cancel
                 and session_id not in self._retirements
@@ -4293,7 +4330,11 @@ class BoxACPAgent:
             if response.stop_reason == "cancelled":
                 if control.needs_runtime_replacement:
                     self._start_cancelled_retirement(session_id, state)
-                response.field_meta["cleanup_pending"] = control.needs_runtime_replacement
+                # Cancellation can also win after the inner turn produced a reply.
+                response.field_meta.update(
+                    lastStopReason="cancelled", runStatus="cancelled", completed=False,
+                    cleanup_pending=control.needs_runtime_replacement,
+                )
             return response
 
         try:
@@ -5260,26 +5301,23 @@ class BoxACPAgent:
         finally:
             reset_token_meter(attachment_meter_token)
 
-        # Preparation can be cancelled before the run's normal finalizer owns
-        # the task registry. Settle that record before returning the reply.
+        async def finish_execution(status: str) -> None:
+            try:
+                await run_session_io(
+                    finish_task, state.agent.workspace_dir, task_context, execution_status=status,
+                )
+            except Exception as exc:
+                log.warn("task_registry/finish_failed", session_id=session_id,
+                         task_id=task_id, error=str(exc))
+
         try:
             await self._ensure_mcp_loaded()
             await self._ensure_skills_loaded()
         except asyncio.CancelledError:
             if not state.cancelled:
                 raise
-            try:
-                await run_session_io(
-                    finish_task, state.agent.workspace_dir, task_context,
-                    execution_status="cancelled",
-                )
-            except Exception as exc:
-                log.warn("task_registry/finish_failed", session_id=session_id,
-                         task_id=task_id, error=str(exc))
-            return PromptResponse(stop_reason="cancelled", field_meta=response_metadata({
-                "turnId": turn_id, "ok": True,
-                "lastStopReason": "cancelled", "runStatus": "cancelled", "completed": False,
-            }))
+            await finish_execution("cancelled")
+            return PromptResponse(stop_reason="cancelled", field_meta={"ok": True})
 
         # Refresh skills so officev3-authored skills are available mid-session
         if state.skill_loader:
@@ -5589,6 +5627,7 @@ class BoxACPAgent:
                     },
                 )
             if state.cancelled:
+                await finish_execution("cancelled")
                 raise
             state.last_error = "Agent execution was interrupted unexpectedly."
             stop_reason = StopReason.ERROR.value
@@ -5687,30 +5726,19 @@ class BoxACPAgent:
             and state.agent.goal is not None
             and state.agent.goal.status != "complete"
         )
+        failed = stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
         execution_status = (
             "cancelled"
-            if cancelled_during_preparation
+            if state.cancelled or stop_reason == StopReason.CANCELLED.value
             else "waiting_for_user"
             if waiting_for_user
             else "error"
-            if stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
+            if failed
             else "incomplete"
             if wrap_up_incomplete
             else "completed"
         )
-        try:
-            finish_task(
-                state.agent.workspace_dir,
-                task_context,
-                execution_status=execution_status,
-            )
-        except Exception as exc:
-            log.warn(
-                "task_registry/finish_failed",
-                session_id=session_id,
-                task_id=task_id,
-                error=str(exc),
-            )
+        await finish_execution(execution_status)
         turn_total_tokens = turn_meter.total_tokens if turn_meter else 0
         duration_ms = int((perf_counter() - prompt_start) * 1000)
 
@@ -5771,7 +5799,6 @@ class BoxACPAgent:
             and state.agent.goal.status == "active"
         ):
             acp_stop_reason = "max_turn_requests"
-        failed = stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
         if wrap_up_incomplete and stop_reason == StopReason.END_TURN.value:
             acp_stop_reason = "max_turn_requests"
         # ACP has no generic error stop reason. Keep stopReason protocol-valid
@@ -5781,23 +5808,8 @@ class BoxACPAgent:
             "ok": not failed,
             "error": (state.last_error or "Agent execution failed.") if failed else None,
             "lastStopReason": stop_reason,
-            "runStatus": (
-                "cancelled"
-                if cancelled_during_preparation
-                else "waiting_for_user"
-                if waiting_for_user
-                else "error"
-                if failed
-                else "incomplete"
-                if wrap_up_incomplete
-                else "completed"
-            ),
-            "completed": (
-                not failed
-                and not cancelled_during_preparation
-                and not waiting_for_user
-                and not wrap_up_incomplete
-            ),
+            "runStatus": execution_status,
+            "completed": execution_status == "completed",
             "paused": False,
             "usage": {
                 "totalTokens": turn_total_tokens,
@@ -7757,9 +7769,7 @@ class BoxACPAgent:
                             if not user_visible:
                                 continue
                             if name == "sub_agent" and isinstance(args, dict):
-                                # Surface the short distinct label as the title so the
-                                # host doesn't fall back to the long, near-identical task.
-                                sub_title = " ".join(str(args.get("title") or "").split())
+                                sub_title = " ".join(str(args.get("task") or "").split())[:50]
                                 label = f"🔧 sub_agent: {sub_title}" if sub_title else "🔧 sub_agent()"
                             else:
                                 args_preview = (
@@ -9022,7 +9032,10 @@ async def run_acp_server(config: Config | None = None) -> None:
             await asyncio.gather(task, return_exceptions=True)
 
         async def stop_background_shells():
-            terminated_bash_ids = await BackgroundShellManager.terminate_all()
+            terminated_bash_ids: list[str] = []
+            registries = server_adapter._job_registries.values() if server_adapter is not None else ()
+            for reg in [*registries, default_job_registry()]:
+                terminated_bash_ids.extend(await reg.cancel_all(cause="shutdown"))
             if terminated_bash_ids:
                 log.info(
                     "bash/runtime_cleanup", count=len(terminated_bash_ids),

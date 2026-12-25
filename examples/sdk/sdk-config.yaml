@@ -35,7 +35,6 @@ max_parallel_tools: 8
 parallel_tool_timeout_seconds: 900
 provider_stale_seconds: 300
 sub_agent_token_limit: 50000
-sub_agent_batch_synthesis_timeout_seconds: 600
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
 goal_autopilot_no_progress_turns: 2
@@ -82,18 +81,12 @@ tool_limits:
     deep_research_total_calls: 150
   search_files:
     consecutive_empty_limit: 8
-  sub_agent:
-    general_max_steps: 80
-    legacy_max_steps: 60
-    general_max_tool_calls: 48
-    no_progress_steps: 8
 
 tools:
   allow_full_access: false
   enable_file_tools: true
   enable_bash: true
   bash_default_timeout_seconds: 300
-  bash_max_timeout_seconds: 1200
   enable_todo: true
   enable_sub_agent: true
   enable_skills: true

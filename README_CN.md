@@ -56,11 +56,8 @@ box-agent --task "分析 sales.csv — 按收入展示前 10 名产品的柱状�
 
 ### 子 Agent 并行
 
-通过扁平任务契约把隔离工作委派给子 Agent，可选声明工具、Skills、文件、写入范围
-以及步骤/工具调用硬预算。省略工具时只解析可信本地只读工具；显式能力仍经过
-fail-closed 运行时策略。把多个已知本地文本路径放入 `files`，且最终只解析出
-`read_file` 时，会自动使用有完整性校验
-的批量快速路径。父 Agent 始终负责冲突处理、最终交付物和验证。
+调用 `sub_agent` 时用 `task` 说明目标、输入文件和输出路径，可选 `run_in_background`。
+子 Agent 继承主 Agent 的权限和执行上限。并行任务应分配不同的输出路径，由主 Agent 合并和验证。
 
 ```
 用户: "分别分析 data1.csv、data2.csv 和 data3.csv，然后给出综合总结"
@@ -78,8 +75,7 @@ fail-closed 运行时策略。把多个已知本地文本路径放入 `files`，
                     └─────────────────────────┘
 ```
 
-子级策略由运行时派生：进程工具、外部副作用和未知 MCP fail closed，路径写入必须
-提供精确范围。完整 schema、限制和宿主诊断见
+同一轮的子 Agent 默认共享 512 次工具执行额度。完整参数、限制和宿主诊断见
 [子 Agent 委派契约](docs/SUB_AGENT_DELEGATION_CN.md)。
 
 ### 沙箱代码执行
@@ -256,13 +252,12 @@ model: "claude-sonnet-4-20250514"
 provider: "anthropic" # "anthropic" 或 "openai"
 max_parallel_tools: 8
 # parallel_tool_timeout_seconds: 1800 # 单步并行工具批次超时，单位为秒
-sub_agent_batch_synthesis_timeout_seconds: 300 # 设为 0 可关闭额外综合超时
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
 goal_autopilot_no_progress_turns: 2
 ```
 
-主 Agent 不限制每轮的总步数和工具调用总数。单个工具的使用限制、单次请求超时和子 Agent 的执行限制仍然有效。
+主 Agent 不限制每轮的总步数和工具调用总数。单个工具的使用限制、单次请求超时和共享委派额度仍然有效。
 
 ```bash
 box-agent config                    # 查看当前配置摘要

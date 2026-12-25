@@ -1,8 +1,9 @@
-"""Retired resources must not prevent continuation or lose successful retries."""
+"""Retired resources gate only their own session until cleanup succeeds."""
 
 import asyncio
 
 import pytest
+from acp import RequestError
 
 from box_agent.run_control import RunControl
 from tests.test_acp_cancel_recovery import prompt
@@ -55,18 +56,21 @@ async def test_successful_retirement_retry_clears_only_its_resource_failure(
         notices = [item for item in updates if item["update"].field_meta.get("cleanup_complete")]
         if unrelated_failure:
             assert notices == []
+            with pytest.raises(RequestError) as error:
+                await prompt(host, a, "blocked", "next-turn")
+            assert error.value.data["code"] == "SESSION_BUSY"
         else:
             assert id(old) not in host._failed_cancelled_cleanup
             assert len(notices) == 1
             assert notices[0]["update"].field_meta["turnId"] == "old-turn"
-        assert (await prompt(host, a, "continued", "next-turn")).stop_reason == "end_turn"
+            assert (await prompt(host, a, "continued", "next-turn")).stop_reason == "end_turn"
     finally:
         await host.aclose()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resource", ["browser", "mcp_app"])
-async def test_slow_retired_resource_does_not_block_same_session_or_same_directory_peer(
+async def test_slow_retired_resource_blocks_only_same_session(
     tmp_path, monkeypatch, resource,
 ):
     from box_agent.acp.mcp_apps import _Interaction
@@ -108,16 +112,14 @@ async def test_slow_retired_resource_does_not_block_same_session_or_same_directo
         running.cancel()
         control.retain_cleanup_task(running)
         await asyncio.wait_for(stopping.wait(), 1)
-        answers = await asyncio.wait_for(asyncio.gather(
-            prompt(host, a, "continue A", "a-next"),
-            prompt(host, b, "continue B", "b-next"),
-        ), 2)
-        assert [answer.stop_reason for answer in answers] == ["end_turn", "end_turn"]
-        assert not running.done()
+        following = asyncio.create_task(prompt(host, a, "continue A", "a-next"))
+        assert (await asyncio.wait_for(prompt(host, b, "continue B", "b-next"), 2)).stop_reason == "end_turn"
+        assert not running.done() and not following.done()
+        release.set()
+        assert (await asyncio.wait_for(following, 2)).stop_reason == "end_turn"
         assert host._sessions[a.session_id] is not old
         async with pool.lease(a.session_id) as replacement_browser:
             assert not replacement_browser.closed
-        release.set()
         await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_session_cleanup)), 2)
         assert await pool.resolve(a.session_id) is replacement_browser
         assert not replacement_browser.closed
@@ -156,8 +158,10 @@ async def test_cancelled_cleanup_waiter_does_not_strand_resource_completion(tmp_
                       if task.get_name() == "acp-cancelled-session-cleanup")
         waiter.cancel()
         await asyncio.gather(waiter, return_exceptions=True)
-        assert (await prompt(host, a, "continue", "next-turn")).stop_reason == "end_turn"
+        following = asyncio.create_task(prompt(host, a, "continue", "next-turn"))
+        assert not (await asyncio.wait({following}, timeout=0.05))[0]
         release.set()
+        assert (await asyncio.wait_for(following, 2)).stop_reason == "end_turn"
         await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_session_cleanup)), 2)
         assert control.cleanup_confirmed
         assert id(old) not in host._failed_cancelled_cleanup

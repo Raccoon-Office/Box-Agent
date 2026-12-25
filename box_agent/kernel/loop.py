@@ -256,7 +256,7 @@ from ..tools.base import current_tool_cancel_checker, current_tool_run_control
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
-from ..tools.background_delegation import batch_checks_enabled, wait_instruction
+from ..tools.background_delegation import batch_checks_enabled, current_jobs, wait_instruction
 from ..turn_policy import text_is_short_non_task_reply
 
 # Type alias — consumers supply a zero-arg callable that returns True
@@ -627,8 +627,7 @@ async def _run_agent_loop_impl(
             summary request if exhausted. The stop reason remains MAX_STEPS.
         tool_limits: Typed limits for search, wrap-up, and delegated runs.
         max_tool_calls: Optional hard cap across all tool executions in this loop.
-        max_delegated_tool_calls: Optional aggregate cap for tool calls reported by
-            successful delegated sub-agent runs.
+        max_delegated_tool_calls: Shared cap for actual delegated tool executions.
         web_search_total_limit: Optional per-turn web search override.
         token_limit: Token threshold for triggering summarization.
         is_cancelled: Optional callable — return ``True`` to stop.
@@ -1062,11 +1061,27 @@ async def _run_agent_loop_impl(
             skill_subjects=tuple(s for s in subjects if s.kind == "skill"), workspace=workspace_dir or "",
         )
 
+    from ..tools.jobs import BackgroundJobRegistry
+
+    nested = call_kind == "subagent_step"
+    job_registry = BackgroundJobRegistry.for_run(tools, nested=nested)
+    if job_registry is not None and inject_queue is None:
+        inject_queue = InjectionManager()
+    if job_registry is not None and not nested:
+        from ..tools.model_tool_context import current_model_tool_context
+
+        model_ctx = current_model_tool_context()
+        if model_ctx is not None and model_ctx.activity is not None:
+            model_ctx.activity.job_registry = job_registry
+
     tool_run_context = ToolRunContext(
         messages=messages, hooks=hook_mgr, result_storage=result_storage,
         hook_dispatch=_services.hook_dispatch, hook_context=_services.hook_context,
         is_cancelled=cancelled, record_call=tool_messages.record_call,
         run_control=run_control if hasattr(run_control, "own_invocations") else None,
+        job_registry=job_registry, nested=nested,
+        inject_queue=inject_queue,
+        step_getter=lambda: compaction_state.step,
         flush_calls=tool_messages.flush_calls,
         commit_result=tool_messages.commit_result,
         validate_followup=validate_followup,
@@ -1090,6 +1105,7 @@ async def _run_agent_loop_impl(
         tool_run_context,
         ToolExecutionOptions(
             tool_call_limits=tool_call_limits, max_tool_calls=max_tool_calls,
+            tool_limits=effective_tool_limits, max_steps=max_steps, no_progress_limit=no_progress_limit,
             max_delegated_tool_calls=max_delegated_tool_calls,
             search_files_empty_result_limit=search_files_empty_result_limit,
             web_search_batch_size=web_search_batch_size,
@@ -1108,6 +1124,14 @@ async def _run_agent_loop_impl(
         tool_run_context_sink(tool_run_context)
     visible_tool_call_total = 0
     receipt_tool_exposed = False
+
+    def expose_receipt_tool() -> None:
+        nonlocal receipt_tool_exposed
+        receipt_tool_exposed = True
+        require_receipt = getattr(tool_exposure_manager, "require_local_tools", None)
+        if callable(require_receipt) and EXECUTION_RESULT_TOOL_NAME in tools:
+            require_receipt((EXECUTION_RESULT_TOOL_NAME,))
+
     empty_final_answer_retry_injected = False
     verified_evidence_urls: set[str] = set()
     forced_plan_guidance_injected = False
@@ -1383,6 +1407,74 @@ async def _run_agent_loop_impl(
             )
             yield event
 
+    from ..tools.jobs import build_lost_jobs_injection, record_job_notice_committed, wait_first
+
+    def _has_queued_injections() -> bool:
+        return inject_queue is not None and not inject_queue.empty()
+
+    def _has_pending_turn_jobs() -> bool:
+        return (
+            job_registry is not None
+            and not step_budget_exhausted
+            and job_registry.has_active_turn_jobs()
+        )
+
+    async def _park_for_background_jobs(park_step: int) -> AsyncIterator[AgentEvent]:
+        """Keep the turn open while turn-scoped background jobs run."""
+        assert job_registry is not None
+        activity_interval = max(0.5, float(_runtime_defaults.tool_activity_interval_seconds))
+        coalesce_seconds = 0.1
+        last_activity = perf_counter()
+        has_wait_cancel = run_control is not None and hasattr(run_control, "wait_cancelled")
+        while not cancelled() and job_registry.has_active_turn_jobs() and not _has_queued_injections():
+            job_registry.change_event.clear()
+            if cancelled() or not job_registry.has_active_turn_jobs() or _has_queued_injections():
+                break
+            waitables: list[Any] = [job_registry.change_event.wait()]
+            if isinstance(inject_queue, InjectionManager):
+                waitables.append(inject_queue.item_ready_event.wait())
+            if has_wait_cancel:
+                waitables.append(run_control.wait_cancelled())
+            poll_timeout = (
+                activity_interval
+                if has_wait_cancel
+                else min(activity_interval, float(_runtime_defaults.tool_event_poll_interval_seconds))
+            )
+            await wait_first(waitables, poll_timeout)
+            if cancelled():
+                break
+            if _has_queued_injections():
+                is_user_steer = (
+                    isinstance(inject_queue, InjectionManager)
+                    and inject_queue.user_steer_event.is_set()
+                )
+                if not is_user_steer and job_registry.has_active_turn_jobs():
+                    steer_waitables: list[Any] = []
+                    if isinstance(inject_queue, InjectionManager):
+                        steer_waitables.append(inject_queue.user_steer_event.wait())
+                    if has_wait_cancel:
+                        steer_waitables.append(run_control.wait_cancelled())
+                    await wait_first(steer_waitables, coalesce_seconds)
+                break
+            now = perf_counter()
+            if now - last_activity >= activity_interval:
+                active = job_registry.active_turn_jobs()
+                yield LLMActivityEvent(
+                    step=park_step,
+                    payload={
+                        "phase": "waiting_on_background_jobs",
+                        "active_jobs": [job.snapshot() for job in active],
+                    },
+                )
+                last_activity = now
+
+    # Surface any crash-lost background jobs once at the start of a resumed turn.
+    lost_injection = build_lost_jobs_injection(session_log)
+    if lost_injection is not None:
+        if inject_queue is None:
+            inject_queue = InjectionManager()
+        inject_queue.put_nowait(lost_injection)
+
     # Explicitly bounded runs get one extra iteration for their final answer.
     steps = step_counter() if max_steps is None else range(max_steps + 1)
     for step in steps:
@@ -1432,7 +1524,20 @@ async def _run_agent_loop_impl(
                                                  skill_reader=context_engine.tool_reader if context_engine is not None else None),
                     )
                     expose_gate_tools()
+                if (injection.kind is InjectionKind.BACKGROUND_JOB
+                        and injected_event.status == "injected"):
+                    record_job_notice_committed(
+                        job_registry, session_log, injection.injection_id,
+                        turn_id=turn_id, step=step + 1,
+                    )
                 yield injected_event
+
+        if tool_run_context.background_artifacts:
+            if not receipt_tool_exposed:
+                expose_receipt_tool()
+            for artifact in tool_run_context.background_artifacts:
+                yield artifact
+            tool_run_context.background_artifacts.clear()
 
         plan_approval_gate_enabled = (
             require_plan_approval
@@ -2974,10 +3079,10 @@ async def _run_agent_loop_impl(
 
         # ── No tool calls → done (or continue if injected) ──
         if not response.tool_calls:
-            pending = getattr(tools.get("sub_agent"), "has_uncollected_jobs", None)
+            jobs = current_jobs() if not nested else None
             reminder = None
             if (not step_budget_exhausted and not collection_reminder_sent
-                  and callable(pending) and pending() is True):
+                  and jobs is not None and jobs.pending):
                 collection_reminder_sent = True
                 reminder = MessageInjection(
                     InjectionKind.BUDGET,
@@ -3001,11 +3106,19 @@ async def _run_agent_loop_impl(
                 )
                 continue
 
-            # Check inject queue — if messages are pending, continue
-            # the loop so the LLM sees them on the next iteration.
+            # While jobs are running, silence or partial text can mean "wait".
+            # Only evaluate final-answer retries after processing pending work.
             async for event in apply_local_replies(step):
                 yield event
-            if inject_queue and not inject_queue.empty():
+            if not cancelled() and not _has_queued_injections() and _has_pending_turn_jobs():
+                async for park_event in _park_for_background_jobs(step + 1):
+                    yield park_event
+                if not await run_checkpoint():
+                    yield await cancellation_done_event()
+                    return
+                async for event in apply_local_replies(step):
+                    yield event
+            if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 if hook_mgr.hooks:
@@ -3105,27 +3218,6 @@ async def _run_agent_loop_impl(
                 )
                 return
 
-            # A text-only reply ends the turn (Claude Code / Codex parity); no
-            # model judge is asked whether the answer stopped early.
-            # Re-enter the cancellation/queue handlers before ending the turn,
-            # so input that arrived with the final answer reaches the next step.
-            async for event in apply_local_replies(step):
-                yield event
-            if cancelled() or (inject_queue is not None and not inject_queue.empty()):
-                elapsed = perf_counter() - step_start
-                total = perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(
-                        step=step + 1,
-                        elapsed_seconds=elapsed,
-                        total_elapsed_seconds=total,
-                    )
-                yield StepEnd(
-                    step=step + 1,
-                    elapsed_seconds=elapsed,
-                    total_elapsed_seconds=total,
-                )
-                continue
             # Capability checks are deterministic and cannot be waived by a
             # completion claim or a serialized tool result.
             # A budget wrap-up reports partial work; it does not claim completion.
@@ -3137,7 +3229,7 @@ async def _run_agent_loop_impl(
             )
             async for event in apply_local_replies(step):
                 yield event
-            if cancelled() or (inject_queue is not None and not inject_queue.empty()):
+            if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
                 continue
             if completion_issues:
                 message = "Completion blocked: " + "\n".join(
@@ -3234,12 +3326,7 @@ async def _run_agent_loop_impl(
                     tool_summary = record
                 else:
                     if not receipt_tool_exposed and event_reports_file_change(record):
-                        # A changed file (here or in a child agent) is when the prompt asks for
-                        # a receipt; make the deferred tool direct instead of a search away.
-                        receipt_tool_exposed = True
-                        require_receipt = getattr(tool_exposure_manager, "require_local_tools", None)
-                        if callable(require_receipt) and EXECUTION_RESULT_TOOL_NAME in tools:
-                            require_receipt((EXECUTION_RESULT_TOOL_NAME,))
+                        expose_receipt_tool()
                     yield record
         if cancelled():
             _cleanup_incomplete_messages(messages)

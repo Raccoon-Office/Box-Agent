@@ -191,23 +191,12 @@ class SearchFilesLimitsConfig(ToolLimitsModel):
     consecutive_empty_limit: int = Field(default=8, ge=1, le=50)
 
 
-class SubAgentToolLimitsConfig(ToolLimitsModel):
-    """Sub-agent loop and stall-detection limits."""
-
-    general_max_steps: int = Field(default=80, ge=1, le=256)
-    general_max_tool_calls: int = Field(default=48, ge=1, le=256)
-    # Parsed for existing configs but no longer selects a separate legacy loop.
-    legacy_max_steps: int = Field(default=60, ge=1, le=256)
-    no_progress_steps: int = Field(default=8, ge=1, le=50)
-
-
 class ToolLimitsConfig(ToolLimitsModel):
     """Single typed source for user-tunable tool execution limits."""
 
     general: GeneralToolLimitsConfig = Field(default_factory=GeneralToolLimitsConfig)
     web_search: WebSearchLimitsConfig = Field(default_factory=WebSearchLimitsConfig)
     search_files: SearchFilesLimitsConfig = Field(default_factory=SearchFilesLimitsConfig)
-    sub_agent: SubAgentToolLimitsConfig = Field(default_factory=SubAgentToolLimitsConfig)
 
 
 class MemoryHttpOperation(BaseModel):
@@ -293,11 +282,6 @@ class AgentConfig(BaseModel):
     # using the same formula as the main agent. A positive legacy override is
     # an optional cap, never permission to exceed the selected model's capacity.
     sub_agent_token_limit: int | None = Field(default=None, gt=0)
-    # Total wall-clock cap for the tool-free synthesis call used by
-    # Tool-free synthesis used when a sub_agent request includes ``files``.
-    # Set to 0 to rely only on the provider request timeout. This remains
-    # separate from the sub-agent parallel batch timeout above.
-    sub_agent_batch_synthesis_timeout_seconds: float = 600.0
     # Continue an active durable goal after a natural end_turn, bounded so a
     # third-party outage or bad plan cannot loop forever.
     goal_autopilot_enabled: bool = True
@@ -393,7 +377,6 @@ class ToolsConfig(BaseModel):
     # False always offers these tools.
     on_demand_tool_exposure: bool = True
     bash_default_timeout_seconds: int = Field(default=300, ge=1, le=3600)
-    bash_max_timeout_seconds: int = Field(default=1200, ge=1, le=7200)
 
     # Safety
     allow_full_access: bool = False  # When False, tools are restricted to workspace
@@ -406,14 +389,6 @@ class ToolsConfig(BaseModel):
     enable_mcp: bool = True
     mcp_config_path: str = "mcp.json"
     mcp: MCPConfig = Field(default_factory=MCPConfig)
-
-    @model_validator(mode="after")
-    def validate_bash_timeouts(self) -> "ToolsConfig":
-        if self.bash_default_timeout_seconds > self.bash_max_timeout_seconds:
-            raise ValueError(
-                "bash_default_timeout_seconds cannot exceed bash_max_timeout_seconds"
-            )
-        return self
 
 
 class FilesystemPermissions(BaseModel):
@@ -664,6 +639,8 @@ class Config(BaseModel):
             raise ValueError("tool_limits must be a mapping")
         # Old installations can still pin main-turn limits in YAML. Keep
         # explicit SDK budgets separate from the unbounded CLI/desktop policy.
+        # Legacy child loop caps are superseded by the parent run policy.
+        tool_limits_data.pop("sub_agent", None)
         general = tool_limits_data.get("general")
         if isinstance(general, dict):
             general.pop("max_tool_calls", None)

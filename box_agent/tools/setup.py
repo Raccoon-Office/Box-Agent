@@ -29,7 +29,13 @@ from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
 from box_agent.llm.task_budgets import LONG_TASK_MAX_OUTPUT_TOKENS
 from box_agent.tools.base import Tool
 from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
-from box_agent.tools.bash_tool import BashKillTool, BashOutputTool, BashTool
+from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.jobs import (
+    BackgroundJobRegistry,
+    JobKillTool,
+    JobListTool,
+    JobOutputTool,
+)
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file import JsonlQueryTool, ReadTool
 from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
@@ -236,14 +242,12 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     recipe are dropped when the session lacks those tools.
     """
     image = tools is None or "generate_image" in tools
-    background_shell = tools is None or {"bash", "bash_output", "bash_kill"} <= set(tools)
+    background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
     preview_directory = '"$PWD"'
-    # Turn/runtime semantics and cleanup live in the bash ``lifetime``
-    # parameter; the system prompt only routes previews away from file://.
     preview_guidance = (
         "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`；用 bash 后台运行 "
         "`${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 "
-        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `bash_output` 读端口后访问 "
+        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `job_output` 读端口后访问 "
         "`http://127.0.0.1:<port>/...`。"
     )
     prompt = (
@@ -407,17 +411,6 @@ async def initialize_base_tools(
             f"({', '.join(tool.name for tool in memory_tools)})"
             f"{Colors.RESET}"
         )
-
-    # 1. Bash auxiliary tools (output monitoring and kill)
-    # Note: BashTool itself is created in add_workspace_tools() with workspace_dir as cwd
-    if config.tools.enable_bash:
-        bash_output_tool = BashOutputTool()
-        tools.append(bash_output_tool)
-        _out(f"{Colors.GREEN}✅ Loaded Bash Output tool{Colors.RESET}")
-
-        bash_kill_tool = BashKillTool()
-        tools.append(bash_kill_tool)
-        _out(f"{Colors.GREEN}✅ Loaded Bash Kill tool{Colors.RESET}")
 
     # 1b. Scheduled-task draft tool (workspace-independent).
     # Pops a pre-filled "create scheduled task" window on the desktop host via
@@ -760,13 +753,12 @@ def _workspace_tool_registrations(
     skill_scratch_dir: SessionSkillScratch | None = None,
     builtin_skills_dir: Path | None = None,
     skill_loader=None,
-    capability_state_provider=None,
-    skill_access_filter=None,
     env_context=None,
     bypass_dangerous_command_approval: bool = False,
     auto_resolve_decisions: bool = False,
     skill_entry: str | None = None,
     tools: List[Tool] | None = None,
+    job_registry: BackgroundJobRegistry | None = None,
 ) -> Iterator[tuple[str, Callable[[], Tool]]]:
     """One ordered declaration for both preflight and actual registration.
 
@@ -779,6 +771,11 @@ def _workspace_tool_registrations(
     yield "publish_artifact", lambda: PublishArtifactTool(
         workspace_dir, permission_engine=permission_engine, builtin_skills_dir=builtin_skills_dir,
     )
+
+    # Preflight enumerates names only. Build the shared registry during assembly.
+    if tools is not None and job_registry is None:
+        job_registry = BackgroundJobRegistry(owner_id=process_owner_id)
+    job_owner = job_registry.default_owner_id if job_registry is not None else process_owner_id
 
     if config.tools.enable_bash:
         def pptx_sync_scripts() -> tuple[Path, ...] | Path | None:
@@ -805,18 +802,18 @@ def _workspace_tool_registrations(
                 skill_scratch_dir=skill_scratch_dir,
                 builtin_skills_dir=builtin_skills_dir,
                 pptx_sync_script_provider=pptx_sync_scripts if skill_loader is not None else None,
-                process_owner_id=process_owner_id,
+                process_owner_id=job_owner,
+                job_registry=job_registry,
                 bypass_dangerous_command_approval=bypass_dangerous_command_approval,
                 default_timeout_seconds=config.tools.bash_default_timeout_seconds,
-                max_timeout_seconds=config.tools.bash_max_timeout_seconds,
             )
 
         yield "bash", create_bash
-        if process_owner_id is not None:
-            # Session-scoped tools override their process-global base instances.
-            yield "bash_output", lambda: BashOutputTool(process_owner_id=process_owner_id)
-            yield "bash_kill", lambda: BashKillTool(process_owner_id=process_owner_id)
         _out(f"{Colors.GREEN}✅ Loaded Bash tool (cwd: {relative_root}){Colors.RESET}")
+
+    if config.tools.enable_bash or (config.tools.enable_sub_agent and llm is not None) or sandbox_mode:
+        for name, control in (("job_output", JobOutputTool), ("job_list", JobListTool), ("job_kill", JobKillTool)):
+            yield name, lambda cls=control: cls(job_registry=job_registry, process_owner_id=job_owner)
 
     # File tools retain workspace scope and resolve relative paths from cwd.
     if config.tools.enable_file_tools:
@@ -951,6 +948,7 @@ def _workspace_tool_registrations(
                 runtime_env=sandbox_runtime_env,
                 process_owner_id=process_owner_id,
                 skill_scratch_dir=skill_scratch_dir,
+                job_registry=job_registry,
             )
             return sandbox_tool
 
@@ -1016,16 +1014,9 @@ def _workspace_tool_registrations(
                 workspace_dir=str(workspace_dir),
                 tool_limits=getattr(config, "tool_limits", ToolLimitsConfig()),
                 token_limit=config.agent.sub_agent_token_limit,
-                batch_synthesis_timeout_seconds=config.agent.sub_agent_batch_synthesis_timeout_seconds,
                 artifact_detection_enabled=True,
                 provider_stale_seconds=config.agent.provider_stale_seconds,
             )
-            if skill_loader is not None:
-                sub_agent_tool.set_skill_provider(lambda: skill_loader)
-            if skill_access_filter is not None:
-                sub_agent_tool.set_skill_access_filter(skill_access_filter)
-            if capability_state_provider is not None:
-                sub_agent_tool.set_capability_state_provider(capability_state_provider)
             return sub_agent_tool
 
         yield "sub_agent", create_sub_agent
@@ -1036,15 +1027,14 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                         allow_full_access: bool = True, non_interactive: bool = False, output=None,
                         llm=None, permission_engine: PermissionEngine | None = None,
                         skill_runtime_context: SkillRuntimeContext | None = None,
-                        skill_loader=None, capability_state_provider=None,
-                        skill_access_filter=None,
+                        skill_loader=None,
                         env_context=None,
                         process_owner_id: str | None = None,
                         bypass_dangerous_command_approval: bool = False,
                         session_mode: str | None = None,
                         auto_resolve_decisions: bool = False,
                         skill_entry: str | None = None, session_dir: Path | None = None,
-                        session_id: str | None = None):
+                        session_id: str | None = None, job_registry: BackgroundJobRegistry | None = None):
     """Add workspace-dependent tools
 
     These tools need to know the workspace directory.
@@ -1061,9 +1051,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         llm: LLM client instance (needed for sub_agent tool)
         permission_engine: If provided, tools use capability-based permission checks
         skill_runtime_context: Runtime env to expose to subprocess-backed tools
-        skill_loader: Current live SkillLoader for explicit child Skill selection
-        capability_state_provider: Read-only callable returning MCP loading/ready state
-        skill_access_filter: Conversation-specific gate for child Skill selection
+        skill_loader: Current loader for trusted Skill resources.
         session_dir: Directory owned by the open SessionLog, if the session is resumable.
         session_id: Logical ID used by the session's persisted tool output.
         process_owner_id: Optional ACP session identifier used to scope and
@@ -1097,13 +1085,12 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         permission_engine = permission_engine.with_session_scratch(skill_scratch_dir.path, session_id=session_id)
     for name, create in _workspace_tool_registrations(
         config, sandbox_mode=sandbox_mode, session_mode=session_mode, llm=llm,
-        runtime_env=runtime_env, process_owner_id=process_owner_id,
+        runtime_env=runtime_env, process_owner_id=process_owner_id, job_registry=job_registry,
         workspace_dir=workspace_dir, allow_full_access=allow_full_access,
         non_interactive=non_interactive, output=output or print,
         permission_engine=permission_engine, runtime_context=runtime_context,
         skill_scratch_dir=skill_scratch_dir, builtin_skills_dir=managed_builtin_skills_dir(config),
-        skill_loader=skill_loader, capability_state_provider=capability_state_provider,
-        skill_access_filter=skill_access_filter, env_context=env_context,
+        skill_loader=skill_loader, env_context=env_context,
         bypass_dangerous_command_approval=bypass_dangerous_command_approval,
         auto_resolve_decisions=auto_resolve_decisions, skill_entry=skill_entry, tools=tools,
     ):

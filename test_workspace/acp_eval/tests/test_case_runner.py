@@ -8,6 +8,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -170,6 +171,16 @@ def test_reserved_space_is_released_after_bulk_failure_before_terminal_json(tmp_
     assert read_json(attempt / "run.json")["infrastructure_error"]["errno"] == errno.ENOSPC
     assert read_json(attempt / "manifest.json")["finished_at"]
     assert read_json(attempt / "completeness.json")["status"] != "complete"
+
+
+@pytest.mark.parametrize("stop_reason, run_status, expected", [
+    ("cancelled", "cancelled", "cancelled"),
+    ("end_turn", "waiting_for_user", "incomplete"),
+    ("end_turn", "error", "error"),
+])
+def test_response_status_for_unfinished_turns(stop_reason, run_status, expected):
+    result = {"stopReason": stop_reason, "_meta": {"runStatus": run_status, "completed": False}}
+    assert case_runner_module._response_status({"result": result}) == expected
 
 
 @pytest.mark.parametrize("mode, statuses, completeness", [
@@ -621,8 +632,11 @@ def test_malformed_frame_remains_in_raw_and_marks_attempt_corrupt(tmp_path: Path
     assert result.completeness_status == "corrupt"
 
 
-def test_timeout_records_cancel_shutdown_and_terminal_stream_events(tmp_path: Path) -> None:
+def test_timeout_records_cancel_shutdown_and_terminal_stream_events(tmp_path: Path, monkeypatch) -> None:
+    wait = AsyncMock(wraps=lifecycle_module._wait_for_exit)
+    monkeypatch.setattr(lifecycle_module, "_wait_for_exit", wait)
     result, attempt, _, _ = run_mode(tmp_path, "timeout", timeout=0.5)
+    assert [call.args[1] for call in wait.await_args_list] == [2.0, 1.0]
 
     protocol = read_jsonl(attempt / "protocol.jsonl")
     assert any(
@@ -693,12 +707,13 @@ def test_timeout_shutdown_does_not_wait_forever_to_send_cancel(tmp_path, monkeyp
 def test_slow_drip_without_newline_uses_one_absolute_attempt_deadline(
     tmp_path: Path,
 ) -> None:
-    started = time.monotonic()
-
     result, attempt, _, _ = run_mode(tmp_path, "slow-drip", timeout=0.15)
 
-    elapsed = time.monotonic() - started
-    assert elapsed < 1.2
+    # The attempt deadline must fire promptly even though the child takes 1.5s to exit.
+    events = {row["event"]: row["monotonic_ns"] for row in read_jsonl(attempt / "process.jsonl")}
+    assert events["attempt.timeout"] - events["attempt.started"] < 1_200_000_000
+    assert result.process_exit_code == 0
+    assert "signal.sent" not in events
     assert result.acp_status == "timeout"
     raw = (attempt / "acp-stdout.raw").read_bytes()
     assert raw.endswith(b"{")
@@ -763,7 +778,7 @@ def test_descendant_inheriting_pipes_is_killed_without_hanging_stream_finalizati
 
     elapsed = time.monotonic() - started
     events = read_jsonl(attempt / "process.jsonl")
-    assert elapsed < 2.0
+    assert elapsed < 3.0  # Includes the 2s exit grace, but must beat the descendant's 3s sleep.
     assert any(
         event["event"] == "signal.sent"
         and event.get("target") == "process_group"

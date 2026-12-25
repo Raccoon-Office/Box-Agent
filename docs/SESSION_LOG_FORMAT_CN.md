@@ -766,6 +766,20 @@ prepare_resume 修复未闭合生命周期后写入的恢复边界；不是关�
 
 写入位置：[box_agent/acp/__init__.py:2668](https://github.com/Raccoon-Office/Box-Agent/blob/9f0db4746fd9fba08adbe5580811bab946b6f069/box_agent/acp/__init__.py#L2668)。
 
+### 3.27 job/registered、job/settled、job/notice
+
+记录会话内后台工具调用（`BackgroundJobRegistry`）的注册、结算与完成通知投递，均在 `KNOWN_EVENT_TYPES` 中：
+
+- `job/registered`：`job_id`、`kind`、`label`、`lifetime`（`turn` / `runtime`）、`owner`、`entry`（`explicit` / `handoff`）、`origin{turn_id, step, tool_call_id, tool_name}`、`started_at`。
+- `job/settled`：`job_id`、`status`（`completed` / `failed` / `cancelled` / `lost`）、`cause`（`producer` / `model_kill` / `user_kill` / `turn_cancel` / `session_end` / `shutdown` / `interrupted`）、`exit_code`、`finished_at`、`awaited`、`cancel_reason`。
+- `job/notice`：`job_ids`、`delivered_turn_id`、`step`，记录已投递给模型的完成或丢失通知。
+
+任务事件先进入会话的待写队列，下次 `flush()` 或关闭日志时由同一个写入者分配序号并落盘。进程在此之前意外退出可能丢失尚未落盘的事件。
+
+恢复时，`prepare_resume` 会检查只有注册记录的任务。例如，同一运行时重新绑定 ACP 会话时，仍在运行的 Bash 服务沿用原任务 ID。服务在两个句柄交接期间结束时，补记实际结果。找不到原任务时才补记 `status="lost", cause="interrupted"`，不会自动重跑。
+
+写入位置：`box_agent/tools/jobs/registry.py`、`box_agent/session_log.py`、`box_agent/kernel/loop.py`。
+
 ## 4. 消息及附加字段
 
 ### 4.1 Message

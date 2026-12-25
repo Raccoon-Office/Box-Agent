@@ -242,7 +242,7 @@ def process_tool_result(
             model_content,
         )
 
-    if (pipeline_input.tool_name in {"bash", "bash_output", "execute_code"}
+    if (pipeline_input.tool_name in {"bash", "job_output", "execute_code"}
             and result.success and not result.model_context and result.persistence_content is None
             and isinstance(model_content, str) and not is_persisted_output(model_content)
             and (bounded_checks or _large_fresh_result(pipeline_input, model_content))):

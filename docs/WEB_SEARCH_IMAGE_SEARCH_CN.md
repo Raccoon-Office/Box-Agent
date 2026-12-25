@@ -35,7 +35,7 @@
 
 Box-Agent 会把小写参数映射为托管 MCP 服务的大写字段；不冲突时也兼容旧的大写调用。
 
-推荐让模型调用已注册的 `web_search` 工具，不要绕过 Box-Agent 直接请求内部 MCP URL。主 Agent 可直接调用；子 Agent 必须在委派时显式声明 `required_tools: ["web_search"]`。
+推荐让模型调用已注册的 `web_search` 工具，不要绕过 Box-Agent 直接请求内部 MCP URL。主 Agent 可使用 `web_search` 时，子 Agent 也可按相同权限调用。
 
 ## 标准化结果
 

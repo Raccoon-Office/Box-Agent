@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -21,9 +21,12 @@ from .schema_validation import (
 )
 
 if TYPE_CHECKING:
+    from ..kernel.hook_types import HookContext
+    from ..kernel.ports import HookDispatchPort
     from ..run_control import RunControl
     from .completion_checks import CompletionCheck, CompletionContext
     from .engine.budget import ToolBudgetState
+    from .engine.call_contracts import ToolExecutionOptions
     from .execution_result_tool import ExecutionReview
 
 
@@ -97,6 +100,21 @@ _turn_control: ContextVar[RunControl | None] = ContextVar("tool_turn_control", d
 
 def current_tool_run_control() -> RunControl | None:
     return _turn_control.get()
+
+
+class CancelScope:
+    """Rebindable cancellation predicate so an adopted task can switch owners."""
+
+    __slots__ = ("_checker",)
+
+    def __init__(self, checker: Callable[[], bool]) -> None:
+        self._checker = checker
+
+    def rebind(self, checker: Callable[[], bool]) -> None:
+        self._checker = checker
+
+    def __call__(self) -> bool:
+        return self._checker()
 
 
 @contextmanager
@@ -190,6 +208,10 @@ class ToolInvocationContext:
     parent_tool_call_id: str = ""
     skill_reader: Callable[..., ToolResult] | None = None
     child_budgets: tuple[DelegatedBudget, ...] = ()
+    parent_options: ToolExecutionOptions | None = None
+    permission_negotiator: Any = None
+    hook_dispatch: HookDispatchPort | None = None
+    hook_context: HookContext | None = None
     budget_charge: BudgetCharge = field(default_factory=BudgetCharge)
     deletion_denials: Any = None
     completion_gate: Any = None
@@ -203,6 +225,11 @@ class ToolInvocationContext:
     interruption_receipt: ToolInterruptionReceipt | None = None
     # Shared only by calls issued together, before the model can observe results.
     batch_token: object | None = None
+    # Session-scoped background job registry when background execution is enabled.
+    job_registry: Any = None
+    background_result_hook: Callable[[ToolResult], Awaitable[ToolResult]] | None = None
+    background_finished: Callable[[ToolResult, Iterator[str] | None], Awaitable[None]] | None = None
+    reserved_kernel_id: str | None = None
 
 
 class Tool:
@@ -211,6 +238,7 @@ class Tool:
     aliases: tuple[str, ...] = ()
     parallel_safe: bool = False
     supports_parallel_handoff: bool = False
+    background_capable: bool = False
     allowed_during_wrapup: bool = False
     # Trusted opt-in: identical calls in one model response may share an
     # execution and its outcome (including failure). This also skips per-call
@@ -271,6 +299,32 @@ class Tool:
         """Map compatible historical call arguments to the current schema."""
         return arguments
 
+    def prepare_arguments(
+        self,
+        arguments: dict[str, Any],
+    ) -> tuple[dict[str, Any], ToolResult | None]:
+        """Normalize and validate call arguments, returning an error result on failure."""
+        normalized = self.normalize_arguments(arguments)
+        try:
+            issues = validate_tool_arguments(self.parameters, normalized)
+        except ToolSchemaValidationError:
+            return normalized, self._invalid_schema_result()
+        if issues:
+            return normalized, self._invalid_arguments_result(issues)
+        return normalized, None
+
+    async def invoke_validated(
+        self,
+        arguments: dict[str, Any],
+        *,
+        context: ToolInvocationContext | None = None,
+    ) -> ToolResult:
+        """Execute already-validated arguments while translating invocation rejections."""
+        try:
+            return await self._invoke_validated(arguments, context=context)
+        except ToolInvocationRejected as exc:
+            return exc.to_result()
+
     async def invoke(
         self,
         arguments: dict[str, Any],
@@ -279,17 +333,10 @@ class Tool:
     ) -> ToolResult:
         """Validate an invocation and execute the tool implementation."""
 
-        arguments = self.normalize_arguments(arguments)
-        try:
-            issues = validate_tool_arguments(self.parameters, arguments)
-        except ToolSchemaValidationError:
-            return self._invalid_schema_result()
-        if issues:
-            return self._invalid_arguments_result(issues)
-        try:
-            return await self._invoke_validated(arguments, context=context)
-        except ToolInvocationRejected as exc:
-            return exc.to_result()
+        normalized, error = self.prepare_arguments(arguments)
+        if error is not None:
+            return error
+        return await self.invoke_validated(normalized, context=context)
 
     def _invalid_schema_result(self) -> ToolResult:
         message = "tool parameter schema is invalid"
@@ -352,6 +399,20 @@ class Tool:
                 "parameters": self.parameters,
             },
         }
+
+
+class JobAwareTool(Tool):
+    """Prefer a nested run's registry over the session default."""
+
+    uses_invocation_context = True
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        return await self.execute(**arguments, _invocation_context=context)
+
+    def _resolve_registry(self, context: ToolInvocationContext | None):
+        return getattr(context, "job_registry", None) or self.job_registry
 
 
 def tool_call_name_variants(name: str) -> tuple[str, ...]:

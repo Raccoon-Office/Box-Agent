@@ -297,12 +297,11 @@ async def test_real_subagent_request_respects_its_restricted_tool_bundle(tmp_pat
             child.set_parent_system_prompt(session.agent.system_prompt)
         result = await child.execute(
             task="Read the assigned public article. Report any missing capabilities.",
-            required_tools=["web_extract"],
         )
         assert result.success, result.error
         assert llm.requests
         prompt, tools = llm.requests[0]
-        assert tools == {"web_extract"}
+        assert "web_extract" in tools and "sub_agent" not in tools
         assert prompt.count("## Web Access Routing") == 1
         assert "先用 `tool_search`" not in prompt
         assert "已注册的通道工具" not in prompt

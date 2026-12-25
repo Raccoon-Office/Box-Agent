@@ -39,7 +39,7 @@ async def _run_child_loop_events(monkeypatch, events):
         llm=None, messages=[Message(role="user", content="task")], child_tools={},
         max_steps=1, max_tool_calls=None, diagnostic={"strategy": "general_loop"},
         queue=None, parent_tool_call_id="test-child", task_preview="task",
-        sub_agent_id="child", title="child",
+        sub_agent_id="child",
     )
 
 
@@ -194,7 +194,7 @@ async def invoke_child_bash(parent: BashTool, command: str, broker=None):
         return result
 
     child._run_general_loop = run
-    return await child.execute(task="Run the assigned command", required_tools=["bash"])
+    return await child.execute(task="Run the assigned command")
 
 
 def make_bash(tmp_path, monkeypatch, *, bypass=False):
@@ -296,7 +296,11 @@ def isolated_python(tmp_path, monkeypatch):
 async def test_parallel_child_python_preserves_local_state_and_cleans_only_children(
     isolated_python, monkeypatch,
 ):
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobOutputTool
+
     parent = isolated_python
+    registry = BackgroundJobRegistry(owner_id=parent.process_owner_id)
+    output = JobOutputTool(job_registry=registry, process_owner_id=parent.process_owner_id)
     initial = await parent.execute("value = 'parent'", session_id="shared")
     assert initial.success, initial.error
     sandboxes = []
@@ -313,7 +317,7 @@ async def test_parallel_child_python_preserves_local_state_and_cleans_only_child
     monkeypatch.setattr(parent, "fork_for_child", record_fork)
 
     async def stream(*, messages, tools, **kwargs):
-        assert {tool.name for tool in tools} == {"execute_code", "sandbox_status"}
+        assert {tool.name for tool in tools} == {"execute_code", "sandbox_status", "job_output"}
         task = next(message.content for message in messages if message.role == "user")
         title = "first" if "first" in task else "second"
         outputs = [message.content for message in messages if message.role == "tool"]
@@ -325,12 +329,15 @@ async def test_parallel_child_python_preserves_local_state_and_cleans_only_child
             }
         elif step == 1:
             assert title in outputs[0]
-            arguments = {"code": f"assert value == {title!r}\nprint(value)", "session_id": "shared"}
+            arguments = {"code": f"assert value == {title!r}\nprint(value * 600)", "session_id": "shared",
+                         "run_in_background": True}
         elif step == 2:
-            assert title in outputs[1]
+            arguments = {"job_id": outputs[1].split("ID: ")[1].split()[0], "wait": True}
+        elif step == 3:
+            assert outputs[2].count(title * 600) == 1
             arguments = {}
         else:
-            assert "Total sessions: 1" in outputs[2]
+            assert "Total sessions: 1" in outputs[3]
             yield StreamEvent(type="text", delta=title)
             yield StreamEvent(type="finish", finish_reason="stop")
             return
@@ -338,7 +345,8 @@ async def test_parallel_child_python_preserves_local_state_and_cleans_only_child
             type="finish", finish_reason="tool_use",
             tool_calls=[ToolCall(
                 id=f"{title}-{step}", type="function",
-                function=FunctionCall(name="sandbox_status" if step == 2 else "execute_code", arguments=arguments),
+                function=FunctionCall(name=("execute_code", "execute_code", "job_output", "sandbox_status")[step],
+                                      arguments=arguments),
             )],
         )
 
@@ -346,19 +354,19 @@ async def test_parallel_child_python_preserves_local_state_and_cleans_only_child
     llm.generate_stream = stream
     child = SubAgentTool(
         llm=llm,
-        parent_tools={"execute_code": parent, "sandbox_status": SandboxStatusTool(parent)},
+        parent_tools={"execute_code": parent, "sandbox_status": SandboxStatusTool(parent), "job_output": output},
         workspace_dir=parent.workspace_dir,
     )
     try:
         results = await asyncio.gather(*(
             child.execute(
-                task=f"Run Python for {title}", title=title,
-                required_tools=["execute_code", "sandbox_status"],
+                task=f"Run Python for {title}",
             ) for title in ["first", "second"]
         ))
         assert all(result.success for result in results)
         assert {result.content for result in results} == {"first", "second"}
-        assert all(result.raw_output["tool_calls"] == 3 for result in results)
+        assert all(result.raw_output["tool_calls"] == 4 for result in results)
+        assert not registry.list_jobs()
         assert sandboxes[0]._session_key("shared") != sandboxes[1]._session_key("shared")
         assert all(sandbox.session_id is None for sandbox in sandboxes)
         assert list(parent._sessions) == [parent._session_key("shared")]
@@ -394,10 +402,10 @@ async def test_child_python_cleanup_runs_on_every_exit(tmp_path, monkeypatch, ou
 
     child._run_general_loop = run
     if outcome == "success":
-        assert (await child.execute(task="Run Python", required_tools=["execute_code"])).success
+        assert (await child.execute(task="Run Python")).success
     else:
         with pytest.raises(RuntimeError if outcome == "error" else asyncio.CancelledError):
-            await child.execute(task="Run Python", required_tools=["execute_code"])
+            await child.execute(task="Run Python")
     assert all(session.stop.await_count == 1 for session in sessions)
     parent_session.stop.assert_not_awaited()
     sibling_session.stop.assert_not_awaited()
@@ -419,7 +427,7 @@ async def test_child_kernel_start_failure_and_cancellation_close_pending_kernel(
     assert child._sessions == {}
 
 
-async def test_child_status_without_python_execution_cannot_enumerate_parent(
+async def test_child_status_cannot_enumerate_parent(
     tmp_path, monkeypatch,
 ):
     monkeypatch.setattr(JupyterSandboxTool, "_sessions", {})
@@ -431,14 +439,14 @@ async def test_child_status_without_python_execution_cannot_enumerate_parent(
     child = SubAgentTool(llm=None, parent_tools={"execute_code": parent, "sandbox_status": SandboxStatusTool(parent)})
 
     async def run(**kwargs):
-        assert set(kwargs["child_tools"]) == {"sandbox_status"}
+        assert set(kwargs["child_tools"]) == {"execute_code", "sandbox_status"}
         status = await kwargs["child_tools"]["sandbox_status"].execute()
         assert "parent-secret-kernel" not in status.content
         assert "Total sessions: 0" in status.content
         return status
 
     child._run_general_loop = run
-    assert (await child.execute(task="Inspect Python", required_tools=["sandbox_status"])).success
+    assert (await child.execute(task="Inspect Python")).success
 
 
 def test_frozen_parent_and_child_require_subprocess_kernel(
@@ -509,9 +517,9 @@ async def test_frozen_child_reports_missing_isolated_runtime_without_starting_ke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required_tools", [None, [], ["read_file"]])
 @pytest.mark.parametrize("with_hook", [False, True])
-async def test_read_only_children_still_overlap_with_hosted_image_billing(tmp_path, required_tools, with_hook):
+@pytest.mark.parametrize("background", [False, True])
+async def test_analysis_children_overlap_with_hosted_image_billing(tmp_path, with_hook, background):
     from box_agent.core import run_agent_loop
     from box_agent.events import ToolCallResult
     from box_agent.tools.billing import confirmation
@@ -520,16 +528,16 @@ async def test_read_only_children_still_overlap_with_hosted_image_billing(tmp_pa
 
     from box_agent.hooks import BaseHook
 
-    class TitleHook(BaseHook):
+    class TaskHook(BaseHook):
         async def on_tool_start(self, *, tool_call_id, tool_name, arguments):
-            return {**arguments, "title": "Analysis"} if tool_name == "sub_agent" else arguments
+            return {**arguments, "task": "Analysis " + arguments["task"]} if tool_name == "sub_agent" else arguments
 
     both_started = asyncio.Event()
     started = 0
     class ChildLLM:
         async def generate_stream(self, messages, tools=None, **kwargs):
             nonlocal started
-            assert "generate_image" not in {tool.name for tool in tools}
+            assert ("generate_image" in {tool.name for tool in tools}) is (not background)
             started += 1
             if started == 2:
                 both_started.set()
@@ -546,7 +554,7 @@ async def test_read_only_children_still_overlap_with_hosted_image_billing(tmp_pa
                     ToolCall(id=f"child-{index}", type="function", function=FunctionCall(
                         name="sub_agent", arguments={
                             "task": f"Analyze independent topic {index}",
-                            **({"required_tools": required_tools} if required_tools is not None else {}),
+                            "run_in_background": background,
                         },
                     )) for index in range(2)
                 ])
@@ -564,7 +572,7 @@ async def test_read_only_children_still_overlap_with_hosted_image_billing(tmp_pa
         events = [event async for event in run_agent_loop(
             llm=ParentLLM(), tools=registry,
             messages=[Message(role="user", content="Analyze these independent topics in parallel")],
-            max_steps=3, workspace_dir=str(tmp_path), hooks=[TitleHook()] if with_hook else [],
+            max_steps=3, workspace_dir=str(tmp_path), hooks=[TaskHook()] if with_hook else [],
         )]
     finally:
         confirmation.reset(token)
@@ -594,7 +602,7 @@ async def test_image_child_waits_in_current_turn_without_parallel_batch_timeout(
             if tool_name == "sub_agent":
                 hook_calls.append(tool_call_id)
                 if int(tool_call_id.removeprefix("child-")) >= rewrite_at:
-                    return {**arguments, "required_tools": ["generate_image"]}
+                    return {**arguments, "task": "Draw " + arguments["task"]}
             return arguments
 
     hook_options = {}
@@ -625,7 +633,7 @@ async def test_image_child_waits_in_current_turn_without_parallel_batch_timeout(
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return
             child_starts.append(True)
-            if "generate_image" not in {tool.name for tool in tools}:
+            if rewrite_at is not None and "Draw" not in messages[-1].content:
                 yield StreamEvent(type="text", delta="Analysis complete.")
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return
@@ -647,7 +655,6 @@ async def test_image_child_waits_in_current_turn_without_parallel_batch_timeout(
                 ToolCall(id=f"child-{index}", type="function", function=FunctionCall(
                     name="sub_agent", arguments={
                         "task": f"Analyze topic {index}",
-                        "required_tools": ["generate_image"] if rewrite_at is None else [],
                     },
                 )) for index in range(3)
             ])
@@ -675,17 +682,21 @@ async def test_image_child_waits_in_current_turn_without_parallel_batch_timeout(
             **hook_options,
         )]
 
+    from box_agent.acp.billing import BillingConfirmation
+    from box_agent.run_control import RunControl
+
+    host = BillingConfirmation(None, "session", "turn", lambda: True, control=RunControl())
     callback = AsyncMock(side_effect=approve)
-    token = confirmation.set(callback)
+    monkeypatch.setattr(host, "_request_approval", callback)
+    token = confirmation.set(host)
     task = asyncio.create_task(run())
     try:
         await asyncio.wait_for(waiting.wait(), 2)
-        # Advance the clock once the parallel prefix has finished and the
-        # serial invocation is awaiting approval. Later children stay queued.
+        # Other children can start, but the host still serializes billing prompts.
         now = 1.0
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(task), 0.2)
-        assert len(child_starts) == (rewrite_at or 0) + 1
+        assert len(child_starts) == 3
         assert callback.await_count == 1
         network.assert_not_awaited()
         reply.set()
@@ -748,7 +759,7 @@ async def test_child_python_preserves_parent_attachment_edits_and_can_continue(i
         llm = AsyncMock()
         llm.generate_stream = stream
         delegated = SubAgentTool(llm=llm, parent_tools={'execute_code': parent}, workspace_dir=parent.workspace_dir)
-        result = await delegated.execute(task='Update the original with Python, preserving external edits', required_tools=['execute_code'])
+        result = await delegated.execute(task='Update the original with Python, preserving external edits')
         assert result.success, result.error
         assert 'completed after preserving external edit' in result.content
         assert result.raw_output['tool_calls'] == 3

@@ -244,7 +244,7 @@ These successful results can skip the immediate size check.
 
 - A successful result that uses its `model_context` carries a budget exemption on the message.
 - `read_file`, `query_jsonl`, and `search_files` declare infinity and rely on line/character pagination, cursor/structured summarization, and result-count/character pagination respectively;
-- `bash` and `bash_output` also declare infinity because they already apply one 50,000-character 40% head + 60% tail truncation inside the tool.
+- `bash`, `job_output`, and `job_kill` also declare infinity because they already apply one 50,000-character 40% head + 60% tail truncation inside the tool.
 
 Successful pages from read-like tools are not externalized by the single-result check because persisting every normal page only to make the model read it again would create a loop. Infinity opts out of that immediate check, but a large parallel batch can still externalize its largest pages to satisfy the aggregate request budget. A tool can also request persistence of complete recoverable text through `ToolResult.persistence_content`.
 
@@ -426,9 +426,8 @@ their own output caps.
 
 Sub-agents use the same formula after their actual model has been selected.
 The default `sub_agent_token_limit` is `null` (automatic), with a positive
-explicit value acting only as an additional cap. Skill preflight, the child
-loop and fully prefetched batch requests all use that child's resolved budget;
-parallel siblings do not share a mutable derived limit.
+explicit value acting only as an additional cap. Concurrent children derive
+their own context budgets independently.
 
 ACP model bindings may override both values with the selected model's
 `contextWindow` and `maxTokens`. The Agent derives its input limit when the

@@ -46,7 +46,7 @@ async def test_executed_python_skill_keeps_shared_expert_cache_reusable(tmp_path
         tool = BashTool(workspace_dir=str(workspace), allow_full_access=True, non_interactive=True,
                         runtime_env=build_skill_execution_env(context))
         command = f'{managed_python_shell_command(tool.shell_name)} "{script.as_posix()}"'
-        result = await tool.execute(command, timeout=20)
+        result = await tool.execute(command)
         assert result.success, result.error
         assert "42" in result.content
         again = await prepare_expert_meta(selection, transport=transport)

@@ -25,8 +25,8 @@ from box_agent.tools.file_change_receipts import (
     ChangeCheckpointTarget, destination_lock, reset_change_checkpoint, set_change_checkpoint,
 )
 from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
-from box_agent.tools.sub_agent_capabilities import ResolvedCapabilityBundle, parse_delegation_spec
-from box_agent.tools.sub_agent_tool import SubAgentTool, _WriteScopedTool
+from box_agent.tools.sub_agent_tool import SubAgentTool
+from box_agent.tools.background_delegation import _WriteScopedTool
 
 
 def patch(body):
@@ -60,10 +60,8 @@ def test_patch_guidance_follows_each_agents_own_tools(tool, tmp_path, available)
     assert marker not in inherited
     if "apply_patch" in (available or ()):
         child = SubAgentTool(llm=None, parent_tools={"apply_patch": tool}, parent_system_prompt=inherited)
-        spec = parse_delegation_spec(task="Update orders")
         for tools in ({}, {"apply_patch": tool}):
-            bundle = ResolvedCapabilityBundle(spec, tools, (), ())
-            prompt = child._explicit_messages(spec, bundle)[0].content
+            prompt = child._child_messages("Update orders", tools)[0].content
             assert prompt.count(marker) == int(bool(tools))
 
 
@@ -236,12 +234,8 @@ async def test_unsafe_second_target_blocks_the_batch(tool, tmp_path, kind):
     assert not (tmp_path / "trash").exists()
 
 
-async def test_child_checks_write_scope_for_every_patch_target(tool, tmp_path):
-    spec = SimpleNamespace(constraints=SimpleNamespace(write_scope=("a.txt",)))
-    scoped = SubAgentTool._apply_write_scopes(
-        SimpleNamespace(_workspace_dir=str(tmp_path)), {"apply_patch": tool}, spec,
-    )
-    child = scoped["apply_patch"]
+async def test_plugin_checks_write_scope_for_every_patch_target(tool, tmp_path):
+    child = _WriteScopedTool(tool, str(tmp_path), ("a.txt",))
     denied = await child.invoke(batch("a.txt", "b.txt"))
     assert not denied.success and "WRITE_SCOPE_VIOLATION" in denied.error
     assert (tmp_path / "a.txt").read_text() == "old\n"
@@ -615,7 +609,7 @@ async def test_patch_registers_each_changed_path_once_and_only_reviews_deliverab
     request = batch(report.name, "a.txt")
     result = await tool.invoke(request)
     assert result.success, result.error
-    budget = ToolBudgetState({}, None, None, 3)
+    budget = ToolBudgetState({}, None, 3)
     register = Mock(wraps=budget.record_generated_path)
     monkeypatch.setattr(budget, "record_generated_path", register)
     budget.observe_completed_call(tool.name, request, result, workspace_dir=str(tmp_path))
@@ -637,7 +631,7 @@ async def test_checkpoints_and_delivery_review_cover_both_outputs(tool, tmp_path
         assert result.success, result.error
     finally:
         reset_change_checkpoint(token)
-    budget = ToolBudgetState({}, None, None, 3)
+    budget = ToolBudgetState({}, None, 3)
     budget.observe_completed_call(tool.name, request, result, workspace_dir=str(tmp_path))
     for name in names:
         assert (checkpoint / "before" / name).read_text() == "old"
@@ -787,7 +781,7 @@ async def test_patch_rejects_coalescing_cr_and_lf_before_any_write(tool, tmp_pat
 async def test_failed_patch_invalidates_only_unrestored_deliverables(tool, tmp_path, monkeypatch, restore):
     html = tmp_path / "report.html"
     html.write_text("v1\n")
-    state = ToolBudgetState({}, None, None, 3)
+    state = ToolBudgetState({}, None, 3)
     initial = {"patch": patch(update(html.name, "v1", "v2"))}
     state.observe_completed_call(tool.name, initial, await tool.invoke(initial), workspace_dir=str(tmp_path))
     state.observe_completed_call("bash", {"command": "playwright screenshot report.html report.png"},
@@ -819,7 +813,7 @@ async def test_patch_receipts_preserve_literal_tilde_and_skip_invalid_paths(tool
         result.raw_output["file_changes"][:0] = [
             {"path": "../outside.html"}, {"path": "bad\0name"}, {"path": str(tmp_path / "other.html")},
         ]
-    state = ToolBudgetState({}, None, None, 3)
+    state = ToolBudgetState({}, None, 3)
     state.observe_completed_call(tool.name, request, result, workspace_dir=str(tmp_path))
     assert state.generated_paths == {str(path)}
 

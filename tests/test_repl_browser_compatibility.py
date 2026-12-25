@@ -134,16 +134,18 @@ async def test_parent_repl_preserves_parallel_child_browsers_and_cleanup(tmp_pat
     observations = {}
     closed = []
 
-    class Navigate(FakeMCPTool):
+    class Navigate(mcp_loader.MCPTool):
         async def execute(self, url):
             observations[url] = (current_browser_session_key(), current_browser_host_binding())
             started[url].set()
             await release[url].wait()
             return ToolResult(success=True, content="Fixture page")
 
-    navigate = Navigate("managed_browser_navigate", "playwright", parameters={
-        "type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"],
-    })
+    navigate = Navigate(
+        "managed_browser_navigate", "navigate",
+        {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+        session=None, server_name="playwright", session_lease=lambda: None,
+    )
     catalog.replace_server("playwright", [navigate])
     binding.install_agent(agent)
     engine.prepare_tools()
@@ -168,7 +170,7 @@ async def test_parent_repl_preserves_parallel_child_browsers_and_cleanup(tmp_pat
     tasks = []
     try:
         tasks = [asyncio.create_task(child.execute(
-            task="Read the assigned fixture page", required_tools=[navigate.name],
+            task="Read the assigned fixture page",
         )) for child in children]
         await asyncio.wait_for(asyncio.gather(*(started[url].wait() for url in urls[:2])), 5)
         keys = [observations[url][0] for url in urls[:2]]

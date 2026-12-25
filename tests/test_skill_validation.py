@@ -434,10 +434,10 @@ async def test_sub_agent_skill_validation_timeout_keeps_event_loop_responsive(tm
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
     _, loader, _, _ = make_context(tmp_path)
-    tool = SubAgentTool(llm=AsyncMock(), parent_tools={}, workspace_dir=str(tmp_path))
-    tool.set_skill_provider(lambda: loader)
+    from box_agent.tools.skill_tool import GetSkillTool
+    tool = SubAgentTool(llm=AsyncMock(), parent_tools={"get_skill": GetSkillTool(loader)})
     entered, release, _ = block_scan(loader, monkeypatch)
-    pending = asyncio.create_task(tool.execute(task="Apply the method", required_tools=[], skills=["demo"]))
+    pending = asyncio.create_task(tool._resolve_child_tools()["get_skill"].execute("demo"))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
         await asyncio.wait_for(asyncio.sleep(0), 0.1)
@@ -648,6 +648,7 @@ async def test_refreshed_dependency_conflict_cannot_reuse_cached_success(tmp_pat
     # A published conflict must beat the previous successful body cache, even
     # when the next source scan times out and preparation permits stale reads.
     original_scan = loader._source_signature
+    original_timeout = loader.validation_timeout_seconds
     entered, release, _ = block_scan(loader, monkeypatch)
     try:
         validation = await loader.avalidate_references(("member-root",), allow_stale=True)
@@ -660,6 +661,7 @@ async def test_refreshed_dependency_conflict_cannot_reuse_cached_success(tmp_pat
     finally:
         await finish_worker(loader, release)
     monkeypatch.setattr(loader, "_source_signature", original_scan)
+    loader.validation_timeout_seconds = original_timeout
     write_skill(tmp_path / "user", "member-root", "MEMBER_METHOD", required=())
     restored = await loader.avalidate_references(("member-root",), allow_stale=False)
     assert "MEMBER_METHOD" in restored.resolve("member-root").prompt

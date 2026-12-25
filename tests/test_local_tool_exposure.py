@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from box_agent.agent import Agent
-from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashTool, BashOutputTool, BashKillTool
+from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobListTool, JobOutputTool
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.todo_tool import TodoStore, TodoReadTool, TodoWriteTool
 from tests.test_local_tool_search import LocalTool
@@ -43,8 +44,10 @@ def test_workspace_image_and_delegation_exposure(tmp_path, version, on_demand):
     assert not exposure.pending_bootstrap_descriptions()
 
 
-def test_background_delegation_delivers_current_controls_without_changing_prefix(tmp_path, monkeypatch):
+def test_background_delegation_delivers_current_controls_without_changing_prefix(tmp_path):
     from box_agent.tools.background_delegation import JOB_FIELDS, TurnJobs
+    from box_agent.tools.model_tool_context import reset_model_tool_context, set_model_tool_context
+    from box_agent.tools.plugin_progress import TurnActivity
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
     child = SubAgentTool(llm=None, parent_tools={}, workspace_dir=str(tmp_path))
@@ -55,19 +58,25 @@ def test_background_delegation_delivers_current_controls_without_changing_prefix
     initial = engine.prepare_tools()
     assert "sub_agent" not in initial.targets
     assert not manager.pending_bootstrap_descriptions()
-    with monkeypatch.context() as patch:
-        jobs = TurnJobs()
-        patch.setattr("box_agent.tools.sub_agent_tool.current_jobs", lambda: jobs)
+    activity = TurnActivity()
+    activity.has_progress_channels = True
+    activity.jobs = TurnJobs()
+    token = set_model_tool_context(model="test", max_output_tokens=512, activity=activity)
+    try:
+        assert engine.prepare_tools().definitions == initial.definitions
         pending = manager.pending_bootstrap_descriptions()
         item, = map(json.loads, pending)
-        assert item["name"] == "sub_agent"
+        assert item["name"] == "plugin_delegate"
+        assert set(child.parameters["properties"]) == {"task", "run_in_background"}
         assert JOB_FIELDS.keys() <= item["input_schema"]["properties"].keys()
         manager.ack_bootstrap_descriptions(pending)
         assert not manager.pending_bootstrap_descriptions()
         enabled = engine.prepare_tools()
-        assert enabled.route_refs[item["tool_ref"]] == "sub_agent"
-        assert enabled.validate_routed_call("sub_agent") is None
+        assert enabled.route_refs[item["tool_ref"]] == "plugin_delegate"
+        assert enabled.validate_routed_call("plugin_delegate") is None
         assert enabled.definitions == initial.definitions
+    finally:
+        reset_model_tool_context(token)
     expired = engine.prepare_tools()
     assert item["tool_ref"] not in expired.route_refs
     assert not manager.pending_bootstrap_descriptions()
@@ -141,37 +150,50 @@ def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp
 
 
 @pytest.mark.parametrize("version", [1, 2])
-def test_background_shell_tools_are_offered_from_first_request_in_stable_order(tmp_path, monkeypatch, version):
-    monkeypatch.setattr(BackgroundShellManager, "_shells", {})
+def test_background_shell_tools_are_offered_from_first_request_in_stable_order(tmp_path, version):
+    registry = BackgroundJobRegistry(owner_id="mine")
     tools = [
-        BashTool(workspace_dir=str(tmp_path), process_owner_id="mine"),
-        BashOutputTool(process_owner_id="mine"), BashKillTool(process_owner_id="mine"),
+        BashTool(workspace_dir=str(tmp_path), process_owner_id="mine", job_registry=registry),
+        JobOutputTool(job_registry=registry, process_owner_id="mine"),
+        JobListTool(job_registry=registry, process_owner_id="mine"),
+        JobKillTool(job_registry=registry, process_owner_id="mine"),
     ]
     agent = Agent(llm_client=object(), system_prompt="test", tools=tools,
                   workspace_dir=str(tmp_path), tool_interface_version=version)
     engine = DefaultToolEngine(tools=agent.tools, tool_exposure=agent.mcp_tool_exposure)
     first = engine.prepare_tools()
-    assert {"bash", "bash_output", "bash_kill"} <= first.targets.keys()
+    assert {"bash", "job_output", "job_list", "job_kill"} <= first.targets.keys()
 
-    shell = BackgroundShell("shell-1", "command", SimpleNamespace(), 0.0, owner_id="mine")
-    shell.status = "completed"
-    shell.add_output("unread result")
-    BackgroundShellManager.add(shell)
+    job = registry.register_job(kind="bash", label="command", owner_id="mine", job_id="shell-1")
+    job.append_output(b"unread result\n")
+    registry.settle("shell-1", status="completed", cause="producer", exit_code=0)
     assert engine.prepare_tools().definitions == first.definitions
-    BackgroundShellManager._remove(shell.bash_id)
+    job.take_new_lines()
+    registry._jobs.pop("shell-1", None)
     assert engine.prepare_tools().definitions == first.definitions
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", [None, "my-session"])
 async def test_v2_background_controls_remain_native_across_process_lifecycle(tmp_path, owner):
-    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
-    controls = ["bash_output", "bash_kill"]
-    agent = Agent(llm_client=object(), system_prompt="test", workspace_dir=str(tmp_path),
-                  tools=[bash, BashOutputTool(owner), BashKillTool(owner)], tool_interface_version=2)
+    registry = BackgroundJobRegistry(owner_id=owner)
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner, job_registry=registry)
+    controls = ["job_output", "job_list", "job_kill"]
+    agent = Agent(
+        llm_client=object(),
+        system_prompt="test",
+        workspace_dir=str(tmp_path),
+        tools=[
+            bash,
+            JobOutputTool(job_registry=registry, process_owner_id=owner),
+            JobListTool(job_registry=registry, process_owner_id=owner),
+            JobKillTool(job_registry=registry, process_owner_id=owner),
+        ],
+        tool_interface_version=2,
+    )
     manager = agent.mcp_tool_exposure
     engine = DefaultToolEngine(tools=agent.tools, tool_exposure=manager)
-    peer = BashTool(workspace_dir=str(tmp_path), process_owner_id="another-session")
+    peer = BashTool(workspace_dir=str(tmp_path), process_owner_id="another-session", job_registry=registry)
     other = await peer.execute(command="echo peer", run_in_background=True)
     try:
         assert other.success
@@ -179,13 +201,13 @@ async def test_v2_background_controls_remain_native_across_process_lifecycle(tmp
         first = engine.prepare_tools()
         assert set(controls) <= first.targets.keys()
         assert manager.pending_bootstrap_descriptions() == ()
-        for name in controls:
+        for name in ("job_output", "job_kill"):
             assert first.validate_call(name) is None
-            missing = await first.targets[name].invoke({"bash_id": "missing"})
-            assert not missing.success and "Shell not found" in missing.error
+            missing = await first.targets[name].invoke({"job_id": "missing"})
+            assert not missing.success and "Job not found" in missing.error
             if owner is not None:
-                foreign = await first.targets[name].invoke({"bash_id": other.bash_id})
-                assert not foreign.success and "Shell not found" in foreign.error
+                foreign = await first.targets[name].invoke({"job_id": other.bash_id})
+                assert not foreign.success and "Job not found" in foreign.error
 
         started = await bash.execute(command="echo buffered", run_in_background=True)
         assert started.success
@@ -196,8 +218,8 @@ async def test_v2_background_controls_remain_native_across_process_lifecycle(tmp
             assert set(controls) <= prepared.targets.keys()
             assert prepared.routed_targets.keys().isdisjoint(controls)
             assert prepared.definitions == first.definitions
-            for name in controls:
-                assert (await prepared.targets[name].invoke({"bash_id": started.bash_id})).success
+            for name in ("job_output", "job_kill"):
+                assert (await prepared.targets[name].invoke({"job_id": started.bash_id})).success
         finally:
             await bash.cleanup_background_processes()
     finally:

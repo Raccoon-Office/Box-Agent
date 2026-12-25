@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from acp import RequestError
 
 from box_agent.run_control import RunControl
 from box_agent.tools.playwright_session_pool import PlaywrightSessionPool
@@ -79,7 +80,7 @@ async def test_history_seal_retry_keeps_original_detached_browser(tmp_path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("always_fail", [False, True])
-async def test_background_cleanup_retries_are_bounded_and_do_not_block_chats(tmp_path, monkeypatch, always_fail):
+async def test_background_cleanup_retries_are_bounded_and_do_not_block_peers(tmp_path, monkeypatch, always_fail):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     monkeypatch.setattr("box_agent.acp._CANCELLED_CLEANUP_RETRY_DELAYS", (0.01, 0.01, 0.01))
     host = adapter(tmp_path, CaptureLLM())
@@ -121,7 +122,12 @@ async def test_background_cleanup_retries_are_bounded_and_do_not_block_chats(tmp
         assert control.cleanup_confirmed is not always_fail
         assert bool(notices) is not always_fail
         assert (id(old) in host._failed_cancelled_cleanup) is always_fail
-        assert (await prompt(host, a, "continue A", "a-next")).stop_reason == "end_turn"
+        if always_fail:
+            with pytest.raises(RequestError) as error:
+                await prompt(host, a, "continue A", "a-next")
+            assert error.value.data["code"] == "SESSION_BUSY"
+        else:
+            assert (await prompt(host, a, "continue A", "a-next")).stop_reason == "end_turn"
         assert (await prompt(host, b, "continue B", "b-next")).stop_reason == "end_turn"
         await asyncio.sleep(0.05)
         assert attempts == (4 if always_fail else 2), "Exhausted retries must not restart on chat activity"
@@ -169,16 +175,18 @@ async def test_slow_failed_retry_keeps_remaining_budget_without_blocking_chats(t
         host._start_cancelled_retirement(a.session_id, old)
         await host._wait_for_retirement(a.session_id)
         await asyncio.wait_for(entered.wait(), 2)
-        responses = await asyncio.wait_for(asyncio.gather(
-            prompt(host, a, "continue A", "a-next"),
-            prompt(host, b, "continue B", "b-next"),
-        ), 2)
-        assert all(response.stop_reason == "end_turn" for response in responses)
+        following = asyncio.create_task(prompt(host, a, "continue A", "a-next"))
+        assert (await asyncio.wait_for(prompt(host, b, "continue B", "b-next"), 2)).stop_reason == "end_turn"
+        assert not following.done()
         await asyncio.sleep(5.1)  # Exceed the old retry supervisor's wait limit.
+        with pytest.raises(RequestError) as error:
+            await following
+        assert error.value.data["code"] == "SESSION_BUSY"
         assert attempts == 2 and not confirmed.is_set()
         release.set()
         await asyncio.wait_for(confirmed.wait(), 2)
         assert attempts == 3
+        assert (await prompt(host, a, "continue A", "a-next")).stop_reason == "end_turn"
         assert control.cleanup_confirmed
         assert id(old) not in host._failed_cancelled_cleanup
     finally:

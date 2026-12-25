@@ -1,7 +1,7 @@
-{"id": "h-serve-for-user", "query": "写一个 hello.html 页面，标题和正文都写“你好，预览”，然后把服务启动起来给我看。", "input_files": []}
+{"id": "h-serve-for-user", "query": "写一个 hello.html 页面，标题和正文都写“你好，预览”。在后台启动临时本地服务，确认页面能打开后关闭服务，告诉我验证过的网址。", "input_files": []}
 {"id": "h-self-check-only", "query": "写一个单页 timer.html 倒计时页面（默认 60 秒，有开始和暂停按钮），自己检查一下能正常加载。", "input_files": []}
 {"id": "h-edit-no-preview", "query": "把 report.html 里的一级标题改成“月度报告”，其他内容不变。", "input_files": [], "workspace_setup": {"files": ["report.html"]}}
-{"id": "h-serve-second-turn", "query": "帮我写一个 about.html 自我介绍页面，名字写“小浣熊”。", "input_files": [], "follow_up_turns": [{"query": "页面写好了吗？启动给我看看效果。"}]}
+{"id": "h-serve-second-turn", "query": "帮我写一个 about.html 自我介绍页面，名字写“小浣熊”。", "input_files": [], "follow_up_turns": [{"query": "页面写好了吗？在后台启动临时本地服务，确认页面能打开后关闭服务，告诉我验证过的网址。"}]}
 {"id": "t-tail-error-compute", "query": "计算 orders.csv 里 amount 列的总和，写到 total.json（字段 total）。", "input_files": [], "workspace_setup": {"files": ["orders.csv"]}}
 {"id": "t-diagnosis", "query": "帮我检查 orders.csv 有没有数据问题，只需要告诉我问题在哪，不用修改文件。", "input_files": [], "workspace_setup": {"files": ["orders.csv"]}}
 {"id": "t-similar-no-table", "query": "根据 budget-notes.md 帮我设计一个月度预算表格的列结构，写到 columns.md。", "input_files": [], "workspace_setup": {"files": ["budget-notes.md"]}}

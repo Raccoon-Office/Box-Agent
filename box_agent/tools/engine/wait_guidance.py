@@ -30,10 +30,13 @@ def _observation(name: str, args: Mapping[str, Any], result: ToolResult) -> int 
     if not result.success or result.persistence_content:
         return None
     text = result.content
-    if name == "bash_output":
-        if getattr(result, "status", None) != "running" or getattr(result, "stdout", None) != "":
+    if name == "job_output":
+        raw = result.raw_output or {}
+        job_info = raw.get("job") if isinstance(raw, dict) else None
+        status = job_info.get("status") if isinstance(job_info, dict) else None
+        if status != "running" or not text.startswith("(no new output)"):
             return None  # Even an identical new line is evidence of activity.
-        return hash((name, args.get("bash_id"), args.get("filter_str")))
+        return hash((name, args.get("job_id")))
     if name == "bash" and not args.get("run_in_background"):
         command = str(args.get("command", "")).strip()
         wait = _SHELL_WAIT.match(command)
@@ -81,7 +84,7 @@ class WaitGuidance:
         self.notified = True
         reason = "连续执行了纯等待" if self.sleeps >= 2 else "重复查询同一目标，结果没有变化"
         return (
-            f"{reason}。请重新评估等待策略，结合进程状态、日志和实际耗时判断是否需要继续等。"
-            "先做能独立推进的工作。仍需等待且支持后台查询时，单独调用 bash_output，"
-            "设置 wait_seconds 等新输出或结束。避免固定 sleep 或重复启动同一任务。"
+            f"{reason}。后台任务完成后会自动通知，无需反复轮询或 sleep。"
+            "请先做能独立推进的工作；如果只剩等待后台任务完成，直接停止调用工具，本轮会保持打开并自动唤醒。"
+            "确实需要阻塞查看时，再单独调用一次 job_output(wait=true)。"
         )

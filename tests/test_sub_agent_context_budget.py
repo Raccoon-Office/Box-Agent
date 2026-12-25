@@ -2,8 +2,6 @@
 
 import asyncio
 from dataclasses import replace
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -19,8 +17,6 @@ from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, To
 from box_agent.session_log import SessionLog
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.engine.preparation import prepare_tools
-from box_agent.tools.file_tools import ReadTool
-from box_agent.tools.skill_loader import SkillLoader
 from box_agent.tools.sub_agent_tool import SubAgentTool
 
 
@@ -86,7 +82,7 @@ async def run_child(model, history, tools=None, *, session_log=None, token_limit
         llm=model, messages=history, child_tools=tools,
         max_steps=3, max_tool_calls=3, diagnostic={"strategy": "general_loop"},
         queue=None, parent_tool_call_id="budget-test", task_preview="verify",
-        sub_agent_id="budget-child", title="verify",
+        sub_agent_id="budget-child",
         session_log=session_log,
     )
 
@@ -247,12 +243,14 @@ async def test_cancellation_after_reprojection_stops_before_another_summary(monk
 def child_runs(monkeypatch):
     calls = []
 
-    async def capture(**kwargs):
-        calls.append(kwargs)
-        await asyncio.sleep(0)
-        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="done")
+    from box_agent.llm.capabilities import bound_context_token_limit
 
-    monkeypatch.setattr("box_agent.runtime.run_agent_loop", capture)
+    def capture(llm, token_limit):
+        limit = bound_context_token_limit(llm, token_limit)
+        calls.append({"llm": llm, "token_limit": limit})
+        return limit
+
+    monkeypatch.setattr("box_agent.kernel.loop.bound_context_token_limit", capture)
     return calls
 
 
@@ -268,7 +266,7 @@ async def test_child_loop_receives_its_model_budget_after_routing(child_runs, wi
     model = BudgetModel()
     model.context_window, model.max_output_tokens = window, output
     tool = SubAgentTool(llm=model, parent_tools={}, token_limit=cap)
-    result = await tool.execute(task="Summarize the assigned material", required_tools=[])
+    result = await tool.execute(task="Summarize the assigned material")
     expected = derive_context_token_limit(window, output)
     assert result.success, result.error
     assert child_runs[0]["token_limit"] == (expected if cap is None else min(expected, cap))
@@ -276,8 +274,10 @@ async def test_child_loop_receives_its_model_budget_after_routing(child_runs, wi
 
 
 async def test_child_with_unknown_model_window_uses_main_configuration_default(child_runs):
-    tool = SubAgentTool(llm=SimpleNamespace(), parent_tools={})
-    result = await tool.execute(task="Summarize", required_tools=[])
+    model = BudgetModel()
+    model.context_window = None
+    tool = SubAgentTool(llm=model, parent_tools={})
+    result = await tool.execute(task="Summarize")
     assert result.success, result.error
     assert child_runs[0]["token_limit"] == LLMConfig().context_token_limit
 
@@ -301,8 +301,8 @@ async def test_parallel_children_derive_separate_budgets_from_their_selected_mod
     ]
     tool = SubAgentTool(llm=model, parent_tools={})
     results = await asyncio.gather(
-        tool.execute(task="Summarize this short note", required_tools=[]),
-        tool.execute(task="Analyze and debug the complex database code", required_tools=[]),
+        tool.execute(task="Summarize this short note"),
+        tool.execute(task="Analyze and debug the complex database code"),
     )
     assert all(result.success for result in results)
     assert {call["llm"].model: call["token_limit"] for call in child_runs} == {
@@ -315,47 +315,10 @@ async def test_parallel_children_derive_separate_budgets_from_their_selected_mod
 async def test_child_recomputes_budget_when_its_inherited_binding_changes(child_runs):
     model = BudgetModel()
     tool = SubAgentTool(llm=model, parent_tools={})
-    assert (await tool.execute(task="First task", required_tools=[])).success
+    assert (await tool.execute(task="First task")).success
     model.context_window, model.max_output_tokens = 32000, 8000
-    assert (await tool.execute(task="Second task", required_tools=[])).success
+    assert (await tool.execute(task="Second task")).success
     assert [call["token_limit"] for call in child_runs] == [784_000, 19_200]
-
-
-@pytest.mark.parametrize("window, output, fits", [(1_000_000, 100_000, True), (32000, 8000, False)])
-async def test_skill_preflight_uses_the_routed_child_budget(tmp_path, child_runs, window, output, fits):
-    skill_dir = tmp_path / "review"
-    skill_dir.mkdir()
-    (skill_dir / "SKILL.md").write_text("---\nname: review\ndescription: Review method\n---\n" + "R" * 110000)
-    loader = SkillLoader(tmp_path)
-    loader.discover_skills()
-    model = RoutingBudgetModel()
-    model.auto_model_candidates = [{"model": "routed", "contextWindow": window, "maxTokens": output,
-                                    "tags": ["general"], "abilityLevel": 3}]
-    tool = SubAgentTool(llm=model, parent_tools={})
-    tool.set_skill_provider(lambda: loader)
-    result = await tool.execute(task="Apply the delegated review method", skills=["review"], required_tools=[])
-    assert result.success is fits, result.error
-    if fits:
-        assert child_runs[0]["token_limit"] == 784_000
-        assert "R" * 110000 in child_runs[0]["messages"][1].content
-    else:
-        assert not child_runs
-        assert result.raw_output["code"] == "SKILL_REFERENCE_BUDGET_EXCEEDED"
-        assert result.raw_output["token_limit"] == 19_200
-
-
-async def test_batch_files_checks_its_selected_model_budget_without_skills(tmp_path):
-    (tmp_path / "input.txt").write_text("X" * 20000)
-    model = BudgetModel()
-    model.context_window, model.max_output_tokens = 8000, 1000
-    model.generate = AsyncMock(return_value=LLMResponse(content="summary", finish_reason="stop"))
-    tool = SubAgentTool(llm=model, parent_tools={"read_file": ReadTool(workspace_dir=str(tmp_path))},
-                        workspace_dir=str(tmp_path))
-    result = await tool.execute(task="Summarize this file", files=["input.txt"], required_tools=["read_file"])
-    assert not result.success
-    assert result.raw_output["code"] == "CONTEXT_INPUT_BUDGET_EXCEEDED"
-    assert result.raw_output["token_limit"] == 5_600
-    model.generate.assert_not_called()
 
 
 async def test_large_model_child_sends_input_above_fifty_thousand_without_compaction():
@@ -367,22 +330,3 @@ async def test_large_model_child_sends_input_above_fifty_thousand_without_compac
         assert result.success, result.error
         assert len(requests) == 1
         assert requests[0]["messages"][-1]["content"] == "U" * 120000
-
-
-async def test_large_model_batch_uses_the_derived_budget_for_skills_and_prefetched_content(tmp_path):
-    skill_dir = tmp_path / "review"
-    skill_dir.mkdir()
-    (skill_dir / "SKILL.md").write_text("---\nname: review\ndescription: Review method\n---\n" + "R" * 110000)
-    (tmp_path / "input.txt").write_text("X" * 60000)
-    loader = SkillLoader(tmp_path)
-    loader.discover_skills()
-    model = BudgetModel()
-    model.generate = AsyncMock(return_value=LLMResponse(content="summary", finish_reason="stop"))
-    tool = SubAgentTool(llm=model, parent_tools={"read_file": ReadTool(workspace_dir=str(tmp_path))},
-                        workspace_dir=str(tmp_path))
-    tool.set_skill_provider(lambda: loader)
-    result = await tool.execute(task="Apply the review method", skills=["review"],
-                                files=["input.txt"], required_tools=["read_file"])
-    assert result.success, result.error
-    messages = model.generate.call_args.kwargs["messages"]
-    assert 50000 < request_input_tokens(messages, None, llm=model) <= 810000

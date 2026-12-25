@@ -14,9 +14,6 @@ from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.tools.base import build_tool_name_index
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.sub_agent_capabilities import (
-    CapabilityFailure, CapabilityResolver, DelegationSpec, parse_delegation_spec,
-)
 from tests.test_tool_engine_compatibility import _apply_schedule_schema_changes
 
 
@@ -93,15 +90,8 @@ async def test_original_schedule_name_preserves_call_id_and_host_draft(requested
 
 
 def test_schedule_retains_external_side_effect_delegation_rejection():
-    requested_name = SCHEDULE_NAME
-    spec = parse_delegation_spec(task="准备任务草稿", required_tools=[requested_name])
-    assert isinstance(spec, DelegationSpec)
-    result = CapabilityResolver().resolve(
-        spec, parent_tools={requested_name: CreateScheduledTaskTool()},
-    )
-    assert isinstance(result, CapabilityFailure)
-    assert result.code == "CAPABILITY_CONSTRAINT_CONFLICT"
-    assert result.details["denied_reason"] == "external_side_effect_disabled"
+    from box_agent.tools.sub_agent_capabilities import can_delegate_tool
+    assert not can_delegate_tool(SCHEDULE_NAME, CreateScheduledTaskTool())
 
 
 def test_scheduled_task_skill_remains_byte_identical_to_original():

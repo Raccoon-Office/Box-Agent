@@ -260,7 +260,7 @@ BOX_AGENT_UPDATE_PROMPT_SNAPSHOTS=1 uv run pytest tests/test_request_footprint.p
 
 每类都含「应触发 / 相似但不该触发 / 第二轮才触发」三种输入；`split` 为 `dev` 的用于调试，`holdout` 的只在候选冻结后验收。`tests/test_context_opt_packs.py` 离线检查用例能被评测驱动解析、只用评测器已实现的判定、期望值由夹具数据推出。用例包的任何文件改动都会改变 `pack_sha256`，此前的运行全部不可比；需要改判定时，双方用新规则重跑。
 
-HTML 预览的「最终回复后链接仍能打开」「进程已回收」无法从 ACP 证据事后确认（评测结束时 ACP 进程退出），这两项在候选 runtime 上做第三层验收。
+HTML 预览只在当前轮次运行。两条启动预览的用例检查后台 Bash 和 `job_kill` 调用成功，且回复包含本机验证地址。页面是否能打开、关闭后端口是否释放，需要在候选 runtime 上做第三层验收。
 
 ### 冻结与 A/A
 

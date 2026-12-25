@@ -73,8 +73,12 @@ async def test_acp_cancel_wakes_stalled_model_and_keeps_sessions_usable(tmp_path
         await agent.cancel(first.sessionId, **reason)
         response = await asyncio.wait_for(asyncio.shield(pending), 1)
         assert response.stopReason == "cancelled"
+        assert response.field_meta["lastStopReason"] == response.field_meta["runStatus"] == "cancelled"
+        assert response.field_meta["completed"] is False
         assert closed.is_set()
         state = agent._sessions[first.sessionId]
+        record = tmp_path / ".box-agent/task-registry/tasks" / f"{state.current_task_id}.json"
+        assert json.loads(record.read_text())["execution_status"] == "cancelled"
         assert not state._prompt_in_progress
         assert not state.run_handle.is_active
         assert not other_pending.done(), "cancelling one run must not interrupt another"
@@ -85,6 +89,8 @@ async def test_acp_cancel_wakes_stalled_model_and_keeps_sessions_usable(tmp_path
         # No runtime restart or replacement session is needed to send again.
         resumed = await asyncio.wait_for(prompt(first.sessionId), 2)
         assert resumed.stopReason == "end_turn"
+        assert resumed.field_meta["runStatus"] == "completed" and resumed.field_meta["completed"] is True
+        assert json.loads(record.read_text())["execution_status"] == "completed"
         def markers(messages):
             return [m for m in messages if m.name == "turn_aborted"]
         assert not markers(model_inputs[1])

@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import json
+import threading
 
 import httpx
 import pytest
@@ -14,6 +16,68 @@ from tests.test_acp_history_edit import CaptureLLM, adapter
 
 async def _prompt(host, session, text, turn, **meta):
     return await host.prompt(session.session_id, [{"type": "text", "text": text}], turnId=turn, **meta)
+
+
+@pytest.mark.asyncio
+async def test_followup_waits_for_cancelled_task_record_before_reusing_task_id(tmp_path, monkeypatch):
+    from box_agent import acp
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    host = adapter(tmp_path, CaptureLLM())
+    monkeypatch.setattr(host, "_CANCEL_REPLY_GRACE_SECONDS", 0.05)
+    entered, release = threading.Event(), threading.Event()
+    finish = acp.finish_task
+
+    def delayed_finish(workspace, context, *, execution_status):
+        if context.turn_id == "old":
+            entered.set()
+            release.wait(5)
+        return finish(workspace, context, execution_status=execution_status)
+
+    monkeypatch.setattr(acp, "finish_task", delayed_finish)
+    try:
+        session = await host.new_session(str(tmp_path))
+        first = asyncio.create_task(_prompt(host, session, "first", "old", taskId="same"))
+        assert await asyncio.to_thread(entered.wait, 3)
+        await host.cancel(session.session_id, cancelReason="user", turnId="old")
+        cancelled = await asyncio.wait_for(first, 2)
+        assert cancelled.stop_reason == "cancelled" and cancelled.field_meta["cleanup_pending"]
+        following = asyncio.create_task(_prompt(host, session, "continue", "new", taskId="same"))
+        assert not (await asyncio.wait({following}, timeout=0.1))[0]
+        record, = (tmp_path / ".box-agent/task-registry/tasks").glob("*.json")
+        assert json.loads(record.read_text())["current_turn_id"] == "old"
+        release.set()
+        assert (await asyncio.wait_for(following, 3)).stop_reason == "end_turn"
+        final = json.loads(record.read_text())
+        assert (final["current_turn_id"], final["execution_status"]) == ("new", "completed")
+    finally:
+        release.set()
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_settles_running_task_before_closing_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    host = adapter(tmp_path, CaptureLLM())
+    entered = asyncio.Event()
+
+    async def running_turn(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host, "_run_turn", running_turn)
+    session = await host.new_session(str(tmp_path), session_id="disconnect")
+    pending = asyncio.create_task(_prompt(host, session, "work", "active"))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        record, = (tmp_path / ".box-agent/task-registry/tasks").glob("*.json")
+        assert json.loads(record.read_text())["execution_status"] == "running"
+    finally:
+        await host.aclose()
+    response = await asyncio.wait_for(pending, 2)
+    assert json.loads(record.read_text())["execution_status"] == "cancelled"
+    assert response.stop_reason == response.field_meta["runStatus"] == "cancelled"
+    assert response.field_meta["completed"] is False
 
 
 @pytest.mark.asyncio
@@ -167,7 +231,7 @@ async def test_stopping_postprocessing_uses_the_same_prompt_owner(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_slow_preparation_cleanup_remains_cancelled_after_runtime_replacement(tmp_path, monkeypatch):
+async def test_slow_preparation_cleanup_precedes_runtime_replacement(tmp_path, monkeypatch):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     entered, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     host = adapter(tmp_path, CaptureLLM())
@@ -203,10 +267,12 @@ async def test_slow_preparation_cleanup_remains_cancelled_after_runtime_replacem
         await asyncio.wait_for(stopping.wait(), 2)
         assert old_controls[0].has_pending_cleanup
         assert (await _prompt(host, b, "peer while A cleans", "peer")).stop_reason == "end_turn"
-        assert (await _prompt(host, a, "continue", "new")).stop_reason == "end_turn"
-        assert host._sessions[a.session_id] is not old_state
+        following = asyncio.create_task(_prompt(host, a, "continue", "new"))
+        assert not (await asyncio.wait({following}, timeout=0.05))[0]
         release.set()
         assert (await asyncio.wait_for(running, 3)).stop_reason == "cancelled"
+        assert (await asyncio.wait_for(following, 3)).stop_reason == "end_turn"
+        assert host._sessions[a.session_id] is not old_state
         await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_session_cleanup)), 3)
         assert old_controls[0].cleanup_confirmed
     finally:

@@ -62,43 +62,39 @@ result = await client.run(RunRequest(
 
 流式交付失败会在 `events()` 抛出 `RunDeliveryError` 子类，同时结果中保留结构化错误；仅结果模式检查 `result.error`。稳定错误码：`RUN_EVENT_TOO_LARGE`、`RUN_EVENT_CONSUMER_TIMEOUT`、`RUN_EVENT_DELIVERY_FAILED`。ACP 保留现有线协议，交付异常进入现有请求错误路径。
 
-## ACP 会话与后台服务
+## ACP 会话与后台任务
 
-ACP 后台 Bash 服务的归属以当前 adapter 实例和宿主 `_meta.session_id` 为边界。
-在同一 runtime 内，以相同产品会话 ID、相同工作目录重新调用 `session/new` 后，
-新 ACP 句柄仍可通过原 `bash_id` 查看或停止 `lifetime=runtime` 的服务；重绑创建
-失败或取消后重试也沿用该归属。没有产品会话 ID 的会话仍各自独立，不同 adapter
-实例不会因产品 ID 相同而共享服务。既有工作目录校验和跨会话访问校验继续生效。
-稳定归属仅适用于 Bash；Python 沙箱继续使用 ACP 句柄隔离内核。
-`lifetime=turn` 仍在轮次结束时回收，runtime 服务仍在显式停止或 runtime 退出时
-回收。本归属不持久化，不承诺 runtime 重启后恢复进程，也不增加 ACP 字段或要求
-宿主修改接口；更新已安装客户端的行为仍需要替换并重启其实际运行的 runtime。
+用 `job_list` 查看任务 ID、类型、标签、状态、开始时间，以及已有的退出码和结束时间。
+列表不再返回 `lifetime` 和 `cause`。启动或超时转入后台时，从结果的
+`raw_output.job_id` 取任务 ID，传给 `job_output` 或 `job_kill`。
+Bash 结果的 `bash_id` 保留相同的值。已注册通道的本机插件通过 `plugin_delegate` 使用 `wait_for` 和
+`read_result` 收取结果，避免同一任务被重复消费。
 
-后台启动和 `bash_output` 查询都返回 `status`。运行中为 `running`，尚无退出码。
-进程结束后返回 `completed` 或 `failed` 及实际退出码，主动停止为 `terminated`，
-读取异常为 `error`。查询成功只表示读到了状态，判断命令是否成功请看进程状态。
-退出状态以主命令为准。如果子进程继承了输出管道，主命令退出后仍可用原 `bash_id`
-读取后续输出或停止子进程。读取失败时，模型会收到已知退出码和本次已读输出，
-较长的输出保留开头和结尾，完整内容沿用工具结果的保存机制。
-`bash_output` 默认立即返回。可传 `wait_seconds`（0 到 300 秒），默认在有匹配的
-新输出或进程结束时返回。设 `wait_for="completion"` 则只等结束。达到等待上限会
-返回当前状态和可读输出，不会终止进程。取消等待也不影响进程原有的生命周期。
-等待会阻塞同批次的其他工具调用，先做能独立推进的工作，再单独调用 `bash_output` 等待。
+- Bash 只接受 `command` 和 `run_in_background`。旧调用请移除 `timeout`、`lifetime`、`temporary_files`。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。前台等待时间由 `bash_default_timeout_seconds` 配置。超时转入后台时，使用返回的 `job_id` 查询进度，避免重复执行。
+- Bash 后台任务只在当前轮次运行。正常结束前会等待任务完成并通知模型。预览服务用完后请调用 `job_kill`，用户取消时运行时会请求停止本轮任务。
+- Bash 以主进程退出码为准，退出后最多再收集 500ms 的标准输出和错误输出。需要等子进程时，请在命令中显式等待，例如 `bash(command="build & wait $!")`。
+- 运行时重启后不会自动重跑任务。若日志只有启动记录且找不到原任务，会标记为 `lost`。重试可能有副作用的操作前，应先检查实际结果。
 
-后台输出按块读取，单行超过 64 KiB 也不会丢失。`bash_output` 消费过的内容立即
-释放；未读内容每个进程最多在缓冲区内保留 256 KiB，超出后转存私有临时文件，
-读完或回收进程时关闭文件。未换行的尾部在下一次换行或输出结束后才可读取。
-`bash_kill` 先停止进程并排空输出，再返回最后一批内容。两种读取都保留已有的
-显示裁剪和完整结果持久化约定；读取失败会明确报告失败。
-停止后的排空等待最多 2 秒；即使监视任务已失败、排空阶段超时或取消，也会主动关闭
-子进程管道，不依赖垃圾回收。正常停止仍先保留尾部输出再关闭管道；单任务停止、
-会话级清理和 runtime 退出共用此收尾路径。
+`job_output(job_id="bash-123")` 立即读取已有输出，适合查看进度或获取预览服务端口。
+`job_output(job_id="bash-123", wait=true, timeout_ms=5000)` 最多等 5 秒，期间出现新输出会继续等待，
+任务结束或用户补充消息时提前返回。`timeout_ms` 默认 30000，范围 1 至 300000。
+等待超时会返回已有输出，任务仍可继续。查询成功时仍需检查任务状态和退出码。
+旧的 `job_output` 调用请移除 `wait_for` 和 `filter_str`，需要筛选时在读取后处理。
 
-每个 runtime 最多保留 128 条已退出且输出已消费完的普通历史记录，超限先清理
-较旧的记录，之后访问该 ID 返回 `Shell not found`。运行中、有未读内容、读取
-失败或仍有 POSIX 子进程组的记录不会因此被删除，会话重绑也不会清理这些记录。
-这不是总内存或磁盘的硬上限：未读输出仍会占用磁盘，读取一批完整输出及持久化
-结果时仍需要相应的临时内存；Session Log 的保留策略不在此修改范围内。
+停止请求发出后，任务可能处于 `stopping`。执行者退出前仍占用名额和写入权限。
+例如，收到停止请求后仍成功写完文件的任务，最终状态可以是 `completed`。
+任务失败为 `failed`，确定取消为 `cancelled`。
+
+Bash 输出按行增量读取，未换行的尾部在下一次换行或输出结束时可读。
+每个任务的输出缓冲默认超过 256 KiB 后转存临时文件。
+普通后台任务的完成通知默认最多展示 2 KiB 结果。用 `job_output` 可以读取剩余内容。
+配置了工具结果存储时，超过 64 KiB 的非流式结果会保存到文件，`job_output` 返回预览和文件路径。
+
+每个会话默认最多同时运行 8 个后台任务，保留 64 条普通已结束记录。
+有未读输出的任务占用历史名额，优先清理已读记录。已结束且有未读输出的任务达到
+64 个，或未读输出总量达到 64 MiB 时，新任务返回 `BACKGROUND_JOB_LIMIT`。
+未读输出包括流式输出和等待 `job_output` 读取的最终结果。已保存到文件的最终结果只计算预览和路径。
+先用 `job_output` 读取输出再重试。已运行的任务仍可继续写入，磁盘占用可能超过该阈值。
 
 ## 容量与权限
 
@@ -110,7 +106,11 @@ ACP 后台 Bash 服务的归属以当前 adapter 实例和宿主 `_meta.session_
 
 ## 委派硬预算
 
-配置 `max_delegated_tool_calls` 后，内置子 Agent 的工具执行共享祖先账本。该限额独立于父级直接调用和子任务自身额度。已进入执行的失败/取消不退款，权限请求等明确未执行尝试释放扣费。完成回报只作统计。
+`sub_agent` 仅接受 `task` 和可选的 `run_in_background`。子任务沿用主 Agent 的权限和执行上限，显式配置的 `max_steps` 与 `max_tool_calls` 在每个循环内独立计数。
+
+标准 Agent 每轮默认允许 512 次委派工具执行。直接调用 `run_agent_loop` 时用 `max_delegated_tool_calls` 指定额度。所有前台和后台子任务共享该额度，主 Agent 直接调用工具独立计数。仅申请权限的尝试释放预留额度，实际执行后失败或取消仍计一次。详见[子 Agent 委派](../../SUB_AGENT_DELEGATION_CN.md)。
+
+SDK 集成请移除 `HostBindings.capability_state_provider` 及工作区工具工厂的同名参数。Skill 访问过滤继续通过 `HostBindings.skill_access_filter` 绑定到会话读取工具，无需再传给 `add_workspace_tools`。子任务每次启动时读取会话的可用工具。
 
 自定义同名 `sub_agent` 必须支持调用上下文、声明 `supports_delegated_budget=True`，并在子作用域绑定 `context.child_budgets`、使用共享工具调用入口。声明属于可信插件契约，不是安全隔离；未接入的实现会被明确拒绝。未配置父级委派限制时保留旧行为。
 

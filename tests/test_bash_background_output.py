@@ -1,4 +1,4 @@
-"""Regression tests for lossless, consumable background Bash output."""
+"""Regression tests for lossless, consumable background Bash output via unified job tools."""
 
 import asyncio
 import sys
@@ -8,143 +8,266 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import box_agent.tools.bash_tool as bash
+from box_agent.injections import InjectionManager
+from box_agent.tools.base import ToolInvocationContext
+from box_agent.tools.jobs import (
+    MAX_JOB_OUTPUT_CHARS,
+    BackgroundJob,
+    BackgroundJobRegistry,
+    JobKillTool,
+    JobOutputBuffer,
+    JobOutputTool,
+)
 
 
 @pytest.fixture
-def manager(monkeypatch):
-    monkeypatch.setattr(bash.BackgroundShellManager, "_shells", {})
-    monkeypatch.setattr(bash.BackgroundShellManager, "_monitor_tasks", {})
-    yield bash.BackgroundShellManager
-    for shell in bash.BackgroundShellManager._shells.values():
-        shell._output.close()
-    assert not bash.BackgroundShellManager._monitor_tasks
+def registry():
+    reg = BackgroundJobRegistry(owner_id="owner")
+    yield reg
+    for job in reg._jobs.values():
+        job.output.close()
+    assert not any(job._task is not None and not job._task.done() for job in reg._jobs.values())
 
 
-def make_shell(bash_id="shell", *, owner="owner", returncode=None):
+def make_job(
+    registry: BackgroundJobRegistry,
+    job_id: str = "shell",
+    *,
+    owner: str = "owner",
+    returncode: int | None = None,
+    start_monitor: bool = False,
+) -> BackgroundJob:
     process = SimpleNamespace(returncode=returncode, pid=123456)
-    return bash.BackgroundShell(bash_id, "test", process, 0, owner_id=owner, lifetime="runtime")
+    return bash.attach_process_job(
+        registry,
+        process=process,
+        command="test",
+        owner_id=owner,
+        lifetime="runtime",
+        job_id=job_id,
+        start_monitor=start_monitor,
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code, status", [(0, "completed"), (7, "failed")])
-async def test_wait_wakes_on_silent_exit_and_retains_real_exit_status(manager, code, status):
-    shell = make_shell()
-    manager.add(shell)
-    tool = bash.BashOutputTool("owner")
-    poll = await tool.execute(shell.bash_id)
-    assert poll.status == "running" and poll.exit_code is None
-    assert "[status]:\nrunning" in poll.content and "[exit_code]" not in poll.content
-    pending = asyncio.create_task(tool.execute(shell.bash_id, wait_seconds=30))
+async def test_wait_wakes_on_silent_exit_and_retains_real_exit_status(registry, code, status):
+    job = make_job(registry)
+    tool = JobOutputTool(job_registry=registry, process_owner_id="owner")
+    poll = await tool.execute(job.job_id)
+    assert poll.raw_output["job"]["status"] == "running"
+    assert "exitCode" not in poll.raw_output["job"]
+    assert "status: running" in poll.content and "exit_code" not in poll.content
+    pending = asyncio.create_task(tool.execute(job.job_id, wait=True, timeout_ms=30_000))
     await asyncio.sleep(0)
     assert not pending.done()
-    shell.update_status(False, code)
+    registry.settle(job.job_id, status=status, cause="producer", exit_code=code)
     result = await asyncio.wait_for(pending, 1)
-    assert result.success and result.status == status and result.exit_code == code
-    assert f"[status]:\n{status}" in result.content and f"[exit_code]:\n{code}" in result.content
-    assert (await asyncio.wait_for(tool.execute(shell.bash_id, wait_seconds=30), 1)).status == status
+    assert result.success
+    assert result.raw_output["job"]["status"] == status
+    assert result.raw_output["job"]["exitCode"] == code
+    assert f"status: {status}" in result.content and f"exit_code: {code}" in result.content
+    again = await asyncio.wait_for(tool.execute(job.job_id, wait=True, timeout_ms=30_000), 1)
+    assert again.raw_output["job"]["status"] == status
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX inherited stdout")
-@pytest.mark.parametrize("mode", ["output", "completion"])
 @pytest.mark.parametrize("code", [0, 7])
-async def test_shell_exit_wakes_wait_before_inherited_stdout_closes(manager, tmp_path, mode, code):
-    tool = bash.BashTool(workspace_dir=str(tmp_path), process_owner_id="owner")
-    reader = bash.BashOutputTool("owner")
+async def test_monitor_bounds_inherited_pipes_and_retains_leader_exit_code(registry, tmp_path, code):
+    tool = bash.BashTool(workspace_dir=str(tmp_path), process_owner_id="owner", job_registry=registry)
+    reader = JobOutputTool(job_registry=registry, process_owner_id="owner")
     started = await tool.execute(
-        "while [ ! -f go ]; do sleep 0.02; done; "
-        "(while [ ! -f release ]; do sleep 0.02; done; printf tail) & "
-        f"exit {code}",
+        f"(sleep .1; printf tail >&2; sleep 30) & exit {code}", run_in_background=True,
+    )
+    job = registry.get(started.bash_id)
+    try:
+        result = await asyncio.wait_for(reader.execute(job.job_id, wait=True), 2)
+        assert result.raw_output["job"]["exitCode"] == code
+        assert result.raw_output["job"]["status"] == ("failed" if code else "completed")
+        assert "tail" in result.content and job.is_live
+        assert "(no new output)" in (await reader.execute(job.job_id)).content
+    finally:
+        await tool.cleanup_background_processes()
+    assert not job.is_live
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell wait")
+async def test_explicit_shell_wait_keeps_the_command_open_past_drain_deadline(tmp_path):
+    tool = bash.BashTool(workspace_dir=str(tmp_path))
+    result = await tool.execute("(sleep .65; printf done; printf warning >&2; exit 7) & wait $!")
+    assert result.exit_code == 7 and not result.success
+    assert result.stdout == "done" and result.stderr == "warning"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX inherited stdout")
+async def test_poll_during_drain_does_not_finish_or_duplicate_job(registry, tmp_path):
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    tool = bash.BashTool(workspace_dir=str(tmp_path), process_owner_id="owner", job_registry=registry)
+    started = await tool.execute(
+        "echo first; (while [ ! -f go ]; do sleep .01; done; echo tail) & exit 7",
         run_in_background=True,
     )
-    assert started.success, started.error
-    monitor = manager._monitor_tasks[started.bash_id]
+    job = registry.get(started.bash_id)
     try:
-        pending = asyncio.create_task(reader.execute(started.bash_id, wait_seconds=30, wait_for=mode))
-        await asyncio.sleep(0)
-        assert not pending.done()
+        async with asyncio.timeout(2):
+            while job.process.returncode is None or not job.output.size:
+                await asyncio.sleep(.005)
+        assert (await registry.read_output(job.job_id)).output == "first"
+        assert job.is_active and queue.empty()
         (tmp_path / "go").touch()
-        result = await asyncio.wait_for(pending, 3)
-        assert result.status == ("failed" if code else "completed")
-        assert result.exit_code == code and not monitor.done()
-        assert (await reader.execute(started.bash_id)).exit_code == code
-        (tmp_path / "release").touch()
-        await asyncio.wait_for(asyncio.shield(monitor), 3)
-        tail = await reader.execute(started.bash_id)
-        assert tail.stdout == "tail" and tail.exit_code == code
-        assert (await reader.execute(started.bash_id)).stdout == ""
+        notice = await asyncio.wait_for(queue.get(), 1)
+        assert notice.content.split("Output:\n")[1].strip() == "tail\n</background_job_update>"
+        assert job.exit_code == 7
+        assert not (await registry.read_output(job.job_id)).output
+        registry.mark_notice_committed(job.job_id)
+        assert not job.unread_bytes and not (await registry.read_output(job.job_id)).output
     finally:
         (tmp_path / "go").touch()
-        (tmp_path / "release").touch()
         await tool.cleanup_background_processes()
 
 
 @pytest.mark.asyncio
-async def test_completion_includes_buffered_tail_if_shell_exited_before_reader_starts(manager):
-    shell = make_shell(returncode=7)
-    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=[b"final", b""]))
-    shell.process.wait = AsyncMock(return_value=7)
-    manager.add(shell)
-    await manager.start_monitor(shell.bash_id)
-    monitor = manager._monitor_tasks[shell.bash_id]
-    result = await bash.BashOutputTool("owner").execute(shell.bash_id, wait_seconds=1, wait_for="completion")
+@pytest.mark.parametrize("size", [2047, 2048, 2049])
+@pytest.mark.parametrize("delivery", ["commit", "read", "next_turn"])
+async def test_completion_boundary_delivers_utf8_output_once(registry, size, delivery):
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    job = registry.register_job(kind="bash", label="unicode")
+    payload = "测🧪".encode().rjust(size, b"x")
+    job.append_output(payload)
+    registry.settle(job.job_id, status="completed", cause="producer")
+
+    if delivery == "commit":
+        notice = queue.get_nowait()
+        assert (payload.decode() in notice.content) == (size <= 2048)
+        registry.mark_notice_committed(job.job_id)
+    elif delivery == "next_turn":
+        registry.unbind_run()
+        registry.bind_run(inject_queue=InjectionManager())
+
+    expected = "" if delivery == "commit" and size <= 2048 else payload.decode()
+    assert (await registry.read_output(job.job_id)).output == expected
+    assert not (await registry.read_output(job.job_id)).output
+    assert not job.unread_bytes and not job.notice_pending
+    if delivery == "read":
+        assert queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_one", [False, True])
+async def test_concurrent_waiters_share_one_delivery(registry, cancel_one):
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    job = registry.register_job(kind="bash", label="shared")
+    readers = [asyncio.create_task(registry.read_output(job.job_id, wait=True)) for _ in range(2)]
+    await asyncio.sleep(0)
+    assert job._waiters == 2
+    job.append_output(b"before\nafter")
+    registry.settle(job.job_id, status="failed", cause="producer", exit_code=7)
+    if cancel_one:
+        cancelled = readers.pop()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+    results = await asyncio.wait_for(asyncio.gather(*readers), 2)
+    assert [r.output for r in results if r.output] == ["before\nafter"]
+    assert all(r.job.exit_code == 7 for r in results)
+    assert queue.empty() and not job.unread_bytes and not job._waiters
+
+
+@pytest.mark.asyncio
+async def test_unchanged_result_hook_keeps_full_spool_for_read(registry, tmp_path):
+    async def keep(result):
+        assert len(result.content) <= 32 * 1024
+        return result
+
+    registry.bind_run(output_dir=tmp_path, inject_queue=InjectionManager())
+    job = registry.register_job(kind="bash", label="large", process=SimpleNamespace(returncode=0),
+                                invocation_context=ToolInvocationContext(background_result_hook=keep))
+    payload = b"noise\n" * 40000 + b"middle\n" + b"noise\n" * 40000
+    job.append_output(payload)
+    await bash.start_process_monitor(registry, job)
+    assert "<persisted-output>" in (await registry.read_output(job.job_id)).output
+    assert next(tmp_path.glob("job-*.txt")).read_bytes() == payload
+    assert not job.unread_bytes
+
+
+@pytest.mark.asyncio
+async def test_completion_includes_buffered_tail_if_shell_exited_before_reader_starts(registry):
+    job = make_job(registry, returncode=7)
+    job.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=[b"final", b""]))
+    job.process.stderr = None
+    job.process.wait = AsyncMock(return_value=7)
+    monitor = bash.start_process_monitor(registry, job)
+    result = await JobOutputTool(job_registry=registry, process_owner_id="owner").execute(
+        job.job_id, wait=True, timeout_ms=1_000,
+    )
     await asyncio.wait_for(monitor, 1)
-    assert result.status == "failed" and result.exit_code == 7
-    assert result.stdout == "final" and shell.get_new_output() == []
+    assert result.raw_output["job"]["status"] == "failed"
+    assert result.raw_output["job"]["exitCode"] == 7
+    assert "final" in result.content and job.take_new_lines() == []
 
 
 @pytest.mark.asyncio
-async def test_wait_reads_matching_lines_or_waits_for_completion_without_losing_output(manager):
-    shell = make_shell()
-    manager.add(shell)
-    tool = bash.BashOutputTool("owner")
-    shell.add_output("unrelated")
-    pending = asyncio.create_task(tool.execute(shell.bash_id, filter_str="frame", wait_seconds=30))
+async def test_wait_ignores_intermediate_output_and_delivers_all_lines_once(registry):
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    job = registry.register_job(kind="bash", label="progress")
+    tool = JobOutputTool(job_registry=registry)
+    job.append_output(b"frame 1\n")
+    pending = asyncio.create_task(tool.execute(job.job_id, wait=True))
+    await asyncio.sleep(0)
+    job.append_output(b"frame 2\n")
     await asyncio.sleep(0)
     assert not pending.done()
-    shell.add_output("frame 1")
+    registry.settle(job.job_id, status="completed", cause="producer", exit_code=0)
     result = await asyncio.wait_for(pending, 1)
-    assert result.status == "running" and result.stdout == "frame 1"
-    shell.add_output("frame 2")
-    assert (await asyncio.wait_for(tool.execute(shell.bash_id, wait_seconds=30), 1)).stdout == "frame 2"
-    shell.add_output("frame 3")
-    pending = asyncio.create_task(tool.execute(shell.bash_id, wait_seconds=30, wait_for="completion"))
-    await asyncio.sleep(0)
-    assert not pending.done()
-    shell.add_output("frame 4")
-    shell.update_status(False, 0)
-    result = await asyncio.wait_for(pending, 1)
-    assert result.status == "completed" and result.stdout == "frame 3\nframe 4"
-    assert (await tool.execute(shell.bash_id)).stdout == ""
+    assert result.raw_output["job"]["status"] == "completed"
+    assert "frame 1\nframe 2" in result.content and queue.empty()
+    assert "(no new output)" in (await tool.execute(job.job_id)).content
 
 
 @pytest.mark.asyncio
-async def test_wait_timeout_cancellation_and_invalid_requests_leave_shell_available(manager):
-    shell = make_shell()
-    manager.add(shell)
-    tool = bash.BashOutputTool("owner")
-    result = await tool.execute(shell.bash_id, wait_seconds=0.01)
-    assert result.success and result.status == "running"
-    shell.add_output("progress")
-    result = await tool.execute(shell.bash_id, wait_seconds=0.01, wait_for="completion")
-    assert result.status == "running" and result.stdout == "progress"
-    shell.add_output("retained")
-    denied = await asyncio.wait_for(bash.BashOutputTool("peer").execute(shell.bash_id, wait_seconds=30), 1)
-    assert not denied.success and "Shell not found" in denied.error
-    for options in ({"wait_for": "never"}, {"wait_seconds": -1}, {"wait_seconds": float("nan")},
-                    {"wait_seconds": 301}, {"wait_seconds": True}):
-        assert not (await tool.execute(shell.bash_id, **options)).success
-    pending = asyncio.create_task(tool.execute(shell.bash_id, wait_seconds=30, wait_for="completion"))
+async def test_wait_timeout_cancellation_and_invalid_requests_leave_shell_available(registry):
+    job = make_job(registry)
+    tool = JobOutputTool(job_registry=registry, process_owner_id="owner")
+    result = await tool.execute(job.job_id, wait=True, timeout_ms=10)
+    assert result.success and result.raw_output["job"]["status"] == "running"
+    job.append_output(b"progress\n")
+    result = await tool.execute(job.job_id, wait=True, timeout_ms=10)
+    assert result.raw_output["job"]["status"] == "running" and "progress" in result.content
+    assert result.raw_output["timed_out"] and not result.raw_output["user_steered"]
+    job.append_output(b"retained\n")
+    denied = await asyncio.wait_for(
+        JobOutputTool(job_registry=registry, process_owner_id="peer").execute(
+            job.job_id, wait=True, timeout_ms=30_000,
+        ),
+        1,
+    )
+    assert not denied.success and "Job not found" in denied.error
+    for options in (
+        {"timeout_ms": -1},
+        {"timeout_ms": float("nan")},
+        {"timeout_ms": 300_001},
+        {"timeout_ms": True},
+    ):
+        assert not (await tool.execute(job.job_id, wait=True, **options)).success
+    pending = asyncio.create_task(
+        tool.execute(job.job_id, wait=True, timeout_ms=30_000)
+    )
     await asyncio.sleep(0)
     pending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending
-    assert shell.status == "running" and (await tool.execute(shell.bash_id)).stdout == "retained"
+    assert job.status == "running" and "retained" in (await tool.execute(job.job_id)).content
 
 
-def test_unterminated_utf8_line_survives_chunk_boundaries_and_polls(monkeypatch):
-    monkeypatch.setattr(bash, "_BACKGROUND_MEMORY_BYTES", 64)
-    buffer = bash._BackgroundOutputBuffer()
+def test_unterminated_utf8_line_survives_chunk_boundaries_and_polls():
+    buffer = JobOutputBuffer(max_memory_bytes=64)
     expected = "中文🙂" * 30_000
     payload = expected.encode()
     try:
@@ -163,87 +286,94 @@ def test_unterminated_utf8_line_survives_chunk_boundaries_and_polls(monkeypatch)
         buffer.close()
 
 
-def test_poll_preserves_large_incomplete_tail_and_line_filter_semantics(monkeypatch):
+def test_poll_preserves_large_incomplete_tail_and_all_lines(monkeypatch):
     monkeypatch.setattr(bash, "_BACKGROUND_MEMORY_BYTES", 64)
-    shell = make_shell()
+    reg = BackgroundJobRegistry(owner_id="owner")
+    job = make_job(reg)
     tail = b"z" * 100_000
     try:
-        shell._output.append(b"first\r\n\n" + tail)
-        old_stream = shell._output._stream
-        assert shell.get_new_output() == ["first\r", ""]
+        job.output.append(b"first\r\n\n" + tail)
+        old_stream = job.output._stream
+        assert job.take_new_lines() == ["first\r", ""]
         assert old_stream.closed
-        assert shell._output.size == len(tail)
-        assert shell._output._stream._rolled
-        shell._output.append(b"\nkeep\nskip\n")
-        assert shell.get_new_output("keep") == ["keep"]
-        assert shell.get_new_output() == []
-        assert shell._output.size == 0
-        shell.add_output("invalid regex returns all lines")
-        assert shell.get_new_output("[") == ["invalid regex returns all lines"]
+        assert job.output.size == len(tail)
+        assert job.output._stream._rolled
+        job.output.append(b"\nnext\nlast\n")
+        assert job.take_new_lines() == [tail.decode(), "next", "last"]
+        assert job.take_new_lines() == []
+        assert job.output.size == 0
     finally:
-        shell._output.close()
+        job.output.close()
 
 
 @pytest.mark.asyncio
-async def test_repeated_reads_release_consumed_output_without_exposing_peer_data(manager):
-    shell = make_shell()
-    manager.add(shell)
-    owner = bash.BashOutputTool("owner")
-    peer = bash.BashOutputTool("peer")
+async def test_repeated_reads_release_consumed_output_without_exposing_peer_data(registry):
+    job = make_job(registry)
+    owner = JobOutputTool(job_registry=registry, process_owner_id="owner")
+    peer = JobOutputTool(job_registry=registry, process_owner_id="peer")
     for batch in range(8):
         expected = f"batch-{batch}:" + "x" * (512 * 1024)
-        shell.add_output(expected)
-        stream = shell._output._stream
+        job.append_output((expected + "\n").encode("utf-8"))
+        stream = job.output._stream
         assert stream._rolled
-        rejected = await peer.execute(shell.bash_id)
+        rejected = await peer.execute(job.job_id)
         assert not rejected.success
-        result = await owner.execute(shell.bash_id)
+        result = await owner.execute(job.job_id)
         assert result.success
         assert expected in result.persistence_content
-        assert "[status]:\nrunning" in result.persistence_content
-        assert len(result.stdout) <= bash.MAX_BASH_OUTPUT_CHARS + 500
-        assert result.raw_output["original_stdout_chars"] == len(expected)
+        assert "status: running" in result.persistence_content
+        assert len(result.content) <= MAX_JOB_OUTPUT_CHARS + 500
+        assert result.raw_output["original_output_chars"] == len(expected)
         assert stream.closed
-        assert shell._output.size == 0
-        assert shell._output._stream is None
-        assert (await owner.execute(shell.bash_id)).stdout == ""
+        assert job.output.size == 0
+        assert job.output._stream is None
+        assert "(no new output)" in (await owner.execute(job.job_id)).content
 
 
 @pytest.mark.asyncio
-async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_output(manager):
-    shell = make_shell()
-    shell._output.append(b"partial")
-    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=OSError("read failed")))
-    shell.process.wait = AsyncMock(return_value=0)
-    manager.add(shell)
-    pending = asyncio.create_task(bash.BashOutputTool("owner").execute(shell.bash_id, wait_seconds=30))
+async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_output(registry):
+    job = make_job(registry)
+    job.output.append(b"partial")
+    job.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=OSError("read failed")))
+    job.process.stderr = None
+    job.process.wait = AsyncMock(return_value=7)
+    reader = JobOutputTool(job_registry=registry, process_owner_id="owner")
+    pending = asyncio.create_task(reader.execute(job.job_id, wait=True, timeout_ms=30_000))
     await asyncio.sleep(0)
     assert not pending.done()
-    await manager.start_monitor(shell.bash_id)
-    await asyncio.wait_for(manager._monitor_tasks[shell.bash_id], 5)
+    monitor = bash.start_process_monitor(registry, job)
+    await asyncio.wait_for(monitor, 5)
     result = await asyncio.wait_for(pending, 1)
     assert not result.success
     assert "read failed" in result.error
-    assert "[status]:\nerror" in result.content
-    assert "partial" in result.content and "[exit_code]" not in result.content
-    assert "partial" not in result.error and "[status]" not in result.error
-    assert result.stdout == "partial"
-    assert shell.status == "error"
-    assert result.status == "error" and result.exit_code is None
-    assert manager.get(shell.bash_id) is shell
-    shell.process.stdout.read.assert_awaited_once()
-    shell.process.wait.assert_not_awaited()
-    shell.process.returncode = 7
-    later = await bash.BashOutputTool("owner").execute(shell.bash_id)
-    assert later.status == "error" and later.exit_code == 7 and later.stdout == ""
-    assert "[exit_code]:\n7" in later.content and "partial" not in later.content
-    assert later.error == result.error
+    assert "partial" in result.content and "exit_code: 7" in result.content
+    assert "partial" not in result.error
+    assert result.raw_output["job"]["status"] == "failed"
+    assert result.raw_output["job"]["exitCode"] == 7
+    assert registry.get(job.job_id) is job
+    job.process.stdout.read.assert_awaited_once()
+    job.process.wait.assert_awaited_once()
+    job.process.returncode = 0
+    later = await reader.execute(job.job_id)
+    assert not later.success
+    assert later.raw_output["job"]["exitCode"] == 7 and "partial" not in later.content
 
 
 @pytest.mark.asyncio
-async def test_stdout_eof_exposes_partial_line_while_process_is_still_running(manager):
-    shell = make_shell()
-    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=[b"last line", b""]))
+async def test_monitor_reports_write_finalization_separately_from_read_failures(registry):
+    job = make_job(registry, returncode=0)
+    on_exit = AsyncMock(side_effect=OSError("bookkeeping"))
+    await bash.start_process_monitor(registry, job, on_exit=on_exit)
+    on_exit.assert_awaited_once_with(0)
+    assert job.exit_code == 0 and job.status == "completed"
+    assert "bookkeeping" in job.output_error and "read background output" not in job.output_error
+
+
+@pytest.mark.asyncio
+async def test_stdout_eof_exposes_partial_line_while_process_is_still_running(registry):
+    job = make_job(registry)
+    job.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=[b"last line", b""]))
+    job.process.stderr = None
     waiting = asyncio.Event()
     finish = asyncio.Event()
 
@@ -252,190 +382,193 @@ async def test_stdout_eof_exposes_partial_line_while_process_is_still_running(ma
         await finish.wait()
         return 0
 
-    shell.process.wait = wait
-    manager.add(shell)
-    await manager.start_monitor(shell.bash_id)
-    monitor = manager._monitor_tasks[shell.bash_id]
+    job.process.wait = wait
+    monitor = bash.start_process_monitor(registry, job)
     try:
         await asyncio.wait_for(waiting.wait(), 5)
-        result = await bash.BashOutputTool("owner").execute(shell.bash_id)
+        result = await JobOutputTool(job_registry=registry, process_owner_id="owner").execute(job.job_id)
         assert result.success
-        assert result.stdout == "last line"
-        assert shell.status == "running"
+        assert "last line" in result.content
+        assert job.status == "running"
     finally:
         finish.set()
         await asyncio.wait_for(monitor, 5)
 
 
 @pytest.mark.asyncio
-async def test_spool_write_failure_is_reported_and_does_not_retry(manager, monkeypatch):
-    shell = make_shell()
-    shell.process.stdout = SimpleNamespace(read=AsyncMock(return_value=b"line\n"))
-    shell.process.wait = AsyncMock()
-    manager.add(shell)
+async def test_spool_write_failure_is_reported_and_does_not_retry(registry, monkeypatch):
+    job = make_job(registry)
+    job.process.stdout = SimpleNamespace(read=AsyncMock(return_value=b"line\n"))
+    job.process.stderr = None
+    job.process.wait = AsyncMock(return_value=1)
 
     def disk_full(*args, **kwargs):
         raise OSError("no space left")
 
     monkeypatch.setattr(bash.tempfile, "SpooledTemporaryFile", disk_full)
-    await manager.start_monitor(shell.bash_id)
-    await asyncio.wait_for(manager._monitor_tasks[shell.bash_id], 5)
-    result = await bash.BashOutputTool("owner").execute(shell.bash_id)
+    monitor = bash.start_process_monitor(registry, job)
+    await asyncio.wait_for(monitor, 5)
+    result = await JobOutputTool(job_registry=registry, process_owner_id="owner").execute(job.job_id)
     assert not result.success
     assert "no space left" in result.error
-    shell.process.stdout.read.assert_awaited_once()
+    job.process.stdout.read.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_completed_history_expires_only_after_output_is_consumed(manager, monkeypatch):
-    monkeypatch.setattr(bash, "_MAX_RETAINED_COMPLETED_SHELLS", 2)
+async def test_completed_history_expires_only_after_output_is_consumed(monkeypatch):
+    bounded_registry = BackgroundJobRegistry(owner_id="owner", max_retained_completed=2)
 
     def no_group(*args):
         raise ProcessLookupError
 
     monkeypatch.setattr(bash.os, "killpg", no_group, raising=False)
     for index in range(5):
-        shell = make_shell(str(index), returncode=0)
-        shell.add_output(f"result-{index}")
-        shell.update_status(False, 0)
-        manager.add(shell)
-    assert len(manager._shells) == 5  # Unread results never expire.
+        job = make_job(bounded_registry, str(index), returncode=0)
+        job.append_output(f"result-{index}\n".encode("utf-8"))
+        bounded_registry.settle(str(index), status="completed", cause="producer", exit_code=0)
+    assert len(bounded_registry.list_jobs("owner")) == 5  # Unread results never expire.
+    reader = JobOutputTool(job_registry=bounded_registry, process_owner_id="owner")
     for index in range(5):
-        result = await bash.BashOutputTool("owner").execute(str(index))
+        result = await reader.execute(str(index))
         assert result.success
-        assert result.stdout == f"result-{index}"
-    assert manager.get_available_ids("owner") == ["3", "4"]
-    expired = await bash.BashOutputTool("owner").execute("0")
+        assert f"result-{index}" in result.content
+    assert [j.job_id for j in bounded_registry.list_jobs("owner")] == ["3", "4"]
+    expired = await reader.execute("0")
     assert not expired.success
-    assert "Shell not found" in expired.error
-    assert (await bash.BashOutputTool("owner").execute("4")).success
+    assert "Job not found" in expired.error
+    assert (await reader.execute("4")).success
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group liveness")
-def test_history_pruning_preserves_live_groups_readers_and_failed_reads(manager, monkeypatch):
-    monkeypatch.setattr(bash, "_MAX_RETAINED_COMPLETED_SHELLS", 0)
-    group = make_shell("child-group", returncode=0)
-    group.update_status(False, 0)
+def test_history_pruning_preserves_live_groups_readers_and_failed_reads(monkeypatch):
+    reg = BackgroundJobRegistry(owner_id="owner", max_retained_completed=0)
     monkeypatch.setattr(bash.os, "killpg", lambda *args: None)
-    manager.add(group)
-    running = make_shell("running")
-    manager.add(running)
-    failed = make_shell("read-error", returncode=0)
-    failed.output_error = "disk full"
-    failed.update_status(False, 0)
-    manager.add(failed)
-    reader = make_shell("draining", returncode=0)
-    reader.update_status(False, 0)
-    manager._monitor_tasks[reader.bash_id] = object()
-    manager.add(reader)
-    assert set(manager._shells) == {"child-group", "running", "read-error", "draining"}
-    manager._monitor_tasks.clear()
+
+    group = make_job(reg, "child-group", returncode=0)
+    reg.settle(group.job_id, status="completed", cause="producer", exit_code=0)
+
+    running = make_job(reg, "running")
+
+    failed = make_job(reg, "read-error", returncode=0)
+    reg.settle(failed.job_id, status="failed", cause="producer", exit_code=0, output_error="disk full")
+
+    draining = make_job(reg, "draining", returncode=0)
+    draining._task = SimpleNamespace(done=lambda: False)
+    reg.settle(draining.job_id, status="completed", cause="producer", exit_code=0)
+
+    reg._prune_completed()
+    assert set(reg._jobs) == {"child-group", "running", "read-error", "draining"}
+    draining._task = None
 
 
 @pytest.mark.asyncio
-async def test_wait_reports_termination_even_if_monitor_observes_exit_before_kill_returns(manager, monkeypatch):
-    shell = make_shell()
-    shell.process.stdout = None
+async def test_wait_reports_termination_even_if_monitor_observes_exit_before_kill_returns(registry, monkeypatch):
+    job = make_job(registry)
+    job.process.stdout = None
+    job.process.stderr = None
     exited = asyncio.Event()
 
     async def wait():
         await exited.wait()
-        return shell.process.returncode
+        return job.process.returncode
 
     async def kill(process):
         process.returncode = -15
         exited.set()
         await monitor
-        assert (await asyncio.wait_for(pending, 1)).status == "terminated"
+        wait_res = await asyncio.wait_for(pending, 1)
+        assert wait_res.raw_output["job"]["status"] == "cancelled"
 
-    shell.process.wait = wait
-    manager.add(shell)
-    await manager.start_monitor(shell.bash_id)
-    monitor = manager._monitor_tasks[shell.bash_id]
+    job.process.wait = wait
+    monitor = bash.start_process_monitor(registry, job)
     monkeypatch.setattr(bash.BashTool, "_kill_process_tree", kill)
-    pending = asyncio.create_task(bash.BashOutputTool("owner").execute(shell.bash_id, wait_seconds=30))
-    result = await bash.BashKillTool("owner").execute(shell.bash_id)
+    pending = asyncio.create_task(
+        JobOutputTool(job_registry=registry, process_owner_id="owner").execute(
+            job.job_id, wait=True, timeout_ms=30_000,
+        )
+    )
+    result = await JobKillTool(job_registry=registry, process_owner_id="owner").execute(job.job_id)
     assert result.success, result.error
-    assert result.status == "terminated" and result.exit_code == -15
+    assert result.raw_output["job"]["status"] == "cancelled"
+    assert result.raw_output["job"]["exitCode"] == -15
 
 
 @pytest.mark.asyncio
-async def test_kill_drains_final_partial_output_and_closes_spool(manager):
-    shell = make_shell()
+async def test_kill_drains_final_partial_output_and_closes_spool(registry, monkeypatch):
+    job = make_job(registry)
     killed = asyncio.Event()
     expected = "final:" + "x" * (512 * 1024)
 
     async def final_read(size):
         await killed.wait()
-        shell.process.stdout.read.side_effect = None
-        shell.process.stdout.read.return_value = b""
+        job.process.stdout.read.side_effect = None
+        job.process.stdout.read.return_value = b""
         return expected.encode()
 
-    async def terminate():
-        shell.status = "terminated"
-        shell.process.returncode = shell.exit_code = -15
+    async def kill_tree(process):
+        process.returncode = -15
         killed.set()
 
-    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=final_read))
-    shell.process.wait = AsyncMock(return_value=-15)
-    shell.terminate = terminate
-    manager.add(shell)
-    await manager.start_monitor(shell.bash_id)
-    result = await asyncio.wait_for(bash.BashKillTool("owner").execute(shell.bash_id), 5)
+    job.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=final_read))
+    job.process.stderr = None
+    job.process.wait = AsyncMock(return_value=-15)
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", kill_tree)
+    bash.start_process_monitor(registry, job)
+    result = await asyncio.wait_for(
+        JobKillTool(job_registry=registry, process_owner_id="owner").execute(job.job_id), 5
+    )
     assert result.success
     assert expected in result.persistence_content
-    assert len(result.stdout) <= bash.MAX_BASH_OUTPUT_CHARS + 500
-    assert result.exit_code == -15
-    assert result.status == "terminated"
-    assert shell.status == "terminated"
-    assert shell._output._stream is None
-    assert not manager._shells
-    assert not manager._monitor_tasks
+    assert len(result.content) <= MAX_JOB_OUTPUT_CHARS + 500
+    assert result.raw_output["job"]["exitCode"] == -15
+    assert result.raw_output["job"]["status"] == "cancelled"
+    assert job.output._stream is None
+    assert job._task is None
 
 
 @pytest.mark.asyncio
-async def test_cleanup_closes_unread_spool_without_materializing_output(manager, monkeypatch):
-    shell = make_shell()
-    shell.add_output("x" * (512 * 1024))
-    stream = shell._output._stream
-    shell.terminate = AsyncMock()
-    manager.add(shell)
+async def test_cleanup_closes_unread_spool_without_materializing_output(registry, monkeypatch):
+    job = make_job(registry)
+    job.append_output(("x" * (512 * 1024) + "\n").encode("utf-8"))
+    stream = job.output._stream
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", AsyncMock())
 
     def unexpected_read(*args):
         pytest.fail("cleanup must not materialize unread output")
 
-    monkeypatch.setattr(shell, "get_new_output", unexpected_read)
-    assert await manager.terminate_owner("owner") == [shell.bash_id]
+    monkeypatch.setattr(job, "take_new_lines", unexpected_read)
+    assert await registry.cancel_owner("owner", cause="session_end") == [job.job_id]
     assert stream.closed
-    assert shell._output.size == 0
+    assert job.output.size == 0
 
 
 @pytest.mark.asyncio
-async def test_blocked_reader_has_bounded_stop_and_explicit_drain_failure(manager):
-    shell = make_shell()
+async def test_blocked_reader_has_bounded_stop_and_explicit_drain_failure(registry, monkeypatch):
+    job = make_job(registry)
     waiting = asyncio.Event()
 
     async def read(size):
         waiting.set()
         await asyncio.Event().wait()
 
-    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=read))
-    shell.process._transport = Mock()
-    shell.terminate = AsyncMock()
-    manager.add(shell)
-    await manager.start_monitor(shell.bash_id)
+    job.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=read))
+    job.process.stderr = None
+    job.process._transport = Mock()
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", AsyncMock())
+    bash.start_process_monitor(registry, job)
     await asyncio.wait_for(waiting.wait(), 5)
-    result = await asyncio.wait_for(bash.BashKillTool("owner").execute(shell.bash_id), 5)
+    result = await asyncio.wait_for(
+        JobKillTool(job_registry=registry, process_owner_id="owner").execute(job.job_id), 5
+    )
     assert not result.success
     assert "Timed out draining" in result.error
-    assert not manager._monitor_tasks
-    assert not manager._shells
-    shell.process._transport.close.assert_called_once()
+    assert job._task is None
+    job.process._transport.close.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_cancelled_drain_still_closes_process_transport(manager):
-    shell = make_shell()
+async def test_cancelled_drain_still_closes_process_transport(registry, monkeypatch):
+    job = make_job(registry)
     waiting = asyncio.Event()
     terminated = asyncio.Event()
 
@@ -443,24 +576,28 @@ async def test_cancelled_drain_still_closes_process_transport(manager):
         waiting.set()
         await asyncio.Event().wait()
 
-    async def terminate():
+    async def kill_tree(process):
         terminated.set()
 
-    shell.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=read))
-    shell.process._transport = Mock()
-    shell.terminate = terminate
-    manager.add(shell)
-    await manager.start_monitor(shell.bash_id)
+    job.process.stdout = SimpleNamespace(read=AsyncMock(side_effect=read))
+    job.process.stderr = None
+    job.process._transport = Mock()
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", kill_tree)
+    bash.start_process_monitor(registry, job)
     await asyncio.wait_for(waiting.wait(), 5)
-    stopped = asyncio.create_task(manager.terminate(shell.bash_id))
+    stopped = asyncio.create_task(registry.kill(job.job_id, owner_id="owner", preserve_output=False))
     try:
         await asyncio.wait_for(terminated.wait(), 5)
         stopped.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(stopped, 5)
-        shell.process._transport.close.assert_called_once()
-        assert not manager._monitor_tasks
-        assert not manager._shells
+        # Wait for the retained cleanup task to finish closing the transport.
+        for _ in range(100):
+            if job.process._transport.close.called:
+                break
+            await asyncio.sleep(0.05)
+        job.process._transport.close.assert_called_once()
+        assert job._task is None
     finally:
         stopped.cancel()
         await asyncio.gather(stopped, return_exceptions=True)
@@ -471,15 +608,15 @@ async def test_cancelled_drain_still_closes_process_transport(manager):
 @pytest.mark.parametrize("stop_scope", ["kill", "owner", "runtime"])
 @pytest.mark.parametrize("fast_exit", [False, True], ids=["normal-exit", "fast-exit"])
 async def test_stop_after_spool_failure_closes_paused_pipe_without_gc(
-    manager, tmp_path, monkeypatch, stop_scope, fast_exit,
+    registry, tmp_path, monkeypatch, stop_scope, fast_exit,
 ):
     script = tmp_path / "flood.py"
     script.write_text(
         "import sys,time\n"
-        "sys.stdout.buffer.write(b'x' * (1024 * 1024))\n"
-        "sys.stdout.buffer.flush()\ntime.sleep(30)\n"
+        "try:\n    sys.stdout.buffer.write(b'x' * (1024 * 1024))\n"
+        "    sys.stdout.buffer.flush()\nexcept BrokenPipeError:\n    pass\ntime.sleep(30)\n"
     )
-    tool = bash.BashTool(process_owner_id="owner")
+    tool = bash.BashTool(process_owner_id="owner", job_registry=registry)
     spool_factory = bash.tempfile.SpooledTemporaryFile
 
     class FailingSpool:
@@ -512,41 +649,41 @@ async def test_stop_after_spool_failure_closes_paused_pipe_without_gc(
             except ProcessLookupError:
                 pass
         monkeypatch.setattr(bash.BashTool, "_kill_process_tree_unix", kill_before_exit_callback)
-    started = await tool.execute("synthetic flood", run_in_background=True, lifetime="runtime")
+    started = await tool.execute("synthetic flood", run_in_background=True)
     assert started.success
-    shell = manager.get(started.bash_id)
-    transport = shell.process._transport
+    job = registry.get(started.bash_id)
+    assert job is not None
+    transport = job.process._transport
     pipe = transport.get_pipe_transport(1)
     pipe_file = pipe.get_extra_info("pipe")
 
-    async def wait_for_backpressure():
-        while shell.status != "error" or not shell.process.stdout._paused:
+    async def wait_for_pipe_failure():
+        while not job.output_error or not pipe_file.closed:
             await asyncio.sleep(.01)
 
     try:
-        await asyncio.wait_for(wait_for_backpressure(), 5)
-        assert shell.bash_id not in manager._monitor_tasks
-        assert not pipe.is_closing()
-        assert not pipe_file.closed
+        await asyncio.wait_for(wait_for_pipe_failure(), 5)
+        assert job.is_active and job.process.returncode is None
         if stop_scope == "kill":
-            result = await asyncio.wait_for(bash.BashKillTool("owner").execute(shell.bash_id), 5)
+            result = await asyncio.wait_for(
+                JobKillTool(job_registry=registry, process_owner_id="owner").execute(job.job_id), 5
+            )
             assert not result.success
             assert "synthetic disk full" in result.error
             assert result.persistence_content is not None
         elif stop_scope == "owner":
-            assert await asyncio.wait_for(manager.terminate_owner("owner"), 5) == [shell.bash_id]
+            assert await asyncio.wait_for(registry.cancel_owner("owner", cause="session_end"), 5) == [job.job_id]
         else:
-            assert await asyncio.wait_for(manager.terminate_all(), 5) == [shell.bash_id]
+            assert await asyncio.wait_for(registry.cancel_all(cause="shutdown"), 5) == [job.job_id]
         # Keep strong references so GC cannot make an incomplete cleanup pass.
-        assert shell.process.returncode is not None
+        assert job.process.returncode is not None
         assert pipe.is_closing()
         assert pipe_file.closed
-        assert shell._output._stream is None
-        assert not manager._shells
-        assert not manager._monitor_tasks
+        assert job.output._stream is None
+        assert not job.is_live
     finally:
         transport.close()
-        await tool._kill_process_tree(shell.process)
+        await tool._kill_process_tree(job.process)
         await asyncio.sleep(0)
         await tool.cleanup_background_processes()
 
@@ -555,9 +692,9 @@ async def test_stop_after_spool_failure_closes_paused_pipe_without_gc(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["x" * 65537, "x" * 1048576, "中文🙂" * 100000],
                          ids=["64k-plus-one", "1m", "utf8"])
-async def test_live_process_long_line_is_complete_before_exit(manager, tmp_path, monkeypatch, text):
+async def test_live_process_long_line_is_complete_before_exit(registry, tmp_path, monkeypatch, text):
     payload = tmp_path / "payload"
-    payload.write_bytes(text.encode() + b"\n")
+    expected_bytes = payload.write_bytes(text.encode() + b"\n")
     release = tmp_path / "release"
     script = tmp_path / "producer.py"
     script.write_text(
@@ -569,7 +706,8 @@ async def test_live_process_long_line_is_complete_before_exit(manager, tmp_path,
         "    time.sleep(.01)\n"
         "sys.stdout.write('END')\nsys.stdout.flush()\n"
     )
-    tool = bash.BashTool(process_owner_id="owner")
+    tool = bash.BashTool(process_owner_id="owner", job_registry=registry)
+    reader = JobOutputTool(job_registry=registry, process_owner_id="owner")
 
     async def create_process(*args, **kwargs):
         return await asyncio.create_subprocess_exec(
@@ -579,25 +717,29 @@ async def test_live_process_long_line_is_complete_before_exit(manager, tmp_path,
 
     monkeypatch.setattr(tool, "_create_subprocess", create_process)
     try:
-        started = await tool.execute("synthetic producer", run_in_background=True, lifetime="runtime")
+        started = await tool.execute("synthetic producer", run_in_background=True)
         assert started.success
-        shell = manager.get(started.bash_id)
-        result = await asyncio.wait_for(
-            bash.BashOutputTool("owner").execute(started.bash_id, wait_seconds=30), 5,
-        )
+        job = registry.get(started.bash_id)
+        assert job is not None
+        async with asyncio.timeout(5):
+            while job.output.size < expected_bytes:
+                await asyncio.sleep(.01)
+        result = await reader.execute(started.bash_id)
         assert result.success
-        assert result.status == "running" and result.exit_code is None
-        assert shell.process.returncode is None
+        assert result.raw_output["job"]["status"] == "running"
+        assert "exitCode" not in result.raw_output["job"]
+        assert job.process.returncode is None
         assert text in result.persistence_content
-        assert result.raw_output["original_stdout_chars"] == len(text)
-        assert shell._output.size == 0
-        monitor = manager._monitor_tasks[started.bash_id]
+        assert result.raw_output["original_output_chars"] == len(text)
+        assert job.output.size == 0
+        monitor = job._task
+        assert monitor is not None
         release.touch()
         await asyncio.wait_for(asyncio.shield(monitor), 5)
-        final = await bash.BashOutputTool("owner").execute(started.bash_id)
+        final = await reader.execute(started.bash_id)
         assert final.success
-        assert final.stdout == "END"
-        assert final.exit_code == 0
+        assert "END" in final.content
+        assert final.raw_output["job"]["exitCode"] == 0
     finally:
         release.touch()
         await tool.cleanup_background_processes()
