@@ -28,14 +28,18 @@ class ToolExecutionOptions:
     max_tool_calls: int | None
     max_delegated_tool_calls: int | None
     search_files_empty_result_limit: int
-    web_search_batch_size: int
-    web_search_concurrency: int
+    tool_concurrency_limits: dict[str, int]
     max_parallel_tools: int
     batch_timeout_seconds: float | None
     activity_interval_seconds: float
     event_poll_interval_seconds: float
     cancel_grace_seconds: float
     artifact_detection_enabled: bool = True
+
+    @property
+    def web_search_concurrency(self) -> int:
+        """Compatibility for existing ToolEnginePort implementations."""
+        return self.tool_concurrency_limits["web_search"]
 
 
 @dataclass(frozen=True, slots=True)

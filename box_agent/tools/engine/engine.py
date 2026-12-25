@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from itertools import groupby
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -34,13 +34,13 @@ from .convergence import (
 from ...schema import Message, ToolCall
 from ...session_log import SessionLogDurabilityError, run_session_io, run_session_write
 from ...session_trace import emit_session_trace
-from ..background_delegation import batch_checks_enabled, current_jobs, wait_instruction
+from ..background_delegation import current_jobs, wait_instruction
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
 from ..execution_result_tool import ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..bash_tool import BashTool
-from ..file_tools import ReadTool, WriteTool
+from ..file_tools import WriteTool
 from ..image_generation_tool import GenerateImageTool
 from ..browser_result_adapter import (
     _prepare_browser_snapshot_output, _prepare_browser_screenshot_output,
@@ -165,7 +165,7 @@ class DefaultToolEngine:
             context.messages, workspace_dir=context.workspace_dir
         )
         self._step_blocked_all_tools = False
-        self._search = WebSearchPolicy(options.web_search_batch_size, options.tool_call_limits.get("web_search", 0))
+        self._search = WebSearchPolicy(options.tool_call_limits.get("web_search", 0))
         self._recovery: _ModelHistoryPlaceholderRecovery | None = None
         self._placeholder_repairs = 0
         self._framework_errors: dict[str, int] = {}
@@ -180,8 +180,7 @@ class DefaultToolEngine:
             cancel_grace_seconds=options.cancel_grace_seconds,
             max_parallel_tools=options.max_parallel_tools,
             batch_timeout_seconds=options.batch_timeout_seconds,
-            web_search_concurrency=options.web_search_concurrency,
-            web_search_tool_name="web_search",
+            tool_concurrency_limits=options.tool_concurrency_limits,
             passthrough_exceptions=(SessionLogDurabilityError,),
         )
 
@@ -406,11 +405,11 @@ class DefaultToolEngine:
                 elif rejection := self._budget.reject_repeated_failure(call):
                     call.allowed, call.rejection = False, rejection
         if call.allowed and call.target is not None:
-            # Hooks can add interactive capabilities to an otherwise parallel call.
-            # Reclassify before dispatch using the final, validated arguments.
-            if (call.parallel and not allow_hosted_image_approval
-                    and call.target.invocation_may_require_user_input(call.arguments)):
-                call.parallel = False
+            # A hook may change the operation or introduce an approval wait.
+            # Only narrow eligibility here: never cross an earlier barrier.
+            if call.parallel and not allow_hosted_image_approval:
+                call.parallel = (self._concurrency_safe(call)
+                                 and not call.target.invocation_may_require_user_input(call.arguments))
             await run_session_write(context.session_log, context.record_call, call, control.step)
         call.started_at = perf_counter()
         if not allow_hosted_image_approval:
@@ -767,12 +766,34 @@ class DefaultToolEngine:
                 self._batch_token = None
 
     @staticmethod
+    def _concurrency_safe(call: ToolCallRecord) -> bool:
+        # A question runs alone. Its result decides whether later calls may run.
+        if (call.target is None or call.resolution_error or call.target.ends_turn_on_success
+                or _model_history_placeholder_argument(call.name, call.arguments)):
+            return False
+        try:
+            return call.target.is_concurrency_safe(call.arguments) is True
+        except Exception:
+            # Classification is optional. Normal invocation still owns validation.
+            _log.warning("tool/concurrency decision failed for %s; running serially", call.name)
+            return False
+
+    @staticmethod
+    def _can_join(first: ToolCallRecord, candidate: ToolCallRecord) -> bool:
+        if not candidate.parallel:
+            return False
+        # Delegation and image generation may write files. Their own safeguards
+        # cover peers of the same tool, not arbitrary readers of those files.
+        if first.name in {"sub_agent", "generate_image"} or candidate.name in {"sub_agent", "generate_image"}:
+            return first.target is candidate.target
+        return True
+
+    @staticmethod
     def _parallel_hosted_image_tool(calls: list[ToolCallRecord]) -> GenerateImageTool | None:
         tool = calls[0].target if len(calls) > 1 else None
-        if not isinstance(tool, GenerateImageTool) or not tool.parallel_safe or tool.ends_turn_on_success:
+        if not isinstance(tool, GenerateImageTool):
             return None
-        if any(call.target is not tool or _model_history_placeholder_argument(call.name, call.arguments)
-               for call in calls):
+        if any(call.target is not tool or not call.parallel for call in calls):
             return None
         return tool if tool.can_parallelize_hosted_batch([call.arguments for call in calls]) else None
 
@@ -789,7 +810,8 @@ class DefaultToolEngine:
         self._execution_targets.update(prepared.targets)
         self._execution_targets.update(prepared.routed_targets)
         summary, search = ToolStepSummary(), SearchBatch()
-        unique, duplicates, first_by_signature = [], [], {}
+        unique, first_by_signature = [], {}
+        duplicates_after: dict[str, list[tuple[ToolCallRecord, ToolCallRecord]]] = {}
         for original in calls:
             normalized, routed, resolution_error = prepared.resolve_call(original)
             if not routed:
@@ -804,40 +826,43 @@ class DefaultToolEngine:
                                   (prepared.routed_targets.get(name) if routed else prepared.targets.get(name)), tool_id, server_name,
                                   routed=routed, resolution_error=resolution_error)
             if deduplicate and signature in first_by_signature:
-                duplicates.append((call, first_by_signature[signature]))
+                # Anchor each skipped reply to the previous result slot. Its
+                # execution source can be much earlier (e.g. A B A C).
+                duplicates_after.setdefault(unique[-1].call_id, []).append((call, first_by_signature[signature]))
             else:
                 if deduplicate:
                     first_by_signature[signature] = call
                 unique.append(call)
-        if duplicates:
-            _log.info("tool/dedupe skipped=%d unique=%d", len(duplicates), len(unique))
-        hosted_image_tool = self._parallel_hosted_image_tool(unique)
-        turn_boundary = any(
-            getattr(call.target, "ends_turn_on_success", False)
-            or (call.target is not None and call.target.invocation_may_require_user_input(call.arguments))
-            for call in unique
-        )
-        allow_hosted_image_approval = hosted_image_tool is not None
-        can_parallelize = not turn_boundary or allow_hosted_image_approval
-        search_batch = self._options.web_search_concurrency > 1 and all(call.name == "web_search" for call in unique)
-        # Only a homogeneous set of built-in reads can opt into the existing
-        # scheduler. Keep hooks, permissions, result order and per-call limits.
-        read_batch = (
-            2 <= len(unique) <= self._options.max_parallel_tools and batch_checks_enabled()
-            and all(type(call.target) is ReadTool and call.name == "read_file" and not call.routed
-                    and isinstance(call.arguments.get("path"), str)
-                    and not call.resolution_error and not _model_history_placeholder_argument(call.name, call.arguments)
-                    for call in unique)
-            and len({call.arguments["path"] for call in unique}) == len(unique)
-        )
+        if duplicates_after:
+            _log.info("tool/dedupe skipped=%d unique=%d", len(calls) - len(unique), len(unique))
         for call in unique:
-            call.parallel = can_parallelize and not _model_history_placeholder_argument(call.name, call.arguments) and (
-                call.target is not None and (
-                    read_batch or (call.name == "web_search" and search_batch)
-                    or getattr(call.target, "parallel_safe", False)
-                )
-            )
+            call.parallel = self._concurrency_safe(call)
+        hosted_image_tool = self._parallel_hosted_image_tool(unique)
+        allow_hosted_image_approval = hosted_image_tool is not None
+        # In-call approval waits still need protection from the parallel batch timeout.
+        if not allow_hosted_image_approval and any(
+            call.target is not None and call.target.invocation_may_require_user_input(call.arguments)
+            for call in unique
+        ):
+            for call in unique:
+                call.parallel = False
         outcomes: dict[str, bool] = {}
+
+        async def finish_duplicates(call: ToolCallRecord) -> AsyncIterator[AgentEvent]:
+            for duplicate, source in duplicates_after.get(call.call_id, ()):
+                duplicate_events = await run_session_write(
+                    context.session_log, self._finish_duplicate, duplicate, source,
+                    outcomes.get(source.call_id), control.step,
+                )
+                if context.hook_dispatch is not None and not context.is_cancelled():
+                    final = duplicate_events[-1]
+                    await context.hook_dispatch.observe(self._hook_context(
+                        duplicate, control.step, "tool.finished", executed=False,
+                        success=final.success, content=final.content, error=final.error,
+                        duplicate_of=source.call_id, user_visible=False,
+                    ))
+                for event in duplicate_events:
+                    yield event
 
         async def finish_serial(
             call: ToolCallRecord, *, cancelled_before_invocation: bool = False,
@@ -871,6 +896,8 @@ class DefaultToolEngine:
                     if isinstance(event, ToolCallResult):
                         outcomes[call.call_id] = event.success
                     yield event
+            async for event in finish_duplicates(call):
+                yield event
 
         async def finish_parallel(
             parallel: list[ToolCallRecord], before: dict[Path, tuple[int, int]] | None,
@@ -917,6 +944,8 @@ class DefaultToolEngine:
                             elif isinstance(event, ArtifactEvent):
                                 call_artifacts.append(event)
                             yield event
+                    async for event in finish_duplicates(call):
+                        yield event
             if self._options.artifact_detection_enabled and context.workspace_dir:
                 after = _snapshot_workspace_signatures(context.workspace_dir)
                 for call_id, (content, evidence_files, evidence_text, tool_name, call_artifacts) in artifact_results.items():
@@ -956,75 +985,51 @@ class DefaultToolEngine:
                         before, after,
                     )
 
-        # A serial call separates parallel batches. Never move a read across a
-        # write, or even start the next batch's hooks before the write finishes.
-        for is_parallel, group in groupby(unique, key=lambda call: call.parallel):
-            prestarted_serial_count = 0
-            if is_parallel:
-                parallel, serial = list(group), []
-                before = (_snapshot_workspace_signatures(context.workspace_dir)
-                          if self._options.artifact_detection_enabled and context.workspace_dir else None)
-                for index, call in enumerate(parallel):
-                    async for event in self._start_call(
-                        call, prepared, control, summary, search,
-                        allow_hosted_image_approval=allow_hosted_image_approval,
-                    ):
-                        yield event
-                    if not call.parallel:
-                        # Keep the prepared prefix parallel. This call has already
-                        # run its Hook; leave later calls unstarted until it finishes.
-                        serial = parallel[index:]
-                        prestarted_serial_count = 1
-                        parallel = parallel[:index]
-                        break
-                if hosted_image_tool is not None and not hosted_image_tool.can_parallelize_hosted_batch(
-                    [call.arguments for call in parallel if call.allowed],
+        # Consume only a compatible prefix. Never start a later hook across
+        # a known barrier. A hook that downgrades a call ends this prefix.
+        pending = deque(unique)
+        while pending and not context.is_cancelled():
+            parallel, serial = [], []
+            # A skipped call needs only its ordered result, outside the batch timeout.
+            if summary.completed_turn_ending_tool is not None:
+                pending[0].parallel = False
+            before = (_snapshot_workspace_signatures(context.workspace_dir)
+                      if pending[0].parallel and self._options.artifact_detection_enabled
+                      and context.workspace_dir else None)
+            while pending and (not parallel or self._can_join(parallel[0], pending[0])):
+                call = pending.popleft()
+                async for event in self._start_call(
+                    call, prepared, control, summary, search,
+                    allow_hosted_image_approval=allow_hosted_image_approval,
                 ):
-                    # A Hook can introduce a shared file or change the approval path.
+                    yield event
+                if not call.parallel:
+                    serial.append(call)
+                    break
+                parallel.append(call)
+
+            if hosted_image_tool is not None:
+                # Recheck the entire hosted batch against the hooks' final paths.
+                if (not all(self._concurrency_safe(call) for call in parallel if call.allowed)
+                        or not hosted_image_tool.can_parallelize_hosted_batch(
+                            [call.arguments for call in parallel if call.allowed],
+                        )):
                     serial, parallel = parallel, []
-                    prestarted_serial_count = len(serial)
                     for call in serial:
                         call.parallel = False
-                    # These calls were recorded as parallel and are still buffered.
                     await run_session_write(context.session_log, context.flush_calls)
-                if allow_hosted_image_approval:
-                    for call in parallel or serial:
-                        self._trace_call_request(call, control.step)
-                if parallel:
-                    async with aclosing(finish_parallel(parallel, before)) as events:
-                        async for event in events:
-                            yield event
-                    if context.is_cancelled():
-                        return
-            else:
-                serial = list(group)
-            for index, call in enumerate(serial):
-                cancelled = context.is_cancelled()
-                call.parallel = False
-                if index >= prestarted_serial_count:
-                    if cancelled:
-                        break
-                    async for event in self._start_call(call, prepared, control, summary, search):
-                        yield event
-                async with aclosing(finish_serial(call, cancelled_before_invocation=cancelled)) as events:
+                for call in parallel or serial:
+                    self._trace_call_request(call, control.step)
+            if parallel:
+                async with aclosing(finish_parallel(parallel, before)) as events:
                     async for event in events:
                         yield event
-            if context.is_cancelled():
-                return
-        for duplicate, source in duplicates:
-            duplicate_events = await run_session_write(
-                context.session_log, self._finish_duplicate, duplicate, source,
-                outcomes.get(source.call_id), control.step,
-            )
-            if context.hook_dispatch is not None and not context.is_cancelled():
-                final = duplicate_events[-1]
-                await context.hook_dispatch.observe(self._hook_context(
-                    duplicate, control.step, "tool.finished", executed=False,
-                    success=final.success, content=final.content, error=final.error,
-                    duplicate_of=source.call_id, user_visible=False,
-                ))
-            for event in duplicate_events:
-                yield event
+            for call in serial:
+                async with aclosing(finish_serial(call, cancelled_before_invocation=context.is_cancelled())) as events:
+                    async for event in events:
+                        yield event
+        if context.is_cancelled():
+            return
         if self._budget.publication_drafts.needs_flush and context.workspace_dir and not context.is_cancelled():
             self._budget.pending_deliverable_guidance.extend(await asyncio.to_thread(
                 self._budget.publication_drafts.flush, context.workspace_dir,

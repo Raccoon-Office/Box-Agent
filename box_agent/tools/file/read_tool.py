@@ -227,6 +227,13 @@ class ReadTool(Tool):
     aliases = ("read",)
     max_result_size_chars = math.inf
 
+    def is_concurrency_safe(self, arguments: dict[str, Any]) -> bool:
+        # Subclasses also reuse the file helpers for writes (e.g. attachment
+        # extraction). They must opt in independently of the built-in reader.
+        if type(self) is ReadTool:
+            return isinstance(arguments.get("path"), str)
+        return super().is_concurrency_safe(arguments)
+
     def __init__(
         self,
         workspace_dir: str = ".",

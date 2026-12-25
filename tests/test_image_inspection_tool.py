@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import threading
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +51,33 @@ def _tool(tmp_path: Path, llm=None, **kwargs) -> ImageInspectionTool:
         allow_full_access=False,
         **kwargs,
     )
+
+
+@pytest.mark.asyncio
+async def test_native_inspections_can_read_two_files_while_the_event_loop_is_free(tmp_path, monkeypatch):
+    tool = _tool(tmp_path, native_supported=True)
+    paths = [tmp_path / "a.png", tmp_path / "b.png"]
+    for path in paths:
+        path.write_bytes(_ONE_PIXEL_PNG)
+    loop_thread = threading.get_ident()
+    both_reading = threading.Barrier(2, timeout=3)
+    read_bytes = Path.read_bytes
+
+    def read(path):
+        if path in paths:
+            assert threading.get_ident() != loop_thread
+            both_reading.wait()
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    results = await asyncio.gather(*(
+        tool.invoke({"image_paths": [path.name], "question": path.name}) for path in paths
+    ))
+    for path, result in zip(paths, results):
+        assert result.success, result.error
+        assert result.raw_output["type"] == "image_inspection_native"
+        assert result.raw_output["images"][0]["path"] == path.name
+        assert result.raw_output["instruction"] == path.name
 
 
 @pytest.mark.asyncio
@@ -783,6 +811,33 @@ async def test_inspect_images_caches_only_explicit_unsupported_image_input(
     assert first.raw_output["code"] == "IMAGE_INPUT_UNSUPPORTED"
     assert second.error == first.error
     assert llm.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_late_unsupported_response_cannot_disable_a_different_vision_proxy(tmp_path):
+    (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class OldProxy:
+        model = "old"
+
+        async def generate(self, **kwargs):
+            entered.set()
+            await asyncio.wait_for(release.wait(), 3)
+            raise RuntimeError("This model does not support the image content block")
+
+    current = OldProxy()
+    tool = _tool(tmp_path, proxy_llm_resolver=lambda: current)
+    args = {"image_paths": ["slide.png"], "question": "Review it.", "strategy": "proxy"}
+    first = asyncio.create_task(tool.invoke(args))
+    await asyncio.wait_for(entered.wait(), 2)
+    current = FakeVisionLLM()
+    try:
+        assert (await tool.invoke(args)).success
+    finally:
+        release.set()
+    assert (await first).raw_output["code"] == "IMAGE_INPUT_UNSUPPORTED"
+    assert (await tool.invoke(args)).success
 
 
 @pytest.mark.asyncio

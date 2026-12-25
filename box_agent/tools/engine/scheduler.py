@@ -115,8 +115,9 @@ class ToolEngine:
         cancel_grace_seconds: float,
         max_parallel_tools: int,
         batch_timeout_seconds: float | None,
-        web_search_concurrency: int,
-        web_search_tool_name: str,
+        tool_concurrency_limits: Mapping[str, int] | None = None,
+        web_search_concurrency: int | None = None,
+        web_search_tool_name: str = "web_search",
         passthrough_exceptions: tuple[type[BaseException], ...] = (),
     ) -> None:
         self._tools = tools
@@ -127,8 +128,10 @@ class ToolEngine:
         self._cancel_grace_seconds = cancel_grace_seconds
         self._max_parallel_tools = max_parallel_tools
         self._batch_timeout_seconds = batch_timeout_seconds
-        self._web_search_concurrency = web_search_concurrency
-        self._web_search_tool_name = web_search_tool_name
+        self._tool_concurrency_limits = dict(tool_concurrency_limits or {})
+        # The public kernel.ToolEngine constructor also accepts the old search-only settings.
+        if web_search_concurrency is not None:
+            self._tool_concurrency_limits[web_search_tool_name] = web_search_concurrency
         self._passthrough_exceptions = (
             SessionLogDurabilityError, *passthrough_exceptions,
         )
@@ -349,7 +352,7 @@ class ToolEngine:
         requests = tuple(request for request, _ in prepared)
         receipts = tuple(receipt for _, receipt in prepared)
         parallel_semaphore = asyncio.Semaphore(max(1, self._max_parallel_tools))
-        web_search_semaphore = asyncio.Semaphore(self._web_search_concurrency)
+        quotas = {name: asyncio.Semaphore(limit) for name, limit in self._tool_concurrency_limits.items()}
         state = ToolExecutionState(last_activity_at=perf_counter())
 
         # A trusted hosted image batch uses per-request approval and HTTP timeouts.
@@ -383,7 +386,9 @@ class ToolEngine:
                     result=request.immediate_result,
                 )
             try:
-                async with parallel_semaphore:
+                # Waiting for a tool's quota must not consume a shared slot.
+                quota = quotas.get(request.tool_name) or nullcontext()
+                async with quota, parallel_semaphore:
                     window = windows.get(index)
                     if window is not None and window.wrapping_up():
                         return ToolInvocationCompleted(
@@ -395,19 +400,7 @@ class ToolEngine:
                                 raw_output={"code": "PARALLEL_BATCH_NOT_STARTED"},
                             ),
                         )
-                    if request.tool_name == self._web_search_tool_name:
-                        async with web_search_semaphore:
-                            result = await self._invoke_with_optional_events(
-                                request,
-                                event_queue,
-                                window,
-                            )
-                    else:
-                        result = await self._invoke_with_optional_events(
-                            request,
-                            event_queue,
-                            window,
-                        )
+                    result = await self._invoke_with_optional_events(request, event_queue, window)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

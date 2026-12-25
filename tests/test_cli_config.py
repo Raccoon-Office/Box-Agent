@@ -188,6 +188,8 @@ def test_cmd_config_human_summary_uses_generic_tool_limits(
     assert cli.cmd_config() == 0
     output = capsys.readouterr().out
     assert "tools unlimited, 512 delegated" in output
+    assert "web 80/150 (concurrency 5)" in output
+    assert "inspect_images 5, read_video 5" in output
     assert "max_steps         : unlimited" in output
     assert "summary>" not in output
     assert "completion gate" not in output
@@ -346,7 +348,8 @@ def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> Non
     assert defaults.general.max_tool_calls is None
     assert "final_summary_after_calls" not in defaults.general.model_dump()
     assert defaults.general.max_delegated_tool_calls == 512
-    assert defaults.web_search.concurrency == 2
+    assert defaults.web_search.concurrency == 5
+    assert defaults.inspect_images.concurrency == defaults.read_video.concurrency == 5
     assert defaults.web_search.total_calls == 80
     assert defaults.sub_agent.general_max_steps == 80
     assert defaults.sub_agent.general_max_tool_calls == 48
@@ -362,18 +365,24 @@ def test_config_tool_limits_defaults_and_nested_overrides(tmp_path: Path) -> Non
             "    final_summary_after_calls: 50\n"
             "    max_delegated_tool_calls: 333\n"
             "  web_search:\n"
-            "    batch_size: 4\n"
+            "    batch_size: 2\n"
             "    concurrency: 3\n"
             "    total_calls: 40\n"
+            "  inspect_images:\n"
+            "    concurrency: 2\n"
+            "  read_video:\n"
+            "    concurrency: 1\n"
             "  sub_agent:\n"
             "    general_max_steps: 20\n"
             "    legacy_max_steps: 60\n"
         )
 
     limits = cli.Config.from_yaml(override_path).tool_limits
-    assert limits.web_search.batch_size == 4
+    assert "batch_size" not in limits.web_search.model_dump()
     assert limits.web_search.concurrency == 3
     assert limits.web_search.total_calls == 40
+    assert limits.inspect_images.concurrency == 2
+    assert limits.read_video.concurrency == 1
     assert limits.web_search.deep_research_total_calls == 150
     assert limits.general.max_tool_calls is None
     assert limits.general.max_delegated_tool_calls == 333
@@ -425,11 +434,12 @@ def test_legacy_main_limits_are_ignored_and_cannot_be_set(tmp_path: Path, monkey
     assert path.read_text(encoding="utf-8") == original
 
 
-def test_config_rejects_invalid_tool_limits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["web_search", "inspect_images", "read_video"])
+def test_config_rejects_invalid_tool_limits(tmp_path: Path, name) -> None:
     config_path = tmp_path / "invalid.yaml"
     _write_config(config_path)
     with config_path.open("a", encoding="utf-8") as f:
-        f.write("tool_limits:\n  web_search:\n    batch_size: 0\n")
+        f.write(f"tool_limits:\n  {name}:\n    concurrency: 0\n")
 
     with pytest.raises(ValueError):
         cli.Config.from_yaml(config_path)
@@ -449,9 +459,16 @@ def test_config_rejects_removed_domain_tool_limit_sections(
         cli.Config.from_yaml(config_path)
 
 
-def test_config_rejects_web_search_concurrency_above_batch_size() -> None:
-    with pytest.raises(ValueError, match="concurrency cannot exceed batch_size"):
-        ToolLimitsConfig(web_search={"batch_size": 2, "concurrency": 3})
+def test_retired_web_search_batch_size_is_ignored_and_cannot_be_set(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    original = path.read_text(encoding="utf-8") + "tool_limits:\n  web_search:\n    batch_size: 2\n"
+    path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(cli.Config, "find_config_file", lambda _name: path)
+
+    assert cli.Config.from_yaml(path).tool_limits.web_search.concurrency == 5
+    assert cli.cmd_config(set_pair=("tool_limits.web_search.batch_size", "10")) == 1
+    assert path.read_text(encoding="utf-8") == original
 
 
 @pytest.mark.parametrize(
@@ -460,8 +477,9 @@ def test_config_rejects_web_search_concurrency_above_batch_size() -> None:
         (("general", "wrapup_remaining_steps"), 50),
         (("general", "max_tool_calls"), 512),
         (("general", "max_delegated_tool_calls"), 4096),
-        (("web_search", "batch_size"), 32),
         (("web_search", "concurrency"), 32),
+        (("inspect_images", "concurrency"), 32),
+        (("read_video", "concurrency"), 32),
         (("web_search", "total_calls"), 512),
         (("web_search", "deep_research_total_calls"), 512),
         (("search_files", "consecutive_empty_limit"), 50),
@@ -474,8 +492,6 @@ def test_config_rejects_web_search_concurrency_above_batch_size() -> None:
 def test_tool_limit_upper_bounds(path: tuple[str, str], maximum: int) -> None:
     section, field = path
     section_values = {field: maximum}
-    if field == "concurrency":
-        section_values["batch_size"] = maximum
     accepted = ToolLimitsConfig(**{section: section_values})
     assert getattr(getattr(accepted, section), field) == maximum
 

@@ -765,6 +765,8 @@ class CountingWebSearchTool(Tool):
 
 
 class ConcurrentWebSearchTool(CountingWebSearchTool):
+    parallel_safe = True
+
     def __init__(self):
         super().__init__()
         self.current = 0
@@ -3880,7 +3882,7 @@ async def test_explicit_web_search_budget_can_expand_the_default():
 
 
 @pytest.mark.asyncio
-async def test_tool_limits_config_controls_web_search_batch_and_total():
+async def test_web_search_turn_budget_applies_across_responses_despite_legacy_batch_size():
     first_batch = [
         ToolCall(
             id=f"configured-web-{index}",
@@ -3918,15 +3920,18 @@ async def test_tool_limits_config_controls_web_search_batch_and_total():
             tools={"web_search": web_search},
             max_steps=5,
             tool_limits=ToolLimitsConfig(
-                web_search={"batch_size": 2, "total_calls": 3}
+                web_search={"batch_size": 2, "total_calls": 5}
             ),
         )
     )
 
-    assert web_search.calls == 3
+    assert web_search.calls == 5
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert [result.success for result in results] == [True] * 5 + [False]
+    assert "budget reached" in results[-1].error
     injected = [event for event in events if isinstance(event, InjectedMessageEvent)]
-    assert any("total executed this turn: 2/3; batch size: 2" in event.content for event in injected)
-    assert any("web_search 调用已达到预算上限（3 次）" in event.content for event in injected)
+    assert any("total executed this turn: 4/5" in event.content for event in injected)
+    assert any("web_search 调用已达到预算上限（5 次）" in event.content for event in injected)
 
 
 @pytest.mark.asyncio
@@ -4014,7 +4019,7 @@ async def test_explicitly_mergeable_tool_calls_in_one_response_execute_only_once
 
 
 @pytest.mark.asyncio
-async def test_web_search_fanout_is_batched_with_hidden_deferrals():
+async def test_serial_web_search_returns_all_results_without_deferring_queries():
     tool_calls = [
         ToolCall(
             id=f"web-{i}",
@@ -4040,33 +4045,24 @@ async def test_web_search_fanout_is_batched_with_hidden_deferrals():
         )
     )
 
-    assert web_search.calls == 8
-    starts = [e for e in events if isinstance(e, ToolCallStart) and e.tool_name == "web_search"]
-    assert len([e for e in starts if e.user_visible]) == 8
-    assert len([e for e in starts if not e.user_visible]) == 2
-    hidden_errors = [
-        e
-        for e in events
-        if isinstance(e, ToolCallResult)
-        and e.tool_name == "web_search"
-        and not e.user_visible
-        and not e.success
-    ]
-    assert len(hidden_errors) == 2
-    assert all("deferred by runtime batching" in (e.error or "") for e in hidden_errors)
-    injected = [e for e in events if isinstance(e, InjectedMessageEvent) and not e.user_visible]
-    assert any("Deferred this batch: 2" in e.content for e in injected)
+    assert web_search.calls == 10
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [r.tool_call_id for r in results] == [call.id for call in tool_calls]
+    assert all(r.user_visible and r.success for r in results)
+    guidance = [e.content for e in events if isinstance(e, InjectedMessageEvent)]
+    assert any("total executed this turn: 10/80" in text for text in guidance)
+    assert all("batch size:" not in text and "issue at most 8" not in text for text in guidance)
 
 
 @pytest.mark.asyncio
-async def test_web_search_concurrency_defaults_to_two():
+async def test_web_search_runs_all_ten_queries_with_five_concurrent_by_default():
     tool_calls = [
         ToolCall(
-            id=f"web-sequential-{index}",
+            id=f"web-default-{index}",
             type="function",
             function=FunctionCall(name="web_search", arguments={"query": f"q{index}"}),
         )
-        for index in range(3)
+        for index in range(10)
     ]
     web_search = ConcurrentWebSearchTool()
 
@@ -4084,8 +4080,8 @@ async def test_web_search_concurrency_defaults_to_two():
         )
     )
 
-    assert web_search.calls == 3
-    assert web_search.peak == 2
+    assert web_search.calls == 10
+    assert web_search.peak == 5
 
 
 @pytest.mark.asyncio
@@ -4111,9 +4107,7 @@ async def test_web_search_concurrency_caps_parallel_search_only_batch():
             messages=_msgs(),
             tools={"web_search": web_search},
             max_steps=3,
-            tool_limits=ToolLimitsConfig(
-                web_search={"batch_size": 6, "concurrency": 3}
-            ),
+            tool_limits=ToolLimitsConfig(web_search={"concurrency": 3}),
         )
     )
 
@@ -4172,9 +4166,7 @@ async def test_web_search_concurrency_preserves_mixed_tool_order():
             messages=_msgs(),
             tools={"web_search": OrderedWebSearchTool(), "echo": OrderedEchoTool()},
             max_steps=3,
-            tool_limits=ToolLimitsConfig(
-                web_search={"batch_size": 6, "concurrency": 3}
-            ),
+            tool_limits=ToolLimitsConfig(web_search={"concurrency": 3}),
         )
     )
 

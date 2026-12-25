@@ -121,6 +121,8 @@ class _VideoSourceReader(ReadTool):
 class ReadVideoTool(EventEmittingTool):
     """Read sampled frames while leaving the source video unchanged."""
 
+    parallel_safe = True
+
     def __init__(
         self, llm: Any = None, *, workspace_dir: str = ".", allow_full_access: bool = True,
         permission_engine: Any = None, relative_root_dir: str | None = None,
@@ -181,17 +183,21 @@ class ReadVideoTool(EventEmittingTool):
             return {k: v for k, v in arguments.items() if k != "transcribe"}
         return arguments
 
-    def _progress(self, code: str, message: str) -> None:
-        if self._event_queue is not None:
-            self._event_queue.put_nowait(
-                ProgressEvent(step=0, content=message, activity={"code": code})
-            )
+    async def execute_with_event_context(
+        self, *, event_queue: asyncio.Queue, parent_tool_call_id: str, **kwargs: Any,
+    ) -> ToolResult:
+        # Overlapping calls share the frame cache, but never a mutable queue binding.
+        return await self.execute(**kwargs, _event_queue=event_queue)
 
     async def execute(
         self, path: str, instruction: str, start_seconds: float = 0,
         end_seconds: float | None = None, frame_count: int = 6,
-        strategy: str | None = None,
+        strategy: str | None = None, *, _event_queue: asyncio.Queue | None = None,
     ) -> ToolResult:
+        def progress(code: str, message: str) -> None:
+            if _event_queue is not None:
+                _event_queue.put_nowait(ProgressEvent(step=0, content=message, activity={"code": code}))
+
         try:
             if (not instruction.strip() or not 1 <= frame_count <= _MAX_FRAMES
                     or not math.isfinite(start_seconds) or start_seconds < 0
@@ -208,7 +214,7 @@ class ReadVideoTool(EventEmittingTool):
                 raise VideoReadError("VIDEO_INPUT_INVALID", "Expected a supported local video file no larger than 2 GiB")
             env = os.environ if self._runtime_env is None else self._runtime_env
             ffmpeg, ffprobe = _executable("ffmpeg", env), _executable("ffprobe", env)
-            self._progress("videoMetadata", "read_video：正在读取视频信息")
+            progress("videoMetadata", "read_video：正在读取视频信息")
             metadata = await self._probe(ffprobe, source)
             duration = metadata["duration_seconds"]
             requested_end = min(end_seconds if end_seconds is not None else duration, duration)
@@ -220,7 +226,7 @@ class ReadVideoTool(EventEmittingTool):
             prepared = self._cache.get(key)
             cached = prepared is not None and Path(prepared.directory.name).is_dir()
             if not cached:
-                self._progress("videoFrames", "read_video：正在抽取带时间戳的视频画面")
+                progress("videoFrames", "read_video：正在抽取带时间戳的视频画面")
                 prepared = await self._prepare(ffmpeg, source, metadata, start_seconds, end, frame_count)
                 self._cache[key] = prepared
                 while len(self._cache) > _MAX_CACHE_ENTRIES:
@@ -229,7 +235,7 @@ class ReadVideoTool(EventEmittingTool):
                     self._cache.popitem(last=False)
             self._cache.move_to_end(key)
             check_tool_cancellation()
-            self._progress("videoAnalysis", "read_video：正在通过图片理解链路分析画面")
+            progress("videoAnalysis", "read_video：正在通过图片理解链路分析画面")
             image_llm = self._proxy_llm_resolver() if self._proxy_llm_resolver else self.llm
             frame_paths = [item["file"] for item in prepared.frames]
             if image_llm is None:

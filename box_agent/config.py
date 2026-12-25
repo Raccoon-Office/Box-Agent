@@ -172,18 +172,24 @@ class GeneralToolLimitsConfig(ToolLimitsModel):
 
 
 class WebSearchLimitsConfig(ToolLimitsModel):
-    """Per-turn web-search batching and total-call budgets."""
+    """Concurrent search capacity and per-turn search budgets."""
 
-    batch_size: int = Field(default=8, ge=1, le=32)
-    concurrency: int = Field(default=2, ge=1, le=32)
+    concurrency: int = Field(default=5, ge=1, le=32)
     total_calls: int = Field(default=80, ge=0, le=512)
     deep_research_total_calls: int = Field(default=150, ge=0, le=512)
 
-    @model_validator(mode="after")
-    def validate_concurrency(self) -> "WebSearchLimitsConfig":
-        if self.concurrency > self.batch_size:
-            raise ValueError("concurrency cannot exceed batch_size")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_batch_size(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "batch_size" in data:
+            return {key: value for key, value in data.items() if key != "batch_size"}
+        return data
+
+
+class MediaReadLimitsConfig(ToolLimitsModel):
+    """Independent capacity for one media-reading tool."""
+
+    concurrency: int = Field(default=5, ge=1, le=32)
 
 
 class SearchFilesLimitsConfig(ToolLimitsModel):
@@ -207,8 +213,18 @@ class ToolLimitsConfig(ToolLimitsModel):
 
     general: GeneralToolLimitsConfig = Field(default_factory=GeneralToolLimitsConfig)
     web_search: WebSearchLimitsConfig = Field(default_factory=WebSearchLimitsConfig)
+    inspect_images: MediaReadLimitsConfig = Field(default_factory=MediaReadLimitsConfig)
+    read_video: MediaReadLimitsConfig = Field(default_factory=MediaReadLimitsConfig)
     search_files: SearchFilesLimitsConfig = Field(default_factory=SearchFilesLimitsConfig)
     sub_agent: SubAgentToolLimitsConfig = Field(default_factory=SubAgentToolLimitsConfig)
+
+    def concurrency_limits(self) -> dict[str, int]:
+        """Per-tool capacities within a single parallel group."""
+        return {
+            "web_search": self.web_search.concurrency,
+            "inspect_images": self.inspect_images.concurrency,
+            "read_video": self.read_video.concurrency,
+        }
 
 
 class MemoryHttpOperation(BaseModel):
