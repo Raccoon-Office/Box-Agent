@@ -76,7 +76,7 @@ _FILES = {
 _BASH = {"bash", "bash_output", "bash_kill"}
 _TODO = {"todo_read", "todo_write"}
 _MEMORY = {"memory_read", "memory_write", "memory_search", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction"}
-_SANDBOX = {"execute_code", "sandbox_status"}
+_SANDBOX = {"execute_code", "sandbox_status", "install_python_packages"}
 _GOALS = {"goal_read", "goal_write"}
 _FLAGS_OFF = {
     "enable_file_tools": False,
@@ -426,6 +426,29 @@ def _assert_schema_contract(tools, profile):
     ]
     expected.update(_TODO_SCHEMAS)
     # Preserve the old fixture and enumerate the Skill Engine's public additions.
+    expected["install_python_packages"] = {
+        "aliases": [],
+        "schema": {
+            "name": "install_python_packages",
+            "description": (
+                "Install missing Python distributions for execute_code. Use PyPI names, "
+                "e.g. python-slugify for import slugify. Does not rerun code. "
+                "After success, retry the import and continue from the failed step."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "packages": {
+                        "type": "array", "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Distribution names only, without pip options, URLs or paths.",
+                    },
+                },
+                "required": ["packages"],
+                "additionalProperties": False,
+            },
+        },
+    }
     expected["apply_patch"] = {
         "aliases": [],
         "schema": {

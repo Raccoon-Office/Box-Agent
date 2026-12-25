@@ -46,6 +46,7 @@ from box_agent.tools.image_generation_tool import (
     resolve_image_generation_endpoint,
 )
 from box_agent.tools.jupyter_tool import (
+    InstallPythonPackagesTool,
     JupyterSandboxTool,
     SandboxEnvironment,
     SandboxStatusTool,
@@ -922,6 +923,7 @@ def _workspace_tool_registrations(
 
         yield "execute_code", create_sandbox
         yield "sandbox_status", lambda: SandboxStatusTool(sandbox_tool)
+        yield "install_python_packages", lambda: InstallPythonPackagesTool(sandbox_tool)
         _out(f"{Colors.GREEN}✅ Loaded Jupyter sandbox tool (execute_code){Colors.RESET}")
         _out(f"{Colors.GREEN}✅ Loaded sandbox status tool{Colors.RESET}")
 

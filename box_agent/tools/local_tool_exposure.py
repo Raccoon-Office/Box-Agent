@@ -38,6 +38,7 @@ V2_CAPABILITY_HINTS = {
     "generate_image": "内置生图、改图",
     "sub_agent": "委派独立子任务",
     "local_environment": "检查本地环境、环境检查、环境准备",
+    "install_python_packages": "安装 Python 依赖、补装缺失的包、pip install",
     "memory_managed_read": "按引用读取记忆",
     "memory_experience_search": "检索历史经验",
 }

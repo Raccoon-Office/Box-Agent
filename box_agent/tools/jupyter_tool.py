@@ -1046,7 +1046,13 @@ class SandboxEnvironment:
         }
         # Add the shared cache after the host's site-packages, matching the
         # import probes instead of masking healthy host packages via PYTHONPATH.
-        if self._bundled_override and not self._explicit_python and RUNTIME_PACKAGES_DIR.exists():
+        if self._bundled_override and not self._explicit_python:
+            # Python caches missing directories after a failed import. Make
+            # the fallback searchable before this kernel's first import.
+            try:
+                RUNTIME_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return spec
             spec["argv"] = [
                 str(self.python_path), "-c",
                 self._runtime_packages_setup()
@@ -2569,6 +2575,70 @@ necessary inputs from files. Code is never automatically replayed."""
                 errors.append(error)
         if errors:
             raise errors[0]
+
+
+class InstallPythonPackagesTool(Tool):
+    """Explicitly install missing distributions into execute_code's environment."""
+
+    name = "install_python_packages"
+    description = (
+        "Install missing Python distributions for execute_code. Use PyPI names, "
+        "e.g. python-slugify for import slugify. Does not rerun code. "
+        "After success, retry the import and continue from the failed step."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "packages": {
+                "type": "array", "minItems": 1,
+                "items": {"type": "string"},
+                "description": "Distribution names only, without pip options, URLs or paths.",
+            },
+        },
+        "required": ["packages"],
+        "additionalProperties": False,
+    }
+
+    def __init__(self, sandbox: JupyterSandboxTool):
+        self._sandbox = sandbox
+
+    async def execute(self, packages: list[str]) -> ToolResult:
+        if not isinstance(packages, list) or not packages or not all(
+            isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name)
+            for name in packages
+        ):
+            return ToolResult(success=False, error="Expected Python distribution names only.")
+        sandbox = self._sandbox
+        async with sandbox._execution_lock:
+            session = sandbox._sessions.get(sandbox._session_key(sandbox.session_id)) if sandbox.session_id else None
+            env = getattr(session, "sandbox_env", None)
+            try:
+                if env is None:
+                    if sandbox.runtime_preparer is not None:
+                        try:
+                            await asyncio.wait_for(sandbox.runtime_preparer(), timeout=_SANDBOX_PREPARE_TIMEOUT_SECONDS)
+                        except asyncio.TimeoutError:
+                            return sandbox._preparation_timeout_result()
+                        if SandboxEnvironment._resolve_python_override(sandbox.runtime_env) is None:
+                            return ToolResult(success=False, error="Host Python unavailable. Check local_environment.")
+                    env = sandbox._get_sandbox_env()
+                if env._explicit_python:
+                    return ToolResult(success=False, error="Cannot install into a user-selected Python.")
+                if not env.is_created:
+                    return ToolResult(success=False, error="Python unavailable. Prepare the managed runtime first.")
+                if env._bundled_override:
+                    ok, detail = await env._runtime_python_install(packages, enforce_allowlist=False)
+                else:
+                    ok, detail = await env.install_packages(packages)
+            except (RuntimeError, OSError) as exc:
+                return ToolResult(success=False, error=f"Python installation failed ({type(exc).__name__}).")
+        names = ", ".join(packages)
+        if not ok:
+            reason = "No matching distribution" if "No matching distribution" in detail else (
+                "pip timed out" if "timed out" in detail else "pip failed"
+            )
+            return ToolResult(success=False, error=f"{reason} for {names}. Check package names and Python compatibility.")
+        return ToolResult(success=True, content=f"Installed {names} for execute_code. Verify the import. No code was replayed.")
 
 
 class SandboxStatusTool(Tool):

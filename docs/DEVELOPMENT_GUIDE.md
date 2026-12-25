@@ -240,6 +240,16 @@ Omit `session_id` and `python_path` in new calls. The session reuses its
 kernel and interpreter. Existing Python callers can still pass both options.
 To inspect an interpreter, use the Python `load` action of `local_environment`.
 
+When installation is permitted, use `install_python_packages(packages=["python-slugify"])`
+for missing dependencies. It accepts distribution names without a package
+allowlist and rejects pip flags, paths and URLs. Retry the import and resume
+at the failed step. The tool never replays code or modifies a custom interpreter.
+
+With host Python, packages go into the profile's `runtime-packages` directory.
+Bash shares this directory when configured with the same interpreter path.
+The kernel prefers host packages, while Bash follows `PYTHONPATH` order.
+Check the imported file when two versions of a package are present.
+
 Python groups repeated font diagnostics and omits embedded image data, PIL
 addresses and duplicate file references. It preserves data rows, numerical
 warnings, partial results and errors. After result hooks, `ToolResultStorage`
