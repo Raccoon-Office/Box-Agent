@@ -106,10 +106,17 @@ def _bounded_copy(value: Any, limit: int) -> Any:
 
 
 def _snapshot_events(state: Any, call_id: str | None = None) -> list[dict[str, Any]]:
+    return _owned_snapshots(state.agent.session_log._active_events(), call_id)
+
+
+def _owned_snapshots(events: list[dict[str, Any]], call_id: str | None = None, *,
+                     checkpoint: Callable[[], None] | None = None) -> list[dict[str, Any]]:
     """Only one call may own an ID, even when a legacy log has several snapshots."""
     calls: Counter[str] = Counter()
     snapshots = []
-    for event in reversed(state.agent.session_log._active_events()):
+    for event in reversed(events):
+        if checkpoint is not None:
+            checkpoint()
         if event["type"] == "surface/reset":
             break
         if event["type"] == "tool/call":
@@ -138,6 +145,29 @@ def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
     if snapshot.get("preferredDisplayMode") == "panel":
         fields["preferredDisplayMode"] = "panel"
     return fields
+
+
+def _public_marker(snapshot: dict[str, Any]) -> dict[str, Any]:
+    marker = {"version": VERSION, "resourceUri": snapshot["resourceUri"], **_standard_app_fields(snapshot)}
+    title = snapshot.get("tool", {}).get("title")
+    if isinstance(title, str) and title.strip():
+        marker["title"] = title[:256]
+    return marker
+
+
+def history_app_markers(events: list[dict[str, Any]], checkpoint: Callable[[], None]) -> dict[str, dict[str, Any]]:
+    """Resolve the latest marker per call from effective events without a live session."""
+    markers = {}
+    for event in _owned_snapshots(events, checkpoint=checkpoint):
+        checkpoint()
+        snapshot = event["data"]
+        owner = snapshot["toolCallId"]
+        uri = snapshot.get("resourceUri")
+        if isinstance(uri, str) and uri.strip():
+            markers[owner] = _public_marker(snapshot)
+        else:
+            markers.pop(owner, None)
+    return markers
 
 
 def _valid_standard_history(snapshot: dict[str, Any], binding: McpAppBinding) -> bool:
@@ -415,11 +445,7 @@ class McpAppsACP:
         snapshot = _saved_snapshot(state, call_id)
         if snapshot is None:
             return None
-        marker = {"version": VERSION, "resourceUri": snapshot["resourceUri"], **_standard_app_fields(snapshot)}
-        title = snapshot.get("tool", {}).get("title")
-        if isinstance(title, str) and title.strip():
-            marker["title"] = title[:256]
-        return marker
+        return _public_marker(snapshot)
 
     def _state(self, params: dict[str, Any]) -> tuple[str, Any]:
         session_id = _string(params.get("sessionId"), limit=1024)

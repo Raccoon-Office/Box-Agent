@@ -1,8 +1,8 @@
 """Read-only ACP projections of the same effective history used by session/load."""
 
 import base64
-import os
 import re
+import stat
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,11 +12,12 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from acp import RequestError, start_tool_call, text_block, tool_content, update_agent_message, update_tool_call
 from acp.schema import ListSessionsResponse, SessionInfo, UserMessageChunk
 
+from box_agent.acp.debug_logger import acp_logger as log
 from box_agent.image_store import SessionImageStore
 from box_agent.schema import Message
 from box_agent.session_history import current_revision, device_wake_turn_id, effective_events
 from box_agent.session_log import (
-    TOOL_OUTCOME_UNKNOWN, display_history, read_session_snapshot, session_directory,
+    TOOL_OUTCOME_UNKNOWN, _normalize_cwd, display_history, read_session_snapshot, session_directory,
 )
 from box_agent.user_paths import state_path
 
@@ -55,6 +56,8 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
     # may have no input facts; a stable cursor keeps load and resume aligned.
     hidden_inputs = set()
     for seq, message, _ in history:
+        if checkpoint is not None:
+            checkpoint()
         facts = message.input_facts or {}
         delegated = facts.get("kind") in _DEVICE_INPUT_KINDS
         if message.role == "user" and facts.get("kind") != "user_supplement" and (
@@ -71,7 +74,7 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
 
 
 def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status,
-                    request_id=None, image_store=None):
+                    request_id=None, image_store=None, *, checkpoint=None):
     updates = []
     record = message.input_facts or {}
     origin_kind = record.get("kind") if replay_device_inputs else None
@@ -81,6 +84,8 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
         record = message.input_facts
         blocks = record["blocks"] if record else [{"type": "text", "text": str(message.content)}]
         for block in blocks:
+            if checkpoint is not None:
+                checkpoint()
             if block["type"] == "image":
                 # Reuse retained immutable bytes; no attachment tool or upload.
                 refs = (record or {}).get("images", [])
@@ -107,12 +112,16 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
         if message.content:
             updates.append(update_agent_message(text_block(str(message.content))))
         for call in message.tool_calls or []:
+            if checkpoint is not None:
+                checkpoint()
             updates.append(start_tool_call(call.id, call.function.name, raw_input=call.function.arguments))
     elif message.role == "tool":
         failed = bool(saved_data.get("error")) or saved_data.get("result", {}).get("success") is False
         updates.append(update_tool_call(message.tool_call_id, status="failed" if failed else "completed",
                                         content=[tool_content(text_block(str(message.content)))]))
     for index, update in enumerate(updates):
+        if checkpoint is not None:
+            checkpoint()
         update.field_meta = {
             "replay": True, "eventId": f"{seq}:{index}",
             "turnStatus": replay_status.get(replay_turn_id, "interrupted"),
@@ -152,100 +161,178 @@ def _is_prompt(message: Message) -> bool:
             and (message.input_facts or {}).get("kind") not in _DEVICE_INPUT_KINDS | {"user_supplement"})
 
 
+def _query_root(root_for: RootResolver, session_id: str) -> Path:
+    """Keep writer routing authoritative unless its sibling probe fails."""
+    try:
+        return root_for(session_id)
+    except OSError:
+        # Probe only this ID, never enumerate the roots for a page. The snapshot
+        # still checks the header, parent session and cwd before reading events.
+        candidates = []
+        for name in ("sessions", "recovered-sessions"):
+            try:
+                root = state_path(name)
+                mode = session_directory(root, session_id).lstat().st_mode
+            except OSError:
+                continue
+            if stat.S_ISDIR(mode):
+                candidates.append(root)
+        if len(candidates) != 1:
+            raise
+        return candidates[0]
+
+
 def _summary(directory: Path, root_for: RootResolver, cwd: str | None) -> SessionInfo | None:
-    header, events = read_session_snapshot(directory, summary=True)
-    identifier = header["id"]
-    if header.get("parentSession") or (cwd and header["cwd"] != cwd) or root_for(identifier) != directory.parent:
+    def visible(header: dict[str, Any]) -> bool:
+        return (
+            not header.get("parentSession")
+            and (not cwd or _normalize_cwd(header["cwd"]) == cwd)
+            and _query_root(root_for, header["id"]) == directory.parent
+        )
+
+    snapshot = read_session_snapshot(directory, summary=True, include_header=visible)
+    if snapshot is None:
         return None
-    handle = _handle(identifier)
+    header, events = snapshot
+    handle = _handle(header["id"])
     if len(handle) > 4096:
         return None
     active = effective_events(events)
     history = display_history(active)
-    if not any(_is_prompt(message) for _, message, _ in history):
+    # Pagination starts at the first prompt and hides runtime user inputs.
+    last_visible = None
+    started = False
+    for seq, message, data in history:
+        started = started or _is_prompt(message)
+        if not started or not data["hasDisplayContent"]:
+            continue
+        if message.role != "user" or message.source == "user":
+            last_visible = seq
+    if last_visible is None:
         return None
     title = next((event["data"]["title"] for event in events if event["type"] == "session/title"), None)
     return SessionInfo(session_id=handle, cwd=header["cwd"], title=title,
-                       updated_at=_timestamp(events[history[-1][0]]["time"]))
+                       updated_at=_timestamp(events[last_visible]["time"]))
 
 
-def list_saved(root_for: RootResolver, cwd: str | None) -> ListSessionsResponse:
+def list_saved(root_for: RootResolver, cwd: str | None, title: str = "") -> ListSessionsResponse:
+    keyword = title.strip().casefold()
     sessions = []
     if cwd:
-        cwd = os.path.normcase(os.path.abspath(cwd))
+        cwd = _normalize_cwd(cwd)
+    roots = {}
+    failure = None
     for name in ("sessions", "recovered-sessions"):
-        root = state_path(name)
         try:
-            directories = list(root.iterdir())
+            root = state_path(name)
+            roots[root] = list(root.iterdir())
         except FileNotFoundError:
             continue
+        except OSError as exc:
+            failure = failure or exc
+            log.warn("session/list_root_unavailable", root=name, error_type=type(exc).__name__, errno=exc.errno)
+    if failure is not None and not roots:
+        raise failure
+
+    for directories in roots.values():
         for directory in directories:
             if not re.fullmatch("[0-9a-f]{64}", directory.name):
                 continue
             try:
                 info = _summary(directory, root_for, cwd)
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
                 continue  # A damaged session must not hide unrelated conversations.
-            if info:
+            if info and (not keyword or keyword in (info.title or "").casefold()):
                 sessions.append(info)
     sessions.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
     return ListSessionsResponse(sessions=sessions)
 
 
 def history_page(
-    root_for: RootResolver, upstream: str, params: dict[str, Any], running: str | None,
-) -> dict[str, Any]:
+    root_for: RootResolver, upstream: str, handle: str, source: dict[str, Any],
+    *, cwd: str, request_id: int | str, checkpoint: Callable[[], None],
+) -> tuple[list[Any], dict[str, Any]]:
     """Return a chronological slice ending strictly before the supplied prompt."""
-    limit = params.get("limit", 10)
+    checkpoint()
+    limit = source.get("count", 10)
     if type(limit) is not int or not 1 <= limit <= 50:
         raise RequestError(-32602, "INVALID_HISTORY_LIMIT", {"code": "INVALID_HISTORY_LIMIT"})
-    for field, code in (("beforeTurnId", "INVALID_HISTORY_CURSOR"), ("historyRevisionId", "INVALID_HISTORY_REVISION")):
-        if field in params and (not isinstance(params[field], str) or not params[field].strip()):
+    for field, code in (("cursor", "INVALID_HISTORY_CURSOR"), ("historyRevisionId", "INVALID_HISTORY_REVISION")):
+        if field in source and (not isinstance(source[field], str) or not source[field].strip()):
             raise RequestError(-32602, code, {"code": code})
-    directory = session_directory(root_for(upstream), upstream)
-    header, events = read_session_snapshot(directory)
-    if header["id"] != upstream or header.get("parentSession"):
+    directory = session_directory(_query_root(root_for, upstream), upstream)
+
+    def matches_session(header: dict[str, Any]) -> bool:
+        if header["id"] != upstream or header.get("parentSession"):
+            return False
+        if _normalize_cwd(cwd) != _normalize_cwd(header["cwd"]):
+            raise RequestError(-32012, "SESSION_WORKSPACE_MISMATCH", {"code": "SESSION_WORKSPACE_MISMATCH"})
+        return True
+
+    snapshot = read_session_snapshot(directory, include_header=matches_session, checkpoint=checkpoint)
+    if snapshot is None:
         raise FileNotFoundError(directory)
-    active = effective_events(events)
+    _, events = snapshot
+    active = effective_events(events, checkpoint=checkpoint)
     revision = current_revision(active)
-    if params.get("historyRevisionId", revision) != revision:
+    if source.get("historyRevisionId", revision) != revision:
         raise RequestError(-32011, "HISTORY_REVISION_CONFLICT", {
             "code": "HISTORY_REVISION_CONFLICT", "historyRevisionId": revision,
         })
-    history = display_history(active)
-    handle = params["sessionId"]
-    statuses, anchors, _ = replay_anchors(handle, active, history, False)
-    if running:
-        statuses.setdefault(running, "running")
-    starts = [(i, anchors[seq]) for i, (seq, message, _) in enumerate(history) if _is_prompt(message)]
-    end = len(starts)
-    if "beforeTurnId" in params:
-        matches = [i for i, (_, turn_id) in enumerate(starts) if turn_id == params["beforeTurnId"]]
-        if len(matches) != 1:
-            raise RequestError(-32602, "HISTORY_CURSOR_NOT_FOUND", {"code": "HISTORY_CURSOR_NOT_FOUND"})
-        end = matches[0]
+    history = display_history(active, checkpoint=checkpoint)
+    statuses, anchors, _ = replay_anchors(handle, active, history, False, checkpoint)
+    starts = []
+    cursor = source.get("cursor")
+    cursor_index = None
+    for i, (seq, message, _) in enumerate(history):
+        checkpoint()
+        if not _is_prompt(message):
+            continue
+        if cursor is not None and anchors[seq] == cursor:
+            if cursor_index is not None:
+                raise RequestError(-32602, "HISTORY_CURSOR_NOT_FOUND", {"code": "HISTORY_CURSOR_NOT_FOUND"})
+            cursor_index = len(starts)
+        starts.append((i, anchors[seq]))
+    if cursor is not None and cursor_index is None:
+        raise RequestError(-32602, "HISTORY_CURSOR_NOT_FOUND", {"code": "HISTORY_CURSOR_NOT_FOUND"})
+    end = len(starts) if cursor_index is None else cursor_index
     start = max(0, end - limit)
-    turns = []
+    updates = []
+    app_markers = None
     images = SessionImageStore(directory / "images")
     # A device wake can have its own reply between user prompts. Preserve
     # its replay identity without counting it as another page boundary.
+    checkpoint()
     boundaries = iter(sorted(anchors.items()))
     boundary = next(boundaries, None)
     replay_id = None
-    for index in range(start, end):
-        first, turn_id = starts[index]
-        stop = starts[index + 1][0] if index + 1 < len(starts) else len(history)
-        updates = []
-        for seq, message, data in history[first:stop]:
-            while boundary is not None and boundary[0] <= seq:
-                replay_id = boundary[1]
-                boundary = next(boundaries, None)
-            for update in history_updates(seq, message, data, False, replay_id, statuses, image_store=images):
-                update.field_meta["turnId"] = replay_id
-                updates.append(update.model_dump(mode="json", by_alias=True, exclude_none=True))
-        turns.append({"turnId": turn_id, "turnStatus": statuses.get(turn_id, "interrupted"),
-                      "createdAt": _timestamp(events[history[first][0]]["time"]), "updates": updates})
-    result = {"sessionId": handle, "historyRevisionId": revision, "hasMore": start > 0, "turns": turns}
+    first = starts[start][0] if start < end else len(history)
+    stop = starts[end][0] if end < len(starts) else len(history)
+    for seq, message, data in history[first:stop]:
+        checkpoint()
+        while boundary is not None and boundary[0] <= seq:
+            checkpoint()
+            replay_id = boundary[1]
+            boundary = next(boundaries, None)
+        for update in history_updates(
+            seq, message, data, False, replay_id, statuses, request_id, image_store=images, checkpoint=checkpoint,
+        ):
+            # Only pagination defers the missing-end fallback until after I/O.
+            # A persisted turn/end (including an explicit interruption) wins.
+            if replay_id not in statuses:
+                del update.field_meta["turnStatus"]
+            update.field_meta["turnId"] = replay_id
+            call_id = getattr(update, "tool_call_id", None)
+            if isinstance(call_id, str):
+                if app_markers is None:
+                    # An off-page call with the same ID also makes ownership ambiguous.
+                    from box_agent.acp.mcp_apps import history_app_markers
+
+                    app_markers = history_app_markers(active, checkpoint)
+                if call_id in app_markers:
+                    update.field_meta["mcpApp"] = app_markers[call_id]
+            updates.append(update)
+    info = {"count": end - start, "historyRevisionId": revision, "hasMore": start > 0}
     if start:
-        result["nextBeforeTurnId"] = starts[start][1]
-    return result
+        info["nextCursor"] = starts[start][1]
+    return updates, info

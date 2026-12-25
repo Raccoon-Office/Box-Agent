@@ -1042,8 +1042,6 @@ def _tool_result_raw_output(
     return tool_receipt({"type": "tool_result", "text": result_text, "policy_decision": policy_decision})
 
 
-
-
 def _session_busy_error(session_id: str | None, *, rebinding: bool = False) -> RequestError:
     data = {"code": "SESSION_BUSY"}
     if session_id is not None:
@@ -1134,7 +1132,7 @@ class _DormantSession:
 class _SessionReplay:
     request_id: int | str | None
     stop: Event
-    task: asyncio.Task[LoadSessionResponse]
+    task: asyncio.Task[LoadSessionResponse] | asyncio.Task[ResumeSessionResponse]
 
     def cancel(self) -> None:
         if not self.stop.is_set() and not self.task.done():
@@ -1654,6 +1652,10 @@ class BoxACPAgent:
         self._session_creation_tasks: set[asyncio.Task[Any]] = set()
         self._session_title_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_replays: dict[str, _SessionReplay] = {}
+        # Connection-local read requests never own a session or block prompt/cancel.
+        self._history_requests: dict[tuple[str, int | str], _SessionReplay] = {}
+        self._history_page_slots = asyncio.Semaphore(2)
+        self._session_list_lock = asyncio.Lock()
         self._closing = False
         self._close_lock = asyncio.Lock()
         self._device_delegation_receiver = False
@@ -1744,7 +1746,7 @@ class BoxACPAgent:
         # Settle it before taking a snapshot of sessions to avoid both waiting on
         # an initializer and racing its removal of a retired handle. These are
         # adapter-owned tasks, not SDK request tasks that may still send replies.
-        replays = tuple(self._session_replays.values())
+        replays = (*self._session_replays.values(), *self._history_requests.values())
         for replay in replays:
             replay.cancel()
         creating = tuple(self._session_creation_tasks)
@@ -2148,7 +2150,7 @@ class BoxACPAgent:
             "user_decision_defaults": {"versions": [1]},
             "connector_discovery": {"versions": [1]},
             "session_replay": {"protocol_version": 1},
-            "session_history": {"protocol_version": 1},
+            "session_history": {"resume_paging": True},
             "history_import": {"protocol_version": 1},
             "history_import_control": {"protocol_version": 1},
             "session_cancel_recovery": {
@@ -3723,11 +3725,110 @@ class BoxACPAgent:
             state.device_delegations.queue_state_replay()
         return ResumeSessionResponse(field_meta=response_meta)
 
+    async def _read_history_page(
+        self, handle: str, source: dict[str, Any], *, upstream: str, cwd: str, request_id: int | str,
+        checkpoint: Callable[[], None],
+    ) -> tuple[list[Any], dict[str, Any]]:
+        def running_turn() -> str | None:
+            state = self._sessions.get(handle)
+            if state is None:
+                # A UUID and its acp-v1 alias can address the same running session.
+                state = next((item for item in self._sessions.values()
+                              if item.upstream_session_id == upstream), None)
+            return state._prompt_turn_id if state and state._prompt_in_progress else None
+
+        # A prompt may start before the worker opens the log, or finish
+        # after the snapshot cutoff while the worker is decoding the page.
+        before = running_turn()
+        try:
+            updates, info = await run_session_io(
+                history_page, _session_storage_root, upstream, handle, source, cwd=cwd, request_id=request_id,
+                checkpoint=checkpoint,
+            )
+            after = running_turn()
+            for update in updates:
+                fields = update.field_meta
+                if "turnStatus" not in fields:
+                    fields["turnStatus"] = "running" if fields["turnId"] in (before, after) else "interrupted"
+            return updates, info
+        except FileNotFoundError as exc:
+            raise RequestError(-32012, "UNKNOWN_SESSION_ID", {"code": "UNKNOWN_SESSION_ID"}) from exc
+        except OSError as exc:
+            raise _session_storage_error(exc, "read") from exc
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError) as exc:
+            raise RequestError(-32012, "SESSION_LOG_CORRUPTED", {"code": "SESSION_LOG_CORRUPTED"}) from exc
+
+    async def _replay_session_page(
+        self, cwd: str, session_id: str, meta: dict[str, Any],
+    ) -> ResumeSessionResponse:
+        """Send a read-only page without binding a runtime or entering the load replay guard."""
+        self._require_accepting_requests()
+        source = meta["replayFrom"]
+        if "replayFromTurnId" in meta or not isinstance(source, dict) or source.get("type") != "cursor":
+            raise RequestError(-32602, "INVALID_REPLAY_FROM", {"code": "INVALID_REPLAY_FROM"})
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            raise RequestError(-32602, "INVALID_CWD", {"code": "INVALID_CWD"})
+        request_id = meta.get("replayRequestId")
+        if not _valid_replay_request_id(request_id):
+            raise RequestError(-32602, "INVALID_REPLAY_REQUEST_ID", {"code": "INVALID_REPLAY_REQUEST_ID"})
+        if any(rid == request_id for _, rid in self._history_requests) or any(
+            replay.request_id == request_id for replay in self._session_replays.values()
+        ):
+            raise RequestError(-32602, "DUPLICATE_REPLAY_REQUEST_ID", {"code": "DUPLICATE_REPLAY_REQUEST_ID"})
+        if not isinstance(session_id, str) or not session_id:
+            raise RequestError(-32602, "INVALID_SESSION_ID", {"code": "INVALID_SESSION_ID"})
+        upstream = self._upstream_from_handle(session_id)
+        stop = Event()
+
+        def checkpoint() -> None:
+            if stop.is_set():
+                raise asyncio.CancelledError
+
+        async def deliver() -> ResumeSessionResponse:
+            # Queue inside the cancellable task. A slow sender still holds the whole page.
+            async with self._history_page_slots:
+                updates, info = await self._read_history_page(
+                    session_id, source, upstream=upstream, cwd=cwd, request_id=request_id, checkpoint=checkpoint,
+                )
+                for update in updates:
+                    checkpoint()
+                    try:
+                        sent = await self._send(session_id, update.field_meta["turnId"], update)
+                    except TimeoutError as exc:
+                        raise RequestError(-32603, "REPLAY_DELIVERY_TIMEOUT", {"code": "REPLAY_DELIVERY_TIMEOUT"}) from exc
+                    except (RequestError, OSError, EOFError):
+                        # Preserve ACP errors and let the transport handle disconnects.
+                        raise
+                    except Exception as exc:
+                        # Keep serialization/notification details out of the SDK's generic error payload.
+                        raise RequestError(-32603, "REPLAY_DELIVERY_FAILED", {"code": "REPLAY_DELIVERY_FAILED"}) from exc
+                    if not sent:
+                        raise RequestError(-32603, "REPLAY_DELIVERY_FAILED", {"code": "REPLAY_DELIVERY_FAILED"})
+                return ResumeSessionResponse(field_meta={
+                    "replayed": True, "replayRequestId": request_id, "replayPage": info,
+                })
+
+        key = (session_id, request_id)
+        task = asyncio.create_task(deliver(), name="acp-history-page")
+        replay = self._history_requests[key] = _SessionReplay(request_id, stop, task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled() and stop.is_set():
+                raise RequestError(-32012, "SESSION_REPLAY_CANCELLED", {"code": "SESSION_REPLAY_CANCELLED"}) from None
+            replay.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
+            self._history_requests.pop(key, None)
+
     @_with_request_org
     async def resume_session(
         self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
     ) -> ResumeSessionResponse:
-        """Restore context, optionally replaying from an inclusive turn cursor."""
+        """Query a page, or restore context with optional legacy inclusive replay."""
+        if "replayFrom" in meta:
+            return await self._replay_session_page(cwd, session_id, meta)
         replay_requested = "replayFromTurnId" in meta
         replay_from = meta.pop("replayFromTurnId", None)
         if replay_requested and (not isinstance(replay_from, str) or not replay_from.strip()):
@@ -3765,6 +3866,8 @@ class BoxACPAgent:
         request_id = meta.pop("replayRequestId", None)
         if request_id is not None and not _valid_replay_request_id(request_id):
             raise RequestError(-32602, "Invalid replay request ID")
+        if any(rid == request_id for _, rid in self._history_requests):
+            raise RequestError(-32602, "DUPLICATE_REPLAY_REQUEST_ID", {"code": "DUPLICATE_REPLAY_REQUEST_ID"})
         if session_id in self._session_replays:
             raise _session_busy_error(session_id, rebinding=True)
         stop = Event()
@@ -5961,29 +6064,22 @@ class BoxACPAgent:
             raise RequestError(-32602, "INVALID_LIST_CURSOR", {"code": "INVALID_LIST_CURSOR"})
         if cwd is not None and (not isinstance(cwd, str) or not os.path.isabs(cwd)):
             raise RequestError(-32602, "INVALID_CWD", {"code": "INVALID_CWD"})
-        try:
-            return await run_session_io(list_saved, _session_storage_root, cwd)
-        except OSError as exc:
-            raise _session_storage_error(exc, "read") from exc
+        title = meta.get("title", "")
+        if not isinstance(title, str):
+            raise RequestError(-32602, "INVALID_LIST_TITLE", {"code": "INVALID_LIST_TITLE"})
+        # Queue before submitting to the shared I/O pool. run_session_io waits
+        # for the worker to exit even if the requesting task is cancelled.
+        self._require_accepting_requests()
+        async with self._session_list_lock:
+            self._require_accepting_requests()
+            try:
+                return await run_session_io(list_saved, _session_storage_root, cwd, title)
+            except OSError as exc:
+                raise _session_storage_error(exc, "read") from exc
 
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method in {"inject", "llm/prompt", "memory_proposal_list"} and isinstance(params.get("_meta"), dict):
             params = {**params, "_meta": request_metadata(params["_meta"])}
-        if method == "session/history":
-            handle = params.get("sessionId")
-            if not isinstance(handle, str) or not handle:
-                raise RequestError(-32602, "INVALID_SESSION_ID", {"code": "INVALID_SESSION_ID"})
-            upstream = self._upstream_from_handle(handle)
-            state = self._sessions.get(handle)
-            running = state._prompt_turn_id if state and state._prompt_in_progress else None
-            try:
-                return await run_session_io(history_page, _session_storage_root, upstream, params, running)
-            except FileNotFoundError as exc:
-                raise RequestError(-32012, "UNKNOWN_SESSION_ID", {"code": "UNKNOWN_SESSION_ID"}) from exc
-            except OSError as exc:
-                raise _session_storage_error(exc, "read") from exc
-            except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
-                raise RequestError(-32012, "SESSION_LOG_CORRUPTED", {"code": "SESSION_LOG_CORRUPTED"}) from exc
         if method == "session/ping":
             nonce = params.get("nonce")
             if not isinstance(nonce, str) or not 1 <= len(nonce) <= 128:
@@ -6032,6 +6128,11 @@ class BoxACPAgent:
             session_id, request_id = params.get("sessionId"), params.get("requestId")
             if not isinstance(session_id, str) or not _valid_replay_request_id(request_id):
                 raise RequestError(-32602, "Invalid replay cancellation")
+            page = self._history_requests.get((session_id, request_id))
+            if page is not None:
+                page.cancel()
+                await asyncio.gather(asyncio.shield(page.task), return_exceptions=True)
+                return {"settled": True}
             replay = self._session_replays.get(session_id)
             if replay is not None and replay.request_id == request_id:
                 replay.cancel()

@@ -421,8 +421,15 @@ def _release_writer_lock(handle: BinaryIO | WindowsSessionLock) -> None:
 
 def read_session_snapshot(
     directory: Path, *, summary: bool = False,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Read complete records without acquiring writer ownership or repairing the tail."""
+    include_header: Callable[[dict[str, Any]], bool] | None = None,
+    checkpoint: Callable[[], None] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Read a snapshot without writer ownership or tail repair.
+
+    Return None for excluded headers before decoding events on the same descriptor.
+    """
+    if checkpoint is not None:
+        checkpoint()
     path = directory / "session.jsonl"
     if directory.is_symlink() or path.is_symlink() or not path.is_file():
         raise FileNotFoundError(path)
@@ -438,7 +445,9 @@ def read_session_snapshot(
             raise SessionLogCorrupted("invalid session header")
         if header.get("version") != SESSION_LOG_VERSION:
             raise SessionLogIncompatible("session log version is unsupported")
-        events, _ = _read_log_events(handle, display_only=True, summary=summary)
+        if include_header is not None and not include_header(header):
+            return None
+        events, _ = _read_log_events(handle, display_only=True, summary=summary, checkpoint=checkpoint)
     return header, events
 
 
@@ -459,6 +468,28 @@ def _retain_display_data(event: dict[str, Any], summary: bool) -> None:
                     "input_facts": {"kind": facts.get("kind"), "id": facts.get("id")},
                     "compaction_node": payload.get("compaction_node")}
             event["data"] = stub if kind == "user/message" else {"message": stub}
+            # Keep only the presence of output; legacy user text has no input facts.
+            if payload["role"] == "user":
+                has_content = not facts or bool(facts.get("blocks") or facts.get("image_tool"))
+            elif payload["role"] == "assistant":
+                has_content = bool(payload.get("content") or payload.get("tool_calls"))
+            else:
+                has_content = payload["role"] == "tool"
+            event["data"]["hasDisplayContent"] = has_content
+    elif not summary and kind == "tool/call":
+        event["data"] = {"callId": data.get("callId")}
+    elif not summary and kind == "mcp-app/snapshot":
+        # Keep only public marker inputs. Never retain results, arguments or server bindings.
+        public = {key: data[key] for key in ("toolCallId", "resourceUri", "auxPane", "preferredDisplayMode")
+                  if key in data}
+        tool = data.get("tool")
+        if isinstance(tool, dict) and isinstance(tool.get("title"), str):
+            public["tool"] = {"title": tool["title"]}
+        plugin = data.get("standardPlugin")
+        keys = ("id", "version", "server", "tool")
+        if isinstance(plugin, dict) and all(isinstance(plugin.get(key), str) for key in keys):
+            public["standardPlugin"] = {key: plugin[key] for key in keys}
+        event["data"] = public
     elif kind not in {"tools/contract", "history/revise", "session/title", "compaction/start",
                       "turn/binding", "turn/end", "device/wake_started"}:
         event["data"] = {}
@@ -466,12 +497,23 @@ def _retain_display_data(event: dict[str, Any], summary: bool) -> None:
 
 def _read_log_events(
     handle: BinaryIO, *, display_only: bool = False, summary: bool = False,
+    checkpoint: Callable[[], None] | None = None,
 ) -> tuple[list[dict[str, Any]], int | None]:
     """Validate the committed prefix. Only a writer may truncate an incomplete tail."""
     committed_end = None
     events: list[dict[str, Any]] = []
     offset = handle.tell()
-    for index, line in enumerate(handle, start=1):
+    # Freeze the visible prefix on this descriptor even if a prompt keeps appending.
+    snapshot_end = os.fstat(handle.fileno()).st_size if display_only else None
+    while snapshot_end is None or offset < snapshot_end:
+        if checkpoint is not None:
+            checkpoint()
+        line = handle.readline(-1 if snapshot_end is None else snapshot_end - offset)
+        if not line:
+            break
+        if checkpoint is not None:
+            checkpoint()
+        index = len(events) + 1
         if not line.endswith(b"\n"):
             committed_end = offset
             break

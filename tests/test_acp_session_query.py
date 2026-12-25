@@ -1,6 +1,8 @@
 """Read-only ACP discovery and backward pagination over persisted user turns."""
 
 import asyncio
+import base64
+import json
 import socket
 
 import pytest
@@ -13,8 +15,106 @@ from tests.acp_helpers import acp_params
 from tests.test_acp_history_edit import CaptureLLM, adapter, edit, request
 
 
-async def page(host, session, **params):
-    return await host.ext_method("session/history", {"sessionId": session.sessionId, **params})
+async def page(host, cwd, sid, **fields):
+    updates = []
+
+    async def collect(session_id, update, **meta):
+        assert session_id == sid and meta["turnId"] == update.field_meta["turnId"]
+        assert update.field_meta["replay"] and update.field_meta["replayRequestId"] == "test-page"
+        updates.append(update.model_dump(mode="json", by_alias=True, exclude_none=True))
+
+    original = host._conn.session_update
+    host._conn.session_update = collect
+    try:
+        response = await host.resume_session(
+            str(cwd), sid, replayFrom={"type": "cursor", **fields}, replayRequestId="test-page",
+        )
+        return response.field_meta["replayPage"], updates
+    finally:
+        host._conn.session_update = original
+
+
+@pytest.mark.asyncio
+async def test_page_replays_public_app_markers_after_mcp_shutdown(tmp_path, monkeypatch):
+    from tests.test_acp_mcp_apps import environment
+    from box_agent.tools.mcp_loader import MCPServerConnection
+
+    async with environment(tmp_path, monkeypatch) as (host, conn, _, _, sid, record):
+        path = host._sessions[sid].agent.session_log.path
+        conn.updates.clear()
+        await host.load_session(str(tmp_path), sid)
+        expected = [u for u in conn.updates if u.get("_meta", {}).get("mcpApp")]
+        assert [u["sessionUpdate"] for u in expected] == ["tool_call", "tool_call_update"]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("read-only pagination must not bind a runtime or connect to MCP")
+
+    original, calls = path.read_bytes(), record.read_bytes()
+    reader = adapter(tmp_path, CaptureLLM())
+    try:
+        monkeypatch.setattr(reader, "_new_session", unexpected)
+        monkeypatch.setattr(MCPServerConnection, "connect", unexpected)
+        _, updates = await page(reader, tmp_path, sid)
+        cards = [u for u in updates if u["_meta"].get("mcpApp")]
+        for update in cards:
+            update["_meta"].pop("replayRequestId")
+        assert cards == expected
+        assert "not-for-model-context" not in json.dumps(updates)
+        assert not reader._sessions
+        assert path.read_bytes() == original and record.read_bytes() == calls
+    finally:
+        await reader.aclose()
+
+
+@pytest.mark.asyncio
+async def test_page_uses_latest_unambiguous_app_snapshot_since_reset(tmp_path):
+    from box_agent.acp.mcp_apps import SNAPSHOT_EVENT
+    from box_agent.session_log import read_session_snapshot
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        log = host._sessions[sid].agent.session_log
+        plugin = {"id": "app", "server": "example", "version": "1", "tool": "show"}
+        saved = {"toolCallId": "call", "resourceUri": "ui://example/old", "standardPlugin": plugin,
+                 "auxPane": True, "preferredDisplayMode": "panel", "tool": {"title": "x" * 300},
+                 "standardBinding": "private", "standardSource": "private", "result": {"secret": "private"}}
+        log.append("tool/call", {"callId": "call"})
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        log.append("surface/reset", {})
+        log.append("user/message", {"role": "user", "content": "question"}, surface_op="append")
+        log.append("assistant/message", {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call", "type": "function", "function": {"name": "show", "arguments": {}}},
+        ]}}, surface_op="append")
+
+        async def marker(**fields):
+            log.flush()
+            _, updates = await page(host, tmp_path, sid, **fields)
+            assert updates[-1]["toolCallId"] == "call"
+            return updates[-1]["_meta"].get("mcpApp")
+
+        log.append("tool/call", {"callId": "call", "arguments": "private"})
+        assert await marker() is None
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        latest = log.append(SNAPSHOT_EVENT, {**saved, "resourceUri": "ui://example/new"}, ignorable=True)
+        assert await marker() == {"version": 1, "resourceUri": "ui://example/new", "title": "x" * 256,
+                                  "standardPlugin": plugin, "auxPane": True, "preferredDisplayMode": "panel"}
+        _, events = read_session_snapshot(log.path.parent)
+        assert "private" not in json.dumps(events)
+        _, summary = read_session_snapshot(log.path.parent, summary=True)
+        assert all(not e["data"] for e in summary if e["type"] in {"tool/call", SNAPSHOT_EVENT})
+        log.append("user/message", {"role": "user", "content": "second", "input_facts": {
+            "id": "T2", "blocks": [{"type": "text", "text": "second"}],
+        }}, surface_op="append")
+        log.append("tool/call", {"callId": "call"})
+        assert await marker(cursor="T2") is None
+        log.append("history/revise", {"revision_id": "T3", "turn_id": "T3", "previous_revision_id": "initial",
+                                      "restore_through_seq": latest["seq"]})
+        assert (await marker())["resourceUri"] == "ui://example/new"
+        log.append(SNAPSHOT_EVENT, {"toolCallId": "call"}, ignorable=True)
+        assert await marker() is None
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.asyncio
@@ -23,7 +123,8 @@ async def test_pages_survive_restart_and_do_not_repair_partial_tail(tmp_path, mo
     try:
         session = await host.new_session(cwd=str(tmp_path))
         empty = await host.new_session(cwd=str(tmp_path))
-        assert not (await page(host, empty))["turns"]
+        info, updates = await page(host, tmp_path, empty.sessionId)
+        assert info["count"] == 0 and not updates
         for i in range(1, 36):
             await host.prompt(**acp_params(request(session, f"question {i}", f"T{i}")))
         log = host._sessions[session.sessionId].agent.session_log
@@ -40,20 +141,21 @@ async def test_pages_survive_restart_and_do_not_repair_partial_tail(tmp_path, mo
         info, = (await host.list_sessions(cwd=str(tmp_path))).sessions
         assert info.session_id == session.sessionId and info.title == "question 1"
         assert not (await host.list_sessions(cwd=str(tmp_path.parent))).sessions
-        params = {}
+        fields = {}
         for first, last in [(26, 35), (16, 25), (6, 15), (1, 5)]:
-            result = await page(host, session, **params)
-            assert result == await page(host, session, **params)
-            assert [t["turnId"] for t in result["turns"]] == [f"T{i}" for i in range(first, last + 1)]
-            for i, turn in enumerate(result["turns"], first):
-                assert turn["turnStatus"] == "complete"
-                assert [u["content"]["text"] for u in turn["updates"]] == [f"question {i}", "generated-answer"]
-                assert all(u["_meta"]["turnId"] == f"T{i}" and u["_meta"]["replay"] for u in turn["updates"])
-            assert result["hasMore"] == (first > 1)
+            info, updates = await page(host, tmp_path, session.sessionId, **fields)
+            assert (info, updates) == await page(host, tmp_path, session.sessionId, **fields)
+            assert info["count"] == last - first + 1 and info["hasMore"] == (first > 1)
+            assert [(u["_meta"]["turnId"], u["content"]["text"]) for u in updates] == [
+                (f"T{i}", text) for i in range(first, last + 1) for text in (f"question {i}", "generated-answer")
+            ]
+            assert all(u["_meta"]["turnStatus"] == "complete" for u in updates)
             if first > 1:
-                params = {"beforeTurnId": result["nextBeforeTurnId"], "historyRevisionId": result["historyRevisionId"]}
-        assert "nextBeforeTurnId" not in result
-        assert not (await page(host, session, beforeTurnId="T1"))["turns"]
+                assert info["nextCursor"] == f"T{first}"
+                fields.update(cursor=info["nextCursor"], historyRevisionId=info["historyRevisionId"])
+        assert "nextCursor" not in info
+        info, updates = await page(host, tmp_path, session.sessionId, cursor="T1")
+        assert not updates and info["count"] == 0 and not info["hasMore"]
         assert not host._sessions and not llm.requests and original == log.path.read_bytes()
     finally:
         await host.aclose()
@@ -63,7 +165,357 @@ async def test_pages_survive_restart_and_do_not_repair_partial_tail(tmp_path, mo
     try:
         assert not (await host.list_sessions()).sessions
         with pytest.raises(RequestError, match="UNKNOWN_SESSION_ID"):
-            await page(host, session)
+            await page(host, tmp_path, session.sessionId)
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel", "shutdown"])
+async def test_list_serializes_scans_without_blocking_replay_or_resume(tmp_path, monkeypatch, outcome):
+    from threading import Event
+
+    import box_agent.acp as acp
+
+    host = adapter(tmp_path, CaptureLLM())
+    entered, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+    original_io, list_saved = acp.run_session_io, acp.list_saved
+    submitted, tasks = [], []
+
+    def slow_scan(root_for, cwd, title):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+        if outcome == "error":
+            raise OSError("list unavailable")
+        return list_saved(root_for, cwd, title)
+
+    async def track_io(operation, *args, **kwargs):
+        if operation is list_saved:
+            submitted.append(args[-1])
+            if len(submitted) == 1:
+                operation = slow_scan
+        return await original_io(operation, *args, **kwargs)
+
+    def start(title):
+        task = asyncio.create_task(host.list_sessions(cwd=str(tmp_path), title=title))
+        tasks.append(task)
+        return task
+
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        await host.prompt(sid, [{"type": "text", "text": "question"}], turnId="first")
+        monkeypatch.setattr(acp, "run_session_io", track_io)
+        first = start("no-match")
+        await asyncio.wait_for(entered.wait(), 5)
+        cancelled, next_query = start("cancelled"), start("")
+        await asyncio.sleep(0)
+        assert submitted == ["no-match"]
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        with pytest.raises(RequestError, match="INVALID_LIST_TITLE"):
+            await asyncio.wait_for(host.list_sessions(title=1), 2)
+        if outcome == "cancel":
+            first.cancel()
+        previous = host._sessions[sid]
+        receipt = await asyncio.wait_for(host.resume_session(str(tmp_path), sid), 5)
+        assert "runStatus" not in receipt.field_meta
+        assert host._sessions[sid] is not previous and previous._closed
+        info, _ = await asyncio.wait_for(page(host, tmp_path, sid), 5)
+        assert info["count"] == 1 and submitted == ["no-match"]
+        if outcome == "shutdown":
+            await host.aclose()
+        release.set()
+        if outcome == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        elif outcome == "error":
+            with pytest.raises(RequestError):
+                await first
+        else:
+            assert not (await first).sessions
+        if outcome == "shutdown":
+            with pytest.raises(RequestError) as closing:
+                await next_query
+            assert closing.value.data["code"] == "AGENT_CLOSING"
+            assert submitted == ["no-match"]
+        else:
+            assert [item.session_id for item in (await next_query).sessions] == [sid]
+            assert submitted == ["no-match", ""]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_list_and_page_normalize_stored_workspace_without_rewriting_it(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        await host.prompt(sid, [{"type": "text", "text": "question"}], turnId="first")
+        path = host._sessions[sid].agent.session_log.path
+        await host.close_session(sid)
+        first, events = path.read_bytes().split(b"\n", 1)
+        header = json.loads(first)
+        header["cwd"] += "/./"
+        original = json.dumps(header).encode() + b"\n" + events
+        path.write_bytes(original)
+
+        listed, = (await host.list_sessions(cwd=str(tmp_path))).sessions
+        assert listed.session_id == sid and listed.cwd == header["cwd"]
+        info, _ = await page(host, tmp_path, sid)
+        assert info["count"] == 1
+        assert not (await host.list_sessions(cwd=str(tmp_path.parent))).sessions
+        with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+            await page(host, tmp_path.parent, sid)
+        assert path.read_bytes() == original
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["sessions", "recovered-sessions"])
+async def test_list_and_page_isolate_unreadable_root(tmp_path, monkeypatch, blocked):
+    from pathlib import Path
+
+    from box_agent.user_paths import state_path
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        handles = {}
+        for name in ("sessions", "recovered-sessions"):
+            session = await host.new_session(str(tmp_path), recoverSessionStorage=name == "recovered-sessions")
+            await host.prompt(**acp_params(request(session, "visible question", "T1")))
+            handles[name] = session.session_id
+        denied = state_path(blocked)
+        expected = handles["recovered-sessions" if blocked == "sessions" else "sessions"]
+        path = host._sessions[expected].agent.session_log.path
+        for sid in handles.values():
+            await host.close_session(sid)
+        original = path.read_bytes()
+        iterdir, is_dir, lstat = Path.iterdir, Path.is_dir, Path.lstat
+
+        def scan(path):
+            if path == denied:
+                raise PermissionError("cannot list root")
+            return iterdir(path)
+
+        def probe(path):
+            if path.parent == denied:
+                raise PermissionError("cannot probe child")
+            return is_dir(path)
+
+        def inspect_child(path):
+            if path.parent == denied:
+                raise PermissionError("cannot stat child")
+            return lstat(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "iterdir", scan)
+            patch.setattr(Path, "is_dir", probe)
+            patch.setattr(Path, "lstat", inspect_child)
+            result = await host.list_sessions(cwd=str(tmp_path), title="VISIBLE")
+            assert [item.session_id for item in result.sessions] == [expected]
+            assert not (await host.list_sessions(title="unmatched")).sessions
+            patch.setattr(Path, "iterdir", lambda path: pytest.fail("paging must not scan roots"))
+            info, updates = await page(host, tmp_path, expected)
+            assert info["count"] == 1 and updates[0]["content"]["text"] == "visible question"
+            with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+                await page(host, tmp_path.parent, expected)
+            assert not host._sessions and path.read_bytes() == original
+        assert {item.session_id for item in (await host.list_sessions()).sessions} == set(handles.values())
+        assert await page(host, tmp_path, expected) == (info, updates)
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_read_only_root_resolution_preserves_priority_and_rejects_ambiguity(tmp_path, monkeypatch):
+    import box_agent.acp as acp
+    from box_agent.session_log import SessionLog
+    from box_agent.user_paths import state_path
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        await host.prompt(sid, [{"type": "text", "text": "original"}], turnId="first")
+        await host.close_session(sid)
+        recovered = tmp_path / "other"
+        log = SessionLog.create(state_path("recovered-sessions"), session_id=sid, cwd=recovered)
+        try:
+            log.append("user/message", {"role": "user", "content": "recovered"}, surface_op="append")
+        finally:
+            log.close()
+
+        listed, = (await host.list_sessions()).sessions
+        assert listed.cwd == str(recovered)
+        _, updates = await page(host, recovered, sid)
+        assert updates[0]["content"]["text"] == "recovered"
+        with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+            await page(host, tmp_path, sid)
+
+        def unavailable(session_id):
+            raise PermissionError("cannot determine storage ownership")
+
+        monkeypatch.setattr(acp, "_session_storage_root", unavailable)
+        assert not (await host.list_sessions()).sessions
+        with pytest.raises(RequestError, match="SESSION_STORAGE_UNAVAILABLE"):
+            await page(host, recovered, sid)
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_error, other_error", [
+    (FileNotFoundError, FileNotFoundError),
+    (PermissionError, FileNotFoundError),
+    (PermissionError, NotADirectoryError),
+])
+async def test_list_when_no_root_readable(tmp_path, monkeypatch, first_error, other_error):
+    from pathlib import Path
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        def scan(path):
+            raise (first_error if path.name == "sessions" else other_error)("root unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "iterdir", scan)
+            if first_error is FileNotFoundError:
+                assert not (await host.list_sessions()).sessions
+                return
+            with pytest.raises(RequestError) as error:
+                await host.list_sessions()
+            assert error.value.code == -32012
+            assert error.value.data["code"] == "SESSION_STORAGE_UNAVAILABLE"
+            assert error.value.data["operation"] == "read"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_list_orders_by_last_paged_update_not_internal_messages(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        older, newer = [(await host.new_session(str(tmp_path))).session_id for _ in range(2)]
+        log = host._sessions[older].agent.session_log
+        other = host._sessions[newer].agent.session_log
+        for store, time in [(log, 1000), (other, 3000)]:
+            store.append("user/message", {"role": "user", "content": "question"},
+                         surface_op="append", timestamp_ms=time)
+            store.flush()
+
+        def append(message, second):
+            role = message["role"]
+            kind = {"user": "user/message", "assistant": "assistant/message", "tool": "tool/result"}[role]
+            log.append(kind, message if role == "user" else {"message": message},
+                       surface_op="append", timestamp_ms=second * 1000)
+            log.flush()
+
+        append({"role": "assistant", "content": "answer"}, 2)
+        before = (await host.list_sessions()).sessions
+        assert [s.session_id for s in before] == [newer, older]
+        assert before[1].updated_at == "1970-01-01T00:00:02.000Z"
+        for hidden in [
+            {"role": "user", "source": "runtime", "content": "internal context"},
+            {"role": "assistant", "content": "", "thinking": "private"},
+            {"role": "user", "content": "", "input_facts": {
+                "kind": "user_supplement", "id": "empty", "blocks": [],
+            }},
+        ]:
+            append(hidden, 4)
+            assert (await host.list_sessions()).sessions == before
+        _, updates = await page(host, tmp_path, older)
+        assert [u["content"]["text"] for u in updates] == ["question", "answer"]
+
+        for second, message in enumerate([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call", "type": "function", "function": {"name": "example", "arguments": {}}},
+            ]},
+            {"role": "tool", "tool_call_id": "call", "content": "result"},
+            {"role": "user", "content": "extra", "input_facts": {
+                "kind": "user_supplement", "id": "S1", "blocks": [{"type": "text", "text": "extra"}],
+            }},
+        ], start=5):
+            append(message, second)
+            first, last = (await host.list_sessions()).sessions
+            assert (first.session_id, last.session_id) == (older, newer)
+            assert first.updated_at == f"1970-01-01T00:00:0{second}.000Z"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_list_title_search_preserves_order_and_combines_with_cwd(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        for cwd, title in [(tmp_path, "交通 Excel 报表"), (tmp_path, "预算"), (tmp_path / "other", "EXCEL 日报")]:
+            session = await host.new_session(cwd=str(cwd))
+            await host.prompt(**acp_params(request(session, title, "T1")))
+        assert not (await host.list_sessions(title="generated-answer")).sessions
+        assert not (await host.list_sessions(title=".*")).sessions
+    finally:
+        await host.aclose()
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        all_sessions = await host.list_sessions()
+        assert len(all_sessions.sessions) == 3
+        for title in ("", "   "):
+            assert await host.list_sessions(title=title) == all_sessions
+        matches = (await host.list_sessions(title="  eXceL ")).sessions
+        assert matches == [s for s in all_sessions.sessions if s.title != "预算"]
+        assert len(matches) == 2
+        scoped = await host.list_sessions(cwd=str(tmp_path), title="excel")
+        assert scoped.sessions == (await host.list_sessions(title="交通")).sessions
+        assert [s.title for s in scoped.sessions] == ["交通 Excel 报表"]
+        assert not host._sessions
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["list", "page"])
+async def test_workspace_filter_precedes_event_parsing(tmp_path, monkeypatch, query):
+    from box_agent import session_log
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        local = await host.new_session(str(tmp_path))
+        other = await host.new_session(str(tmp_path / "other"))
+        for session in (local, other):
+            await host.prompt(**acp_params(request(session, "shared keyword", "T1")))
+        local_path = host._sessions[local.session_id].agent.session_log.path
+        other_path = host._sessions[other.session_id].agent.session_log.path
+        await host.close_session(local.session_id)
+        await host.close_session(other.session_id)
+
+        parsed = []
+        original = session_log._read_log_events
+
+        def track(handle, **kwargs):
+            parsed.append(handle.name)
+            return original(handle, **kwargs)
+
+        monkeypatch.setattr(session_log, "_read_log_events", track)
+        cwd = str(tmp_path) + "/."
+        if query == "list":
+            result = await host.list_sessions(cwd=cwd, title="KEYWORD")
+            assert [item.session_id for item in result.sessions] == [local.session_id]
+            assert parsed == [str(local_path)]
+            parsed.clear()
+            assert len((await host.list_sessions()).sessions) == 2
+            assert sorted(parsed) == sorted([str(local_path), str(other_path)])
+        else:
+            with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH") as error:
+                await page(host, cwd, other.session_id)
+            assert error.value.code == -32012 and not parsed
+            info, updates = await page(host, cwd, local.session_id)
+            assert info["count"] == 1 and updates
+            assert parsed == [str(local_path)]
+        assert not host._sessions
     finally:
         await host.aclose()
 
@@ -75,30 +527,32 @@ async def test_edited_page_and_invalid_requests(tmp_path):
         session = await host.new_session(cwd=str(tmp_path))
         for args in [("keep", "T1"), ("discard", "T2"), ("replace", "T3", edit("T2"))]:
             await host.prompt(**acp_params(request(session, *args)))
-        result = await page(host, session, limit=1)
-        assert result["historyRevisionId"] == result["nextBeforeTurnId"] == "T3"
-        assert "discard" not in str(result)
+        result, updates = await page(host, tmp_path, session.sessionId, count=1)
+        assert result["historyRevisionId"] == result["nextCursor"] == "T3"
+        assert "discard" not in str(updates) and "replace" in str(updates)
         await host.prompt(**acp_params(request(session, "later", "T4")))
-        previous = await page(host, session, beforeTurnId=result["nextBeforeTurnId"], historyRevisionId="T3")
-        assert [t["turnId"] for t in previous["turns"]] == ["T1"]
+        previous, updates = await page(
+            host, tmp_path, session.sessionId, cursor=result["nextCursor"], historyRevisionId="T3",
+        )
+        assert previous["count"] == 1 and {u["_meta"]["turnId"] for u in updates} == {"T1"}
         with pytest.raises(RequestError, match="INVALID_LIST_CURSOR"):
             await host.list_sessions(cursor="unused")
         with pytest.raises(RequestError, match="INVALID_CWD"):
             await host.list_sessions(cwd="../")
 
         for params, error in [
-            ({"limit": True}, "INVALID_HISTORY_LIMIT"), ({"limit": 51}, "INVALID_HISTORY_LIMIT"),
-            ({"beforeTurnId": ""}, "INVALID_HISTORY_CURSOR"), ({"beforeTurnId": "T2"}, "HISTORY_CURSOR_NOT_FOUND"),
+            ({"count": True}, "INVALID_HISTORY_LIMIT"), ({"count": 51}, "INVALID_HISTORY_LIMIT"),
+            ({"cursor": ""}, "INVALID_HISTORY_CURSOR"), ({"cursor": "T2"}, "HISTORY_CURSOR_NOT_FOUND"),
             ({"historyRevisionId": "initial"}, "HISTORY_REVISION_CONFLICT"),
         ]:
             with pytest.raises(RequestError, match=error):
-                await page(host, session, **params)
+                await page(host, tmp_path, session.sessionId, **params)
     finally:
         await host.aclose()
 
 
 @pytest.mark.asyncio
-async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tmp_path):
+async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tmp_path, monkeypatch):
     started, release = asyncio.Event(), asyncio.Event()
 
     class BlockingLLM(CaptureLLM):
@@ -129,7 +583,7 @@ async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tm
     try:
         initialized = await call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         assert initialized["agentCapabilities"]["sessionCapabilities"]["list"] == {}
-        assert initialized["_meta"]["sessionHistory"] == {"protocolVersion": 1}
+        assert initialized["_meta"]["sessionHistory"] == {"resumePaging": True}
         params = {"cwd": str(tmp_path), "mcpServers": []}
         first = (await call("session/new", params))["sessionId"]
         peer = (await call("session/new", params))["sessionId"]
@@ -144,11 +598,58 @@ async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tm
         sessions = await call("session/list", {})
         assert [s["sessionId"] for s in sessions["sessions"]] == [first]
         assert "nextCursor" not in sessions
-        result = await call("_session/history", {"sessionId": first})
-        assert result["turns"][0]["turnStatus"] == "running"
+        assert (await call("session/list", {"_meta": {"title": "no match"}}))["sessions"] == []
+        for invalid in (None, 42, False, []):
+            with pytest.raises(RequestError, match="INVALID_LIST_TITLE") as error:
+                await call("session/list", {"_meta": {"title": invalid}})
+            assert error.value.code == -32602
+        # The retired extension follows the original unknown-method path.
+        assert await call("_session/history", {"sessionId": first}) == {"error": "unknown_method: session/history"}
         assert len(updates) == before
+        state = host._sessions[first]
+        query = {"sessionId": first, **params, "_meta": {"replayRequestId": "wire", "replayFrom": {"type": "cursor"}}}
+        async def reject_update(**kwargs):
+            raise ValueError("private serialization details")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "session_update", reject_update)
+            with pytest.raises(RequestError) as error:
+                await call("session/resume", query)
+            assert error.value.code == -32603
+            assert error.value.data == {"code": "REPLAY_DELIVERY_FAILED"}
+            assert str(error.value) == "REPLAY_DELIVERY_FAILED"
+        assert not host._history_requests
+        assert host._sessions[first] is state and state._prompt_in_progress
+        # The same page can be retried on the same connection.
+        response = await call("session/resume", query)
+        assert response["_meta"] == {
+            "replayed": True, "replayRequestId": "wire",
+            "replayPage": {"count": 1, "hasMore": False, "historyRevisionId": "initial"},
+        }
+        replay, = [u for u in updates[before:] if u["update"].get("_meta", {}).get("replay")]
+        assert replay["sessionId"] == first and replay["_meta"]["turnId"] == "test-turn"
+        assert replay["update"]["_meta"]["replayRequestId"] == "wire"
+        assert replay["update"]["_meta"]["turnStatus"] == "running"
+        # A deeply nested header or event must fail only its own replay on this connection.
+        broken = (await call("session/new", params))["sessionId"]
+        path = host._sessions[broken].agent.session_log.path
+        await call("session/close", {"sessionId": broken})
+        header = path.read_bytes()
+        nested = b"[" * 100_000 + b"]" * 100_000 + b"\n"
+        for damaged in (nested, header + nested):
+            path.write_bytes(damaged)
+            with pytest.raises(RequestError) as error:
+                await call("session/resume", {**query, "sessionId": broken})
+            assert error.value.code == -32012
+            assert error.value.data["code"] == "SESSION_LOG_CORRUPTED"
+            listed = await call("session/list", {})
+            assert [item["sessionId"] for item in listed["sessions"]] == [first]
+            assert not any(u["sessionId"] == broken and u["update"].get("_meta", {}).get("replay") for u in updates)
+            assert path.read_bytes() == damaged
+        query["_meta"]["replayFrom"]["cursor"] = "missing"
         with pytest.raises(RequestError, match="HISTORY_CURSOR_NOT_FOUND"):
-            await call("_session/history", {"sessionId": first, "beforeTurnId": "missing"})
+            await call("session/resume", query)
+        assert host._sessions[first] is state and state._prompt_in_progress
         assert (await prompt(peer))["stopReason"] == "end_turn"
         release.set()
         assert (await pending)["stopReason"] == "end_turn"
@@ -160,6 +661,40 @@ async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tm
         client_writer.close()
         agent_writer.close()
         await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    RuntimeError("private notification details"),
+    BrokenPipeError("connection lost"),
+    EOFError("disconnected"),
+    RequestError(-32012, "SESSION_REPLAY_CANCELLED", {"code": "SESSION_REPLAY_CANCELLED"}),
+])
+async def test_page_stops_on_second_notification_and_preserves_transport_errors(tmp_path, monkeypatch, failure):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        for turn in ("T1", "T2"):
+            await host.prompt(sid, [{"type": "text", "text": turn}], turnId=turn)
+        delivered = []
+
+        async def send(**kwargs):
+            delivered.append(kwargs["turnId"])
+            if len(delivered) == 2:
+                raise failure
+
+        with monkeypatch.context() as patch:
+            patch.setattr(host._conn, "session_update", send)
+            with pytest.raises(RequestError if isinstance(failure, RuntimeError) else type(failure)) as error:
+                await host.resume_session(str(tmp_path), sid, replayRequestId="partial", replayFrom={"type": "cursor"})
+        if isinstance(failure, RuntimeError):
+            assert error.value.code == -32603
+            assert error.value.data == {"code": "REPLAY_DELIVERY_FAILED"}
+        else:
+            assert error.value is failure
+        assert delivered == ["T1", "T1"] and not host._history_requests
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.asyncio
@@ -191,17 +726,381 @@ async def test_legacy_prompt_includes_tool_and_supplement_and_bad_log_is_isolate
                 stream.write(b"bad record\n")
             info, = (await host.list_sessions()).sessions
             assert info.session_id == "acp-v1-bGVnYWN5"
-            response = await host.ext_method("session/history", {"sessionId": info.session_id, "limit": 1})
-            turn, = response["turns"]
-            assert not response["hasMore"] and turn["turnStatus"] == "interrupted"
-            assert [u["sessionUpdate"] for u in turn["updates"]] == [
+            assert info.title is None
+            assert not (await host.list_sessions(title="old question")).sessions
+            response, updates = await page(host, tmp_path, info.session_id, count=1)
+            assert not response["hasMore"] and response["count"] == 1
+            assert all(u["_meta"]["turnStatus"] == "interrupted" for u in updates)
+            assert [u["sessionUpdate"] for u in updates] == [
                 "user_message_chunk", "tool_call", "tool_call_update", "user_message_chunk", "agent_message_chunk",
             ]
-            assert turn["updates"][2]["_meta"]["toolOutcomeUnknown"]
-            assert turn["updates"][3]["_meta"]["inputId"] == "S1"
+            assert updates[2]["_meta"]["toolOutcomeUnknown"]
+            assert updates[3]["_meta"]["inputId"] == "S1"
             with pytest.raises(RequestError, match="SESSION_LOG_CORRUPTED"):
-                await page(host, broken)
+                await page(host, tmp_path, broken.sessionId)
         finally:
             await host.aclose()
     finally:
         log.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_page_validation_never_falls_back_to_restore(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        state = host._sessions[sid]
+        for source, extra, code in [
+            (None, {}, "INVALID_REPLAY_FROM"),
+            ({"type": "start"}, {}, "INVALID_REPLAY_FROM"),
+            ({"type": "cursor"}, {"replayFromTurnId": "T1"}, "INVALID_REPLAY_FROM"),
+            ({"type": "cursor", "count": True}, {}, "INVALID_HISTORY_LIMIT"),
+            ({"type": "cursor", "count": 51}, {}, "INVALID_HISTORY_LIMIT"),
+            ({"type": "cursor", "cursor": None}, {}, "INVALID_HISTORY_CURSOR"),
+            ({"type": "cursor", "historyRevisionId": "old"}, {}, "HISTORY_REVISION_CONFLICT"),
+            ({"type": "cursor"}, {"replayRequestId": ""}, "INVALID_REPLAY_REQUEST_ID"),
+        ]:
+            with pytest.raises(RequestError, match=code):
+                await host.resume_session(str(tmp_path), sid, replayFrom=source, **{"replayRequestId": "r", **extra})
+        with pytest.raises(RequestError, match="INVALID_REPLAY_REQUEST_ID"):
+            await host.resume_session(str(tmp_path), sid, replayFrom={"type": "cursor"})
+        with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+            await host.resume_session(str(tmp_path.parent), sid, replayFrom={"type": "cursor"}, replayRequestId=1)
+        assert host._sessions[sid] is state and not host._history_requests
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", [None, "query", "prompt"])
+@pytest.mark.parametrize("timing, expected", [
+    ("start_before_snapshot", "running"),
+    ("finish_after_snapshot", "running"),
+    ("finish_before_snapshot", "complete"),
+])
+async def test_page_tracks_prompt_crossing_snapshot_boundary(tmp_path, monkeypatch, timing, expected, alias):
+    import box_agent.acp as acp
+
+    paused, resume_read = asyncio.Event(), asyncio.Event()
+    running, finish = asyncio.Event(), asyncio.Event()
+    original_io = acp.run_session_io
+
+    async def gated_io(operation, *args, **kwargs):
+        if operation is not acp.history_page:
+            return await original_io(operation, *args, **kwargs)
+        if timing == "finish_after_snapshot":
+            result = await original_io(operation, *args, **kwargs)
+            paused.set()
+            await resume_read.wait()
+            return result
+        paused.set()
+        await resume_read.wait()
+        return await original_io(operation, *args, **kwargs)
+
+    class BlockingLLM(CaptureLLM):
+        async def generate_stream(self, *args, **kwargs):
+            running.set()
+            await finish.wait()
+            async for event in super().generate_stream(*args, **kwargs):
+                yield event
+
+    host = adapter(tmp_path, BlockingLLM())
+    tasks, statuses = [], []
+
+    async def collect(session_id, update, **meta):
+        fields = update.field_meta or {}
+        if fields.get("replayRequestId") == "race":
+            assert session_id == query_id
+            statuses.append((fields["turnId"], fields["turnStatus"]))
+
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        query_id = sid
+        if alias:
+            encoded = "acp-v1-" + base64.urlsafe_b64encode(sid.encode()).decode().rstrip("=")
+            if alias == "prompt":
+                await host.resume_session(str(tmp_path), encoded)
+                sid = encoded
+            else:
+                query_id = encoded
+        state = host._sessions[sid]
+        host._conn.session_update = collect
+        monkeypatch.setattr(acp, "run_session_io", gated_io)
+
+        async def start_prompt():
+            task = asyncio.create_task(host.prompt(sid, [{"type": "text", "text": "question"}], turnId="live"))
+            tasks.append(task)
+            await asyncio.wait_for(running.wait(), 5)
+            return task
+
+        if timing != "start_before_snapshot":
+            prompt = await start_prompt()
+        query = asyncio.create_task(host.resume_session(
+            str(tmp_path), query_id, replayFrom={"type": "cursor"}, replayRequestId="race",
+        ))
+        tasks.append(query)
+        await asyncio.wait_for(paused.wait(), 5)
+        if timing == "start_before_snapshot":
+            prompt = await start_prompt()
+        else:
+            finish.set()
+            await asyncio.wait_for(prompt, 5)
+        resume_read.set()
+        await asyncio.wait_for(query, 5)
+        assert host._sessions[sid] is state and set(host._sessions) == {sid}
+        assert statuses == [("live", expected)] * (2 if expected == "complete" else 1)
+        finish.set()
+        assert (await asyncio.wait_for(prompt, 5)).stop_reason == "end_turn"
+        monkeypatch.setattr(acp, "run_session_io", original_io)
+        _, updates = await page(host, tmp_path, query_id)
+        assert updates and all(u["_meta"]["turnStatus"] == "complete" for u in updates)
+    finally:
+        finish.set()
+        resume_read.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await host.aclose()
+
+
+def test_cancel_page_skips_remaining_images_in_one_message():
+    from box_agent.acp.session_query import history_updates
+    from box_agent.schema import Message
+
+    loaded = []
+
+    class Images:
+        def load_block(self, ref):
+            loaded.append(ref)
+            return {"data": "YQ==", "media_type": "image/png"}
+
+    def checkpoint():
+        if loaded:
+            raise asyncio.CancelledError
+
+    message = Message(role="user", content="", input_facts={
+        "blocks": [{"type": "image", "imageIndex": i} for i in range(2)],
+        "images": [{"id": "first"}, {"id": "second"}],
+    })
+    with pytest.raises(asyncio.CancelledError):
+        history_updates(1, message, {}, False, "T1", {}, image_store=Images(), checkpoint=checkpoint)
+    assert loaded == [{"id": "first"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["read", "project", "anchors", "paginate", "convert"])
+async def test_cancel_page_stops_worker_before_next_record(tmp_path, monkeypatch, stage):
+    from threading import Event
+
+    from box_agent import session_log
+    from box_agent.acp import session_query
+
+    host = adapter(tmp_path, CaptureLLM())
+    entered, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+    calls, sent, tasks = [], [], []
+
+    async def collect(session_id, update, **meta):
+        if (update.field_meta or {}).get("replay"):
+            sent.append(update)
+
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        for turn in ("one", "two"):
+            await host.prompt(sid, [{"type": "text", "text": turn}], turnId=turn)
+        state = host._sessions[sid]
+        writer = state.agent.session_log
+        host._conn.session_update = collect
+        module, name = {
+            "read": (session_log, "_retain_display_data"),
+            "project": (session_log, "_compaction_format"),
+            "anchors": (session_query, "device_wake_turn_id"),
+            "paginate": (session_query, "_is_prompt"),
+            "convert": (session_query, "history_updates"),
+        }[stage]
+        original = getattr(module, name)
+
+        def pause_once(*args, **kwargs):
+            calls.append(stage)
+            if len(calls) == 1:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(10)
+            return original(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, pause_once)
+            replay = asyncio.create_task(host.resume_session(
+                str(tmp_path), sid, replayFrom={"type": "cursor"}, replayRequestId="stop",
+            ))
+            tasks.append(replay)
+            await asyncio.wait_for(entered.wait(), 5)
+            pending = host._history_requests[(sid, "stop")]
+            cancel = asyncio.create_task(host.ext_method("cancel_session_replay", {
+                "sessionId": sid, "requestId": "stop",
+            }))
+            tasks.append(cancel)
+            assert await asyncio.to_thread(pending.stop.wait, 5)
+            assert not cancel.done() and not pending.task.done()
+            release.set()
+            assert await asyncio.wait_for(cancel, 5) == {"settled": True}
+            with pytest.raises(RequestError, match="SESSION_REPLAY_CANCELLED"):
+                await replay
+        assert calls == [stage]
+        assert not sent and not host._history_requests
+        assert host._sessions[sid] is state and state.agent.session_log is writer
+        assert not writer._closed and not writer._handle.closed
+        info, updates = await page(host, tmp_path, sid)
+        assert info["count"] == 2 and updates
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_page_slots_cover_blocked_sends_and_queued_cancellation(tmp_path, monkeypatch):
+    import box_agent.acp as acp
+
+    host = adapter(tmp_path, CaptureLLM())
+    sending = {rid: asyncio.Event() for rid in ("first", "timeout", "next", "last")}
+    release, timeout = asyncio.Event(), asyncio.Event()
+    tasks, reads = {}, []
+    original_io = acp.run_session_io
+
+    async def track_read(operation, *args, **kwargs):
+        if operation is acp.history_page:
+            reads.append(kwargs["request_id"])
+        return await original_io(operation, *args, **kwargs)
+
+    async def block_send(session_id, update, **meta):
+        rid = (update.field_meta or {}).get("replayRequestId")
+        if rid in sending:
+            sending[rid].set()
+            if rid == "timeout":
+                await timeout.wait()
+                raise TimeoutError
+            await release.wait()
+
+    def start(rid):
+        tasks[rid] = asyncio.create_task(host.resume_session(
+            str(tmp_path), sid, replayFrom={"type": "cursor"}, replayRequestId=rid,
+        ))
+
+    async def cancel(rid):
+        result = await host.ext_method("cancel_session_replay", {"sessionId": sid, "requestId": rid})
+        assert result == {"settled": True}
+        with pytest.raises(RequestError, match="SESSION_REPLAY_CANCELLED"):
+            await tasks[rid]
+
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        await host.prompt(sid, [{"type": "text", "text": "question"}], turnId="old")
+        host._conn.session_update = block_send
+        monkeypatch.setattr(acp, "run_session_io", track_read)
+        for rid in ("first", "timeout"):
+            start(rid)
+            await asyncio.wait_for(sending[rid].wait(), 5)
+
+        start("queued")
+        start("next")
+        await asyncio.sleep(0)  # Register the requests.
+        await asyncio.sleep(0)  # Let their delivery tasks attempt admission.
+        assert reads == ["first", "timeout"]
+        await cancel("queued")
+        await cancel("first")
+        await asyncio.wait_for(sending["next"].wait(), 5)
+        assert reads == ["first", "timeout", "next"]
+
+        start("last")
+        timeout.set()
+        with pytest.raises(RequestError, match="REPLAY_DELIVERY_TIMEOUT"):
+            await asyncio.wait_for(tasks["timeout"], 5)
+        await asyncio.wait_for(sending["last"].wait(), 5)
+        release.set()
+        for rid in ("next", "last"):
+            response = await asyncio.wait_for(tasks[rid], 5)
+            assert response.field_meta["replayRequestId"] == rid
+        assert reads == ["first", "timeout", "next", "last"]
+        assert not host._history_requests
+    finally:
+        timeout.set()
+        release.set()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_pages_and_failed_send_preserve_running_model_ids(tmp_path):
+    from box_agent.schema import FunctionCall, StreamEvent, ToolCall
+
+    started, proceed = asyncio.Event(), asyncio.Event()
+    sending, release = asyncio.Event(), asyncio.Event()
+    calls, deliveries = [], []
+
+    class ToolLLM(CaptureLLM):
+        async def generate_stream(self, *args, **kwargs):
+            calls.append((kwargs["session_id"], kwargs["turn_id"]))
+            if len(calls) == 2:
+                started.set()
+                await proceed.wait()
+                call = ToolCall(id="probe", type="function", function=FunctionCall(name="missing_probe", arguments={}))
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])
+                return
+            async for event in super().generate_stream(*args, **kwargs):
+                yield event
+
+    async def collect(session_id, update, **meta):
+        rid = (update.field_meta or {}).get("replayRequestId")
+        if rid:
+            deliveries.append((rid, meta["turnId"]))
+            if rid in ("slow", "cancel"):
+                sending.set()
+                await release.wait()
+                raise TimeoutError("stalled history delivery")
+
+    host = adapter(tmp_path, ToolLLM())
+    tasks = []
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        prompt = [{"type": "text", "text": "question"}]
+        await host.prompt(sid, prompt, turnId="old")
+        host._conn.session_update = collect
+        state = host._sessions[sid]
+        active = asyncio.create_task(host.prompt(sid, prompt, turnId="live"))
+        tasks.append(active)
+        await asyncio.wait_for(started.wait(), 5)
+
+        async def read(rid, **fields):
+            return await host.resume_session(
+                str(tmp_path), sid, replayRequestId=rid, replayFrom={"type": "cursor", "count": 1, **fields},
+            )
+
+        slow = asyncio.create_task(read("slow", cursor="live"))
+        tasks.append(slow)
+        await asyncio.wait_for(sending.wait(), 5)
+        with pytest.raises(RequestError, match="DUPLICATE_REPLAY_REQUEST_ID"):
+            await read("slow")
+        fast = await asyncio.wait_for(read("fast"), 5)
+        assert fast.field_meta["replayPage"]["nextCursor"] == "live"
+        assert deliveries == [("slow", "old"), ("fast", "live")]
+        release.set()
+        with pytest.raises(RequestError, match="REPLAY_DELIVERY_TIMEOUT"):
+            await slow
+        release.clear()
+        sending.clear()
+        cancelled = asyncio.create_task(read("cancel"))
+        tasks.append(cancelled)
+        await asyncio.wait_for(sending.wait(), 5)
+        assert await host.ext_method("cancel_session_replay", {
+            "sessionId": sid, "requestId": "cancel",
+        }) == {"settled": True}
+        with pytest.raises(RequestError, match="SESSION_REPLAY_CANCELLED"):
+            await cancelled
+        assert host._sessions[sid] is state and state._prompt_in_progress and state.current_turn_id == "live"
+        assert state._prompt_turn_id == "live" and not host._history_requests
+        proceed.set()
+        assert (await asyncio.wait_for(active, 5)).stop_reason == "end_turn"
+        assert calls == [(sid, "old"), (sid, "live"), (sid, "live")]
+    finally:
+        release.set()
+        proceed.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await host.aclose()

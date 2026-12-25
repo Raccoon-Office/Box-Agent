@@ -84,7 +84,7 @@ _FIELDS = {
     "response.raccoonThinking": "protocol_version",
     "response.historyImportControl": "protocol_version",
     "response.historyImport": "protocol_version",
-    "response.sessionHistory": "protocol_version",
+    "response.sessionHistory": "resume_paging",
     "response.sessionReplay": "protocol_version",
     "response.selfEvolve": "protocol_version",
     "response.selfEvolve.defaults": "use_experience",
