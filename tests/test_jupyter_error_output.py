@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -166,3 +167,68 @@ def test_script_trace_handles_syntax_errors_and_missing_source(tmp_path):
         "File missing.py:8",
     ]}
     assert _script_trace(error, tmp_path) == "build.py:7: if 3 x\n"
+
+
+@pytest.mark.parametrize("session_type", [JupyterKernelSession, InProcessKernelSession])
+@pytest.mark.parametrize(
+    ("ename", "evalue", "expected_package"),
+    [
+        ("AssertionError", "", None),
+        ("ValueError", "unexpected output\nModuleNotFoundError: No module named 'pandas'", None),
+        ("ModuleNotFoundError", "custom import failed", None),
+        ("ModuleNotFoundError", "No module named 'pandas'", "pandas"),
+        ("ModuleNotFoundError", "No module named 'sklearn.ensemble'", "scikit-learn"),
+    ],
+)
+async def test_auto_install_uses_kernel_exception_only(
+    tmp_path, monkeypatch, session_type, ename, evalue, expected_package,
+):
+    code = """assert "ModuleNotFoundError: No module named 'pandas'" in log"""
+    if expected_package:
+        code = "import " + evalue.split("'")[1]
+    attempts = []
+
+    class Client(_DiagnosticKernelClient):
+        def execute(self, source, silent=False):
+            self.outcome = "success"
+            if source == code:
+                attempts.append(source)
+                if len(attempts) == 1:
+                    self.outcome = "error"
+            msg_id = super().execute(source, silent=silent)
+            if self.outcome == "error":
+                self.pending[-2]["content"] = {
+                    "ename": ename, "evalue": evalue,
+                    "traceback": [
+                        f"Cell In[1], line 1\n----> 1 {code}",
+                        "File report.py:3\n----> 3 assert \"ModuleNotFoundError: No module named 'numpy'\" in log",
+                    ],
+                }
+            return msg_id
+
+    env = SimpleNamespace(
+        _explicit_python=False, ensure_ready=AsyncMock(),
+        install_packages=AsyncMock(return_value=(True, "")),
+    )
+    session = (
+        session_type("s1", tmp_path, env)
+        if session_type is JupyterKernelSession
+        else session_type("s1", tmp_path)
+    )
+    session._kc = Client("success")
+    session._km = SimpleNamespace(is_alive=lambda: True)
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {"s1": session})
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    monkeypatch.setattr(tool, "_get_sandbox_env", lambda: env)
+
+    result = await tool.execute(code, session_id="s1")
+    if expected_package:
+        env.install_packages.assert_awaited_once_with([expected_package])
+        assert result.success and len(attempts) == 2
+    else:
+        env.install_packages.assert_not_awaited()
+        assert not result.success and len(attempts) == 1
+        assert f"Line 1: {code}" in result.error
+        assert "report.py:3: assert" in result.error
+        assert result.error.startswith(f"{ename}:")
+    assert (await tool.execute("print(123)", session_id="s1")).success

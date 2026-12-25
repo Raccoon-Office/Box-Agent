@@ -320,7 +320,8 @@ async def test_explicit_python_never_uses_shared_fallback_packages(execution, mo
 @pytest.mark.asyncio
 async def test_missing_business_package_does_not_modify_user_environment_automatically(execution, monkeypatch):
     tool, path = execution
-    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: ("", [], "ModuleNotFoundError: No module named 'pandas'"))
+    error = jupyter._MissingModuleError("ModuleNotFoundError: No module named 'pandas'", "pandas")
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: ("", [], error))
     install = AsyncMock()
     monkeypatch.setattr(jupyter.SandboxEnvironment, "install_packages", install)
     result = await tool.execute("import pandas", python_path=str(path))

@@ -654,7 +654,9 @@ async def test_execute_surfaces_package_not_allowed_guidance_and_manual_install_
     monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
 
     long_tb = "\n".join(f"  File 'mod_{i}.py', line {i}, in <module>" for i in range(30))
-    long_tb += "\nModuleNotFoundError: No module named 'pytesseract'"
+    long_tb = jupyter_tool._MissingModuleError(
+        long_tb + "\nModuleNotFoundError: No module named 'pytesseract'", "pytesseract",
+    )
     monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], long_tb)))
     tool._sessions["default"] = type(
         "StubSession",
@@ -691,7 +693,7 @@ async def test_execute_omits_unsafe_pip_command_for_crafted_module_name(
     monkeypatch.setattr(env, "ensure_ready", AsyncMock())
     monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
 
-    crafted_err = "ModuleNotFoundError: No module named 'evil;rm'"
+    crafted_err = jupyter_tool._MissingModuleError("ModuleNotFoundError: No module named 'evil;rm'", "evil;rm")
     monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], crafted_err)))
     tool._sessions["default"] = type(
         "StubSession",
@@ -725,11 +727,8 @@ async def test_execute_does_not_append_allowlist_notice_on_other_install_failure
     monkeypatch.setattr(env, "ensure_ready", AsyncMock())
     monkeypatch.setattr(env, "install_packages", AsyncMock(return_value=(False, "pip install timed out (120s)")))
     monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
-    monkeypatch.setattr(
-        tool,
-        "_execute_owned_code",
-        AsyncMock(return_value=("", [], "ModuleNotFoundError: No module named 'pandas'")),
-    )
+    error = jupyter_tool._MissingModuleError("ModuleNotFoundError: No module named 'pandas'", "pandas")
+    monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], error)))
     tool._sessions["default"] = type(
         "StubSession",
         (),
@@ -737,6 +736,7 @@ async def test_execute_does_not_append_allowlist_notice_on_other_install_failure
     )()
 
     result = await tool.execute("import pandas", session_id="default")
+    env.install_packages.assert_awaited_once_with(["pandas"])
     assert not result.success
     assert "PACKAGE_NOT_ALLOWED" not in result.error
     assert "-m pip install --target" not in result.error

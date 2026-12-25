@@ -353,6 +353,25 @@ finally:
 """
 
 
+class _MissingModuleError(str):
+    """Carry the missing import separately from model-facing diagnostics."""
+
+    module: str
+
+    def __new__(cls, text: str, module: str):
+        error = super().__new__(cls, text)
+        error.module = module
+        return error
+
+
+def _missing_module(content: Mapping[str, Any]) -> str | None:
+    message = content.get("evalue")
+    if content.get("ename") != "ModuleNotFoundError" or not isinstance(message, str):
+        return None
+    match = re.match(r"""No module named (['"])([^'"\r\n]+)\1""", message)
+    return match[2].split(".")[0] if match else None
+
+
 def _error_location(content: Mapping[str, Any], code: str) -> str:
     """Show only the innermost failing line traceable to the submitted cell."""
     frames = content.get("traceback")
@@ -1482,6 +1501,7 @@ except ImportError:
         output_dir = self.workspace / ".box-agent" / "tool-results"
         output = OutputCapture(output_dir)
         errors = OutputCapture(output_dir, "error")
+        missing_module = None
         images = []
 
         try:
@@ -1517,6 +1537,7 @@ except ImportError:
                             output.append(text)
 
                     elif msg_type == "error":
+                        missing_module = _missing_module(content)
                         errors.append(str(content.get("ename")))
                         errors.append(": ")
                         errors.append(str(content.get("evalue")))
@@ -1545,6 +1566,8 @@ except ImportError:
                 KERNEL_EXEC_TIMEOUT if not idle_received
                 else errors.finish().strip() or None
             )
+            if idle_received and error and missing_module:
+                error = _MissingModuleError(error, missing_module)
 
         except Exception as e:
             errors.append(f"Execution failed: {str(e)}")
@@ -1806,6 +1829,7 @@ except ImportError:
         output_dir = self.workspace / ".box-agent" / "tool-results"
         output = OutputCapture(output_dir)
         errors = OutputCapture(output_dir, "error")
+        missing_module = None
         images = []
 
         try:
@@ -1836,6 +1860,7 @@ except ImportError:
                             output.append(text)
 
                     elif msg_type == "error":
+                        missing_module = _missing_module(content)
                         errors.append(str(content.get("ename")))
                         errors.append(": ")
                         errors.append(str(content.get("evalue")))
@@ -1858,6 +1883,8 @@ except ImportError:
                 KERNEL_EXEC_TIMEOUT if not idle_received
                 else errors.finish().strip() or None
             )
+            if idle_received and error and missing_module:
+                error = _MissingModuleError(error, missing_module)
 
         except Exception as e:
             errors.append(f"Execution failed: {str(e)}")
@@ -2426,15 +2453,14 @@ If the user forbids installation, do not install packages or trigger environment
 
             # Auto-install missing modules and retry once
             install_notice: str | None = None
-            if error and "ModuleNotFoundError" in error and not env._explicit_python:
-                pkg = self._extract_missing_module(error)
-                if pkg:
-                    pip_name = self._MODULE_TO_PIP.get(pkg, pkg)
-                    ok, install_msg = await env.install_packages([pip_name])
-                    if ok:
-                        stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
-                    elif isinstance(install_msg, str) and install_msg.startswith("PACKAGE_NOT_ALLOWED:"):
-                        install_notice = self._format_package_not_allowed_notice(env, pip_name, install_msg)
+            if isinstance(error, _MissingModuleError) and not env._explicit_python:
+                pkg = error.module
+                pip_name = self._MODULE_TO_PIP.get(pkg, pkg)
+                ok, install_msg = await env.install_packages([pip_name])
+                if ok:
+                    stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
+                elif isinstance(install_msg, str) and install_msg.startswith("PACKAGE_NOT_ALLOWED:"):
+                    install_notice = self._format_package_not_allowed_notice(env, pip_name, install_msg)
 
             # Hard kernel timeout: the session's IOPub idle never arrived within
             # the per-call timeout, so the kernel is still busy. Discard the
@@ -2644,15 +2670,6 @@ If the user forbids installation, do not install packages or trigger environment
             )
             lines.append(f'  "{python_cmd}" -m pip install --target "{RUNTIME_PACKAGES_DIR}" {pip_name}')
         return "\n".join(lines)
-
-    @staticmethod
-    def _extract_missing_module(error: str) -> str | None:
-        """Extract module name from ModuleNotFoundError message."""
-        # Patterns: "No module named 'sklearn'" or "No module named 'sklearn.ensemble'"
-        m = re.search(r"No module named ['\"]([^'\"]+)['\"]", error)
-        if m:
-            return m.group(1).split(".")[0]
-        return None
 
     def _is_valid_code(self, code: str) -> bool:
         """Check if code is valid."""
