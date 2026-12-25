@@ -345,6 +345,7 @@ class ToolEngine:
         requests: Sequence[ToolInvocationRequest],
         *,
         wait_for_host_approval: bool = False,
+        apply_batch_timeout: bool = True,
     ) -> AsyncIterator[ToolEngineRecord]:
         """Run a bounded batch and retain all completed sibling results."""
         event_queue: asyncio.Queue[Any] = asyncio.Queue()
@@ -356,7 +357,7 @@ class ToolEngine:
         state = ToolExecutionState(last_activity_at=perf_counter())
 
         # A trusted hosted image batch uses per-request approval and HTTP timeouts.
-        timeout_seconds = None if wait_for_host_approval else self._batch_timeout_seconds
+        timeout_seconds = self._batch_timeout_seconds if apply_batch_timeout and not wait_for_host_approval else None
         windows: dict[int, ParallelToolWindow] = {}
         timed_out_invocations: set[int] = set()
         timeout_deadline = None

@@ -218,6 +218,15 @@ async def test_lone_read_ignores_parallel_deadline_even_after_write(tmp_path, wi
     assert "local" in results[-1].content
 
 
+async def test_rejected_peer_does_not_turn_one_read_into_a_timed_batch(tmp_path):
+    reader = ReadTool(str(tmp_path), allow_full_access=False)
+    (tmp_path / "sample").write_text("local")
+    results = await batch([(reader, {"path": "sample"}), (reader, {})],
+                          parallel_tool_timeout_seconds=1e-9)
+    assert results[0].success and "local" in results[0].content
+    assert not results[1].success and "path" in results[1].error
+
+
 async def test_read_group_larger_than_capacity_refills_as_calls_finish(tmp_path, monkeypatch):
     reader = ReadTool(str(tmp_path), allow_full_access=False)
     third_started = asyncio.Event()
