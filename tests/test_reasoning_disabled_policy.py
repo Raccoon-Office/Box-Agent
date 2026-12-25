@@ -317,7 +317,7 @@ async def test_direct_agent_child_thinking_reaches_sdk_wire_across_turns(tmp_pat
     async with wire_client(policy=policy, respond=respond) as (client, _):
         read = ReadTool(workspace_dir=str(tmp_path))
         child = SubAgentTool(llm=client, parent_tools={"read_file": read}, workspace_dir=str(tmp_path))
-        agent = Agent(llm_client=client, system_prompt="Be concise", tools=[read, child],
+        agent = Agent(llm_client=client, system_prompt="Be concise", tools=[read, child], tool_interface_version=1,
             workspace_dir=str(tmp_path), max_steps=3)
         for enabled in (True, False):
             agent.thinking_enabled = enabled

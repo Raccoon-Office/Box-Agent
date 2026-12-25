@@ -37,7 +37,7 @@ async def test_hit_lists_same_connector_across_servers_without_activating_siblin
     catalog.replace_server("notes", [FakeMCPTool("notes_list", "notes", connector_id="notes")])
     search, manager, active = make_search(catalog, stable=stable)
 
-    result = await search.execute(query=generate.name, server_name="images", top_k=1)
+    result = await search.execute(queries=[generate.name], server_name="images", top_k=1)
     payload = json.loads(result.content)
     group, = payload["connector_catalogs"]
     assert result.success
@@ -141,7 +141,7 @@ async def test_catalog_excludes_app_only_hidden_conflicting_and_protected_tools(
     catalog.replace_server("seko", tools)
     catalog.replace_server("other", [FakeMCPTool("duplicate", "other")])
     search, manager, _ = make_search(catalog, protected=frozenset({"bash"}))
-    manager._stable_visibility = lambda name: name != "hidden"
+    manager._stable_visibility = lambda tool: tool.name != "hidden"
 
     payload = json.loads((await search.execute(tool_names=["generate"])).content)
     catalog_field = "connector_catalogs" if connector_id else "server_catalogs"
@@ -187,7 +187,7 @@ async def test_catalog_excludes_unauthorized_hidden_conflicting_and_protected_to
     search, manager, _ = make_search(
         catalog, allowed=lambda: frozenset(allowed), protected=frozenset({"bash"}),
     )
-    manager._stable_visibility = lambda name: name != "hidden"
+    manager._stable_visibility = lambda tool: tool.name != "hidden"
 
     payload = json.loads((await search.execute(tool_names=["generate", "secret"])).content)
     assert payload["connector_catalogs"][0]["tools"] == [{"tool_name": "generate", "purpose": ""}]
@@ -233,7 +233,7 @@ async def test_visibility_change_resends_current_catalog(with_connector):
     ])
     search, manager, _ = make_search(catalog)
     hidden = set()
-    manager._stable_visibility = lambda name: name not in hidden
+    manager._stable_visibility = lambda tool: tool.name not in hidden
     await search.execute(tool_names=["generate"])
     hidden.add("status")
     reduced = json.loads((await search.execute(tool_names=["generate"])).content)

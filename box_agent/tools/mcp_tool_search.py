@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..tool_interface import discovery_guidance, is_tool_catalog
 from ..tool_result_storage import DEFAULT_MAX_RESULT_SIZE_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, build_tool_name_index
 from .local_tool_exposure import v2_capability_hints
@@ -20,9 +21,11 @@ from .mcp_tool_catalog import MCPToolCatalog, MCPToolEntry, _normalize, get_mcp_
 
 if TYPE_CHECKING:
     from ..schema import Message
-    from .engine.contracts import ToolDefinitionView
+    from .engine.contracts import PreparedTools, ToolDefinitionView
 
 TOOL_SEARCH_NAME = "tool_search"
+_NAMED_SCHEMA_LIMIT = 10
+_UNMATCHED_NAMES_BUDGET_CHARS = 4_096
 _DISCOVERY_ENTRY_BUDGET_CHARS = 48_000
 _SERVER_INSTRUCTIONS_FIELD = "mcp_server_instructions"
 _SERVER_INSTRUCTIONS_BUDGET_CHARS = 4_096
@@ -54,6 +57,41 @@ _LOCAL_ACTIVATION_COMPANIONS = {
     "search_skillhub": "install_skillhub_skill",
     "install_skillhub_skill": "search_skillhub",
 }
+
+
+def _unmatched_names(names: list[str]) -> str:
+    """Echo complete names within the JSON text budget and account for any omissions."""
+    kept = []
+    remaining = _UNMATCHED_NAMES_BUDGET_CHARS
+    for name in names:
+        if len(name) > remaining:
+            continue
+        size = len(json.dumps(name, ensure_ascii=False)) - 2 + (2 if kept else 0)
+        if size <= remaining:
+            kept.append(name)
+            remaining -= size
+    omitted = len(names) - len(kept)
+    if not kept:
+        return f"{omitted} tool name(s) omitted due to size"
+    return ", ".join(kept) + (f" and {omitted} more (omitted due to size)" if omitted else "")
+
+
+def _bounded_summaries(items: list[dict], remaining: int) -> list[dict]:
+    """Keep full descriptions when possible, then use catalog-length summaries."""
+    for shorten in (False, True):
+        kept = []
+        available = remaining
+        for item in items:
+            if shorten and len(item["description"]) > _TOOL_PURPOSE_CHARS:
+                item = {**item, "description": item["description"][:_TOOL_PURPOSE_CHARS - 1] + "…"}
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
+            if size > available:
+                break
+            kept.append(item)
+            available -= size
+        if len(kept) == len(items):
+            return kept
+    return kept
 
 
 def _status_terms(text: str) -> set[str]:
@@ -173,8 +211,11 @@ def _visible_server_instruction_keys(messages: Iterable[Message]) -> set[tuple[s
     return visible
 
 
-def _tool_call_description(tool_ref: str, parameters: dict, *, tool: Tool) -> dict:
+def _tool_call_description(tool_ref: str | None, parameters: dict, *, tool: Tool) -> dict:
     """Pair a capability schema with its actual provider-facing entry point."""
+    if tool_ref is None:
+        return {"input_schema": parameters}
+    example = getattr(tool, "call_example_arguments", None)
     descriptor = {
         "tool_ref": tool_ref,
         "input_schema": parameters,
@@ -184,7 +225,6 @@ def _tool_call_description(tool_ref: str, parameters: dict, *, tool: Tool) -> di
             "arguments_json matching input_schema. Do not call the display name directly."
         ),
     }
-    example = getattr(tool, "call_example_arguments", None)
     if example is not None:
         descriptor["call_example"] = {
             "tool_ref": tool_ref,
@@ -232,7 +272,12 @@ class ToolSearchTool(Tool):
         self._activated = activated
         self._protected_names_provider = protected_names_provider
         self._allowed_connector_ids_provider = allowed_connector_ids_provider
-        self._connector_discovery = connector_discovery
+        self._connector_catalog = connector_discovery
+        # Recommendation-capable hosts handle setup in search_connectors.
+        self._connector_discovery = (
+            None if connector_discovery is not None and connector_discovery.recommendation_supported
+            else connector_discovery
+        )
         self._user_mcp_status_provider = user_mcp_status_provider
         self._readiness_timeout = readiness_timeout
         self._local_tools_provider = local_tools_provider
@@ -244,18 +289,25 @@ class ToolSearchTool(Tool):
         ] = {}
         self._seen_server_instructions: set[tuple[str, str]] = set()
 
-    def _entry_is_allowed(self, entry) -> bool:
+    def _connector_grants(self, entries: tuple[MCPToolEntry, ...]) -> tuple[frozenset[str] | None, str | None]:
+        """Read grants once per directory or search. Execution checks them again."""
+        if self._allowed_connector_ids_provider is None:
+            return None, None
+        if self._connector_catalog is None and not any(entry.connector_id for entry in entries):
+            return frozenset(), None
+        try:
+            return self._allowed_connector_ids_provider(), None
+        except Exception:
+            return frozenset(), "Connector status unavailable."
+
+    def _entry_is_allowed(self, entry: MCPToolEntry, allowed_ids: frozenset[str] | None) -> bool:
         if entry.server_name and self._catalog.is_server_refreshing(entry.server_name):
             return False
         if not mcp_tool_allows(entry.tool, "model"):
             return False
         if self.model_tool_filter is not None and not self.model_tool_filter(entry.tool):
             return False
-        if entry.connector_id is None:
-            return True
-        if self._allowed_connector_ids_provider is None:
-            return True
-        return entry.connector_id in self._allowed_connector_ids_provider()
+        return entry.connector_id is None or allowed_ids is None or entry.connector_id in allowed_ids
 
     @staticmethod
     def _plugin_candidates(queries: list[str]) -> list[dict]:
@@ -279,6 +331,14 @@ class ToolSearchTool(Tool):
                 break
         return candidates
 
+    def _user_mcp_statuses(self) -> list[Mapping[str, Any]]:
+        if self._user_mcp_status_provider is None:
+            return []
+        try:
+            return [row for row in self._user_mcp_status_provider() if isinstance(row, Mapping)]
+        except Exception:
+            return []
+
     def _matching_user_mcp_statuses(
         self,
         *,
@@ -286,17 +346,10 @@ class ToolSearchTool(Tool):
         server_name: str | None,
     ) -> list[dict[str, Any]]:
         """Find unready custom MCP servers matching a search or explicit server lookup."""
-        if self._user_mcp_status_provider is None:
-            return []
-        try:
-            raw_statuses = list(self._user_mcp_status_provider())
-        except Exception:
-            return []
         entries = [
             item
-            for raw in raw_statuses
-            if isinstance(raw, Mapping)
-            and (item := _normalize_user_mcp_status(raw)) is not None
+            for raw in self._user_mcp_statuses()
+            if (item := _normalize_user_mcp_status(raw)) is not None
         ]
         if not entries:
             return []
@@ -344,7 +397,72 @@ class ToolSearchTool(Tool):
         receipt = result.raw_output or {}
         return receipt.get("type") == "connector_action_required" and receipt.get("wait_for_user") is True
 
-    def _add_tool_catalogs(self, payload: dict, protected_names: frozenset[str]) -> None:
+    def _searchable_locals(self) -> dict[str, Tool]:
+        return {
+            tool.name: tool
+            for tool in (
+                self._local_tools_provider() if self._local_tools_provider is not None else ()
+            )
+            if getattr(tool, "mcp_tool_id", None) is None and tool.name != TOOL_SEARCH_NAME
+            and (self.model_tool_filter is None or self.model_tool_filter(tool))
+            and (self._stable_manager is None or self._stable_manager.is_discoverable(tool))
+        }
+
+    def _protected_names(self, local_tools: dict[str, Tool]) -> frozenset[str]:
+        return frozenset(build_tool_name_index(local_tools.values())) | (
+            self._protected_names_provider()
+            if self._protected_names_provider is not None
+            else frozenset()
+        )
+
+    def catalog_description(
+        self, entries: tuple[MCPToolEntry, ...], described: set[str], previous: str | None,
+        host_status: str | None = None, *, native_names: frozenset[str] = frozenset(),
+    ) -> str | None:
+        """Combine trusted service metadata with this session's searchable tools."""
+        from ..connector_context import legacy_connector_entries
+        from .tool_catalog import render_tool_catalog
+
+        local_tools = self._searchable_locals()
+        protected = self._protected_names(local_tools)
+        local = sorted(local_tools.keys() - described - native_names)
+        allowed_ids, error = self._connector_grants(entries)
+        discovery = self._connector_catalog
+        connectors = {}
+        if not error and discovery is not None and discovery.available:
+            try:
+                connectors = discovery.catalog_entries(lambda: allowed_ids or frozenset())
+            except Exception:
+                error = "Connector status unavailable."
+        elif not error and host_status:
+            if discovery is not None or "\nstatus: unavailable\n" in host_status:
+                error = "Connector status unavailable."
+            else:
+                connectors = legacy_connector_entries(host_status)
+        visible = []
+        for entry in entries:
+            if (entry.name_conflict or entry.model_name in protected or entry.model_name in native_names
+                    or not self._entry_is_allowed(entry, allowed_ids=allowed_ids)
+                    or not self._stable_manager.is_discoverable(entry.tool)):
+                continue
+            if entry.connector_id:
+                service = connectors.get(entry.connector_id)
+                if (error or (discovery is not None and service is None)
+                        or (service and service["status"] != "connected")):
+                    continue
+            visible.append(entry)
+        if not local and not visible and not connectors and not error and previous is None:
+            return None
+        descriptions = {
+            row["name"]: row["description"] for row in self._user_mcp_statuses()
+            if isinstance(row.get("name"), str) and isinstance(row.get("description"), str)
+            and row.get("owner", "user") == "user" and row.get("state") == "connected"
+        } if any(not entry.connector_id for entry in visible) else {}
+        return render_tool_catalog(local, visible, connectors=connectors, server_descriptions=descriptions, error=error)
+
+    def _add_tool_catalogs(
+        self, payload: dict, protected_names: frozenset[str], allowed_ids: frozenset[str] | None,
+    ) -> None:
         """Append bounded sibling metadata without activating or issuing refs."""
         connector_ids = {
             item["connector_id"] for item in payload["activated"]
@@ -369,7 +487,7 @@ class ToolSearchTool(Tool):
                     (entry for entry in snapshot
                      if (entry.connector_id == identity if scope == "connector_id"
                          else entry.connector_id is None and entry.server_name == identity)
-                     and self._entry_is_allowed(entry)
+                     and self._entry_is_allowed(entry, allowed_ids)
                      and not entry.name_conflict and entry.model_name not in protected_names
                      and entry.model_name != TOOL_SEARCH_NAME
                      and (self._stable_manager is None
@@ -407,7 +525,7 @@ class ToolSearchTool(Tool):
                 label = "Connector" if scope == "connector_id" else "MCP server"
                 payload[f"{catalog_field}_notice"] = (
                     f"{label} catalogs contain names and short purposes only; listing a tool "
-                    "does not activate it or issue a tool_ref. Search exact tool_names for "
+                    "does not activate it. Search exact tool_names for "
                     "complete schemas. Omitted entries can still be found through tool_search."
                 )
 
@@ -417,113 +535,63 @@ class ToolSearchTool(Tool):
 
     @property
     def description(self) -> str:
+        route = "Call activated tools by name on the next step."
         if self._stable_manager is not None:
-            return (
-                "Search allowed tools before invoking deferred capabilities. "
-                "When the name is known, use tool_names with exact names; "
-                "otherwise use queries with short capability terms. "
-                "Returned complete input_schema and tool_ref values may be used with call_tool "
-                "on the next model step: pass tool_ref and arguments_json matching input_schema. "
-                "Do not call deferred names directly or guess their parameters. "
-                "This search does not execute the target; "
-                "current availability and permissions are checked at discovery and execution. "
+            route = (
+                "total counts distinct matches before top_k plus required companions. "
+                f"activate counts complete definitions (up to {_NAMED_SCHEMA_LIMIT}). "
+                "Request tool_names for hits without input_schema before using call_tool(name, arguments)."
+                if self._stable_manager.by_name else
+                "Use call_tool with the returned tool_ref and arguments_json matching input_schema."
             )
         return (
-            "Search allowed local utilities and the connected deferred MCP catalog "
-            "by capability. Local utilities include file append, diagnostics, "
-            "todo tracking, goals, memory, scheduling and integrations when available. Every hit "
-            "returned by this call is immediately activated for this session and "
-            "only those activated hits are added to the next model step; other "
-            "deferred catalog schemas are not exposed, while alwaysLoad tools remain "
-            "visible without search. Use query for one keyword search, queries for "
-            "independent bilingual or synonymous searches, or tool_names to activate "
-            "only exact catalog IDs, model-facing names, or unique original MCP names. "
-            "Passing only server_name activates all tools from that one enabled server. "
-            "Provide at least one non-empty query, queries, tool_names, server_name, or "
-            "connector input; they may be combined. Prefer short capability, server, "
-            "connector, or tool "
-            "keywords; task-specific operands are tolerated but should be omitted "
-            "when possible. Passing only connector activates all tools owned by "
-            "the uniquely matched enabled connector. Set top_k to however many "
-            "matching tool schemas the task actually needs, including ten or more "
-            "when appropriate. "
-            "A query hit may activate a protocol-required companion, such as the "
-            "snapshot paired with managed browser navigation, in addition to top_k. "
-            "The response reports catalog_tool_count for the applied server scope, "
-            "matched_count after query limits, and activated_count after conflict "
-            "filtering; these counts remain MCP-only, with local counts reported "
-            "separately. server_name selects only MCP tools. Never infer the catalog "
-            "total from top_k or matched_count. "
-            "This search activates tools but does not execute them."
+            "Find local or MCP tools by exact tool_names, capability queries, server_name or connector. "
+            "Search does not execute tools. " + route
         )
 
     @property
     def parameters(self) -> dict:
-        # Some providers reject top-level unions. execute() checks that at
-        # least one search input is non-empty before accessing the catalog.
+        # Avoid provider-incompatible top-level unions. Validate empty searches in execute.
         return {
             "type": "object",
             "properties": {
-                "query": {
-                    "type": "string",
-                    "description": (
-                        "One capability, action, server, or tool keyword query (compatibility); "
-                        "prefer queries for independent alternatives."
-                    ),
-                },
                 "queries": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                    "description": (
-                        "Independent Chinese, English, synonym, or exact capability phrases, "
-                        "merged by each tool's best relevance; prefix matches work and "
-                        "unmatched task operands are tolerated."
-                    ),
+                    "type": "array", "items": {"type": "string"}, "minItems": 1,
+                    "description": "One or more short capability phrases. Results are merged.",
                 },
                 "tool_names": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                    "description": (
-                        "Exact tool IDs, model-facing names, or unique original MCP names to "
-                        "activate (mcp:server/tool, server/tool, or a tools/list name); no fuzzy "
-                        "fallback, and unlisted catalog tools are not activated."
-                    ),
+                    "type": "array", "items": {"type": "string"}, "minItems": 1,
+                    "description": "Exact names or IDs. Takes precedence over queries.",
                 },
                 "server_name": {
                     "type": "string",
-                    "description": (
-                        "Exact internal MCP server name. Alone, activates all tools of that "
-                        "enabled server; with query, connector, or tool_names, narrows discovery."
-                    ),
+                    "description": "Limit to one MCP server. Alone, fetch its tools.",
                 },
                 "connector": {
                     "type": "string",
                     "description": (
-                        "Connector ID from connector_candidates, or unique display-name text. "
-                        "On its own, activates ready authorized MCP tools or returns a host setup request. "
-                        "With query, server_name, or tool_names, narrows discovery without requesting setup."
+                        "Limit to one connector ID or unique name. Alone, fetch its tools or request setup."
                         if self._connector_discovery is not None else
-                        "Connector ID or unique display name from <connector-status> "
-                        "(e.g. pkulaw, 北大法宝). Alone, activates all tools of that enabled "
-                        "connector; with query, server_name, or tool_names, narrows discovery."
+                        "Limit to one connected connector ID or unique name. Alone, fetch its tools."
                     ),
                 },
                 "top_k": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 1,
-                    "description": (
-                        "Exact maximum query matches to return and activate (ignored for tool_names "
-                        "and server-only activation); any positive count the task needs, no small "
-                        "fixed cap. Protocol-required companions may also be activated; other "
-                        "unreturned catalog tools are not."
-                    ),
+                    "type": "integer", "minimum": 1, "default": 1,
+                    "description": "Maximum matches for queries, excluding required companion tools.",
                 },
             },
             "additionalProperties": False,
         }
+
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Accept historical singular searches without advertising a second input."""
+        if not isinstance(arguments, dict) or "query" not in arguments:
+            return arguments
+        if "queries" in arguments and (not isinstance(arguments["queries"], list) or not arguments["queries"]):
+            return arguments
+        normalized = arguments.copy()
+        normalized["queries"] = [normalized.pop("query"), *arguments.get("queries", [])]
+        return normalized
 
     async def _invoke_validated(
         self,
@@ -531,14 +599,74 @@ class ToolSearchTool(Tool):
         *,
         context: ToolInvocationContext | None,
     ) -> ToolResult:
-        return await self.execute(
-            **arguments,
+        issued: dict[str, str] = {}
+        result = await self.execute(
+            **arguments, _issued=issued,
             managed_browser_click_requested=bool(context and context.managed_browser_click_requested),
+        )
+        if issued and context and context.parent_tool_call_id:
+            self._stable_manager._issued_search_calls[context.parent_tool_call_id] = issued
+        return result
+
+    @staticmethod
+    def _named_result(
+        payload: dict, *, total: int | None = 0, error: str | None = None, receipt: dict | None = None,
+    ) -> ToolResult:
+        """Give the model the same compact JSON on both success and failure."""
+        result = {}
+        notices = []
+        tools = payload.get("activated")
+        if tools:
+            result["tools"] = tools + payload.get("summaries", [])
+            if "summaries" in payload:
+                limit = "character limit" if payload.get("omitted_for_size_count") else f"{_NAMED_SCHEMA_LIMIT} definitions"
+                notices.append(
+                    f"Schema budget reached ({limit}). "
+                    "Search exact tool_names for entries without input_schema."
+                )
+                if payload["omitted_summaries"]:
+                    notices.append(f"{payload['omitted_summaries']} more matches omitted. Narrow the search.")
+            if _SERVER_INSTRUCTIONS_FIELD in payload:
+                result[_SERVER_INSTRUCTIONS_FIELD] = payload[_SERVER_INSTRUCTIONS_FIELD]
+        else:
+            # Setup and lazy-plugin matches are actionable, but have no callable schema yet.
+            for field in ("connector_candidates", "plugin_candidates"):
+                if payload.get(field):
+                    result[field] = payload[field]
+            if result:
+                notices.append(payload["notice"])
+        problems = []
+        if payload.get("missing"):
+            problems.append("No matching tools for " + _unmatched_names(payload["missing"]) + ".")
+        if payload.get("pending_tool_names"):
+            problems.append("MCP still loading for " + _unmatched_names(payload["pending_tool_names"]) + ".")
+        for conflict in payload.get("conflicts", ()):
+            problems.append(f"Name conflict for {conflict['name']} on {conflict['server_name']} ({conflict['error']}).")
+        if payload.get("oversized_schema_count"):
+            problems.append("A tool schema exceeds the size limit.")
+        if not result:
+            for status in payload.get("mcp_server_statuses", ()):
+                state = "has no tools" if status["status"] == "connected" else "is " + status["status"]
+                problems.append(f"MCP server {status['server_name']} {state} ({status['action']}).")
+            if not problems:
+                problems.append(error or payload.get("notice") or "No matching tools found.")
+        success = bool(result)
+        if tools and payload.get("state") == "partial_catalog_loading" and not payload.get("pending_tool_names"):
+            notices.append("Some MCP servers are still loading. More tools may become available.")
+        if notices:
+            result["notice"] = " ".join(notices)
+        if problems:
+            result["error"] = " ".join(problems)
+        if total is not None:
+            result = {"total": total, "activate": len(tools or ()), **result}
+        content = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        return ToolResult(
+            success=success, content=content, error=None if success else result["error"],
+            model_context=None if success else content, raw_output=receipt,
         )
 
     async def execute(
         self,
-        query: str | None = None,
         queries: list[str] | None = None,
         tool_names: list[str] | None = None,
         server_name: str | None = None,
@@ -546,7 +674,9 @@ class ToolSearchTool(Tool):
         top_k: int = 1,
         *,
         managed_browser_click_requested: bool = False,
+        _issued: dict[str, str] | None = None,
     ) -> ToolResult:
+        named = self._stable_manager is not None and self._stable_manager.by_name
         normalized_server_name = (
             server_name.strip()
             if isinstance(server_name, str) and server_name.strip()
@@ -554,7 +684,7 @@ class ToolSearchTool(Tool):
         )
         normalized_queries = [
             item
-            for item in ([query] if query else []) + (queries or [])
+            for item in queries or []
             if isinstance(item, str) and item.strip()
         ]
         normalized_tool_names = [
@@ -568,7 +698,6 @@ class ToolSearchTool(Tool):
             else None
         )
         search_input = {
-            "query": query,
             "queries": normalized_queries,
             "tool_names": normalized_tool_names,
             "server_name": normalized_server_name,
@@ -589,6 +718,8 @@ class ToolSearchTool(Tool):
             and not server_direct
             and not connector_direct
         ):
+            if named:
+                return self._named_result({}, error="Provide queries, tool_names, server_name or connector.")
             payload = {
                 "success": False,
                 **search_input,
@@ -599,7 +730,7 @@ class ToolSearchTool(Tool):
                 "activated": [],
                 "conflicts": [],
                 "missing": [],
-                "notice": "Provide query, queries, exact tool_names, server_name, or connector.",
+                "notice": "Provide queries, exact tool_names, server_name, or connector.",
             }
             error = "Tool search input is empty."
             return ToolResult(
@@ -609,15 +740,7 @@ class ToolSearchTool(Tool):
                 model_context=f"Error: {error} {payload['notice']}",
             )
 
-        local_tools = {
-            tool.name: tool
-            for tool in (
-                self._local_tools_provider() if self._local_tools_provider is not None else ()
-            )
-            if getattr(tool, "mcp_tool_id", None) is None and tool.name != TOOL_SEARCH_NAME
-            and (self.model_tool_filter is None or self.model_tool_filter(tool))
-            and (self._stable_manager is None or self._stable_manager.is_discoverable(tool))
-        }
+        local_tools = self._searchable_locals()
         local_index = {
             _normalize(name): tool
             for name, tool in build_tool_name_index(local_tools.values()).items()
@@ -636,9 +759,8 @@ class ToolSearchTool(Tool):
                         activate_deferred_plugin(target), self._readiness_timeout,
                     )
                 except (ValueError, asyncio.TimeoutError):
-                    return ToolResult(success=False, content="", error=(
-                        "Plugin unavailable, changed, or still starting. Check its status and retry tool_search."
-                    ))
+                    error = "Plugin unavailable, changed, or still starting. Check its status and retry tool_search."
+                    return self._named_result({}, error=error) if named else ToolResult(success=False, error=error)
 
         # Desktop discovery always searches already published schemas, even for
         # explicit server and connector lookups. Only legacy MCP-only consumers
@@ -649,17 +771,19 @@ class ToolSearchTool(Tool):
             await self._catalog.wait_for_first_tools(self._readiness_timeout)
             mcp_ready = not self._catalog.loading
 
+        entries = self._catalog.snapshot()
+        allowed_ids, grant_error = self._connector_grants(entries)
         resolved_connector_id = (
             self._catalog.resolve_connector_id(
                 normalized_connector,
-                entry_filter=self._entry_is_allowed,
+                entry_filter=lambda entry: self._entry_is_allowed(entry, allowed_ids),
             )
             if normalized_connector
             else None
         )
 
         def entry_is_in_scope(entry) -> bool:
-            if not self._entry_is_allowed(entry):
+            if not self._entry_is_allowed(entry, allowed_ids):
                 return False
             if self._stable_manager is not None and not self._stable_manager.is_discoverable(entry.tool):
                 return False
@@ -683,10 +807,13 @@ class ToolSearchTool(Tool):
             )
             for name, tool in scoped_locals.items()
         }
-        mcp_entries = tuple(
-            entry for entry in self._catalog.snapshot()
-            if entry_is_in_scope(entry)
-        )
+        mcp_entries = tuple(entry for entry in entries if entry_is_in_scope(entry))
+        # A connector may still have live tools while one of its servers is restarting.
+        if named and not mcp_ready and mcp_entries:
+            if normalized_server_name:
+                mcp_ready = True
+            elif resolved_connector_id:
+                mcp_ready = not self._catalog.is_connector_refreshing(resolved_connector_id)
         catalog_tool_count = len(mcp_entries) if mcp_ready else None
         missing: list[str] = []
         pending: list[str] = []
@@ -713,17 +840,18 @@ class ToolSearchTool(Tool):
                         seen_ids.add(entry.tool_id)
         else:
             hits = self._catalog.search_many(
-                normalized_queries, server_name=normalized_server_name, top_k=top_k,
+                normalized_queries, server_name=normalized_server_name, top_k=None,
                 entries=(*mcp_entries, *local_entries.values()),
                 entry_filter=entry_is_in_scope,
             )
+        # Keep the complete, permission-filtered match set for counts only.
+        # Only selected hits can issue schemas or pull in required companions.
+        matched_ids = {entry.tool_id for entry in hits} if named else set()
+        if normalized_queries and not normalized_tool_names:
+            hits = hits[:max(1, top_k)]
         query_matched_count = sum(not entry.tool_id.startswith("local:") for entry in hits)
         local_matched_count = len(hits) - query_matched_count
-        protected_names = frozenset(build_tool_name_index(local_tools.values())) | (
-            self._protected_names_provider()
-            if self._protected_names_provider is not None
-            else frozenset()
-        )
+        protected_names = self._protected_names(local_tools)
         hit_ids = {entry.tool_id for entry in hits}
         companion_entries = []
         if not server_direct and not connector_direct:
@@ -759,6 +887,7 @@ class ToolSearchTool(Tool):
                         hits.append(companion)
                         companion_entries.append(companion)
         activated_results = []
+        summaries = []
         activated_mcp_tools = []
         conflicts = []
         local_activated_count = 0
@@ -777,7 +906,19 @@ class ToolSearchTool(Tool):
                               else "duplicate model-facing tool name"),
                 })
                 continue
-            if local:
+            if named:
+                item = {"name": entry.model_name, "description": entry.tool.description}
+                # Use the public search scope, without echoing an explicit filter
+                # or exposing a connector's underlying MCP routing as its identity.
+                if entry.connector_id is not None:
+                    if not normalized_connector:
+                        item["connector"] = entry.connector_id
+                elif not local and not normalized_server_name:
+                    item["server_name"] = entry.server_name
+                if len(activated_results) >= _NAMED_SCHEMA_LIMIT:
+                    summaries.append(item)
+                    continue
+            elif local:
                 already_active = self._activated_local.get(entry.model_name) is entry.tool
                 item = {"name": entry.model_name, "source": "local",
                         "description": entry.tool.description, "already_active": already_active}
@@ -789,7 +930,7 @@ class ToolSearchTool(Tool):
                         "remote_name": entry.remote_name, "description": entry.tool.description,
                         "already_active": already_active}
             if self._stable_manager is not None:
-                placeholder = "tool:v1:" + "x" * 32
+                placeholder = None if self._stable_manager.by_name else "tool:v1:" + "x" * 32
                 preview = {**item, **_tool_call_description(placeholder, entry.tool.parameters, tool=entry.tool)}
                 size = len(json.dumps(preview, ensure_ascii=False)) + 2
                 if size > _DISCOVERY_ENTRY_BUDGET_CHARS:
@@ -797,10 +938,16 @@ class ToolSearchTool(Tool):
                     continue
                 if entry_chars + size > _DISCOVERY_ENTRY_BUDGET_CHARS:
                     omitted_count += 1
+                    if named:
+                        summaries.append(item)
                     continue
                 entry_chars += size
-                item.update(self._stable_manager.describe(entry.tool, entry.generation))
-                self._stable_manager._remember_search_descriptor(item)
+                ref, details = self._stable_manager._describe(entry.tool, entry.generation)
+                item.update(details)
+                canonical = self._stable_manager._canonical_descriptor(item)
+                self._stable_manager._pending_search_descriptors.setdefault(ref, set()).add(canonical)
+                if self._stable_manager.by_name and _issued is not None:
+                    _issued[canonical] = ref
             if local:
                 self._activated_local[entry.model_name] = entry.tool
                 local_activated_count += 1
@@ -812,55 +959,56 @@ class ToolSearchTool(Tool):
                     activated_mcp_tools.append(entry.tool)
             activated_results.append(item)
         payload = {
-            "success": not conflicts or bool(activated_results),
-            **search_input,
-            "catalog_tool_count": catalog_tool_count,
-            "matched_count": query_matched_count,
-            "companion_count": len(companion_entries),
-            "activated_count": len(activated_results) - local_activated_count,
             "activated": activated_results,
             "conflicts": conflicts,
             "missing": missing,
-            "notice": (
-                f"Activated {len(activated_results)} returned or required companion "
-                "tool(s) for this session. Only these hits, their protocol-required "
-                "companions, and explicit eager tools are callable by their real name "
-                "on the next step; other catalog tools are not activated by these hits."
-                if activated_results
-                else (
-                    "Matching tools have conflicting model-facing names."
-                    if conflicts
-                    else (
-                        "No exact MCP tools found for the requested tool_names."
-                        if normalized_tool_names
-                        else "No matching MCP tools found."
-                    )
-                )
-            ),
+            "notice": "No matching tools found.",
         }
         if self._stable_manager is not None:
             payload["omitted_for_size_count"] = omitted_count
             payload["oversized_schema_count"] = oversized_count
+        if not named:
+            # Older sessions still consume activation counters and per-hit catalogs.
+            payload.update(
+                search_input,
+                success=not conflicts or bool(activated_results),
+                catalog_tool_count=catalog_tool_count,
+                matched_count=query_matched_count,
+                companion_count=len(companion_entries),
+                activated_count=len(activated_results) - local_activated_count,
+            )
+            if self._local_tools_provider is not None:
+                payload.update(
+                    local_tool_count=len(scoped_locals),
+                    local_matched_count=local_matched_count,
+                    local_activated_count=local_activated_count,
+                    mcp_state="ready" if mcp_ready else "loading",
+                )
             if oversized_count or omitted_count:
                 payload["notice"] = (
                     "Some complete tool schemas were omitted due to the size limit. "
                     "Search exact tool_names or use a smaller top_k; an individually oversized schema cannot be delivered."
                 )
             elif activated_results:
-                payload["notice"] = "Use the returned tool_ref with call_tool on the next model step."
-        if self._local_tools_provider is not None:
-            payload.update(
-                local_tool_count=len(scoped_locals),
-                local_matched_count=local_matched_count,
-                local_activated_count=local_activated_count,
-                mcp_state="ready" if mcp_ready else "loading",
-            )
+                payload["notice"] = (
+                    discovery_guidance(2).strip() if self._stable_manager is not None else
+                    f"Activated {len(activated_results)} returned or required companion "
+                    "tool(s) for this session. Only these hits, their protocol-required "
+                    "companions, and explicit eager tools are callable by their real name "
+                    "on the next step; other catalog tools are not activated by these hits."
+                )
+            elif conflicts:
+                payload["notice"] = "Matching tools have conflicting model-facing names."
+            elif normalized_tool_names:
+                payload["notice"] = "No exact MCP tools found for the requested tool_names."
+            else:
+                payload["notice"] = "No matching MCP tools found."
         if self._stable_manager is not None:
             # Echoed query and diagnostic metadata must not defeat the result budget.
-            for key in ("query", "server_name", "connector", "resolved_connector_id"):
+            for key in ("server_name", "connector", "resolved_connector_id"):
                 if isinstance(payload.get(key), str):
                     payload[key] = payload[key][:256]
-            for key in ("queries", "tool_names", "missing", "conflicts"):
+            for key in (("conflicts",) if named else ("queries", "tool_names", "missing", "conflicts")):
                 values = payload.get(key)
                 if not isinstance(values, list):
                     continue
@@ -871,20 +1019,20 @@ class ToolSearchTool(Tool):
                     for item in values[:12]
                 ]
         connector_receipt = None
-        if (self._connector_discovery is not None and normalized_server_name is None
-                and not normalized_tool_names):
+        need_candidates = not named or not activated_results
+        if (need_candidates and self._connector_discovery is not None and not grant_error
+                and normalized_server_name is None and not normalized_tool_names):
             connector_receipt = self._connector_discovery.augment(
                 payload, queries=normalized_queries, connector=normalized_connector,
                 exact_request=connector_direct,
-                live_mcp_ids=(self._allowed_connector_ids_provider()
-                              if self._allowed_connector_ids_provider is not None else frozenset()),
+                live_mcp_ids=allowed_ids or frozenset(),
             )
         user_mcp_statuses = (
             self._matching_user_mcp_statuses(
                 queries=normalized_queries,
                 server_name=normalized_server_name,
             )
-            if normalized_connector is None and not normalized_tool_names
+            if need_candidates and normalized_connector is None and not normalized_tool_names
             else []
         )
         has_actionable_user_mcp_statuses = any(
@@ -910,7 +1058,8 @@ class ToolSearchTool(Tool):
                     f"{payload['notice']} Other MCP servers are still loading; retry "
                     "tool_search after the runtime readiness update if you need other tools."
                 )
-        if discover_plugins and normalized_queries and not normalized_server_name and not normalized_tool_names:
+        if (need_candidates and discover_plugins and normalized_queries
+                and not normalized_server_name and not normalized_tool_names):
             candidates = self._plugin_candidates(normalized_queries)
             if candidates:
                 payload["plugin_candidates"] = candidates
@@ -920,24 +1069,29 @@ class ToolSearchTool(Tool):
                 if not conflicts and not activated_results:
                     payload["notice"] = payload["plugin_notice"]
         has_candidates = bool(payload.get("connector_candidates") or payload.get("plugin_candidates"))
-        if not mcp_ready and not has_candidates and not has_actionable_user_mcp_statuses:
+        if (not mcp_ready and not has_candidates and not has_actionable_user_mcp_statuses
+                and not (named and normalized_tool_names and not pending)):
             payload.update(
                 success=bool(activated_results),
                 state="partial_catalog_loading" if activated_results else "catalog_loading",
-                pending_tool_names=([name[:256] for name in pending[:12]] if self._stable_manager is not None else pending),
+                pending_tool_names=([name[:256] for name in pending[:12]]
+                                    if self._stable_manager is not None and not named else pending),
                 notice=(
                     f"{payload['notice']} Other MCP servers are still loading."
                     if activated_results else
                     "The MCP catalog is still loading. Retry after the runtime readiness update."
                 ),
             )
-            if not activated_results:
+            if not activated_results and not named:
                 error = "MCP catalog is still loading; retry tool_search shortly."
                 return ToolResult(
                     success=False, content=json.dumps(payload, ensure_ascii=False),
                     error=error, model_context=f"Error: {error}",
                 )
-        self._add_tool_catalogs(payload, protected_names)
+        if grant_error and not activated_results and not has_candidates and not user_mcp_statuses:
+            payload["notice"] = grant_error
+        if not named:
+            self._add_tool_catalogs(payload, protected_names, allowed_ids)
         if activated_mcp_tools:
             max_chars = _DISCOVERY_ENTRY_BUDGET_CHARS - entry_chars
             if self._stable_manager is None:
@@ -950,6 +1104,18 @@ class ToolSearchTool(Tool):
             self._seen_server_instructions.update(
                 (note["server_name"], note["instructions"])
                 for note in instructions.get(_SERVER_INSTRUCTIONS_FIELD, [])
+            )
+        if named:
+            if summaries:
+                # Use spare schema space, with room for a short catalog even
+                # when a single definition takes almost the entire budget.
+                remaining = _DISCOVERY_ENTRY_BUDGET_CHARS - entry_chars
+                payload["summaries"] = _bounded_summaries(summaries, max(remaining, _TOOL_CATALOG_BUDGET_CHARS))
+                payload["omitted_summaries"] = len(summaries) - len(payload["summaries"])
+            matched_ids.update(entry.tool_id for entry in companion_entries)
+            single_local = len(normalized_tool_names) == len(matched_ids) == local_activated_count == 1
+            return self._named_result(
+                payload, total=None if single_local else len(matched_ids), receipt=connector_receipt,
             )
         conflict_error = None
         if conflicts and not activated_results and not has_candidates and not has_actionable_user_mcp_statuses:
@@ -994,16 +1160,21 @@ class MCPToolExposureManager:
         self._deferred_mcp = deferred_mcp
         self._allowed_connector_ids_provider = allowed_connector_ids_provider
         self.stable_prefix = False
+        self.interface_version = 1
+        self._issued_search_calls: dict[str, dict[str, str]] = {}
+        self._bootstrap_refs: dict[str, str] = {}
         self._stable_direct: dict[str, tuple[Tool, ToolDefinitionView]] | None = None
         self._stable_refs: dict[str, tuple[Tool, ToolDefinitionView, int | None]] = {}
+        self._native_refs: tuple[str, ...] = ()
         self._search_refs: set[str] = set()
         self._pending_search_descriptors: dict[str, set[str]] = {}
         self._search_result_calls: dict[str, set[tuple[str, str]]] = {}
         self._search_tool: ToolSearchTool | None = None
         self._stable_candidates: dict[str, Tool] = {}
         self._live_candidates: Callable[[], Mapping[str, Tool]] = lambda: self._stable_candidates
-        self._stable_visibility: Callable[[str], bool] | None = None
+        self._stable_visibility: Callable[[Tool], bool] | None = None
         self._bootstrap_acked: set[str] = set()
+        self._last_catalog: str | None = None
         self._bootstrap_issued: set[str] = set()
         self._scope_parent: MCPToolExposureManager | None = None
         self._scope_upstreams: dict[str, Tool] = {}
@@ -1029,6 +1200,7 @@ class MCPToolExposureManager:
             allowed_connector_ids_provider=self._allowed_connector_ids_provider,
         )
         scoped.stable_prefix = True
+        scoped.interface_version = self.interface_version
         scoped._scope_parent = self
         scoped._stable_direct = {}
         local = {tool.name: tool for tool in child_local_tools}
@@ -1058,7 +1230,14 @@ class MCPToolExposureManager:
     def bind_search_tool(self, search_tool: ToolSearchTool) -> None:
         self._search_tool = search_tool
 
-    def enable_stable_prefix(self, search_tool: ToolSearchTool) -> None:
+    @property
+    def by_name(self) -> bool:
+        return self.interface_version == 3
+
+    def enable_stable_prefix(self, search_tool: ToolSearchTool, *, version: int = 2) -> None:
+        if version not in (2, 3):
+            raise ValueError("unsupported stable tool interface version")
+        self.interface_version = version
         self.stable_prefix = True
         self.bind_search_tool(search_tool)
         search_tool._stable_manager = self
@@ -1070,9 +1249,9 @@ class MCPToolExposureManager:
         return (tool.name not in {"tool_search", "call_tool"}
                 and self.is_model_tool_allowed(tool)
                 and tool.name not in (self._stable_direct or {})
-                and (self._stable_visibility is None or self._stable_visibility(tool.name)))
+                and (self._stable_visibility is None or self._stable_visibility(tool)))
 
-    def describe(self, tool: Tool, generation: int | None) -> dict:
+    def _describe(self, tool: Tool, generation: int | None) -> tuple[str, dict]:
         from .engine.contracts import ToolDefinitionView
         definition = ToolDefinitionView.from_tool(tool)
         # Reuse a ref only while both the object and definition remain current.
@@ -1080,18 +1259,13 @@ class MCPToolExposureManager:
             if old_tool is tool and old_generation == generation and old_definition.description == tool.description and old_definition.matches_target(tool):
                 break
         else:
-            ref = "tool:v1:" + secrets.token_urlsafe(24)
+            ref = str(len(self._stable_refs)) if self.by_name else "tool:v1:" + secrets.token_urlsafe(24)
             self._stable_refs[ref] = (tool, definition, generation)
-        return _tool_call_description(ref, definition.parameters, tool=tool)
+        return ref, _tool_call_description(None if self.by_name else ref, definition.parameters, tool=tool)
 
     @staticmethod
     def _canonical_descriptor(item: dict) -> str:
         return json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-    def _remember_search_descriptor(self, item: dict) -> None:
-        self._pending_search_descriptors.setdefault(item["tool_ref"], set()).add(
-            self._canonical_descriptor(item)
-        )
 
     def record_search_result(self, call_id: str, content: str) -> None:
         """Bind descriptors to a tool-search call committed by the engine."""
@@ -1099,11 +1273,12 @@ class MCPToolExposureManager:
             return
         if self._search_tool is not None and self._search_tool._connector_discovery is not None:
             self._search_tool._connector_discovery.record_result(call_id, content)
-        matches = self._matching_search_descriptors(content)
-        if matches:
-            self._search_result_calls[call_id] = matches
+        issued = self._issued_search_calls.pop(call_id, {})
+        self._search_result_calls[call_id] = self._matching_search_descriptors(content, issued)
 
-    def _matching_search_descriptors(self, content: str) -> set[tuple[str, str]]:
+    def _matching_search_descriptors(self, content: str, issued: dict[str, str]) -> set[tuple[str, str]]:
+        # Names alone cannot distinguish a new target with an identical schema.
+        # Match only bindings actually produced by this invocation.
         def unique_pairs(pairs):
             output = {}
             for key, value in pairs:
@@ -1114,20 +1289,26 @@ class MCPToolExposureManager:
         try:
             payload = json.loads(content, object_pairs_hook=unique_pairs,
                                  parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid constant")))
-            items = payload.get("activated") if isinstance(payload, dict) else None
+            items = payload.get("tools" if self.by_name else "activated") if isinstance(payload, dict) else None
             if not isinstance(items, list):
                 return set()
             matched = set()
             for item in items:
-                if not isinstance(item, dict) or not isinstance(item.get("tool_ref"), str):
+                if not isinstance(item, dict):
                     continue
-                ref = item["tool_ref"]
                 canonical = self._canonical_descriptor(item)
-                if canonical in self._pending_search_descriptors.get(ref, ()):
+                ref = issued.get(canonical) if self.by_name else item.get("tool_ref")
+                if isinstance(ref, str) and canonical in self._pending_search_descriptors.get(ref, ()):
                     matched.add((ref, canonical))
             return matched
         except (TypeError, ValueError, RecursionError):
             return set()
+
+    def _delivered_descriptors(self, message: Message) -> set[tuple[str, str]]:
+        issued = self._search_result_calls.get(message.tool_call_id)
+        if not issued:
+            return set()
+        return self._matching_search_descriptors(message.content, {text: ref for ref, text in issued}) & issued
 
     def acknowledge_search_results(self, messages: Iterable[Message]) -> None:
         """Acknowledge complete issued descriptions in final projected tool messages.
@@ -1148,11 +1329,10 @@ class MCPToolExposureManager:
                     or getattr(message, "name", None) != TOOL_SEARCH_NAME
                     or not isinstance(getattr(message, "content", None), str)):
                 continue
-            issued = self._search_result_calls.get(getattr(message, "tool_call_id", None), set())
-            matched = self._matching_search_descriptors(message.content) & issued
+            matched = self._delivered_descriptors(message)
             for ref, _ in matched:
                 self._search_refs.add(ref)
-            if matched:
+            if matched and not self.by_name:
                 payload = json.loads(message.content)
                 for catalog_field in ("connector_catalogs", "server_catalogs"):
                     catalogs = payload.get(catalog_field, [])
@@ -1202,6 +1382,8 @@ class MCPToolExposureManager:
         visible_history: Iterable[Message] | None = None,
         *,
         offered_tools: Iterable[Tool] = (),
+        native_names: frozenset[str] = frozenset(),
+        preview: bool = False,
     ) -> tuple[str, ...]:
         from .local_tool_exposure import DISCOVERABLE_LOCAL_NAMES
 
@@ -1216,7 +1398,7 @@ class MCPToolExposureManager:
             and getattr(message, "name", None) == "tool_descriptions"
             and isinstance(getattr(message, "content", None), str)
         })
-        if visible_history is not None:
+        if visible_history is not None and not preview:
             self._bootstrap_acked.intersection_update(visible)
         seen_instructions = (
             _visible_server_instruction_keys(visible_history) if visible_history is not None
@@ -1232,6 +1414,7 @@ class MCPToolExposureManager:
 
         pending = []
         pending_size = 0
+        described = set()
         omitted = 0
         description_budget = _DISCOVERY_ENTRY_BUDGET_CHARS - 1024
 
@@ -1247,7 +1430,9 @@ class MCPToolExposureManager:
             return True
 
         def queue_tool(name: str, description: str, tool: Tool, generation: int | None) -> bool:
-            placeholder = "tool:v1:" + "x" * 32
+            if name in native_names:
+                return True
+            placeholder = None if self.by_name else "tool:v1:" + "x" * 32
             preview = {"name": name, "description": description,
                        **_tool_call_description(placeholder, tool.parameters, tool=tool)}
             if len(json.dumps(preview, ensure_ascii=False)) > _DISCOVERY_ENTRY_BUDGET_CHARS:
@@ -1256,8 +1441,17 @@ class MCPToolExposureManager:
                     "error": "Tool schema exceeds the discovery size limit and cannot be delivered.",
                 }, ensure_ascii=False))
                 return False
-            return queue(json.dumps({"name": name, "description": description,
-                                     **self.describe(tool, generation)}, ensure_ascii=False))
+            ref, details = self._describe(tool, generation)
+            text = json.dumps({"name": name, "description": description, **details}, ensure_ascii=False)
+            if self._bootstrap_refs.get(text) != ref:
+                # A replacement can have exactly the same model-facing description.
+                self._bootstrap_acked.discard(text)
+                visible.discard(text)
+                self._bootstrap_refs[text] = ref
+            if not queue(text):
+                return False
+            described.add(name)
+            return True
 
         if self._deferred_local_names_provider is not None:
             deferred = self._deferred_local_names_provider()
@@ -1272,8 +1466,9 @@ class MCPToolExposureManager:
                     continue
                 queue_tool(name, tool.description, tool, 0)
         eager_tools = []
-        for entry in self._catalog.snapshot():
-            if (not self._is_eager_entry(entry) or entry.name_conflict
+        entries = self._catalog.snapshot()
+        for entry in entries:
+            if ((entry.model_name not in native_names and not self._is_eager_entry(entry)) or entry.name_conflict
                     or not self._entry_is_allowed(entry) or not self.is_discoverable(entry.tool)):
                 continue
             if queue_tool(entry.model_name, entry.tool.description, entry.tool, entry.generation):
@@ -1288,10 +1483,58 @@ class MCPToolExposureManager:
             if notice not in visible:
                 pending.append(notice)
         self._bootstrap_issued.update(pending)
+        if self.by_name and self._search_tool is not None:
+            # A → B → A must publish A again even if both snapshots remain in history.
+            previous = self._last_catalog if visible_history is None else next((
+                m.content for m in reversed(visible_history)
+                if m.role == "user" and m.source == "runtime" and m.name == "tool_descriptions"
+                and is_tool_catalog(m.content)
+            ), None)
+            host_status = next((
+                m.host_connector_status for m in reversed(visible_history or ())
+                if m.role == "user" and m.host_connector_status
+            ), None)
+            current = self._search_tool.catalog_description(
+                entries, described, previous, host_status, native_names=native_names,
+            )
+            # An explicit compaction snapshot replaces the entire retained
+            # catalog history, even if its last entry already has these counts.
+            if current and (current != previous or (preview and native_names)):
+                pending.append(current)
         return tuple(pending)
 
+    def delivered_refs(self) -> set[str]:
+        return self._search_refs | set(self._native_refs) | {
+            self._bootstrap_refs[text] for text in self._bootstrap_acked if text in self._bootstrap_refs
+        }
+
+    def native_definitions(self, routed: Mapping[str, ToolDefinitionView]) -> tuple[ToolDefinitionView, ...]:
+        """Keep only the exact bindings still allowed in this request, in committed order."""
+        definitions = []
+        for ref in self._native_refs:
+            tool, definition, _ = self._stable_refs[ref]
+            if routed.get(tool.name) is definition and self.is_discoverable(tool):
+                definitions.append(definition)
+        return tuple(definitions)
+
+    def compaction_candidates(self, prepared: PreparedTools) -> Iterable[tuple[str, ToolDefinitionView]]:
+        """Append in discovery order, never in the iteration order of the delivery set."""
+        offered = {definition.name for definition in prepared.definitions}
+        for ref, (tool, definition, _) in self._stable_refs.items():
+            if (tool.name not in offered and prepared.routed_definitions.get(tool.name) is definition
+                    and self.is_discoverable(tool) and not getattr(tool, "turn_scoped_schema", False)
+                    and prepared.validate_routed_call(tool.name) is None):
+                yield ref, definition
+
+    def commit_native_tools(self, refs: tuple[str, ...]) -> None:
+        self._native_refs += refs
+
     def ack_bootstrap_descriptions(self, descriptions: Iterable[str]) -> None:
-        self._bootstrap_acked.update(text for text in descriptions if text in self._bootstrap_issued)
+        for text in descriptions:
+            if is_tool_catalog(text):
+                self._last_catalog = text
+            elif text in self._bootstrap_issued:
+                self._bootstrap_acked.add(text)
 
     def restore_compacted_descriptions(self, messages: list[Message]) -> list[Message]:
         """Replay acknowledged, still-valid discoveries without issuing new refs."""
@@ -1302,8 +1545,7 @@ class MCPToolExposureManager:
             if not isinstance(message.content, str):
                 continue
             if message.role == "tool" and message.name == TOOL_SEARCH_NAME:
-                issued = self._search_result_calls.get(message.tool_call_id, set())
-                visible.update(text for _, text in self._matching_search_descriptors(message.content) & issued)
+                visible.update(text for _, text in self._delivered_descriptors(message))
             elif message.role == "user" and message.source == "runtime" and message.name == "tool_descriptions":
                 visible.add(message.content)
         restored = list(messages)
@@ -1330,7 +1572,8 @@ class MCPToolExposureManager:
         return entry.always_load and not (self.stable_prefix and entry.server_name == "playwright")
 
     def _entry_is_allowed(self, entry) -> bool:
-        return mcp_tool_allows(entry.tool, "model") and self._connector_is_allowed(entry.connector_id)
+        return (not self._catalog.is_server_refreshing(entry.server_name)
+                and mcp_tool_allows(entry.tool, "model") and self._connector_is_allowed(entry.connector_id))
 
     def _connector_is_allowed(self, connector_id: str | None) -> bool:
         if connector_id is None:

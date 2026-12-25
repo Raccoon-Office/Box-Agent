@@ -80,7 +80,8 @@ async def test_agent_without_mcp_can_discover_local_tools_without_losing_child_c
     append = LocalTool("append_file", "Append text")
     read = LocalTool("read_file", "Read text")
     agent = Agent(llm_client=object(), system_prompt="test", tools=[read, append],
-                  workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=deferred_mcp)
+                  workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=deferred_mcp,
+                  tool_interface_version=1)
     assert visible(agent) == frozenset({"read_file", "tool_search"})
     assert agent._inherited_tools()[append.name] is append
     result = await agent.tools["tool_search"].invoke({"tool_names": ["append_file"]})
@@ -93,7 +94,8 @@ async def test_agent_without_mcp_can_discover_local_tools_without_losing_child_c
 async def test_v1_todo_state_makes_both_tools_direct_and_preserves_store(tmp_path):
     todo = TodoStore()
     tools = [TodoReadTool(todo), TodoWriteTool(todo)]
-    agent = Agent(llm_client=object(), system_prompt="test", tools=tools, workspace_dir=str(tmp_path))
+    agent = Agent(llm_client=object(), system_prompt="test", tools=tools,
+                  workspace_dir=str(tmp_path), tool_interface_version=1)
     assert visible(agent) == frozenset({"tool_search"})
     result = await agent.tools["todo_write"].invoke({"action": "create", "todos": [{"task": "Verify", "status": "pending"}]})
     assert result.success
@@ -112,7 +114,8 @@ def test_any_restored_goal_status_keeps_goal_management_direct(tmp_path, status)
 
 def test_trusted_requirement_and_skill_hints_only_expose_allowed_real_tools(tmp_path):
     tools = [LocalTool("mcp_config"), LocalTool("append_file"), LocalTool("sandbox_status")]
-    agent = Agent(llm_client=object(), system_prompt="test", tools=tools, workspace_dir=str(tmp_path))
+    agent = Agent(llm_client=object(), system_prompt="test", tools=tools,
+                  workspace_dir=str(tmp_path), tool_interface_version=1)
     assert visible(agent) == frozenset({"tool_search"})
     agent.local_tool_exposure.require_tools(["append_file", "sandbox_status", "not_allowed"])
     agent.activate_skill_instructions("browser-use", "Original loaded guidance")
@@ -132,7 +135,8 @@ def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp
         "sandbox_status", "todo_read", "todo_write",
     }
     agent = Agent(llm_client=object(), system_prompt="test",
-                  tools=[LocalTool(name) for name in sorted(available)], workspace_dir=str(tmp_path))
+                  tools=[LocalTool(name) for name in sorted(available)], workspace_dir=str(tmp_path),
+                  tool_interface_version=1)
     skill_path = Path(__file__).parents[1] / "box_agent" / "skills" / skill_name / "SKILL.md"
     original_method = skill_path.read_text(encoding="utf-8")
     assert all(name in original_method for name in expected)

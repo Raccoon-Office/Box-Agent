@@ -14,6 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, field_validator, model_validator
 
 from .auth import should_attach_auth_header
+from .tool_interface import DEFAULT_TOOL_INTERFACE, RETIRED_DIRECT_INTERFACE, ToolInterfaceVersion
 from .user_paths import (
     box_agent_home,
     configured_box_agent_home,
@@ -269,7 +270,7 @@ class AgentConfig(BaseModel):
     max_steps: int | None = None
     # New host sessions pin this protocol in Session Log. Existing sessions
     # retain their recorded version; unmarked historical logs use v1.
-    tool_interface_version: Literal[1, 2] = 2
+    tool_interface_version: ToolInterfaceVersion = DEFAULT_TOOL_INTERFACE
     workspace_dir: str = Field(default_factory=default_workspace_dir)
     # Hard ceiling on how many parallel_safe tool calls (sub_agent,
     # generate_image) run concurrently within a single step, regardless of how
@@ -355,6 +356,11 @@ class AgentConfig(BaseModel):
     memory_promotion_proposal_enabled: bool = True  # suggest v2 experience → core
     memory_promotion_hit_threshold: int = 5  # min explicit-search hits before suggesting promotion
     memory_promotion_cooldown_days: int = 14  # skip re-proposing for this long
+
+    @field_validator("tool_interface_version", mode="before")
+    @classmethod
+    def _upgrade_retired_protocol(cls, value):
+        return DEFAULT_TOOL_INTERFACE if value == RETIRED_DIRECT_INTERFACE else value
 
     @field_validator("memory_tenant_id", "memory_user_id", mode="before")
     @classmethod

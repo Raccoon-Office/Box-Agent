@@ -47,9 +47,7 @@ an external source. External installation must follow applicable permission rule
 must not bypass a denied installation authorization."""
 
 HARD_CAPABILITY_GAP_PROMPT = """## Skill marketplace capability-gap fallback
-Before searching the marketplace, discover hidden market tools with
-`tool_search(tool_names=["search_skillhub"])`. On subsequent steps use
-`call_tool` with each tool's own `tool_ref`. Call by name only when offered directly.
+Discover hidden marketplace tools with `tool_search(tool_names=["search_skillhub"])`.
 
 When the user requests an executable outcome that the currently installed Skills and
 available tools cannot faithfully deliver, first use `tool_search` if deferred MCP

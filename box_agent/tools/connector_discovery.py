@@ -19,8 +19,8 @@ VERSION = 1
 RESULT_BUDGET = 2400
 MARKET_SEARCH_TIMEOUT = 3.0
 PROMPT = (
-    "Host <connector-status> is for connector tasks/status questions. Latest replaces older; "
-    "unavailable invalidates. Status is not selection or access; use fresh tool results. "
+    "Use status only for connector tasks or status questions. A status of unavailable invalidates prior snapshots. "
+    "Status is not selection or access. Use fresh tool results. "
     "For videos, short videos or storyboard stories, suggest SEKO Canvas "
     "unless the user chose otherwise. "
     "For SEKO, use tool_search(connector=\"seko\") first; if absent, offer another route. "
@@ -33,10 +33,10 @@ RECOMMENDATION_PROMPT = (
     "Respect the user's intended data source (e.g., a built-in knowledge base, configured database, "
     "or user-provided file). Do not suggest switching to a different source just because the original "
     "is unavailable or returns no results. "
-    "Use the latest host <connector-status>. For missing connectors, setup, recovery or missed cards, "
+    "For missing connectors, setup, recovery or missed cards, "
     "read recommend-connectors with get_skill if available, even if the short Skill catalog omits it. "
-    "Discover search_connectors and suggest_connectors with tool_search(tool_names=...) and invoke "
-    "them via call_tool. Search by service or capability. If no candidates are returned, retry once "
+    "Discover search_connectors and suggest_connectors with tool_search(tool_names=...). "
+    "Search by service or capability. If no candidates are returned, retry once "
     "with alternate terms, preserving any requested source. Use a ready match directly. For setup, submit one card "
     "with the latest search_id and up to three exact candidate IDs for the same step. For an "
     "uninstalled cloud connector (action=connect), the client downloads it after the user's choice. "
@@ -131,8 +131,8 @@ def resolve_discovery_mode(log, *, requested: bool, new_session: bool, tool_vers
         if any(event["data"] != {"version": VERSION} for event in contracts):
             from box_agent.session_log import SessionLogIncompatible
             raise SessionLogIncompatible("Unsupported connector discovery contract")
-        return tool_version == 2
-    return new_session and requested and tool_version == 2
+        return tool_version in (2, 3)
+    return new_session and requested and tool_version in (2, 3)
 
 
 def bind_discovery_mode(log, *, requested: bool, new_session: bool, tool_version: int) -> bool:
@@ -212,13 +212,13 @@ class ConnectorDiscovery:
         self.catalog_revision = snapshot["catalog_revision"]
         self.entries = {entry["id"]: entry for entry in snapshot["entries"]}
 
-    def prompt_statuses(self, live_ids: Callable[[], frozenset[str]]) -> tuple[tuple[str, str, str], ...]:
-        """Render one effective state per visible connector, with a short purpose only when usable."""
+    def catalog_entries(self, live_ids: Callable[[], frozenset[str]]) -> dict[str, dict[str, str]]:
+        """Only configured or selected services may appear outside an explicit search."""
         if not self.available:
-            return ()
+            return {}
         selected = self._selected()
         live_mcp_ids = None
-        rows = []
+        rows = {}
         for entry in self.entries.values():
             connector_id = entry["id"]
             if connector_id in self.skipped_connector_ids:
@@ -226,7 +226,6 @@ class ConnectorDiscovery:
             legacy_seko = connector_id == "seko" and not self.recommendation_supported
             if not legacy_seko and not entry["configured"] and connector_id not in selected:
                 continue
-            name = escape(" ".join(entry["name"].splitlines()), quote=False)
             if live_mcp_ids is None and entry["kind"] == "mcp" and self.permitted(connector_id):
                 live_mcp_ids = live_ids()
             action = self.action(entry, live_mcp_ids or frozenset())
@@ -235,7 +234,19 @@ class ConnectorDiscovery:
                 "reauthorize": "unauthorized", "select": "not-selected", "retry": "error",
                 "recheck": "unknown", "wait": entry["status"],
             }[action]
-            if action is None:
+            rows[connector_id] = {
+                "name": " ".join(entry["name"].splitlines()), "status": state,
+                "description": entry["description"], "kind": entry["kind"],
+            }
+        return rows
+
+    def prompt_statuses(self, live_ids: Callable[[], frozenset[str]]) -> tuple[tuple[str, str, str], ...]:
+        """Render the legacy host snapshot, with a short purpose only when usable."""
+        rows = []
+        for connector_id, entry in self.catalog_entries(live_ids).items():
+            name = escape(entry["name"], quote=False)
+            state = entry["status"]
+            if state == "connected":
                 purpose = " ".join(entry["description"].split())[:60].rstrip()
                 if purpose:
                     state += " — " + escape(purpose, quote=False)

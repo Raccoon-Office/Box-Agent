@@ -61,10 +61,9 @@ main agent, and do not load the complete design catalog into its context.
 
 For both content review and design, use the host's native delegation tool.
 In Box-Agent, call `sub_agent` directly when its function is exposed. Otherwise
-use its current local `tool_ref`, looking it up with `tool_search` and
-`{"tool_names":["sub_agent"]}` when needed. Select only the `activated` entry
-named `sub_agent` with `source: "local"`. Invoke `call_tool` with that `tool_ref`
-and the complete role arguments serialized once as `arguments_json`.
+use its current local definition, looking it up with `tool_search` and
+`{"tool_names":["sub_agent"]}` when needed. Use the exact local name `sub_agent`
+and follow the current discovery instructions with the complete role arguments.
 Never substitute a connector or run the same role through both routes.
 
 If the invocation route is unclear, before falling back run this read-only
@@ -78,10 +77,11 @@ Choose a fresh UUID v4 and put it literally in this standalone Bash command;
 do not reuse it or generate it through shell substitution. The helper binds this
 pending invocation to the host's current request header, not a tool catalog or
 another session. `present` supplies the direct schema. `lookup_required` means
-the header exposes discovery, so use the exact lookup above. Only an explicit
-`missing` result for `sub_agent` without a direct schema, an `absent` header
-with neither route, or an explicit host restriction establishes unavailability.
-Treat `unknown`, pending lookups, conflicts and lookup errors as unverified.
+the header exposes discovery, so use the exact lookup above. Without a direct
+schema, an exact miss returns `No matching tools for sub_agent.` in `error`
+or lists `sub_agent` in the legacy `missing` field. Only that miss, an `absent`
+header with neither route, or an explicit host restriction establishes unavailability.
+Treat `unknown`, pending lookups, conflicts and other lookup errors as unverified.
 Do not inspect or repair session logs to change the result.
 
 The designer's instructions are in `references/design-role.md`. They are inputs

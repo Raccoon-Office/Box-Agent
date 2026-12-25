@@ -37,7 +37,7 @@ OVERLAYS = ["metadata.user_visible=false", "metadata.allow_override=false",
             "bounded-image-inspection-recovery", "native-windows-rendering", "workspace-canvas-dimensions",
             "centralized-artifact-metadata", "host-chromium-preparation", "preserve-chat-font-subsets",
             "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer",
-            "lazy-opencv-grabcut", "project-font-sources", "runtime-fonts"]
+            "lazy-opencv-grabcut", "project-font-sources", "runtime-fonts", "named-discovery"]
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite"
 LICENSE_INPUT_PATH = "scripts/presentation_suite_licenses/echarts-5.5.0"
 LICENSE_INPUT_DIR = Path(__file__).resolve().parents[1] / LICENSE_INPUT_PATH
@@ -254,6 +254,21 @@ def _preserve_chat_font_subsets_overlay(relative: str, data: bytes) -> bytes:
         '        if stale.name not in declared:\n'
         '            errors.append(f"undeclared font file remains in bundle: assets/fonts/{stale.name}")\n',
         '',
+    ).encode("utf-8")
+
+
+def _named_discovery_overlay(relative: str, data: bytes) -> bytes:
+    if relative != "skills/sn-ppt-tools/references/capability-policy.md":
+        return data
+    return _replace_once(
+        data.decode("utf-8"),
+        '   不代表原生工具不存在。当前有 `tool_search` 和 `call_tool` 时，先用\n'
+        '   `{"tool_names":["generate_image"]}` 查找；返回 `activated` 就把其\n'
+        '   `tool_ref` 交给 `call_tool` 调用，仍属 Native。\n'
+        '2. **Bundled**：原生工具不存在（查找返回 `missing`',
+        '   不代表原生工具不存在。用 `tool_search` 的 `{"tool_names":["generate_image"]}`\n'
+        '   查找，取得完整定义后按当前发现协议调用，仍属 Native。\n'
+        '2. **Bundled**：原生工具不存在（精确查找明确返回未命中',
     ).encode("utf-8")
 
 
@@ -503,6 +518,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             data = _lazy_opencv_grabcut_overlay(str(relative), data)
             data = _project_fonts_overlay(str(relative), data)
             data = _runtime_fonts_overlay(str(relative), data)
+            data = _named_discovery_overlay(str(relative), data)
             if relative.name == "SKILL.md":
                 data = _apply_host_metadata(data)
             target = staged / relative
@@ -682,7 +698,8 @@ def refresh_host_overlays(output_dir: Path) -> dict:
                    "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay,
                    "lazy-opencv-grabcut": _lazy_opencv_grabcut_overlay,
                    "project-font-sources": _project_fonts_overlay,
-                   "runtime-fonts": _runtime_fonts_overlay}
+                   "runtime-fonts": _runtime_fonts_overlay,
+                   "named-discovery": _named_discovery_overlay}
     pending = OVERLAYS[len(applied):]
     if (provenance.get("name") != BUNDLE_NAME
             or provenance.get("revision") != PINNED_REVISION

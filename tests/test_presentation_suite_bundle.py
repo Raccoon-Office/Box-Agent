@@ -242,7 +242,7 @@ def test_refresh_removes_only_fonts_that_already_moved_to_runtime(tmp_path):
     namespace = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     refresh = namespace["refresh_host_overlays"]
     source = json.loads((SUITE / "source.json").read_text())
-    source["overlays"] = source["overlays"][:-1]
+    source["overlays"] = source["overlays"][:source["overlays"].index("runtime-fonts")]
     relative = "fonts/OFL-1.1.txt"
     original = (REPO / "box_agent/assets" / relative).read_bytes()
     file = tmp_path / relative

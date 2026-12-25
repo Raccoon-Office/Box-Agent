@@ -28,7 +28,7 @@ JOB_FIELDS = {
 def wait_instruction(target: str) -> str:
     return (
         f"Use sub_agent with only task='wait', wait_for='{target}'. "
-        "If not directly exposed, use call_tool with the current sub_agent tool_ref and arguments_json."
+        "For deferred sub_agent, use the current definition and follow the tool_search invocation instructions."
     )
 
 
