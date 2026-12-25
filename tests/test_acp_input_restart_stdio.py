@@ -96,9 +96,33 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
             before = calls()
             listed = await second.request("session/list", {"cwd": str(cwd)})
             assert [item["sessionId"] for item in listed["sessions"]] == [identifier]
-            page = await second.request("_session/history", {"sessionId": identifier})
-            assert [turn["turnId"] for turn in page["turns"]] == ["earlier-turn", "original-turn"]
-            assert not page["hasMore"] and not second.drain_notifications()
+            assert initialized["_meta"]["sessionHistory"]["resumePaging"] is True
+            receipt = await second.request("session/resume", {
+                "sessionId": identifier, "cwd": str(cwd),
+                "_meta": {"replayRequestId": "after-restart", "replayFrom": {"type": "cursor", "count": 1}},
+            })
+            assert receipt["_meta"]["replayPage"] == {
+                "count": 1, "hasMore": True, "nextCursor": "original-turn",
+                "historyRevisionId": "initial",
+            }
+            replayed = []
+            for note in second.drain_notifications():
+                assert note["method"] == "session/update" and note["params"]["sessionId"] == identifier
+                update = note["params"]["update"]
+                assert update["_meta"].pop("replayRequestId") == "after-restart"
+                replayed.append(update)
+            assert {u["_meta"]["turnId"] for u in replayed} == {"original-turn"}
+            assert {"user_message_chunk", "tool_call", "tool_call_update"} <= {u["sessionUpdate"] for u in replayed}
+            assert any(u.get("content", {}).get("uri") == file.as_uri() for u in replayed)
+            older = await second.request("session/resume", {
+                "sessionId": identifier, "cwd": str(cwd),
+                "_meta": {"replayRequestId": "older", "replayFrom": {
+                    "type": "cursor", "cursor": receipt["_meta"]["replayPage"]["nextCursor"],
+                }},
+            })
+            assert older["_meta"]["replayPage"] == {"count": 1, "hasMore": False, "historyRevisionId": "initial"}
+            prior = [n["params"]["update"]["_meta"] for n in second.drain_notifications()]
+            assert prior and all(u["turnId"] == "earlier-turn" and u["replayRequestId"] == "older" for u in prior)
             assert calls() == before
             for _ in range(2):
                 result = await second.request(method, {

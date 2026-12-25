@@ -1485,3 +1485,25 @@ def test_repeated_request_headers_reuse_memory_and_remain_independent_audit_reco
         assert reopened.path.read_bytes() == original
     finally:
         reopened.close()
+
+
+def test_read_snapshot_excludes_records_appended_during_decode(tmp_path, monkeypatch):
+    log = SessionLog.create(tmp_path, session_id="snapshot", cwd=tmp_path)
+    try:
+        log.append("user/message", {"role": "user", "content": "before"}, surface_op="append")
+        log.flush()
+        retain = session_log_module._retain_display_data
+
+        def append_during_read(event, summary):
+            monkeypatch.setattr(session_log_module, "_retain_display_data", retain)
+            log.append("user/message", {"role": "user", "content": "after"}, surface_op="append")
+            log.flush()
+            retain(event, summary)
+
+        monkeypatch.setattr(session_log_module, "_retain_display_data", append_during_read)
+        _, first = session_log_module.read_session_snapshot(log.path.parent)
+        _, second = session_log_module.read_session_snapshot(log.path.parent)
+        assert first == second[:-1]
+        assert second[-1]["data"]["content"] == "after"
+    finally:
+        log.close()
