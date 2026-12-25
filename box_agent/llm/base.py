@@ -11,6 +11,7 @@ from ..auth import (
     HostedAuthRequiredError,
     current_request_org,
     ensure_hosted_auth_ready,
+    is_private_service_url,
     read_auth_org_code,
     read_auth_token_file,
     _xiaohuanxiong_refresh_url,
@@ -20,6 +21,10 @@ from ..auth import (
 from ..client_info import current_client_headers, should_attach_client_headers
 from ..retry import RetryConfig
 from ..schema import LLMResponse, Message, StreamEvent
+
+# Internal only. A utility prompt's caller-supplied purpose can also produce
+# "title_generate", so that wire value alone cannot select session billing.
+SESSION_SCOPED_TITLE = "session_scoped_title"
 
 HOSTED_AUTH_API_KEY_PLACEHOLDERS = {
     "",
@@ -217,7 +222,12 @@ class LLMClientBase(ABC):
         """Return correlation plus host client headers for one request."""
         if not should_attach_client_headers(self.api_base):
             return {}
-        headers = self._agent_headers(session_id, turn_id, title, call_kind)
+        scoped_title = call_kind == SESSION_SCOPED_TITLE
+        if scoped_title and session_id.strip() and is_private_service_url(self.api_base):
+            headers = self._agent_headers(session_id, "", title, "title_generate")
+            headers["X-Call-Scope"] = "session"
+        else:
+            headers = self._agent_headers(session_id, turn_id, title, "title_generate" if scoped_title else call_kind)
         headers.update(current_client_headers(self.api_base))
         return headers
 

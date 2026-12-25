@@ -65,6 +65,68 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("private", [True, False])
+async def test_session_scope_only_for_automatic_titles_on_private_proxy(tmp_path, monkeypatch, private):
+    url = "https://tenant.example/v1" if private else "https://code-test.xiaohuanxiong.com/v1"
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true" if private else "false")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", url)
+    titles = asyncio.Queue()
+
+    def observe(params):
+        if params["update"]["sessionUpdate"] == "session_info_update":
+            titles.put_nowait(params["update"])
+
+    async with wire_agent(tmp_path, api_base=url, on_update=observe) as (rpc, _, requests, _):
+        sid = await new(rpc, tmp_path)
+        assert (await prompt(rpc, sid, turnId="first"))["stopReason"] == "end_turn"
+        update = await asyncio.wait_for(titles.get(), 3)
+        assert update["_meta"]["turnId"] == "first"
+        (title,) = [r.headers for r in requests if r.headers.get("X-RACCOON-Call-Kind") == "title_generate"]
+        assert title["X-RACCOON-Session-ID"] == sid
+        if private:
+            assert title["X-Call-Scope"] == "session"
+            assert "X-RACCOON-Turn-ID" not in title and "X-Turn-Id" not in title
+        else:
+            assert "X-Call-Scope" not in title
+            assert title["X-RACCOON-Turn-ID"] == "first"
+        chat = [r.headers for r in requests if r.headers.get("X-RACCOON-Call-Kind") != "title_generate"]
+        assert chat and all("X-Call-Scope" not in h and h["X-RACCOON-Turn-ID"] == "first" for h in chat)
+
+        # A caller-controlled utility purpose must not select session billing.
+        params = {"sessionId": sid, "prompt": "write a title", "purpose": "title_generate",
+                  "_meta": {"turnId": "utility"}}
+        assert (await rpc("_llm/prompt", params))["text"] == "ok"
+        assert "X-Call-Scope" not in requests[-1].headers
+        assert requests[-1].headers["X-RACCOON-Turn-ID"] == "utility"
+
+
+@pytest.mark.asyncio
+async def test_private_title_403_preserves_first_turn_and_falls_back(tmp_path, monkeypatch):
+    url = "https://tenant.example/office/v1"
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://tenant.example/office")
+    updates = []
+
+    async def respond(req):
+        if req.headers.get("X-RACCOON-Call-Kind") == "title_generate":
+            return httpx.Response(403, json={"error": {"message": "session scope denied"}})
+        return completion(req, LLMProvider.OPENAI)
+
+    async with wire_agent(tmp_path, api_base=url, respond=respond, on_update=updates.append) as (rpc, host, requests, _):
+        sid = await new(rpc, tmp_path)
+        assert (await prompt(rpc, sid, turnId="first"))["stopReason"] == "end_turn"
+        await asyncio.gather(*tuple(host._session_title_tasks.values()))
+        assert (await prompt(rpc, sid, turnId="second"))["stopReason"] == "end_turn"
+        (title,) = [r.headers for r in requests if r.headers.get("X-RACCOON-Call-Kind") == "title_generate"]
+        assert title["X-Call-Scope"] == "session" and title["X-RACCOON-Session-ID"] == sid
+        assert "X-RACCOON-Turn-ID" not in title and "X-Turn-Id" not in title
+        (update,) = [p["update"] for p in updates if p["update"]["sessionUpdate"] == "session_info_update"]
+        assert update["title"] == "hello" and update["_meta"]["turnId"] == "first"
+        saved = host._sessions[sid].agent.session_log.events_of_type("session/title")
+        assert [event["data"] for event in saved] == [{"title": "hello", "turnId": "first"}]
+
+
+@pytest.mark.asyncio
 async def test_pending_title_finishes_before_idle_retirement(tmp_path):
     started, release = asyncio.Event(), asyncio.Event()
     titles = asyncio.Queue()
