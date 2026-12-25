@@ -5,6 +5,7 @@ from tests.acp_helpers import acp_params
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 import yaml
@@ -1290,7 +1291,10 @@ async def test_memory_bootstrap_waits_for_host_binding_and_starts_once(tmp_path,
     await agent._memory_bootstrap_task
     agent._start_memory_bootstrap()
     memory.import_openclaw.assert_awaited_once()
-    assert memory.import_openclaw.call_args.args[0].model == "visible-model"
+    memory_llm = memory.import_openclaw.call_args.args[0]
+    assert memory_llm.model == "visible-model"
+    assert memory_llm._session_id == f"local-agent-memory-{memory_llm._turn_id}"
+    assert str(UUID(memory_llm._turn_id)) == memory_llm._turn_id
     assert captured == ["visible-model"]
     maintenance.assert_awaited_once()
     assert main.last_messages is None

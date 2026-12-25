@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -282,8 +283,8 @@ async def test_memory_proposal_list_include_plan_attaches_plan(
     assert isinstance(plan["consumedEntryIds"], list)
     assert plan["consumedEntryIds"] == [result["candidates"][0]["id"]]
     assert isinstance(captured_llm, SessionBoundLLM)
-    assert captured_llm._session_id.startswith("local-agent-memory-review-")
-    assert captured_llm._turn_id == captured_llm._session_id
+    assert captured_llm._session_id == f"local-agent-memory-review-{captured_llm._turn_id}"
+    assert str(UUID(captured_llm._turn_id)) == captured_llm._turn_id
     assert captured_llm._title == "本地 Agent 记忆整理"
 
 

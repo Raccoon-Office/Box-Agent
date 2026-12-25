@@ -2081,9 +2081,10 @@ class BoxACPAgent:
         if not uses_local_memory(self._memory) or self._memory_bootstrap_task is not None:
             return
         memory_llm = self._utility_llm_for_meta({})
-        bootstrap_id = f"local-agent-memory-{uuid4()}"
+        bootstrap_turn_id = str(uuid4())
         memory_llm.set_request_context(
-            session_id=bootstrap_id, turn_id=bootstrap_id,
+            session_id=f"local-agent-memory-{bootstrap_turn_id}",
+            turn_id=bootstrap_turn_id,
             title="本地 Agent 记忆维护", client_info=self._client_info,
         )
 
@@ -6869,11 +6870,11 @@ class BoxACPAgent:
                     if state is not None:
                         planning_llm = state.session_llm
                 if planning_llm is None:
-                    planning_id = f"local-agent-memory-review-{uuid4()}"
+                    planning_turn_id = str(uuid4())
                     planning_llm = self._utility_llm_for_meta(params.get("_meta") or {})
                     planning_llm.set_request_context(
-                        session_id=planning_id,
-                        turn_id=planning_id,
+                        session_id=f"local-agent-memory-review-{planning_turn_id}",
+                        turn_id=planning_turn_id,
                         title="本地 Agent 记忆整理",
                     )
                 try:
