@@ -336,18 +336,18 @@ def test_recent_window_stops_at_the_previous_summary():
 
 
 def test_earlier_user_token_budget_truncates_middle_and_omits_oldest_text():
-    texts = [f"start {index} " + "汉" * 3_000 + f" end {index}" for index in range(8)]
-    entries = context_engine._earlier_user_entries(texts, estimate_text_tokens, 10_000)
+    texts = [f"start {index} " + "汉" * 3_000 + f" end {index}" for index in range(13)]
+    entries = context_engine._earlier_user_entries(texts, estimate_text_tokens, context_engine._EARLIER_USER_TOKEN_LIMIT)
     message = context_engine._summary_with_users("summary", texts, entries, False, "")
     assert message.earlier_user_messages == texts
     assert "[4 earlier user messages are left out here; see the summary.]" in message.content
     assert "start 3" not in message.content
-    assert "start 4" in message.content and "end 7" in message.content
-    assert message.content.count(context_engine._EARLIER_USER_MIDDLE) == 4
+    assert "start 4" in message.content and "end 12" in message.content
+    assert message.content.count(context_engine._EARLIER_USER_MIDDLE) == 9
     for text in texts:
         truncated = context_engine._bound_earlier_user_text(text, estimate_text_tokens)
         assert estimate_text_tokens(truncated) <= 2_000
-    assert estimate_text_tokens(message.content[message.content.index("[Earlier User Messages]"):]) <= 10_000
+    assert 10_000 < estimate_text_tokens(message.content[message.content.index("[Earlier User Messages]"):]) <= 20_000
 
 
 @pytest.mark.asyncio
