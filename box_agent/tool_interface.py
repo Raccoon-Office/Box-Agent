@@ -50,7 +50,7 @@ def discovery_guidance(version: int) -> str:
     if version == 2:
         return "Use the returned tool_ref with call_tool on the next model step. "
     return (
-        "Tools listed in <available_deferred_tools> are for discovery only. "
+        "Tools listed in the latest <available_deferred_tools> catalog are for discovery only. "
         "Their names do not grant permission to call them. "
         "Always use tool_search before calling deferred tools unless their full input_schema is already available. "
         "Call tools listed in the current request directly only if their full definitions "

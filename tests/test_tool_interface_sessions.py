@@ -47,7 +47,7 @@ def test_named_discovery_distinguishes_catalog_names_from_directly_callable_tool
 
     agent = Agent(SimpleNamespace(), "system", [LocalTool("generate_image")], workspace_dir=str(tmp_path))
     guidance = agent.system_prompt.split("## Discoverable tools\n", 1)[1]
-    assert "Tools listed in <available_deferred_tools> are for discovery only." in guidance
+    assert "Tools listed in the latest <available_deferred_tools> catalog are for discovery only." in guidance
     assert "directly only if their full definitions are in the request's tools array" in guidance
 
 
