@@ -412,8 +412,6 @@ class DefaultToolEngine:
                                  and not call.target.invocation_may_require_user_input(call.arguments))
             await run_session_write(context.session_log, context.record_call, call, control.step)
         call.started_at = perf_counter()
-        if not allow_hosted_image_approval:
-            self._trace_call_request(call, control.step)
 
     def _trace_call_request(self, call: ToolCallRecord, step: int) -> None:
         trace = {
@@ -1010,16 +1008,22 @@ class DefaultToolEngine:
 
             if hosted_image_tool is not None:
                 # Recheck the entire hosted batch against the hooks' final paths.
-                if (not all(self._concurrency_safe(call) for call in parallel if call.allowed)
-                        or not hosted_image_tool.can_parallelize_hosted_batch(
-                            [call.arguments for call in parallel if call.allowed],
-                        )):
-                    serial, parallel = parallel, []
-                    for call in serial:
-                        call.parallel = False
-                    await run_session_write(context.session_log, context.flush_calls)
-                for call in parallel or serial:
-                    self._trace_call_request(call, control.step)
+                serialize = (not all(self._concurrency_safe(call) for call in parallel if call.allowed)
+                             or not hosted_image_tool.can_parallelize_hosted_batch(
+                                 [call.arguments for call in parallel if call.allowed],
+                             ))
+            else:
+                # Hooks can split a read group or deny its peers. A lone read
+                # keeps its own timeout, even when followed by an exclusive call.
+                serialize = (len(parallel) > 0 and parallel[0].name not in {"sub_agent", "generate_image"}
+                             and sum(call.allowed for call in parallel) <= 1)
+            if serialize:
+                for call in parallel:
+                    call.parallel = False
+                await run_session_write(context.session_log, context.flush_calls)
+                serial, parallel = parallel + serial, []
+            for call in parallel + serial:
+                self._trace_call_request(call, control.step)
             if parallel:
                 async with aclosing(finish_parallel(parallel, before)) as events:
                     async for event in events:

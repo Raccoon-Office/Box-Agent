@@ -37,6 +37,11 @@ class ToolExecutionOptions:
     artifact_detection_enabled: bool = True
 
     @property
+    def web_search_batch_size(self) -> int:
+        """Legacy engine hint only. Keep the old default and fit all search slots."""
+        return max(8, self.web_search_concurrency)
+
+    @property
     def web_search_concurrency(self) -> int:
         """Compatibility for existing ToolEnginePort implementations."""
         return self.tool_concurrency_limits["web_search"]

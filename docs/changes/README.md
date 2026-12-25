@@ -19,7 +19,10 @@ to five concurrent calls under the shared group limit of eight. Configure them
 independently with `tool_limits.inspect_images.concurrency` and
 `tool_limits.read_video.concurrency`. Engine plugins can read the per-tool
 capacities from `ToolExecutionOptions.tool_concurrency_limits`. The existing
-`web_search_concurrency` accessor remains available.
+`web_search_concurrency` accessor remains available. Older engines can still
+read `web_search_batch_size` as the former default of eight, raised to the
+search concurrency if higher. The default engine ignores this compatibility
+hint. Use `tool_concurrency_limits` for new integrations.
 
 Web search now defaults to five concurrent calls. Additional eligible searches
 in the same response queue automatically within the remaining turn budget.

@@ -201,6 +201,23 @@ async def test_argument_barrier_keeps_hooks_and_both_parallel_groups_ordered(bar
         assert events.index("end:a") < events.index("hook:" + proposal)
 
 
+@pytest.mark.parametrize("with_write", [False, True])
+async def test_lone_read_ignores_parallel_deadline_even_after_write(tmp_path, with_write):
+    from box_agent.tools.file_tools import WriteTool
+
+    reader = ReadTool(str(tmp_path), allow_full_access=False)
+    calls = []
+    if with_write:
+        writer = WriteTool(str(tmp_path), allow_full_access=False)
+        calls.append((writer, {"path": "sample", "content": "local"}))
+    else:
+        (tmp_path / "sample").write_text("local")
+    calls.append((reader, {"path": "sample"}))
+    results = await batch(calls, workspace_dir=str(tmp_path), parallel_tool_timeout_seconds=1e-9)
+    assert all(r.success for r in results)
+    assert "local" in results[-1].content
+
+
 async def test_read_group_larger_than_capacity_refills_as_calls_finish(tmp_path, monkeypatch):
     reader = ReadTool(str(tmp_path), allow_full_access=False)
     third_started = asyncio.Event()

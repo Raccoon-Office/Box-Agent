@@ -110,6 +110,33 @@ async def test_explicit_engine_is_used_and_borrowed_registry_remains_live():
     assert registry[other.name] is other
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("concurrency", "expected"), [(5, 8), (12, 12)])
+async def test_legacy_engine_can_read_search_batch_size_before_first_model_request(concurrency, expected):
+    from box_agent.config import ToolLimitsConfig
+    from box_agent.tools.engine.engine import DefaultToolEngine
+
+    class LegacyEngine(DefaultToolEngine):
+        def configure_run(self, context, options):
+            self.batch_size = options.web_search_batch_size
+            super().configure_run(context, options)
+
+    class Model:
+        async def generate_stream(self, **kwargs):
+            assert engine.batch_size == expected
+            yield StreamEvent(type="text", delta="Ready.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    registry = {}
+    engine = LegacyEngine(tools=registry)
+    services = replace(compose_default_kernel_services({"llm": Model(), "tools": registry}),
+                       tool_engine=engine)
+    limits = ToolLimitsConfig(web_search={"concurrency": concurrency})
+    kernel = AgentLoopKernel(_services=services, messages=messages(), max_steps=1, tool_limits=limits)
+    events = [event async for event in kernel.run()]
+    assert any(isinstance(event, DoneEvent) for event in events)
+
+
 def test_default_composition_builds_separate_run_engines_over_same_tools():
     tool = MutableTool()
     registry = {tool.name: tool}
