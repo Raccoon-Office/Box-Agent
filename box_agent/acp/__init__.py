@@ -7821,7 +7821,10 @@ class BoxACPAgent:
                                 continue
                             status = "completed" if ok else "failed"
                             prefix = "[OK]" if ok else "[ERROR]"
-                            result_text = f"{prefix} {text if ok else err or 'Tool execution failed'}"
+                            detail = text if ok else err or "Tool execution failed"
+                            if tname == "execute_code" and not ok and text and text != detail:
+                                detail = f"{text}\n{detail}"
+                            result_text = f"{prefix} {detail}"
                             output = _tool_result_raw_output(
                                 raw_output,
                                 result_text,

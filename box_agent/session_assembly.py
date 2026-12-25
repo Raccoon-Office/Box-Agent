@@ -795,9 +795,7 @@ def _compose_session_prompt(
             resolve_capability_placeholders(render_system_prompt_template(text, agent_identity=agent_identity), available_tools,
                                            skill_sourcing_provided=skill_sourcing_provided),
             replacements={
-                "{SANDBOX_INFO}": build_sandbox_info_prompt(
-                    available_tools, file_delivery_included="{FILE_DELIVERY_INFO}" in text,
-                ) if sandbox_mode else "",
+                "{SANDBOX_INFO}": build_sandbox_info_prompt(available_tools) if sandbox_mode else "",
                 "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
             },
             segments=(build_project_workspace_mode_prompt(available_tools)

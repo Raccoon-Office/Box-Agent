@@ -13,6 +13,8 @@ import pytest
 
 from box_agent.tools import jupyter_tool
 from box_agent.tools.jupyter_tool import (
+    ExecutionStatus,
+    KernelResult,
     JupyterKernelSession,
     JupyterSandboxTool,
     SandboxEnvironment,
@@ -147,7 +149,7 @@ async def test_kernel_readiness_does_not_block_host_event_loop(tmp_path, monkeyp
     monkeypatch.setattr(jupyter_tool.os, "getpgrp", lambda: 999, raising=False)
     monkeypatch.setattr(JupyterKernelSession, "_patch_provisioner_factory", staticmethod(lambda: None))
     session = JupyterKernelSession("s", tmp_path, Environment())
-    monkeypatch.setattr(session, "execute", lambda *args: ("", [], None))
+    monkeypatch.setattr(session, "execute", lambda *args: KernelResult(ExecutionStatus.COMPLETED, "", []))
     async def host_heartbeat():
         await asyncio.sleep(0.01)
         heartbeat.set()
@@ -377,15 +379,15 @@ async def test_kernel_uses_host_packages_when_shared_fallback_is_incompatible(tm
     session = JupyterKernelSession("host-packages", tmp_path, env)
     try:
         await session.start()
-        output, _, error = await asyncio.to_thread(
+        result = await asyncio.to_thread(
             session.execute,
             "import numpy, sandbox_fallback_example\n"
             "assert numpy.arange(3).sum() == 3\n"
             "print(sandbox_fallback_example.VALUE)",
             30,
         )
-        assert error is None
-        assert "fallback" in output
+        assert result.error is None
+        assert "fallback" in result.output
     finally:
         await session.stop()
 
@@ -633,116 +635,6 @@ def test_frozen_without_host_python_requires_a_cancellable_runtime(
 
 
 @pytest.mark.asyncio
-async def test_execute_surfaces_package_not_allowed_guidance_and_manual_install_command(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    _clear_python_runtime_env(monkeypatch)
-    runtime_pkgs = tmp_path / "runtime-packages"
-    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
-    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", runtime_pkgs)
-    monkeypatch.setattr(jupyter_tool.JupyterSandboxTool, "_sessions", {})
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    tool = JupyterSandboxTool(
-        workspace_dir=str(workspace),
-        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
-    )
-    env = tool._get_sandbox_env()
-    monkeypatch.setattr(env, "ensure_ready", AsyncMock())
-    monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
-
-    long_tb = "\n".join(f"  File 'mod_{i}.py', line {i}, in <module>" for i in range(30))
-    long_tb = jupyter_tool._MissingModuleError(
-        long_tb + "\nModuleNotFoundError: No module named 'pytesseract'", "pytesseract",
-    )
-    monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], long_tb)))
-    tool._sessions["default"] = type(
-        "StubSession",
-        (),
-        {"workspace": workspace, "sandbox_env": env, "is_alive": lambda _self: True},
-    )()
-
-    result = await tool.execute("import pytesseract", session_id="default")
-    assert not result.success
-    assert "PACKAGE_NOT_ALLOWED: pytesseract" in result.error
-    assert "standard library" in result.error
-    assert str(runtime_pkgs) in result.error
-    assert f'"{sys.executable}" -m pip install --target "{runtime_pkgs}" pytesseract' in result.error
-
-
-@pytest.mark.asyncio
-async def test_execute_omits_unsafe_pip_command_for_crafted_module_name(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    _clear_python_runtime_env(monkeypatch)
-    runtime_pkgs = tmp_path / "runtime-packages"
-    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
-    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", runtime_pkgs)
-    monkeypatch.setattr(jupyter_tool.JupyterSandboxTool, "_sessions", {})
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    tool = JupyterSandboxTool(
-        workspace_dir=str(workspace),
-        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
-    )
-    env = tool._get_sandbox_env()
-    monkeypatch.setattr(env, "ensure_ready", AsyncMock())
-    monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
-
-    crafted_err = jupyter_tool._MissingModuleError("ModuleNotFoundError: No module named 'evil;rm'", "evil;rm")
-    monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], crafted_err)))
-    tool._sessions["default"] = type(
-        "StubSession",
-        (),
-        {"workspace": workspace, "sandbox_env": env, "is_alive": lambda _self: True},
-    )()
-
-    result = await tool.execute("import x", session_id="default")
-    assert not result.success
-    assert "PACKAGE_NOT_ALLOWED: evil;rm" in result.error
-    assert str(runtime_pkgs) in result.error
-    assert "-m pip install --target" not in result.error
-
-
-@pytest.mark.asyncio
-async def test_execute_does_not_append_allowlist_notice_on_other_install_failures(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    _clear_python_runtime_env(monkeypatch)
-    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
-    monkeypatch.setattr(jupyter_tool.JupyterSandboxTool, "_sessions", {})
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    tool = JupyterSandboxTool(
-        workspace_dir=str(workspace),
-        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
-    )
-    env = tool._get_sandbox_env()
-    monkeypatch.setattr(env, "ensure_ready", AsyncMock())
-    monkeypatch.setattr(env, "install_packages", AsyncMock(return_value=(False, "pip install timed out (120s)")))
-    monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
-    error = jupyter_tool._MissingModuleError("ModuleNotFoundError: No module named 'pandas'", "pandas")
-    monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], error)))
-    tool._sessions["default"] = type(
-        "StubSession",
-        (),
-        {"workspace": workspace, "sandbox_env": env, "is_alive": lambda _self: True},
-    )()
-
-    result = await tool.execute("import pandas", session_id="default")
-    env.install_packages.assert_awaited_once_with(["pandas"])
-    assert not result.success
-    assert "PACKAGE_NOT_ALLOWED" not in result.error
-    assert "-m pip install --target" not in result.error
-
-
-@pytest.mark.asyncio
 async def test_import_probe_uses_one_process_and_reports_missing_and_broken_together(tmp_path, monkeypatch):
     """All required modules are imported in one process, on every call, with no cache."""
     _clear_python_runtime_env(monkeypatch)
@@ -774,3 +666,74 @@ async def test_import_probe_uses_one_process_and_reports_missing_and_broken_toge
     assert sorted(await env._missing_required_packages(subprocess_env)) == ["absent-pkg", "b-pkg"]
     assert len(spawned) == 2
     assert not list((tmp_path / "sandbox").glob(".import-probe*"))
+
+
+@pytest.mark.parametrize("module", ["pandas", "pytesseract", "evil;rm"])
+@pytest.mark.parametrize("frozen", [False, True])
+async def test_missing_module_never_installs_or_replays_a_partially_executed_cell(tmp_path, monkeypatch, module, frozen):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", frozen)
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="once")
+    env = tool._get_sandbox_env()
+    monkeypatch.setattr(env, "ensure_ready", AsyncMock())
+    installer = AsyncMock(return_value=(True, "installed"))
+    monkeypatch.setattr(env, "install_packages", installer)
+    calls = []
+    error = f"ModuleNotFoundError: No module named '{module}'"
+
+    def execute(code, timeout):
+        calls.append(code)
+        return KernelResult(ExecutionStatus.FAILED, "first write", [], error)
+
+    session = SimpleNamespace(workspace=tmp_path, sandbox_env=env, is_alive=lambda: True, execute=execute)
+    monkeypatch.setattr(tool, "_sessions", {tool._session_key("data"): session})
+    result = await tool.invoke({"code": "import pandas", "session_id": "data"})
+    assert calls == ["import pandas"]
+    installer.assert_not_called()
+    assert not result.success and result.content == "first write"
+    assert result.error == error
+
+
+@pytest.mark.asyncio
+async def test_warm_kernel_serializes_calls_and_isolates_local_owners(tmp_path, monkeypatch):
+    import asyncio
+
+    runtime_env = {"BOX_AGENT_SANDBOX_PYTHON": sys.executable}
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), runtime_env=runtime_env)
+    peer = JupyterSandboxTool(workspace_dir=str(tmp_path), runtime_env=runtime_env)
+    probe = AsyncMock()
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", probe)
+    try:
+        setup = await tool.execute("values = []", session_id="analysis")
+        assert setup.success, setup.error
+        tool.runtime_preparer = AsyncMock(side_effect=RuntimeError("offline"))
+        first, second = await asyncio.gather(
+            tool.execute("import time; time.sleep(.1); values.append(1); print(values)"),
+            tool.execute("values.append(2); print(values)"),
+        )
+        assert first.content == "[1]" and second.content == "[1, 2]"
+        tool.runtime_preparer.assert_not_called()
+        isolated = await peer.execute("'values' in globals()", session_id="analysis")
+        assert isolated.content == "False"
+        assert tool.get_status()["total_sessions"] == peer.get_status()["total_sessions"] == 1
+        await peer.shutdown_owned_sessions()
+        assert (await tool.execute("sum(values)")).content == "3"
+        probe.assert_not_called()
+    finally:
+        await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_cold_execution_does_not_provision_a_missing_standalone_sandbox(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", False)
+    env = SandboxEnvironment(base_dir=tmp_path / "sandbox")
+    provision = AsyncMock(side_effect=AssertionError("implicit installation"))
+    monkeypatch.setattr(env, "_create_venv", provision)
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    monkeypatch.setattr(tool, "_get_sandbox_env", lambda: env)
+    result = await tool.execute("2 + 2")
+    assert not result.success and "RUNTIME_NOT_READY" in result.error
+    assert not tool.has_live_kernel
+    provision.assert_not_called()

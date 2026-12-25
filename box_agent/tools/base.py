@@ -36,6 +36,9 @@ class ToolResult(BaseModel):
     _user_browser_tab: str | None = PrivateAttr(default=None)
     _written_file_sha256: str | None = PrivateAttr(default=None)
     _artifact_evidence_files: tuple[Path, ...] = PrivateAttr(default=())
+    # A file-backed equivalent of model_context for text too large to materialize.
+    # Private so session logs, events and hooks never serialize the stream.
+    _model_context_stream: Callable[[], Iterator[str]] | None = PrivateAttr(default=None)
     # Tool-owned fingerprints of the inspected inputs AND check scope. Never a pass verdict.
     _inspection_keys: tuple[bytes, ...] = PrivateAttr(default=())
 
@@ -53,7 +56,7 @@ class ToolResult(BaseModel):
     raw_output_notice_in_model: bool = Field(default=True, exclude=True, repr=False)
     # Optional complete model reply for success or failure, e.g. a redacted
     # diagnostic. Include all relevant output and errors in this replacement.
-    # Failed replies still pass through the shared single-result and batch budgets.
+    # Python and failed replies pass through the shared single-result and batch budgets.
     model_context: str | None = None
     # Complete persistable text when ``content`` is intentionally bounded by
     # the tool. The shared result-storage seam consumes it before the

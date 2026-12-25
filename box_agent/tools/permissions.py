@@ -646,6 +646,27 @@ class PermissionEngine:
     def _is_under_home(self, resolved: Path) -> bool:
         return self._is_inside(resolved, self._home_dir)
 
+    def kernel_read_policy(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Snapshot directory grants and prompt refusals for one Python cell.
+
+        Exact original-file grants travel with the attachment version snapshot.
+        A dynamic read cannot negotiate access after a cell has started.
+        """
+        grants = self._grant_store
+        roots = [self._workspace_dir, *self._product_dirs, *self._app_read_dirs]
+        roots.extend(path for path in (self._session_scratch, self._builtin_skills_dir) if path)
+        scope = self._policy.filesystem_scope
+        if grants:
+            roots.extend(tuple(grants._session_dirs))
+            roots.extend(tuple(grants._prompt_dirs))
+            if scope == "session_workspace" and grants.has_grant("filesystem", "user_home"):
+                scope = "user_home"
+        if scope in ("user_home", "session_workspace", "custom"):
+            roots.extend(self._allowed_dirs)
+            roots.append(self._home_dir if scope == "user_home" else self._session_workspace_root)
+        denied = tuple(grants._prompt_denials) if grants else ()
+        return tuple(map(str, roots)), tuple(map(str, denied))
+
     def _path_allowed_by_scope(
         self, resolved: Path, scope: str, operation: str, tool_name: str | None = None
     ) -> bool:

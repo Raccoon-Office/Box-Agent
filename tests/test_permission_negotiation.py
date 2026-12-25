@@ -1503,3 +1503,115 @@ async def test_filesystem_rpc_failure_does_not_record_a_user_refusal(tmp_path, f
     request = {"scope": "filesystem", "path": str(tmp_path / "report.docx")}
     assert not await negotiator.negotiate(request)
     assert await negotiator.negotiate(request)
+
+
+@pytest.mark.asyncio
+async def test_execute_code_rechecks_dynamic_read_grants_without_replaying(
+    engine, workspace, grant_store, tmp_path, monkeypatch,
+):
+    import sys
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment
+
+    target = tmp_path / "private" / "records.txt"
+    target.parent.mkdir()
+    target.write_text("protected text")
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", AsyncMock())
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace), permission_engine=engine,
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+        process_owner_id="dynamic-reads",
+    )
+    try:
+        setup = await tool.execute(f"from pathlib import Path\np = Path({str(target)!r})\nruns = 0")
+        assert setup.success, setup.error
+        denied = await tool.execute("runs += 1\nprint('before')\np.read_text()")
+        assert not denied.success and not denied.permission_request
+        assert "EXECUTE_CODE_READ_DENIED" in denied.error
+        assert denied.content == "before"
+        grant_store.add_filesystem_dir_grant(target.parent, "prompt")
+        assert "protected text" in (await tool.execute("p.read_text()")).content
+        grant_store.deny_prompt_path(target.resolve())
+        refused = await tool.execute("p.open().read()")
+        assert not refused.success and "EXECUTE_CODE_READ_DENIED" in refused.error
+        grant_store.clear_prompt_grants()
+        grant_store.replace_attachment_files([str(target.resolve())])
+        assert "protected text" in (await tool.execute("p.read_text()")).content
+        grant_store.replace_attachment_files([])
+        assert not (await tool.execute("p.read_text()")).success
+        assert (await tool.execute("runs")).content == "1"
+    finally:
+        await tool.shutdown_owned_sessions()
+
+
+@pytest.mark.asyncio
+async def test_execute_code_roundtrips_tabular_files_and_display_with_scoped_reads(engine, workspace):
+    import sys
+    import re
+    from PIL import Image
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    pytest.importorskip("pandas")
+    pytest.importorskip("openpyxl")
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace), permission_engine=engine,
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    try:
+        generated = await tool.execute("""
+import pandas as pd
+from IPython.display import display
+from PIL import Image
+frame = pd.DataFrame({'count': range(10000)})
+frame.to_csv('data.csv', index=False)
+summary = pd.read_csv('data.csv').sum().to_frame('total')
+summary.to_excel('summary.xlsx', engine='openpyxl')
+print('before')
+display(Image.new('RGB', (4, 2), 'red'))
+int(pd.read_excel('summary.xlsx', index_col=0).loc['count', 'total'])
+""")
+        assert generated.success, generated.error
+        text = generated.content
+        assert text.index("before") < text.index(".png]") < text.index("49995000")
+        assert text.count("summary.xlsx") == text.count("data.csv") == 1
+        assert "base64" not in text and "PIL.Image.Image" not in text
+        relative = re.search(r"\[([^\]]+\.png)\]", text)[1]
+        with Image.open(workspace / relative) as image:
+            assert image.size == (4, 2)
+        assert (await tool.execute("len(frame)")).content == "10000"
+    finally:
+        await tool.shutdown_owned_sessions()
+
+
+@pytest.mark.asyncio
+async def test_matplotlib_pingfang_asset_is_readable_and_prompt_denial_still_wins(
+    engine, workspace, grant_store,
+):
+    """Opening the registered system font used to fail inside savefig on macOS."""
+    import sys
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    if sys.platform != "darwin":
+        pytest.skip("macOS system font assets")
+    path = next(Path("/System/Library/AssetsV2").glob(
+        "com_apple_MobileAsset_Font*/*.asset/AssetData/PingFang.ttc"
+    ), None)
+    if path is None:
+        pytest.skip("PingFang SC system asset is unavailable")
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace), permission_engine=engine,
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    try:
+        result = await tool.execute(
+            f"font_path = {str(path)!r}"
+        )
+        assert result.success, result.error
+        result = await tool.execute("with open(font_path, 'rb') as font: print(font.read(4))")
+        assert result.success, result.error
+        with path.open("rb") as font:
+            assert result.content == repr(font.read(4))
+        grant_store.deny_prompt_path(path)
+        denied = await tool.execute("with open(font_path, 'rb') as font: print(font.read(4))")
+        assert not denied.success and "EXECUTE_CODE_READ_DENIED" in denied.error
+    finally:
+        await tool.shutdown_owned_sessions()

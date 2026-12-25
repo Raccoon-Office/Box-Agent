@@ -8,37 +8,43 @@ from box_agent.tools.file_tools import MAX_FILE_TOOL_CONTENT_CHARS
 from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS, JupyterSandboxTool
 
 
-def test_execute_code_schema_exposes_code_size_limit():
-    code_schema = JupyterSandboxTool().parameters["properties"]["code"]
-
-    assert code_schema["maxLength"] == MAX_EXECUTE_CODE_CHARS
-    assert f"{MAX_EXECUTE_CODE_CHARS:,} characters" in code_schema["description"]
-    assert "do not inline the body in execute_code" in code_schema["description"]
-    assert "ordered write_file chunks" in code_schema["description"]
-    assert "chunk_index/final" in code_schema["description"]
-    assert "JSON manifests" in code_schema["description"]
+def test_execute_code_advertises_only_code_and_timeout():
+    tool = JupyterSandboxTool()
+    expected = {
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "maxLength": 8000, "description": "Python code to execute."},
+            "timeout": {
+                "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
+                "description": "Execution timeout in seconds.",
+            },
+        },
+        "required": ["code"],
+    }
+    assert tool.to_schema()["input_schema"] == expected
+    assert tool.to_openai_schema()["function"]["parameters"] == expected
 
 
 def test_execute_code_limit_is_not_looser_than_file_chunk_limit():
     assert MAX_EXECUTE_CODE_CHARS <= MAX_FILE_TOOL_CONTENT_CHARS
 
 
-def test_execute_code_description_does_not_ban_shell_package_installation():
-    description = JupyterSandboxTool().description
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, 601, 1.5, True, "300"])
+async def test_execute_code_rejects_invalid_timeout_before_execution(timeout):
+    result = await JupyterSandboxTool().invoke({"code": "1 + 1", "timeout": timeout})
+    assert not result.success
+    assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert result.raw_output["issues"][0]["path"] == "/timeout"
 
-    assert "use that interpreter's `-m pip`" in description
-    assert "Never use the bash tool" not in description
 
-
-def test_execute_code_installation_advice_respects_user_prohibitions():
-    description = JupyterSandboxTool().description
-
-    assert "If the user forbids installation" in description
-    assert "do not install packages or trigger environment provisioning" in description
-    assert "Use existing compatible capabilities or report the blocker" in description
-    assert "only for top-level module names (no dots)" in description
-    assert "catch ImportError" in description
-    assert "does not verify transitive dependencies" in description
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["python_path", "session_id"])
+async def test_legacy_kernel_options_still_require_strings(field):
+    result = await JupyterSandboxTool().invoke({"code": "1 + 1", field: 42})
+    assert not result.success
+    assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert result.raw_output["issues"][0]["path"] == f"/{field}"
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, TextIO
 from uuid import uuid4
 
 
@@ -21,6 +21,12 @@ class CapturedOutput(str):
         instance = super().__new__(cls, value)
         instance.complete_path = path
         return instance
+
+    def open_text(self) -> TextIO:
+        """Read a complete spill without treating its host preview as the log."""
+        if self.complete_path.is_symlink() or not self.complete_path.is_file():
+            raise OSError("Original capture is unavailable")
+        return self.complete_path.open(encoding="utf-8", newline="")
 
 
 class OutputCapture:
@@ -80,7 +86,7 @@ class OutputCapture:
                 pass
             self._stream = None
 
-    def finish(self, *, with_reference: bool = False) -> str:
+    def finish(self, *, with_reference: bool = False, preview_chars: int | None = None) -> str:
         if self._stream is not None:
             try:
                 self._stream.close()
@@ -92,6 +98,9 @@ class OutputCapture:
         preview = self._preview.decode("utf-8", errors="ignore")
         if self.total_bytes <= OUTPUT_PREVIEW_BYTES:
             return preview
+        if preview_chars is not None and len(preview) > preview_chars:
+            head = preview_chars * 3 // 10
+            preview = preview[:head] + _OMITTED.decode() + preview[-(preview_chars - head):]
         if self._storage_error is None and self._path is not None:
             status = (
                 f"Full output saved to: {self._path}\n"

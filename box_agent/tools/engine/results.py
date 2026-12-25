@@ -242,7 +242,7 @@ def process_tool_result(
             model_content,
         )
 
-    if (pipeline_input.tool_name in {"bash", "bash_output", "execute_code"}
+    if (pipeline_input.tool_name in {"bash", "bash_output"}
             and result.success and not result.model_context and result.persistence_content is None
             and isinstance(model_content, str) and not is_persisted_output(model_content)
             and (bounded_checks or _large_fresh_result(pipeline_input, model_content))):
@@ -251,14 +251,16 @@ def process_tool_result(
             **({"preview_chars": 1100} if bounded_checks else {}),
         )
 
+    # Python and failed tools supply complete model text, even when it is a
+    # cleaned projection. Both single-result and fresh-batch budgets apply.
+    needs_budget = pipeline_input.tool_name == "execute_code" or not result.success
     tool_message = Message(
         role="tool",
         content=model_content,
         tool_call_id=pipeline_input.tool_call_id,
         name=pipeline_input.tool_name,
         user_browser_tab=result._user_browser_tab,
-        # A failed call may carry an entire diagnostic, even for paginated tools.
-        tool_result_budget_exempt=None if result.success else False,
+        tool_result_budget_exempt=False if needs_budget else None,
     )
     original_model_content = model_content
     search_context = None
@@ -271,16 +273,18 @@ def process_tool_result(
             search_context = SearchDelivery(_normalize_web_search_query(pipeline_input.arguments))
             process_message = pipeline_input.result_storage.process_message_with_context
             options["search_context"] = search_context
+        persistence_content = None
+        if not hook_text_modified:
+            persistence_content = (result._model_context_stream() if result._model_context_stream is not None
+                                   else result.persistence_content)
         tool_message = process_message(
             tool_message,
             tool=pipeline_input.tool,
             session_id=pipeline_input.session_id,
-            persistence_content=None if hook_text_modified else result.persistence_content,
+            persistence_content=persistence_content,
             content_already_processed=(
                 is_persisted_output(model_content)
-                # Failure projections can be entire diagnostics. Apply both
-                # budgets to the visible reply, never the private host text.
-                or (result.success and not hook_text_modified and result.model_context is not None
+                or (not needs_budget and not hook_text_modified and result.model_context is not None
                     and model_content == result.model_context)
             ),
             **options,
@@ -289,9 +293,14 @@ def process_tool_result(
         # Only output presentation/storage is best-effort. The durable result
         # commit below still retains its normal error semantics.
         note = f"\nOutput history preparation failed ({type(exc).__name__}); bounded output retained."
-        retained = model_content if result.success else _failure_preview(model_content)
+        retained = _failure_preview(model_content) if needs_budget else model_content
         tool_message = tool_message.model_copy(update={"content": retained + note})
         visible_content += note
+    # The session and call ID become available after result hooks. Keep the
+    # single budgeted reply on ToolResult and release any lazy capture reader.
+    if pipeline_input.tool_name == "execute_code" and not hook_text_modified:
+        result.model_context = tool_message.content
+        result._model_context_stream = None
     event_metadata = dict(
         tool_call_id=pipeline_input.tool_call_id,
         tool_name=pipeline_input.tool_name,

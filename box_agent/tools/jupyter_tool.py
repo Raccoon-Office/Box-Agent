@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import platform
+import queue
 import re
 import signal
 import shutil
@@ -18,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from dataclasses import dataclass
+from enum import Enum
 from functools import partial
 from time import monotonic
 from collections.abc import Awaitable, Callable
@@ -25,8 +28,10 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
-from .base import Tool, ToolResult, current_tool_run_control
-from .jupyter_output import _png_versions, _strip_plot_data
+from .base import Tool, ToolInvocationContext, ToolResult, current_tool_run_control
+from .jupyter_output import (
+    _png_versions, append_exception, changed_files, compact_output, render_display,
+)
 from .kernel_attachment_guard import (
     ATTACHMENT_UPDATES_MIME, KERNEL_ATTACHMENT_STATE, accept_kernel_versions, kernel_attachment_setup,
 )
@@ -35,6 +40,7 @@ from .permissions import FILESYSTEM_READ, PermissionEngine
 from .python_environment import probe_python
 from .runtime_environment_tool import PythonRuntimeNotReady
 from .process_cleanup import await_cleanup, start_cleanup
+from .schema_validation import ToolArgumentIssue
 from .skill_scratch import (
     SKILL_SCRATCH_ENV,
     SessionSkillScratch,
@@ -47,12 +53,23 @@ from box_agent.user_paths import state_path
 # True when running inside a PyInstaller frozen binary
 IS_FROZEN = getattr(sys, "frozen", False)
 
-# Error sentinel returned by a kernel session's execute() when the IOPub idle
-# message never arrives within the per-call timeout (the kernel is still busy
-# running the code). The outer JupyterSandboxTool.execute treats this as a hard
-# timeout: it discards the (now busy, un-reusable) session so a fresh kernel is
-# built next time, instead of silently returning success with partial/no output.
-KERNEL_EXEC_TIMEOUT = "KERNEL_EXEC_TIMEOUT"
+
+class ExecutionStatus(Enum):
+    NOT_STARTED = "not_started"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class KernelResult:
+    status: ExecutionStatus
+    output: str
+    images: list[str]
+    error: str | None = None
+
+
 _SANDBOX_PREPARE_TIMEOUT_SECONDS = 60.0
 _KERNEL_START_TIMEOUT_SECONDS = 60.0
 _KERNEL_STOP_TIMEOUT_SECONDS = 5.0
@@ -110,7 +127,8 @@ SANDBOX_BASE_DIR = state_path('sandbox')
 # Keep generated tool-call JSON below provider completion caps. Match the file
 # chunk size so large static bodies do not migrate into Python string literals.
 MAX_EXECUTE_CODE_CHARS = 8_000
-MAX_EXECUTE_CODE_CHARS_DISPLAY = f"{MAX_EXECUTE_CODE_CHARS:,}"
+DEFAULT_EXECUTE_CODE_TIMEOUT = 300
+MAX_EXECUTE_CODE_TIMEOUT = 600
 
 # User-level directory for packages installed at runtime in frozen mode.
 # Survives across sessions; kept separate from the frozen binary itself.
@@ -228,17 +246,21 @@ async def _start_sandbox_kernel(
 
 
 def _kernel_write_guard_setup_code(
-    workspace: Path, *, scratch_dir: str | None = None, attachment_versions=None, reuse_selection=False,
+    workspace: Path, *, scratch_dir: str | None = None, attachment_versions=None,
+    reuse_selection=False, read_policy=None, temp_dir: str | None = None,
 ) -> str:
     """Build kernel code that confines user writes to artifact/internal roots."""
     roots = (
         workspace.resolve(),
-        Path(tempfile.gettempdir()).resolve(),
+        Path(temp_dir or tempfile.gettempdir()).resolve(),
         SANDBOX_BASE_DIR.resolve(),
         RUNTIME_PACKAGES_DIR.resolve(),
     )
     if scratch_dir is not None:
         roots += (Path(scratch_dir),)
+    if read_policy is not None and temp_dir:
+        allowed, refused = read_policy
+        read_policy = ((*allowed, str(roots[1])), refused)
     encoded_roots = json.dumps([str(root) for root in roots])
     attachment_setup = kernel_attachment_setup(attachment_versions, reuse_selection=reuse_selection)
     return f"""
@@ -284,14 +306,59 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
                 continue
         return False
 
+    def _box_agent_check_read(path, reading=True):
+        policy = _box_guard_sys._box_read_policy
+        if policy is None or isinstance(path, int):
+            return
+        roots, denied = policy
+        resolved = _box_guard_os.path.realpath(_box_guard_os.fsdecode(path))
+        if resolved in denied:
+            raise PermissionError(f"EXECUTE_CODE_READ_DENIED: {{path!r}} was refused for this prompt. Do not request it again.")
+        if not reading or resolved in _box_guard_sys._box_attachment_selected:
+            return
+        # macOS resolves PingFang to an asset directory outside /System/Library/Fonts.
+        # Permit only reads of system font files, after applying prompt refusals.
+        if (_box_guard_sys.platform == "darwin"
+                and resolved.startswith(("/System/Library/Fonts/", "/System/Library/AssetsV2/com_apple_MobileAsset_Font"))
+                and resolved.lower().endswith((".ttc", ".ttf", ".otf", ".otc"))):
+            return
+        for root in roots:
+            try:
+                if _box_guard_os.path.commonpath((resolved, root)) == root:
+                    return
+            except ValueError:
+                continue
+        raise PermissionError(f"EXECUTE_CODE_READ_DENIED: {{path!r}} is outside current grants. Check earlier effects before continuing.")
+
     def _box_agent_require_writable(path):
         _box_attachment_check_write(path)
         if not _box_agent_path_is_writable(path):
             raise PermissionError(
-                "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE: writes are limited to "
-                f"{{getattr(_box_guard_sys, '_box_agent_write_roots', ())}}; "
+                "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE: use workspace or selected original, "
                 f"rejected {{path!r}}"
             )
+
+    def _box_record_write(path):
+        # Corroborate a write with a changed signature after execution.
+        try:
+            if isinstance(path, int):
+                return
+            resolved = _box_guard_os.path.realpath(_box_guard_os.fsdecode(path))
+            root = _box_guard_sys._box_agent_write_roots[0]
+            writes = _box_guard_sys._box_workspace_writes
+            if resolved in writes or _box_guard_os.path.commonpath((root, resolved)) != root:
+                return
+            if len(writes) >= 1024:
+                writes["..."] = None
+                return
+            try:
+                info = _box_guard_os.stat(resolved)
+            except FileNotFoundError:
+                writes[resolved] = None
+            else:
+                writes[resolved] = [info.st_ino, info.st_size, info.st_mtime_ns]
+        except (TypeError, ValueError, OSError):
+            pass
 
     def _box_agent_write_audit(event, args):
         if not getattr(_box_guard_sys, "_box_agent_write_guard_enabled", False):
@@ -302,9 +369,13 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
             writes = (
                 isinstance(mode, str) and any(char in mode for char in "wax+")
             ) or _box_open_flags_write(flags)
+            _box_agent_check_read(args[0], not writes or bool(flags & _box_guard_os.O_RDWR))
             if writes:
                 _box_agent_require_writable(args[0])
                 _box_attachment_require_tracked_open(args[0])
+                _box_record_write(args[0])
+        elif event in ("os.listdir", "os.scandir") and args:
+            _box_agent_check_read(args[0] if args[0] is not None else ".")
         elif event == "mmap.__new__" and len(args) >= 3:
             if args[0] in getattr(_box_guard_sys, "_box_attachment_write_fds", {{}}) and args[2] not in (1, 3):
                 raise PermissionError("ATTACHMENT_HANDLE_UNTRACKED: Writable mappings of originals can outlive a cell. Use file writes in one execute_code call; read-only or copy-on-write mappings remain available.")
@@ -325,7 +396,9 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
                 _box_agent_require_writable(path)
         elif event in {{"os.rename", "os.replace"}} and len(args) >= 2:
             _box_agent_require_writable(_box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1))
-            _box_agent_require_writable(_box_agent_audit_path(args[1], args[3] if len(args) > 3 else -1))
+            destination = _box_agent_audit_path(args[1], args[3] if len(args) > 3 else -1)
+            _box_agent_require_writable(destination)
+            _box_record_write(destination)
         elif event in {{"shutil.copyfile", "shutil.copymode", "shutil.copystat"}} and len(args) >= 2:
             _box_agent_require_writable(args[1])
         elif event == "shutil.rmtree" and args:
@@ -337,6 +410,16 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
 _box_guard_sys._box_agent_write_roots = tuple(
     _box_guard_os.path.realpath(root) for root in {encoded_roots}
 )
+_box_guard_sys._box_read_policy = {read_policy!r}
+if _box_guard_sys._box_read_policy is not None:
+    _box_dirs, _box_refused = _box_guard_sys._box_read_policy
+    _box_libs = tuple(
+        _box_guard_os.path.realpath(_box_guard_os.path.join(prefix, subdir))
+        for prefix in (_box_guard_sys.prefix, _box_guard_sys.base_prefix)
+        for subdir in ("lib", "DLLs")
+    )
+    _box_guard_sys._box_read_policy = (_box_dirs + _box_libs, frozenset(_box_refused))
+_box_guard_sys._box_workspace_writes = {{}}
 _box_guard_sys._box_agent_write_guard_enabled = True
 """
 
@@ -353,145 +436,59 @@ finally:
 """
 
 
-class _MissingModuleError(str):
-    """Carry the missing import separately from model-facing diagnostics."""
-
-    module: str
-
-    def __new__(cls, text: str, module: str):
-        error = super().__new__(cls, text)
-        error.module = module
-        return error
-
-
-def _missing_module(content: Mapping[str, Any]) -> str | None:
-    message = content.get("evalue")
-    if content.get("ename") != "ModuleNotFoundError" or not isinstance(message, str):
-        return None
-    match = re.match(r"""No module named (['"])([^'"\r\n]+)\1""", message)
-    return match[2].split(".")[0] if match else None
-
-
-def _error_location(content: Mapping[str, Any], code: str) -> str:
-    """Show only the innermost failing line traceable to the submitted cell."""
-    frames = content.get("traceback")
-    if not isinstance(frames, list):
-        return ""
-
-    lines = code.split("\n")
-    for frame in reversed(frames):
-        if not isinstance(frame, str):
-            continue
-        text = re.sub(r"\x1b\[[0-9;]*m", "", frame)
-        match = re.match(r"\s*Cell In\[\d+\], line (\d{1,9})\b", text)
-        if not match:
-            continue
-        number = int(match[1])
-        if not 1 <= number <= len(lines):
-            continue
-        # A persistent kernel can also show functions defined in older cells.
-        # Verify the source instead of trusting a line number from another cell.
-        source = lines[number - 1].strip()
-        arrow = re.search(rf"(?m)^[ \t]*-+> +{number} +(.*)$", text)
-        if arrow:
-            shown = arrow[1].strip()
-        elif content.get("ename") in {"SyntaxError", "IndentationError", "TabError"}:
-            shown = text.partition("\n")[2].partition("\n")[0].strip()
-        else:
-            continue
-        if source and shown == source:
-            return f"Line {number}: {source}\n"
-    return ""
-
-
-def _script_trace(
-    content: Mapping[str, Any], workspace: Path, scratch: str | None = None,
-) -> str:
-    """Keep the last two user script frames supplied by IPython, without file reads."""
-    frames = content.get("traceback")
-    if not isinstance(frames, list):
-        return ""
-    roots = [workspace]
-    if scratch:
-        roots.append(Path(scratch))
-    rows = []
-    for frame in reversed(frames):
-        if not isinstance(frame, str):
-            continue
-        text = re.sub(r"\x1b\[[0-9;]*m", "", frame)
-        match = re.match(r'\s*File (.+?\.py):(\d{1,9})\b', text)
-        if not match:
-            continue
-        path = Path(match[1])
-        if path.parts[:1] == ("~",):
-            path = Path.home().joinpath(*path.parts[1:])
-        if ".." in path.parts or "site-packages" in path.parts:
-            continue
-        if path.is_absolute() and not any(path.is_relative_to(root) for root in roots):
-            continue
-        number = int(match[2])
-        arrow = re.search(rf"(?m)^[ \t]*-+> +{number} +(.*)$", text)
-        if arrow:
-            line = arrow[1].strip()
-        elif content.get("ename") in {"SyntaxError", "IndentationError", "TabError"}:
-            line = text.partition("\n")[2].partition("\n")[0].strip()
-        else:
-            continue
-        if line:
-            rows.append(f"{path.name[:96]}:{number}: {line[:220]}\n")
-            if len(rows) == 2:
-                break
-    return "".join(reversed(rows))
-
-
 def _execute_with_kernel_write_guard(
     session: "JupyterKernelSession",
     code: str,
     timeout: int,
     scratch_dir: str | None = None,
     attachment_versions=None,
-) -> tuple[str, list[str], Optional[str]]:
-    guard_disabled = False
-    try:
-        snapshot = attachment_versions.snapshot() if attachment_versions else None
-        selected = snapshot.selected if snapshot else None
-        # Grant replacement publishes a new set. Reuse the index in this
-        # kernel only after a successful setup with the very same selection.
-        reuse = bool(selected) and getattr(session, "_attachment_selection", None) is selected
-        session._attachment_selection = None
-        setup = _kernel_write_guard_setup_code(
-            session.workspace, scratch_dir=scratch_dir, attachment_versions=snapshot, reuse_selection=reuse,
-        )
-        if scratch_dir is None:
-            setup += f"\n_box_guard_os.environ.pop({SKILL_SCRATCH_ENV!r}, None)\n"
-        elif scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
-            # A cleanup handoff can retire the directory inherited at kernel startup.
-            setup += f"\n_box_guard_os.environ[{SKILL_SCRATCH_ENV!r}] = {scratch_dir!r}\n"
-        setup_result = session.execute(setup, timeout=min(timeout, 10))
-        if setup_result[2] is not None:
-            return setup_result
-        session._attachment_selection = selected
-        result = session.execute(code, timeout)
-        if selected:
-            updates = {}
-            if result[2] == KERNEL_EXEC_TIMEOUT:
-                state = ("", [], result[2])
-            else:
-                state = session.execute(
-                    _KERNEL_WRITE_GUARD_DISABLE_CODE + KERNEL_ATTACHMENT_STATE,
-                    timeout=5, attachment_updates=updates,
-                )
-                guard_disabled = True
-            if state[2]:
-                # A busy or failed kernel cannot confirm which writers closed.
-                updates = dict.fromkeys(snapshot.observed)
+    read_policy=None,
+) -> KernelResult:
+    snapshot = attachment_versions.snapshot() if attachment_versions else None
+    selected = snapshot.selected if snapshot else None
+    # Grant replacement publishes a new set. Reuse the index in this
+    # kernel only after a successful setup with the very same selection.
+    reuse = bool(selected) and getattr(session, "_attachment_selection", None) is selected
+    session._attachment_selection = None
+    session.cell_writes = {}
+    session.cleanup_error = None
+    setup = _kernel_write_guard_setup_code(
+        session.workspace, scratch_dir=scratch_dir, attachment_versions=snapshot,
+        reuse_selection=reuse, read_policy=read_policy,
+        temp_dir=session._temp_dir.name if getattr(session, "_temp_dir", None) and read_policy else None,
+    )
+    if scratch_dir is None:
+        setup += f"\n_box_guard_os.environ.pop({SKILL_SCRATCH_ENV!r}, None)\n"
+    elif scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
+        # A cleanup handoff can retire the directory inherited at kernel startup.
+        setup += f"\n_box_guard_os.environ[{SKILL_SCRATCH_ENV!r}] = {scratch_dir!r}\n"
+    prepared = session.execute(setup, timeout=min(timeout, 10))
+    if prepared.status is not ExecutionStatus.COMPLETED:
+        return KernelResult(ExecutionStatus.NOT_STARTED, "", [], f"Guard setup failed: {prepared.error or prepared.status.value}")
+    session._attachment_selection = selected
+    result = session.execute(code, timeout)
+    updates = {}
+    # Never send another request to an unresponsive or disconnected kernel.
+    if result.status in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED):
+        try:
+            cleanup = session.execute(
+                _KERNEL_WRITE_GUARD_DISABLE_CODE + KERNEL_ATTACHMENT_STATE,
+                timeout=5, attachment_updates=updates,
+            )
+            session.cell_writes = updates.pop("workspace_writes", {})
+            if cleanup.status is not ExecutionStatus.COMPLETED:
+                session.cleanup_error = cleanup.error or cleanup.status.value
+        except Exception as exc:
+            session.cleanup_error = str(exc) or type(exc).__name__
+    if selected:
+        if result.status not in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED) or session.cleanup_error:
+            updates = dict.fromkeys(snapshot.observed)
+        try:
             accept_kernel_versions(attachment_versions, snapshot, updates)
-            if state[2] and result[2] != KERNEL_EXEC_TIMEOUT:
-                result = (result[0], result[1], '\n'.join(filter(None, (result[2], state[2]))))
-        return result
-    finally:
-        if not guard_disabled:
-            session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE, timeout=5)
+        except Exception as exc:
+            session.cleanup_error = f"Attachment sync failed: {exc}"
+    return result
+
 
 # Whitelist of pip package names allowed for on-demand installation in
 # frozen/runtime mode.  Packages NOT in this set are rejected with a clear
@@ -555,9 +552,7 @@ class SandboxEnvironment:
         # for older Windows officev3 builds.  Do NOT use BOX_AGENT_PYTHON here:
         # existing hosts may set it to a system Python for shell skills, and
         # that must not silently replace the isolated execute_code runtime.
-        # Do NOT set _ready=True here — let ensure_ready() run _verify_packages
-        # so we can fall back to RUNTIME_PACKAGES_DIR when the external
-        # interpreter is missing one of our defaults.
+        # Provisioning readiness is independent of the ability to execute a cell.
         override_path = python_path if python_path is not None else self._resolve_python_override(self.runtime_env)
         if override_path is not None:
             self.python_path = override_path
@@ -569,7 +564,7 @@ class SandboxEnvironment:
         """Check if the venv already exists."""
         return self.python_path.exists()
 
-    async def ensure_ready(self, on_progress: Any = None) -> None:
+    async def ensure_ready(self, on_progress: Any = None, *, provision: bool = True) -> None:
         """Ensure the sandbox venv is created and has default packages.
 
         Frozen (PyInstaller) execution requires a standalone managed Python;
@@ -577,7 +572,17 @@ class SandboxEnvironment:
 
         Args:
             on_progress: Optional callback(message: str) for progress updates.
+            provision: Only explicit environment preparation may install dependencies.
         """
+        if not provision and not self._explicit_python:
+            # Trust managed runtimes. For standalone development an existing
+            # sandbox is sufficient. Never install packages during a cell.
+            if not self._bundled_override and not IS_FROZEN and not self.is_created:
+                raise RuntimeError(
+                    "RUNTIME_NOT_READY: No prepared sandbox. Configure BOX_AGENT_SANDBOX_PYTHON "
+                    "or explicitly prepare the sandbox before executing Python."
+                )
+            return
         async with self._ready_lock:
             await self._ensure_ready(on_progress)
 
@@ -1297,6 +1302,83 @@ def _poll_kernel_leader(process: Any) -> int | None:
     return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
 
 
+def _execute_cell(
+    client: Any, workspace: Path, code: str, timeout: int, attachment_updates: dict | None = None,
+    *, scratch: str | None = None,
+) -> KernelResult:
+    if client is None:
+        return KernelResult(ExecutionStatus.NOT_STARTED, "", [], "Kernel not initialized")
+
+    deadline = monotonic() + timeout
+    directory = workspace / ".box-agent" / "tool-results"
+    output = OutputCapture(directory)
+    errors = OutputCapture(directory, "error")
+    images: list[str] = []
+    status = ExecutionStatus.COMPLETED
+    open_line = False
+
+    def receive(get_message):
+        while (remaining := deadline - monotonic()) > 0:
+            message = get_message(timeout=remaining)
+            parent = message.get("parent_header", {}).get("msg_id")
+            if not parent or parent == msg_id:
+                return message
+        raise queue.Empty()
+
+    try:
+        # Filter late replies by parent ID. Waiting for an empty queue before
+        # every request added 100 ms even to an idle, healthy kernel.
+        msg_id = client.execute(code, silent=False)
+        while True:
+            message = receive(client.get_iopub_msg)
+            kind = message.get("msg_type")
+            content = message.get("content", {})
+            if kind == "status" and content.get("execution_state") == "idle":
+                break
+            if kind == "stream" and content.get("name") in ("stdout", "stderr"):
+                text = re.sub(r"\x1b\[[0-9;]*m", "", content.get("text", ""))
+                if text:
+                    output.append(text)
+                    open_line = not text.endswith(("\n", "\r"))
+            elif kind == "error":
+                status = ExecutionStatus.FAILED
+                append_exception(errors, content, code, workspace=workspace, scratch=scratch)
+            elif kind in ("display_data", "execute_result"):
+                data = content.get("data", {})
+                if attachment_updates is not None and isinstance(data.get(ATTACHMENT_UPDATES_MIME), dict):
+                    attachment_updates.update(data[ATTACHMENT_UPDATES_MIME])
+                    continue
+                rendered = render_display(data, directory, images)
+                if rendered:
+                    if open_line:
+                        output.append("\n")
+                    output.append(rendered)
+                    output.append("\n")
+                    open_line = False
+
+        # Shell replies are independent of IOPub. Drain exactly our reply,
+        # including failures that did not emit an IOPub error.
+        if callable(getattr(client, "get_shell_msg", None)):
+            reply = receive(client.get_shell_msg).get("content", {})
+            if reply.get("status") != "ok" and status is ExecutionStatus.COMPLETED:
+                if reply.get("status") == "error":
+                    status = ExecutionStatus.FAILED
+                    append_exception(errors, reply, code, workspace=workspace, scratch=scratch)
+                else:
+                    status = ExecutionStatus.UNKNOWN
+                    errors.append(f"Unexpected kernel reply: {reply.get('status')}")
+    except (queue.Empty, TimeoutError):
+        status = ExecutionStatus.TIMED_OUT
+    except Exception as exc:
+        status = ExecutionStatus.UNKNOWN
+        errors.append(f"Kernel communication failed ({type(exc).__name__}): {exc}")
+    error = errors.finish(with_reference=True, preview_chars=1000)
+    return KernelResult(
+        status, output.finish(with_reference=True, preview_chars=2000), images,
+        error if isinstance(error, CapturedOutput) else error.strip() or None,
+    )
+
+
 class JupyterKernelSession:
     """A persistent Jupyter kernel session with full state persistence.
 
@@ -1317,6 +1399,9 @@ class JupyterKernelSession:
         self._process_group_id: int | None = None
         self._process_group_signals_finished = False
         self._cleanup_control = None
+        self.cleanup_error: str | None = None
+        self.cell_writes: dict[str, list[int] | None] = {}
+        self._temp_dir: tempfile.TemporaryDirectory | None = None
 
     async def start(self):
         """Start kernel using the sandbox venv's Python."""
@@ -1388,12 +1473,23 @@ class JupyterKernelSession:
             self._windows_job.resume(_kernel_pid)
         self._kc = km.client()
         self._kc.start_channels()
+        # There is no stdin responder. Return a normal Python error instead
+        # of hanging on input() until the session is destroyed.
+        self._kc.allow_stdin = False
         await _run_kernel_worker(partial(self._kc.wait_for_ready, timeout=30), timeout=45)
 
-        # Run setup code in the kernel
+        # Workbook and chart libraries reopen scratch files. Provide one
+        # private directory without granting reads of the system temp root.
+        self._temp_dir = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="box_agent_kernel_")
         setup_code = f"""
 import os
-os.chdir(r'{self.workspace}')
+import tempfile as _box_tempfile
+_box_tempfile.tempdir = {self._temp_dir.name!r}
+os.chdir({str(self.workspace)!r})
+
+# Load system MIME mappings before applying per-cell filesystem permissions.
+import mimetypes as _box_mimetypes
+_box_mimetypes.init()
 
 # Set up matplotlib (non-interactive)
 try:
@@ -1405,9 +1501,9 @@ try:
 except ImportError:
     pass
 """
-        _, _, setup_error = await _run_kernel_worker(partial(self.execute, setup_code, 30), timeout=45)
-        if setup_error:
-            raise RuntimeError(f"KERNEL_SETUP_FAILED: {setup_error}")
+        setup = await _run_kernel_worker(partial(self.execute, setup_code, 30), timeout=45)
+        if setup.status is not ExecutionStatus.COMPLETED:
+            raise RuntimeError(f"KERNEL_SETUP_FAILED: {setup.error or setup.status.value}")
 
     _provisioner_patched = False
 
@@ -1482,99 +1578,9 @@ except ImportError:
 
     def execute(
         self, code: str, timeout: int = 60, *, attachment_updates: dict | None = None,
-    ) -> tuple[str, list[str], Optional[str]]:
-        """Execute code and return (stdout, images, error)."""
-        if self._kc is None:
-            return "", [], "Kernel not initialized"
-
-        deadline = monotonic() + timeout
-        # Draining and receiving output share one wall-clock deadline.
-        while monotonic() < deadline:
-            try:
-                self._kc.get_iopub_msg(timeout=0.1)
-            except Exception:
-                break
-
-        if monotonic() >= deadline:
-            return "", [], KERNEL_EXEC_TIMEOUT
-
-        output_dir = self.workspace / ".box-agent" / "tool-results"
-        output = OutputCapture(output_dir)
-        errors = OutputCapture(output_dir, "error")
-        missing_module = None
-        images = []
-
-        try:
-            # Execute user code
-            msg_id = self._kc.execute(code, silent=False)
-
-            # Collect outputs via IOPub
-            idle_received = False
-            while not idle_received:
-                try:
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        break
-                    msg = self._kc.get_iopub_msg(timeout=remaining)
-                    parent_id = msg.get("parent_header", {}).get("msg_id")
-                    if parent_id and parent_id != msg_id:
-                        continue
-                    msg_type = msg.get("msg_type")
-                    content = msg.get("content", {})
-
-                    if msg_type == "status":
-                        if content.get("execution_state") == "idle":
-                            idle_received = True
-
-                    elif msg_type == "stream":
-                        name = content.get("name", "")
-                        text = content.get("text", "")
-                        # Strip ANSI escape codes
-                        text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-                        if name in ("stdout", "stderr"):
-                            # Warnings remain ordinary output, not execution
-                            # errors. Both streams share one bounded preview.
-                            output.append(text)
-
-                    elif msg_type == "error":
-                        missing_module = _missing_module(content)
-                        errors.append(str(content.get("ename")))
-                        errors.append(": ")
-                        errors.append(str(content.get("evalue")))
-                        errors.append("\n")
-                        errors.append(_error_location(content, code))
-                        scratch = getattr(self.sandbox_env, "runtime_env", {}).get(SKILL_SCRATCH_ENV)
-                        errors.append(_script_trace(content, self.workspace, scratch))
-
-                    elif msg_type in ("display_data", "execute_result"):
-                        data = content.get("data", {})
-                        if attachment_updates is not None and isinstance(data.get(ATTACHMENT_UPDATES_MIME), dict):
-                            attachment_updates.update(data[ATTACHMENT_UPDATES_MIME])
-                        if "image/png" in data:
-                            images.append("[PNG Image]")
-
-                except Exception:
-                    # No IOPub message within `timeout` and we never saw the
-                    # idle status: the kernel is still busy running the code.
-                    # Signal a hard timeout so the caller discards this session
-                    # (a busy kernel reused next call corrupts output).
-                    break
-
-            # Only report errors from explicit error messages (not stderr)
-            # stderr often contains warnings, pip notices, etc.
-            error = (
-                KERNEL_EXEC_TIMEOUT if not idle_received
-                else errors.finish().strip() or None
-            )
-            if idle_received and error and missing_module:
-                error = _MissingModuleError(error, missing_module)
-
-        except Exception as e:
-            errors.append(f"Execution failed: {str(e)}")
-            error = errors.finish()
-
-        errors.finish()  # Also close partial error output on a kernel timeout.
-        return output.finish(with_reference=True), images, error
+    ) -> KernelResult:
+        scratch = getattr(self.sandbox_env, "runtime_env", {}).get(SKILL_SCRATCH_ENV)
+        return _execute_cell(self._kc, self.workspace, code, timeout, attachment_updates, scratch=scratch)
 
     async def stop(self):
         """Stop the kernel."""
@@ -1623,6 +1629,9 @@ except ImportError:
                     if active_error is None:
                         self._km = None
                 await self._confirm_process_group_exit()
+                if self._temp_dir is not None:
+                    await asyncio.to_thread(self._temp_dir.cleanup)
+                    self._temp_dir = None
             except Exception:
                 if active_error is None:
                     raise
@@ -1770,11 +1779,15 @@ class InProcessKernelSession:
 import sys, os
 
 # Prepend user-installed runtime packages directory
-_rt_pkg = r'{RUNTIME_PACKAGES_DIR}'
+_rt_pkg = {str(RUNTIME_PACKAGES_DIR)!r}
 if _rt_pkg not in sys.path:
     sys.path.insert(0, _rt_pkg)
 
-os.chdir(r'{self.workspace}')
+os.chdir({str(self.workspace)!r})
+
+# Load system MIME mappings before applying per-cell filesystem permissions.
+import mimetypes as _box_mimetypes
+_box_mimetypes.init()
 
 try:
     import matplotlib
@@ -1807,91 +1820,8 @@ except ImportError:
         except Exception:
             return False
 
-    def execute(self, code: str, timeout: int = 60) -> tuple[str, list[str], Optional[str]]:
-        """Execute code and return (stdout, images, error).
-
-        Same interface as JupyterKernelSession.execute().
-        """
-        if self._kc is None:
-            return "", [], "Kernel not initialized"
-
-        deadline = monotonic() + timeout
-        # Match subprocess kernels: output does not reset the execution budget.
-        while monotonic() < deadline:
-            try:
-                self._kc.get_iopub_msg(timeout=0.1)
-            except Exception:
-                break
-
-        if monotonic() >= deadline:
-            return "", [], KERNEL_EXEC_TIMEOUT
-
-        output_dir = self.workspace / ".box-agent" / "tool-results"
-        output = OutputCapture(output_dir)
-        errors = OutputCapture(output_dir, "error")
-        missing_module = None
-        images = []
-
-        try:
-            msg_id = self._kc.execute(code, silent=False)
-
-            idle_received = False
-            while not idle_received:
-                try:
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        break
-                    msg = self._kc.get_iopub_msg(timeout=remaining)
-                    parent_id = msg.get("parent_header", {}).get("msg_id")
-                    if parent_id and parent_id != msg_id:
-                        continue
-                    msg_type = msg.get("msg_type")
-                    content = msg.get("content", {})
-
-                    if msg_type == "status":
-                        if content.get("execution_state") == "idle":
-                            idle_received = True
-
-                    elif msg_type == "stream":
-                        name = content.get("name", "")
-                        text = content.get("text", "")
-                        text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-                        if name in ("stdout", "stderr"):
-                            output.append(text)
-
-                    elif msg_type == "error":
-                        missing_module = _missing_module(content)
-                        errors.append(str(content.get("ename")))
-                        errors.append(": ")
-                        errors.append(str(content.get("evalue")))
-                        errors.append("\n")
-                        errors.append(_error_location(content, code))
-                        errors.append(_script_trace(content, self.workspace))
-
-                    elif msg_type in ("display_data", "execute_result"):
-                        data = content.get("data", {})
-                        if "image/png" in data:
-                            images.append("[PNG Image]")
-
-                except Exception:
-                    # No IOPub message within `timeout` and we never saw the
-                    # idle status: the kernel is still busy. Signal a hard
-                    # timeout so the caller discards this session.
-                    break
-
-            error = (
-                KERNEL_EXEC_TIMEOUT if not idle_received
-                else errors.finish().strip() or None
-            )
-            if idle_received and error and missing_module:
-                error = _MissingModuleError(error, missing_module)
-
-        except Exception as e:
-            errors.append(f"Execution failed: {str(e)}")
-            error = errors.finish()
-
-        errors.finish()
-        return output.finish(with_reference=True), images, error
+    def execute(self, code: str, timeout: int = 60) -> KernelResult:
+        return _execute_cell(self._kc, self.workspace, code, timeout)
 
     async def stop(self):
         """Stop the in-process kernel."""
@@ -1917,6 +1847,7 @@ class JupyterSandboxTool(Tool):
     - %pip install support for additional packages
     """
 
+    max_result_size_chars = 4_000
     _sessions: dict[str, "JupyterKernelSession | InProcessKernelSession"] = {}
     # A discarded busy kernel must never return to the execution pool, even
     # when closing it fails. Retain each instance and its trusted owner for retry.
@@ -1938,14 +1869,16 @@ class JupyterSandboxTool(Tool):
             workspace_dir: Base workspace directory for sandbox sessions.
             runtime_env: Host runtime environment exported by env_context.
             process_owner_id: Trusted host session identity used to namespace
-                persistent kernels. Model-provided session IDs never cross it.
+                persistent kernels. Legacy session IDs never cross it.
         """
         self.workspace_dir = workspace_dir
         self._perm = permission_engine
+        self._attachment_versions = permission_engine.attachment_versions if permission_engine else None
         self.runtime_env = dict(runtime_env or {})
         self.runtime_env.pop("BOX_AGENT_OUTPUT_DIR", None)
         self._skill_scratch_dir = skill_scratch_dir
-        self.process_owner_id = (process_owner_id or "").strip()
+        self.process_owner_id = (process_owner_id or "").strip() or f"local-{uuid.uuid4().hex}"
+        self._execution_lock = asyncio.Lock()
         self._session_id: Optional[str] = None
         self._requires_subprocess = False
         # Optional ACP host binding. CLI and older hosts retain their existing behavior.
@@ -1956,7 +1889,7 @@ class JupyterSandboxTool(Tool):
         child = JupyterSandboxTool(
             workspace_dir=self.workspace_dir,
             runtime_env=self.runtime_env,
-            process_owner_id=f"{self.process_owner_id or '__default__'}:{child_id}",
+            process_owner_id=f"{self.process_owner_id}:{child_id}",
             skill_scratch_dir=self._skill_scratch_dir,
             permission_engine=self._perm,
         )
@@ -1976,17 +1909,13 @@ class JupyterSandboxTool(Tool):
 
     @property
     def has_live_kernel(self) -> bool:
-        if self.process_owner_id:
-            # Trusted child owners extend their parent's namespace with ':'.
-            prefix = f"{self.process_owner_id}:"
-            return (any(key.startswith(prefix) for key in self._sessions)
-                    or any(key.startswith(prefix) for key, _ in self._retired_sessions.values()))
-        return bool(self._session_id and self._session_key(self._session_id) in self._sessions)
+        # Trusted child owners extend their parent's namespace with ':'.
+        prefix = f"{self.process_owner_id}:"
+        return (any(key.startswith(prefix) for key in self._sessions)
+                or any(key.startswith(prefix) for key, _ in self._retired_sessions.values()))
 
     async def shutdown_owned_sessions(self) -> None:
         """Stop only kernels in this tool's trusted owner namespace."""
-        if not self.process_owner_id:
-            raise ValueError("Kernel cleanup requires a trusted process owner.")
         prefix = f"{self.process_owner_id}:"
         errors = []
         owned = {id(session): (key, session) for key, session in (
@@ -2003,6 +1932,7 @@ class JupyterSandboxTool(Tool):
         if errors:
             raise errors[0]
         self._session_id = None
+
     def update_runtime_env(self, values: Mapping[str, str]) -> None:
         self.runtime_env.update(values)
         self.runtime_env.pop("BOX_AGENT_OUTPUT_DIR", None)
@@ -2026,7 +1956,8 @@ class JupyterSandboxTool(Tool):
     def _get_sandbox_env(self) -> SandboxEnvironment:
         """Get or create the shared sandbox environment."""
         key = self._sandbox_env_cache_key()
-        if self.__class__._sandbox_env is None or self.__class__._sandbox_env_key != key:
+        cached = self.__class__._sandbox_env
+        if cached is None or self.__class__._sandbox_env_key != key or cached.runtime_env != self.runtime_env:
             self.__class__._sandbox_env = SandboxEnvironment(runtime_env=self.runtime_env)
             self.__class__._sandbox_env_key = key
         return self.__class__._sandbox_env
@@ -2042,15 +1973,16 @@ class JupyterSandboxTool(Tool):
         """Get current sandbox status."""
         env = self._get_sandbox_env()
         sessions_info = []
-        prefix = f"{self.process_owner_id}::" if self.process_owner_id else ""
+        prefix = f"{self.process_owner_id}::"
         for internal_id, session in self._sessions.items():
-            if prefix and not internal_id.startswith(prefix):
+            if not internal_id.startswith(prefix):
                 continue
-            sid = internal_id[len(prefix) :] if prefix else internal_id
+            sid = internal_id[len(prefix) :]
             sessions_info.append({
                 "session_id": sid,
                 "is_alive": session.is_alive(),
                 "workspace": str(session.workspace),
+                "python": str(getattr(getattr(session, "sandbox_env", None), "python_path", "")),
             })
 
         status: dict[str, Any] = {
@@ -2106,10 +2038,8 @@ class JupyterSandboxTool(Tool):
                 cls._sessions.pop(key, None)
 
     def _session_key(self, session_id: str) -> str:
-        """Bind a model-facing kernel ID to this trusted host session."""
+        """Bind a kernel ID to this trusted host session."""
 
-        if not self.process_owner_id:
-            return session_id
         return f"{self.process_owner_id}::{session_id}"
 
     def _create_session(
@@ -2169,10 +2099,13 @@ class JupyterSandboxTool(Tool):
         session: "JupyterKernelSession | InProcessKernelSession",
         code: str,
         timeout: int,
-    ) -> tuple[str, list[str], Optional[str]]:
+    ) -> KernelResult:
         if isinstance(session, JupyterKernelSession):
             scratch_dir = self.runtime_env.get(SKILL_SCRATCH_ENV) if self._skill_scratch_dir is not None else None
-            return _execute_with_kernel_write_guard(session, code, timeout, scratch_dir, getattr(self, "_attachment_versions", None))
+            return _execute_with_kernel_write_guard(
+                session, code, timeout, scratch_dir, self._attachment_versions,
+                self._perm.kernel_read_policy() if self._perm else None,
+            )
         return session.execute(code, timeout)
 
     @property
@@ -2181,10 +2114,25 @@ class JupyterSandboxTool(Tool):
 
     @property
     def description(self) -> str:
-        return """Execute Python in a persistent Jupyter kernel for analysis, calculations and plots. Variables and imports persist within a session. Use print() for visible results. Read allowed inputs; durable writes are confined to the session cwd. For large static content use ordered write_file chunks.
-Read selected originals before editing. Their writable handles are closed at the end of each execute_code call, including on errors. Open, write and close an original in the same call; do not reuse its writable handles across cells. Before another save, close all writers and read the completed content again, even in the same call.
-Use only application-managed Python. If needed, call local_environment(action="ensure", capability="python") or wait for its installer. Do not use or install alternate runtimes. Check imports before installing packages; in a shell use that interpreter's `-m pip`.
-If the user forbids installation, do not install packages or trigger environment provisioning. Use existing compatible capabilities or report the blocker. An uncaught ModuleNotFoundError may trigger auto-install: use importlib.util.find_spec only for top-level module names (no dots), then catch ImportError without re-raising. Finding a spec does not verify transitive dependencies."""
+        return """Execute Python in a persistent Jupyter kernel for computation,
+data processing, visualization, and file generation or validation.
+
+The current session's kernel is reused by default. Variables,
+imports, and functions persist while the kernel is alive.
+Save important intermediate results to files for recovery.
+
+Process large datasets in Python. Return concise findings,
+statistics, validation results, and bounded samples. Avoid
+printing large datasets, binary content, or base64 data.
+
+Print output, displayed results, and the final expression are
+captured. Images are returned as file references. Large or
+repetitive output may be summarized with a reference to the
+full output when available.
+
+Execution failures may leave partial changes. Check existing
+results before retrying. If kernel state is lost, restore
+necessary inputs from files. Code is never automatically replayed."""
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -2194,33 +2142,29 @@ If the user forbids installation, do not install packages or trigger environment
                 "code": {
                     "type": "string",
                     "maxLength": MAX_EXECUTE_CODE_CHARS,
-                    "description": (
-                        "Python code to execute. Keep this under "
-                        f"{MAX_EXECUTE_CODE_CHARS_DISPLAY} characters. For large "
-                        "generated static content such as HTML/CSS/JS, shared "
-                        "styles, JSON manifests, templates, base64, or file "
-                        "bodies, do not inline the body in execute_code; use "
-                        "ordered write_file chunks using chunk_index/final unless "
-                        "Python processing is actually required. "
-                        "Use %pip install <pkg> to install packages."
-                    ),
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID for persistent kernel. Same session_id shares all state. Auto-generated if not provided.",
+                    "description": "Python code to execute.",
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Execution timeout in seconds (default: 60, max: 300)",
-                    "default": 60,
-                },
-                "python_path": {
-                    "type": "string",
-                    "description": "Optional absolute path to a verified application-managed Python with ipykernel. Prefer omitting this to use the default managed environment. Do not use this parameter to switch to a system, project or third-party runtime. Retained for this kernel session; a path change requires a new session_id.",
+                    "minimum": 1,
+                    "maximum": MAX_EXECUTE_CODE_TIMEOUT,
+                    "default": DEFAULT_EXECUTE_CODE_TIMEOUT,
+                    "description": "Execution timeout in seconds.",
                 },
             },
             "required": ["code"],
         }
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        # Older calls may include options no longer validated by the public schema.
+        for name in ("session_id", "python_path"):
+            if name in arguments and not isinstance(arguments[name], str):
+                return self._invalid_arguments_result((
+                    ToolArgumentIssue(f"/{name}", "type", "expected type 'string'"),
+                ))
+        return await super()._invoke_validated(arguments, context=context)
 
     def _check_file_reads(self, code: str) -> ToolResult | None:
         from .chat_references import python_read_paths
@@ -2239,21 +2183,18 @@ If the user forbids installation, do not install packages or trigger environment
         self,
         code: str,
         session_id: Optional[str] = None,
-        timeout: int = 60,
+        timeout: int = DEFAULT_EXECUTE_CODE_TIMEOUT,
         python_path: str | None = None,
     ) -> ToolResult:
-        """Execute Python code in sandbox with persistent kernel.
+        # Guard setup, cell execution, cleanup and result collection form one
+        # transaction on the same kernel channels, including during cold start.
+        async with self._execution_lock:
+            return await self._execute(code, session_id, timeout, python_path)
 
-        Args:
-            code: Python code to execute
-            session_id: Session ID for persistent kernel
-            timeout: Execution timeout in seconds
-            python_path: Optional absolute interpreter path for this kernel session
-
-        Returns:
-            ToolResult with execution output, images, or errors
-        """
-        timeout = min(max(1, timeout), 300)
+    async def _execute(
+        self, code: str, session_id: str | None, timeout: int, python_path: str | None,
+    ) -> ToolResult:
+        timeout = min(max(1, timeout), MAX_EXECUTE_CODE_TIMEOUT)
 
         if not self._is_valid_code(code):
             return ToolResult(
@@ -2319,7 +2260,7 @@ If the user forbids installation, do not install packages or trigger environment
             if requested_session_id else None
         )
         previous_env = getattr(previous, "sandbox_env", None)
-        selected_env = previous_env if getattr(previous_env, "_explicit_python", False) else None
+        selected_env = previous_env
         candidate = None
         if python_path is not None:
             candidate = Path(python_path).expanduser()
@@ -2327,7 +2268,7 @@ If the user forbids installation, do not install packages or trigger environment
                 return ToolResult(success=False, error=f"PYTHON_NOT_FOUND: {python_path}")
             # Do not resolve symlinks: a venv's python may link to a base interpreter.
             if previous is not None and (
-                not getattr(previous_env, "_explicit_python", False)
+                previous_env is None
                 or os.path.normcase(str(previous_env.python_path)) != os.path.normcase(str(candidate))
             ):
                 return ToolResult(
@@ -2350,15 +2291,12 @@ If the user forbids installation, do not install packages or trigger environment
                 reason = "Managed Python is not ready." if has_status else str(exc)
                 error = (
                     f"RUNTIME_NOT_READY: {reason}\n"
-                    "Report the current preparation state if relevant. Choose "
-                    "local_environment(capability='python', action='ensure') to wait/install, "
-                    "then retry with the managed Python. Do not duplicate an active installation. "
-                    "If preparation fails, use returned logs to retry or report the cause. "
-                    "Do not use or install alternate runtimes or ask the user to switch environments."
+                    "If permitted, use local_environment(capability='python', action='ensure') "
+                    "or wait for an active installation. Do not use or install alternate runtimes."
                 )
                 return ToolResult(
                     success=False,
-                    content=str(exc) if has_status else "",
+                    content=exc.model_diagnostics if has_status else "",
                     error=error,
                     model_context=f"{exc.model_diagnostics}\n\nError: {error}" if has_status else None,
                 )
@@ -2375,16 +2313,12 @@ If the user forbids installation, do not install packages or trigger environment
                 self.update_runtime_env({})
             else:
                 self.update_runtime_env({SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path)})
-        if candidate is not None:
+        if candidate is not None and previous_env is None:
             selected_env = SandboxEnvironment(runtime_env=self.runtime_env, python_path=candidate)
         env = selected_env or self._get_sandbox_env()
         try:
-            await asyncio.wait_for(
-                env.ensure_ready(on_progress=lambda msg: logging.getLogger(__name__).info(
-                    "sandbox/prepare phase=%s",
-                    "dependency_install" if "install" in msg.lower() else "environment_probe",
-                )), timeout=_SANDBOX_PREPARE_TIMEOUT_SECONDS,
-            )
+            if previous is None:
+                await asyncio.wait_for(env.ensure_ready(provision=False), timeout=_SANDBOX_PREPARE_TIMEOUT_SECONDS)
         except (asyncio.TimeoutError, TimeoutError):
             return self._preparation_timeout_result()
         except RuntimeError as e:
@@ -2395,7 +2329,7 @@ If the user forbids installation, do not install packages or trigger environment
             )
 
         # Create or get session
-        if session_id is None:
+        if not session_id:
             session_id = self._session_id or str(uuid.uuid4())[:8]
         self._session_id = session_id
         session_key = self._session_key(session_id)
@@ -2403,133 +2337,58 @@ If the user forbids installation, do not install packages or trigger environment
         # Check kernel health if session already exists
         existing_session = self._sessions.get(session_key)
         if existing_session and not existing_session.is_alive():
-            old_session_id = self._session_id
-            # A dead kernel may still own living descendants. Retire its tree
-            # before replacing the execution slot; failed cleanup stays owned.
             await self._discard_session(session_id)
-            existing_session = None
-            session_id = str(uuid.uuid4())[:8]
-            self._session_id = session_id
-            session_key = self._session_key(session_id)
-            workspace = self._get_workspace(session_key)
-            try:
-                await self._start_session(session_key, workspace, env)
-            except RuntimeError as e:
-                return ToolResult(success=False, error=f"KERNEL_START_FAILED: {e}",
-                                  raw_output={"phase": "kernel_start"})
             return ToolResult(
                 success=False,
-                content="",
-                error=f"KERNEL_DIED: Sandbox kernel died (old session={old_session_id}). Auto-restarted with new session={session_id}. Please retry your code.",
+                error="KERNEL_DIED: Code not started. In-memory state lost. Restore required variables before continuing.",
+                raw_output={"execution_status": ExecutionStatus.NOT_STARTED.value},
             )
 
         # Get or create kernel session
         if session_key not in self._sessions:
-            workspace = self._get_workspace(session_key)
             try:
+                workspace = await asyncio.to_thread(self._get_workspace, session_key)
                 await self._start_session(session_key, workspace, env)
-            except RuntimeError as e:
+            except (OSError, ImportError, RuntimeError, ValueError) as e:
                 return ToolResult(
                     success=False,
                     content="",
                     error=f"KERNEL_START_FAILED: {e}",
-                    raw_output={"phase": "kernel_start"},
+                    raw_output={"phase": "kernel_start", "execution_status": ExecutionStatus.NOT_STARTED.value},
                 )
 
         session = self._sessions[session_key]
 
-        # Snapshot files in workspace BEFORE execution to detect new ones
         workspace = session.workspace
-        pre_files = set(workspace.iterdir()) if workspace.exists() else set()
-        pre_pngs = _png_versions(pre_files)
-
-        # Execute code — run synchronous kernel execute in a thread to avoid
-        # blocking the event loop (pip installs inside %pip or auto-install can
-        # take minutes).  Wrap with an overall timeout as a safety net.
-        _EXEC_TIMEOUT = timeout + 15  # write-guard setup (10s) and cleanup (5s)
+        notices = []
+        # Older kernel adapters have no write audit. Limit their fallback to
+        # top-level files, and never let optional discovery change execution.
+        before = None
+        if not hasattr(session, "cell_writes"):
+            try:
+                before = await asyncio.to_thread(lambda: set(workspace.iterdir()) if workspace.exists() else set())
+                pre_pngs = await asyncio.to_thread(_png_versions, before)
+            except OSError:
+                before = None
+                notices.append("Warning: File discovery unavailable.")
+        _EXEC_TIMEOUT = timeout + 15
         execute_code = self._execute_session_code
         try:
-            stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
-
-            # Auto-install missing modules and retry once
-            install_notice: str | None = None
-            if isinstance(error, _MissingModuleError) and not env._explicit_python:
-                pkg = error.module
-                pip_name = self._MODULE_TO_PIP.get(pkg, pkg)
-                ok, install_msg = await env.install_packages([pip_name])
-                if ok:
-                    stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
-                elif isinstance(install_msg, str) and install_msg.startswith("PACKAGE_NOT_ALLOWED:"):
-                    install_notice = self._format_package_not_allowed_notice(env, pip_name, install_msg)
-
-            # Hard kernel timeout: the session's IOPub idle never arrived within
-            # the per-call timeout, so the kernel is still busy. Discard the
-            # session (it would corrupt the next call's output if reused) and
-            # surface a timeout, mirroring the outer wait_for timeout branch.
-            if error == KERNEL_EXEC_TIMEOUT:
+            result = await self._execute_owned_code(execute_code, session, code, timeout)
+            stdout, error = result.output, result.error
+            cleanup_error = getattr(session, "cleanup_error", None)
+            if cleanup_error or result.status not in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED):
                 await self._discard_session(session_id)
-                error = (
-                    f"Code execution timed out ({timeout}s). The kernel was "
-                    "reset. If installing packages, run %pip install "
-                    "separately first, or raise the timeout."
-                )
-
-            if error:
-                # Keep an already-bounded file receipt intact, including the
-                # distinction between complete output and persistence failure.
-                error = bound_output_text(error, workspace / ".box-agent" / "tool-results", "error")
-                if not error.startswith("<persisted-output>"):
-                    error = self._simplify_error(error)
-                stdout = bound_output_text(stdout, workspace / ".box-agent" / "tool-results")
-                output = stdout.strip()
-                if install_notice:
-                    error += f"\n\n{install_notice}"
-                return ToolResult(
-                    success=False,
-                    content=output,
-                    error=error,
-                )
-
-            # Detect NEW files created during execution
-            evidence_files = []
-            if isinstance(stdout, CapturedOutput):
-                evidence_files.append(stdout.complete_path)
-            post_files = set(workspace.iterdir()) if workspace.exists() else set()
-            new_files = post_files - pre_files
-            artifact_exts = {
-                ".png", ".jpg", ".jpeg", ".gif", ".svg",
-                ".pdf", ".csv", ".xlsx", ".xls", ".html",
-                ".json", ".txt", ".md", ".zip",
-                ".docx", ".pptx",
-            }
-            for f in sorted(new_files):
-                if f.is_file() and f.suffix.lower() in artifact_exts:
-                    tag = f"[{f.name}]"
-                    if tag not in "\n".join(images):
-                        images.append(tag)
-
-            content_parts = []
-            if stdout.strip():
-                content_parts.append(stdout.strip())
-            if images:
-                content_parts.append("\n".join(images))
-
-            content = "\n".join(content_parts) if content_parts else "(No output)"
-            # Also covers custom kernels and many generated file references.
-            content = bound_output_text(content, workspace / ".box-agent" / "tool-results", with_reference=True)
-            if isinstance(content, CapturedOutput):
-                evidence_files.append(content.complete_path)
-            model_context = str(content)
-            if "<!--PLOT_DATA:" in content:
-                generated_pngs = {
-                    name for name, version in _png_versions(post_files).items()
-                    if pre_pngs.get(name) != version
-                }
-                model_context = _strip_plot_data(model_context, generated_pngs=generated_pngs)
-            result = ToolResult(success=True, content=str(content), model_context=model_context)
-            result._artifact_evidence_files = tuple(evidence_files)
-            return result
-
+                if result.status is ExecutionStatus.NOT_STARTED:
+                    error = f"Code not started. {error or 'Kernel unavailable.'}"
+                elif result.status is ExecutionStatus.TIMED_OUT:
+                    detail = f"{error}\n" if error else ""
+                    error = f"{detail}Code execution timed out ({timeout}s). File changes may have occurred."
+                elif result.status is ExecutionStatus.UNKNOWN:
+                    error = f"{error or 'Kernel unavailable.'} Execution outcome unknown. Check effects before retrying."
+                if cleanup_error:
+                    notices.append(f"Warning: Kernel cleanup failed: {cleanup_error}. File changes unconfirmed.")
+                notices.append("Kernel retired. In-memory state unavailable.")
         except asyncio.CancelledError:
             await self._discard_session(session_id)
             raise
@@ -2543,27 +2402,69 @@ If the user forbids installation, do not install packages or trigger environment
                 success=False,
                 content="",
                 error=f"Code execution timed out ({_EXEC_TIMEOUT}s). "
-                      "If installing packages, try running %pip install separately first.",
+                      "Kernel retired. Check for partial writes before retrying.",
+                raw_output={"execution_status": ExecutionStatus.TIMED_OUT.value},
             )
-        except Exception as e:
+        except Exception as exc:
+            await self._discard_session(session_id)
             return ToolResult(
-                success=False,
-                content="",
-                error=f"Execution failed: {str(e)}",
+                success=False, error=f"Execution outcome unknown: {exc}. Kernel retired. Check effects before retrying.",
+                raw_output={"execution_status": ExecutionStatus.UNKNOWN.value},
             )
-    _MODULE_TO_PIP = {
-        "sklearn": "scikit-learn",
-        "cv2": "opencv-python",
-        "PIL": "Pillow",
-        "bs4": "beautifulsoup4",
-        "yaml": "PyYAML",
-        "skimage": "scikit-image",
-        "dateutil": "python-dateutil",
-        "lxml": "lxml",
-        "xlrd": "xlrd",
-        "sqlalchemy": "SQLAlchemy",
-        "dotenv": "python-dotenv",
-    }
+
+        generated_pngs = set()
+        parts = []
+        try:
+            if before is not None:
+                def fallback_files():
+                    after = set(workspace.iterdir()) if workspace.exists() else set()
+                    names = {f.name for f in after - before if f.is_file() and not f.name.startswith(".")}
+                    charts = {name for name, version in _png_versions(after).items() if pre_pngs.get(name) != version}
+                    return names, charts
+                names, generated_pngs = await asyncio.to_thread(fallback_files)
+            else:
+                writes = getattr(session, "cell_writes", {})
+                names, generated_pngs = await asyncio.to_thread(changed_files, workspace, writes)
+                if "..." in writes:
+                    notices.append("Warning: Only the first 1024 write targets were tracked.")
+            printed = set(stdout.splitlines())
+            parts.extend(f"[{name}]" for name in sorted(names) if name not in printed and f"[{name}]" not in printed)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            notices.append(f"Warning: File discovery failed ({type(exc).__name__}).")
+        parts.extend(notices)
+        return await asyncio.to_thread(
+            self._format_result, workspace, result.status, stdout, parts,
+            generated_pngs, error, bool(notices), self.runtime_env.get(SKILL_SCRATCH_ENV),
+        )
+
+    @staticmethod
+    def _format_result(
+        workspace: Path, status: ExecutionStatus, stdout: str, extra: list[str],
+        generated_pngs: set[str], error: str | None, has_notices: bool, scratch: str | None = None,
+    ) -> ToolResult:
+        """Keep host evidence separate from the complete cleaned model input."""
+        success = status is ExecutionStatus.COMPLETED
+        parts = [stdout.rstrip("\r\n")] if stdout.strip() else []
+        content = "\n".join(parts + extra) or ("(No output)" if success else "")
+        error = None if success else error or status.value
+        evidence = [stdout.complete_path] if isinstance(stdout, CapturedOutput) else []
+        content = bound_output_text(content, workspace / ".box-agent" / "tool-results", with_reference=True)
+        if isinstance(content, CapturedOutput):
+            evidence.append(content.complete_path)
+        model_context = compact_output(
+            stdout, workspace,
+            generated_pngs=generated_pngs if success else frozenset(),
+            extra=extra, error=error, scratch=scratch,
+        )
+        reply = ToolResult(
+            success=success, content=str(content), error=error,
+            model_context=model_context if isinstance(model_context, str) else None,
+            raw_output={"execution_status": status.value} if has_notices else None,
+        )
+        if callable(model_context):
+            reply._model_context_stream = model_context
+        reply._artifact_evidence_files = tuple(evidence)
+        return reply
 
     @staticmethod
     def _looks_like_python_pptx_new_deck(code: str) -> bool:
@@ -2638,38 +2539,10 @@ If the user forbids installation, do not install packages or trigger environment
             root = Path(self.workspace_dir).expanduser().resolve()
             root.mkdir(parents=True, exist_ok=True)
             return root
-        session_root = SANDBOX_BASE_DIR / "sessions" / session_id
+        # Model-supplied IDs (including path separators) are never directory names.
+        session_root = SANDBOX_BASE_DIR / "sessions" / uuid.uuid5(uuid.NAMESPACE_URL, session_id).hex
         session_root.mkdir(parents=True, exist_ok=True)
         return session_root
-
-    @staticmethod
-    def _format_package_not_allowed_notice(
-        env: SandboxEnvironment,
-        pip_name: str,
-        install_msg: str,
-    ) -> str:
-        """Explain allowlist blocks and how the user can install manually."""
-        lines = [
-            install_msg,
-            (
-                f"Auto-install is disabled for `{pip_name}` because it is not in "
-                "Box-Agent's default runtime allowlist. Prefer solving the task with "
-                "Python's standard library or an already-installed / allowlisted package first."
-            ),
-            (
-                "If no alternative is viable, inform the user that this package is not "
-                "in the default auto-install allowlist and that they can install it "
-                f"manually into `{RUNTIME_PACKAGES_DIR}` (already on the sandbox sys.path):"
-            ),
-        ]
-        if re.fullmatch(r"[A-Za-z0-9._-]+", pip_name):
-            python_cmd = (
-                str(env.python_path)
-                if (env._bundled_override or env.python_path.is_file())
-                else "python"
-            )
-            lines.append(f'  "{python_cmd}" -m pip install --target "{RUNTIME_PACKAGES_DIR}" {pip_name}')
-        return "\n".join(lines)
 
     def _is_valid_code(self, code: str) -> bool:
         """Check if code is valid."""
@@ -2681,31 +2554,6 @@ If the user forbids installation, do not install packages or trigger environment
             l.strip() for l in lines if l.strip() and not l.strip().startswith("#")
         ]
         return len(meaningful_lines) > 0
-
-    def _simplify_error(self, error: str) -> str:
-        """Simplify Python error traceback."""
-        error = re.sub(r"\x1b\[[0-9;]*m", "", error)
-        lines = error.split("\n")
-        relevant_lines = []
-        skip_patterns = [
-            "/Library/Developer/CommandLineTools",
-            "/System/Library/Frameworks",
-            "site-packages/jupyter",
-            "site-packages/ipykernel",
-        ]
-
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if any(pattern in stripped for pattern in skip_patterns):
-                continue
-            relevant_lines.append(stripped)
-
-        result = "\n".join(relevant_lines[:20])
-        if len(result) > 1000:
-            result = result[:1000] + "\n...(truncated)"
-        return result or error
 
     @classmethod
     async def shutdown_all(cls):
@@ -2763,12 +2611,7 @@ and sandbox venv status.
 
         status = sandbox_tool.get_status()
 
-        lines = [
-            f"Mode: {'in-process (frozen)' if status.get('frozen') else 'subprocess + venv'}",
-        ]
-        if not status.get("frozen"):
-            lines.append(f"Sandbox venv: {status.get('venv_path', 'N/A')}")
-            lines.append(f"Venv exists: {status.get('venv_exists', False)}")
+        lines = ["Mode: subprocess"]
         lines.extend([
             f"Current session: {status['current_session_id'] or 'none'}",
             f"Total sessions: {status['total_sessions']}",
@@ -2778,6 +2621,7 @@ and sandbox venv status.
             lines.append("\nSessions:")
             for s in status['sessions']:
                 alive = "alive" if s['is_alive'] else "dead"
-                lines.append(f"  - {s['session_id']}: {alive}")
+                interpreter = f" ({s['python']})" if s.get("python") else ""
+                lines.append(f"  - {s['session_id']}: {alive}{interpreter}")
 
         return ToolResult(success=True, content="\n".join(lines))

@@ -65,8 +65,8 @@ async def test_stopping_real_kernel_stops_its_child_and_preserves_peer(tmp_path,
     try:
         await first.start()
         await peer.start()
-        _, _, error = await asyncio.to_thread(peer.execute, "peer_counter = 17", 10)
-        assert error is None
+        result = await asyncio.to_thread(peer.execute, "peer_counter = 17", 10)
+        assert result.error is None
         writer = (
             "import os,pathlib,time\n"
             f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
@@ -74,13 +74,13 @@ async def test_stopping_real_kernel_stops_its_child_and_preserves_peer(tmp_path,
             f" with pathlib.Path({str(heartbeat)!r}).open('a') as stream: stream.write('alive\\n')\n"
             " time.sleep(.02)\n"
         )
-        _, _, error = await asyncio.to_thread(
+        result = await asyncio.to_thread(
             first.execute,
             "import subprocess,sys\n"
             f"child = subprocess.Popen([sys.executable, '-u', '-c', {writer!r}], "
             "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)", 10,
         )
-        assert error is None
+        assert result.error is None
         await _until(lambda: pid_file.exists() and heartbeat.exists())
         child = _ChildHandle(int(pid_file.read_text()))
         if parent_exited:
@@ -92,10 +92,10 @@ async def test_stopping_real_kernel_stops_its_child_and_preserves_peer(tmp_path,
             else:
                 await asyncio.to_thread(process.wait, 5)
         await first.stop()
-        output, _, error = await asyncio.to_thread(peer.execute, "print(peer_counter + 1)", 10)
+        result = await asyncio.to_thread(peer.execute, "print(peer_counter + 1)", 10)
         print({"parent_exited_before_stop": parent_exited, "child_exited": child.exited(),
-               "peer_output": output, "peer_error": error})
-        assert error is None and output.strip() == "18"
+               "peer_output": result.output, "peer_error": result.error})
+        assert result.error is None and result.output.strip() == "18"
         assert child.exited(), "kernel stopped but its child continues writing"
         size = heartbeat.stat().st_size
         await asyncio.sleep(0.1)

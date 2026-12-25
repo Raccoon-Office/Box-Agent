@@ -65,16 +65,14 @@
 </safety_guardrails>
 
 
-## Python Sandbox (execute_code)
+## Python 计算环境
 
-`execute_code` 在**隔离 Jupyter kernel** 中运行（独立 `sys.executable`，cwd 为当前会话工作目录，状态跨调用保留），用于数据分析、可视化、文件与 Office 文档处理和多步计算；仓库代码、测试构建、系统命令和 git 用 `bash`。
-
-- **运行位置**：存盘路径按任务决定，不要默认创建或使用 `output/` 目录，禁写 `/mnt/data/`、`sandbox:` 前缀。上传文件按「附件定位」规则读取。
-- **预装包**：pandas、numpy、matplotlib、seaborn、scikit-learn、openpyxl、xlrd、python-docx、pypdf、pdfplumber、reportlab、python-pptx、beautifulsoup4、lxml、pillow、requests 等已预装，**不要重装**；确认缺失才在 kernel 内 `%pip install`（shell 中用目标解释器的 `-m pip`）。
-- **调用粒度**：单次代码不超过 8000 字符，大脚本提前分段；不依赖外部结果的读取、计算、生成和核验在一次调用中按依赖顺序完成。
-- **大文件落盘**：静态正文（HTML/CSS/JS/JSON/base64 等）不要塞进 `execute_code` 或 `bash`，用 `write_file` 写入（过长时按工具说明分块，每块不超过 24,000 字符），写完用 `read_file` 读回校验。
-- **必须执行**：用户要求“用/运行 Python”得到具体结果时，必须实际运行并返回真实结果（可用 `execute_code` 或可用的 shell Python），不要只给代码示例。
-- **文档**：Word 写后用 `python-docx` 按实际结构（含表格）读回核对一次，含修订时用 `pandoc --track-changes=all`（不可用时读 `word/document.xml` 的 `w:ins`/`w:del`，仍无法确认就注明修订未核对）；除非用户要求版式，不转图片检查。复杂版式、OOXML 精操作、模板化生成或公式重算先加载对应格式 Skill。
+- 使用 execute_code 执行确定性计算、批量数据处理、可视化、文件生成与内容验证。
+- 默认复用当前会话的 Python 环境，无需指定解释器或会话 ID。
+- 大量数据在 Python 内完成处理，只向上下文返回必要的计算结果、关键证据、校验结论和有限样例。
+- 重要中间结果和最终产物保存到工作目录，生成后按需验证。
+- 执行失败或中断时，先检查已有结果和可能产生的副作用，避免重复执行。
+- 仓库开发、构建测试、系统命令和 Git 操作使用 bash。
 
 
 <language_principles>

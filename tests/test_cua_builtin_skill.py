@@ -42,10 +42,10 @@ def test_docx_readback_guidance_routes_tracked_changes_to_pandoc():
     loader.discover_skills()
     gui = loader.get_skill('office-gui-basics')
     assert gui is not None
-    for text in (gui.content, build_sandbox_info_prompt()):
-        assert 'python-docx' in text
-        assert 'pandoc --track-changes=all' in text
-        assert 'w:ins' in text and '修订未核对' in text
+    assert 'python-docx' in gui.content
+    assert 'pandoc --track-changes=all' in gui.content
+    assert 'w:ins' in gui.content and '修订未核对' in gui.content
+    assert 'python-docx' not in build_sandbox_info_prompt()
 
 
 def test_calculator_discovers_one_native_skill_with_the_repl_manual():

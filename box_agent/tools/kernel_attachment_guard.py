@@ -417,7 +417,10 @@ for _box_path in _box_guard_sys._box_attachment_selected:
 ATTACHMENT_UPDATES_MIME = "application/vnd.box-agent.attachment-updates+json"
 KERNEL_ATTACHMENT_STATE = f"""
 from IPython.display import display as _box_attachment_display
-_box_attachment_display({{{ATTACHMENT_UPDATES_MIME!r}: _box_guard_sys._box_attachment_updates}}, raw=True)
+_box_attachment_display({{{ATTACHMENT_UPDATES_MIME!r}: {{
+    **_box_guard_sys._box_attachment_updates,
+    "workspace_writes": _box_guard_sys._box_workspace_writes,
+}}}}, raw=True)
 """
 
 

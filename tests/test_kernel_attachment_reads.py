@@ -267,7 +267,7 @@ pathlib.Path({str(tmp_path / 'other.txt')!r}).write_text('continued')
 def test_kernel_writer_cleanup_failure_preserves_output_and_invalidates_version(tmp_path):
     from types import SimpleNamespace
     from box_agent.tools.attachment_versions import AttachmentVersions
-    from box_agent.tools.jupyter_tool import _execute_with_kernel_write_guard
+    from box_agent.tools.jupyter_tool import _execute_with_kernel_write_guard, KernelResult, ExecutionStatus
 
     original = tmp_path / 'original.txt'
     original.write_text('before')
@@ -281,13 +281,15 @@ def test_kernel_writer_cleanup_failure_preserves_output_and_invalidates_version(
         def execute(self, code, timeout, *, attachment_updates=None):
             calls.append(code)
             if code == 'user code':
-                return ('completed output', ['completed.png'], None)
+                return KernelResult(ExecutionStatus.COMPLETED, 'completed output', ['completed.png'])
             if "if '_box_attachment_finalize_writers' in globals():" in code:
-                return ('', [], 'ATTACHMENT_HANDLE_CLEANUP_FAILED: disk error')
-            return ('', [], None)
-    result = _execute_with_kernel_write_guard(Session(), 'user code', 10, attachment_versions=versions)
-    assert result[:2] == ('completed output', ['completed.png'])
-    assert 'ATTACHMENT_HANDLE_CLEANUP_FAILED' in result[2]
+                return KernelResult(ExecutionStatus.FAILED, '', [], 'ATTACHMENT_HANDLE_CLEANUP_FAILED: disk error')
+            return KernelResult(ExecutionStatus.COMPLETED, '', [])
+    session = Session()
+    result = _execute_with_kernel_write_guard(session, 'user code', 10, attachment_versions=versions)
+    assert result.status is ExecutionStatus.COMPLETED
+    assert (result.output, result.images) == ('completed output', ['completed.png'])
+    assert 'ATTACHMENT_HANDLE_CLEANUP_FAILED' in session.cleanup_error
     assert len(calls) == 3  # failed cleanup is not automatically replayed
     assert not versions.observed
 

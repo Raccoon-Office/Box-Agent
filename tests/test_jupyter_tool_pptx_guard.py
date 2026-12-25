@@ -8,17 +8,6 @@ from box_agent.tools.file_tools import MAX_FILE_TOOL_CONTENT_CHARS
 from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS, JupyterSandboxTool
 
 
-def test_execute_code_schema_exposes_code_size_limit():
-    code_schema = JupyterSandboxTool().parameters["properties"]["code"]
-
-    assert code_schema["maxLength"] == MAX_EXECUTE_CODE_CHARS
-    assert f"{MAX_EXECUTE_CODE_CHARS:,} characters" in code_schema["description"]
-    assert "do not inline the body in execute_code" in code_schema["description"]
-    assert "ordered write_file chunks" in code_schema["description"]
-    assert "chunk_index/final" in code_schema["description"]
-    assert "JSON manifests" in code_schema["description"]
-
-
 def test_execute_code_limit_is_not_looser_than_file_chunk_limit():
     assert MAX_EXECUTE_CODE_CHARS <= MAX_FILE_TOOL_CONTENT_CHARS
 

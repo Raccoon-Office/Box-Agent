@@ -502,7 +502,7 @@ async def test_waiting_on_one_original_version_does_not_block_another_session(or
 def test_kernel_timeout_does_not_query_busy_kernel_or_keep_observed_version(tmp_path):
     from types import SimpleNamespace
     from box_agent.tools.attachment_versions import AttachmentVersions
-    from box_agent.tools.jupyter_tool import _execute_with_kernel_write_guard, KERNEL_EXEC_TIMEOUT
+    from box_agent.tools.jupyter_tool import _execute_with_kernel_write_guard, KernelResult, ExecutionStatus
     original = tmp_path / "original.txt"
     original.write_text("before")
     versions = AttachmentVersions()
@@ -516,13 +516,13 @@ def test_kernel_timeout_does_not_query_busy_kernel_or_keep_observed_version(tmp_
 
         def execute(self, code, timeout):
             calls.append(code)
-            return ("", [], KERNEL_EXEC_TIMEOUT if code == "slow user code" else None)
+            return KernelResult(ExecutionStatus.TIMED_OUT if code == "slow user code" else ExecutionStatus.COMPLETED, "", [])
 
     result = _execute_with_kernel_write_guard(
         Session(), "slow user code", 1, attachment_versions=versions,
     )
-    assert result[2] == KERNEL_EXEC_TIMEOUT
-    assert len(calls) == 3  # setup, user code, existing bounded guard cleanup
+    assert result.status is ExecutionStatus.TIMED_OUT
+    assert len(calls) == 2  # Never submit cleanup to a busy kernel.
     assert not versions.observed
 
 

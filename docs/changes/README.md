@@ -39,6 +39,11 @@ See `tests/test_tool_concurrency.py` and `tests/test_long_task_efficiency.py`.
 Roll back the tool declarations and engine changes together. No session
 or host schema migration is required.
 
+## Session Python tool inputs
+
+- `codex/fix-execute-code` narrows the [model schema](../DEVELOPMENT_GUIDE.md#execute_code) to `code` and optional `timeout`. The default moves from 60 to 300 seconds and the maximum from 300 to 600. Existing [interpreter and session arguments](2026-10-12-host-runtime-preparation.md) remain compatible for Python callers. Session logs need no migration.
+- Check `test_tool_engine_compatibility.py`, `test_jupyter_timeout_session.py` and the CLI/ACP prompt snapshots. Packaged clients require a runtime update. Roll back the tool definition, execution limits and prompt together.
+
 ## Desktop system proxy and macOS trust
 
 - Paired change `codex/login-vpn-support` adds the [opt-in stdio resolver](../integration/acp-sdk-0.12.md#桌面系统代理). Older hosts omit the flag and keep HTTPX routing. Existing sessions need no data migration.

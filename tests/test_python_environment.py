@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -109,8 +110,70 @@ def execution(tmp_path, monkeypatch):
                                is_alive=lambda: True, stop=AsyncMock())
 
     monkeypatch.setattr(tool, "_create_session", create)
-    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: ("2", [], None))
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: jupyter.KernelResult(jupyter.ExecutionStatus.COMPLETED, "2", []))
     return tool, path
+
+
+@pytest.mark.asyncio
+async def test_python_cleans_font_noise_without_previewing_or_saving(execution, monkeypatch, tmp_path):
+    tool, path = execution
+    warning = "findfont: Failed to find font weight bold for PingFang SC, now using 600.\n"
+    table = "\n".join(f"SKU {i:03}: stock={i}" for i in range(165))
+    stdout = warning * 5 + table + "\n"
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: jupyter.KernelResult(
+        jupyter.ExecutionStatus.COMPLETED, stdout, [],
+    ))
+
+    result = await tool.execute("print(inventory)", python_path=str(path))
+
+    assert result.content == stdout.rstrip("\n")
+    assert result.model_context == f"Font fallback ×5: PingFang SC bold → 600\n{table}"
+    assert not list(tmp_path.rglob("stdout-*.txt"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("records,warnings", [(1, 1000), (6000, 1000), (6000, 0)])
+async def test_spilled_python_output_is_budgeted_after_cleaning(execution, monkeypatch, tmp_path, records, warnings):
+    from box_agent.tool_result_storage import ToolResultStorage
+    from box_agent.tools.engine.results import ToolResultPipelineInput, process_tool_result
+    from box_agent.tools.file.read_tool import ReadTool
+    from box_agent.tools.output_capture import OutputCapture
+
+    tool, path = execution
+    warning = "findfont: Font family 'PingFang SC' not found.\n"
+    # Repeated observations are data. Only the font diagnostic can be combined.
+    data = "库存,10,90\n" * records + "合计已核对"
+    expected = f"{warning.rstrip()} (×1,000)\n{data}" if warnings else data
+    capture = OutputCapture(tmp_path / ".box-agent" / "tool-results")
+    capture.append(warning * warnings + data)
+    output = capture.finish(with_reference=True)
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: jupyter.KernelResult(
+        jupyter.ExecutionStatus.COMPLETED, output, [],
+    ))
+    result = await tool.execute("print(report)", python_path=str(path))
+    assert output.complete_path.read_text() == warning * warnings + data
+    storage = ToolResultStorage(tmp_path / "sessions")
+    delivered = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="stock", tool_name=tool.name, tool=tool, arguments={},
+        result=result, visible_content=result.content, visible_error=result.error,
+        result_storage=storage, session_id="run",
+    ))
+    if records == 1:
+        assert result.model_context == delivered.model_content == expected
+        assert not (tmp_path / "sessions").exists()
+        return
+    stored = tmp_path / "sessions/run/tool-results/stock.txt"
+    assert str(stored) in delivered.model_content
+    assert stored.read_text() == expected
+    assert delivered.model_content.count("Full output saved to:") == 1
+    offset = 0
+    parts = []
+    while offset is not None:
+        page = await ReadTool(str(tmp_path)).execute(str(stored), byte_offset=offset)
+        assert page.success, page.error
+        parts.append(page.content.partition("\n")[2].rpartition("\n[Hint:")[0])
+        offset = page.raw_output["next_byte_offset"]
+    assert "".join(parts) == expected
 
 
 @pytest.mark.asyncio
@@ -122,13 +185,13 @@ async def test_chart_data_stays_in_the_host_result_while_the_model_gets_text_and
 
     def plot(*args):
         (tmp_path / "chart.png").write_bytes(b"png")
-        return f"Found two rows\n{marker}\nSaved chart.png\n", [], None
+        return jupyter.KernelResult(jupyter.ExecutionStatus.COMPLETED, f"Found two rows\n{marker}\nSaved chart.png\n", [])
 
     monkeypatch.setattr(tool, "_execute_session_code", plot)
     result = await tool.execute("plot()", python_path=str(path))
     assert result.success, result.error
     assert result.content == f"Found two rows\n{marker}\nSaved chart.png\n[chart.png]"
-    assert result.model_context == "Found two rows\nSaved chart.png\n[chart.png]"
+    assert result.model_context == "Found two rows\nSaved chart.png"
 
 
 @pytest.mark.asyncio
@@ -141,11 +204,11 @@ async def test_chart_only_output_requires_a_png_written_in_this_cell(execution, 
     def run_cell(session, code, timeout):
         if code == "plot()":
             chart.write_bytes(b"updated")
-        return marker, [], None
+        return jupyter.KernelResult(jupyter.ExecutionStatus.COMPLETED, marker, [])
 
     monkeypatch.setattr(tool, "_execute_session_code", run_cell)
     printed = await tool.execute("print(marker)", python_path=str(path))
-    assert printed.success and printed.model_context == printed.content == marker
+    assert printed.success and printed.model_context is None and printed.content == marker
     saved = await tool.execute("plot()", python_path=str(path))
     assert saved.success and saved.content == marker
     assert saved.model_context == "图表已生成"
@@ -166,7 +229,7 @@ async def test_plot_preserves_source_examples_and_unconfirmed_records(execution,
 
     def plot(*args):
         (tmp_path / "chart.png").write_bytes(b"png")
-        return f"{examples}\n{marker}", [], None
+        return jupyter.KernelResult(jupyter.ExecutionStatus.COMPLETED, f"{examples}\n{marker}", [])
 
     monkeypatch.setattr(tool, "_execute_session_code", plot)
     result = await tool.execute("plot()", python_path=str(path))
@@ -179,7 +242,7 @@ async def test_failed_save_keeps_printed_chart_record_and_error(execution, monke
     tool, path = execution
     marker = '<!--PLOT_DATA:{"type":"bar","filename":"chart.png"}-->'
     error = "OSError: save failed"
-    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: (marker, [], error))
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: jupyter.KernelResult(jupyter.ExecutionStatus.FAILED, marker, [], error))
     result = await tool.execute("plot()", python_path=str(path))
     assert not result.success and result.content == marker
     assert error in result.error and result.model_context is None
@@ -188,7 +251,7 @@ async def test_failed_save_keeps_printed_chart_record_and_error(execution, monke
 @pytest.mark.asyncio
 async def test_failed_cell_keeps_stdout_separate_from_the_exception(execution, monkeypatch):
     tool, path = execution
-    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: ("row 1\n", [], "ValueError: bad row"))
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: jupyter.KernelResult(jupyter.ExecutionStatus.FAILED, "row 1\n", [], "ValueError: bad row"))
     result = await tool.execute("print('row 1'); raise ValueError('bad row')", python_path=str(path))
     assert not result.success
     assert result.content == "row 1"
@@ -202,7 +265,7 @@ async def test_explicit_python_bypasses_host_and_persists_in_session(execution, 
     first = await tool.execute("print(1+1)", session_id="chosen", python_path=str(path))
     second = await tool.execute("print(2)", session_id="chosen", python_path=python_path)
     assert first.success and second.success
-    assert tool._sessions["chosen"].sandbox_env.python_path == path
+    assert tool._sessions[tool._session_key("chosen")].sandbox_env.python_path == path
     tool.runtime_preparer.assert_not_called()
 
 
@@ -230,7 +293,7 @@ async def test_blank_python_path_uses_host_readiness_and_managed_runtime(
     assert result.success is ready
     if ready:
         assert result.content == "2"
-        assert tool._sessions["managed"].sandbox_env.python_path == path
+        assert tool._sessions[tool._session_key("managed")].sandbox_env.python_path == path
     else:
         assert "RUNTIME_NOT_READY" in result.error
         assert result.content == ""
@@ -280,7 +343,7 @@ async def test_changing_python_requires_new_session_not_silent_state_loss(execut
     rejected = await tool.execute("print(1)", session_id="one", python_path=str(other))
     assert "PYTHON_ENVIRONMENT_CHANGED" in rejected.error
     assert (await tool.execute("print(1)", session_id="two", python_path=str(other))).success
-    assert tool._sessions["one"].sandbox_env.python_path == path
+    assert tool._sessions[tool._session_key("one")].sandbox_env.python_path == path
 
 
 @pytest.mark.asyncio
@@ -309,7 +372,7 @@ async def test_invalid_explicit_python_does_not_fall_back_to_host(execution, tmp
 async def test_explicit_python_never_uses_shared_fallback_packages(execution, monkeypatch):
     tool, path = execution
     assert (await tool.execute("print(1)", python_path=str(path), session_id="one")).success
-    env = tool._sessions["one"].sandbox_env
+    env = tool._sessions[tool._session_key("one")].sandbox_env
     monkeypatch.setenv("PYTHONPATH", "unrelated/site-packages")
     spec = env.get_kernel_spec()
     assert spec["argv"][:2] == [str(path), "-E"]
@@ -320,8 +383,7 @@ async def test_explicit_python_never_uses_shared_fallback_packages(execution, mo
 @pytest.mark.asyncio
 async def test_missing_business_package_does_not_modify_user_environment_automatically(execution, monkeypatch):
     tool, path = execution
-    error = jupyter._MissingModuleError("ModuleNotFoundError: No module named 'pandas'", "pandas")
-    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: ("", [], error))
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: jupyter.KernelResult(jupyter.ExecutionStatus.FAILED, "", [], "ModuleNotFoundError: No module named 'pandas'"))
     install = AsyncMock()
     monkeypatch.setattr(jupyter.SandboxEnvironment, "install_packages", install)
     result = await tool.execute("import pandas", python_path=str(path))
@@ -414,3 +476,30 @@ async def test_load_does_not_probe_host_files_while_installer_is_writing(tmp_pat
     result = await RuntimeEnvironmentTool(AsyncMock(return_value={"status": "installing"})).execute("python", "load")
     assert json.loads(result.content)["environments"][0]["status"] == "installing"
     probe.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [True, False])
+async def test_optional_file_discovery_failure_preserves_cell_outcome(execution, tmp_path, monkeypatch, failed):
+    tool, path = execution
+    calls = 0
+    original = Path.iterdir
+
+    def unavailable(directory):
+        nonlocal calls
+        if directory == tmp_path:
+            calls += 1
+            if calls == 2:
+                raise PermissionError("no scan")
+        return original(directory)
+
+    monkeypatch.setattr(Path, "iterdir", unavailable)
+    result = jupyter.KernelResult(
+        jupyter.ExecutionStatus.FAILED if failed else jupyter.ExecutionStatus.COMPLETED,
+        "42", [], "ValueError: row 21" if failed else None,
+    )
+    monkeypatch.setattr(tool, "_execute_session_code", lambda *args: result)
+    reply = await tool.execute("print(42)", python_path=str(path))
+    assert reply.success != failed and reply.error == result.error
+    assert reply.content.startswith("42\nWarning: File discovery failed")
+    assert tool.has_live_kernel
