@@ -6,12 +6,25 @@ import logging
 from collections.abc import Sequence
 
 from .schema import Message
+from .tool_interface import is_tool_catalog
 
 _log = logging.getLogger(__name__)
 _UPDATE_NOTICE = (
     "[Host connector status update: this complete snapshot supersedes all earlier "
     "host connector snapshots. If unavailable, do not reuse earlier connection states.]"
 )
+
+
+def legacy_connector_entries(snapshot: str) -> dict[str, dict[str, str]]:
+    """Read the host's separate legacy field, never XML from user content."""
+    entries = {}
+    for line in snapshot.splitlines():
+        identity, separator, status = line.rpartition(": ")
+        if not separator or identity in {"none", "status"}:
+            continue
+        key, _, name = identity.partition(" ")
+        entries[key] = {"name": name or key, "status": status}
+    return entries
 
 
 def _snapshot_key(snapshot: str) -> tuple[str, ...]:
@@ -76,6 +89,11 @@ def restore_connector_status(messages: list[Message]) -> list[Message]:
         marked = [(index, message) for index, message in enumerate(messages)
                   if message.role == "user" and message.host_connector_status]
         if not marked:
+            return messages
+        # A v3 runtime directory includes the host state. Keep the trusted metadata
+        # for recovery, without attaching a second copy to the user's text.
+        if any(m.role == "user" and m.source == "runtime" and m.name == "tool_descriptions"
+               and is_tool_catalog(m.content) for m in reversed(messages)):
             return messages
         runs: list[list[tuple[int, Message]]] = []
         previous_key = None

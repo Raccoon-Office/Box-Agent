@@ -13,6 +13,7 @@ from box_agent.schema import LLMResponse
 from box_agent.session_context import HostBindings, SessionContext, SessionOptions
 from box_agent.session_log import SessionLog
 from box_agent.tools.skill_loader import SkillLoader
+from tests.self_evolve_test_support import PROGRESS_TIMEOUT, STALL_TIMEOUT
 from tests.test_agent_session import session_config
 
 
@@ -108,8 +109,13 @@ def two_skill_runtime(tmp_path):
 async def test_one_slow_skill_does_not_delay_another_skills_publication(tmp_path, monkeypatch, stage):
     model, rt = QueueModel(), two_skill_runtime(tmp_path)
     log = SessionLog.create(tmp_path / "logs", session_id="two-skills", cwd=tmp_path)
-    started, release = Event(), Event()
+    started, release, resumed, published = Event(), Event(), Event(), Event()
     generate, sync = model.generate, rt.documents.sync
+
+    def stall():
+        started.set()
+        release.wait(STALL_TIMEOUT)
+        resumed.set()
 
     async def delayed(messages, *, call_kind):
         if call_kind == stage:
@@ -117,8 +123,7 @@ async def test_one_slow_skill_does_not_delay_another_skills_publication(tmp_path
             name = (payload["failed_round"][0]["tool_name"] if stage == "experience_extract"
                     else payload["new_facts"][0]["content"])
             if name == "slow":
-                started.set()
-                await asyncio.to_thread(release.wait, 8)
+                await asyncio.to_thread(stall)
         return await generate(messages, call_kind=call_kind)
 
     try:
@@ -129,31 +134,30 @@ async def test_one_slow_skill_does_not_delay_another_skills_publication(tmp_path
 
         def slow_save(doc):
             if stage == "save" and doc["skill"] == "sheets":
-                started.set()
-                release.wait(8)
+                stall()
             return save(doc)
 
         def slow_sync(loader, records, store, skills, *args):
             if stage == "publish" and skills and "sheets" in skills:
-                started.set()
-                release.wait(8)
-            return sync(loader, records, store, skills, *args)
+                stall()
+            result = sync(loader, records, store, skills, *args)
+            if skills and "slides" in skills:
+                published.set()
+            return result
 
         monkeypatch.setattr(rt.records, "save", slow_save)
         monkeypatch.setattr(rt.documents, "sync", slow_sync)
         close_two_skills(log, rt.scope, model)
         await rt.enqueue_closed(log.path)
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, PROGRESS_TIMEOUT)
+        assert await asyncio.to_thread(published.wait, PROGRESS_TIMEOUT)
+        assert not resumed.is_set()
         path = rt.documents.path(rt.source_loader.get_skill("slides"), "1.0")
-        for _ in range(150):
-            if path.exists():
-                break
-            await asyncio.sleep(.01)
         assert path.exists() and "fast" in path.read_text()
         assert len(rt.records.load("slides")["observations"]) == 1
         assert not rt.documents.path(rt.source_loader.get_skill("sheets"), "1.0").exists()
         release.set()
-        await asyncio.wait_for(rt.drain(), 3)
+        await asyncio.wait_for(rt.drain(), PROGRESS_TIMEOUT)
         assert rt.store.jobs()[0]["state"] == "completed"
         assert len(rt.store.jobs()[0]["progress"]["result_refs"]) == 2
         assert "slow" in rt.documents.path(rt.source_loader.get_skill("sheets"), "1.0").read_text()

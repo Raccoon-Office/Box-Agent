@@ -95,6 +95,7 @@ from box_agent.session_assembly import (
 )
 from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
+from box_agent.tool_interface import discovery_guidance
 from box_agent.tools.base import bind_tool_cancellation
 from box_agent.agent_runtime import (
     build_agent,
@@ -243,7 +244,7 @@ from box_agent.task_registry import (
     finish_task,
     register_artifact_revision,
 )
-from box_agent.tools.skill_preload import resolve_explicit_skill_invocation
+from box_agent.tools.skill_preload import explicit_skill_name, resolve_explicit_skill_invocation
 from box_agent.acp.action_hints import (
     ActionHintStreamNormalizer,
     build_action_hints_prompt,
@@ -276,7 +277,7 @@ from box_agent.run_observer import (
 )
 from box_agent.experts import ExpertSessionContext, ExpertTeamValidationError
 from box_agent.expert_dependencies import (
-    ExpertDependencyError, expert_dependency_market_bindings, expert_market_skill_bindings,
+    ExpertDependencyError, bind_expert_skill_sources, expert_dependency_market_bindings, expert_market_skill_bindings,
     resolve_optional_market_conflicts,
     validate_expert_dependencies,
 )
@@ -289,8 +290,6 @@ from box_agent.llm.reasoning import (
 )
 from box_agent.execution_profile import (
     ExecutionProfile,
-    blocked_skills_for_profile,
-    is_skill_blocked,
     normalize_execution_profile,
 )
 from box_agent.memory import MemoryManager, memory_identity, memory_user_turn, uses_local_memory
@@ -2701,12 +2700,10 @@ class BoxACPAgent:
                 raise RequestError(-32602, "Invalid params", {
                     "detail": "raccoon_thinking_level requires a hosted catalog capability",
                 })
-        # Skill discovery ran in the background so stdio came up fast; make
-        # sure the catalog is present before we build the session's system
-        # prompt (SkillSelector.bind reads the sentinel; the metadata block
-        # is populated on the first turn). This is a no-op after the first
-        # session — the task caches its result.
-        await self._ensure_skills_loaded()
+        # Experts build a private catalog from the last publication and their
+        # package. They need not wait for unrelated sources at cold start.
+        if not (meta.get("expert") or meta.get("expert_team")):
+            await self._ensure_skills_loaded()
         bash_process_owner_id = (
             f"acp-{uuid5(self._process_owner_namespace, upstream_session_id).hex}"
             if upstream_session_id else session_id
@@ -3101,22 +3098,26 @@ class BoxACPAgent:
             runtime_environment_tool = RuntimeEnvironmentTool(_runtime_request)
             tools.append(runtime_environment_tool)
         session_skill_loader = self._skill_loader
+        # Desktop offers cloud Skill sync only before a session exists.
+        check_cloud_skills = is_cloud_runtime() and not load_existing
         if expert_context is not None and session_skill_loader is not None:
-            # Uploads can finish after process startup. Prepare from a current
-            # catalog before deriving the expert loader or retiring a live session.
-            validation = await session_skill_loader.avalidate_references((), allow_stale=False)
-            if validation.timed_out:
-                raise RequestError(-32602, "Expert Skill catalog refresh timed out", {
-                    "code": "SKILL_VALIDATION_TIMEOUT",
-                    "detail": "Skill catalog refresh did not finish; retry expert preparation later.",
-                })
             session_skill_loader = await session_skill_loader.awith_expert_skill_sources(
                 expert_context.skill_names(), skill_directories=expert_context.skill_directories,
+                defer_external=True,
                 skill_bindings_by_directory=expert_context.skill_bindings_by_directory,
                 skill_bindings_by_path=expert_context.skill_bindings_by_path,
                 market_skill_bindings=expert_market_skill_bindings(meta, expert_context),
                 dependency_market_skill_bindings=expert_dependency_market_bindings(meta, expert_context),
             )
+            needs_external = bind_expert_skill_sources(meta, expert_context, session_skill_loader)
+            if check_cloud_skills and needs_external:
+                # An upload may have completed since the shared catalog was
+                # published. Never report an inconclusive scan as "missing".
+                refreshed = await session_skill_loader.avalidate_references((), allow_stale=False)
+                if refreshed.timed_out:
+                    raise RequestError(-32602, "Expert Skill catalog refresh timed out", {
+                        "code": "SKILL_VALIDATION_TIMEOUT",
+                    })
         connector_skill_grants: set[str] = set()
         skillhub_search_tool: SkillHubSearchTool | None = None
         if skillhub_search_enabled and not utility:
@@ -3220,28 +3221,10 @@ class BoxACPAgent:
                 expert_tools.update(resolve_agent_tool_availability(
                     tool_interface_version=tool_version,
                 ))
-            from box_agent.tools.skill_tool import GetSkillTool
-
-            reader = next((tool for tool in reversed([*self._base_tools, *tools])
-                           if isinstance(tool, GetSkillTool)), None)
-            allowed_skills = getattr(reader, "allowed_skill_names", None)
-            blocked_skills = blocked_skills_for_profile(
-                execution_profile, getattr(reader, "blocked_skill_names", ()),
-            )
-
-            def dependency_is_available(skill):
-                # Read grants are restored/matched later. Preparation checks the
-                # host's current selection and readiness, without granting access.
-                return (
-                    _connector_skill_is_available(skill, selected_connector_ids, connector_discovery)
-                    and (allowed_skills is None or skill.name in allowed_skills)
-                    and not is_skill_blocked(skill.name, blocked_skills)
-                )
-
             try:
                 validate_expert_dependencies(
                     meta, expert_context, session_skill_loader, expert_tools,
-                    skill_access_filter=dependency_is_available,
+                    defer_skill_reads=not check_cloud_skills,
                 )
             except ExpertDependencyError as exc:
                 raise RequestError(-32602, "Expert dependencies are not ready", {
@@ -5312,32 +5295,37 @@ class BoxACPAgent:
 
         try:
             await self._ensure_mcp_loaded()
-            await self._ensure_skills_loaded()
+            if state.expert_context is None:
+                await self._ensure_skills_loaded()
         except asyncio.CancelledError:
             if not state.cancelled:
                 raise
             await finish_execution("cancelled")
             return PromptResponse(stop_reason="cancelled", field_meta={"ok": True})
 
-        # Refresh skills so officev3-authored skills are available mid-session
-        if state.skill_loader:
+        # An expert's ordinary turns use its published catalog. Explicit
+        # selections, list_skills and get_skill can request fresh sources.
+        requested_host_skills = _meta_string_list(prompt_meta, "selected_skill_names", limit=8)
+        # Use the same case-insensitive selector for the refresh decision and
+        # the actual invocation. Unknown names can still be newly uploaded.
+        explicit_skill = (resolve_explicit_skill_invocation(state.skill_loader, plan_detection_text)
+                          if state.expert_context is not None else None)
+        slash_skill = explicit_skill.name if explicit_skill else explicit_skill_name(plan_detection_text)
+        requested_skills = (*requested_host_skills, *((slash_skill,) if slash_skill else ()))
+        if state.skill_loader and (
+            state.expert_context is None
+            or (requested_skills and not state.skill_loader.can_read_directly(requested_skills))
+        ):
             try:
                 await state.skill_loader.areload()
             except Exception as exc:
                 log.warn("skills/reload_error", session_id=session_id, message=str(exc))
-
-        explicit_skill = resolve_explicit_skill_invocation(
-            state.skill_loader,
-            plan_detection_text,
-        )
+            explicit_skill = resolve_explicit_skill_invocation(state.skill_loader, plan_detection_text)
         if (
             explicit_skill is not None
             and getattr(explicit_skill, "source", None) == "connector"
         ):
             explicit_skill = None
-        requested_host_skills = (
-            _meta_string_list(prompt_meta, "selected_skill_names", limit=8)
-        )
         host_selected_skill_names = tuple(
             name
             for name in requested_host_skills
@@ -5713,6 +5701,11 @@ class BoxACPAgent:
             try:
                 validate_cloud_handoff(message_display.final_content)
             except ValueError as exc:
+                cause = exc.__cause__
+                logger.warning(
+                    "Invalid cloud handoff: %s (json_offset=%s, chars=%d)",
+                    exc, getattr(cause, "pos", None), len(message_display.final_content),
+                )
                 state.last_error = str(exc)
                 state.last_error_code = "invalid_cloud_handoff"
                 stop_reason = StopReason.ERROR.value
@@ -6551,12 +6544,14 @@ class BoxACPAgent:
                 or not session.mcp_runtime_updates_requested
             ):
                 continue
-            if state == "ready" and getattr(session.agent, "stable_prefix", False):
+            stable = getattr(session.agent, "stable_prefix", False)
+            guidance = discovery_guidance(getattr(session.agent, "tool_interface_version", 2)) if stable else ""
+            if state == "ready" and stable:
                 content = (
                     f"[MCP runtime update] Initial MCP catalog discovery is complete "
                     f"with {tool_count} registered tools. Retry tool_search if an earlier "
-                    "search reported loading. Use returned tool_ref with call_tool; "
-                    "alwaysLoad tool descriptions and references will be delivered in runtime messages."
+                    f"search reported loading. {guidance}"
+                    "alwaysLoad tool descriptions will be delivered in runtime messages."
                 )
             elif state == "ready":
                 visibility = (
@@ -6571,11 +6566,11 @@ class BoxACPAgent:
                     "ordinary deferred schemas remain hidden until selected by tool_search."
                 )
             elif state == "connected":
-                if getattr(session.agent, "stable_prefix", False):
+                if stable:
                     detail = (
                         f"{tool_count} tools are registered in the catalog. Use tool_search "
-                        "to discover a tool and pass its returned tool_ref to call_tool. "
-                        "alwaysLoad tool descriptions and references will be delivered in runtime messages."
+                        f"to discover a tool. {guidance}"
+                        "alwaysLoad tool descriptions will be delivered in runtime messages."
                     )
                 elif session.agent.mcp_tool_exposure is not None:
                     visibility = (
@@ -8894,6 +8889,16 @@ async def run_acp_server(config: Config | None = None) -> None:
             continue
         installed_signal_handlers.append(shutdown_signal)
 
+    from ..desktop_proxy import desktop_resolver, share_pending_lookups
+
+    async def resolve_proxy(origin: str) -> dict:
+        if connection is None:
+            raise RuntimeError("Desktop proxy resolver not connected")
+        return await connection.ext_method("network/resolve_proxy", {"origin": origin})
+
+    proxy_token = desktop_resolver.set(
+        share_pending_lookups(resolve_proxy) if _os.environ.pop("BOX_AGENT_DESKTOP_PROXY", None) == "1" else None
+    )
     try:
         rcfg = config.llm.retry
         provider = LLMProvider.ANTHROPIC if config.llm.provider.lower() == "anthropic" else LLMProvider.OPENAI
@@ -9022,6 +9027,7 @@ async def run_acp_server(config: Config | None = None) -> None:
         log.exception("server/error", exc, message="ACP server failed to start")
         raise
     finally:
+        desktop_resolver.reset(proxy_token)
         from box_agent.session_assembly import close_owned_clients
         from box_agent.tools.mcp_loader import cleanup_mcp_connections
         from box_agent.tools.jupyter_tool import JupyterSandboxTool

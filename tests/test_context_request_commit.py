@@ -25,8 +25,10 @@ async def test_snapshot_failure_preserves_provider_context_and_followup(tmp_path
 
     log = SessionLog.create(tmp_path / "sessions", session_id="snapshot-fallback", cwd=tmp_path)
     provider = CapturingProvider()
+    # Only legacy requests publish a separate skill-reference snapshot.
     agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], session_log=log,
-                  workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=False, max_steps=1)
+                  workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=False, max_steps=1,
+                  tool_interface_version=1)
     agent.restore_active_skill_instructions([("demo", BODY, sha256(BODY.encode()).hexdigest(), 1)])
     attempts = 0
 
@@ -100,7 +102,8 @@ async def test_restored_host_material_survives_failed_request_commit_and_retry(t
     store = RecoverableStore(log, fault)
     provider = CapturingProvider()
     agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], session_log=store,
-                  workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=False, max_steps=1)
+                  workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=False, max_steps=1,
+                  tool_interface_version=1 if fault == "snapshot" else 3)
     agent.restore_active_skill_instructions([("demo", BODY, sha256(BODY.encode()).hexdigest(), 1)])
     try:
         agent.add_user_message("continue")

@@ -459,15 +459,26 @@ def test_sub_agent_does_not_split_arbitrary_parent_text_at_skill_headings():
     assert tool._parent_system_prompt == parent_prompt
 
 
-async def test_agent_passes_permission_negotiator_only_to_running_child(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", [1, 2, 3])
+async def test_agent_passes_permission_negotiator_only_to_running_child(tmp_path, monkeypatch, version):
     from box_agent.schema import FunctionCall, ToolCall
+    from tests.test_acp import discover_tool
 
-    llm = _make_llm(tool_calls=[ToolCall(
-        id="child", type="function", function=FunctionCall(name="sub_agent", arguments={"task": "Inspect"}),
-    )])
+    async def stream(*, messages, **kwargs):
+        if version > 1 and not any(m.name == "tool_search" for m in messages):
+            call = discover_tool("sub_agent")
+        else:
+            call = ToolCall(id="child", type="function", function=FunctionCall(
+                name="sub_agent", arguments={"task": "Inspect"},
+            ))
+        yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])
+
+    llm = _make_llm()
+    llm.generate_stream = stream
     tool = SubAgentTool(llm=llm, parent_tools={})
     agent = Agent(llm_client=llm, system_prompt="parent", tools=[tool],
-                  workspace_dir=str(tmp_path), max_steps=1, deferred_mcp_loading_enabled=False)
+                  workspace_dir=str(tmp_path), tool_interface_version=version,
+                  max_steps=1 if version == 1 else 2, deferred_mcp_loading_enabled=False)
     negotiator = AsyncMock()
     agent.set_permission_negotiator(negotiator)
     run = AsyncMock(return_value=ToolResult(success=True, content="done"))
@@ -838,7 +849,7 @@ async def test_child_inherits_parent_read_write_and_search(tmp_path):
     assert set(result.raw_output["resolved_tools"]) == {t.name for t in captured_tools}
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 async def test_child_does_not_share_parent_planning_state(tmp_path, version):
     from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 

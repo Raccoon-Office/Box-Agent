@@ -367,6 +367,8 @@ class TodoWriteTool(Tool):
 class TodoReadTool(Tool):
     """Read the current todo list."""
 
+    parallel_safe = True
+
     def __init__(self, store: TodoStore):
         self._store = store
 

@@ -14,6 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, field_validator, model_validator
 
 from .auth import should_attach_auth_header
+from .tool_interface import DEFAULT_TOOL_INTERFACE, RETIRED_DIRECT_INTERFACE, ToolInterfaceVersion
 from .user_paths import (
     box_agent_home,
     configured_box_agent_home,
@@ -171,18 +172,24 @@ class GeneralToolLimitsConfig(ToolLimitsModel):
 
 
 class WebSearchLimitsConfig(ToolLimitsModel):
-    """Per-turn web-search batching and total-call budgets."""
+    """Concurrent search capacity and per-turn search budgets."""
 
-    batch_size: int = Field(default=8, ge=1, le=32)
-    concurrency: int = Field(default=2, ge=1, le=32)
+    concurrency: int = Field(default=5, ge=1, le=32)
     total_calls: int = Field(default=80, ge=0, le=512)
     deep_research_total_calls: int = Field(default=150, ge=0, le=512)
 
-    @model_validator(mode="after")
-    def validate_concurrency(self) -> "WebSearchLimitsConfig":
-        if self.concurrency > self.batch_size:
-            raise ValueError("concurrency cannot exceed batch_size")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_batch_size(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "batch_size" in data:
+            return {key: value for key, value in data.items() if key != "batch_size"}
+        return data
+
+
+class MediaReadLimitsConfig(ToolLimitsModel):
+    """Independent capacity for one media-reading tool."""
+
+    concurrency: int = Field(default=5, ge=1, le=32)
 
 
 class SearchFilesLimitsConfig(ToolLimitsModel):
@@ -196,7 +203,17 @@ class ToolLimitsConfig(ToolLimitsModel):
 
     general: GeneralToolLimitsConfig = Field(default_factory=GeneralToolLimitsConfig)
     web_search: WebSearchLimitsConfig = Field(default_factory=WebSearchLimitsConfig)
+    inspect_images: MediaReadLimitsConfig = Field(default_factory=MediaReadLimitsConfig)
+    read_video: MediaReadLimitsConfig = Field(default_factory=MediaReadLimitsConfig)
     search_files: SearchFilesLimitsConfig = Field(default_factory=SearchFilesLimitsConfig)
+
+    def concurrency_limits(self) -> dict[str, int]:
+        """Per-tool capacities within a single parallel group."""
+        return {
+            "web_search": self.web_search.concurrency,
+            "inspect_images": self.inspect_images.concurrency,
+            "read_video": self.read_video.concurrency,
+        }
 
 
 class MemoryHttpOperation(BaseModel):
@@ -258,7 +275,7 @@ class AgentConfig(BaseModel):
     max_steps: int | None = None
     # New host sessions pin this protocol in Session Log. Existing sessions
     # retain their recorded version; unmarked historical logs use v1.
-    tool_interface_version: Literal[1, 2] = 2
+    tool_interface_version: ToolInterfaceVersion = DEFAULT_TOOL_INTERFACE
     workspace_dir: str = Field(default_factory=default_workspace_dir)
     # Hard ceiling on how many parallel_safe tool calls (sub_agent,
     # generate_image) run concurrently within a single step, regardless of how
@@ -339,6 +356,11 @@ class AgentConfig(BaseModel):
     memory_promotion_proposal_enabled: bool = True  # suggest v2 experience → core
     memory_promotion_hit_threshold: int = 5  # min explicit-search hits before suggesting promotion
     memory_promotion_cooldown_days: int = 14  # skip re-proposing for this long
+
+    @field_validator("tool_interface_version", mode="before")
+    @classmethod
+    def _upgrade_retired_protocol(cls, value):
+        return DEFAULT_TOOL_INTERFACE if value == RETIRED_DIRECT_INTERFACE else value
 
     @field_validator("memory_tenant_id", "memory_user_id", mode="before")
     @classmethod

@@ -139,7 +139,7 @@ def test_checks_require_both_plugin_and_returned_offer(tmp_path):
     assert deliver(tmp_path, "bash", body, step=2).model_content == body
 
 
-async def test_opted_read_batch_overlaps_and_preserves_order_and_denial(tmp_path, monkeypatch):
+async def test_read_batch_overlaps_with_or_without_plugin_and_preserves_order_and_denial(tmp_path, monkeypatch):
     import asyncio
     from box_agent.runtime import run_agent_loop
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
@@ -161,8 +161,7 @@ async def test_opted_read_batch_overlaps_and_preserves_order_and_denial(tmp_path
             if active == 2:
                 gate.set()
             try:
-                if enabled:
-                    await asyncio.wait_for(gate.wait(), 2)
+                await asyncio.wait_for(gate.wait(), 2)
                 return await original(self, **args)
             finally:
                 active -= 1
@@ -191,5 +190,5 @@ async def test_opted_read_batch_overlaps_and_preserves_order_and_denial(tmp_path
         replies = [r for r in history if r.role == "tool"]
         assert [r.tool_call_id for r in replies] == ["call-0", "call-1"]
         assert "exact contents" in replies[0].content and "private data" not in replies[1].content
-        assert "Error" in replies[1].content and peak == (2 if enabled else 1)
+        assert "Error" in replies[1].content and peak == 2
         assert history[-1].content == "done"

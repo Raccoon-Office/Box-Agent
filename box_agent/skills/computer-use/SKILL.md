@@ -65,19 +65,21 @@ An explicit CUA or MCP disable also disables this path. A local JS opt-out stays
 in effect. The remaining API examples describe sessions offering `cua_repl_js`.
 
 - **Direct call.** If the target itself is listed as a callable function, pass its input object directly.
-- **Via `call_tool`.** If the route specifies `call_tool`, copy its current `tool_ref`.
+- **By name.** For discovered tools follow `tool_search`. When `call_tool` accepts `name` and
+  `arguments`, pass the exact name and the input object under `arguments`.
+- **By reference.** Only when `call_tool` requires `tool_ref`, copy its current `tool_ref`.
   Build the target input from its schema and serialize it once into `arguments_json`.
   Send exactly those two fields to `call_tool`.
-- **Search first.** If there is no direct function and the reference or its schema is missing or stale,
+- **Search first.** If there is no direct function and the tool definition is missing or stale,
   search by target name, e.g. `tool_search` with `{"tool_names":["cua_repl_js"]}`. Use the returned route on the next model step.
 
-For example, to read an already bound App, the arguments to `call_tool` are:
+The reference-based interface uses this example for an already bound App.
 
 ```json
 {"tool_ref":"<returned tool_ref>","arguments_json":"{\"code\":\"await app.getAXState();\",\"title\":\"Read window\"}"}
 ```
 
-The public schema requests a JSON string. Decoded JSON objects are accepted for
+Only this reference-based interface requests a JSON string. Decoded JSON objects are accepted for
 compatibility; other value types give `Invalid arguments_json`. Putting target
 fields at the outer level gives `unexpected outer fields` when both required
 fields are present. These errors occur before JS runs. Keep the valid reference
@@ -243,7 +245,7 @@ calls sequential and within the active cell.
 | A single left AX click throws an error reporting `AXPress` returned `-25204` | The cell stops, but the click may have taken effect. In the next cell, run only `await app.getAXState({disableDiffing: true})` or `await app.getAXStateAndScreenshot()`. If the intended dialog is open, continue there. Retry only if the observation shows the click had no effect. |
 | A left AX double-click emits an `AXOpen` warning | The cell continues even though the effect is unknown. Put the double-click in its own cell. Read back the window before sending more input or deciding whether to retry. |
 | `app.paste(text)` fails | The clipboard may have changed and the text may already be in the target field. In a new cell, read back the target field with `await app.getAXState({disableDiffing: true})` or a current screenshot. Do not repeat the paste. If you cannot verify the field, report the uncertainty. |
-| Timeout with `Session reset`, or a disconnected REPL | If disconnected, invoke `cua_repl_reset` using the same routing rules, with target input `{}` (use `"arguments_json":"{}"` through `call_tool`). Initialize the intended app in a fresh cell and check the effects of earlier actions. |
+| Timeout with `Session reset`, or a disconnected REPL | If disconnected, invoke `cua_repl_reset` using the same routing rules, with target input `{}` (use `"arguments_json":"{}"` only with `tool_ref`). Initialize the intended app in a fresh cell and check the effects of earlier actions. |
 
 The timeout applies to the entire cell, including observations and focus
 checks. It defaults to 60 seconds and accepts up to 120 seconds. Reset clears

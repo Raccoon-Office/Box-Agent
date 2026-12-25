@@ -115,6 +115,8 @@ retry:
 # ===== Agent Configuration =====
 # Runtime defaults live in AgentConfig; uncomment only deliberate overrides so
 # packaged runtime updates can revise defaults without rewriting user config.
+# New sessions use call_tool(name, arguments) with examples when available.
+# Existing sessions restore their protocol from the session log.
 # Main turns have no total step or tool-call limit. Goal has no time limit.
 max_parallel_tools: 8 # Hard cap on concurrent parallel_safe tool calls (sub_agent, generate_image) per step
 # parallel_tool_timeout_seconds: 1800 # Per-step wall-clock cap for one parallel_safe tool batch
@@ -142,10 +144,13 @@ max_truncation_continuations: 1 # Max continuations per turn (loop guard)
 #     max_delegated_tool_calls: 512 # 1..4096; aggregate child-tool budget
 #     wrapup_remaining_steps: 10 # 0..50, only for explicitly step-limited runs
 #   web_search:
-#     batch_size: 8 # 1..32; web searches allowed in one agent step
-#     concurrency: 2 # 1..batch_size; parallel searches in a search-only agent step
+#     concurrency: 5 # 1..32, simultaneous searches within a tool group
 #     total_calls: 80 # 0..512; ordinary per-turn web-search budget
 #     deep_research_total_calls: 150 # 0..512; deep-research per-turn web-search budget
+#   inspect_images:
+#     concurrency: 5 # 1..32, simultaneous image inspection calls
+#   read_video:
+#     concurrency: 5 # 1..32, simultaneous video reads including frame analysis
 #   search_files:
 #     consecutive_empty_limit: 8 # 1..50; stop repeated file searches after empty results
 

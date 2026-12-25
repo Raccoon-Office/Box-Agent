@@ -173,8 +173,10 @@ box-agent goal complete --evidence "uv run pytest tests/ -q passed"
 才应直接调用 `Tool.invoke()`。
 
 `tool_search` 的对外参数 Schema 使用普通对象，不包含顶层 `anyOf`，以兼容
-拒绝顶层联合约束或要求完整分支定义的模型接口。`query`、`queries`、
-`tool_names` 仍须至少提供一种非空输入，也可以组合使用；字段类型、数组长度
+拒绝顶层联合约束或要求完整分支定义的模型接口。关键词统一使用 `queries` 数组，
+单个词也写作 `{"queries":["天气"]}`。调用入口兼容旧 `query` 字符串。
+`queries`、`tool_names`、`server_name` 和 `connector` 至少提供一个非空输入。
+字段类型、数组长度
 和未知字段由 `Tool.invoke()` 校验，缺少搜索输入则由 `execute()` 在访问目录、
 激活工具之前拒绝。该兼容处理仅针对 `tool_search`，不会删除其他 MCP 工具的
 Schema 约束。

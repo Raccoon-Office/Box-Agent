@@ -1,20 +1,16 @@
 {
   "name": "tool_search",
-  "description": "Search allowed local utilities and the connected deferred MCP catalog by capability. Local utilities include file append, diagnostics, todo tracking, goals, memory, scheduling and integrations when available. Every hit returned by this call is immediately activated for this session and only those activated hits are added to the next model step; other deferred catalog schemas are not exposed, while alwaysLoad tools remain visible without search. Use query for one keyword search, queries for independent bilingual or synonymous searches, or tool_names to activate only exact catalog IDs, model-facing names, or unique original MCP names. Passing only server_name activates all tools from that one enabled server. Provide at least one non-empty query, queries, tool_names, server_name, or connector input; they may be combined. Prefer short capability, server, connector, or tool keywords; task-specific operands are tolerated but should be omitted when possible. Passing only connector activates all tools owned by the uniquely matched enabled connector. Set top_k to however many matching tool schemas the task actually needs, including ten or more when appropriate. A query hit may activate a protocol-required companion, such as the snapshot paired with managed browser navigation, in addition to top_k. The response reports catalog_tool_count for the applied server scope, matched_count after query limits, and activated_count after conflict filtering; these counts remain MCP-only, with local counts reported separately. server_name selects only MCP tools. Never infer the catalog total from top_k or matched_count. This search activates tools but does not execute them.",
+  "description": "Find local or MCP tools by exact tool_names, capability queries, server_name or connector. Search does not execute tools. Call activated tools by name on the next step.",
   "input_schema": {
     "type": "object",
     "properties": {
-      "query": {
-        "type": "string",
-        "description": "One capability, action, server, or tool keyword query (compatibility); prefer queries for independent alternatives."
-      },
       "queries": {
         "type": "array",
         "items": {
           "type": "string"
         },
         "minItems": 1,
-        "description": "Independent Chinese, English, synonym, or exact capability phrases, merged by each tool's best relevance; prefix matches work and unmatched task operands are tolerated."
+        "description": "One or more short capability phrases. Results are merged."
       },
       "tool_names": {
         "type": "array",
@@ -22,21 +18,21 @@
           "type": "string"
         },
         "minItems": 1,
-        "description": "Exact tool IDs, model-facing names, or unique original MCP names to activate (mcp:server/tool, server/tool, or a tools/list name); no fuzzy fallback, and unlisted catalog tools are not activated."
+        "description": "Exact names or IDs. Takes precedence over queries."
       },
       "server_name": {
         "type": "string",
-        "description": "Exact internal MCP server name. Alone, activates all tools of that enabled server; with query, connector, or tool_names, narrows discovery."
+        "description": "Limit to one MCP server. Alone, fetch its tools."
       },
       "connector": {
         "type": "string",
-        "description": "Connector ID or unique display name from <connector-status> (e.g. pkulaw, 北大法宝). Alone, activates all tools of that enabled connector; with query, server_name, or tool_names, narrows discovery."
+        "description": "Limit to one connected connector ID or unique name. Alone, fetch its tools."
       },
       "top_k": {
         "type": "integer",
         "minimum": 1,
         "default": 1,
-        "description": "Exact maximum query matches to return and activate (ignored for tool_names and server-only activation); any positive count the task needs, no small fixed cap. Protocol-required companions may also be activated; other unreturned catalog tools are not."
+        "description": "Maximum matches for queries, excluding required companion tools."
       }
     },
     "additionalProperties": false

@@ -168,7 +168,7 @@ async def test_kernel_propagates_parent_quota_to_builtin_child(tmp_path, monkeyp
     assert leaf.calls == 3
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 async def test_foreground_and_background_share_default_turn_quota(tmp_path, version):
     import json
 
@@ -181,12 +181,12 @@ async def test_foreground_and_background_share_default_turn_quota(tmp_path, vers
 
         async def generate_stream(self, messages, tools=None, **kwargs):
             self.requests += 1
-            if version == 2 and self.requests == 1:
+            if version >= 2 and self.requests == 1:
                 assert "sub_agent" not in {t.name for t in tools}
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[discover_tool("sub_agent")])
             elif self.requests == 1 or messages[-1].name == "tool_search":
-                if version == 2:
-                    descriptor, = json.loads(messages[-1].content)["activated"]
+                if version >= 2:
+                    descriptor, = json.loads(messages[-1].content)["activated" if version == 2 else "tools"]
                     schema = descriptor["input_schema"]
                 else:
                     schema = next(t.to_schema()["input_schema"] for t in tools if t.name == "sub_agent")
@@ -194,9 +194,13 @@ async def test_foreground_and_background_share_default_turn_quota(tmp_path, vers
                 calls = []
                 for kind in ("background", "foreground"):
                     args = {"task": kind, "run_in_background": kind == "background"}
-                    calls.append(invoke_discovered_tool(messages, "sub_agent", kind, **args) if version == 2
-                                 else ToolCall(id=kind, type="function", function=FunctionCall(
-                                     name="sub_agent", arguments=args)))
+                    if version == 3:
+                        calls.append(invoke_discovered_tool(messages, "sub_agent", kind, **args))
+                    else:
+                        fn = (FunctionCall(name="call_tool", arguments={
+                            "tool_ref": descriptor["tool_ref"], "arguments_json": json.dumps(args),
+                        }) if version == 2 else FunctionCall(name="sub_agent", arguments=args))
+                        calls.append(ToolCall(id=kind, type="function", function=fn))
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=calls)
             else:
                 yield StreamEvent(type="text", delta="Done")

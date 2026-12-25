@@ -106,7 +106,7 @@ class MCPToolCatalog:
         self._entries: dict[str, MCPToolEntry] = {}
         self._server_generations: dict[str, int] = {}
         self._loading = False
-        self._refreshing_servers: set[str] = set()
+        self._refreshing_servers: dict[str, frozenset[str]] = {}
         self._ready_event: asyncio.Event | None = None
         self._first_tools_event: asyncio.Event | None = None
 
@@ -150,7 +150,12 @@ class MCPToolCatalog:
             if server_name in self._refreshing_servers:
                 return
             was_pending = self._has_pending_discovery()
-            self._refreshing_servers.add(server_name)
+            # Reconnect removes the old tools before the replacement arrives.
+            # Remember which connectors can have incomplete search results.
+            self._refreshing_servers[server_name] = frozenset(
+                entry.connector_id for entry in self._entries.values()
+                if entry.server_name == server_name and entry.connector_id is not None
+            )
             if not was_pending:
                 self._ensure_pending_event()
 
@@ -159,10 +164,14 @@ class MCPToolCatalog:
         with self._lock:
             return server_name in self._refreshing_servers
 
+    def is_connector_refreshing(self, connector_id: str) -> bool:
+        with self._lock:
+            return any(connector_id in ids for ids in self._refreshing_servers.values())
+
     def mark_server_ready(self, server_name: str) -> None:
         """Finish one hot-reload and release waiters when discovery is stable."""
         with self._lock:
-            self._refreshing_servers.discard(server_name)
+            self._refreshing_servers.pop(server_name, None)
             if self._entries or not self._has_pending_discovery():
                 self._wake_first_searches()
             ready_event = (
@@ -339,11 +348,11 @@ class MCPToolCatalog:
         queries: Iterable[str],
         *,
         server_name: str | None = None,
-        top_k: int = 5,
+        top_k: int | None = 5,
         entries: Iterable[MCPToolEntry] | None = None,
         entry_filter: Callable[[MCPToolEntry], bool] | None = None,
     ) -> list[MCPToolEntry]:
-        """Merge independent keyword searches using each tool's best rank."""
+        """Merge by best rank per tool. Pass top_k=None for all visible matches."""
         search_entries = tuple(entries) if entries is not None else None
         normalized_queries: list[str] = []
         seen_queries: set[str] = set()
@@ -380,7 +389,9 @@ class MCPToolCatalog:
                     best_by_tool[tool_id] = candidate
 
         ranked = sorted(best_by_tool.values(), key=lambda item: item[:5])
-        return [entry for *_, entry in ranked[: max(1, top_k)]]
+        if top_k is not None:
+            ranked = ranked[: max(1, top_k)]
+        return [entry for *_, entry in ranked]
 
     def lookup_exact(
         self,

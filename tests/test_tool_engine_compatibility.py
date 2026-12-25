@@ -360,7 +360,9 @@ async def _assemble(env, *, flags=None, defaults=False, llm_mode="none",
 
 
 def _agent(assembly, *, deferred=False):
+    # This fixture compares the pre-stable tool registry and schema snapshots.
     return Agent(
+        tool_interface_version=1,
         llm_client=assembly.llm, system_prompt="Fixture system prompt.",
         tools=assembly.tools, workspace_dir=str(assembly.workspace),
         deferred_mcp_loading_enabled=deferred,
@@ -790,7 +792,7 @@ async def test_setup_capability_matrix_preserves_exact_tools_and_schemas(
 async def test_utility_agent_keeps_goal_tools_and_session_local_state(isolated_setup, deferred):
     agents = [
         Agent(
-            llm_client=_llm("text"), system_prompt="Utility.", tools=[],
+            llm_client=_llm("text"), system_prompt="Utility.", tools=[], tool_interface_version=1,
             workspace_dir=str(isolated_setup.profile / f"utility-{index}"),
             deferred_mcp_loading_enabled=deferred,
         )
@@ -864,7 +866,7 @@ async def test_setup_agent_discovery_keeps_live_child_tools_and_session_activati
     )
     agent = _agent(assembly, deferred=True)
     other = Agent(
-        llm_client=assembly.llm, system_prompt="Second session.", tools=[],
+        llm_client=assembly.llm, system_prompt="Second session.", tools=[], tool_interface_version=1,
         workspace_dir=str(isolated_setup.profile / "other"),
     )
     child = agent.tools["sub_agent"]
@@ -873,7 +875,7 @@ async def test_setup_agent_discovery_keeps_live_child_tools_and_session_activati
     assert "tool_search" not in child._resolve_child_tools()
     assert "goal_read" not in child._resolve_child_tools()
 
-    result = await agent.tools["tool_search"].execute(query="fixture_lookup", top_k=1)
+    result = await agent.tools["tool_search"].execute(queries=["fixture_lookup"], top_k=1)
     assert result.success
     assert child._parent_tools()["fixture_lookup"] is isolated_setup.remote
     assert "fixture_lookup" not in child._resolve_child_tools()

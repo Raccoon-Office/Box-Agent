@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from box_agent.input_preparation import prepare_user_input
 from box_agent.schema import LLMProvider, Message
 from tests.test_acp_org_billing import completion, new, prompt, wire_agent
 
@@ -61,7 +62,7 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
         }
         assert sum(r.headers.get("X-RACCOON-Call-Kind") == "title_generate" for r in requests) == 1
         messages = host._sessions[sid].agent.session_log.replay().messages
-        assert sum(m.role == "user" for m in messages) == 2
+        assert [m.input_facts["id"] for m in messages if m.is_user_request] == ["first", "second"]
 
 
 @pytest.mark.asyncio
@@ -222,6 +223,24 @@ async def test_first_ordinary_input_after_recovery_and_empty_seed_can_title(tmp_
         await prompt(rpc, sid, turnId="visible", sessionContinuation={
             "schemaVersion": "officev3-session-continuation/v1", "productSessionId": "example", "messages": [],
         })
+        await asyncio.gather(*host._session_title_tasks.values())
+        assert [r.headers["X-RACCOON-Turn-ID"] for r in requests
+                if r.headers.get("X-RACCOON-Call-Kind") == "title_generate"] == ["visible"]
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_deferred_title_across_unmarked_runtime_context(tmp_path):
+    async with wire_agent(tmp_path) as (rpc, host, _, _):
+        sid = await new(rpc, tmp_path)
+        agent = host._sessions[sid].agent
+        facts, _ = prepare_user_input("Device delegation", tmp_path)
+        facts["policy"]["session_title"] = "deferred"
+        await agent.aadd_user_message("Device delegation", input_source="runtime", input_facts=facts)
+        await agent.aadd_user_message("Runtime context", input_source="runtime")
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        await prompt(rpc, sid, turnId="visible")
         await asyncio.gather(*host._session_title_tasks.values())
         assert [r.headers["X-RACCOON-Turn-ID"] for r in requests
                 if r.headers.get("X-RACCOON-Call-Kind") == "title_generate"] == ["visible"]

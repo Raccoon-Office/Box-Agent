@@ -40,7 +40,6 @@ _DEFAULT_TOOL_LIMITS: Final = ToolLimitsConfig()
 
 # Backward-compatible aliases for callers/tests that inspect the shipped
 # defaults. Runtime execution reads the active ToolLimitsConfig instead.
-WEB_SEARCH_BATCH_SIZE: Final = _DEFAULT_TOOL_LIMITS.web_search.batch_size
 WEB_SEARCH_TOTAL_LIMIT: Final = _DEFAULT_TOOL_LIMITS.web_search.total_calls
 DEEP_RESEARCH_WEB_SEARCH_TOTAL_LIMIT: Final = (
     _DEFAULT_TOOL_LIMITS.web_search.deep_research_total_calls

@@ -29,8 +29,7 @@ class ToolExecutionOptions:
     max_tool_calls: int | None
     max_delegated_tool_calls: int | None
     search_files_empty_result_limit: int
-    web_search_batch_size: int
-    web_search_concurrency: int
+    tool_concurrency_limits: dict[str, int]
     max_parallel_tools: int
     batch_timeout_seconds: float | None
     activity_interval_seconds: float
@@ -40,6 +39,16 @@ class ToolExecutionOptions:
     tool_limits: ToolLimitsConfig | None = None
     max_steps: int | None = None
     no_progress_limit: int | None = None
+
+    @property
+    def web_search_batch_size(self) -> int:
+        """Legacy engine hint only. Keep the old default and fit all search slots."""
+        return max(8, self.web_search_concurrency)
+
+    @property
+    def web_search_concurrency(self) -> int:
+        """Compatibility for existing ToolEnginePort implementations."""
+        return self.tool_concurrency_limits["web_search"]
 
 
 @dataclass(frozen=True, slots=True)

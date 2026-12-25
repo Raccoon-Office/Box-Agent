@@ -363,6 +363,97 @@ finally:
 """
 
 
+class _MissingModuleError(str):
+    """Carry the missing import separately from model-facing diagnostics."""
+
+    module: str
+
+    def __new__(cls, text: str, module: str):
+        error = super().__new__(cls, text)
+        error.module = module
+        return error
+
+
+def _missing_module(content: Mapping[str, Any]) -> str | None:
+    message = content.get("evalue")
+    if content.get("ename") != "ModuleNotFoundError" or not isinstance(message, str):
+        return None
+    match = re.match(r"""No module named (['"])([^'"\r\n]+)\1""", message)
+    return match[2].split(".")[0] if match else None
+
+
+def _error_location(content: Mapping[str, Any], code: str) -> str:
+    """Show only the innermost failing line traceable to the submitted cell."""
+    frames = content.get("traceback")
+    if not isinstance(frames, list):
+        return ""
+
+    lines = code.split("\n")
+    for frame in reversed(frames):
+        if not isinstance(frame, str):
+            continue
+        text = re.sub(r"\x1b\[[0-9;]*m", "", frame)
+        match = re.match(r"\s*Cell In\[\d+\], line (\d{1,9})\b", text)
+        if not match:
+            continue
+        number = int(match[1])
+        if not 1 <= number <= len(lines):
+            continue
+        # A persistent kernel can also show functions defined in older cells.
+        # Verify the source instead of trusting a line number from another cell.
+        source = lines[number - 1].strip()
+        arrow = re.search(rf"(?m)^[ \t]*-+> +{number} +(.*)$", text)
+        if arrow:
+            shown = arrow[1].strip()
+        elif content.get("ename") in {"SyntaxError", "IndentationError", "TabError"}:
+            shown = text.partition("\n")[2].partition("\n")[0].strip()
+        else:
+            continue
+        if source and shown == source:
+            return f"Line {number}: {source}\n"
+    return ""
+
+
+def _script_trace(
+    content: Mapping[str, Any], workspace: Path, scratch: str | None = None,
+) -> str:
+    """Keep the last two user script frames supplied by IPython, without file reads."""
+    frames = content.get("traceback")
+    if not isinstance(frames, list):
+        return ""
+    roots = [workspace]
+    if scratch:
+        roots.append(Path(scratch))
+    rows = []
+    for frame in reversed(frames):
+        if not isinstance(frame, str):
+            continue
+        text = re.sub(r"\x1b\[[0-9;]*m", "", frame)
+        match = re.match(r'\s*File (.+?\.py):(\d{1,9})\b', text)
+        if not match:
+            continue
+        path = Path(match[1])
+        if path.parts[:1] == ("~",):
+            path = Path.home().joinpath(*path.parts[1:])
+        if ".." in path.parts or "site-packages" in path.parts:
+            continue
+        if path.is_absolute() and not any(path.is_relative_to(root) for root in roots):
+            continue
+        number = int(match[2])
+        arrow = re.search(rf"(?m)^[ \t]*-+> +{number} +(.*)$", text)
+        if arrow:
+            line = arrow[1].strip()
+        elif content.get("ename") in {"SyntaxError", "IndentationError", "TabError"}:
+            line = text.partition("\n")[2].partition("\n")[0].strip()
+        else:
+            continue
+        if line:
+            rows.append(f"{path.name[:96]}:{number}: {line[:220]}\n")
+            if len(rows) == 2:
+                break
+    return "".join(reversed(rows))
+
+
 def _execute_with_kernel_write_guard(
     session: "JupyterKernelSession",
     code: str,
@@ -1420,6 +1511,7 @@ except ImportError:
         output_dir = self.workspace / ".box-agent" / "tool-results"
         output = OutputCapture(output_dir)
         errors = OutputCapture(output_dir, "error")
+        missing_module = None
         images = []
 
         try:
@@ -1455,10 +1547,14 @@ except ImportError:
                             output.append(text)
 
                     elif msg_type == "error":
+                        missing_module = _missing_module(content)
                         errors.append(str(content.get("ename")))
                         errors.append(": ")
                         errors.append(str(content.get("evalue")))
                         errors.append("\n")
+                        errors.append(_error_location(content, code))
+                        scratch = getattr(self.sandbox_env, "runtime_env", {}).get(SKILL_SCRATCH_ENV)
+                        errors.append(_script_trace(content, self.workspace, scratch))
 
                     elif msg_type in ("display_data", "execute_result"):
                         data = content.get("data", {})
@@ -1480,6 +1576,8 @@ except ImportError:
                 KERNEL_EXEC_TIMEOUT if not idle_received
                 else errors.finish().strip() or None
             )
+            if idle_received and error and missing_module:
+                error = _MissingModuleError(error, missing_module)
 
         except Exception as e:
             errors.append(f"Execution failed: {str(e)}")
@@ -1741,6 +1839,7 @@ except ImportError:
         output_dir = self.workspace / ".box-agent" / "tool-results"
         output = OutputCapture(output_dir)
         errors = OutputCapture(output_dir, "error")
+        missing_module = None
         images = []
 
         try:
@@ -1771,10 +1870,13 @@ except ImportError:
                             output.append(text)
 
                     elif msg_type == "error":
+                        missing_module = _missing_module(content)
                         errors.append(str(content.get("ename")))
                         errors.append(": ")
                         errors.append(str(content.get("evalue")))
                         errors.append("\n")
+                        errors.append(_error_location(content, code))
+                        errors.append(_script_trace(content, self.workspace))
 
                     elif msg_type in ("display_data", "execute_result"):
                         data = content.get("data", {})
@@ -1791,6 +1893,8 @@ except ImportError:
                 KERNEL_EXEC_TIMEOUT if not idle_received
                 else errors.finish().strip() or None
             )
+            if idle_received and error and missing_module:
+                error = _MissingModuleError(error, missing_module)
 
         except Exception as e:
             errors.append(f"Execution failed: {str(e)}")
@@ -2485,15 +2589,14 @@ If the user forbids installation, do not install packages or trigger environment
 
             # Auto-install missing modules and retry once
             install_notice: str | None = None
-            if error and "ModuleNotFoundError" in error and not env._explicit_python:
-                pkg = self._extract_missing_module(error)
-                if pkg:
-                    pip_name = self._MODULE_TO_PIP.get(pkg, pkg)
-                    ok, install_msg = await env.install_packages([pip_name])
-                    if ok:
-                        stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
-                    elif isinstance(install_msg, str) and install_msg.startswith("PACKAGE_NOT_ALLOWED:"):
-                        install_notice = self._format_package_not_allowed_notice(env, pip_name, install_msg)
+            if isinstance(error, _MissingModuleError) and not env._explicit_python:
+                pkg = error.module
+                pip_name = self._MODULE_TO_PIP.get(pkg, pkg)
+                ok, install_msg = await env.install_packages([pip_name])
+                if ok:
+                    stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
+                elif isinstance(install_msg, str) and install_msg.startswith("PACKAGE_NOT_ALLOWED:"):
+                    install_notice = self._format_package_not_allowed_notice(env, pip_name, install_msg)
 
             # Hard kernel timeout: the session's IOPub idle never arrived within
             # the per-call timeout, so the kernel is still busy. Discard the
@@ -2704,15 +2807,6 @@ If the user forbids installation, do not install packages or trigger environment
             )
             lines.append(f'  "{python_cmd}" -m pip install --target "{RUNTIME_PACKAGES_DIR}" {pip_name}')
         return "\n".join(lines)
-
-    @staticmethod
-    def _extract_missing_module(error: str) -> str | None:
-        """Extract module name from ModuleNotFoundError message."""
-        # Patterns: "No module named 'sklearn'" or "No module named 'sklearn.ensemble'"
-        m = re.search(r"No module named ['\"]([^'\"]+)['\"]", error)
-        if m:
-            return m.group(1).split(".")[0]
-        return None
 
     def _is_valid_code(self, code: str) -> bool:
         """Check if code is valid."""

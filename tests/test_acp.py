@@ -780,11 +780,11 @@ async def test_acp_chromium_install_continues_execution_in_the_same_prompt(tmp_p
                 name, args = "tool_search", {"tool_names": ["local_environment"]}
             elif self.calls == 2:
                 search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "continuation-1")
-                descriptor, = json.loads(search.content)["activated"]
+                descriptor, = json.loads(search.content)["tools"]
                 assert descriptor["name"] == "local_environment"
                 name, args = "call_tool", {
-                    "tool_ref": descriptor["tool_ref"],
-                    "arguments_json": json.dumps({"capability": "chromium", "action": "ensure"}),
+                    "name": descriptor["name"],
+                    "arguments": {"capability": "chromium", "action": "ensure"},
                 }
             elif self.calls == 3:
                 name, args = "render_probe", {}
@@ -2393,10 +2393,10 @@ def discover_tool(name):
 
 def invoke_discovered_tool(messages, name, call_id, **arguments):
     result = next(m for m in reversed(messages) if m.role == "tool" and m.name == "tool_search")
-    match, = json.loads(result.content)["activated"]
+    match, = json.loads(result.content)["tools"]
     assert match["name"] == name and match["input_schema"]
     return ToolCall(id=call_id, type="function", function=FunctionCall(
-        name="call_tool", arguments={"tool_ref": match["tool_ref"], "arguments_json": json.dumps(arguments)},
+        name="call_tool", arguments={"name": match["name"], "arguments": arguments},
     ))
 
 
@@ -2478,15 +2478,19 @@ async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tm
             assert next(message for message in reversed(host._sessions[session.sessionId].agent.messages)
                         if message.role == "user" and message.source == "user").content == f"hello {index}"
             latest = next(message for message in reversed(current) if message.role == "user" and message.input_facts)
-            assert ("<connector-status>" in latest.content) is emits
-            if not emits:
-                assert latest.content == f"hello {index}"
-            if emits and index:
-                assert "supersedes all earlier" in latest.content
+            assert latest.content == f"hello {index}"
+            changes = [json.loads(m.content) for m in current[len(previous):]
+                       if m.name == "tool_descriptions" and "tool_catalog" in m.content]
+            assert len(changes) == int(emits)
+            if index in (0, 2, 6):
+                connectors = changes[0]["tool_catalog"]["connectors"]
+                assert connectors["pkulaw"]["name"] == "北大法宝"
+                assert connectors["pkulaw"]["status"] == ("disconnected" if index == 2 else "connected")
+                assert connectors["qixin"]["tool_count"] == 0
             if index == 4:
-                assert "status: unavailable" in latest.content
+                assert changes[0]["error"] == "Connector status unavailable."
             if index == 7:
-                assert latest.content.endswith("<connector-status>\n</connector-status>")
+                assert "connectors" not in changes[0]["tool_catalog"]
             previous = current
     finally:
         log = host._sessions[session.sessionId].agent.session_log
@@ -2495,9 +2499,9 @@ async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tm
 
 
 @pytest.mark.asyncio
-async def test_connector_snapshot_read_failure_and_recovery_do_not_block_turns(tmp_path, monkeypatch):
+async def test_legacy_connector_snapshot_read_failure_and_recovery_do_not_block_turns(tmp_path, monkeypatch):
     config = Config(llm=LLMConfig(api_key="test-key"),
-                    agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path)),
+                    agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path), tool_interface_version=2),
                     tools=ToolsConfig(enable_sub_agent=False))
     host = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
     session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
@@ -2529,12 +2533,12 @@ async def test_connector_snapshot_read_failure_and_recovery_do_not_block_turns(t
 
 
 @pytest.mark.asyncio
-async def test_acp_replaces_stale_connector_snapshot_when_host_status_is_unavailable(
+async def test_acp_replaces_stale_legacy_connector_snapshot_when_host_status_is_unavailable(
     tmp_path,
 ):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
-        agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path)),
+        agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path), tool_interface_version=2),
         tools=ToolsConfig(enable_sub_agent=False),
     )
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
@@ -3965,7 +3969,7 @@ async def test_acp_explicit_missing_required_diagnostic_does_not_report_successf
 
 
 @pytest.mark.asyncio
-async def test_acp_skill_catalog_tracks_session_profile_and_explicit_selection(tmp_path):
+async def test_acp_research_catalog_stays_available_across_profiles_and_turns(tmp_path):
     from box_agent.tools.skill_catalog_tool import ListSkillsTool
     from box_agent.tools.skill_tool import GetSkillTool
     folder = tmp_path / "skills" / "research-synthesis"
@@ -3982,14 +3986,14 @@ async def test_acp_skill_catalog_tracks_session_profile_and_explicit_selection(t
     standard = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     fast_tool = adapter._sessions[fast.sessionId].agent.tools["list_skills"]
     standard_tool = adapter._sessions[standard.sessionId].agent.tools["list_skills"]
-    assert not (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
+    assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     assert (await standard_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     assert fast_tool is not standard_tool and fast_tool is not original_list
     await adapter.prompt(**acp_params(SimpleNamespace(sessionId=fast.sessionId, prompt=[{"text": "hello"}],
         field_meta={"selected_skill_names": ["research-synthesis"]})))
     assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
     await adapter.prompt(**acp_params(SimpleNamespace(sessionId=fast.sessionId, prompt=[{"text": "hello"}])))
-    assert not (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
+    assert (await fast_tool.execute(query="research-synthesis")).raw_output["skills"][0]["available"]
 
 
 @pytest.mark.asyncio
@@ -4026,24 +4030,23 @@ async def test_acp_research_prompt_catalog_and_reader_follow_current_turn_policy
         await adapter.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId, prompt=[{"text": text}], field_meta=meta,
         )))
-        available = profile != "fast" or selected
         system = "\n".join(str(content) for role, content in llm.calls[-1] if role == "system")
         catalogs = [str(content) for role, content in llm.calls[-1]
                     if role == "user" and str(content).startswith("[Host Skill catalog:")]
         assert catalogs and "research-synthesis" not in system
-        assert ('"name": "research-synthesis"' in catalogs[-1]) is available
-        assert ("Research evidence" in catalogs[-1]) is available
-        assert ("research-synthesis" in state.skill_selector.matched_skill_names) is available
+        assert '"name": "research-synthesis"' in catalogs[-1]
+        assert "Research evidence" in catalogs[-1]
+        assert "research-synthesis" in state.skill_selector.matched_skill_names
         catalog = state.agent.tools["list_skills"]
         browse = await catalog.execute()
-        assert bool(browse.raw_output["skills"]) is available
+        assert browse.raw_output["skills"]
         exact = await catalog.execute(query="research-synthesis")
-        assert exact.raw_output["skills"][0]["available"] is available
-        assert (state.agent.tools["get_skill"].check_access("research-synthesis") is None) is available
+        assert exact.raw_output["skills"][0]["available"]
+        assert state.agent.tools["get_skill"].check_access("research-synthesis") is None
 
 
 @pytest.mark.asyncio
-async def test_acp_expert_selection_rejects_disabled_dependencies_without_enabling_skills(tmp_path):
+async def test_acp_expert_selection_leaves_disabled_dependencies_unreadable(tmp_path):
     from box_agent.tools.skill_catalog_tool import ListSkillsTool
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -4064,16 +4067,15 @@ async def test_acp_expert_selection_rejects_disabled_dependencies_without_enabli
         tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), llm,
         [GetSkillTool(loader), ListSkillsTool(loader)],
         f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
-    with pytest.raises(RequestError) as raised:
-        await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={
-            "session_mode": "general",
-            "expert": {"id": "expert-a", "name": "Expert", "required_skills": [
-                "disabled-method", "available-method"]},
-        })))
-    assert raised.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert raised.value.data["dependencies"][0]["name"] == "disabled-method"
-    assert raised.value.data["dependencies"][0]["state"] == "disabled"
-    assert not adapter._sessions
+    initial = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={
+        "session_mode": "general",
+        "expert": {"id": "expert-a", "name": "Expert", "required_skills": [
+            "disabled-method", "available-method"]},
+    })))
+    reader = adapter._sessions[initial.sessionId].agent.tools["get_skill"]
+    denied = await reader.execute("disabled-method")
+    assert not denied.success and "disabled" in denied.error
+    assert (await reader.execute("available-method")).success
     assert loader.get_skill("disabled-method") is None
 
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={
@@ -4544,7 +4546,8 @@ async def test_mcp_reconnect_injects_hidden_deferred_state_into_active_turns_onl
     assert "connected" in update["content"]
     assert "catalog" in update["content"]
     assert "alwaysLoad tool descriptions" in update["content"]
-    assert "tool_ref" in update["content"] and "call_tool" in update["content"]
+    assert "tool_ref" not in update["content"] and "call_tool" in update["content"]
+    assert "call_tool(name, arguments)" in update["content"]
     assert "tool_search" in update["content"]
     assert inactive_state.inject_queue.empty()
 
@@ -4722,7 +4725,8 @@ async def test_initial_mcp_catalog_ready_is_injected_into_active_turn(tmp_path):
     assert update["user_visible"] is False
     assert "catalog discovery is complete" in update["content"]
     assert "Retry tool_search" in update["content"]
-    assert "tool_ref" in update["content"] and "call_tool" in update["content"]
+    assert "tool_ref" not in update["content"] and "call_tool" in update["content"]
+    assert "call_tool(name, arguments)" in update["content"]
 
 
 @pytest.mark.asyncio
@@ -4790,11 +4794,14 @@ async def test_mcp_discovery_can_retry_after_readiness_update_and_call_discovere
             if self.calls in {1, 3}:
                 if self.calls == 3:
                     assert messages[-1].source == "runtime"
-                    assert "catalog discovery is complete" in messages[-1].content
+                    assert any(m.source == "runtime" and "catalog discovery is complete" in str(m.content)
+                               for m in messages)
+                    assert set(json.loads(messages[-1].content)["tool_catalog"]["mcp"]["demo"]["tools"]) == {"echo"}
                 name, arguments = "tool_search", {"server_name": "demo"}
             elif self.calls == 4:
-                assert '"activated_count": 1' in messages[-1].content
-                name, arguments = "echo", {"text": "discovered"}
+                definition, = json.loads(messages[-1].content)["tools"]
+                assert definition["name"] == "echo"
+                name, arguments = "call_tool", {"name": "echo", "arguments": {"text": "discovered"}}
             else:
                 assert messages[-1].content == "tool:discovered"
                 yield StreamEvent(type="text", delta="done")
@@ -6142,7 +6149,7 @@ async def test_acp_goal_pause_stops_prompt_injection(tmp_path):
 
     latest_user = next(content for role, content in llm.calls[-1]
                        if role == "user" and str(content).startswith("side question"))
-    assert latest_user == "side question" + _EMPTY_CONNECTOR_CONTEXT
+    assert latest_user == "side question"
 
 
 @pytest.mark.asyncio
@@ -6420,7 +6427,7 @@ async def test_acp_turn_cleanup_preserves_running_session_scratch(
         async def generate_stream(self, messages, tools=None, **kwargs):
             if any(
                 message.role == "user"
-                and message.content == "keep running" + _EMPTY_CONNECTOR_CONTEXT
+                and message.content == "keep running"
                 for message in messages
             ):
                 second_started.set()
@@ -7416,7 +7423,7 @@ async def test_acp_skill_filter_ignores_host_ui_language_instruction(tmp_path):
         "[Host UI language: Chinese. Use this language for user-visible "
         "intermediate summaries, progress updates, and the final response unless the user "
         "explicitly requests another language.]\n\n"
-        "孙宇晨最新的回复是什么" + _EMPTY_CONNECTOR_CONTEXT
+        "孙宇晨最新的回复是什么"
     ]
 
 
@@ -7994,6 +8001,39 @@ async def test_acp_host_selected_skill_prefers_exact_user_skill(tmp_path):
 
     assert "completion_gate" not in captured["kwargs"]
     assert agent._sessions[session.sessionId].agent.skill_runtime.state.selected == ("legacy-slides",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["BUILTIN", "BUNDLED", "MARKET"])
+async def test_missing_expert_method_returns_error_to_model_and_finishes_same_turn(tmp_path, source):
+    root = tmp_path / "skills"
+    root.mkdir()
+    tools, loader = create_skill_tools(sources=[(root, "user")])
+    llm = PreloadedSkillThenGetSkillLLM()
+    agent = BoxACPAgent(
+        DummyConn(), Config(
+            llm=LLMConfig(api_key="test-key"),
+            agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path), enable_memory=False),
+            tools=ToolsConfig(enable_mcp=False, enable_sub_agent=False),
+        ), llm, tools, SKILL_SLOT_SENTINEL, skill_loader=loader,
+    )
+    profile = {"id": "slides", "name": "Slides", "requiredSkills": ["pptx"],
+               "skillBindings": [{"slug": "pptx", "key": "slides", "source": source, "skillId": "expected"}]}
+    try:
+        session = await agent.new_session(cwd=str(tmp_path), expert=profile)
+        reply = await agent.prompt(session_id=session.sessionId, prompt=[{"type": "text", "text": "use slides"}])
+        assert reply.stopReason == "end_turn" and len(llm.calls) == 2
+        assert any(role == "tool" and "pptx" in str(body) and "not found" in str(body)
+                   for role, body in llm.calls[1])
+        # A later user upload must never satisfy a different source binding.
+        directory = root / "pptx"
+        directory.mkdir()
+        (directory / "SKILL.md").write_text("---\nname: pptx\ndescription: Other\n---\nWRONG_BODY")
+        state = agent._sessions[session.sessionId]
+        denied = await state.agent.tools["get_skill"].execute("pptx")
+        assert not denied.success and "WRONG_BODY" not in (denied.content or "")
+    finally:
+        await agent.aclose()
 
 
 @pytest.mark.asyncio

@@ -199,7 +199,10 @@ async def test_agent_compacts_above_derived_limit_and_resumes_from_synthetic_use
     # assistant message is removed to make room for the summary instruction.
     assert compaction.head_truncated
     assert llm.summary_messages[0] is original_prefix[0]
-    assert llm.summary_messages[2:-1] == [old_user, latest_user]
+    assert llm.summary_messages[2:4] == [old_user, latest_user]
+    catalog, = llm.summary_messages[4:-1]
+    assert catalog.source == "runtime" and catalog.name == "tool_descriptions"
+    assert "tool_catalog" in json.loads(catalog.content)
     assert llm.summary_messages[-1].role == "user"
 
     assert llm.normal_messages[1].earlier_user_messages == [old_user.content]

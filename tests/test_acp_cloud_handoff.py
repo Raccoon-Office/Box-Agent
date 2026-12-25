@@ -86,7 +86,7 @@ async def test_handoff_persists_instruction_in_chinese_or_english(
         assert "ask the user what to do next" in user_text and "may suggest next steps" in user_text
         assert "Partially complete." in user_text and "only the remaining work" in user_text
         assert "Waiting for the user." in user_text and "已完成" not in user_text
-    assert '"instruction":"...","dependency_paths":["..."]' in user_text
+    assert '"dependency_paths":["..."],"instruction":"..."' in user_text
     assert "{{" not in user_text and "## en" not in user_text and "## zh" not in user_text
     assert repr(str(adapter._sessions[session_id].agent.workspace_dir)) in user_text
     projected = [m.content for m in llm.last_messages if m.role == "user"]
@@ -113,6 +113,7 @@ async def test_handoff_keeps_scheduled_outputs_without_sending_the_button_reques
 @pytest.mark.asyncio
 async def test_handoff_persists_expanded_request_and_answer_and_local_chat_continues(handoff_session):
     adapter, session_id, llm = handoff_session
+    llm.output = '{"dependency_paths":[],"instruction":"Continue the analysis"}'
     response = await send(adapter, session_id)
     assert response.field_meta["cloudHandoff"] is True
     assert response.field_meta["ok"] is True
@@ -652,3 +653,40 @@ def test_handoff_rejects_directory_and_duplicate_fields(tmp_path):
         validate_cloud_handoff(json.dumps({"instruction": "x", "dependency_paths": [str(tmp_path)]}))
     with pytest.raises(ValueError):
         validate_cloud_handoff('{"instruction":"x","instruction":"y","dependency_paths":[]}')
+
+
+@pytest.mark.asyncio
+async def test_malformed_empty_dependencies_preserve_text_and_log_position(handoff_session, caplog):
+    adapter, session_id, llm = handoff_session
+    llm.output = r'{"instruction":"请等待用户补充\n\ndependency_paths":[]}'
+    with pytest.raises(json.JSONDecodeError) as error:
+        json.loads(llm.output)
+
+    response = await send(adapter, session_id)
+
+    assert response.field_meta["cloudHandoff"] is False
+    assert response.field_meta["errorCode"] == "invalid_cloud_handoff"
+    assert adapter._sessions[session_id].agent.messages[-1].content == llm.output
+    assert "".join(
+        item.update.content.text for item in adapter._conn.updates
+        if getattr(item.update, "session_update", "") == "agent_message_chunk"
+    ) == llm.output
+    warning = next(msg for msg in caplog.messages if "Invalid cloud handoff" in msg)
+    assert f"json_offset={error.value.pos}, chars={len(llm.output)}" in warning
+    assert "请等待用户补充" not in warning
+
+
+@pytest.mark.asyncio
+async def test_invalid_handoff_warning_omits_dependency_path(handoff_session, tmp_path, caplog):
+    adapter, session_id, llm = handoff_session
+    missing = tmp_path / "private-handoff-report.xlsx"
+    llm.output = json.dumps({"dependency_paths": [str(missing)], "instruction": "Continue"})
+
+    response = await send(adapter, session_id)
+
+    assert response.field_meta["cloudHandoff"] is False
+    assert response.field_meta["errorCode"] == "invalid_cloud_handoff"
+    warning = next(msg for msg in caplog.messages if "Invalid cloud handoff" in msg)
+    assert f"json_offset=None, chars={len(llm.output)}" in warning
+    assert str(missing) not in warning
+    assert missing.name not in warning

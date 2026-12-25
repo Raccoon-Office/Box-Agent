@@ -249,19 +249,23 @@ def test_system_prompt_pauses_only_for_blocking_input_or_sensitive_decisions():
 def test_system_prompt_checks_explicit_requirements_before_completion():
     prompt = _prompt()
 
-    assert "**完成定义**" in prompt
-    assert "格式与页数（或用户点名的其他验收项）" in prompt
-    assert "产物文件存在不等于任务完成" in prompt
-    assert "须在交付中明确写出缺口与降级说明，不得宣称已完成" in prompt
-    assert "**产物降级**" in prompt
+    assert "严格遵循用户指令" in prompt
+    assert "交付前对照用户目标、要求和约束" in prompt
+    assert "产物存在或工具执行成功不代表任务完成" in prompt
+    assert "非关键检查或增强失败时保留可用成果" in prompt
+    assert "如实说明未验证项和交付缺口，不得将未完成的任务宣称为已完成" in prompt
     assert "明确标记未完成和证据缺口" in prompt
 
 
 def test_verification_uses_evidence_appropriate_to_the_requested_outcome():
     workflow = _prompt().split("<workflow>", 1)[1].split("</workflow>", 1)[0]
-    assert "文字和数据优先读回" in workflow and "视觉要求看实际呈现" in workflow
-    assert "同一对象的前后状态和预期结果" in workflow
-    assert "复用已通过的校验或回执" in workflow and "同一产物最多修补 2 轮" in workflow
+    assert "主动检查遗漏、错误假设和结果不一致之处" in workflow
+    assert "先验证内容和功能，再按需检查视觉效果" in workflow
+    assert "文字和数据优先读回，视觉要求检查实际呈现" in workflow
+    assert "复用已有有效证据，修改后只复核受影响部分" in workflow
+    assert "不省略必要的全量校验和独立审计" in workflow
+    assert "视觉自检只修复明确缺陷，同一产物最多修补两轮" in workflow
+    assert "满足用户要求且视觉可接受后停止打磨" in workflow
 
 
 def test_runtime_confirmation_is_explicit_and_not_duplicated_in_image_guidance():

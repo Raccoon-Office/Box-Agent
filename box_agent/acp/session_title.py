@@ -28,8 +28,12 @@ def restore_title(store: SessionLog, has_messages: bool) -> tuple[bool, SessionT
         return False, SessionTitle(data["turnId"], title=data["title"])
     deferred = False
     for event in store.events_of_type("user/message"):
-        facts = event["data"].get("input_facts") or {}
+        data = event["data"]
+        facts = data.get("input_facts") or {}
         marker = (facts.get("policy") or {}).get("session_title")
+        if marker is None and data.get("source") == "runtime":
+            # Tool catalogs and other runtime context share the user/message event.
+            continue
         if marker == "deferred":
             deferred = True
             continue

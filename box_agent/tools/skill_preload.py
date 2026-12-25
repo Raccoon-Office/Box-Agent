@@ -37,6 +37,11 @@ class AutoLoadedSkillsPrompt:
     changed: bool
 
 
+def explicit_skill_name(user_text: str) -> str | None:
+    match = _EXPLICIT_SKILL_RE.search(user_text)
+    return match.group("name") if match else None
+
+
 def resolve_explicit_skill_invocation(
     skill_loader: SkillLoader | None,
     user_text: str,
@@ -44,10 +49,9 @@ def resolve_explicit_skill_invocation(
     """Resolve an installed, enabled Skill named by a standalone slash token."""
     if skill_loader is None:
         return None
-    match = _EXPLICIT_SKILL_RE.search(user_text)
-    if match is None:
+    requested = explicit_skill_name(user_text)
+    if requested is None:
         return None
-    requested = match.group("name")
     canonical = next(
         (
             name

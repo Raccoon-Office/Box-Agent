@@ -918,7 +918,11 @@ async def test_cancelling_a_reactive_summary_keeps_the_uncompacted_surface(tmp_p
         assert len(provider.main_requests) == 1
         assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.CANCELLED for event in events)
         assert not any(isinstance(event, SummarizationEvent) for event in events)
-        assert log.replay().messages == original
+        # The request already delivered its catalog before the reactive summary started.
+        catalog, = [m for m in provider.main_requests[0] if m.name == "tool_descriptions"]
+        assert catalog.role == "user" and catalog.source == "runtime"
+        assert catalog.model_content().startswith("<system-reminder>\n<available_deferred_tools>\n")
+        assert log.replay().messages == [*original, catalog]
     finally:
         log.close()
 

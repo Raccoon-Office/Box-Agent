@@ -16,7 +16,7 @@ from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobListTool
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 async def test_native_background_calls_are_declared_and_execute_without_discovery(tmp_path, version):
     requests = []
     owner = f"native-background-v{version}"

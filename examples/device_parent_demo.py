@@ -177,14 +177,19 @@ class DeterministicLLM:
             return self._tool_call("tool_search", {"tool_names": [name]})
         if search and "call_tool" in offered:
             try:
-                matches = json.loads(search["content"])["activated"]
+                result = json.loads(search["content"])
+                matches = result.get("tools", result.get("activated", [])) if isinstance(result, dict) else []
             except (ValueError, TypeError, KeyError):
                 matches = []
             for match in matches:
-                if match["name"] == name and match.get("tool_ref"):
+                if not isinstance(match, dict) or match.get("name") != name:
+                    continue
+                if match.get("tool_ref"):
                     return self._tool_call("call_tool", {
                         "tool_ref": match["tool_ref"], "arguments_json": json.dumps(arguments),
                     })
+                if "input_schema" in match:
+                    return self._tool_call("call_tool", {"name": name, "arguments": arguments})
         return StreamEvent(type="text", delta="Unknown or unavailable device operation.")
 
     @staticmethod
