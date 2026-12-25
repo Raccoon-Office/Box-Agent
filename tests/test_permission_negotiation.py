@@ -1506,6 +1506,38 @@ async def test_filesystem_rpc_failure_does_not_record_a_user_refusal(tmp_path, f
 
 
 @pytest.mark.asyncio
+async def test_workspace_python_can_use_system_timezones_but_respects_denials(
+    engine, workspace, grant_store, monkeypatch,
+):
+    import sys
+    from zoneinfo import TZPATH
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment
+
+    zone = next((Path(root) / "America/New_York" for root in TZPATH
+                 if (Path(root) / "America/New_York").is_file()), None)
+    if zone is None:
+        pytest.skip("No system zoneinfo database")
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", AsyncMock())
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace), permission_engine=engine,
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    try:
+        code = ("from datetime import datetime\nfrom zoneinfo import ZoneInfo\n"
+                "tz = ZoneInfo.no_cache('America/New_York')\n"
+                "print(datetime(2026, 1, 1, tzinfo=tz).strftime('%z'), "
+                "datetime(2026, 7, 1, tzinfo=tz).strftime('%z'))")
+        result = await tool.execute(code)
+        assert result.success and result.content.strip() == "-0500 -0400", result.error
+        grant_store.deny_prompt_path(zone.resolve())
+        denied = await tool.execute(code)
+        assert not denied.success and "EXECUTE_CODE_READ_DENIED" in denied.error
+        assert (await tool.execute("print(6 * 7)")).content.strip() == "42"
+    finally:
+        await tool.shutdown_owned_sessions()
+
+
+@pytest.mark.asyncio
 async def test_execute_code_rechecks_dynamic_read_grants_without_replaying(
     engine, workspace, grant_store, tmp_path, monkeypatch,
 ):

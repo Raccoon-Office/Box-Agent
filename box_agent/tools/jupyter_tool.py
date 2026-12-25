@@ -418,6 +418,14 @@ if _box_guard_sys._box_read_policy is not None:
         for prefix in (_box_guard_sys.prefix, _box_guard_sys.base_prefix)
         for subdir in ("lib", "DLLs")
     )
+    # ZoneInfo reads system data outside sys.prefix. Never trust user-supplied
+    # PYTHONTZPATH entries as grants. Explicit prompt denials still win.
+    if _box_guard_os.name == "posix":
+        _box_libs += tuple(
+            _box_guard_os.path.realpath(root)
+            for root in ("/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo")
+            if _box_guard_os.path.isdir(root)
+        )
     _box_guard_sys._box_read_policy = (_box_dirs + _box_libs, frozenset(_box_refused))
 _box_guard_sys._box_workspace_writes = {{}}
 _box_guard_sys._box_agent_write_guard_enabled = True
