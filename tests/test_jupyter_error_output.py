@@ -84,3 +84,85 @@ async def test_execute_code_retains_diagnostics_in_model_history(
     elif outcome == "timeout":
         assert "timed out" in model_content
         assert "s1" not in tool._sessions
+
+
+@pytest.mark.parametrize("session_type", [JupyterKernelSession, InProcessKernelSession])
+@pytest.mark.parametrize(
+    ("ename", "frames", "expected"),
+    [
+        ("AssertionError", [
+            "Cell In[3], line 3\n----> 3 check()",
+            "\033[32mCell In[3], line 2\033[0m, in check()\n----> 2     assert n == 4",
+            "File /other.py:6\n----> 6 internal()",
+        ], "Line 2: assert n == 4"),
+        ("ValueError", [
+            "Cell In[3], line 3\n----> 3 check()",
+            "Cell In[1], line 2\n----> 2     old_code()",
+        ], "Line 3: check()"),
+        ("SyntaxError", ["  Cell In[3], line 2\n    assert n == 4\n    ^\n"],
+         "Line 2: assert n == 4"),
+        ("RuntimeError", [None, "Cell In[4], line 800\n----> 800 other()"], ""),
+        ("RuntimeError", "not a frame list", ""),
+    ],
+)
+def test_kernel_error_reports_only_matching_submitted_line(
+    session_type, ename, frames, expected, tmp_path,
+):
+    class Client(_DiagnosticKernelClient):
+        def execute(self, code, silent=False):
+            msg_id = super().execute(code, silent=silent)
+            self.pending[-2]["content"] = {"ename": ename, "evalue": "", "traceback": frames}
+            return msg_id
+
+    session = (
+        session_type("s1", tmp_path, SimpleNamespace())
+        if session_type is JupyterKernelSession
+        else session_type("s1", tmp_path)
+    )
+    session._kc = Client("error")
+    stdout, _, error = session.execute("def check():\n    assert n == 4\ncheck()")
+    assert "buffer length: 0" in stdout
+    assert error == (f"{ename}: \n" + expected).strip()
+
+
+@pytest.mark.parametrize("session_type", [JupyterKernelSession, InProcessKernelSession])
+def test_error_in_script_includes_only_nearest_user_frames(session_type, tmp_path):
+    scratch = tmp_path / "scratch"
+    workspace = tmp_path / "workspace"
+    root = scratch if session_type is JupyterKernelSession else workspace
+
+    class Client(_DiagnosticKernelClient):
+        def execute(self, code, silent=False):
+            msg_id = super().execute(code, silent=silent)
+            self.pending[-2]["content"]["traceback"] = [
+                "Cell In[3], line 3\n----> 3     raise",
+                f"File {root}/outer.py:4\n----> 4 run()",
+                f"File {root}/report.py:9\n----> 9 check()",
+                f"File {root}/report.py:2, in check()\n----> 2     assert total == 42",
+                f"File {root}/site-packages/lib.py:2\n----> 2 internal()",
+                f"File {tmp_path}/elsewhere.py:4\n----> 4 unrelated()",
+            ]
+            return msg_id
+
+    session = (
+        session_type("s1", workspace, SimpleNamespace(runtime_env={"BOX_AGENT_SCRATCH_DIR": str(scratch)}))
+        if session_type is JupyterKernelSession
+        else session_type("s1", workspace)
+    )
+    session._kc = Client("error")
+    _, _, error = session.execute("try: run()\nexcept Exception:\n    raise")
+    assert error == (
+        "ValueError: missing record\nLine 3: raise\n"
+        "report.py:9: check()\nreport.py:2: assert total == 42"
+    )
+
+
+def test_script_trace_handles_syntax_errors_and_missing_source(tmp_path):
+    from box_agent.tools.jupyter_tool import _script_trace
+
+    error = {"ename": "SyntaxError", "traceback": [
+        None, "File ../other.py:2\n    wrong",
+        "  File build.py:7\n    if 3 x\n         ^\nSyntaxError: invalid syntax",
+        "File missing.py:8",
+    ]}
+    assert _script_trace(error, tmp_path) == "build.py:7: if 3 x\n"

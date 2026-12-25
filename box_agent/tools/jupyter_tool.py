@@ -353,6 +353,78 @@ finally:
 """
 
 
+def _error_location(content: Mapping[str, Any], code: str) -> str:
+    """Show only the innermost failing line traceable to the submitted cell."""
+    frames = content.get("traceback")
+    if not isinstance(frames, list):
+        return ""
+
+    lines = code.split("\n")
+    for frame in reversed(frames):
+        if not isinstance(frame, str):
+            continue
+        text = re.sub(r"\x1b\[[0-9;]*m", "", frame)
+        match = re.match(r"\s*Cell In\[\d+\], line (\d{1,9})\b", text)
+        if not match:
+            continue
+        number = int(match[1])
+        if not 1 <= number <= len(lines):
+            continue
+        # A persistent kernel can also show functions defined in older cells.
+        # Verify the source instead of trusting a line number from another cell.
+        source = lines[number - 1].strip()
+        arrow = re.search(rf"(?m)^[ \t]*-+> +{number} +(.*)$", text)
+        if arrow:
+            shown = arrow[1].strip()
+        elif content.get("ename") in {"SyntaxError", "IndentationError", "TabError"}:
+            shown = text.partition("\n")[2].partition("\n")[0].strip()
+        else:
+            continue
+        if source and shown == source:
+            return f"Line {number}: {source}\n"
+    return ""
+
+
+def _script_trace(
+    content: Mapping[str, Any], workspace: Path, scratch: str | None = None,
+) -> str:
+    """Keep the last two user script frames supplied by IPython, without file reads."""
+    frames = content.get("traceback")
+    if not isinstance(frames, list):
+        return ""
+    roots = [workspace]
+    if scratch:
+        roots.append(Path(scratch))
+    rows = []
+    for frame in reversed(frames):
+        if not isinstance(frame, str):
+            continue
+        text = re.sub(r"\x1b\[[0-9;]*m", "", frame)
+        match = re.match(r'\s*File (.+?\.py):(\d{1,9})\b', text)
+        if not match:
+            continue
+        path = Path(match[1])
+        if path.parts[:1] == ("~",):
+            path = Path.home().joinpath(*path.parts[1:])
+        if ".." in path.parts or "site-packages" in path.parts:
+            continue
+        if path.is_absolute() and not any(path.is_relative_to(root) for root in roots):
+            continue
+        number = int(match[2])
+        arrow = re.search(rf"(?m)^[ \t]*-+> +{number} +(.*)$", text)
+        if arrow:
+            line = arrow[1].strip()
+        elif content.get("ename") in {"SyntaxError", "IndentationError", "TabError"}:
+            line = text.partition("\n")[2].partition("\n")[0].strip()
+        else:
+            continue
+        if line:
+            rows.append(f"{path.name[:96]}:{number}: {line[:220]}\n")
+            if len(rows) == 2:
+                break
+    return "".join(reversed(rows))
+
+
 def _execute_with_kernel_write_guard(
     session: "JupyterKernelSession",
     code: str,
@@ -1449,6 +1521,9 @@ except ImportError:
                         errors.append(": ")
                         errors.append(str(content.get("evalue")))
                         errors.append("\n")
+                        errors.append(_error_location(content, code))
+                        scratch = getattr(self.sandbox_env, "runtime_env", {}).get(SKILL_SCRATCH_ENV)
+                        errors.append(_script_trace(content, self.workspace, scratch))
 
                     elif msg_type in ("display_data", "execute_result"):
                         data = content.get("data", {})
@@ -1765,6 +1840,8 @@ except ImportError:
                         errors.append(": ")
                         errors.append(str(content.get("evalue")))
                         errors.append("\n")
+                        errors.append(_error_location(content, code))
+                        errors.append(_script_trace(content, self.workspace))
 
                     elif msg_type in ("display_data", "execute_result"):
                         data = content.get("data", {})
