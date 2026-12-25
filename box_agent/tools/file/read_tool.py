@@ -24,6 +24,7 @@ from ..safety import validate_path_in_workspace
 if TYPE_CHECKING:
     from ..attachment_versions import AttachmentVersions
     from ..permissions import PermissionEngine
+    from ..schema_validation import ToolArgumentIssue
 
 
 DEFAULT_READ_LIMIT = 500
@@ -382,7 +383,17 @@ class ReadTool(Tool):
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
         }
+
+    def _invalid_arguments_result(self, issues: tuple[ToolArgumentIssue, ...]) -> ToolResult:
+        result = super()._invalid_arguments_result(issues)
+        if result.error and any(issue.keyword == "additionalProperties" for issue in issues):
+            result.error += (
+                '\nRemove all undeclared keys. Keep the original path. Put numbers in values, '
+                'not field names (e.g. "offset": 1, "limit": 400). For the first page, path alone is enough.'
+            )
+        return result
 
     def _read_fragment_result(
         self, file_path: Path, stream: BinaryIO, byte_offset: int, encoding: str,

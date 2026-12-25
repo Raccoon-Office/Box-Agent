@@ -559,10 +559,9 @@ class DefaultToolEngine:
             and not result._invocation_rejected
             and (result.raw_output or {}).get("code") not in {"INVALID_TOOL_SCHEMA", "INVALID_TOOL_ARGUMENTS"}
         )
-        # Invalid receipt arguments never reach execute(), but still consume
-        # a correction. Keep the original execution result for hooks and logs.
+        # Count rejected reads and receipts for retry protection without marking them executed.
         if call.executed or (
-            call.invoked and isinstance(call.target, ReportExecutionResultTool)
+            call.invoked and isinstance(call.target, (ReadTool, ReportExecutionResultTool))
             and (result.raw_output or {}).get("code") == "INVALID_TOOL_ARGUMENTS"
         ):
             result = self._budget.record_outcome(call, result)

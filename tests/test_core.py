@@ -3249,6 +3249,41 @@ async def test_empty_step_summary_is_not_saved_and_closes_its_step(content, thin
 
 
 @pytest.mark.asyncio
+async def test_read_file_rejects_numbered_keys_and_accepts_corrected_page(tmp_path):
+    (tmp_path / "input.txt").write_text("first\nsecond\nthird\n")
+    tool = ReadTool(workspace_dir=str(tmp_path), allow_full_access=False)
+
+    def read(index, fields):
+        return LLMResponse(content="", finish_reason="tool", tool_calls=[
+            ToolCall(id=f"r{index}", type="function", function=FunctionCall(
+                name="read_file", arguments={"path": "input.txt", **fields},
+            )),
+        ])
+
+    llm = CapturingStreamLLM([
+        *(read(i, {"limit300": 400}) for i in range(4)),
+        read(4, {f"limit{i}": 0 for i in range(400)}),
+        read(5, {"offset": 2, "limit": 1}),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={tool.name: tool}, workspace_dir=str(tmp_path),
+    ))
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    replies = {m.tool_call_id: m.content for m in llm.message_calls[-1] if m.role == "tool"}
+    assert [r.tool_call_id for r in results] == [f"r{i}" for i in range(6)]
+    for i in (0, 1, 2, 4):
+        assert results[i].raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+        assert '"limit": 400' in replies[f"r{i}"]
+        assert "Traceback" not in replies[f"r{i}"]
+    assert "limit300" in replies["r0"]
+    assert "limit399" not in replies["r4"]
+    assert results[3].raw_output["code"] == "REPEATED_TOOL_FAILURE"
+    assert results[5].success and "second" in replies["r5"] and "third" not in replies["r5"]
+    assert events[-1].stop_reason == StopReason.END_TURN
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
 async def test_repeated_failure_only_skips_the_unchanged_operation(tmp_path, parallel):
     class CountingRead(ReadTool):
