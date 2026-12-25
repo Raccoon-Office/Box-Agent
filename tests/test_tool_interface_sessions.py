@@ -42,6 +42,15 @@ async def test_new_sessions_default_to_named_calls_with_compact_results(tmp_path
         assert "call_examples" not in payload and "tool_ref" not in result.content
 
 
+def test_named_discovery_distinguishes_catalog_names_from_directly_callable_tools(tmp_path):
+    from tests.test_local_tool_search import LocalTool
+
+    agent = Agent(SimpleNamespace(), "system", [LocalTool("generate_image")], workspace_dir=str(tmp_path))
+    guidance = agent.system_prompt.split("## Discoverable tools\n", 1)[1]
+    assert "Tools listed in <available_deferred_tools> are for discovery only." in guidance
+    assert "directly only if their full definitions are in the request's tools array" in guidance
+
+
 def test_named_discovery_keeps_routing_and_hints_but_leaves_parameters_to_search(tmp_path):
     from tests.test_local_tool_search import LocalTool
 
