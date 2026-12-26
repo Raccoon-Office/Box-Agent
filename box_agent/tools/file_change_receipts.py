@@ -417,17 +417,18 @@ async def abefore_write(target: Path) -> str | None | object:
 def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Path,
                        before: str | None, after: str, *, verify_current: bool = False) -> ToolResult:
     """Call only after committing the bytes whose digest is `after`."""
-    if before is _UNKNOWN_BEFORE:
+    if before is _UNKNOWN_BEFORE or not result.success or before == after:
         return result
     root = Path(workspace_dir).resolve()
     try:
         target = target.resolve()
-        relative = target.relative_to(root).as_posix()
         if verify_current and file_hash(target) != after:
             return result
+        if not target.is_relative_to(root):
+            result._external_file_changed = True
+            return result
+        relative = target.relative_to(root).as_posix()
     except (OSError, RuntimeError, ValueError):
-        return result  # Full-access writes outside cwd retain their old behavior.
-    if not result.success or before == after:
         return result
     raw = dict(result.raw_output or {})
     raw.update(file_changes_version=2, file_changes=[{

@@ -856,8 +856,10 @@ class GenerateImageTool(Tool):
                 raw_output=info,
                 model_context=json.dumps(info, ensure_ascii=False),
             )
-            return file_change_result(result, self.workspace_dir.resolve(), target, before,
-                                      hashlib.sha256(image_bytes).hexdigest(), verify_current=True)
+            return await asyncio.to_thread(
+                file_change_result, result, self.workspace_dir, target, before,
+                hashlib.sha256(image_bytes).hexdigest(), verify_current=True,
+            )
         except ToolInvocationRejected as exc:
             return exc.to_result()
         except Exception as exc:

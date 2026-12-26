@@ -23,7 +23,7 @@ from box_agent.tools.bash_tool import BashTool
 from box_agent.tools.file_tools import WriteTool, AppendTool, EditTool
 from box_agent.tools.staged_file_write_tool import StagedFileWriteTool
 from box_agent.tools.publish_artifact_tool import PublishArtifactTool
-from box_agent.tools.file_change_receipts import destination_lock, persist_file_change
+from box_agent.tools.file_change_receipts import destination_lock, file_change_result, persist_file_change
 from box_agent.tools.browser_result_adapter import _persist_browser_snapshot_output, _persist_browser_screenshot_output
 
 
@@ -50,6 +50,14 @@ async def test_direct_tools_record_their_committed_versions_and_not_replayed_wri
     assert changes(third)[0]['after_sha256'] == digest(b'ac')
     noop = await EditTool(workspace_dir=str(tmp_path)).invoke({'path': 'a.txt', 'old_str': 'c', 'new_str': 'c'})
     assert noop.success and not (noop.raw_output or {}).get('file_changes')
+
+
+def test_external_change_respects_requested_version_check(tmp_path):
+    target = tmp_path / 'outside.txt'
+    target.write_bytes(b'replaced')
+    result = file_change_result(ToolResult(success=True), tmp_path / 'workspace', target,
+                                digest(b'old'), digest(b'new'), verify_current=True)
+    assert not result._external_file_changed
 
 
 @pytest.mark.asyncio

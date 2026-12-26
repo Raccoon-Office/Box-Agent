@@ -906,6 +906,7 @@ async def _run_agent_loop_impl(
     batching_suggested = False
     batch_reminders = 0
     todo_progress = TodoProgress()
+    allow_progress_check = True
     completion_checks = await CompletionChecks.create(
         tools,
         CompletionContext(tuple(messages), cancelled, session_log, turn_id, resume_scope=messages,
@@ -1948,12 +1949,13 @@ async def _run_agent_loop_impl(
         reactive_request_retry = 0
         retried_image_count = False
         projection_input_limit = token_limit
-        allow_progress_check = (not step_budget_exhausted and not plan_approval_gate_enabled
-                                and "todo_write" in prepared_tools.targets)
 
         async def prepare_progress_check(request: list[Message]) -> tuple[Message | None, int]:
             """Spend only spare room after compaction, image selection and other request overlays."""
-            hint = todo_progress.reminder() if allow_progress_check else None
+            if (not allow_progress_check or step_budget_exhausted or plan_approval_gate_enabled
+                    or "todo_write" not in prepared_tools.targets):
+                return None, 0
+            hint = todo_progress.reminder()
             if not hint:
                 return None, 0
             check = Message(role="user", source="runtime", content=format_runtime_context_update(hint))
@@ -2464,8 +2466,8 @@ async def _run_agent_loop_impl(
                     if cancelled():
                         yield await cancellation_done_event()
                         return
-                    # The provider may have a smaller window than advertised. Drop the
-                    # optional check once in this step before compacting user input.
+                    # A smaller provider window can reject the same optional check
+                    # on every step. Retry without it and leave it off for this run.
                     if progress_check is not None and not generated_output:
                         allow_progress_check = False
                         if context_engine is not None:

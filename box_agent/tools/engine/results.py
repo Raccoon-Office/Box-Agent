@@ -375,6 +375,7 @@ def process_tool_result(
         image_content=result.image_content if result.success else None,
         image_source=result.image_source,
         image_context_eligible=result.image_context_eligible,
+        external_file_changed=result._external_file_changed,
         todo_open_items=(
             open_todo_items(result.raw_output)
             if pipeline_input.tool_name in {"todo_write", "todo_read"} and not pipeline_input.server_name

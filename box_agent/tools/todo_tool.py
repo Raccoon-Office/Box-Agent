@@ -27,6 +27,10 @@ if TYPE_CHECKING:
 _VALID_STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled")
 _VALID_PRIORITIES = ("high", "medium", "low")
 _MAX_TODO_MODEL_CONTEXT_CHARS = 12_000
+_CREATE_EXAMPLE = (
+    '{"action":"create","todos":[{"task":"Check inputs","status":"in_progress"},'
+    '{"task":"Verify output","status":"pending"}]}'
+)
 
 
 def _todo_snapshot(items: list[dict]) -> dict[str, Any]:
@@ -217,7 +221,7 @@ class TodoStore:
                 raise ValueError("Each todo must be an object with string fields.")
             if action == "create":
                 if "task" not in patch or "status" not in patch:
-                    raise ValueError("Create requires task and status. Omit id.")
+                    raise ValueError(f"Create requires task and status. Omit id. Example: {_CREATE_EXAMPLE}")
                 key = str(next_id)
                 next_id += 1
                 row = candidate[key] = {"id": key, "created_at": now}
@@ -226,7 +230,7 @@ class TodoStore:
                 if "id" in patch and patch["id"].strip() != key:
                     alias = patch["id"].strip()
                     if not alias or alias.startswith("#") or alias.isdigit():
-                        raise ValueError("Omit id on create. Numeric IDs are assigned automatically.")
+                        raise ValueError(f"Omit id on create. Numeric IDs are assigned automatically. Example: {_CREATE_EXAMPLE}")
                     row["alias"] = alias
             else:
                 key = _todo_key(patch.get("id", ""), aliases)
@@ -313,8 +317,7 @@ class TodoWriteTool(Tool):
         return (
             "Create and update a user-visible task list for multi-step work.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
-            'Create without IDs, e.g. {"action":"create","todos":[{"task":"Check inputs","status":"in_progress"},'
-            '{"task":"Verify output","status":"pending"}]}. Use the returned IDs for updates. '
+            f"Create without IDs, e.g. {_CREATE_EXAMPLE}. Use the returned IDs for updates. "
             "Mark a task in_progress before starting it and completed once verified. "
             "Tasks running concurrently can all be in_progress. Update related tasks together. "
             "On a phase change, update the relevant tasks before the next work call, even in the same batch. "

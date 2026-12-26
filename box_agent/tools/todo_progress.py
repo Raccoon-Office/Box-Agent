@@ -57,10 +57,7 @@ class TodoProgress:
             if not result.server_name:
                 raw = result.raw_output if isinstance(result.raw_output, dict) else {}
                 changes = raw.get("file_changes")
-                # New files outside the workspace have no relative change receipt.
-                created = (name == "write_file" and raw.get("transaction_state") == "committed"
-                           and raw.get("created") and not raw.get("replayed"))
-                if created or (isinstance(changes, list) and changes):
+                if result.external_file_changed or (isinstance(changes, list) and changes):
                     self.wrote_file = True
                 elif name in _FILE_WRITES or (name == "publish_artifact" and raw.get("type") != "artifact"):
                     # Staging, cancellation, replay and no-op writes can all succeed.

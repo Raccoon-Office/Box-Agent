@@ -44,6 +44,8 @@ class ToolResult(BaseModel):
     _model_context_stream: Callable[[], Iterator[str]] | None = PrivateAttr(default=None)
     # Tool-owned fingerprints of the inspected inputs AND check scope. Never a pass verdict.
     _inspection_keys: tuple[bytes, ...] = PrivateAttr(default=())
+    # A committed change outside the workspace has no relative path receipt.
+    _external_file_changed: bool = PrivateAttr(default=False)
 
     success: bool
     # By default the model sees both the acquired output (even if partial)

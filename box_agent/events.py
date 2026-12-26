@@ -138,6 +138,7 @@ class ToolCallResult:
     image_context_eligible: bool = field(default=True, repr=False, compare=False)
     # Internal progress tracking must see changes outside the bounded host preview.
     todo_open_items: tuple[tuple[str, str], ...] | None = field(default=None, repr=False, compare=False)
+    external_file_changed: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,10 @@
 """Progress hints are local to the current run and advisory only."""
 
+import json
+
 import pytest
 
+from box_agent.api import EventEnvelope
 from box_agent.context_input import DefaultContextEngine
 from box_agent.events import DoneEvent, StopReason, SummarizationEvent, ToolCallResult
 from box_agent.image_context import ImageContext
@@ -44,13 +47,13 @@ async def test_progress_check_reaches_only_the_next_model_request(monkeypatch, t
 
         monkeypatch.setattr(loop, "request_input_tokens", count)
 
-    conflict = call("conflict", "todo_write", action="update", todos=[{"id": "2", "status": "in_progress"}])
+    invalid = call("invalid", "todo_write", action="update", todos=[{"id": "2", "status": "blocked"}])
     switch = call("switch", "todo_write", action="update", todos=[
         {"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"},
     ])
     llm = CapturingStreamLLM([
         response(create_todos(), call("a", text="a")),
-        response(conflict, call("b", text="b")),
+        response(invalid, call("b", text="b")),
         response(call("c", text="c")),
         response(call("d", text="d"), call("e", text="e"), switch),
         LLMResponse(content="done", finish_reason="stop"),
@@ -61,7 +64,7 @@ async def test_progress_check_reaches_only_the_next_model_request(monkeypatch, t
         llm=llm, messages=messages, tools={"todo_write": TodoWriteTool(store), "echo": EchoTool()},
         max_steps=20,
     ))
-    assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult) and not e.success] == ["conflict"]
+    assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult) and not e.success] == ["invalid"]
     assert [e.stop_reason for e in events if isinstance(e, DoneEvent)] == [StopReason.END_TURN]
     hints = [(i, m.source) for i, request in enumerate(llm.message_calls)
              for m in request if "待办进度核对" in str(m.content)]
@@ -131,8 +134,10 @@ async def test_recovery_does_not_repeat_progress_check(mode):
             async for chunk in super().generate_stream(messages, tools, **kwargs):
                 yield chunk
 
-    llm = Provider([response(create_todos(), call("a", text="a"), call("b", text="b")),
-                    LLMResponse(content="done", finish_reason="stop")])
+    replies = [response(create_todos(), call("a", text="a"), call("b", text="b"))]
+    if mode == "overflow":
+        replies.append(response(call("c", text="c")))
+    llm = Provider([*replies, LLMResponse(content="done", finish_reason="stop")])
     messages = _msgs()
     images = ImageContext()
     images.register(messages[-1], [image_block((i, 0, 0)) for i in range(5)], source="user_upload")
@@ -141,14 +146,15 @@ async def test_recovery_does_not_repeat_progress_check(mode):
         context_engine=DefaultContextEngine(image_context=images, llm=llm), max_steps=8,
     ))
     assert not any(isinstance(e, SummarizationEvent) for e in events)
-    assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult)] == ["create", "a", "b"]
-    assert len(llm.message_calls) == (2 if mode == "partial" else 3)
+    expected = ["create", "a", "b", "c"] if mode == "overflow" else ["create", "a", "b"]
+    assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult)] == expected
+    assert len(llm.message_calls) == {"partial": 2, "repeated": 3, "overflow": 4}[mode]
     assert events[-1].stop_reason == (StopReason.ERROR if mode == "partial" else StopReason.END_TURN)
     rejected = llm.message_calls[1]
     assert len(image_blocks(rejected)) == 5 and "待办进度核对" in str(rejected[-1].content)
     if mode == "overflow":
-        assert llm.message_calls[-1] == rejected[:-1]
-    elif mode == "repeated":
+        assert llm.message_calls[2] == rejected[:-1]
+    if mode != "partial":
         assert all("待办进度核对" not in str(m.content) for m in llm.message_calls[-1])
 
 
@@ -213,18 +219,34 @@ async def test_publication_counts_only_a_committed_change(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_full_access_new_file_counts_once_without_workspace_receipt(tmp_path):
+@pytest.mark.parametrize("before", [None, "old", "ok"])
+async def test_full_access_counts_only_content_changes_without_workspace_receipt(tmp_path, before):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    path = tmp_path / "outside.txt"
+    if before is not None:
+        path.write_text(before)
     writer = WriteTool(workspace_dir=str(workspace), allow_full_access=True)
+    args = dict(path=str(path), content="ok", chunk_index=0, final=True)
+    llm = CapturingStreamLLM([
+        response(create_todos()), response(call("write", writer.name, **args)),
+        response(call("replay", writer.name, **args)), LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={"todo_write": TodoWriteTool(TodoStore()), writer.name: writer},
+        max_steps=8,
+    ))
+    assert path.read_text() == "ok"
+    writes = [e for e in events if isinstance(e, ToolCallResult) and e.tool_name == writer.name]
+    assert len(writes) == 2 and writes[1].raw_output["replayed"]
     progress = TodoProgress()
     progress.observe(snapshot("in_progress", "pending"))
-    for _ in range(2):
-        receipt = await writer.invoke({"path": str(tmp_path / "outside.txt"), "content": "ok",
-                                       "chunk_index": 0, "final": True})
-        assert receipt.success and "file_changes" not in receipt.raw_output
-        progress.observe(result(writer.name, raw_output=receipt.raw_output))
-    assert progress.operations == 1 and progress.reminder()
+    for event in writes:
+        assert event.success and "file_changes" not in event.raw_output
+        assert "file_changed" not in json.dumps(EventEnvelope("r", "r:1", 1, event).to_dict())
+        progress.observe(event)
+    assert progress.operations == (0 if before == "ok" else 1)
+    assert ("待办进度核对" in str(llm.message_calls[2][-1].content)) == (before != "ok")
 
 
 def test_checks_ignore_setup_failures_repeated_snapshots_and_hidden_results():

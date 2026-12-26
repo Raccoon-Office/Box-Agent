@@ -1377,6 +1377,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     )
                 return None
             replay = receipt.result.model_copy(deep=True)
+            replay._external_file_changed = False
             raw = dict(replay.raw_output or {})
             raw.pop("file_changes_version", None)
             raw.pop("file_changes", None)
@@ -1745,9 +1746,10 @@ class AppendTool(FileChangeReceiptMixin, Tool):
                 content=f"Successfully appended to {file_path}",
                 raw_output={"type": "artifact", "path": str(file_path)},
             )
-            return file_change_result(result, self.workspace_dir.resolve(), file_path,
-                                      hashlib.sha256(original).hexdigest() if existed else None,
-                                      hashlib.sha256(expected).hexdigest(), verify_current=True)
+            return await asyncio.to_thread(
+                file_change_result, result, self.workspace_dir, file_path,
+                hashlib.sha256(original).hexdigest() if existed else None, digest, verify_current=True,
+            )
         except ToolInvocationRejected:
             raise
         except Exception as e:
