@@ -14,7 +14,7 @@ from box_agent.tools.skill_scratch import cleanup_skill_scratch_dir
 @pytest.fixture(autouse=True)
 def image_environment(monkeypatch):
     for name in (
-        "BOX_AGENT_IMAGE_GENERATION_ENDPOINT", "BOX_AGENT_IMAGE_GEN_ENDPOINT",
+        "BOX_AGENT_IMAGE_GENERATION_ENDPOINT", "BOX_AGENT_IMAGE_GEN_ENDPOINT", "BOX_AGENT_IMAGE_GENERATION_ENABLED",
         "RACCOON_PRIVATE_DEPLOYMENT", "RACCOON_PRIVATE_OFFICE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -165,6 +165,11 @@ def test_private_explicit_custom_image_endpoint_keeps_existing_registration(monk
         id="image-endpoint-configured",
     ),
     pytest.param(
+        {"image": True, "disable_generation": True, "vision": True,
+         "present": {"inspect_images"}, "absent": {"generate_image"}},
+        id="disabled-image-generation-preserves-vision",
+    ),
+    pytest.param(
         {"tools": {"enable_file_tools": True},
          "mode": "code_agent",
          "rg": True,
@@ -227,6 +232,10 @@ def test_workspace_preflight_matches_real_registered_tools(tmp_path, monkeypatch
     settings.image_generation.endpoint = (
         "https://images.example.test/v1/images/generations" if scenario.get("image") else ""
     )
+    if scenario.get("disable_generation"):
+        monkeypatch.setenv("BOX_AGENT_IMAGE_GENERATION_ENABLED", "0")
+        monkeypatch.setenv("BOX_AGENT_IMAGE_GEN_ENDPOINT", "https://example.invalid/stale")
+        assert not tool_setup.image_generation_service_configured(settings)
     llm = None
     if "vision" in scenario:
         llm = SimpleNamespace(

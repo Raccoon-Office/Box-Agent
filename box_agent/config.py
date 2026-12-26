@@ -3,6 +3,7 @@
 Provides unified configuration loading and management functionality
 """
 
+import os
 import re
 import shutil
 import sys
@@ -137,6 +138,11 @@ class LiteLLMConfig(BaseModel):
     timeout: float = 600.0
     retry: RetryConfig = Field(default_factory=RetryConfig)
     reasoning_effort_when_disabled: Literal["none", "low"] | None = None
+
+
+def image_generation_enabled() -> bool:
+    """Deployment policy shared by native tools, MCP discovery and prompts."""
+    return os.environ.get("BOX_AGENT_IMAGE_GENERATION_ENABLED", "1").strip().lower() not in {"0", "false"}
 
 
 class ImageGenerationConfig(BaseModel):

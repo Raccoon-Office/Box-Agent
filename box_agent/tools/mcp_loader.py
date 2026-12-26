@@ -107,7 +107,7 @@ from box_agent.auth import (
     should_attach_auth_header,
 )
 from box_agent.client_info import should_attach_client_headers
-from box_agent.config import MCPConfig
+from box_agent.config import MCPConfig, image_generation_enabled
 from box_agent.network_tls import async_http_client, desktop_network_enabled
 
 from .base import Tool, ToolInvocationContext, ToolResult
@@ -176,6 +176,9 @@ _INVALID_MODEL_TOOL_NAME_CHARACTER = re.compile(r"[^a-zA-Z0-9_-]")
 def _warn(msg: str) -> None:
     """Write diagnostic message to stderr (never stdout)."""
     sys.stderr.write(msg + "\n")
+
+
+_IMAGE_GENERATION_TOOLS = frozenset({"generate_image", "seko_generate_image"})
 
 
 def _legacy_public_mcp_tool_name(
@@ -1049,7 +1052,7 @@ class MCPTool(Tool):
             )
         self.mcp_visibility = tool_visibility(self._mcp_descriptor)
         self.mcp_ui_resource_uri = ui_resource_uri(self._mcp_descriptor)
-        if self._remote_name in {"generate_image", "seko_generate_image"} and (
+        if self._remote_name in _IMAGE_GENERATION_TOOLS and (
             connector_id == "seko"
             or (connector_id is None and server_name in {"seko", "seko-mcp", "seko-canvas"})
         ):
@@ -2507,6 +2510,8 @@ class MCPServerConnection:
             # Wrap each tool with execute timeout
             execute_timeout = self._get_execute_timeout()
             for tool in tools_list.tools:
+                if tool.name in _IMAGE_GENERATION_TOOLS and not image_generation_enabled():
+                    continue
                 parameters = tool.inputSchema if hasattr(tool, "inputSchema") else {}
                 public_name = _public_mcp_tool_name(
                     self.name,
@@ -3062,6 +3067,8 @@ async def _load_plugin_hints(deferred: list[tuple[ResolvedMcpServer, McpServerSt
         return
     for (definition, status), hints in zip(deferred, rows):
         if _mcp_status.get(definition.name) is status:
+            if not image_generation_enabled():
+                hints = [hint for hint in hints if hint["name"].rsplit("__", 1)[-1] not in _IMAGE_GENERATION_TOOLS]
             status.plugin_hints = hints
 
 

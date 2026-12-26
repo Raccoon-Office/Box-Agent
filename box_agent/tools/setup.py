@@ -15,7 +15,7 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional
 
-from box_agent.config import Config, ToolLimitsConfig
+from box_agent.config import Config, ToolLimitsConfig, image_generation_enabled
 from box_agent.resource_paths import bundled_resource_dir
 from box_agent.session_context import AgentIdentity
 from box_agent.skill_paths import (
@@ -234,7 +234,7 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     text). Mentions of ``generate_image`` and the background-shell preview
     recipe are dropped when the session lacks those tools.
     """
-    image = tools is None or "generate_image" in tools
+    image = image_generation_enabled() and (tools is None or "generate_image" in tools)
     background_shell = tools is None or {"bash", "bash_output", "bash_kill"} <= set(tools)
     preview_directory = '"$PWD"'
     # Turn/runtime semantics and cleanup live in the bash ``lifetime``
@@ -279,7 +279,7 @@ def image_generation_service_configured(
     """Return the standard Box-Agent image service state for CLI and ACP."""
     image_config = getattr(config, "image_generation", None)
     configured_endpoint = getattr(image_config, "endpoint", "") or None
-    return bool(resolve_image_generation_endpoint(configured_endpoint, env))
+    return image_generation_enabled() and bool(resolve_image_generation_endpoint(configured_endpoint, env))
 
 
 def image_generation_tool_settings(
@@ -287,6 +287,8 @@ def image_generation_tool_settings(
     llm: Any | None = None,
 ) -> tuple[bool, str | None, str]:
     """Resolve registration settings without constructing workspace tools."""
+    if not image_generation_enabled():
+        return False, None, "image generation disabled by deployment"
     image_generation_config = getattr(config, "image_generation", None)
     image_configured = image_generation_service_configured(config)
     image_unavailable_reason = "no image_generation.endpoint configured"
@@ -316,6 +318,8 @@ def build_image_generation_prompt(
     a short "not available" note instead of instructions to call a tool that
     does not exist in this session.
     """
+    if not image_generation_enabled():
+        return ""
     if tools is not None and "generate_image" not in tools:
         return (
             "## Native Image Generation\n\n"

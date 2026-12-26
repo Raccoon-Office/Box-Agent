@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
+from .config import image_generation_enabled
+
 PLANNING_TOOLS_PLACEHOLDER = "{PLANNING_TOOLS}"
 CODE_SEARCH_TOOLS_PLACEHOLDER = "{CODE_SEARCH_TOOLS}"
 
@@ -116,6 +118,8 @@ def render_apply_patch_guidance(tools: Collection[str] | None) -> str:
 
 def render_image_generation_policy(tools: Collection[str] | None) -> str:
     """Shared service selection, inherited without a parent's tool inventory."""
+    if not image_generation_enabled():
+        return "当前部署不支持模型生图或生成式改图。即使技能提及这些工具，也不要调用或搜索替代生图服务。可继续使用已有素材、绘制图表和排版。"
     if tools is not None and not (
         {"generate_image", "tool_search"} & set(tools)
         or any(name.startswith("mcp__") and name.endswith(("__generate_image", "__seko_generate_image"))

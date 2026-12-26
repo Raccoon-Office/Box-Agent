@@ -246,3 +246,29 @@ async def test_restricted_host_prompt_does_not_claim_configured_image_service_is
         assert "调用 `publish_artifact`" not in prompt
     finally:
         await session.aclose()
+
+
+async def test_disabled_image_generation_overrides_stale_host_and_skill_guidance(tmp_path, monkeypatch):
+    from box_agent.env_context import EnvContext, build_env_context_prompt
+    from box_agent.prompt_capabilities import render_image_generation_policy
+
+    monkeypatch.setenv("BOX_AGENT_IMAGE_GENERATION_ENABLED", "0")
+    ctx = EnvContext.from_meta({"image_service": {"available": True}})
+    assert build_env_context_prompt(ctx) == ""
+    assert ctx.image_service.available
+    assert "不支持模型生图" in render_image_generation_policy({"tool_search"})
+    config = Config(llm=LLMConfig(api_key="test"),
+                    agent=AgentConfig(enable_memory=False, workspace_dir=str(tmp_path)),
+                    tools=ToolsConfig(enable_mcp=False, enable_skills=False))
+    config.image_generation.endpoint = "https://example.invalid/images"
+    session = await AgentSession.open(config=config,
+        options=SessionOptions(workspace_dir=tmp_path, profile="acp"),
+        host=HostBindings(llm_client=object()))
+    try:
+        assert "generate_image" not in session.agent.tools
+        prompt = session.agent.system_prompt
+        assert "不支持模型生图" in prompt
+        assert "generate_image" not in prompt
+        assert "Image Generation Routing" not in prompt
+    finally:
+        await session.aclose()

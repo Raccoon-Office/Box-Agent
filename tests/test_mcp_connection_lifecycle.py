@@ -92,6 +92,25 @@ def sdk_connection(monkeypatch, request):
     return conn, state
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_image_generation_policy_filters_only_known_image_tools(sdk_connection, monkeypatch, enabled):
+    conn, state = sdk_connection
+    monkeypatch.setenv("BOX_AGENT_IMAGE_GENERATION_ENABLED", "1" if enabled else "0")
+    names = ["echo", "generate_image_to_video", "generate_image", "seko_generate_image"]
+
+    @state.server.list_tools()
+    async def tools():
+        return [types.Tool(name=name, inputSchema={"type": "object"}) for name in names]
+
+    assert await asyncio.wait_for(conn.connect(), timeout=5)
+    try:
+        assert [tool.remote_name for tool in conn.tools] == (names if enabled else names[:2])
+        assert (await asyncio.wait_for(conn.tools[0].execute(), timeout=5)).success
+        assert state.calls == [("echo", {})]
+    finally:
+        await conn.disconnect()
+
+
 async def test_completed_mcp_request_releases_its_sdk_task(sdk_connection):
     conn, state = sdk_connection
     calls = []

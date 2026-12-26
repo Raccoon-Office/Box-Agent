@@ -254,3 +254,15 @@ async def test_cancelled_cloud_copy_keeps_its_directory_until_the_writer_stops(t
             break
         await asyncio.sleep(0.01)
     assert not roots[0].exists()
+
+
+async def test_disabled_generation_ignores_cached_plugin_image_tools(monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_IMAGE_GENERATION_ENABLED", "0")
+    status = mcp_loader.McpServerStatus(name="media", state="deferred")
+    monkeypatch.setitem(mcp_loader._mcp_status, status.name, status)
+    hints = [{"name": f"mcp__media__{name}", "description": name}
+             for name in ("generate_image", "seko_generate_image", "image_search")]
+    monkeypatch.setattr(mcp_loader, "load_hints", lambda _: hints)
+    definition = mcp_loader.ResolvedMcpServer("media", {}, "standard-plugin", "media", None, None, "", "")
+    await mcp_loader._load_plugin_hints([(definition, status)])
+    assert status.plugin_hints == hints[2:]
