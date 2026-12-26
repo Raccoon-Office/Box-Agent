@@ -1502,3 +1502,23 @@ def test_same_failing_probe_across_edits_warns_without_blocking_or_reusing_stale
     budget.observe_completed_call("bash", probe, failed)
     assert "失败" in budget.pending_deliverable_guidance.pop()
     assert budget.reserve("bash", probe) == (True, None)
+
+
+def test_changing_script_errors_across_repairs_prompt_one_strategy_review():
+    budget = ToolBudgetState({}, None, None, 3)
+    args = {"command": "python build.py"}
+    for attempt in range(4):
+        assert not budget.pending_deliverable_guidance
+        budget.observe_completed_call("apply_patch", {}, ToolResult(success=True))
+        budget.observe_completed_call("bash", args, ToolResult(success=False, content=f"line {attempt} failed"))
+    assert "四次" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", args) == (True, None)
+
+
+def test_success_or_different_commands_do_not_accumulate_repair_errors():
+    budget = ToolBudgetState({}, None, None, 3)
+    for attempt in range(6):
+        budget.observe_completed_call("apply_patch", {}, ToolResult(success=True))
+        budget.observe_completed_call("bash", {"command": f"run {attempt}"}, ToolResult(success=False, content="error"))
+        budget.observe_completed_call("bash", {"command": "run"}, ToolResult(success=attempt == 3, content=str(attempt)))
+    assert not budget.pending_deliverable_guidance

@@ -161,6 +161,45 @@ def _detail_total(calculated, checked: list, *, formulas: bool = False) -> float
     return math.fsum(totals)
 
 
+def _check_cells(workbook, calculated, check: dict) -> dict | None:
+    """Compare a rectangular control from the source with one saved or recalculated range."""
+    if set(check) - {"cells", "expected", "formulas"} or not isinstance(check.get("formulas", False), bool):
+        raise ValueError("use cells, expected and optional formulas as a separate check")
+    sheet, reference, (left, top, right, bottom) = _detail_ranges(workbook, [check["cells"]])[0]
+    expected = check["expected"]
+    if (not isinstance(expected, list) or not expected or len(expected) != bottom - top + 1
+            or any(not isinstance(row, list) or not row or len(row) != right - left + 1 for row in expected)):
+        raise ValueError(f"{sheet.title}!{reference}: expected a matching two-dimensional array")
+    mismatch = None
+    for r, row in enumerate(expected, top):
+        for c, target in enumerate(row, left):
+            numeric = type(target) in (int, float)
+            if not (isinstance(target, str) or (numeric and math.isfinite(target))):
+                raise ValueError("cells expects strings or finite numbers")
+            cell = sheet.cell(r, c)
+            if cell.data_type == "f":
+                if calculated is None:
+                    continue  # The workbook already reports unverified calculations.
+                cell = calculated[sheet.title][cell.coordinate]
+            elif check.get("formulas"):
+                raise ValueError(f"{sheet.title}!{cell.coordinate}: expected a formula")
+            actual = cell.value
+            if numeric:
+                matches = type(actual) in (int, float) and math.isclose(actual, target, rel_tol=0, abs_tol=1e-7)
+            else:
+                matches = cell.data_type != "e" and actual == target
+            if not matches:
+                if mismatch is None:
+                    mismatch = {
+                        "code": "cell_mismatch", "sheet": sheet.title, "cell": cell.coordinate,
+                        "expected": target[:100] if isinstance(target, str) else target,
+                        "actual": actual if type(actual) in (int, float) else str(actual)[:100],
+                        "count": 0,
+                    }
+                mismatch["count"] += 1
+    return mismatch
+
+
 def _saved_headers(workbook, check: dict) -> list[str | None]:
     """Read the declared row in order, including blank cells in the requested span."""
     pair, expected = check["header"], check["expected"]
@@ -372,6 +411,10 @@ def validate_workbook(
         for name, check in (expected or {}).items():
             try:
                 target = check["expected"]
+                if "cells" in check:
+                    if mismatch := _check_cells(workbook, calculated, check):
+                        issues.append({"name": name, **mismatch})
+                    continue
                 if "header" in check:
                     headers = _saved_headers(workbook, check)
                     if headers != target:
@@ -438,7 +481,7 @@ def validate_workbook(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("excel_file", type=Path)
-    parser.add_argument("--expect", type=Path, help="JSON with named header and detail total checks")
+    parser.add_argument("--expect", type=Path, help="JSON with named header, cell and detail total checks")
     parser.add_argument("--preserve", type=Path, help="Original workbook for append-only jobs")
     args = parser.parse_args(argv)
     expected = None

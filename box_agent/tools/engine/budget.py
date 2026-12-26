@@ -47,6 +47,7 @@ from .convergence import (
 )
 
 _REPEATED_FAILURE_LIMIT = 3
+_REPAIR_EDIT = b"edit"
 _RECEIPT_ATTEMPTS = 2  # Initial submission and one correction.
 _MAX_TRACKED_FAILURES = 64
 
@@ -556,6 +557,7 @@ class ToolBudgetState:
             self._check_cooldown -= 1
             return
         key = None
+        probe = None
         if name in {"execute_code", "bash"}:
             command = str(args.get("code") or args.get("command") or "")
             probe = sha256((name + "\0" + command).encode("utf-8", errors="replace")).digest()
@@ -575,13 +577,28 @@ class ToolBudgetState:
                 preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
                 sample = text[:96] if preview else text
                 key = sha256(sample.encode("utf-8", errors="replace")).digest()
-        self._recent_checks.append(key)
-        if key is None or self._recent_checks.count(key) < 3:
+        edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
+        self._recent_checks.append(_REPAIR_EDIT if edited else key)
+        if key is None:
             return
+        repeated = self._recent_checks.count(key) >= 3
+        if not repeated:
+            # Repairs can change the traceback on every run of the same failing script.
+            if result.success or probe is None or _REPAIR_EDIT not in self._recent_checks or sum(
+                1 for old in self._recent_checks if old and old.startswith(probe)
+            ) < 4:
+                return
         self._recent_checks.clear()
         # Back off on long-running jobs. Never suppress an actual tool call.
         self._check_cooldown = 16 << min(self._check_reminders, 3)
         self._check_reminders += 1
+        if not repeated:
+            self.pending_deliverable_guidance.append(
+                "近期同一脚本已失败至少四次，报错在变化。先核对目标文件和最早失败的输入。"
+                "区分用户要求与自加的辅助步骤。若反复修补仍无可用结果，保留已有工作，"
+                "尝试在独立副本用更简单的实现先生成完整成品，再用现有工具核验。不要省略必要检查。"
+            )
+            return
         if not result.success:
             self.pending_deliverable_guidance.append(
                 "近期同一脚本调用已三次失败，报错末尾相同。先比较具体报错，区分交付物问题和自检脚本问题。"
