@@ -23,7 +23,7 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 | 网页、实操演示 | 录制原页面和操作，保留原动画，见 `references/recording.md`。 |
 | 明确要求相册、幻灯片或逐页图文 | 见 `references/slides.md`。动效用 `assets/slides.js`，静图按时切换。 |
 
-先做低成本预览。二维抽关键帧，剪辑看切点两侧，3D 用 Three.js preview 或 Blender 小样。确认主体动作、镜头、遮挡和光照再正式渲染。长渲染放后台，先做其他独立工作。
+先做低成本预览。二维抽关键帧，剪辑看切点两侧，3D 用 Three.js preview 或 Blender 小样。Three.js 的自定义模块放在 `lib/`，试机位可直接用 `three.py preview 工程目录 --draft --out 新目录`，无需自写预览器。电影版导出前仍要完整预览。确认主体动作、镜头、遮挡和光照再正式渲染。长渲染放后台，先做其他独立工作。
 
 生图计费由宿主确认。不可用时说明并选现有素材或绘制。通常 1080p、30 帧，画幅和时长按平台与内容定。
 

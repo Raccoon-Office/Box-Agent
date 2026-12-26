@@ -44,9 +44,9 @@ export function create({THREE:T, camera, scene, renderer, watch, watchJoint, fil
 """)
 
 
-def run(root, output, *, action='render', success=True):
+def run(root, output, *, action='render', success=True, extra=()):
     out = root / output
-    result = subprocess.run([PYTHON, THREE, action, root, '--out', out],
+    result = subprocess.run([PYTHON, THREE, action, root, '--out', out, *extra],
                             capture_output=True, text=True, timeout=60)
     assert (result.returncode == 0) is success, result.stdout + result.stderr
     assert (out / 'video.mp4').exists() == (success and action == 'render')
@@ -56,6 +56,52 @@ def run(root, output, *, action='render', success=True):
                            if line.startswith('verification '))) == report['verification']
     assert 'visual_motion' in report['verification']['needs_review']
     return report
+
+
+def failed_preview(tmp_path):
+    out = tmp_path / 'invalid'
+    failed = subprocess.run([PYTHON, THREE, 'preview', tmp_path, '--out', out],
+                            capture_output=True, text=True, timeout=60)
+    assert failed.returncode != 0 and not (out / 'review.json').exists()
+    return (out / 'error.txt').read_text(encoding='utf-8')
+
+
+def test_misplaced_module_identifies_path_and_recovers_with_official_preview(tmp_path):
+    project(tmp_path, quality='cinema', review=[i / 24 for i in range(24)],
+            imageFallback={'reason': 'offline', 'detail': 'Local test of relative imports.'})
+    scene = tmp_path / 'scene.js'
+    module = tmp_path / '轨迹 模块.mjs'
+    module.write_text('export const ready = true;')
+    scene.write_text(f'import "./{module.name}?rev=temporary";\n' + scene.read_text(), encoding='utf-8')
+    message = failed_preview(tmp_path)
+    assert f'./lib/{module.name}' in message and 'rev=temporary' not in message
+
+    (tmp_path / 'lib').mkdir()
+    module.rename(tmp_path / 'lib' / module.name)
+    scene.write_text(scene.read_text(encoding='utf-8').replace('import "./', 'import "./lib/'), encoding='utf-8')
+    draft = run(tmp_path, 'sample', action='preview', extra=['--draft'])
+    assert draft['mode'] == 'draft' and 0 < draft['framesChecked'] <= 12
+    assert not (tmp_path / 'sample/visual.json').exists()
+    rejected = subprocess.run([PYTHON, THREE, 'render', tmp_path, '--review', tmp_path / 'sample',
+                               '--out', tmp_path / 'incomplete'], capture_output=True, text=True, timeout=60)
+    assert rejected.returncode != 0 and 'preview' in rejected.stderr
+    assert not (tmp_path / 'incomplete/video.mp4').exists()
+    preview = run(tmp_path, 'look', action='preview')
+    assert preview['mode'] == 'preview' and preview['framesChecked'] == 24
+    assert (tmp_path / 'look/visual.json').is_file()
+    assert preview['renderSize'] == draft['renderSize'] and preview['samples'] == draft['samples']
+
+
+@pytest.mark.parametrize(('url', 'detail'), [
+    ('./表面 01.jpg?rev=temporary', '表面 01.jpg'),
+    ('https://other.invalid/material.js?rev=temporary', 'External request blocked'),
+])
+def test_rejected_scene_requests_keep_asset_boundaries(tmp_path, url, detail):
+    project(tmp_path)
+    scene = tmp_path / 'scene.js'
+    scene.write_text(f'await fetch("{url}");\n' + scene.read_text(), encoding='utf-8')
+    message = failed_preview(tmp_path)
+    assert detail in message and 'rev=temporary' not in message
 
 
 def test_hidden_interval_between_preview_samples_stops_before_mixing(tmp_path):

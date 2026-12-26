@@ -83,8 +83,12 @@ def resolve_route(url,project):
         root=ASSETS
     elif name=='scene.js' or name.startswith(('media/','lib/')):
         root=project
+    elif name.lower().endswith(('.js','.mjs')):
+        target='./lib/'+name
+        raise ValueError(f'项目脚本 {name!r} 应放在 lib/ 下。移动文件并更新导入路径，'
+                         f'从 scene.js 引用时用 {target!r}。')
     else:
-        raise ValueError('Expected scene.js, lib/ or media/ under project')
+        raise ValueError(f'项目资源 {name!r} 无法加载。请把素材放在 media/ 下并更新引用路径。')
     src=(root/name).resolve()
     if not src.is_relative_to(root) or not src.is_file() or src.suffix[1:].lower() not in MIME:
         raise ValueError('Missing/unsupported project file: '+name)
@@ -323,7 +327,8 @@ def main():
     ap.add_argument('--out',type=Path)
     ap.add_argument('--review',type=Path,help='Cinema render: reviewed preview directory')
     ap.add_argument('--software',action='store_true')
-    ap.add_argument('--draft',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--draft',action='store_true',
+                    help='Sample up to 12 frames on init or preview. Cinema render still requires a full preview.')
     group=ap.add_mutually_exclusive_group()
     group.add_argument('--music',action='store_true',help='Add the original race score and retain the effects-only version')
     group.add_argument('--music-file',help='Music filename relative to project/media')
