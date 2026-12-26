@@ -108,6 +108,15 @@ class HistoryImportJobs:
         self._jobs: dict[str, _ImportJob] = {}
         self._closing = False
 
+    @property
+    def active(self) -> bool:
+        return bool(self._jobs)
+
+    def owns_session(self, session_id: str) -> bool:
+        # The import token is the stored session ID. A stopping worker still
+        # owns it until exit and staging cleanup have been confirmed.
+        return session_id in self._jobs
+
     async def run(self, token: str, attempt_id: str | None = None) -> dict:
         token = _uuid(token)
         attempt = _uuid(attempt_id) if attempt_id is not None else None

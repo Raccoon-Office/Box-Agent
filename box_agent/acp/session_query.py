@@ -13,6 +13,7 @@ from acp import RequestError, start_tool_call, text_block, tool_content, update_
 from acp.schema import ListSessionsResponse, SessionInfo, UserMessageChunk
 
 from box_agent.acp.debug_logger import acp_logger as log
+from box_agent.acp.session_title import saved_title
 from box_agent.image_store import SessionImageStore
 from box_agent.schema import Message
 from box_agent.session_history import current_revision, device_wake_turn_id, effective_events
@@ -148,6 +149,10 @@ def _handle(identifier: str) -> str:
             return identifier
     except ValueError:
         pass
+    return _encoded_handle(identifier)
+
+
+def _encoded_handle(identifier: str) -> str:
     encoded = base64.urlsafe_b64encode(identifier.encode()).decode().rstrip("=")
     return f"acp-v1-{encoded}"
 
@@ -210,7 +215,8 @@ def _summary(directory: Path, root_for: RootResolver, cwd: str | None) -> Sessio
             last_visible = seq
     if last_visible is None:
         return None
-    title = next((event["data"]["title"] for event in events if event["type"] == "session/title"), None)
+    stored = saved_title(events)
+    title = stored.title if stored else None
     task_id = header.get("scheduleTaskId")
     meta = {"scheduleTaskId": task_id} if isinstance(task_id, str) and task_id.strip() else None
     return SessionInfo(session_id=handle, cwd=header["cwd"], title=title,

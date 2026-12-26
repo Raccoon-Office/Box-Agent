@@ -1,8 +1,10 @@
-"""Generate the display title of an ACP conversation from its first user input."""
+"""Persist manual ACP session titles and generate first-turn defaults."""
 
 import json
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from box_agent.acp.debug_logger import acp_logger as log
@@ -12,22 +14,63 @@ from box_agent.llm.base import SESSION_SCOPED_TITLE
 from box_agent.llm.lightweight import LightweightContentFiltered, LightweightPromptError, run_lightweight_prompt
 from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
 from box_agent.llm.task_budgets import TITLE_MAX_OUTPUT_TOKENS
-from box_agent.session_log import SessionLog
+from box_agent.session_log import SessionLog, read_session_header, session_directory
 
 
 @dataclass(frozen=True)
 class SessionTitle:
-    turn_id: str
+    turn_id: str | None
     request: str = ""
     attachment_name: str = ""
     title: str | None = None  # Empty means moderation suppressed the result.
 
 
+def saved_title(events: Iterable[dict]) -> SessionTitle | None:
+    """Keep the first legacy automatic title, but the latest manual edit wins."""
+    selected = None
+    for event in events:
+        if event["type"] != "session/title":
+            continue
+        data = event["data"]
+        if data.get("source") == "manual":
+            selected = SessionTitle(None, title=data["title"])
+        elif selected is None:
+            selected = SessionTitle(data.get("turnId"), title=data["title"])
+    return selected
+
+
+def normalize_manual_title(title: str) -> str:
+    title = title.strip()
+    if not title or len(title) > 128 or len(title.splitlines()) != 1 or any(
+        unicodedata.category(c) in {"Cc", "Cs"} for c in title
+    ):
+        raise ValueError("Title must be a single line of 1 to 128 characters without control characters.")
+    return title
+
+
+def save_manual_title(store: SessionLog, title: str) -> None:
+    if store.header.get("parentSession"):
+        raise FileNotFoundError("Child session")
+    # Legacy readers access data["turnId"] directly. A manual title has no turn.
+    store.append("session/title", {"turnId": None, "title": title, "source": "manual"}, ignorable=True)
+    store.flush()
+
+
+def rename_unbound_session(root: Path, session_id: str, title: str) -> None:
+    header = read_session_header(session_directory(root, session_id))
+    if header["id"] != session_id or header.get("parentSession"):
+        raise FileNotFoundError(session_id)
+    store = SessionLog.open(root, session_id=session_id, cwd=header["cwd"])
+    try:
+        save_manual_title(store, title)
+    finally:
+        store.close()
+
+
 def restore_title(store: SessionLog, has_messages: bool) -> tuple[bool, SessionTitle | None]:
     """Only inputs explicitly enrolled by this host may start a title on restore."""
-    for event in store.events_of_type("session/title"):
-        data = event["data"]
-        return False, SessionTitle(data["turnId"], title=data["title"])
+    if title := saved_title(store.events_of_type("session/title")):
+        return False, title
     deferred = False
     for event in store.events_of_type("user/message"):
         facts = event["data"].get("input_facts") or {}

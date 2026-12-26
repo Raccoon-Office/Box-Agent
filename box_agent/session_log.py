@@ -13,9 +13,9 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass
@@ -55,6 +55,19 @@ def run_on_session_loop(callback: Callable[..., _T], /, *args: Any) -> _T:
 
 async def run_session_io(operation: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
     """Settle file work before cancellation can release its session ownership."""
+    return await _run_session_io(operation, args, kwargs, None)
+
+
+async def run_deletion_io(
+    on_cancel: Callable[[asyncio.Future], bool], operation: Callable[..., _T], /, *args: Any, **kwargs: Any,
+) -> _T:
+    """Only a terminating ACP server may transfer ownership to the disk worker."""
+    return await _run_session_io(operation, args, kwargs, on_cancel)
+
+
+async def _run_session_io(
+    operation: Callable[..., _T], args: tuple, kwargs: dict, on_cancel: Callable[[asyncio.Future], bool] | None,
+) -> _T:
     loop = asyncio.get_running_loop()
 
     def run() -> _T:
@@ -66,7 +79,22 @@ async def run_session_io(operation: Callable[..., _T], /, *args: Any, **kwargs: 
 
     # Windows stdout uses the loop's default executor. Slow disk work must not
     # consume the threads needed to deliver a different session's notifications.
-    worker = loop.run_in_executor(_session_io_pool, copy_context().run, run)
+    if on_cancel is None:
+        worker = loop.run_in_executor(_session_io_pool, copy_context().run, run)
+    else:
+        # ThreadPoolExecutor joins even cancelled work at interpreter exit.
+        # A deletion is serialized by the ACP owner. Keep its OS locks on
+        # the worker stack until completion or process teardown.
+        result_future: Future[_T] = Future()
+
+        def execute() -> None:
+            try:
+                result_future.set_result(run())
+            except BaseException as exc:
+                result_future.set_exception(exc)
+
+        worker = asyncio.wrap_future(result_future)
+        threading.Thread(target=copy_context().run, args=(execute,), name="session-delete", daemon=True).start()
     cancellation: asyncio.CancelledError | None = None
     while True:
         try:
@@ -78,6 +106,8 @@ async def run_session_io(operation: Callable[..., _T], /, *args: Any, **kwargs: 
                 # Future records that as an exception rather than a cancellation.
                 if not worker.cancelled():
                     worker.exception()
+                raise
+            if on_cancel is not None and on_cancel(worker):
                 raise
             cancellation = error
         except BaseException:
@@ -153,6 +183,10 @@ KNOWN_EVENT_TYPES = frozenset(
 
 class SessionLogCorrupted(ValueError):
     """The stored JSONL is not a valid committed Session Log prefix."""
+
+
+class SessionHeaderIncomplete(SessionLogCorrupted):
+    """The first line has not yet reached its terminating newline."""
 
 
 class SessionLogRevisionCorrupted(SessionLogCorrupted):
@@ -419,6 +453,45 @@ def _release_writer_lock(handle: BinaryIO | WindowsSessionLock) -> None:
         handle.close()
 
 
+@contextmanager
+def lock_session_directory(directory: Path) -> Iterator[None]:
+    """Take the normal writer lock without opening or repairing a log."""
+    marker = directory / ".writer.lock"
+    if directory.is_symlink() or marker.is_symlink():
+        raise SessionLogCorrupted("Unsafe session lock path")
+    handle = _acquire_writer_lock(marker)
+    try:
+        yield
+    finally:
+        _release_writer_lock(handle)
+
+
+@contextmanager
+def _session_header(directory: Path):
+    path = directory / "session.jsonl"
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(path)
+    with path.open("rb") as handle:
+        line = handle.readline()
+        if not line.endswith(b"\n"):
+            raise SessionHeaderIncomplete("incomplete session header")
+        header = json.loads(line)
+        if (not isinstance(header, dict) or header.get("type") != "session"
+                or not isinstance(header.get("id"), str) or not header["id"]
+                or session_directory(directory.parent, header["id"]) != directory
+                or not isinstance(header.get("cwd"), str) or not os.path.isabs(header["cwd"])):
+            raise SessionLogCorrupted("invalid session header")
+        if header.get("version") != SESSION_LOG_VERSION:
+            raise SessionLogIncompatible("session log version is unsupported")
+        yield handle, header
+
+
+def read_session_header(directory: Path) -> dict[str, Any]:
+    """Validate the stored identity and workspace without reading the event stream."""
+    with _session_header(directory) as (_, header):
+        return header
+
+
 def read_session_snapshot(
     directory: Path, *, summary: bool = False,
     include_header: Callable[[dict[str, Any]], bool] | None = None,
@@ -430,21 +503,7 @@ def read_session_snapshot(
     """
     if checkpoint is not None:
         checkpoint()
-    path = directory / "session.jsonl"
-    if directory.is_symlink() or path.is_symlink() or not path.is_file():
-        raise FileNotFoundError(path)
-    with path.open("rb") as handle:
-        line = handle.readline()
-        if not line.endswith(b"\n"):
-            raise SessionLogCorrupted("incomplete session header")
-        header = json.loads(line)
-        if (not isinstance(header, dict) or header.get("type") != "session"
-                or not isinstance(header.get("id"), str) or not header["id"]
-                or session_directory(directory.parent, header["id"]) != directory
-                or not isinstance(header.get("cwd"), str) or not os.path.isabs(header["cwd"])):
-            raise SessionLogCorrupted("invalid session header")
-        if header.get("version") != SESSION_LOG_VERSION:
-            raise SessionLogIncompatible("session log version is unsupported")
+    with _session_header(directory) as (handle, header):
         if include_header is not None and not include_header(header):
             return None
         events, _ = _read_log_events(handle, display_only=True, summary=summary, checkpoint=checkpoint)

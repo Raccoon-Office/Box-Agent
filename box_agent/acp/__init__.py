@@ -67,10 +67,11 @@ from acp import (
     update_tool_call,
 )
 from acp.agent.connection import AgentSideConnection
-from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
+from acp.schema import Implementation, McpCapabilities, PromptCapabilities
 from acp.schema import LoadSessionResponse, SessionInfoUpdate
 from acp.schema import (
-    CloseSessionResponse, ResumeSessionResponse, SessionCapabilities, SessionListCapabilities, ListSessionsResponse,
+    CloseSessionResponse, DeleteSessionResponse, SessionDeleteCapabilities,
+    ResumeSessionResponse, SessionListCapabilities, ListSessionsResponse,
     SessionCloseCapabilities, SessionResumeCapabilities,
 )
 
@@ -80,10 +81,20 @@ from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
 from box_agent.cloud_handoff import cloud_handoff_instruction, cloud_handoff_template, validate_cloud_handoff
 from box_agent.acp.message_display import MessageDisplay
-from box_agent.acp.session_query import (
-    _DEVICE_INPUT_KINDS, _DEVICE_RUNTIME_INPUT_KINDS, history_page, history_updates, list_saved, replay_anchors,
+from box_agent.acp.session_deletion import (
+    ChildSessionError, collect_session_tree, collect_workspace_sessions, remove_session_tree,
 )
-from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
+from box_agent.acp.session_query import (
+    _DEVICE_INPUT_KINDS, _DEVICE_RUNTIME_INPUT_KINDS, _encoded_handle, _handle,
+    history_page, history_updates, list_saved, replay_anchors,
+)
+from box_agent.acp.session_protocol import (
+    TitleAgentCapabilities, TitleInitializeResponse, TitleSessionCapabilities, register_session_routes,
+)
+from box_agent.acp.session_title import (
+    SessionTitle, generate_session_title, normalize_manual_title, rename_unbound_session,
+    restore_title, save_manual_title, save_title,
+)
 from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
 from box_agent.payload_privacy import (
     diagnostic_continuation_quote,
@@ -222,8 +233,8 @@ from box_agent.tools.file_change_receipts import (
 )
 from box_agent.session_log import (
     SessionLog, SessionLogCorrupted, SessionLogDurabilityError, SessionLogInUseError,
-    SessionLogReplayError, SessionLogWorkspaceMismatch, run_session_io, run_session_write,
-    session_write_lock,
+    SessionLogReplayError, SessionLogWorkspaceMismatch, run_deletion_io, run_session_io, run_session_write,
+    _normalize_cwd, run_on_session_loop, session_directory, session_write_lock,
 )
 from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
@@ -1119,6 +1130,9 @@ def _session_storage_root(session_id: str) -> Path:
 @dataclass
 class _SessionBinding:
     handles: tuple[str, ...]
+    deleting: bool = False
+    cwd: str | None = None
+    creating: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -1588,6 +1602,7 @@ class BoxACPAgent:
     _SESSION_UPDATE_SLOW_SECONDS: float = 15.0
     _SESSION_UPDATE_TIMEOUT_SECONDS: float = RunDeliveryOptions().congestion_timeout_seconds
     _CANCEL_REPLY_GRACE_SECONDS: float = 5.0
+    _DELETE_SHUTDOWN_TIMEOUT_SECONDS: float = 5.0
     _SESSION_PROGRESS_TIMEOUT_SECONDS: float = 1.0
     # After a best-effort progress send times out, skip display-only progress
     # for this long, then probe again so one host hiccup does not silence the
@@ -1651,12 +1666,19 @@ class BoxACPAgent:
         self._process_owner_namespace = uuid4()
         self._session_bindings_in_progress: dict[str, _SessionBinding] = {}
         self._session_creation_tasks: set[asyncio.Task[Any]] = set()
+        self._title_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._session_title_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_replays: dict[str, _SessionReplay] = {}
         # Connection-local read requests never own a session or block prompt/cancel.
         self._history_requests: dict[tuple[str, int | str], _SessionReplay] = {}
         self._history_page_slots = asyncio.Semaphore(2)
         self._session_list_lock = asyncio.Lock()
+        self._session_delete_lock = asyncio.Lock()
+        self._delete_owners: set[asyncio.Future] = set()
+        self._stdio_stopped = False
+        self._deferred_close: asyncio.Task[None] | None = None
+        self._deferred_resources: AsyncExitStack | None = None
+        self._deleting_cwd: str | None = None
         self._closing = False
         self._close_lock = asyncio.Lock()
         self._device_delegation_receiver = False
@@ -1693,6 +1715,48 @@ class BoxACPAgent:
     async def aclose(self) -> None:
         """Release sessions and application plugins, retaining interrupted owners."""
         self._closing = True
+        closing = self._deferred_close
+        if closing is None and self._delete_owners:
+            closing = self._deferred_close = asyncio.create_task(
+                self._close_after_deletions(), name="acp-delete-shutdown",
+            )
+            closing.add_done_callback(self._delete_shutdown_finished)
+        if closing is None:
+            await self._finish_close()
+            return
+        # wait_for would cancel the owner or wait indefinitely for a disk worker.
+        done, _ = await asyncio.wait({closing}, timeout=self._DELETE_SHUTDOWN_TIMEOUT_SECONDS)
+        if done:
+            closing.result()
+        else:
+            log.warn("session/delete_shutdown_unconfirmed", count=len(self._delete_owners))
+
+    def _delete_shutdown_finished(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled() or task.exception() is not None:
+            log.warn("session/delete_shutdown_failed",
+                     error_type="CancelledError" if task.cancelled() else type(task.exception()).__name__)
+            self._deferred_close = None  # allow an explicit cleanup retry
+
+    async def _release_server_resources(self, resources: AsyncExitStack) -> None:
+        # The connection may close immediately, but process-wide kernel/MCP
+        # cleanup must not race a session still releasing those same resources.
+        if self._deferred_close is not None and not self._deferred_close.done():
+            self._deferred_resources = resources
+        else:
+            await resources.aclose()
+
+    async def _close_after_deletions(self) -> None:
+        # A deletion can start a retirement after the first snapshot. A timed
+        # out retirement still owns the kernel and writer after its RPC ends.
+        while self._delete_owners:
+            await asyncio.wait(tuple(self._delete_owners))
+        try:
+            await self._finish_close()
+        finally:
+            if self._deferred_resources is not None:
+                await self._deferred_resources.aclose()
+
+    async def _finish_close(self) -> None:
         async with self._close_lock:
             if self._mcp_status_notice is not None:
                 self._mcp_status_notice.cancel()
@@ -2136,9 +2200,10 @@ class BoxACPAgent:
         self._start_memory_bootstrap()
         kwargs: dict[str, Any] = dict(
             protocol_version=PROTOCOL_VERSION,
-            agent_capabilities=AgentCapabilities(
+            agent_capabilities=TitleAgentCapabilities(
                 load_session=True, prompt_capabilities=PromptCapabilities(image=True),
-                session_capabilities=SessionCapabilities(
+                session_capabilities=TitleSessionCapabilities(
+                    title={}, delete=SessionDeleteCapabilities(),
                     resume=SessionResumeCapabilities(), close=SessionCloseCapabilities(), list=SessionListCapabilities(),
                 ),
             ),
@@ -2172,7 +2237,7 @@ class BoxACPAgent:
             }
         if response_meta:
             kwargs["field_meta"] = response_metadata(response_meta)
-        resp = InitializeResponse(**kwargs)
+        resp = TitleInitializeResponse(**kwargs)
         log.info("initialize", message=f"Initialized box-agent v{__version__}, skills={len(skills) if skills else 0}")
         return resp
 
@@ -2244,7 +2309,12 @@ class BoxACPAgent:
         store = state.agent.session_log
         if store is not None:
             try:
-                await run_session_write(store, store.close)
+                # Retirement can outlive the RPC and its binding reservation.
+                if asyncio.current_task() in self._delete_owners:
+                    async with session_write_lock(store):
+                        await run_deletion_io(self._retain_delete_worker, store.close)
+                else:
+                    await run_session_write(store, store.close)
             except OSError as exc:
                 raise _session_storage_error(exc, "close") from exc
         if close_browser:
@@ -2286,6 +2356,8 @@ class BoxACPAgent:
 
     async def _bound_session(self, handle: str, *, device_event: bool = False) -> SessionState | None:
         await self._wait_for_retirement(handle)
+        if any(b.deleting and handle in b.handles for b in self._session_bindings_in_progress.values()):
+            raise _session_busy_error(handle, rebinding=True)
         state = self._sessions.get(handle)
         control = state.run_handle._control if state is not None else None
         if state is not None and (state._retired_after_cancel or (
@@ -2579,6 +2651,142 @@ class BoxACPAgent:
                          error_type=type(error).__name__)
         task.add_done_callback(finished)
 
+    def _reserve_deletion(self, upstream: str, handle: str) -> _SessionBinding:
+        # Legacy encoded handles can also refer to UUIDv7 sessions, even after idle eviction.
+        handles = {handle, _handle(upstream), _encoded_handle(upstream)}
+        if (upstream in self._session_bindings_in_progress
+                or self._history_imports.owns_session(upstream)
+                or upstream in self._title_locks
+                or any(key in handles for key, _ in self._history_requests)
+                or any(key in handles and not record.complete
+                       for (key, _), record in self._retired_cleanups.items())):
+            raise _session_busy_error(handle)
+        for key in handles:
+            if (key in self._retirements or key in self._session_replays
+                    or key in self._waking_prompts or key in self._session_title_tasks):
+                raise _session_busy_error(handle)
+            state = self._sessions.get(key)
+            # _closing and _mcp_apps_closing keep admission closed after a failed
+            # release. Once retirement has settled, retry it just like session/close.
+            if state and (self._session_in_use(key, state)
+                          or (state._prompt_task and not state._prompt_task.done())
+                          or (state.device_delegations and state.device_delegations.has_live_work())):
+                raise _session_busy_error(handle)
+        # The existing binding reservation excludes prompts, restores, idle
+        # retirement and title writes without taking a lock on another session.
+        binding = _SessionBinding(tuple(handles), deleting=True)
+        self._session_bindings_in_progress[upstream] = binding
+        return binding
+
+    async def delete_session(self, session_id: str) -> DeleteSessionResponse:
+        await self._delete_sessions(session_id=session_id)
+        return DeleteSessionResponse()
+
+    def _creating_elsewhere(self, directory: Path) -> bool:
+        # Only session/new owns a fresh ID. A restore's caller-supplied cwd
+        # has not necessarily been verified against the stored identity yet.
+        return any(
+            binding.creating and binding.cwd != self._deleting_cwd
+            and session_directory(directory.parent, upstream) == directory
+            for upstream, binding in self._session_bindings_in_progress.items()
+        )
+
+    async def _delete_sessions(self, *, session_id: str | None = None, cwd: str | None = None) -> int:
+        if (session_id is None) == (cwd is None):
+            raise ValueError("Specify exactly one of session_id or cwd")
+        self._require_accepting_requests()
+        # The SDK cancels and joins its request tasks on disconnect. A disk
+        # worker must retain its reservation independently of that waiter.
+        owner = asyncio.create_task(self._run_deletion(session_id=session_id, cwd=cwd), name="acp-delete")
+        self._delete_owners.add(owner)
+        owner.add_done_callback(self._delete_finished)
+        try:
+            return await asyncio.shield(owner)
+        except asyncio.CancelledError:
+            if not self._closing:
+                owner.cancel()
+            raise
+
+    def _retain_delete_worker(self, worker: asyncio.Future) -> bool:
+        # asyncio.run cancels all tasks after the stdio server returns. Never
+        # detach on RPC cancellation, EOF alone, or an embedded aclose timeout.
+        if not self._stdio_stopped:
+            return False
+        # The worker retains this adapter (including sessions and deferred
+        # server resources) through the bound callback even if the loop closes.
+        self._delete_owners.add(worker)
+        worker.add_done_callback(self._delete_finished)
+        return True
+
+    def _delete_finished(self, owner: asyncio.Future) -> None:
+        self._delete_owners.discard(owner)
+        if not owner.cancelled():
+            owner.exception()  # the SDK waiter may have disconnected
+
+    async def _run_deletion(self, *, session_id: str | None, cwd: str | None) -> int:
+        """Reserve the entire selection before retiring or deleting any member."""
+        stored_id = self._upstream_from_handle(session_id) if session_id is not None else None
+        async with self._session_delete_lock:
+            self._require_accepting_requests()
+            reserved: dict[str, _SessionBinding] = {}
+            try:
+                bound = {state.upstream_session_id for state in self._sessions.values()}
+                if cwd is not None:
+                    if self._history_imports.active or any(
+                        binding.cwd == cwd for binding in self._session_bindings_in_progress.values()
+                    ):
+                        raise _session_busy_error(None)
+                    # Stop new bindings and reserve live parents before scanning:
+                    # a prompt could otherwise create a child after enumeration.
+                    self._deleting_cwd = cwd
+                    for handle, state in self._sessions.items():
+                        upstream = state.upstream_session_id
+                        if upstream not in reserved and _normalize_cwd(state.agent.workspace_dir) == cwd:
+                            reserved[upstream] = self._reserve_deletion(upstream, handle)
+                    tree = await run_deletion_io(
+                        self._retain_delete_worker, collect_workspace_sessions, cwd, bound, self._creating_elsewhere,
+                    )
+                else:
+                    assert session_id is not None and stored_id is not None
+                    reserved[stored_id] = self._reserve_deletion(stored_id, session_id)
+                    tree = await run_deletion_io(self._retain_delete_worker, collect_session_tree, stored_id, bound)
+                self._require_accepting_requests()
+                for record in tree:
+                    upstream = record.session_id
+                    if upstream not in reserved:
+                        if cwd is not None and upstream in bound:
+                            raise SessionLogCorrupted("Conflicting runtime workspace")
+                        reserved[upstream] = self._reserve_deletion(upstream, _handle(upstream))
+                for binding in reserved.values():
+                    for handle in binding.handles:
+                        state = self._sessions.get(handle)
+                        if state is not None:
+                            retirement = self._start_retirement(handle, state)
+                            self._delete_owners.add(retirement)
+                            retirement.add_done_callback(self._delete_owners.discard)
+                            await self._wait_for_retirement(handle)
+                        self._dormant.pop(handle, None)
+                await run_deletion_io(self._retain_delete_worker, remove_session_tree, tree, stored_id=stored_id, cwd=cwd)
+                if self._retired_cleanups:
+                    deleted = {handle for binding in reserved.values() for handle in binding.handles}
+                    for cleanup in tuple(self._retired_cleanups):
+                        if cleanup[0] in deleted:
+                            del self._retired_cleanups[cleanup]
+                return len(tree)
+            except ChildSessionError as exc:
+                raise RequestError(-32002, "Session not found", {"sessionId": session_id}) from exc
+            except SessionLogInUseError as exc:
+                raise _session_busy_error(session_id) from exc
+            except OSError as exc:
+                raise _session_storage_error(exc, "delete") from exc
+            except ValueError as exc:
+                raise RequestError(-32012, "SESSION_LOG_CORRUPTED", {"code": "SESSION_LOG_CORRUPTED"}) from exc
+            finally:
+                self._deleting_cwd = None
+                for upstream, binding in reserved.items():
+                    del self._session_bindings_in_progress[upstream]
+                    binding.done.set()
+
     async def close_session(self, session_id: str, **meta: Any) -> CloseSessionResponse:
         self._require_accepting_requests()
         if (
@@ -2632,7 +2840,10 @@ class BoxACPAgent:
         # No await between checking and reserving. Keep retired handles reserved
         # through close/open awaits too, so prompt cannot auto-create a session
         # while the original handle is temporarily absent from _sessions.
-        binding = _SessionBinding(tuple(dict.fromkeys((*existing, session_id))))
+        cwd = _normalize_cwd(_session_workspace_path(params.cwd or self._config.agent.workspace_dir))
+        if self._deleting_cwd == cwd:
+            raise _session_busy_error(session_id, rebinding=True)
+        binding = _SessionBinding(tuple(dict.fromkeys((*existing, session_id))), cwd=cwd, creating=stored_id is None)
         self._session_bindings_in_progress[upstream_session_id] = binding
         try:
             for handle in existing:
@@ -3781,6 +3992,9 @@ class BoxACPAgent:
         if not isinstance(session_id, str) or not session_id:
             raise RequestError(-32602, "INVALID_SESSION_ID", {"code": "INVALID_SESSION_ID"})
         upstream = self._upstream_from_handle(session_id)
+        binding = self._session_bindings_in_progress.get(upstream)
+        if binding and binding.deleting:
+            raise _session_busy_error(session_id, rebinding=True)
         stop = Event()
 
         def checkpoint() -> None:
@@ -4625,8 +4839,10 @@ class BoxACPAgent:
             return
 
         def ready() -> bool:
+            binding = self._session_bindings_in_progress.get(state.upstream_session_id)
             return not (
-                state.device_wake_closed or not state.device_auto_wake_enabled
+                (binding and binding.deleting)
+                or state.device_wake_closed or not state.device_auto_wake_enabled
                 or session_id in self._waking_prompts
                 or self._closing or state._prompt_in_progress
                 or state._history_edit_in_progress or state._history_restore_failed
@@ -5465,7 +5681,7 @@ class BoxACPAgent:
                 input_value, input_facts=prepared_input,
                 host_connector_status=host_connector_status, **image_kwargs,
             )
-            if title_input:
+            if title_input and state.auto_title_pending:
                 state.auto_title_pending = False
                 state.session_title = title_input
             if state.session_title and state.session_title.title is None:
@@ -6070,6 +6286,71 @@ class BoxACPAgent:
             state.last_used = perf_counter()
             self._trim_idle_sessions()
 
+    def on_connect(self, connection: AgentSideConnection) -> None:
+        register_session_routes(connection, self)
+
+    async def set_session_title(self, session_id: str, title: str) -> dict[str, str]:
+        self._require_accepting_requests()
+        upstream = self._upstream_from_handle(session_id)
+        try:
+            title = normalize_manual_title(title)
+        except ValueError as exc:
+            raise RequestError(-32602, str(exc)) from exc
+
+        async with self._title_locks.setdefault(upstream, asyncio.Lock()):
+            self._require_accepting_requests()
+            if upstream in self._session_bindings_in_progress:
+                raise _session_busy_error(session_id, rebinding=True)
+            handle = next((key for key, item in self._sessions.items()
+                           if item.upstream_session_id == upstream), session_id)
+            state = self._sessions.get(handle)
+            if handle in self._retirements or (state and state._closing):
+                raise _session_busy_error(session_id)
+            if state is not None:
+                state.extension_calls += 1
+            try:
+                if state is None:
+                    await run_session_io(self._rename_saved_session, upstream, title)
+                else:
+                    store = state.agent.session_log
+                    if store is None:
+                        raise RequestError(-32012, "Session has no persistent log")
+
+                    def committed() -> None:
+                        state.auto_title_pending = False
+                        state.session_title = SessionTitle(None, title=title)
+                        state.title_delivered = False
+
+                    def persist() -> None:
+                        save_manual_title(store, title)
+                        # Cancellation can arrive during fsync. Publish the durable
+                        # state before the worker releases the title lock.
+                        run_on_session_loop(committed)
+
+                    await run_session_write(store, persist)
+                delivered = await self._send(handle, None, SessionInfoUpdate(
+                    session_update="session_info_update", title=title,
+                ), best_effort=True)
+                if state is not None:
+                    state.title_delivered = delivered
+            except FileNotFoundError as exc:
+                raise RequestError(-32002, "Session not found", {"sessionId": session_id}) from exc
+            except SessionLogInUseError as exc:
+                raise _session_busy_error(session_id) from exc
+            except OSError as exc:
+                raise _session_storage_error(exc, "set_title") from exc
+            except (ValueError, SessionLogReplayError) as exc:
+                raise RequestError(-32012, "SESSION_LOG_CORRUPTED", {"code": "SESSION_LOG_CORRUPTED"}) from exc
+            finally:
+                if state is not None:
+                    state.extension_calls -= 1
+                    self._trim_idle_sessions()
+        return {"title": title}
+
+    @staticmethod
+    def _rename_saved_session(upstream: str, title: str) -> None:
+        rename_unbound_session(_session_storage_root(upstream), upstream, title)
+
     async def list_sessions(self, cwd: str | None = None, cursor: str | None = None, **meta) -> ListSessionsResponse:
         if cursor is not None:
             raise RequestError(-32602, "INVALID_LIST_CURSOR", {"code": "INVALID_LIST_CURSOR"})
@@ -6091,6 +6372,12 @@ class BoxACPAgent:
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method in {"inject", "llm/prompt", "memory_proposal_list"} and isinstance(params.get("_meta"), dict):
             params = {**params, "_meta": request_metadata(params["_meta"])}
+        if method == "session/delete_by_cwd":
+            cwd = params.get("cwd")
+            if (not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd
+                    or ".." in Path(cwd).parts or not Path(cwd).name):
+                raise RequestError(-32602, "Expected an absolute project cwd")
+            return {"deletedCount": await self._delete_sessions(cwd=_normalize_cwd(cwd))}
         if method == "session/ping":
             nonce = params.get("nonce")
             if not isinstance(nonce, str) or not 1 <= len(nonce) <= 128:
@@ -6129,7 +6416,14 @@ class BoxACPAgent:
             try:
                 if method == "history/import_cancel":
                     return await self._history_imports.cancel(params.get("token"), params.get("attemptId"))
-                return await self._history_imports.run(params.get("token"), params.get("attemptId"))
+                if self._deleting_cwd is not None:
+                    raise _session_busy_error(None)
+                token = params.get("token")
+                binding = self._session_bindings_in_progress.get(token) if isinstance(token, str) else None
+                if binding and binding.deleting:
+                    raise _session_busy_error(_encoded_handle(token))
+                # run() registers the token before yielding to a concurrent delete.
+                return await self._history_imports.run(token, params.get("attemptId"))
             except HistoryImportJobError as exc:
                 raise RequestError(-32602 if exc.code == "HISTORY_IMPORT_FAILED" else -32000,
                                    exc.code, {"code": exc.code}) from exc
@@ -8225,33 +8519,37 @@ class BoxACPAgent:
         try:
             title = work.title
             if title is None:
+                assert work.turn_id is not None
                 title = await generate_session_title(llm, work.request, session_id=business_id or session_id,
                                                      turn_id=work.turn_id, attachment_name=work.attachment_name)
-            # A same-process resume replaces the SessionLog writer while the model is in flight.
-            while binding := self._session_bindings_in_progress.get(business_id):
-                await binding.done.wait()
-            state = self._sessions.get(session_id)
-            if state is None or state.session_title != work:
-                return
-            if work.title is None:
-                store = state.agent.session_log
-                if store is not None:
-                    await run_session_write(store, save_title, store, work.turn_id, title)
-                state.session_title = SessionTitle(work.turn_id, title=title)
-            if title:
-                delivered = await self._send(session_id, work.turn_id, SessionInfoUpdate(
-                    session_update="session_info_update", title=title,
-                ), best_effort=True)
-                current = self._sessions.get(session_id)
-                if delivered and current and current.session_title == state.session_title:
-                    current.title_delivered = True
+            # Serialize only publication, never model latency or a prompt turn.
+            async with self._title_locks.setdefault(business_id, asyncio.Lock()):
+                # A same-process resume replaces the SessionLog writer while the model is in flight.
+                while binding := self._session_bindings_in_progress.get(business_id):
+                    await binding.done.wait()
+                state = self._sessions.get(session_id)
+                if state is None or state.session_title != work:
+                    return
+                if work.title is None:
+                    assert work.turn_id is not None
+                    store = state.agent.session_log
+                    if store is not None:
+                        await run_session_write(store, save_title, store, work.turn_id, title)
+                    state.session_title = SessionTitle(work.turn_id, title=title)
+                if title:
+                    delivered = await self._send(session_id, work.turn_id, SessionInfoUpdate(
+                        session_update="session_info_update", title=title,
+                    ), best_effort=True)
+                    current = self._sessions.get(session_id)
+                    if delivered and current and current.session_title == state.session_title:
+                        current.title_delivered = True
         except Exception as exc:
             log.warn("session/title_failed", session_id=session_id, error=type(exc).__name__)
         finally:
             self._session_title_tasks.pop(session_id, None)
             self._trim_idle_sessions()
 
-    async def _send(self, session_id: str, turn_id: str, update: Any, *, best_effort: bool = False) -> bool:
+    async def _send(self, session_id: str, turn_id: str | None, update: Any, *, best_effort: bool = False) -> bool:
         owner = _prompt_owner.get()
         if owner is not None and owner[0] == session_id:
             _, state, owner_turn_id = owner
@@ -8261,9 +8559,11 @@ class BoxACPAgent:
             wake_turn = (state.device_delegations.current_wake_turn()
                          if state.device_delegations is not None else None)
             turn_id = wake_turn or owner_turn_id
-        metadata = dict(getattr(update, "field_meta", None) or {})
-        metadata.pop("turn_id", None)
-        update = update.model_copy(update={"field_meta": {**metadata, "turnId": turn_id}})
+        turn_meta = {} if turn_id is None else {"turnId": turn_id}
+        if turn_meta:
+            metadata = dict(getattr(update, "field_meta", None) or {})
+            metadata.pop("turn_id", None)
+            update = update.model_copy(update={"field_meta": {**metadata, **turn_meta}})
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         update_type = getattr(update, "session_update", type(update).__name__)
         warning = None
@@ -8285,7 +8585,7 @@ class BoxACPAgent:
             warning = loop.call_later(self._SESSION_UPDATE_SLOW_SECONDS, report_stall)
         try:
             await asyncio.wait_for(
-                self._conn.session_update(session_id=session_id, update=update, turnId=turn_id),
+                self._conn.session_update(session_id=session_id, update=update, **turn_meta),
                 timeout=timeout,
             )
         except asyncio.TimeoutError as exc:
@@ -9092,10 +9392,15 @@ async def run_acp_server(config: Config | None = None) -> None:
             async with AsyncExitStack() as shutdown:
                 for shutdown_signal in installed_signal_handlers:
                     shutdown.callback(loop.remove_signal_handler, shutdown_signal)
-                shutdown.push_async_callback(stop_background_shells)
-                shutdown.push_async_callback(close_owned_clients, (llm, lite_llm))
-                shutdown.push_async_callback(cleanup_mcp_connections)
-                shutdown.push_async_callback(JupyterSandboxTool.shutdown_all)
+                resources = AsyncExitStack()
+                if server_adapter is None:
+                    shutdown.push_async_callback(resources.aclose)
+                else:
+                    shutdown.push_async_callback(server_adapter._release_server_resources, resources)
+                resources.push_async_callback(stop_background_shells)
+                resources.push_async_callback(close_owned_clients, (llm, lite_llm))
+                resources.push_async_callback(cleanup_mcp_connections)
+                resources.push_async_callback(JupyterSandboxTool.shutdown_all)
                 for task in (mcp_task, skill_task):
                     if task is not None:
                         shutdown.push_async_callback(stop_background_task, task)
@@ -9109,6 +9414,9 @@ async def run_acp_server(config: Config | None = None) -> None:
             if primary_error is None:
                 raise
             attach_cleanup_error(primary_error, cleanup_error)
+        finally:
+            if server_adapter is not None:
+                server_adapter._stdio_stopped = True
 
 
 def main() -> None:
