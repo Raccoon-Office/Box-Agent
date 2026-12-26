@@ -59,7 +59,7 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
     verified, review = [], []
     result = {"verified": verified, "review": review}
     if context and context.execution_review and context.execution_review.criteria:
-        result["criteria"] = dict(enumerate(context.execution_review.criteria))
+        result["criteria"] = {str(i): text for i, text in enumerate(context.execution_review.criteria)}
     if report["status"] != "valid":
         review.append("先处理 issues 或未核实的计算。")
         for issue in report.get("issues", []):

@@ -122,6 +122,7 @@ async def test_verify_rechecks_permissions_and_uses_no_workspace_scripts(tmp_pat
 @pytest.mark.asyncio
 async def test_reuse_rechecks_current_requirements_and_source_scan(tmp_path, example, monkeypatch):
     from box_agent.schema import Message
+    from box_agent.tool_result_storage import ToolResultStorage
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.completion_checks import CompletionContext
     from box_agent.tools.execution_result_tool import ExecutionReview
@@ -149,7 +150,14 @@ async def test_reuse_rechecks_current_requirements_and_source_scan(tmp_path, exa
     context = ToolInvocationContext(execution_review=review, capability_gates=(gate,))
     first = await tool.invoke(example, context=context)
     evidence = first.raw_output["acceptance"]
-    assert first.success and evidence["criteria"] == {0: "汇总", 1: "保留原件"}
+    delivered = ToolResultStorage(tmp_path).prepare_delivery(
+        tool_call_id="verify", session_id="first", content=first.content, error=first.error,
+        raw_output=first.raw_output, model_content=first.content,
+        original_model_content=first.content, event_metadata={},
+    )
+    assert first.success and delivered.model_content == first.content
+    assert delivered.raw_output == json.loads(first.content)
+    assert evidence["criteria"] == {"0": "汇总", "1": "保留原件"}
     assert "groups" in evidence["verified"] and "chart_links" not in evidence["verified"]
     assert "dry_run=false" in str(evidence["review"]) and "截断" in str(evidence["review"])
     assert (await gate.check()).code == "TABLE_VALIDATION_MISSING"
