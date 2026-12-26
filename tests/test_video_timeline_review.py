@@ -101,3 +101,36 @@ def test_review_reports_sound_after_silence_without_counting_audio_eof(tmp_path)
     report = json.loads((tmp_path / 'review.json').read_text(encoding='utf-8'))
     assert report['soundAfterSilence'] == pytest.approx([.35, .77], abs=.005)
     assert 'audio_sync' in report['verification']['needs_review']
+
+
+@pytest.mark.skipif(not (shutil.which('ffmpeg') and shutil.which('ffprobe')), reason='requires FFmpeg')
+def test_edit_warns_on_clipped_overlay_strokes_but_accepts_full_width_bars(tmp_path):
+    from PIL import Image, ImageDraw
+    # A full-width band, with fully transparent (but nonzero RGB) pixels above it.
+    band = Image.new('RGBA', (160, 90))
+    draw = ImageDraw.Draw(band)
+    draw.rectangle((0, 68, 159, 89), fill='#132029')
+    for x in range(20, 80, 4):
+        draw.line((x, 0, x, 1), fill=(255, 255, 255, 0))
+    band.save(tmp_path / 'band.png')
+    for x in range(20, 80, 4):
+        draw.rectangle((x, 72, x+1, 95), fill='white')
+    band.save(tmp_path / 'clipped.png')
+    for angle in (90, 180, 270):
+        band.rotate(angle, expand=True).resize((160, 90)).save(tmp_path / f'{angle}.png')
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=12:d=1',
+                    '-c:v', 'libx264', tmp_path / 'test.mp4'], check=True, timeout=15)
+    names = ['band.png', 'clipped.png', '90.png', '180.png', '270.png']
+    overlays = [{'file': name, 'start': i/6, 'duration': 1/6} for i, name in enumerate(names)]
+    edit = dict(width=160, height=90, fps=12, shots=[dict(file='test.mp4', duration=1)], overlays=overlays)
+    (tmp_path / 'timeline.json').write_text(json.dumps(edit))
+    out = tmp_path / 'out'
+    subprocess.run([sys.executable, VERIFY.with_name('produce.py'), tmp_path, '--out', out],
+                   check=True, timeout=25)
+    report = json.loads((out / 'review.json').read_text(encoding='utf-8'))
+    assert not report['errors'] and not report['verification']['failed']
+    notes = [s for s in report['warnings'] if '叠加层' in s]
+    assert len(notes) == 4
+    for i, side in enumerate('下右上左', 2):
+        assert any(f'第 {i} 个叠加层的{side}边缘' in s for s in notes)
+    assert 'warnings' in report['verification']['needs_review']

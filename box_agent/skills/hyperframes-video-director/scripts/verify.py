@@ -74,7 +74,7 @@ def overview_entry(shot,index,rate,im,recent):
         recent.append((shot,None))
     return entry
 
-def check(movie,timeline,out):
+def check(movie,timeline,out,overlay_warnings=()):
     if not movie.is_file():
         raise ValueError('未找到本地视频')
     if ((out/'review.json').exists() or (out/'review.json').is_symlink() or any(out.glob('review-*.jpg'))
@@ -92,7 +92,7 @@ def check(movie,timeline,out):
     except (ValueError,ZeroDivisionError):
         raise ValueError('视频帧率无效，请检查源文件是否含有可解码的画面') from None
     w,h=v['width'],v['height']
-    problems=[]; warnings=[]
+    problems=[]; warnings=list(overlay_warnings)
     expected=float(v.get('duration',0))
     shots=config.get('shots',[])
     if timeline:
@@ -302,9 +302,10 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('movie',type=Path)
     parser.add_argument('--timeline',type=Path)
+    parser.add_argument('--overlay-warning',action='append',default=[],help='附上合成时测得的叠加层边缘提示')
     parser.add_argument('--out',type=Path)
     args=parser.parse_args()
     try:
-        check(args.movie,args.timeline,args.out or args.movie.parent)
+        check(args.movie,args.timeline,args.out or args.movie.parent,args.overlay_warning)
     except (ValueError,OSError,sp.CalledProcessError,KeyError,TypeError) as exc:
         sys.exit(f'成片检查失败 {exc}')
