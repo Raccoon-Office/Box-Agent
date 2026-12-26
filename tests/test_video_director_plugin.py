@@ -13,6 +13,10 @@ import pytest
 from box_agent.tools.skill_loader import SkillLoader, SkillSelector
 from box_agent.tools.skill_tool import GetSkillTool
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("hyperframes-video-director")
+
 
 SKILLS = Path(__file__).parents[1] / "box_agent" / "skills"
 ENTRY = "hyperframes-video"

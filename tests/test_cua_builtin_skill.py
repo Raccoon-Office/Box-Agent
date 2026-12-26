@@ -7,7 +7,10 @@ from box_agent.plugins.repl.documentation import manual
 from box_agent.tools.skill_loader import SkillLoader
 from box_agent.tools.skill_preload import build_auto_loaded_skills_prompt, resolve_explicit_skill_invocation
 
+from tests.skill_bundles import requires_bundle
 
+
+@requires_bundle("computer-use")
 @pytest.mark.parametrize('skill_name,prompt', [
     ('computer-use', '通过 Driver 打开 Word 文档'),
     ('office-gui-basics', '在 Word 中修改标题并另存为副本'),
@@ -37,17 +40,13 @@ def test_docx_readback_guidance_routes_tracked_changes_to_pandoc():
     to read a .docx back with it must also route tracked changes to pandoc."""
     from box_agent.tools.setup import build_sandbox_info_prompt
 
-    root = Path(__file__).resolve().parents[1] / 'box_agent' / 'skills'
-    loader = SkillLoader(sources=[(root, 'builtin')])
-    loader.discover_skills()
-    gui = loader.get_skill('office-gui-basics')
-    assert gui is not None
-    for text in (gui.content, build_sandbox_info_prompt()):
-        assert 'python-docx' in text
-        assert 'pandoc --track-changes=all' in text
-        assert 'w:ins' in text and '修订未核对' in text
+    text = build_sandbox_info_prompt()
+    assert 'python-docx' in text
+    assert 'pandoc --track-changes=all' in text
+    assert 'w:ins' in text and '修订未核对' in text
 
 
+@requires_bundle("computer-use")
 def test_calculator_discovers_one_native_skill_with_the_repl_manual():
     root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
     loader = SkillLoader(sources=[(root, "builtin")])
@@ -62,6 +61,7 @@ def test_calculator_discovers_one_native_skill_with_the_repl_manual():
     assert "R56-" not in skill.content
 
 
+@requires_bundle("office-gui-basics")
 def test_office_skill_uses_public_app_input_methods():
     root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
     text = (root / "office-gui-basics" / "SKILL.md").read_text()
@@ -77,42 +77,38 @@ def test_office_skill_uses_public_app_input_methods():
     assert "选中的缩略图和状态栏的页码" in powerpoint
 
 
-def test_native_guides_require_a_new_screenshot_after_escape_and_coordinate_rejection():
-    root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
-    skill = (root / "computer-use" / "SKILL.md").read_text()
-    for guide in (skill, manual("cua", None)):
-        assert "await app.pressKey('Escape'); await app.getScreenshot();" in guide
-        recovery = guide.split("Coordinates require a current screenshot of this window", 1)[1]
-        recovery = recovery.split("\n|", 1)[0].split("\n-", 1)[0]
-        assert "await app.getScreenshot()" in recovery
-        assert "await app.getAXStateAndScreenshot()" in recovery
+def test_native_manual_requires_a_new_screenshot_after_escape_and_coordinate_rejection():
+    guide = manual("cua", None)
+    assert "await app.pressKey('Escape'); await app.getScreenshot();" in guide
+    recovery = guide.split("Coordinates require a current screenshot of this window", 1)[1]
+    recovery = recovery.split("\n|", 1)[0].split("\n-", 1)[0]
+    assert "await app.getScreenshot()" in recovery
+    assert "await app.getAXStateAndScreenshot()" in recovery
 
 
-def test_native_skill_and_dispatched_manual_teach_readback_after_uncertain_axpress():
-    root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
-    skill = (root / "computer-use" / "SKILL.md").read_text()
-    for guide in (skill, manual("cua", None)):
-        recovery = guide.split("-25204", 1)[1].split("\n-", 1)[0].split("\n|", 1)[0]
-        assert "await app.getAXState({disableDiffing: true})" in recovery
-        assert "await app.getAXStateAndScreenshot()" in recovery
+def test_native_manual_teaches_readback_after_uncertain_axpress():
+    guide = manual("cua", None)
+    recovery = guide.split("-25204", 1)[1].split("\n-", 1)[0].split("\n|", 1)[0]
+    assert "await app.getAXState({disableDiffing: true})" in recovery
+    assert "await app.getAXStateAndScreenshot()" in recovery
 
 
-def test_native_guides_show_decodable_call_envelope_and_distinct_recovery_paths():
-    root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
-    for guide in ((root / "computer-use/SKILL.md").read_text(), manual("cua", None)):
-        example = guide.split("```json\n", 1)[1].split("\n```", 1)[0]
-        envelope = json.loads(example)
-        assert set(envelope) == {"tool_ref", "arguments_json"}
-        target = json.loads(envelope["arguments_json"])
-        assert target["code"].startswith(("var targetApp =", "await app."))
-        assert target["title"]
-        assert "Invalid arguments_json" in guide
-        assert "Decoded JSON objects are accepted" in guide
-        assert "app.typeText(newStem)" in guide
-        menu = guide.split("TargetUnverified", 1)[1].split("\n|", 1)[0].split("\n-", 1)[0]
-        assert "Down" in menu and "Up" in menu and "Return" in menu
+def test_native_manual_shows_decodable_call_envelope_and_distinct_recovery_paths():
+    guide = manual("cua", None)
+    example = guide.split("```json\n", 1)[1].split("\n```", 1)[0]
+    envelope = json.loads(example)
+    assert set(envelope) == {"tool_ref", "arguments_json"}
+    target = json.loads(envelope["arguments_json"])
+    assert target["code"].startswith(("var targetApp =", "await app."))
+    assert target["title"]
+    assert "Invalid arguments_json" in guide
+    assert "Decoded JSON objects are accepted" in guide
+    assert "app.typeText(newStem)" in guide
+    menu = guide.split("TargetUnverified", 1)[1].split("\n|", 1)[0].split("\n-", 1)[0]
+    assert "Down" in menu and "Up" in menu and "Return" in menu
 
 
+@requires_bundle("computer-use")
 def test_documented_direct_and_routed_cua_calls_carry_the_same_target_input():
     root = Path(__file__).resolve().parents[1] / "box_agent/skills"
     skill = (root / "computer-use/SKILL.md").read_text()
@@ -124,15 +120,14 @@ def test_documented_direct_and_routed_cua_calls_carry_the_same_target_input():
     assert {"code"} <= direct.keys() <= {"code", "title", "timeout_ms"}
 
 
-def test_native_guides_observe_finder_panel_before_sending_more_input():
-    root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
-    skill = (root / "computer-use/SKILL.md").read_text()
-    for guide in (skill, manual("cua", None)):
-        recovery = guide.split("AttachmentUnverified", 1)[1].split("stop and report the panel", 1)
-        assert len(recovery) == 2
-        assert "await app.getAXStateAndScreenshot({disableDiffing: true})" in recovery[0]
+def test_native_manual_observes_finder_panel_before_sending_more_input():
+    guide = manual("cua", None)
+    recovery = guide.split("AttachmentUnverified", 1)[1].split("stop and report the panel", 1)
+    assert len(recovery) == 2
+    assert "await app.getAXStateAndScreenshot({disableDiffing: true})" in recovery[0]
 
 
+@requires_bundle("office-gui-basics")
 def test_office_guide_advances_from_observed_app_checkpoints():
     root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
     text = (root / "office-gui-basics/SKILL.md").read_text()
@@ -147,33 +142,35 @@ def test_office_guide_advances_from_observed_app_checkpoints():
             _, paragraph = paragraph.split(checkpoint, 1)
 
 
-def test_native_guides_rebind_the_requested_app_before_input():
-    root = Path(__file__).resolve().parents[1] / "box_agent/skills"
-    skill = (root / "computer-use/SKILL.md").read_text()
-    for guide, marker in ((skill, "`WindowChanged` during initialization"),
-                          (manual("cua", None), "`WindowChanged` during getApp")):
-        assert "var app = await cua.getApp(targetApp)" in guide
-        recovery = guide.split(marker, 1)[1].splitlines()[0]
-        assert "app = await cua.getApp(targetApp)" in recovery
-        assert "TextEdit" not in recovery
+def test_native_manual_rebinds_the_requested_app_before_input():
+    guide = manual("cua", None)
+    assert "var app = await cua.getApp(targetApp)" in guide
+    recovery = guide.split("`WindowChanged` during getApp", 1)[1].splitlines()[0]
+    assert "app = await cua.getApp(targetApp)" in recovery
+    assert "TextEdit" not in recovery
+
+
+@requires_bundle("computer-use")
+def test_textedit_example_checks_focus_and_reads_back_input():
+    skill = (Path(__file__).resolve().parents[1] / "box_agent/skills/computer-use/SKILL.md").read_text()
     example = skill.split("### Example: Create a TextEdit document", 1)[1].split("## Screenshots", 1)[0]
     assert example.index("the editor has focus") < example.index("await app.typeText(")
     assert "await app.getAXState(" in example.split("await app.typeText(", 1)[1]
 
 
-def test_native_guides_distinguish_ax_errors_warnings_and_paste_recovery():
-    root = Path(__file__).resolve().parents[1] / "box_agent/skills"
-    for guide in ((root / "computer-use/SKILL.md").read_text(), manual("cua", None)):
-        normalized = " ".join(guide.lower().split())
-        assert "the cell stops" in normalized
-        assert "the cell continues" in normalized
-        assert "put the double-click in its own cell." in normalized
-        paste = normalized.split("`app.paste(text)` fails", 1)[1]
-        assert "the clipboard may have changed" in paste
-        assert "do not repeat" in paste
-        assert "a model with image input" in normalized
+def test_native_manual_distinguishes_ax_errors_warnings_and_paste_recovery():
+    guide = manual("cua", None)
+    normalized = " ".join(guide.lower().split())
+    assert "the cell stops" in normalized
+    assert "the cell continues" in normalized
+    assert "put the double-click in its own cell." in normalized
+    paste = normalized.split("`app.paste(text)` fails", 1)[1]
+    assert "the clipboard may have changed" in paste
+    assert "do not repeat" in paste
+    assert "a model with image input" in normalized
 
 
+@requires_bundle("computer-use")
 def test_desktop_office_request_can_discover_the_gui_guide_and_its_dependency():
     root = Path(__file__).resolve().parents[1] / "box_agent/skills"
     loader = SkillLoader(sources=[(root, "builtin")])
@@ -185,6 +182,7 @@ def test_desktop_office_request_can_discover_the_gui_guide_and_its_dependency():
     assert "office-gui-basics" in loader.get_skill("computer-use").content
 
 
+@requires_bundle("office-gui-basics")
 def test_office_guide_checks_ambiguous_range_before_return_and_reopens_ambiguous_copy():
     root = Path(__file__).resolve().parents[1] / "box_agent/skills"
     skill = (root / "office-gui-basics/SKILL.md").read_text()

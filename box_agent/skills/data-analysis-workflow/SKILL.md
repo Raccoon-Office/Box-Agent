@@ -71,7 +71,7 @@ def duplicate_scope(rows, key, eligible):
 | Task | Use |
 |---|---|
 | Data exploration, large Excel (`>= 10k` rows) anti-OOM streaming, multi-sheet/multi-file aggregation, PDF/Word/PPT data extraction, chart/table image extraction | **`data-analysis-workflow`** (this skill) |
-| Creating or editing formatted/formula `.xlsx`, `.docx`, `.pdf`, `.pptx` deliverables | `xlsx` / `docx` / `pdf` / `pptx` |
+| Creating or editing formatted/formula `.xlsx`, `.docx`, `.pdf`, `.pptx` deliverables | `xlsx` / `docx` / `pdf` / `ppt-fast` |
 | Interactive single-file HTML dashboard / BI report | `data-dashboard` |
 
 > When delivering a formatted `.xlsx` with Excel tables or formulas after analysis, also follow `xlsx`'s keyword-only `to_excel(..., sheet_name=..., index=False)` and `validate_xlsx.py` rules.

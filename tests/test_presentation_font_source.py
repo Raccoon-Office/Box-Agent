@@ -20,6 +20,10 @@ import zipfile
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-suite")
+
 
 REPO = Path(__file__).resolve().parents[1]
 SUITE = REPO / "box_agent/skills/presentation-suite"

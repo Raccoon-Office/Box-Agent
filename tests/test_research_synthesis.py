@@ -15,6 +15,10 @@ from box_agent.tools.sub_agent_capabilities import (
     parse_delegation_spec,
 )
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("research-synthesis")
+
 
 SKILL_ROOT = (
     Path(__file__).resolve().parents[1]

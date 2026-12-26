@@ -7,10 +7,15 @@ import subprocess
 from PIL import Image
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
 
 DRAW = Path(__file__).parents[1] / 'box_agent/skills/hyperframes-video-director/scripts/draw.py'
 PYTHON = os.getenv('BOX_AGENT_TEST_PYTHON')
-pytestmark = pytest.mark.skipif(not PYTHON, reason='requires managed Python and Chromium')
+pytestmark = [
+    pytest.mark.skipif(not PYTHON, reason='requires managed Python and Chromium'),
+    requires_bundle("hyperframes-video-director")
+]
 
 
 def project(root, before_draw=''):

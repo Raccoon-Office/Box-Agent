@@ -29,41 +29,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = REPO_ROOT / "box_agent" / "skills"
 MANIFEST_PATH = SKILLS_DIR / "_manifest.json"
 
-# Only host contracts and core Office workflows belong in the builtin catalog.
-# Every other SKILL.md may remain in the wheel/runtime during the marketplace
-# migration, but is intentionally omitted from _manifest.json and therefore
-# invisible to ordinary sessions. Marketplace installation copies those skills
-# into ~/.box-agent/skills/, where the user source is discovered independently
-# of this builtin whitelist.
+# SH ships only the approved builtins. User-installed skills are discovered separately.
 BUILTIN_SKILL_NAMES: frozenset[str] = frozenset(
     {
-        "browser-use",
-        "computer-use",
-        "office-gui-basics",
+        "canvas-design",
+        "code-engineering",
         "data-analysis-workflow",
         "data-dashboard",
         "docx",
         "html-templates",
-        "mcp-config",
-        "recommend-connectors",
         "memory-guide",
-        "code-engineering",
         "pdf",
-        "pptx",
         "ppt-fast",
-        "sn-ppt-entry",
-        "sn-ppt-tools",
-        "sn-ppt-story",
-        "sn-ppt-standard",
-        "sn-ppt-dazzle",
-        "sn-ppt-doctor",
-        "sn-ppt-design-entry",
-        "sn-ppt-design-story",
-        "sn-ppt-design-tools",
-        "sn-ppt-design-doctor",
-        "sn-ppt-dsl",
-        "research-synthesis",
-        "roadmap",
         "xlsx",
     }
 )

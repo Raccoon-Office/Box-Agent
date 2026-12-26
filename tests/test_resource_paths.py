@@ -7,6 +7,8 @@ import pytest
 
 from box_agent.resource_paths import bundled_resource_dir
 
+from tests.skill_bundles import requires_bundle
+
 
 def frozen_runtime(tmp_path, monkeypatch):
     root = tmp_path / "release with spaces"
@@ -83,6 +85,7 @@ def test_release_resource_location_is_independent_of_manifest(tmp_path, monkeypa
     assert bundled_resource_dir(name, package_dir=package) == root.resolve() / name
 
 
+@requires_bundle("skill-navigation-assistant-sl")
 def test_skill_navigation_scans_its_relocated_resource_tree(tmp_path, monkeypatch, capsys):
     import json
     import runpy

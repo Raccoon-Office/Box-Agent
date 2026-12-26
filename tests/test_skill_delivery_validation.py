@@ -14,9 +14,8 @@ import pytest
 
 
 SKILLS = Path(__file__).parents[1] / "box_agent/skills"
-DSL = SKILLS / "presentation-design/skills/sn-ppt-dsl/scripts"
+NUMBERS = SKILLS / "document-skills/pptx/scripts/check_numbers.py"
 QUICK = SKILLS / "document-skills/pptx/scripts/validate_pptx_package.py"
-MOTION = SKILLS / "browser-use/scripts/check_motion.py"
 WINDOWS = SKILLS / "data-analysis-workflow/scripts/check_windows.py"
 
 
@@ -37,7 +36,7 @@ def test_exported_rate_is_checked_against_the_adjacent_explicit_division(tmp_pat
     path = tmp_path / "report.pptx"
     report.save(path)
     quick = invoke(tmp_path, QUICK, path, rc=1)
-    checked = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))["number_review"]
+    checked = json.loads(invoke(tmp_path, NUMBERS, path, rc=1))
     assert checked["status"] == "review" and checked["message"] in quick
     for finding in ("第2页", "63.0%", "60.0%", "第2页备注", "85%"):
         assert finding in quick
@@ -58,11 +57,11 @@ def test_exported_rate_is_checked_against_the_adjacent_explicit_division(tmp_pat
 def test_ratio_checks_respect_rounding_units_and_expression_boundaries(tmp_path, text):
     path = tmp_path / "outline.md"
     path.write_text(text)
-    check = runpy.run_path(str(DSL / "check_numbers.py"))["check_numbers"]
+    check = runpy.run_path(str(NUMBERS))["check_numbers"]
     assert check(path)["status"] == "no_conflicts"
 
 
-def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_path):
+def test_fast_export_checks_table_notes_and_explicit_quarter_series(tmp_path):
     report = Presentation()
     for title in ("年度报告", "收支表", "六成来自续订"):
         slide = report.slides.add_slide(report.slide_layouts[6])
@@ -77,7 +76,7 @@ def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_
     source.write_text("Q1 85% Q2 77% Q3 75% Q4 74%")
     args = [path, "--source", source]
     quick = invoke(tmp_path, QUICK, *args, rc=1)
-    checked = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", *args))["number_review"]
+    checked = json.loads(invoke(tmp_path, NUMBERS, *args, rc=1))
     assert checked["status"] == "review" and checked["message"] in quick
     for finding in ("第3页", "25+11=36", "60%", "45%", "连续3季度"):
         assert finding in quick
@@ -86,7 +85,7 @@ def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_
     slide.notes_slide.notes_text_frame.text = "25+11=36。已连续三季度低于80%"
     report.save(path)
     assert "PASSED" in invoke(tmp_path, QUICK, *args)
-    assert json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", *args))["number_review"]["status"] == "no_conflicts"
+    assert json.loads(invoke(tmp_path, NUMBERS, *args))["status"] == "no_conflicts"
 
 
 def test_story_and_saved_deck_pair_dated_claims_with_sources_without_certifying_them(tmp_path):
@@ -101,8 +100,8 @@ def test_story_and_saved_deck_pair_dated_claims_with_sources_without_certifying_
     target = tmp_path / "proposal.pptx"
     deck.save(target)
     sources = ["--source", source]
-    story = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline, *sources))
-    design = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", target, *sources))["number_review"]
+    story = json.loads(invoke(tmp_path, NUMBERS, outline, *sources))
+    design = json.loads(invoke(tmp_path, NUMBERS, target, *sources))
     quick = invoke(tmp_path, QUICK, target, *sources)
     for report, label in ((story, "大纲"), (design, "第1页备注")):
         assert report["status"] == "no_conflicts"
@@ -110,18 +109,18 @@ def test_story_and_saved_deck_pair_dated_claims_with_sources_without_certifying_
         assert label in evidence and "是否续签" in evidence and "合同终止" in evidence
         assert "决策" in evidence and "执行" in evidence
     assert design["fact_review"] in quick
-    assert "fact_review" not in json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline))
+    assert "fact_review" not in json.loads(invoke(tmp_path, NUMBERS, outline))
 
 
 def test_story_checks_percent_only_and_unit_mismatch_before_confirmation(tmp_path):
     outline = tmp_path / "outline.md"
     outline.write_text("## 材料结构\n七成来自钢材\n钢材 41%\n12吨 + 5件 = 17吨")
-    result = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline, rc=1))
+    result = json.loads(invoke(tmp_path, NUMBERS, outline, rc=1))
     assert "70%" in result["message"] and "不同单位" in result["message"]
     outline.write_text("## 推进计划\n试行三周。预计节约34万元。")
-    result = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline))
+    result = json.loads(invoke(tmp_path, NUMBERS, outline))
     assert result == {"status": "no_conflicts"}
-    missing = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline, "--source", "missing.md", rc=1))
+    missing = json.loads(invoke(tmp_path, NUMBERS, outline, "--source", "missing.md", rc=1))
     assert missing["status"] == "unverified"
 
 
@@ -150,189 +149,6 @@ def test_local_week_boundary_rejects_shift_and_duplicate_even_with_equal_totals(
         assert not audit(source, [dict(saved[0], **changes)], **options)["ok"]
     with pytest.raises(ValueError, match="duplicate"):
         audit(source, saved * 2, **options)
-
-
-@pytest.mark.skipif(not os.getenv("BOX_AGENT_TEST_PYTHON"), reason="requires managed browser runtime")
-def test_browser_plays_a_non_chart_animation_and_reports_real_lookup_failures(tmp_path):
-    page = tmp_path / "orbit.html"
-    page.write_text("""<button id="go">Run</button><input id="time" type="range" value="0">
-      <div id="dot" style="position:absolute;left:110px;top:100px;width:10px;height:10px;border-radius:50%;background:black"></div>
-      <script>
-      go.onclick = () => {
-        function frame() {
-          time.valueAsNumber += 2;
-          dot.style.left = 80 + 30*Math.cos(time.valueAsNumber/20) + 'px';
-          dot.style.top = 100 + 30*Math.sin(time.valueAsNumber/20) + 'px';
-          if (time.valueAsNumber < 100) requestAnimationFrame(frame);
-        }
-        requestAnimationFrame(frame);
-      };
-      </script>""")
-    args = [MOTION, page, "--target", "#dot", "--play", "Run", "--range", "0", "100"]
-    python = os.environ["BOX_AGENT_TEST_PYTHON"]
-    rows = json.loads(invoke(tmp_path, *args, python=python))
-    assert {row["width"] for row in rows} == {1200, 390}
-    assert all(not row["issues"] and row["last"] == 100 and row["distance"] > 60 for row in rows)
-    page.write_text("""<script>const lookup = id => document.getElementById(id);
-      lookup("gone-" + 42).textContent = 'missing'</script>""")
-    rows = json.loads(invoke(tmp_path, *args, rc=1, python=python))
-    assert all("#gone-42" in str(row["issues"]) for row in rows)
-
-
-@pytest.mark.skipif(not all(map(shutil.which, ("ffprobe", "ffmpeg"))), reason="requires FFmpeg")
-def test_video_check_decodes_frames_and_reports_parameter_mismatches(tmp_path):
-    movie = tmp_path / "test.mp4"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:d=1:r=10",
-                    "-c:v", "mpeg4", str(movie)], check=True, timeout=15)
-    contact = tmp_path / "sample.png"
-    row, = json.loads(invoke(tmp_path, MOTION, movie, "--contact", contact, "--duration", "1",
-                             "--size", "160", "90", "--fps", "10", "--silent", "--codec", "mpeg4"))
-    assert row["visual_review"] == "required" and not row["issues"]
-    assert contact.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
-    row, = json.loads(invoke(tmp_path, MOTION, movie, "--contact", "other.png", "--fps", "20", rc=1))
-    assert row["issues"] == ["unexpected frame rate"]
-
-
-@pytest.mark.skipif(not os.getenv("BOX_AGENT_TEST_PYTHON"), reason="requires managed Chromium")
-def test_playback_rechecks_replay_pause_and_seek_on_the_final_page(tmp_path):
-    page = tmp_path / "shuttle.html"
-    html = """<button id="go">Go</button><button id="stopper">Hold</button><button id="again">Again</button>
-      <input type="range" value="0" id="seek"><div id="item" style="position:absolute;width:5px;height:5px"></div>
-      <script>
-      let frame;
-      function draw(){item.style.left = (80 + seek.valueAsNumber) + "px"}
-      function advance(){seek.valueAsNumber += 1; draw(); if (seek.valueAsNumber < 100) frame=requestAnimationFrame(advance)}
-      go.onclick=advance; stopper.onclick=()=>cancelAnimationFrame(frame);
-      again.onclick=()=>{seek.value=0;advance()}; seek.oninput=draw; draw()
-      </script>"""
-    args = [MOTION, page, "--target", "#item", "--play", "Go", "--pause", "Hold", "--replay", "Again"]
-    for broken in (False, True):
-        page.write_text(html.replace("seek.oninput=draw;", "") if broken else html)
-        rows = json.loads(invoke(tmp_path, *args, python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=int(broken)))
-        assert {r["width"] for r in rows} == {390, 1200}
-        for row in rows:
-            assert row["controls"]["paused"] and row["controls"]["replayed"]
-            assert row["controls"]["seek_moved"] == (not broken)
-            assert bool(row["issues"]) == broken
-    # Resetting the slider to a fixed value is not playback.
-    page.write_text(html.replace("seek.value=0;advance()", "seek.value=10;draw()"))
-    rows = json.loads(invoke(tmp_path, *args, python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=1))
-    assert all(not row["controls"]["replayed"] for row in rows)
-
-
-@pytest.mark.skipif(not (os.getenv("BOX_AGENT_TEST_PYTHON") and shutil.which("ffprobe")
-                         and shutil.which("ffmpeg")), reason="requires managed Chromium and FFmpeg")
-def test_director_checks_the_actual_source_and_decodes_the_requested_export(tmp_path, monkeypatch):
-    # Marketplace installs live outside the built-in browser Skill directory.
-    render = tmp_path / "user skills/hyperframes-video-director/scripts/render.py"
-    render.parent.mkdir(parents=True)
-    shutil.copyfile(SKILLS / "hyperframes-video-director/scripts/render.py", render)
-    monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(SKILLS))
-    # A stand-in renderer encodes a real clip. Both versions use the same project,
-    # only the editable delivery directory lacks its local stylesheet.
-    runner = tmp_path / "render_stub.py"
-    runner.write_text("""import subprocess, sys
-assert sys.argv[1] == 'render' and '--strict' in sys.argv
-args = sys.argv
-subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i',
-                'testsrc2=s=160x90:d=1:r=' + args[args.index('--fps')+1],
-                '-c:v', 'mpeg4', args[args.index('--output')+1]], check=True)
-""")
-    monkeypatch.setenv("BOX_AGENT_NODE", sys.executable)
-    monkeypatch.setenv("HYPERFRAMES_RUNNER_PATH", str(runner))
-    project = tmp_path / "work"
-    project.mkdir()
-    page = '<link rel="stylesheet" href="./layout.css"><main>Film</main>'
-    (project / "index.html").write_text(page)
-    (project / "layout.css").write_text("main{color:red}")
-    delivery = tmp_path / ("deliverables-" * 10)
-    delivery.mkdir()
-    (delivery / "editable.html").write_text(page)
-    args = [render, project, "--source", delivery / "editable.html", "--fps", "10", "--size", "160", "90"]
-    for ok in (False, True):
-        if ok:
-            (delivery / "layout.css").write_text("main{color:red}")
-            # Explicit path wins if the host uses a different GUI skill root.
-            monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(tmp_path / "other"))
-            args.extend(["--checker", MOTION])
-        png = tmp_path / f"frames-{ok}.png"
-        result = invoke(tmp_path, *args, "--video", f"take-{ok}.mp4", "--contact", png,
-                        python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=0 if ok else 1)
-        page_info, movie = json.loads(result)
-        assert bool(page_info["issues"]) is not ok
-        if not ok:
-            assert "layout.css" in str(page_info["issues"])
-        assert movie["fps"] == 10 and not movie["issues"] and png.stat().st_size > 0
-
-
-@pytest.mark.skipif(not (os.getenv("BOX_AGENT_TEST_PYTHON") and shutil.which("ffprobe")
-                         and shutil.which("ffmpeg")), reason="requires managed Chromium and FFmpeg")
-def test_video_plugin_runs_its_own_checker_and_can_recheck_without_rendering(tmp_path, monkeypatch):
-    scripts = tmp_path / "plugins/hyperframes-video/hyperframes-video-director/scripts"
-    scripts.mkdir(parents=True)
-    render = scripts / "render.py"
-    shutil.copyfile(SKILLS / "hyperframes-video-director/scripts/render.py", render)
-    shutil.copyfile(MOTION, scripts / "check_motion.py")
-    monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(tmp_path / "no-browser-skill"))
-    if chrome := os.getenv("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"):
-        monkeypatch.setenv("HYPERFRAMES_BROWSER_PATH", chrome)
-        monkeypatch.delenv("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
-        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "empty"))
-    runner = tmp_path / "renderer.py"
-    runner.write_text("""import subprocess, sys
-assert '--strict' in sys.argv
-print('Rendering project...')
-subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:d=1:r=10',
-                '-c:v', 'mpeg4', sys.argv[sys.argv.index('--output') + 1]], check=True)
-""")
-    monkeypatch.setenv("BOX_AGENT_NODE", sys.executable)
-    monkeypatch.setenv("HYPERFRAMES_RUNNER_PATH", str(runner))
-    (tmp_path / "index.html").write_text("<main>film</main>")
-    args = [render, ".", "--video", "film.mp4", "--fps", "10", "--duration", "1", "--silent"]
-    python = os.environ["BOX_AGENT_TEST_PYTHON"]
-    result = invoke(tmp_path, *args, "--contact", "first.png", python=python)
-    assert all(not row["issues"] for row in json.loads(result))
-    assert (tmp_path / "first.png").stat().st_size > 0
-    runner.unlink()
-    (tmp_path / "index.html").write_text('<img src="missing.jpg">')
-    result = invoke(tmp_path, *args, "--check-only", "--contact", "second.png", python=python, rc=1)
-    source, video = json.loads(result)
-    assert "missing.jpg" in str(source["issues"])
-    assert video["size"] == [160, 90] and not video["issues"]
-
-
-@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg")
-def test_steady_region_detects_brief_colour_shifts_without_rejecting_motion_elsewhere(tmp_path):
-    # Moving chart on the right. A one-frame cast on the left would escape a five-frame sheet.
-    for flash in (False, True):
-        source = "testsrc2=s=160x90:d=1:r=12,drawbox=x=0:y=0:w=60:h=90:color=blue:t=fill"
-        if flash:
-            source += ",drawbox=x=0:y=0:w=60:h=90:color=red:t=fill:enable='eq(n,1)'"
-        movie = tmp_path / f"chart-{flash}.mp4"
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source,
-                        "-c:v", "mpeg4", str(movie)], check=True)
-        output = invoke(tmp_path, MOTION, movie, "--contact", f"{flash}.png",
-                        "--steady-region", "0", "0", "44", "80", rc=int(flash))
-        report, = json.loads(output)
-        assert report["steady_region"]["frames"] == 12
-        assert bool(report["issues"]) == flash
-        if flash:
-            assert report["steady_region"]["frame"] in (1, 2)
-    invoke(tmp_path, MOTION, movie, "--contact", "bad.png",
-           "--steady-region", "159", "1", "30", "10", rc=2)
-    assert not (tmp_path / "bad.png").exists()
-
-
-def test_nonexistent_explicit_checker_does_not_start_a_render(tmp_path, monkeypatch):
-    render = SKILLS / "hyperframes-video-director/scripts/render.py"
-    runner = tmp_path / "renderer.py"
-    runner.write_text('from pathlib import Path; Path("started").touch()')
-    monkeypatch.setenv("BOX_AGENT_NODE", sys.executable)
-    monkeypatch.setenv("HYPERFRAMES_RUNNER_PATH", str(runner))
-    (tmp_path / "index.html").touch()
-    invoke(tmp_path, render, ".", "--video", "film.mp4", "--fps", "30", "--contact", "first.png",
-           "--checker", "missing.py", rc=2)
-    assert not (tmp_path / "started").exists()
 
 
 @pytest.mark.parametrize("title, header, rows, expected", [

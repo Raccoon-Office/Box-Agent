@@ -3,9 +3,6 @@
 import asyncio
 import json
 import mimetypes
-import os
-import shutil
-import subprocess
 import threading
 from pathlib import Path
 from time import monotonic
@@ -6426,26 +6423,30 @@ def test_roadmap_artifact_envelope_includes_controlled_metadata(tmp_path):
     output = tmp_path / "output"
     output.mkdir()
     html = output / "roadmap.html"
-    skill_root = (
-        Path(__file__).resolve().parents[1] / "box_agent" / "skills" / "roadmap"
+    # Minimal exported protocol, independent of the optional Roadmap renderer.
+    html.write_text(
+        """<!doctype html>
+<meta name="generator" content="Box Agent Roadmap Artifact v1">
+<meta name="box-agent-artifact-version" content="1">
+<meta name="box-agent-artifact-layout-id" content="roadmap-swimlane-v1">
+<style></style>
+<body data-artifact-kind="roadmap" data-layout-id="roadmap-swimlane-v1"
+      data-schema-version="1" data-geometry-version="1" data-renderer-version="1">
+<main></main>
+<script type="application/json" id="deck-document">
+{"kind":"roadmap-spec","schema_version":1}
+</script>
+<script type="application/json" id="roadmap-geometry">{}</script>
+<script type="application/json" id="roadmap-diagnostics">[]</script>
+<script type="application/json" id="roadmap-pending-questions">[]</script>
+<script type="application/json" id="roadmap-palette">{}</script>
+<script type="application/json" id="roadmap-editor-metadata">{}</script>
+<script data-roadmap-runtime="contract-core"></script>
+<script data-roadmap-runtime="geometry-core"></script>
+<script data-roadmap-runtime="editor"></script>
+</body>""",
+        encoding="utf-8",
     )
-    node = os.environ.get("BOX_AGENT_NODE") or shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required to render a trusted Roadmap artifact")
-    rendered = subprocess.run(
-        [
-            node,
-            str(skill_root / "scripts" / "render_roadmap_html.js"),
-            str(skill_root / "examples" / "roadmap-spec-v1.json"),
-            "--out",
-            str(html),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=tmp_path,
-    )
-    assert rendered.returncode == 0, rendered.stderr
 
     env = _artifact_envelope(_make_artifact("tc-roadmap", html, tmp_path), str(output))
 
@@ -6520,16 +6521,7 @@ def test_roadmap_artifact_layout_rejects_self_declared_metadata(tmp_path):
     output = tmp_path / "output"
     output.mkdir()
     html = output / "roadmap.html"
-    spec = json.loads(
-        (
-            Path(__file__).resolve().parents[1]
-            / "box_agent"
-            / "skills"
-            / "roadmap"
-            / "examples"
-            / "roadmap-spec-v1.json"
-        ).read_text(encoding="utf-8")
-    )
+    spec = {"kind": "roadmap-spec", "schema_version": 1}
     html.write_text(
         "<!doctype html>\n"
         '<meta name="generator" content="Box Agent Roadmap Artifact v1">\n'

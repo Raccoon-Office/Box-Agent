@@ -1,6 +1,6 @@
 ---
 name: html-templates
-description: Use when choosing or applying a visual style to HTML pages, posters, reports, or a slide deck whose authoring workflow is already established. A visual reference library for color, typography and decoration; PPT/PPTX and HTML slide-deck creation starts with the pptx Skill.
+description: Use when choosing or applying a visual style to HTML pages, posters, reports, or a slide deck whose authoring workflow is already established. A visual reference library for color, typography and decoration; PPT/PPTX and HTML slide-deck creation starts with the ppt-fast Skill.
 keywords: [html, template, visual, mood, style, identity, 模板, 网页风格, 视觉风格, 网页设计]
 ---
 
@@ -8,13 +8,8 @@ keywords: [html, template, visual, mood, style, identity, 模板, 网页风格, 
 
 A style-constraint library. Match the user's request to one of 32 pre-analyzed design profiles, then apply its color, typography, and decoration rules inside the caller's HTML structure.
 
-For a request to create a PPT/PPTX or HTML slide deck, first use
-`get_skill(skill_name="pptx")` unless its production mode has already been confirmed by the
-user's explicit fast/design mode request, an explicit dynamic presentation request, or a host
-fast/design mode-card response. A detailed outline or visual brief
-does not confirm a production mode. Complete the entry's mode-selection step before composing slides. Choosing a visual profile does not
-choose a production mode. An established presentation workflow may use this reference without
-repeating mode selection. Ordinary webpages, posters, and reports can use it directly.
+For a new PPT/PPTX or HTML slide deck, load `get_skill(skill_name="ppt-fast")`
+before composing slides. Use this library directly for webpages, posters and reports.
 
 ## Asset
 

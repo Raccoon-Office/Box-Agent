@@ -1,19 +1,15 @@
 {
   "schema_version": 1,
   "box_agent_version": "1.0.10",
-  "generated_at": "2026-12-26T03:01:09Z",
+  "generated_at": "2026-12-25T13:28:40Z",
   "skills": [
     {
-      "name": "browser-use",
-      "path": "browser-use/SKILL.md"
+      "name": "canvas-design",
+      "path": "canvas-design/SKILL.md"
     },
     {
       "name": "code-engineering",
       "path": "code-engineering/SKILL.md"
-    },
-    {
-      "name": "computer-use",
-      "path": "computer-use/SKILL.md"
     },
     {
       "name": "data-analysis-workflow",
@@ -44,76 +40,8 @@
       "path": "html-templates/SKILL.md"
     },
     {
-      "name": "mcp-config",
-      "path": "mcp-config/SKILL.md"
-    },
-    {
       "name": "memory-guide",
       "path": "memory-guide/SKILL.md"
-    },
-    {
-      "name": "office-gui-basics",
-      "path": "office-gui-basics/SKILL.md"
-    },
-    {
-      "name": "pptx",
-      "path": "pptx/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-design-doctor",
-      "path": "presentation-design/skills/sn-ppt-design-doctor/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-design-entry",
-      "path": "presentation-design/skills/sn-ppt-design-entry/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-design-story",
-      "path": "presentation-design/skills/sn-ppt-design-story/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-design-tools",
-      "path": "presentation-design/skills/sn-ppt-design-tools/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-dsl",
-      "path": "presentation-design/skills/sn-ppt-dsl/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-dazzle",
-      "path": "presentation-suite/skills/sn-ppt-dazzle/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-doctor",
-      "path": "presentation-suite/skills/sn-ppt-doctor/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-entry",
-      "path": "presentation-suite/skills/sn-ppt-entry/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-standard",
-      "path": "presentation-suite/skills/sn-ppt-standard/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-story",
-      "path": "presentation-suite/skills/sn-ppt-story/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-tools",
-      "path": "presentation-suite/skills/sn-ppt-tools/SKILL.md"
-    },
-    {
-      "name": "recommend-connectors",
-      "path": "recommend-connectors/SKILL.md"
-    },
-    {
-      "name": "research-synthesis",
-      "path": "research-synthesis/SKILL.md"
-    },
-    {
-      "name": "roadmap",
-      "path": "roadmap/SKILL.md"
     }
   ]
 }

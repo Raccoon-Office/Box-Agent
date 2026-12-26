@@ -13,10 +13,13 @@ import pytest
 from box_agent.tools.runtime import SkillRuntimeContext
 from box_agent.tools.skill_execution_env import build_skill_execution_env
 
+from tests.skill_bundles import requires_bundle
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "box_agent/skills/document-skills/pptx/scripts"
 STANDARD = ROOT / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"
 NODE = shutil.which("node")
+SUITE = requires_bundle("presentation-suite")
 
 
 def run_node(code, cwd, env):
@@ -28,7 +31,7 @@ def run_node(code, cwd, env):
     )
 
 
-@pytest.mark.parametrize("renderer", ["controlled", "standard"])
+@pytest.mark.parametrize("renderer", ["controlled", pytest.param("standard", marks=SUITE)])
 @pytest.mark.parametrize("missing", [False, True])
 def test_host_sdk_overrides_old_workspace_sdk(tmp_path, renderer, missing):
     old = tmp_path / "node_modules/playwright/index.js"
@@ -59,7 +62,9 @@ def test_host_sdk_overrides_old_workspace_sdk(tmp_path, renderer, missing):
     assert "stale SDK was loaded" not in result.stderr
 
 
-@pytest.mark.parametrize("renderer", ["controlled", "standard", "python"])
+@pytest.mark.parametrize("renderer", [
+    "controlled", pytest.param("standard", marks=SUITE), pytest.param("python", marks=SUITE),
+])
 @pytest.mark.parametrize("missing", [False, True])
 def test_host_browser_is_authoritative(tmp_path, monkeypatch, renderer, missing):
     host_browser = tmp_path / "host browser"

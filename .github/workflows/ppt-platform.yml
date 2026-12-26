@@ -3,10 +3,16 @@ name: PPT platform compatibility
 on:
   pull_request:
     paths:
+      - 'box_agent/skills/document-skills/pptx/**'
+      - 'box_agent/skills/_manifest.json'
+      - 'scripts/verify_ppt_fast.py'
       - 'box_agent/skills/presentation-suite/**'
       - 'box_agent/skills/presentation-design/skills/sn-ppt-design-tools/**'
       - 'scripts/presentation_suite_overlays/**'
       - 'scripts/sync_presentation_suite.py'
+      - 'tests/skill_bundles.py'
+      - 'tests/test_pptx_dom_to_pptx_bundle.py'
+      - 'tests/test_skill_delivery_validation.py'
       - 'tests/test_presentation_*.py'
       - 'tests/test_ppt_design_tools.py'
       - '.github/workflows/ppt-platform.yml'
@@ -32,13 +38,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Install focused test dependencies and Chromium
         run: |
-          python -m pip install pytest psutil playwright pillow pyyaml
+          python -m pip install pytest psutil playwright==1.60.0 pillow pyyaml python-pptx
           python -m playwright install --with-deps chromium
+      - name: Export an editable ppt-fast deck and validate its package
+        run: python scripts/verify_ppt_fast.py
       - name: Test shipped Skill on native operating system
         run: >-
           python -m pytest -q --tb=short
+          tests/test_pptx_dom_to_pptx_bundle.py
+          tests/test_skill_delivery_validation.py::test_exported_rate_is_checked_against_the_adjacent_explicit_division
+          tests/test_skill_delivery_validation.py::test_fast_export_checks_table_notes_and_explicit_quarter_series
           tests/test_presentation_platform.py
           tests/test_presentation_windows_runtime.py
           tests/test_presentation_platform_browser.py

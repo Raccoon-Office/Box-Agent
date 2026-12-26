@@ -11,9 +11,14 @@ import sys
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
 
-pytestmark = pytest.mark.skipif(os.environ.get("PPT_RENDER_BROWSER_TESTS") != "1",
-                                reason="requires installed Chromium; platform CI enables this")
+
+pytestmark = [
+    pytest.mark.skipif(os.environ.get("PPT_RENDER_BROWSER_TESTS") != "1",
+        reason="requires installed Chromium; platform CI enables this"),
+    requires_bundle("presentation-suite")
+]
 REPO = Path(__file__).resolve().parents[1]
 SKILLS = REPO / "box_agent/skills/presentation-suite/skills"
 SCRIPTS = SKILLS / "sn-ppt-standard/scripts"

@@ -9,6 +9,10 @@ import sys
 from PIL import Image
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-design")
+
 
 SCRIPTS = (
     Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-design"

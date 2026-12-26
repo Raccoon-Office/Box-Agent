@@ -1326,12 +1326,10 @@ async def test_managed_tab_handles_route_and_expire_when_inventory_changes(runti
 
 
 @pytest.mark.asyncio
-async def test_browser_skill_bindings_work_across_modes_and_evaluate_requires_a_new_ref(runtime):
+async def test_browser_manual_bindings_work_across_modes_and_evaluate_requires_a_new_ref(runtime):
     from box_agent.plugins.repl.documentation import manual
 
-    skill = Path(__file__).resolve().parents[1] / "box_agent/skills/browser-use/SKILL.md"
-    example = json.loads(skill.read_text().split("```json\n", 1)[1].split("\n```", 1)[0])
-    init = json.loads(example["arguments_json"])["code"]
+    init = "var browser = await cua.getBrowser('managed'); var tab;"
     for mode in ("user", "managed"):
         code = init.replace("'managed'", repr(mode))
         assert code in manual("browser", mode)
@@ -1433,8 +1431,6 @@ async def test_managed_page_replacement_requires_rebinding_and_allows_reusing_ma
 
     guide = manual("browser", "managed").split("## Managed browser workflow", 1)[1]
     example = guide.split("```js\n", 1)[1].split("\n```", 1)[0]
-    skill = Path(__file__).resolve().parents[1] / "box_agent/skills/browser-use/SKILL.md"
-    assert "list-and-rebind example" in skill.read_text()
     first = await js(runtime, example.replace("https://example.com/", url))
     assert first.success, first.error
     tabs.content = f"- 0: (current) [Search]({url}?redirect=1)"

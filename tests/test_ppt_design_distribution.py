@@ -7,6 +7,10 @@ from pathlib import Path
 
 from scripts import package_ppt_design_preview as preview
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-design")
+
 
 REPO = Path(__file__).resolve().parents[1]
 DESIGN = REPO / "box_agent/skills/presentation-design"

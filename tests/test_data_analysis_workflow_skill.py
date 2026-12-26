@@ -145,7 +145,7 @@ def test_data_analysis_workflow_matches_relevant_queries(query: str):
         ("修改 budget.xlsx 里的预算数字并重新计算公式", "xlsx"),
         ("帮我起草一份 800 字的项目周报并保存为 Word 文档", "docx"),
         ("把这三个 PDF 文件合并成一个并旋转第 2 页", "pdf"),
-        ("帮我做一份关于 AI Agent 架构的 10 页 PPT 演示文稿", "pptx"),
+        ("帮我做一份关于 AI Agent 架构的 10 页 PPT 演示文稿", "ppt-fast"),
         ("把这份销售数据做成一个单文件 HTML 数据看板给管理层看", "data-dashboard"),
         ("帮我分析这个 15 万行的销售数据.xlsx，统计各区域销售额并找出异常值", "data-analysis-workflow"),
         ("解析这 5 份扫描版 PDF 发票，提取金额并按月汇总", "data-analysis-workflow"),
@@ -183,7 +183,7 @@ def test_data_analysis_workflow_references_exist_and_are_not_skill_mds():
 
 def test_data_analysis_workflow_hygiene_and_routing_boundaries():
     _, skill = _load_skill()
-    for target in ("xlsx", "docx", "pdf", "pptx", "data-dashboard"):
+    for target in ("xlsx", "docx", "pdf", "ppt-fast", "data-dashboard"):
         assert target in skill.content
 
     forbidden_substrings = (

@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 from subprocess import CompletedProcess
 import tarfile
@@ -35,6 +36,20 @@ def source_fixture(root):
         systemRequirements={'architecture':'x86_64', 'pythonAbi':'cpython-310'},
         **dependency_image.source_requirements(root))))
     return manifest
+
+
+def test_fast_only_build_requires_shared_fonts_but_no_other_renderers(tmp_path):
+    project = tmp_path / 'source'
+    manifest = source_fixture(project)
+    for name in ('presentation-design', 'presentation-suite'):
+        shutil.rmtree(project / 'box_agent/skills' / name)
+    requirements = dependency_image.source_requirements(project)
+    assert requirements['nodePackageLockSha256'] == {}
+    assert set(requirements['fontTreeSha256']) == {'standard'}
+    dependency_image.check_manifest(manifest, project)
+    (project / 'box_agent/assets/fonts/NotoSansSC.ttf').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='fontTreeSha256'):
+        dependency_image.check_manifest(manifest, project)
 
 
 def test_image_runtime_omits_dependencies_but_preserves_skill_source(tmp_path, monkeypatch):

@@ -639,7 +639,7 @@ async def test_percentage_only_outline_is_checked_by_story_and_not_the_tool_engi
     from runpy import run_path
     from pathlib import Path
 
-    script = Path(__file__).parents[1] / "box_agent/skills/presentation-design/skills/sn-ppt-dsl/scripts/check_numbers.py"
+    script = Path(__file__).parents[1] / "box_agent/skills/document-skills/pptx/scripts/check_numbers.py"
     report = run_path(str(script))["check_numbers"](tmp_path / "deck/outline.md")
     assert (report["status"] == "review") == conflict
 
@@ -835,7 +835,7 @@ requestAnimationFrame(() => { view.value = '5' });
 @pytest.mark.parametrize("skill, request_text", [
     ("xlsx", "把视频观看率 60% 和完播率 40% 做成静态条形图，放进 Excel，不做动画。"),
     ("xlsx", "Make a static bar chart of video plays (65%) and skips (35%) in a workbook."),
-    ("browser-use", "检查 HTML 动画教程的时间轴文案，整理成表格。"),
+    ("html-templates", "检查 HTML 动画教程的时间轴文案，整理成表格。"),
 ])
 async def test_reading_a_skill_does_not_add_motion_guidance(tmp_path, skill, request_text):
     from pathlib import Path

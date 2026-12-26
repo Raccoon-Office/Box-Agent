@@ -17,6 +17,10 @@ from referencing import Registry, Resource
 
 from box_agent.tools.skill_loader import SkillLoader
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("roadmap")
+
 
 SKILL_DIR = (
     Path(__file__).resolve().parents[1]

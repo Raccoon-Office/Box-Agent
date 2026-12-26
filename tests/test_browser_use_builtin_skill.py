@@ -9,26 +9,25 @@ from box_agent.plugins.repl.documentation import manual
 from box_agent.tools.skill_loader import SkillLoader, SkillSelector
 from box_agent.tools.skill_tool import GetSkillTool
 
+from tests.skill_bundles import requires_bundle
+
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 
 
 def test_browser_guides_scope_click_options_and_redirect_recovery_to_their_modes():
-    skill = (SKILLS_ROOT / "browser-use/SKILL.md").read_text()
     managed = manual("browser", "managed")
     user = manual("browser", "user")
-    for guide in (skill, managed, user):
+    for guide in (managed, user):
         assert "Web Access Routing" in guide
         assert "Never substitute another mode on error" not in guide
         assert "Do not fall back to another mode after a failure" not in guide
         assert "coordinates or click options" not in guide
-    for guide in (skill, managed):
-        assert "tab.click(ref, {button: 'right'})" in guide
-    for guide in (skill, user):
-        recovery = guide.split("url_mismatch", 1)[1].split("\n\n", 1)[0]
-        assert "ask before reading" in recovery
-        assert "browser.openAndRead(url)" in guide
-        assert "URL" in guide and "title" in guide
+    assert "tab.click(ref, {button: 'right'})" in managed
+    recovery = user.split("url_mismatch", 1)[1].split("\n\n", 1)[0]
+    assert "ask before reading" in recovery
+    assert "browser.openAndRead(url)" in user
+    assert "URL" in user and "title" in user
     assert "without click options in user mode" in user
     assert "button: 'right'" not in user
 
@@ -36,15 +35,14 @@ def test_browser_guides_scope_click_options_and_redirect_recovery_to_their_modes
 def test_current_tab_guidance_distinguishes_managed_and_user_browsers():
     managed = manual("browser", "managed")
     user = manual("browser", "user")
-    skill = (SKILLS_ROOT / "browser-use/SKILL.md").read_text(encoding="utf-8")
     assert "follows the active page" in managed
-    for guide in (user, skill):
-        assert "follows the active page" not in guide
-        assert "let the user switch tabs" not in guide
-        assert "return to the original tab" in guide
-        assert "open the requested URL in a new tab" in guide
+    assert "follows the active page" not in user
+    assert "let the user switch tabs" not in user
+    assert "return to the original tab" in user
+    assert "open the requested URL in a new tab" in user
 
 
+@requires_bundle("browser-use")
 def test_browser_use_skill_is_packaged_as_builtin() -> None:
     manifest = json.loads((SKILLS_ROOT / "_manifest.json").read_text(encoding="utf-8"))
     entries = {item["name"]: item for item in manifest["skills"]}
@@ -63,6 +61,7 @@ def test_browser_use_skill_is_packaged_as_builtin() -> None:
     assert skill.skill_path == SKILLS_ROOT / "browser-use" / "SKILL.md"
 
 
+@requires_bundle("browser-use")
 @pytest.mark.parametrize(
     "query",
     [
@@ -85,6 +84,7 @@ def test_browser_use_skill_matches_browser_intent(query: str) -> None:
     assert "browser-use" in matched_names
 
 
+@requires_bundle("browser-use")
 @pytest.mark.asyncio
 async def test_browser_skill_is_read_on_demand() -> None:
     query = "用我当前登录的真实浏览器打开这个网站"
@@ -132,6 +132,7 @@ async def test_browser_skill_is_read_on_demand() -> None:
     assert "Ask for affirmative consent" not in prompt
 
 
+@requires_bundle("browser-use")
 @pytest.mark.parametrize(
     ("query", "expected_instruction"),
     [
@@ -160,30 +161,27 @@ async def test_browser_scenarios_discover_routing_guidance(
 
 
 def test_browser_guides_reobserve_in_a_separate_cell_after_a_stale_ref():
-    skill = (SKILLS_ROOT / "browser-use/SKILL.md").read_text()
-    for guide in (skill, manual("browser", "managed"), manual("browser", "user")):
+    for guide in (manual("browser", "managed"), manual("browser", "user")):
         recovery = guide.split("StaleObservation", 1)[1].splitlines()[0].lower()
         assert "in a new cell run only `await tab.getstate()`" in recovery
 
 
 def test_user_guides_bind_and_verify_the_opened_page_before_a_followup_click():
-    skill = (SKILLS_ROOT / "browser-use/SKILL.md").read_text()
-    for guide, marker in ((skill, "without assigning `tab`"),
-                          (manual("browser", "user"), "does not assign `tab`")):
-        continuation = guide.split(marker, 1)[1].split("\n\n", 1)[0]
-        assert continuation.index("tab = await browser.getTab('current')") < continuation.index("URL and title")
-        assert continuation.index("URL and title") < continuation.index("fresh ref")
-        assert "otherwise stop and ask" in continuation
+    guide = manual("browser", "user")
+    continuation = guide.split("does not assign `tab`", 1)[1].split("\n\n", 1)[0]
+    assert continuation.index("tab = await browser.getTab('current')") < continuation.index("URL and title")
+    assert continuation.index("URL and title") < continuation.index("fresh ref")
+    assert "otherwise stop and ask" in continuation
 
 
 def test_managed_guides_hand_off_verification_without_replaying_the_action():
-    skill = (SKILLS_ROOT / "browser-use/SKILL.md").read_text()
-    for guide in (skill, manual("browser", "managed")):
-        assert "wait for the user" in guide
-        recovery = guide.split("Never replay the click, form submission or purchase", 1)[1]
-        assert "fresh snapshot in the same browser" in recovery
+    guide = manual("browser", "managed")
+    assert "wait for the user" in guide
+    recovery = guide.split("Never replay the click, form submission or purchase", 1)[1]
+    assert "fresh snapshot in the same browser" in recovery
 
 
+@requires_bundle("browser-use")
 def test_local_interactive_checks_cover_the_actual_last_revision():
     body = (SKILLS_ROOT / "browser-use/SKILL.md").read_text(encoding="utf-8")
     assert "pageerror" in body and "last edit" in body and "relative paths" in body

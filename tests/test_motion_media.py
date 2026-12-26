@@ -8,6 +8,10 @@ import wave
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("browser-use")
+
 
 MOTION = Path(__file__).parents[1] / "box_agent/skills/browser-use/scripts/check_motion.py"
 

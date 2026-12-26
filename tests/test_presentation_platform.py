@@ -22,6 +22,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+needs_suite = requires_bundle("presentation-suite", source_env="PRESENTATION_PLATFORM_SKILLS")
+
 
 REPO = Path(__file__).resolve().parents[1]
 SKILLS = Path(os.environ.get("PRESENTATION_PLATFORM_SKILLS", str(
@@ -42,6 +46,7 @@ def functions_from(path, names):
     return namespace
 
 
+@needs_suite
 @pytest.mark.parametrize("script", ["render.py", "image_cutout.py"])
 def test_data_lock_imports_work_when_fcntl_is_unavailable(script, monkeypatch):
     monkeypatch.setitem(sys.modules, "fcntl", None)
@@ -54,6 +59,7 @@ def test_data_lock_imports_work_when_fcntl_is_unavailable(script, monkeypatch):
     exec(compile(ast.Module(body=imports, type_ignores=[]), script, "exec"), {})
 
 
+@needs_suite
 @pytest.mark.parametrize("function, variable", [("_render_once", "html"), ("audit_player", "present")])
 def test_static_navigation_encodes_local_paths(function, variable, tmp_path):
     tree = ast.parse((STANDARD / "render.py").read_text(encoding="utf-8"))
@@ -66,6 +72,7 @@ def test_static_navigation_encodes_local_paths(function, variable, tmp_path):
     assert actual == local.resolve().as_uri()
 
 
+@needs_suite
 def test_import_renderer_preserves_playwright_native_cache_default(monkeypatch, clean_browser_env):
     monkeypatch.syspath_prepend(str(STANDARD))
     monkeypatch.setitem(sys.modules, "render_runtime", SimpleNamespace(
@@ -91,6 +98,7 @@ def browser_file(root, relative):
     return target
 
 
+@needs_suite
 @pytest.mark.parametrize("relative", [
     "chromium-1200/chrome-win64/chrome.exe",
     "chromium-1200/chrome-win/chrome.exe",
@@ -106,6 +114,7 @@ def test_standard_discovers_native_windows_cache(relative, tmp_path, monkeypatch
     assert state["_scan_local_chromium"](browser) == str(target)
 
 
+@needs_suite
 def test_standard_keeps_host_browser_override_priority(tmp_path, monkeypatch, clean_browser_env):
     host = browser_file(tmp_path, "host.exe")
     other = browser_file(tmp_path, "other.exe")
@@ -119,6 +128,7 @@ def test_standard_keeps_host_browser_override_priority(tmp_path, monkeypatch, cl
         state["_ensure_browser_available"](None)
 
 
+@needs_suite
 def test_standard_finds_installer_cache_when_native_expected_browser_is_missing(tmp_path, monkeypatch, clean_browser_env):
     target = browser_file(tmp_path / ".cache/ms-playwright", "chromium-1200/chrome-win64/chrome.exe")
     monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
@@ -130,6 +140,7 @@ def test_standard_finds_installer_cache_when_native_expected_browser_is_missing(
     assert state["_scan_local_chromium"](browser) == str(target)
 
 
+@needs_suite
 @pytest.mark.parametrize("key", ["BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", "PPT_SKILL_BROWSER_EXE"])
 def test_dazzle_uses_host_browser_and_rejects_missing_override(key, tmp_path, monkeypatch, clean_browser_env):
     host = browser_file(tmp_path, "host.exe")
@@ -143,6 +154,7 @@ def test_dazzle_uses_host_browser_and_rejects_missing_override(key, tmp_path, mo
         picker()
 
 
+@needs_suite
 @pytest.mark.parametrize("relative", [
     "chromium-1200/chrome-win64/chrome.exe",
     "chromium_headless_shell-1200/chrome-win/headless_shell.exe",
@@ -158,6 +170,7 @@ def test_dazzle_discovers_configured_platform_cache(relative, tmp_path, monkeypa
     assert picker() == str(target)
 
 
+@needs_suite
 def test_dazzle_skips_other_platforms_in_shared_cache(tmp_path, monkeypatch, clean_browser_env):
     target = browser_file(tmp_path, "chromium-1200/chrome-win64/chrome.exe")
     browser_file(tmp_path, "chromium-1200/chrome-linux64/chrome")
@@ -167,11 +180,13 @@ def test_dazzle_skips_other_platforms_in_shared_cache(tmp_path, monkeypatch, cle
     assert picker() == str(target)
 
 
+@needs_suite
 def test_dazzle_preserves_default_playwright_selection(clean_browser_env):
     picker = functions_from(DAZZLE, {"chromium_executable_path"})["chromium_executable_path"]
     assert picker() is None
 
 
+@needs_suite
 @pytest.mark.parametrize("exitcode, emit_png", [(0, True), (7, False), (0, False)])
 def test_doctor_exercises_renderer_and_propagates_failure(tmp_path, monkeypatch, exitcode, emit_png):
     standard = tmp_path / "standard"
@@ -217,6 +232,7 @@ def test_installer_finds_git_bash_in_standard_install_layouts(tmp_path, git_layo
     assert Path(_git_bash_path(str(git))) == bash
 
 
+@needs_suite
 @pytest.mark.parametrize("layout", ["Scripts/python.exe", "bin/python"])
 def test_installer_selects_actual_normalize_interpreter(layout, tmp_path):
     source = (STANDARD / "install.sh").read_text(encoding="utf-8")
@@ -265,6 +281,7 @@ def test_file_lock_serializes_real_processes_and_releases(tmp_path):
     assert free.returncode == 0, free.stderr
 
 
+@needs_suite
 def test_cutout_catalog_serializes_parallel_writers(tmp_path):
     # Exercise the actual catalog writer without loading unrelated OpenCV code.
     assets = tmp_path / "assets"

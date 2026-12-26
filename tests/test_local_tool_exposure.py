@@ -1,7 +1,6 @@
 """Direct and discoverable local tools read their original state owners."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -125,18 +124,16 @@ def test_trusted_requirement_and_skill_hints_only_expose_allowed_real_tools(tmp_
     ("hyperframes-video", {"append_file"}),
     ("hyperframes-video-director", {"append_file"}),
     ("roadmap", set()),
+    ("ppt-fast", {"append_file", "query_jsonl", "report_execution_result"}),
 ])
-def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp_path, skill_name, expected):
+def test_skill_hints_expose_only_declared_tools(tmp_path, skill_name, expected):
     available = {
         "append_file", "obsidian_create_note", "obsidian_update_note", "obsidian_daily_note",
-        "sandbox_status", "todo_read", "todo_write",
+        "sandbox_status", "todo_read", "todo_write", "query_jsonl", "report_execution_result",
     }
     agent = Agent(llm_client=object(), system_prompt="test",
                   tools=[LocalTool(name) for name in sorted(available)], workspace_dir=str(tmp_path))
-    skill_path = Path(__file__).parents[1] / "box_agent" / "skills" / skill_name / "SKILL.md"
-    original_method = skill_path.read_text(encoding="utf-8")
-    assert all(name in original_method for name in expected)
-    agent.activate_skill_instructions(skill_name, original_method)
+    agent.activate_skill_instructions(skill_name, "Use append_file and sandbox_status if allowed.")
     assert visible(agent) == frozenset({"tool_search", *expected})
 
 

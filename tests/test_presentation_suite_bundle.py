@@ -11,6 +11,8 @@ import sys
 import pytest
 import yaml
 
+from tests.skill_bundles import requires_bundle
+
 
 REPO = Path(__file__).resolve().parents[1]
 SUITE = REPO / "box_agent/skills/presentation-suite"
@@ -18,6 +20,7 @@ MODULES = {"entry", "story", "tools", "standard", "dazzle", "doctor"}
 NAMES = {f"sn-ppt-{name}" for name in MODULES}
 
 
+@requires_bundle("presentation-suite")
 def test_six_internal_methods_keep_independent_roots_and_no_unused_backends():
     paths = list((SUITE / "skills").glob("*/SKILL.md"))
     assert {path.parent.name for path in paths} == NAMES
@@ -28,6 +31,7 @@ def test_six_internal_methods_keep_independent_roots_and_no_unused_backends():
     assert not list(SUITE.rglob("workbench-runtime"))
 
 
+@requires_bundle("presentation-suite")
 def test_entry_routes_static_and_dynamic_without_missing_methods():
     entry = (SUITE / "skills/sn-ppt-entry/SKILL.md").read_text()
     for retired in ("web_html", "web_postprocess", "旧 `creative`", "恢复旧静态任务"):
@@ -46,6 +50,7 @@ def test_entry_routes_static_and_dynamic_without_missing_methods():
         assert references <= NAMES, (path.relative_to(SUITE), references - NAMES)
 
 
+@requires_bundle("presentation-suite")
 def test_provenance_covers_every_file_and_records_integration_changes():
     source = json.loads((SUITE / "source.json").read_text())
     assert source["revision"] == "e82cdb296b880a79a50711bc2937bf70b2222dc3"
@@ -67,6 +72,7 @@ def test_provenance_covers_every_file_and_records_integration_changes():
         assert re.fullmatch(r"[a-f0-9]{64}", record["source_sha256"])
 
 
+@requires_bundle("presentation-suite")
 def test_fonts_and_exporter_imports_remain_resolvable():
     fonts = REPO / "box_agent/assets/fonts"
     catalog = json.loads((fonts / "catalog.json").read_text())["fonts"]
@@ -98,6 +104,7 @@ def test_fonts_and_exporter_imports_remain_resolvable():
         assert (SUITE / relative).is_file()
 
 
+@requires_bundle("presentation-suite")
 def test_static_echarts_notices_ship_with_original_sources_and_resolvable_paths():
     provenance = json.loads((SUITE / "source.json").read_text())
     notice = (SUITE / "THIRD_PARTY_NOTICES.md").read_text()
@@ -118,6 +125,7 @@ def test_static_echarts_notices_ship_with_original_sources_and_resolvable_paths(
     assert "does not grant a license to SN-owned code" in notice
 
 
+@requires_bundle("presentation-suite")
 def test_doctor_checks_the_shipped_static_and_dynamic_renderers(monkeypatch, capsys):
     namespace = runpy.run_path(str(SUITE / "skills/sn-ppt-doctor/ppt_doctor/check_environment.py"))
     main = namespace["main"]
@@ -151,6 +159,7 @@ def test_doctor_checks_the_shipped_static_and_dynamic_renderers(monkeypatch, cap
     assert "python_pptx" not in report
 
 
+@requires_bundle("presentation-suite")
 def test_git_source_packaging_includes_all_vendored_resources():
     source = json.loads((SUITE / "source.json").read_text())
     paths = [str((SUITE / relative).relative_to(REPO)) for relative in source["files"]]
@@ -160,6 +169,7 @@ def test_git_source_packaging_includes_all_vendored_resources():
     assert not checked.stdout.strip(), checked.stdout
 
 
+@requires_bundle("presentation-suite")
 def test_dynamic_method_uses_box_native_tools_and_common_media_fallback():
     dynamic = (SUITE / "skills/sn-ppt-dazzle/SKILL.md").read_text()
     assert "inspect_images" in dynamic and "generate_image" in dynamic
@@ -169,6 +179,7 @@ def test_dynamic_method_uses_box_native_tools_and_common_media_fallback():
     assert "Google Fonts" not in dynamic
 
 
+@requires_bundle("presentation-suite")
 def test_bundled_image_inspection_instructions_use_the_public_tool_arguments():
     contract = (SUITE / "skills/sn-ppt-standard/references/box-agent-tool-contract.md").read_text()
     assert "inspect_images(image_paths=[...], question=...)" in contract
@@ -238,6 +249,7 @@ def test_sync_uses_pinned_tracked_content_and_repeats_without_local_state(source
         assert (destination / path).read_bytes() == (REPO / record["input_path"]).read_text(encoding="utf-8").encode("utf-8")
 
 
+@requires_bundle("presentation-suite")
 def test_refresh_removes_only_fonts_that_already_moved_to_runtime(tmp_path):
     namespace = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     refresh = namespace["refresh_host_overlays"]
@@ -309,6 +321,7 @@ def test_upstream_route_drift_requires_review_before_overlay():
         overlay("skills/sn-ppt-story/SKILL.md", b"unreviewed upstream routing changes")
 
 
+@requires_bundle("presentation-suite")
 def test_static_runtime_upgrade_requires_matching_license_review():
     overlay = _sync_function().__globals__["_apply_integration_overlay"]
     relative = "skills/sn-ppt-standard/assets/vendor/echarts.min.js"
@@ -318,6 +331,7 @@ def test_static_runtime_upgrade_requires_matching_license_review():
         overlay(relative, data.replace(b'5.5.0', b'5.6.0'))
 
 
+@requires_bundle("presentation-suite")
 def test_completed_export_directory_refresh_is_idempotent(tmp_path):
     namespace = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     source = json.loads((SUITE / "source.json").read_text())
@@ -380,6 +394,7 @@ def _image_recovery_overlay():
     return runpy.run_path(str(REPO / "scripts/presentation_suite_overlays/image_inspection_recovery.py"))
 
 
+@requires_bundle("presentation-suite")
 def test_image_recovery_refresh_preserves_rules_and_repeats_without_changes(tmp_path, monkeypatch):
     sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     overlay = _image_recovery_overlay()
@@ -418,6 +433,7 @@ def test_image_recovery_refresh_preserves_rules_and_repeats_without_changes(tmp_
     assert marker.read_bytes() == first_marker
 
 
+@requires_bundle("presentation-suite")
 def test_overlay_refresh_rejects_uncommitted_candidate_markers(tmp_path):
     sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     source = json.loads((SUITE / "source.json").read_text())
@@ -430,6 +446,7 @@ def test_overlay_refresh_rejects_uncommitted_candidate_markers(tmp_path):
     assert marker.read_bytes() == before
 
 
+@requires_bundle("presentation-suite")
 def test_windows_overlay_requires_full_sync_without_blessing_missing_helpers(tmp_path):
     sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     source = json.loads((SUITE / "source.json").read_text())
@@ -484,6 +501,7 @@ def _chromium_preparation_sources():
     return overlay, sources
 
 
+@requires_bundle("presentation-suite")
 def test_chromium_preparation_refresh_is_reproducible_and_rejects_drift(tmp_path):
     sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     overlay, sources = _chromium_preparation_sources()
@@ -513,6 +531,7 @@ def test_chromium_preparation_refresh_is_reproducible_and_rejects_drift(tmp_path
             overlay["apply"](relative, b"unreviewed upstream source")
 
 
+@requires_bundle("presentation-suite")
 def test_full_sync_applies_chromium_preparation(source_repo, tmp_path, monkeypatch):
     sync, repo, _ = source_repo
     overlay, sources = _chromium_preparation_sources()

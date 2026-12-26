@@ -8,6 +8,10 @@ import shutil
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-suite", source_env="PRESENTATION_STANDARD_SOURCE")
+
 
 STANDARD = Path(os.environ.get(
     "PRESENTATION_STANDARD_SOURCE",

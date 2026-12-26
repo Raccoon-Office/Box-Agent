@@ -8,11 +8,16 @@ import subprocess
 from PIL import Image
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
 
 THREE = Path(__file__).parents[1] / 'box_agent/skills/hyperframes-video-director/scripts/three.py'
 PYTHON = os.getenv('BOX_AGENT_TEST_PYTHON')
-pytestmark = pytest.mark.skipif(not (PYTHON and shutil.which('ffmpeg') and shutil.which('ffprobe')),
-                                reason='requires the managed browser, Python and FFmpeg')
+pytestmark = [
+    pytest.mark.skipif(not (PYTHON and shutil.which('ffmpeg') and shutil.which('ffprobe')),
+        reason='requires the managed browser, Python and FFmpeg'),
+    requires_bundle("hyperframes-video-director")
+]
 
 
 def project(root, *, seek='', render='', setup='', check='return [];', **options):

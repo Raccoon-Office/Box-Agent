@@ -8,6 +8,10 @@ import subprocess
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-suite", source_env="PRESENTATION_STANDARD_SOURCE")
+
 
 REPO = Path(__file__).resolve().parents[1]
 STANDARD = Path(os.environ.get(

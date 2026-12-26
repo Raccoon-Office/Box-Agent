@@ -7,6 +7,10 @@ import sys
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("hyperframes-video-director")
+
 
 VERIFY = Path(__file__).parents[1] / 'box_agent/skills/hyperframes-video-director/scripts/verify.py'
 

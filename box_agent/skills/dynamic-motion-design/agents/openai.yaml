@@ -1,5 +1,0 @@
-interface:
-  display_name: "dynamic-motion-design"
-  short_description: "从主题策划到 AI 图片、SEKO 视频和滚动网页的一体化制作"
-  brand_color: "#B85C3C"
-  default_prompt: "Use $dynamic-motion-design to build an immersive motion-driven visual story from my subject, with SEKO generating the video clips."

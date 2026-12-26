@@ -34,16 +34,15 @@ def test_linux_runtime_pins_openai_to_utf8_header_compatible_version() -> None:
     assert 'openai.__version__ == "2.8.0"' in dockerfile
 
 
-def test_ppt_skill_and_runtimes_install_the_same_pdf_backend() -> None:
+def test_runtimes_install_the_same_pdf_backend() -> None:
     try:
         import tomllib
     except ImportError:  # Python 3.10
         import tomli as tomllib
 
     root = build_runtime.PROJECT_ROOT
-    entry = root / "box_agent/skills/presentation-design/skills/sn-ppt-design-entry/requirements.txt"
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    for packages in (entry.read_text().splitlines(), project["project"]["optional-dependencies"]["runtime"],
+    for packages in (project["project"]["optional-dependencies"]["runtime"],
                      build_runtime._SANDBOX_BUNDLED_PACKAGES):
         assert [pkg for pkg in packages if pkg.lower().startswith("pymupdf")] == ["pymupdf>=1.24.3,<2"]
 

@@ -194,7 +194,7 @@ def test_runtime_assembly_keeps_config_and_skills_beside_bin(tmp_path, monkeypat
     pairs = list(zip(captured, captured[1:]))
     assert ("--collect-data", "box_agent.mcp_servers") in pairs
     runtime = archive.parent / "box-agent-runtime"
-    assert renderer_installs == [(runtime, *target.split("-", 1))]
+    assert not renderer_installs  # This fixture has no presentation-design bundle.
     assert (runtime / "bin/box-agent-acp").read_bytes() == b"frozen program"
     assert verify_linux_runtime._verify_external_resources(runtime) == runtime / "config/config-example.yaml"
     with tarfile.open(archive) as handle:

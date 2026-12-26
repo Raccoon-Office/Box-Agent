@@ -1,7 +1,6 @@
 """The same routing contract reaches parent/child requests through every host."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +21,6 @@ from box_agent.tools import mcp_tool_catalog
 from box_agent.tools.mcp_loader import MCPTool
 
 
-SKILLS_ROOT = Path(__file__).parents[1] / "box_agent" / "skills"
 WEB_TOOLS = frozenset({
     "web_search", "web_extract", "managed_browser_navigate", "managed_browser_snapshot",
     "user_browser_open_tab_and_read", "user_browser_snapshot", "tool_search",
@@ -90,7 +88,13 @@ async def test_utility_sessions_without_web_or_discovery_receive_no_web_policy(t
 ])
 async def test_loading_either_or_both_skills_keeps_one_runtime_routing_contract(tmp_path, skills):
     parent, _ = await assemble(tmp_path, "acp", WEB_TOOLS)
-    loader = SkillLoader(sources=[(SKILLS_ROOT, "builtin")])
+    for name in skills:
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Web research\n---\nFollow shared **Web Access Routing**."
+        )
+    loader = SkillLoader(sources=[(tmp_path, "user")])
     loader.discover_skills()
     rendered = build_auto_loaded_skills_prompt(loader, parent, skills)
     assert set(skills).issubset(rendered.loaded_names)

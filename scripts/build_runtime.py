@@ -154,7 +154,7 @@ def install_ppt_design_dependencies(runtime_dir: Path, plat: str, arch: str) -> 
 def assemble_runtime_resources(project_root: Path, runtime_dir: Path, plat: str, arch: str, *, dependency_image: bool = False) -> None:
     """Stage clean Skill sources, then install the renderer for the target platform."""
     copy_runtime_resources(project_root, runtime_dir, dependency_image=dependency_image)
-    if not dependency_image:
+    if not dependency_image and (runtime_dir / "skills/presentation-design").is_dir():
         install_ppt_design_dependencies(runtime_dir, plat, arch)
 
 
@@ -826,7 +826,8 @@ def build_runtime(
         image_contract = check_dependency_image_manifest(dependency_image_manifest, PROJECT_ROOT)
     require_supported_build_process(plat, arch)
     if plat == "darwin":
-        print("[mac-preflight] " + json.dumps(check_node_environment(PROJECT_ROOT)), flush=True)
+        if (PROJECT_ROOT / "box_agent/skills/presentation-design").is_dir():
+            print("[mac-preflight] " + json.dumps(check_node_environment(PROJECT_ROOT)), flush=True)
         check_disk_space(output_dir)
     if plat in {"darwin", "linux"}:
         external_python_sandbox = True

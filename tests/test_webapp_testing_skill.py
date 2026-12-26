@@ -1,5 +1,9 @@
 from pathlib import Path
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("webapp-testing")
+
 
 SKILL_ROOT = (
     Path(__file__).resolve().parents[1]

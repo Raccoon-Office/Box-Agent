@@ -11,6 +11,10 @@ import pytest
 
 from box_agent.tools.skill_loader import SkillLoader
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("_midu_shared")
+
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 MIDU_SKILL_NAMES = {

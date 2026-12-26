@@ -12,6 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-suite")
+
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"

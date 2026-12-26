@@ -19,13 +19,11 @@ from box_agent.tools.skill_preload import (
 
 
 @pytest.mark.parametrize(("query", "name"), [
-    ("做一份 12 页新员工入职培训 PPT", "pptx"),
+    ("做一份 12 页新员工入职培训 PPT", "ppt-fast"),
     ("帮我修改 Word 文档", "docx"),
     ("新建一个 Excel 表格", "xlsx"),
     ("请分析这个 PDF", "pdf"),
-    ("用浏览器打开网页", "browser-use"),
-    ("生成未来三个月路线图，按团队分泳道", "roadmap"),
-    ("Create a market research presentation", "research-synthesis"),
+    ("Create a market research presentation", "ppt-fast"),
 ])
 def test_matching_a_skill_recommends_metadata_without_selecting_it(query, name):
     root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
