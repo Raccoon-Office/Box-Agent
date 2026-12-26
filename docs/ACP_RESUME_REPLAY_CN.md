@@ -151,7 +151,7 @@ sequenceDiagram
 
 ## 日志到 ACP 的转换
 
-`resume` 与 `load` 共用 `_replay_session_history()`。流程如下：
+按 `replayFromTurnId` 回放的 `resume` 与 `load` 共用 `_replay_session_history()`。分页 `resume` 使用 `_meta.replayFrom.type = "cursor"` 和 `history_page()`，只读取授权会话的历史快照。两条路径共用轮次定位和消息转换逻辑。
 
 ```text
 Session Log JSONL
@@ -170,6 +170,11 @@ Session Log JSONL
 | assistant/message 的正文 | agent_message_chunk | 保存的完整正文作为文本发送，不复现原始 token 分片 |
 | assistant/message 的 tool_calls | tool_call | `id → toolCallId`，`function.name → title`，参数对象 `function.arguments → rawInput` |
 | tool/result | tool_call_update | 关联原 toolCallId，结果转换为文本内容；保存的 error 或 `result.success=false` 对应 failed，否则 completed |
+| turn/skill_usage | tool_call_update | 原始输入之后附加一条 `rawOutput.type = "turn_usage"` 的 v3 技能明细。同轮补充输入不增加回执或页边界。 |
+
+技能明细用于展示。按原 `turnId` 合并有效日志中的成功回执，以 `invocationId` 去重。返回 `acpSessionId`、`turnId`、`skills`、`skillInvocations` 和可用的 `taskId`。回放沿用历史 `eventId` 规则，传入的 `replayRequestId` 随通知返回。客户端按轮替换历史快照。不要再次执行工具、累计用量或触发结算。
+
+已确认没有成功调用时返回空数组。缺少记录的历史不发送该通知，不从技能选择、工具名或费用推断成功调用。旧日志无需迁移。
 
 每个 update 的 `_meta` 包含：
 

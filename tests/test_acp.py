@@ -4035,6 +4035,9 @@ async def test_acp_explicit_missing_required_diagnostic_does_not_report_successf
     payloads = [u.update.rawOutput for u in conn.updates if isinstance(getattr(u.update, "rawOutput", None), dict)]
     assert not any(p.get("type") == "skills_usage" for p in payloads)
     assert all(p.get("skillInvocations", []) == [] for p in payloads if p.get("type") == "turn_usage")
+    from tests.test_acp_session_query import page
+    _, replay = await page(adapter, tmp_path, session.sessionId)
+    assert [u["rawOutput"]["skillInvocations"] for u in replay if "rawOutput" in u] == [[]]
 
 
 @pytest.mark.asyncio
@@ -6168,6 +6171,9 @@ async def test_acp_skill_invocations_are_idempotent_and_keep_context(
         for item in payload["skillInvocations"]
     }
     assert invocation_ids == {invocation["invocationId"]}
+    from tests.test_acp_session_query import page
+    _, replay = await page(agent, tmp_path, session.sessionId)
+    assert [u["rawOutput"]["skillInvocations"] for u in replay if "rawOutput" in u] == [final_invocations]
     assert all(
         item["skillName"] != "missing-skill"
         for payload in turn_usage_outputs
