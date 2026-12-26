@@ -5,6 +5,28 @@ keywords: [excel, xlsx, xls, xlsm, csv, tsv, spreadsheet, formula, 表格, 电�
 license: Proprietary. LICENSE.txt has complete terms
 ---
 
+## New workbooks with tables and formulas
+
+For a new editable workbook, follow this short path unless the user requires a special format.
+
+1. After input validation, build the complete file in one self-contained Python script using openpyxl. Save directly to the requested new path with `wb.save(path)` before any optional preview. Keep tests in scratch space. For a replacement, validate a copy first. Use ordinary ranges, row-one headers unless otherwise requested, readable widths, simple styles, formulas and native charts. Omit unrequested title bands, navigation, print tuning, custom XML, cache injection and packaging helpers.
+2. During the same pass compute independent controls from the original records. Write a small JSON manifest programmatically. Reopen the saved file once to check sheet names, dimensions and native chart links. Check explanation examples against their actual record IDs. Keep explanatory formulas as plain text.
+3. Run the supplied `python scripts/validate_xlsx.py report.xlsx --expect checks.json` directly. It recalculates a temporary copy and checks every formula for errors. Use `cells` to compare entire rectangular blocks in one run, including each detail row and each summary, instead of writing your own recalculation or cache reader. For example, for a two-row source with units in B and price in C:
+
+```python
+import json
+from pathlib import Path
+checks = {
+    "columns": {"header": ["Sales", "A1:D1"], "expected": ["ID", "Units", "Price", "Amount"]},
+    "inputs": {"cells": ["Sales", "A2:C3"], "expected": [[key, qty, price] for key, qty, price in records]},
+    "amounts": {"cells": ["Sales", "D2:D3"], "formulas": True,
+                "expected": [[qty * price] for key, qty, price in records]},
+}
+Path("checks.json").write_text(json.dumps(checks), encoding="utf-8")
+```
+
+Use actual bounds and a two-dimensional array of numbers or strings. Add independent totals and required edit scenarios as described below. A missing cached value from openpyxl before recalculation is normal. Use the validator's status and first differing cell. Check the saved input against the source before changing formulas. Keep the validator intact. Once all requested checks pass, publish the workbook. Do not rebuild to fill caches or render a PDF unless requested.
+
 # Requirements for Outputs
 
 ## All Excel files
@@ -98,10 +120,17 @@ finally:
     workbook.close()
 ```
 
+### Native charts and repair checks
+
+- Build native charts from worksheet ranges. After saving, reopen the workbook and verify category and value references against the actual table, including first and last rows. Recalculate and compare the plotted totals with independent controls.
+- Keep the last checked workbook intact. Try changes on a scratch copy and replace the target only after it passes the same checks. Never replace live references with cached values to improve a preview.
+- A PDF export can clip charts or misrender labels. Unless a print layout was requested, do not repeatedly tune PDF output. If a preview looks wrong, check the saved ranges, series and anchors directly. Fix confirmed workbook defects together, recheck the changed parts and disclose any remaining visual uncertainty.
+
 ### Excel table and AutoFilter compatibility
 
 - Never set `worksheet.auto_filter.ref` on a range that overlaps an Excel `Table` on the same worksheet. A table owns its own filter definition; writing both filters over the same cells creates an OOXML package that Excel repairs by deleting the table/filter.
-- For a formatted, filterable data region, prefer a `Table` and omit `worksheet.auto_filter.ref`:
+- Keep requested header rows fixed. With XlsxWriter and headers in row 1, data rows excluding headers, use `sheet.add_table(0, 0, len(rows), len(headers) - 1, options)`. Both end indices are inclusive and zero-based. If extra columns appear, correct the generator bounds and reopen the sheet. For an optional table, a plain formatted range with a filter can avoid repeated XML repairs.
+- For an openpyxl table, omit `worksheet.auto_filter.ref`. For example
   ```python
   table = Table(displayName="DataTable", ref="A1:C11")
   sheet.add_table(table)
@@ -113,7 +142,8 @@ finally:
 - On `invalid`, isolate the first failure, fix its cause and rerun the checks on the replacement. If the same failure persists, test a minimal example before rewriting. On `unverified` because no calculator (LibreOffice) is available, do not drive another spreadsheet app (Excel, Numbers, osascript/AppleScript), install one, or rerun the validator. Verify once in Python instead: reload with openpyxl, confirm each required cell holds the intended formula and that its references cover the right sheet, header column and full data range, and recompute the expected values from the source data with pandas. Then deliver and say that the formulas calculate when the file is opened and were checked by reference and independent recomputation, not by a calculator. For other `unverified` reasons, verify independently or disclose the gap. Never claim a failed or unchecked requirement passed. Separately verify date eligibility, chart data and requested layout.
 
 - Store quantities, rates and amounts as numbers, including CSV imports. Keep identifiers as text. Review `numeric_text` warnings even when formulas calculate. Include required numeric input totals in `--expect` to reject text cells.
-- When explaining a formula's behavior beyond the observed data, test the relevant combination of inputs. Add a named check to the same `--expect` file, e.g. `{"minimum_fee":{"set_inputs":[["Plan","B2",0]],"ranges":[["Plan","D2"]],"expected":5}}`. Each scenario recalculates a separate temporary .xlsx copy. Use existing input cells and formula outputs. Derive the expected result from the requested rule, then compare the explanation to the measured result. Never change the original to run a scenario.
+- Before debugging the calculation engine, look up the record ID in the saved sheet and compare the first mismatching row's inputs with the source. Titles and headers shift row numbers. Apply scenario edits only via `set_inputs` on temporary copies. Keep the baseline inputs unchanged.
+- For explanations use actual source rows where possible. For behavior beyond the observed data, test one representative case per distinct rule. Add a named check to the same `--expect` file, e.g. `{"minimum_fee":{"set_inputs":[["Plan","B2",0]],"ranges":[["Plan","D2"]],"expected":5}}`. Each scenario recalculates a separate temporary .xlsx copy. Use existing input cells and formula outputs. Derive the expected result from the requested rule, then compare the explanation to the measured result. Never change the original to run a scenario.
 
 ## Reading and analyzing data
 

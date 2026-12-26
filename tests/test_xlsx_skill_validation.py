@@ -657,3 +657,103 @@ def test_named_header_check_reopens_the_complete_ordered_range(tmp_path):
         assert path.read_bytes() == original
     checks["columns"]["header"][1] = "A2:B3"
     assert VALIDATOR.validate_workbook(path, checks)["status"] != "valid"
+
+
+def test_saved_chart_references_must_not_contain_unresolved_row_placeholders(tmp_path):
+    from openpyxl.chart import BarChart, Reference
+
+    path = tmp_path / "chart.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Sales {US}"
+    sheet.append(["A", 10])
+    sheet.append(["B", 20])
+    chart = BarChart()
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=2))
+    sheet.add_chart(chart, "D1")
+    book.save(path)
+    assert VALIDATOR.validate_workbook(path)["status"] == "valid"
+    chart.series[0].val.numRef.f = "'Sales {US}'!$B${start}:$B${end}"
+    book.save(path)
+    report = VALIDATOR.validate_workbook(path)
+    assert report["status"] == "invalid"
+    assert report["issues"][0]["code"] == "invalid_chart_reference"
+
+
+def test_invalid_scenario_range_does_not_launch_recalculation(tmp_path, monkeypatch):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Stock"
+    sheet["A1"] = 2
+    sheet["B1"] = "=A1*2"
+    path = tmp_path / "check.xlsx"
+    book.save(path)
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: pytest.fail("invalid scenario ran"))
+    with pytest.raises(ValueError, match="B1"):
+        VALIDATOR._scenario_total(path, [["Stock", "A1", 5]], [["Stock", "Stock!B1"]])
+    assert load_workbook(path).active["A1"].value == 2
+
+
+def test_xlsx_table_example_uses_inclusive_bounds_and_separates_row_ids():
+    loader = SkillLoader(REPO_ROOT / "box_agent" / "skills")
+    loader.discover_skills()
+    skill = loader.get_skill("xlsx")
+    assert skill is not None
+    assert "sheet.add_table(0, 0, len(rows), len(headers) - 1, options)" in skill.content
+    assert "look up the record ID" in skill.content
+    assert "Keep the baseline inputs unchanged" in skill.content
+
+
+def test_cells_compare_each_saved_input_and_recalculated_formula_once(tmp_path, monkeypatch):
+    path = tmp_path / "sales.xlsx"
+    book = Workbook()
+    for row in [["id", "qty", "cost"], ["01", 3, "=B2*2"], ["02", 4, "=B3*2"]]:
+        book.active.append(row)
+    book.save(path)
+    saved = path.read_bytes()
+    calls = []
+    calc = Workbook()
+
+    def recalculate(source, stack):
+        calls.append(source)
+        return calc
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalculate)
+    checks = {
+        "source": {"cells": ["Sheet", "A2:B3"], "expected": [["01", 3], ["02", 4]]},
+        "cost": {"cells": ["Sheet", "C2:C3"], "expected": [[6], [8]], "formulas": True},
+        "total": {"ranges": [["Sheet", "C2:C3"]], "expected": 14},
+    }
+    calc.active["C2"], calc.active["C3"] = 8, 6
+    report = VALIDATOR.validate_workbook(path, checks)
+    assert calls == [path] and report["totals"]["total"] == 14
+    assert report["status"] == "invalid"
+    issue, = report["issues"]
+    assert issue["code"] == "cell_mismatch" and issue["count"] == 2
+    assert issue["cell"] == "C2" and issue["expected"] == 6 and issue["actual"] == 8
+    calc.active["C2"], calc.active["C3"] = 6, 8
+    assert VALIDATOR.validate_workbook(path, checks)["status"] == "valid"
+    assert path.read_bytes() == saved
+    book.active["C2"] = 6
+    book.save(path)
+    assert "formula" in VALIDATOR.validate_workbook(path, checks)["issues"][0]["message"]
+
+
+@pytest.mark.parametrize("expected", [[], [1], [[1, 2]], [[True]], [["1"]], [[None]], [[float("inf")]]])
+def test_cells_reject_bad_shape_or_type(tmp_path, expected):
+    path = tmp_path / "data.xlsx"
+    book = Workbook()
+    book.active["A1"] = 1
+    book.save(path)
+    check = {"source": {"cells": ["Sheet", "A1"], "expected": expected}}
+    assert VALIDATOR.validate_workbook(path, check)["status"] == "invalid"
+
+
+def test_cells_without_calculator_stay_unverified(tmp_path, monkeypatch):
+    path = tmp_path / "data.xlsx"
+    book = Workbook()
+    book.active["A1"] = "=1+1"
+    book.save(path)
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: (_ for _ in ()).throw(ValueError("missing")))
+    checks = {"cost": {"cells": ["Sheet", "A1"], "expected": [[2]], "formulas": True}}
+    assert VALIDATOR.validate_workbook(path, checks)["status"] == "unverified"

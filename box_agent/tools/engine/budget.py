@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -46,6 +47,7 @@ from .convergence import (
 )
 
 _REPEATED_FAILURE_LIMIT = 3
+_REPAIR_EDIT = b"edit"
 _RECEIPT_ATTEMPTS = 2  # Initial submission and one correction.
 _MAX_TRACKED_FAILURES = 64
 
@@ -118,6 +120,9 @@ class ToolBudgetState:
     script_revisions: dict[str, int] = field(default_factory=dict)
     last_previews: frozenset[str | bytes] = frozenset()
     preview_rounds: int = 0
+    _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
+    _check_reminders: int = 0
+    _check_cooldown: int = 0
     _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
@@ -265,6 +270,8 @@ class ToolBudgetState:
             self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
+            self._recent_checks.clear()
+            self._check_reminders = self._check_cooldown = 0
             self.last_previews = frozenset()
             self.preview_rounds = 0
         for norm_path in extract_user_referenced_image_paths(
@@ -544,6 +551,68 @@ class ToolBudgetState:
                 "读到材料不代表验收通过。"
             )
 
+    def _observe_script_checks(self, name: str, args: Mapping[str, Any], result: ToolResult) -> None:
+        """Surface recurring evidence across successful edits, never infer pass/fail or block work."""
+        if self._check_cooldown:
+            self._check_cooldown -= 1
+            return
+        key = None
+        probe = None
+        if name in {"execute_code", "bash"}:
+            command = str(args.get("code") or args.get("command") or "")
+            probe = sha256((name + "\0" + command).encode("utf-8", errors="replace")).digest()
+            text = (getattr(result, "content", "") or "").strip()
+            if result.success:
+                # A successful rerun resolves this probe, not failures of unrelated commands.
+                for old in tuple(self._recent_checks):
+                    if old and old.startswith(probe):
+                        self._recent_checks.remove(old)
+            elif command:
+                # The outer error may be just an exit code. Compare the diagnostic tail too.
+                detail = text[-96:] or getattr(result, "error", "") or ""
+                key = probe + sha256(detail.encode("utf-8", errors="replace")).digest()
+            if result.success and len(text) >= 96:
+                command = command.casefold()
+                # Render probes often append changing page geometry or scratch paths.
+                preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
+                sample = text[:96] if preview else text
+                key = sha256(sample.encode("utf-8", errors="replace")).digest()
+        edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
+        self._recent_checks.append(_REPAIR_EDIT if edited else key)
+        if key is None:
+            return
+        repeated = self._recent_checks.count(key) >= 3
+        if not repeated:
+            # Repairs can change the traceback on every run of the same failing script.
+            if result.success or probe is None or _REPAIR_EDIT not in self._recent_checks or sum(
+                1 for old in self._recent_checks if old and old.startswith(probe)
+            ) < 4:
+                return
+        self._recent_checks.clear()
+        # Back off on long-running jobs. Never suppress an actual tool call.
+        self._check_cooldown = 16 << min(self._check_reminders, 3)
+        self._check_reminders += 1
+        if not repeated:
+            self.pending_deliverable_guidance.append(
+                "近期同一脚本已失败至少四次，报错在变化。先核对目标文件和最早失败的输入。"
+                "区分用户要求与自加的辅助步骤。若反复修补仍无可用结果，保留已有工作，"
+                "尝试在独立副本用更简单的实现先生成完整成品，再用现有工具核验。不要省略必要检查。"
+            )
+            return
+        if not result.success:
+            self.pending_deliverable_guidance.append(
+                "近期同一脚本调用已三次失败，报错末尾相同。先比较具体报错，区分交付物问题和自检脚本问题。"
+                "只复现首个失败项，核对实际输入和预期值，再决定修改哪一处。"
+                "保留已验证的版本，避免原样重跑整套检查。"
+            )
+            return
+        self.pending_deliverable_guidance.append(
+            "近期有三次脚本返回了相同的内容或相同的预览开头。命令成功不代表成品有改善。"
+            "对照用户要求确认还有哪个具体错误、哪项检查发生了变化。若只是预览差异，"
+            "保留已验证的版本，在副本上试改，核对原文件再决定是否替换。"
+            "若仍有错误，请换一种验证或修复方法。已满足要求就交付，并说明无法核实的部分。"
+        )
+
     def observe_completed_call(
         self,
         tool_name: str,
@@ -555,6 +624,7 @@ class ToolBudgetState:
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
+        self._observe_script_checks(tool_name, arguments, result)
         self.publication_drafts.observe(tool_name, arguments, result)
         self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         keys = getattr(result, "_inspection_keys", ())

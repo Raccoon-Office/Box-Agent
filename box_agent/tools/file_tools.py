@@ -1541,7 +1541,10 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 success=True,
                 content=(
                     f"Accepted chunk {chunk_index} for {target}; "
-                    f"next chunk_index={state.next_index}."
+                    "not committed. The target does not contain this draft yet. "
+                    f"Continue write_file on the same path with chunk_index={state.next_index}. "
+                    'Send the remaining text, or content="" if complete, with final=true on the last chunk. '
+                    "Wait for commit before reading or running the file. Do not use internal staging files."
                 ),
                 raw_output={
                     "type": "write_file_chunk",

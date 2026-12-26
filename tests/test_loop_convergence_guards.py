@@ -1446,3 +1446,79 @@ def test_near_limit_reserves_verification_before_the_actual_tool_cutoff():
     exhausted = near_limit_wrapup_text(300, 300)
     assert "停止调用任何工具" in exhausted
     assert "旧版" in exhausted and "未验证" in exhausted
+
+
+def test_recurrent_script_evidence_survives_successful_intervening_work():
+    budget = ToolBudgetState({}, None, None, 3)
+    evidence = "Category totals and monthly figures\n" + "Sales   17.00\n" * 8
+    for index in range(3):
+        budget.observe_completed_call("bash", {"command": f"make preview-{index}"}, ToolResult(success=True))
+        budget.observe_completed_call(
+            "execute_code", {"code": f"fitz.open('preview-{index}.pdf')"},
+            ToolResult(success=True, content=evidence + f"\npage {index}"),
+        )
+    assert len(budget.pending_deliverable_guidance) == 1
+    assert "开头" in budget.pending_deliverable_guidance[0]
+    assert not budget.deliverable_verified_since_write
+    budget.pending_deliverable_guidance.clear()
+    for _ in range(8):
+        budget.observe_completed_call("execute_code", {"code": "fitz.open('old.pdf')"},
+                                      ToolResult(success=True, content=evidence))
+    assert not budget.pending_deliverable_guidance
+    budget.sync_user_messages([Message(role="user", content="Now check another file")])
+    for _ in range(2):
+        budget.observe_completed_call("execute_code", {"code": "fitz.open('new.pdf')"},
+                                      ToolResult(success=True, content=evidence))
+    assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("execute_code", {"code": "fitz.open('new.pdf')"},
+                                  ToolResult(success=True, content=evidence))
+    assert len(budget.pending_deliverable_guidance) == 1
+
+
+def test_distinct_checks_and_short_success_messages_do_not_trigger_loop_feedback():
+    budget = ToolBudgetState({}, None, None, 3)
+    for index in range(40):
+        for text in ("OK", f"page {index}: " + "content" * 30):
+            budget.observe_completed_call("execute_code", {"code": "fitz.open('new.pdf')"},
+                                          ToolResult(success=True, content=text))
+    assert not budget.pending_deliverable_guidance
+
+
+def test_same_failing_probe_across_edits_warns_without_blocking_or_reusing_stale_failures():
+    budget = ToolBudgetState({}, None, None, 3)
+    probe = {"command": "python verify.py"}
+    failed = ToolResult(success=False, content="invalid range", error="exit 1")
+    success = ToolResult(success=True, content="ok")
+    for step in range(5):
+        budget.observe_completed_call("bash", probe, ToolResult(success=False, content=f"error {step}"))
+    assert not budget.pending_deliverable_guidance
+    for _ in range(2):
+        budget.observe_completed_call("bash", probe, failed)
+    budget.observe_completed_call("bash", probe, success)
+    for _ in range(2):
+        budget.observe_completed_call("bash", probe, failed)
+        budget.observe_completed_call("apply_patch", {}, success)
+    assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("bash", probe, failed)
+    assert "失败" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", probe) == (True, None)
+
+
+def test_changing_script_errors_across_repairs_prompt_one_strategy_review():
+    budget = ToolBudgetState({}, None, None, 3)
+    args = {"command": "python build.py"}
+    for attempt in range(4):
+        assert not budget.pending_deliverable_guidance
+        budget.observe_completed_call("apply_patch", {}, ToolResult(success=True))
+        budget.observe_completed_call("bash", args, ToolResult(success=False, content=f"line {attempt} failed"))
+    assert "四次" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", args) == (True, None)
+
+
+def test_success_or_different_commands_do_not_accumulate_repair_errors():
+    budget = ToolBudgetState({}, None, None, 3)
+    for attempt in range(6):
+        budget.observe_completed_call("apply_patch", {}, ToolResult(success=True))
+        budget.observe_completed_call("bash", {"command": f"run {attempt}"}, ToolResult(success=False, content="error"))
+        budget.observe_completed_call("bash", {"command": "run"}, ToolResult(success=attempt == 3, content=str(attempt)))
+    assert not budget.pending_deliverable_guidance

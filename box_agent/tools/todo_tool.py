@@ -12,6 +12,7 @@ Design:
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -44,12 +45,20 @@ def _todo_snapshot(items: list[dict]) -> dict[str, Any]:
 # ── Shared store ────────────────────────────────────────────
 
 
+def _todo_key(value: str, aliases: dict[str, str]) -> str:
+    value = value.strip()
+    if value.startswith("#") and value[1:].isdigit():
+        return value[1:]
+    return aliases.get(value, value)
+
+
 def _validate_todo_records(items: Any) -> None:
     """Validate todo record shapes without enforcing workflow state."""
     if not isinstance(items, list):
         raise ValueError("Todo data must be a list.")
 
     seen_ids: set[str] = set()
+    aliases: set[str] = set()
     for index, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"Todo #{index} must be an object.")
@@ -65,6 +74,13 @@ def _validate_todo_records(items: Any) -> None:
         if todo_id in seen_ids:
             raise ValueError(f"Duplicate todo id: {todo_id}.")
         seen_ids.add(todo_id)
+        if "alias" in item:
+            alias = item["alias"]
+            if not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", alias):
+                raise ValueError(f"Todo #{todo_id} requires a short symbolic alias.")
+            if alias in aliases:
+                raise ValueError(f"Duplicate todo alias: {alias}.")
+            aliases.add(alias)
 
         task = item.get("task")
         if not isinstance(task, str) or not task.strip():
@@ -103,6 +119,7 @@ def _context_item(item: dict) -> dict[str, Any]:
         task = task[:497] + "..."
     return {
         "id": item.get("id"),
+        **({"alias": item["alias"]} if "alias" in item else {}),
         "task": task,
         "status": item.get("status"),
         "priority": item.get("priority", "medium"),
@@ -194,27 +211,41 @@ class TodoStore:
 
     # -- public API --------------------------------------------------------
 
+    def _aliases(self) -> dict[str, str]:
+        return {row["alias"]: key for key, row in self._items.items() if "alias" in row}
+
     def apply_batch(self, action: str, todos: list[dict]) -> list[dict]:
         """Merge a model-directed batch on copies, then check the entire final state."""
         if action not in ("create", "update") or not isinstance(todos, list) or not todos:
             raise ValueError("Supply create or update and a non-empty todos array.")
         candidate = {key: dict(row) for key, row in self._items.items()}
         next_id = max(map(int, candidate), default=0) + 1
+        aliases = self._aliases()
         touched: set[str] = set()
         now = datetime.now().isoformat()
         for patch in todos:
             if not isinstance(patch, dict) or not all(isinstance(v, str) for v in patch.values()):
                 raise ValueError("Each todo must be an object with string fields.")
             if action == "create":
-                if "id" in patch or "task" not in patch or "status" not in patch:
+                if "task" not in patch or "status" not in patch:
                     raise ValueError("Create requires task and status. Omit id.")
                 key = str(next_id)
                 next_id += 1
                 row = candidate[key] = {"id": key, "created_at": now}
+                # Keep canonical numeric IDs stable for hosts and session recovery.
+                # A supplied number must agree with the allocated ID.
+                if "id" in patch and patch["id"].strip() != key:
+                    alias = patch["id"].strip()
+                    if not alias or alias.startswith("#") or alias.isdigit():
+                        raise ValueError("Omit id on create. Numeric IDs are assigned automatically.")
+                    row["alias"] = alias
             else:
-                key = patch.get("id", "").strip()
+                key = _todo_key(patch.get("id", ""), aliases)
                 if key not in candidate:
-                    raise ValueError("Update requires an existing id. Use todo_read for IDs.")
+                    raise ValueError(
+                        'Each update needs its own existing id. Copy the id from todo_read, '
+                        'e.g. {"id":"1","status":"completed"}.'
+                    )
                 if key in touched:
                     raise ValueError(f"Duplicate todo id: {key}.")
                 if not ({"task", "status", "reason"} & patch.keys()):
@@ -250,7 +281,7 @@ class TodoStore:
         return self.list()
 
     def get(self, todo_id: str) -> dict | None:
-        item = self._items.get(todo_id)
+        item = self._items.get(_todo_key(todo_id, self._aliases()))
         return dict(item) if item is not None else None
 
     def list(self, status: str | None = None) -> list[dict]:
