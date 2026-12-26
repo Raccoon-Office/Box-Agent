@@ -1478,3 +1478,74 @@ async def test_background_session_delete_keeps_session_cookies_and_reports_rejec
     finally:
         peer.release.set()
         await conn.disconnect()
+
+
+async def test_schedule_tools_are_turn_local_and_blocked_before_transport(sdk_connection):
+    from collections import OrderedDict
+
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
+    from box_agent.tools.schedule_policy import scheduled_turn
+
+    _, state = sdk_connection
+    names = ["create_schedule", "update_schedule", "set_schedule_enabled", "run_schedule",
+             "delete_schedule", "list_schedules", "list_schedule_runs", "clone_schedule"]
+
+    @state.server.list_tools()
+    async def tools():
+        return [types.Tool(name=name, inputSchema={"type": "object"}) for name in names]
+
+    def connection(owner, name):
+        return mcp_loader._build_connection(ResolvedMcpServer(
+            name=name, config={"command": "unused", "alwaysLoad": True}, owner=owner,
+            config_id=name, connector_id=None, connector_name=None, source_path="", fingerprint="test",
+        ))
+
+    conn = connection("system", "schedule")
+    other = connection("system", "calendar")
+    user = connection("user", "schedule")
+    try:
+        for server in (conn, other, user):
+            assert await asyncio.wait_for(server.connect(), 5)
+        catalog = MCPToolCatalog()
+        catalog.replace_server("schedule", conn.tools)
+        active = OrderedDict()
+        exposure = MCPToolExposureManager(catalog, active)
+        search = ToolSearchTool(catalog, active)
+        cached = exposure.prepare_tools([])
+        assert len(cached.tools) == len(names)
+        assert (await search.execute(tool_names=["run_schedule", "clone_schedule"])).success
+        with scheduled_turn(True):
+            assert not exposure.prepare_tools([]).tools
+            assert not prepare_tools(conn.tools).targets
+            matches = await search.execute(tool_names=["run_schedule", "clone_schedule"])
+            assert not json.loads(matches.content).get("activated")
+            for tool in cached.tools:
+                assert exposure.validate_call(tool.name, tool.mcp_generation, tool)
+                result = await asyncio.wait_for(tool.invoke({}), 3)
+                assert not result.success and "SCHEDULE_TOOL_UNAVAILABLE" in result.error
+            assert not state.calls
+            for server in (other, user):
+                assert len(prepare_tools(server.tools).targets) == len(names)
+                assert (await asyncio.wait_for(server.tools[0].invoke({}), 3)).success
+        assert len(exposure.prepare_tools([]).tools) == len(names)
+        exposure.enable_stable_prefix(search)
+        prepare_tools([search], tool_exposure=exposure)
+        assert "run_schedule" in str(exposure.pending_bootstrap_descriptions())
+        with scheduled_turn(True):
+            assert "run_schedule" not in str(exposure.pending_bootstrap_descriptions())
+            assert not exposure.is_discoverable(conn.tools[0])
+        exposure.ack_bootstrap_descriptions(exposure.pending_bootstrap_descriptions())
+        previous = prepare_tools([search], tool_exposure=exposure)
+        assert len(previous.route_refs) == len(names)
+        with scheduled_turn(True):
+            assert not prepare_tools([search], tool_exposure=exposure).route_refs
+            assert all(previous.validate_routed_call(name) for name in previous.route_refs.values())
+        assert prepare_tools([search], tool_exposure=exposure).route_refs == previous.route_refs
+        assert (await asyncio.wait_for(conn.tools[0].invoke({}), 3)).success
+        added = next(tool for tool in conn.tools if tool.remote_name == "clone_schedule")
+        assert (await asyncio.wait_for(added.invoke({}), 3)).success
+        assert state.calls == [("create_schedule", {})] * 3 + [("clone_schedule", {})]
+    finally:
+        for server in (conn, other, user):
+            await server.disconnect()

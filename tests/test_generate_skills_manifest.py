@@ -34,7 +34,6 @@ EXPECTED_BUILTIN_SKILLS = {
     "research-synthesis": "research-synthesis/SKILL.md",
     "recommend-connectors": "recommend-connectors/SKILL.md",
     "roadmap": "roadmap/SKILL.md",
-    "scheduled-task": "scheduled-task/SKILL.md",
 }
 
 

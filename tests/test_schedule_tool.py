@@ -161,10 +161,13 @@ async def test_invalid_trigger_type_fails(tool):
 # ── Skill discovery via the real builtin manifest (feedback ①) ──
 
 
-def test_scheduled_task_skill_is_discoverable():
+def test_scheduled_task_skill_is_excluded_from_builtin_discovery():
     skills_dir = Path(__file__).resolve().parent.parent / "box_agent" / "skills"
     loader = SkillLoader(sources=[(skills_dir, "builtin")])
     loader.discover_skills()
     skill = loader.get_skill("scheduled-task")
-    assert skill is not None, "scheduled-task must be listed in _manifest.json"
-    assert "scheduled-task" in loader.list_skills()
+    assert skill is None
+    assert "scheduled-task" not in loader.list_skills()
+    assert loader.get_skill("scheduled-task", include_disabled=True) is None
+    expert = loader.with_expert_skill_sources(["scheduled-task"])
+    assert expert.get_skill("scheduled-task", include_disabled=True) is None

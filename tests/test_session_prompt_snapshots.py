@@ -46,7 +46,7 @@ SKILL_RUNTIME_MARKER = "## Skill Runtime Context\n<skill runtime facts>"
 # Tool names a default session registers (plus ripgrep-backed grep/glob and a
 # configured image service). Prompts only mention tools the session has.
 FULL_TOOLS = frozenset("""
-    append_file bash create_scheduled_task edit_file execute_code extract_email_attachment
+    append_file bash edit_file execute_code extract_email_attachment
     generate_image get_skill glob goal_read goal_write grep inspect_images job_kill job_list job_output
     list_skills mcp_config memory_read memory_search
     memory_write publish_artifact query_jsonl read_email read_file report_execution_result

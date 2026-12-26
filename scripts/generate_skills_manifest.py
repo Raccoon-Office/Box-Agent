@@ -65,7 +65,6 @@ BUILTIN_SKILL_NAMES: frozenset[str] = frozenset(
         "sn-ppt-dsl",
         "research-synthesis",
         "roadmap",
-        "scheduled-task",
     }
 )
 

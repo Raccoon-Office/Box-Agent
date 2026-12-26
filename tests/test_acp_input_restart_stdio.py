@@ -54,11 +54,12 @@ async def _check_selected_hardlink(repository, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method, replay_meta", [
-    ("session/load", {}), ("session/resume", {}),
-    ("session/resume", {"replayFromTurnId": "original-turn"}),
+@pytest.mark.parametrize("method, replay_meta, session_meta", [
+    ("session/load", {}, None), ("session/resume", {}, None),
+    ("session/resume", {"replayFromTurnId": "original-turn"}, None),
+    ("session/resume", {}, {"scheduleTaskId": "task-a"}),
 ])
-async def test_sdk_restart_restores_history_with_method_specific_replay(method, replay_meta):
+async def test_sdk_restart_restores_history_with_method_specific_replay(method, replay_meta, session_meta):
     repository = Path(__file__).resolve().parents[1]
     workspace = repository / 'workspace'
     workspace.mkdir(exist_ok=True)
@@ -76,7 +77,7 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
         try:
             initialized = await first.initialize()
             assert initialized['agentCapabilities']['loadSession'] is True
-            identifier = await first.session_new(cwd=str(cwd))
+            identifier = await first.session_new(cwd=str(cwd), meta=session_meta)
             await first.session_prompt(identifier, 'earlier turn', meta={'turnId': 'earlier-turn'})
             await first.session_prompt(identifier, [{'type': 'text', 'text': 'fixture:file_inputs'},
                 {'type': 'resource_link', 'uri': file.as_uri(), 'name': file.name}], meta={'turnId': 'original-turn'})
@@ -96,6 +97,7 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
             before = calls()
             listed = await second.request("session/list", {"cwd": str(cwd)})
             assert [item["sessionId"] for item in listed["sessions"]] == [identifier]
+            assert listed["sessions"][0].get("_meta") == session_meta
             assert initialized["_meta"]["sessionHistory"]["resumePaging"] is True
             receipt = await second.request("session/resume", {
                 "sessionId": identifier, "cwd": str(cwd),

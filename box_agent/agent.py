@@ -699,7 +699,7 @@ class Agent:
                     "scheduling, integrations) and connected deferred MCP capabilities the visible tools lack. "
                 )
                 discovery_instructions += (
-                    "Results carry input_schema and tool_ref (e.g. query_jsonl, create_scheduled_task, "
+                    "Results carry input_schema and tool_ref (e.g. query_jsonl, "
                     "read_video, read_email); call them via `call_tool` with that tool_ref and an "
                     "arguments_json object string, never by name, and search again if a reference is stale. "
                     if self.stable_prefix else

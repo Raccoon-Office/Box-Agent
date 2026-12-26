@@ -250,6 +250,31 @@ async def test_list_serializes_scans_without_blocking_replay_or_resume(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [" task-a ", "  ", 123, None])
+async def test_schedule_marker_is_creation_only_and_not_task_id(tmp_path, marker):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path), scheduleTaskId=marker, taskId="ordinary")).session_id
+        assert not (await host.list_sessions()).sessions
+        await host.prompt(sid, [{"type": "text", "text": "report"}], turnId="first")
+        path = host._sessions[sid].agent.session_log.path
+        await host.close_session(sid)
+        original = path.read_bytes()
+        header = json.loads(original.splitlines()[0])
+        expected = {"scheduleTaskId": "task-a"} if marker == " task-a " else None
+        if expected:
+            assert header["scheduleTaskId"] == "task-a"
+        else:
+            assert "scheduleTaskId" not in header
+        listed, = (await host.list_sessions(cwd=str(tmp_path), title="report")).sessions
+        assert listed.field_meta == expected
+        await page(host, tmp_path, sid)
+        assert path.read_bytes() == original
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_list_and_page_normalize_stored_workspace_without_rewriting_it(tmp_path):
     host = adapter(tmp_path, CaptureLLM())
     try:
