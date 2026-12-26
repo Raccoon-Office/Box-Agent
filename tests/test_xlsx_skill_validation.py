@@ -757,3 +757,68 @@ def test_cells_without_calculator_stay_unverified(tmp_path, monkeypatch):
     monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: (_ for _ in ()).throw(ValueError("missing")))
     checks = {"cost": {"cells": ["Sheet", "A1"], "expected": [[2]], "formulas": True}}
     assert VALIDATOR.validate_workbook(path, checks)["status"] == "unverified"
+
+
+def test_scenario_cells_compare_outputs_individually_and_reuse_same_edit(tmp_path, monkeypatch):
+    path = tmp_path / "sales.xlsx"
+    wb = Workbook()
+    wb.active.append([3, "=A1+1", "=B1*10"])
+    wb.save(path)
+    saved = path.read_bytes()
+    calls = []
+
+    def recalc(file, stack):
+        data = load_workbook(file)
+        stack.callback(data.close)
+        value = data.active["A1"].value
+        calls.append(value)
+        data.active["B1"], data.active["C1"] = value + 1, (value + 1) * 10
+        return data
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    edit = {"set_inputs": [["Sheet", "A1", 0]]}
+    block = {"cells": ["Sheet", "B1:C1"], "expected": [[1, 10]]}
+    result = VALIDATOR.validate_workbook(path, {
+        "zero": {**edit, **block},
+        "same": {**edit, "cells": ["Sheet", "C1"], "expected": [[10]], "formulas": True},
+        "other": {**block, "set_inputs": [["Sheet", "A1", 2]]},
+        "base": {**block, "expected": [[4, 40]]},
+    })
+    assert calls == [3, 0, 2]
+    issue, = result["issues"]
+    assert issue["name"] == "other" and issue["cell"] == "B1" and issue["actual"] == 3
+    assert issue["count"] == 2 and path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("extra", [
+    {"cells": ["Sheet", "A1"]}, {"formulas": False, "cells": ["Sheet", "A1"]},
+    {"ranges": [["Sheet", "B1"]]}, {"expected": [1]}, {"set_inputs": [["Sheet", "B1", 0]]},
+    {"set_inputs": [["Sheet", "A1", True]]}, {"set_inputs": []},
+])
+def test_scenario_cells_invalid_configuration_never_launches_scenario(tmp_path, monkeypatch, extra):
+    path = tmp_path / "check.xlsx"
+    wb = Workbook()
+    wb.active.append([3, "=A1+1"])
+    wb.save(path)
+    calls = []
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda f, _: calls.append(f) or wb)
+    check = {"set_inputs": [["Sheet", "A1", 0]], "cells": ["Sheet", "B1"], "expected": [[1]], **extra}
+    report = VALIDATOR.validate_workbook(path, {"bad": check})
+    assert calls == [path] and report["issues"][0]["code"] == "invalid_detail"
+
+
+def test_scenario_cells_recalculation_failure_is_unverified(tmp_path, monkeypatch):
+    path = tmp_path / "check.xlsx"
+    wb = Workbook()
+    wb.active.append([3, "=A1+1"])
+    wb.save(path)
+
+    def recalc(file, stack):
+        if file != path:
+            raise subprocess.TimeoutExpired("soffice", 60)
+        wb.active["B1"] = 4
+        return wb
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    check = {"set_inputs": [["Sheet", "A1", 0]], "cells": ["Sheet", "B1"], "expected": [[4]]}
+    assert VALIDATOR.validate_workbook(path, {"edit": check})["status"] == "unverified"

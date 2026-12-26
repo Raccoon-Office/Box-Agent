@@ -11,6 +11,7 @@ MAX_PATCH_CHARS = 24_000
 MAX_GENERATED_BODY_CHARS = 12_000
 RECOMMENDED_GENERATED_BODY_CHARS = 5_500
 RECOMMENDED_WRITE_FILE_CHUNK_CHARS = 24_000
+MAX_EXECUTE_CODE_CHARS = 24_000
 MAX_BASH_COMMAND_CHARS = 8_000
 
 _STREAM_ARGUMENT_LIMITS: dict[str, int | None] = {
@@ -20,7 +21,7 @@ _STREAM_ARGUMENT_LIMITS: dict[str, int | None] = {
     # provider-truncated calls are discarded by the agent loop.
     "write_file": None,
     "append_file": 16_000,
-    "execute_code": 16_000,
+    "execute_code": MAX_EXECUTE_CODE_CHARS + 8_000,
     "staged_file_write": 16_000,
     "edit_file": 24_000,
     "apply_patch": 32_000,

@@ -120,6 +120,7 @@ class ToolBudgetState:
     script_revisions: dict[str, int] = field(default_factory=dict)
     last_previews: frozenset[str | bytes] = frozenset()
     preview_rounds: int = 0
+    _background_probes: dict[str, bytes] = field(default_factory=dict)
     _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
     _check_reminders: int = 0
     _check_cooldown: int = 0
@@ -270,6 +271,7 @@ class ToolBudgetState:
             self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
+            self._background_probes.clear()
             self._recent_checks.clear()
             self._check_reminders = self._check_cooldown = 0
             self.last_previews = frozenset()
@@ -553,25 +555,45 @@ class ToolBudgetState:
 
     def _observe_script_checks(self, name: str, args: Mapping[str, Any], result: ToolResult) -> None:
         """Surface recurring evidence across successful edits, never infer pass/fail or block work."""
+        # Starting a job and reading its output can both succeed even if the command fails.
+        # Keep only the command digest until the first terminal receipt in this turn.
+        probe = None
+        success = result.success
+        command = ""
+        text = ""
+        job = getattr(result, "bash_id", None)
+        if name in {"execute_code", "bash"}:
+            command = str(args.get("code") or args.get("command") or "")
+            if command:
+                probe = sha256((name + "\0" + command).encode("utf-8", errors="replace")).digest()
+            if name == "bash" and job and success and probe:
+                if len(self._background_probes) >= _MAX_TRACKED_FAILURES:
+                    self._background_probes.pop(next(iter(self._background_probes)))
+                self._background_probes[job] = probe
+                return
+            text = (getattr(result, "content", "") or "").strip()
+        elif name == "bash_output" and job:
+            status = getattr(result, "status", None)
+            if status in {"failed", "completed", "terminated", "error"}:
+                probe = self._background_probes.pop(job, None)
+                if not success or status not in {"failed", "completed"}:
+                    return
+                success = status == "completed"
+                text = (getattr(result, "stdout", "") or "").strip()
         if self._check_cooldown:
             self._check_cooldown -= 1
             return
         key = None
-        probe = None
-        if name in {"execute_code", "bash"}:
-            command = str(args.get("code") or args.get("command") or "")
-            probe = sha256((name + "\0" + command).encode("utf-8", errors="replace")).digest()
-            text = (getattr(result, "content", "") or "").strip()
-            if result.success:
+        if probe is not None:
+            if success:
                 # A successful rerun resolves this probe, not failures of unrelated commands.
                 for old in tuple(self._recent_checks):
                     if old and old.startswith(probe):
                         self._recent_checks.remove(old)
-            elif command:
-                # The outer error may be just an exit code. Compare the diagnostic tail too.
+            else:
                 detail = text[-96:] or getattr(result, "error", "") or ""
                 key = probe + sha256(detail.encode("utf-8", errors="replace")).digest()
-            if result.success and len(text) >= 96:
+            if success and command and len(text) >= 96:
                 command = command.casefold()
                 # Render probes often append changing page geometry or scratch paths.
                 preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
@@ -584,7 +606,7 @@ class ToolBudgetState:
         repeated = self._recent_checks.count(key) >= 3
         if not repeated:
             # Repairs can change the traceback on every run of the same failing script.
-            if result.success or probe is None or _REPAIR_EDIT not in self._recent_checks or sum(
+            if success or probe is None or _REPAIR_EDIT not in self._recent_checks or sum(
                 1 for old in self._recent_checks if old and old.startswith(probe)
             ) < 4:
                 return
@@ -599,7 +621,7 @@ class ToolBudgetState:
                 "尝试在独立副本用更简单的实现先生成完整成品，再用现有工具核验。不要省略必要检查。"
             )
             return
-        if not result.success:
+        if not success:
             self.pending_deliverable_guidance.append(
                 "近期同一脚本调用已三次失败，报错末尾相同。先比较具体报错，区分交付物问题和自检脚本问题。"
                 "只复现首个失败项，核对实际输入和预期值，再决定修改哪一处。"

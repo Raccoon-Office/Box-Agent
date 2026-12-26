@@ -1522,3 +1522,56 @@ def test_success_or_different_commands_do_not_accumulate_repair_errors():
         budget.observe_completed_call("bash", {"command": f"run {attempt}"}, ToolResult(success=False, content="error"))
         budget.observe_completed_call("bash", {"command": "run"}, ToolResult(success=attempt == 3, content=str(attempt)))
     assert not budget.pending_deliverable_guidance
+
+
+def _shell_feedback(budget, job, status, text="", command="python build.py"):
+    start = status == "start"
+    result = BashOutputResult(
+        success=True, bash_id=job, status="running" if start else status,
+        stdout=text, stderr="", exit_code={"completed": 0, "failed": 1}.get(status),
+    )
+    budget.observe_completed_call(
+        "bash" if start else "bash_output",
+        {"command": command, "run_in_background": True} if start else {"bash_id": job}, result,
+    )
+    assert result.success
+
+
+def test_background_failure_counts_each_finished_job_once_without_blocking():
+    budget = ToolBudgetState({}, None, None, 3)
+    for job in ("one", "two", "three"):
+        _shell_feedback(budget, job, "start")
+        _shell_feedback(budget, job, "running")
+        assert not budget.pending_deliverable_guidance
+        for _ in range(3):
+            _shell_feedback(budget, job, "failed", "bad sheet")
+    assert "失败" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", {"command": "python build.py"}) == (True, None)
+
+
+def test_background_repairs_with_changing_errors_and_interleaved_jobs():
+    budget = ToolBudgetState({}, None, None, 3)
+    for i in range(4):
+        _shell_feedback(budget, str(i), "start")
+        _shell_feedback(budget, f"other{i}", "start", command="python unrelated.py")
+        _shell_feedback(budget, f"other{i}", "completed")
+        budget.observe_completed_call("edit_file", {}, ToolResult(success=True))
+        assert not budget.pending_deliverable_guidance
+        _shell_feedback(budget, str(i), "failed", f"error {i}")
+    assert "四次" in budget.pending_deliverable_guidance.pop()
+
+
+def test_background_success_resets_failures_and_stale_receipts_are_ignored():
+    budget = ToolBudgetState({}, None, None, 3)
+    for i, status in enumerate(("failed", "failed", "completed", "failed", "failed", "terminated")):
+        _shell_feedback(budget, str(i), "start")
+        _shell_feedback(budget, str(i), status)
+    _shell_feedback(budget, "unknown", "failed")
+    assert not budget.pending_deliverable_guidance
+    _shell_feedback(budget, "stale", "start")
+    budget.sync_user_messages([Message(role="user", content="New task")])
+    _shell_feedback(budget, "stale", "failed")
+    for job in ("a", "b"):
+        _shell_feedback(budget, job, "start")
+        _shell_feedback(budget, job, "failed")
+    assert not budget.pending_deliverable_guidance

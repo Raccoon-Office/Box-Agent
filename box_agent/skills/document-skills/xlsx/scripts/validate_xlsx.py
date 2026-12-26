@@ -81,35 +81,44 @@ def _recalculate(path: Path, stack: ExitStack):
     return calculated
 
 
-def _scenario_total(path: Path, inputs: list, ranges: list) -> float | None:
-    """Change only numeric inputs in a disposable copy, then read formula outputs."""
+def _scenario_book(path: Path, inputs: list, stack: ExitStack):
+    """Apply edits to a fresh workbook, never to the baseline or a previous scenario."""
     if path.suffix.lower() != ".xlsx" or not isinstance(inputs, list) or not inputs:
         raise ValueError("set_inputs needs an .xlsx file and non-empty [sheet, cell, number] entries")
+    book = load_workbook(path)
+    stack.callback(book.close)
+    changed = set()
+    for entry in inputs:
+        if not isinstance(entry, list) or len(entry) != 3:
+            raise ValueError("expected a [sheet, cell, number] input")
+        title, address, value = entry
+        if not isinstance(title, str) or not isinstance(address, str) or ":" in address:
+            raise ValueError("expected a sheet name and a single cell address")
+        left, top, _, _ = _bounds(address)
+        sheet = book[title]
+        cell = sheet._cells.get((top, left))
+        if cell is None or not (type(cell.value) in (int, float) or _number_as_text(cell)):
+            raise ValueError(f"{title}!{address}: expected an existing numeric input")
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError("expected a finite numeric input")
+        if (title, cell.coordinate) in changed:
+            raise ValueError(f"{title}!{address}: duplicate scenario input")
+        changed.add((title, cell.coordinate))
+        cell.value = value
+    return book
+
+
+def _recalculate_scenario(book, stack: ExitStack):
+    copy = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "scenario.xlsx"
+    book.save(copy)
+    return _recalculate(copy, stack)
+
+
+def _scenario_total(path: Path, inputs: list, ranges: list) -> float | None:
     with ExitStack() as stack:
-        book = load_workbook(path)
-        stack.callback(book.close)
-        changed = set()
-        for entry in inputs:
-            if not isinstance(entry, list) or len(entry) != 3:
-                raise ValueError("expected a [sheet, cell, number] input")
-            title, address, value = entry
-            if not isinstance(title, str) or not isinstance(address, str) or ":" in address:
-                raise ValueError("expected a sheet name and a single cell address")
-            left, top, _, _ = _bounds(address)
-            sheet = book[title]
-            cell = sheet._cells.get((top, left))
-            if cell is None or not (type(cell.value) in (int, float) or _number_as_text(cell)):
-                raise ValueError(f"{title}!{address}: expected an existing numeric input")
-            if type(value) not in (int, float) or not math.isfinite(value):
-                raise ValueError("expected a finite numeric input")
-            if (title, cell.coordinate) in changed:
-                raise ValueError(f"{title}!{address}: duplicate scenario input")
-            changed.add((title, cell.coordinate))
-            cell.value = value
+        book = _scenario_book(path, inputs, stack)
         checked = _detail_ranges(book, ranges)
-        copy = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "scenario.xlsx"
-        book.save(copy)
-        return _detail_total(_recalculate(copy, stack), checked, formulas=True)
+        return _detail_total(_recalculate_scenario(book, stack), checked, formulas=True)
 
 
 def _detail_ranges(workbook, ranges: list) -> list:
@@ -163,8 +172,9 @@ def _detail_total(calculated, checked: list, *, formulas: bool = False) -> float
 
 def _check_cells(workbook, calculated, check: dict) -> dict | None:
     """Compare a rectangular control from the source with one saved or recalculated range."""
-    if set(check) - {"cells", "expected", "formulas"} or not isinstance(check.get("formulas", False), bool):
-        raise ValueError("use cells, expected and optional formulas as a separate check")
+    if set(check) - {"cells", "expected", "formulas", "set_inputs"} or not isinstance(check.get("formulas", False), bool):
+        raise ValueError("use cells with a 2D expected array, or ranges with a single expected sum")
+    require_formulas = "set_inputs" in check or check.get("formulas")
     sheet, reference, (left, top, right, bottom) = _detail_ranges(workbook, [check["cells"]])[0]
     expected = check["expected"]
     if (not isinstance(expected, list) or not expected or len(expected) != bottom - top + 1
@@ -181,7 +191,7 @@ def _check_cells(workbook, calculated, check: dict) -> dict | None:
                 if calculated is None:
                     continue  # The workbook already reports unverified calculations.
                 cell = calculated[sheet.title][cell.coordinate]
-            elif check.get("formulas"):
+            elif require_formulas:
                 raise ValueError(f"{sheet.title}!{cell.coordinate}: expected a formula")
             actual = cell.value
             if numeric:
@@ -408,11 +418,34 @@ def validate_workbook(
             except Exception as exc:
                 formula_check.update(status="unverified", reason=str(exc))
 
+        # Retain at most one edited calculation per invocation for adjacent output blocks.
+        scenario = stack.enter_context(ExitStack())
+        last_inputs = None
+        edited = None
         for name, check in (expected or {}).items():
             try:
                 target = check["expected"]
                 if "cells" in check:
-                    if mismatch := _check_cells(workbook, calculated, check):
+                    values = calculated
+                    if "set_inputs" in check:
+                        # Check the shape and formula targets before starting another calculator.
+                        _check_cells(workbook, None, check)
+                        if calculated is None:
+                            continue
+                        inputs = check["set_inputs"]
+                        key = json.dumps(inputs, allow_nan=False)
+                        if key != last_inputs:
+                            last_inputs = edited = None
+                            scenario.close()
+                            book = _scenario_book(path, inputs, scenario)
+                            try:
+                                edited = _recalculate_scenario(book, scenario)
+                            except Exception as exc:
+                                formula_check.update(status="unverified", reason=f"{name}: {exc}")
+                                continue
+                            last_inputs = key
+                        values = edited
+                    if mismatch := _check_cells(workbook, values, check):
                         issues.append({"name": name, **mismatch})
                     continue
                 if "header" in check:

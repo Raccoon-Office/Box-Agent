@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
+from .argument_limits import MAX_EXECUTE_CODE_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, current_tool_run_control
 from .jupyter_output import (
     _png_versions, append_exception, changed_files, compact_output, render_display,
@@ -124,9 +125,6 @@ SANDBOX_DEFAULT_PACKAGES = [
 
 SANDBOX_BASE_DIR = state_path('sandbox')
 
-# Keep generated tool-call JSON below provider completion caps. Match the file
-# chunk size so large static bodies do not migrate into Python string literals.
-MAX_EXECUTE_CODE_CHARS = 8_000
 DEFAULT_EXECUTE_CODE_TIMEOUT = 300
 MAX_EXECUTE_CODE_TIMEOUT = 600
 
@@ -2156,7 +2154,10 @@ necessary inputs from files. Code is never automatically replayed."""
                 "code": {
                     "type": "string",
                     "maxLength": MAX_EXECUTE_CODE_CHARS,
-                    "description": "Python code to execute.",
+                    "description": (
+                        f"Python code, up to {MAX_EXECUTE_CODE_CHARS} characters. For longer scripts, "
+                        "use write_file and run the saved script."
+                    ),
                 },
                 "timeout": {
                     "type": "integer",
