@@ -155,8 +155,8 @@ class ToolBudgetState:
     preview_rounds: int = 0
     _background_probes: dict[str, bytes] = field(default_factory=dict)
     _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
-    _check_reminders: int = 0
-    _check_cooldown: int = 0
+    _check_step: int = 0
+    _check_backoff: dict[str, tuple[int, int]] = field(default_factory=dict)
     _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
@@ -251,10 +251,10 @@ class ToolBudgetState:
             self._record_deliverable_write(target, workspace_dir, signature)
             count = self.script_revisions.get(target, 0) + 1
             self.script_revisions[target] = count
-            if (count >= DELIVERABLE_REPAIR_ROUND_LIMIT
-                    and self.deliverable_repair_rounds[target] < DELIVERABLE_REPAIR_ROUND_LIMIT
-                    and target not in self.deliverable_convergence_notified):
-                self.deliverable_convergence_notified.add(target)
+            # Unverified revisions and verified repair rounds are different events.
+            # The monotonic revision count already makes this reminder one-shot.
+            if (count == DELIVERABLE_REPAIR_ROUND_LIMIT
+                    and self.deliverable_repair_rounds[target] < DELIVERABLE_REPAIR_ROUND_LIMIT):
                 self.pending_deliverable_guidance.append(
                     f"文件 `{deliverable_display_name(target, workspace_dir)}` 已多次改写。"
                     "上次检查不能证明修改后的文件符合要求。请针对最终版本复验，只修正已确认的问题，"
@@ -318,7 +318,8 @@ class ToolBudgetState:
             self._excel_hint_sent = False
             self._background_probes.clear()
             self._recent_checks.clear()
-            self._check_reminders = self._check_cooldown = 0
+            self._check_step = 0
+            self._check_backoff.clear()
             self.last_previews = frozenset()
             self.preview_rounds = 0
         for norm_path in extract_user_referenced_image_paths(
@@ -598,7 +599,9 @@ class ToolBudgetState:
                 "读到材料不代表验收通过。"
             )
 
-    def _observe_script_checks(self, name: str, args: Mapping[str, Any], result: ToolResult) -> None:
+    def _observe_script_checks(
+        self, name: str, args: Mapping[str, Any], result: ToolResult, *, allow_check: bool,
+    ) -> None:
         """Surface recurring evidence across successful edits, never infer pass/fail or block work."""
         # Starting a job and reading its output can both succeed even if the command fails.
         # Keep only the command digest until the first terminal receipt in this turn.
@@ -635,21 +638,25 @@ class ToolBudgetState:
             else:
                 detail = text[-96:] or getattr(result, "error", "") or ""
                 key = probe + sha256(detail.encode("utf-8", errors="replace")).digest()
-            if success and command:
+            # A successful generator can clear its own failures, but an identical
+            # save receipt says nothing about the contents of successive files.
+            if success and command and allow_check:
                 key = _check_observation(text)
-            if success and command and key is None and len(text) >= 96:
-                command = command.casefold()
-                # Render probes often append changing page geometry or scratch paths.
-                preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
-                sample = text[:96] if preview else text
-                key = sha256(sample.encode("utf-8", errors="replace")).digest()
+                if key is None and len(text) >= 96:
+                    command = command.casefold()
+                    # Render probes often append changing page geometry or scratch paths.
+                    preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
+                    sample = text[:96] if preview else text
+                    key = sha256(sample.encode("utf-8", errors="replace")).digest()
         edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
         self._recent_checks.append(_REPAIR_EDIT if edited else key)
-        # Mute reminders, not evidence or successful recovery, during backoff.
-        if self._check_cooldown:
-            self._check_cooldown -= 1
-            return
+        self._check_step += 1
         if key is None:
+            return
+        # A repeated check must not consume an unrelated failure warning (or vice versa).
+        channel = "check" if success else "failure"
+        muted_through, delay = self._check_backoff.get(channel, (0, 16))
+        if self._check_step <= muted_through:
             return
         repeated = self._recent_checks.count(key) >= 3
         if not repeated:
@@ -658,10 +665,8 @@ class ToolBudgetState:
                 1 for old in self._recent_checks if old and old.startswith(probe)
             ) < 4:
                 return
-        self._recent_checks.clear()
-        # Back off on long-running jobs. Never suppress an actual tool call.
-        self._check_cooldown = 16 << min(self._check_reminders, 3)
-        self._check_reminders += 1
+        # The old observations expire within the first 16-call cooldown.
+        self._check_backoff[channel] = (self._check_step + delay, min(delay * 2, 128))
         if key.startswith((b"vector:", b"report:")):
             finding = "同一组数值" if key.startswith(b"vector:") else "相同检查结果"
             self.pending_deliverable_guidance.append(
@@ -685,10 +690,8 @@ class ToolBudgetState:
             )
             return
         self.pending_deliverable_guidance.append(
-            "近期有三次脚本返回了相同的内容或相同的预览开头。命令成功不代表成品有改善。"
-            "对照用户要求确认还有哪个具体错误、哪项检查发生了变化。若只是预览差异，"
-            "保留已验证的版本，在副本上试改，核对原文件再决定是否替换。"
-            "若仍有错误，请换一种验证或修复方法。已满足要求就交付，并说明无法核实的部分。"
+            "近期三次脚本返回了相同内容或相同的预览开头。复用已有证据，只补查尚未覆盖的要求。"
+            "若仍有具体错误，请针对它换一种检查或修复方法。需求已满足就保留已验证的版本并交付。"
         )
 
     def observe_completed_call(
@@ -702,7 +705,7 @@ class ToolBudgetState:
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
-        self._observe_script_checks(tool_name, arguments, result)
+        self._observe_script_checks(tool_name, arguments, result, allow_check=allow_render_check)
         self.publication_drafts.observe(tool_name, arguments, result)
         self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         keys = getattr(result, "_inspection_keys", ())

@@ -20,7 +20,7 @@ license: Proprietary. LICENSE.txt has complete terms
 The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. With only `path` it checks workbook structure and formula errors, leaving business logic unchecked. Add `preserve` with the original .xlsx for append-only edits.
 
 4. Compare the returned rules and headers with the request. Review `text_review` as data, including cases where two edge conditions coincide. Check any omitted text if truncated. Use `formulas_by_sheet` for counts.
-   - A valid row check satisfies the full independent readback for those rules. Reuse it. Do not write, run or debug another checker for the same work. Check only distinct requirements. When covered, publish and report.
+   - A valid row check satisfies the full independent readback for those rules. Reuse it. Do not write, run or debug another checker for the same work. Check only distinct requirements. Change the verified workbook only for an unmet requirement or an observed defect. Drop optional styling if it conflicts with the requested layout. When covered, publish and report the verified file without making extra variants.
    - On a discrepancy use the first cell, formula and source fields to correct the file or arguments. Check the replacement with the same tool. A path-only pass cannot resolve failed row checks. Use `refresh` for volatile formulas.
 
 ### Bind formulas to headers

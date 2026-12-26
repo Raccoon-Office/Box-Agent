@@ -266,6 +266,8 @@ def test_verification_uses_evidence_appropriate_to_the_requested_outcome():
     assert "不省略必要的全量校验和独立审计" in workflow
     assert "视觉自检只修复明确缺陷，同一产物最多修补两轮" in workflow
     assert "满足用户要求且视觉可接受后停止打磨" in workflow
+    assert "自选方案" in workflow and "验收条件" in workflow
+    assert "未满足的用户要求" in workflow and "具体缺陷" in workflow
 
 
 def test_runtime_confirmation_is_explicit_and_not_duplicated_in_image_guidance():

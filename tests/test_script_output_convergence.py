@@ -534,6 +534,50 @@ async def test_unproven_or_intermediate_script_outputs_do_not_become_deliverable
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["bash", "execute_code"])
+async def test_repeated_save_receipts_are_not_independent_checks(tmp_path, name):
+    from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+
+    output = tmp_path / ("monthly-" + "x" * 92 + ".xlsx")
+
+    async def generate(version):
+        output.write_bytes(b"data" * version)
+        return ToolResult(success=True, content=f"Saved {output}\nrows=120")
+
+    field = "command" if name == "bash" else "code"
+    llm = ScriptedLLM([
+        *(call(name, i, version=i, **{field: "python build.py"}) for i in range(1, 4)), "Done.",
+    ])
+    verifier = VerifyExcelTool(str(tmp_path), python=sys.executable)
+    engine, events = await run_with_engine(llm, {
+        name: ScriptTool(name, tmp_path, handler=generate), verifier.name: verifier,
+    }, tmp_path)
+    assert events[-1].stop_reason == "end_turn"
+    assert engine._budget.script_revisions[str(output)] == 2
+    assert not engine._budget.deliverable_verified_since_write[str(output)]
+    assert "check" not in engine._budget._check_backoff
+    notices = [str(m.content) for m in llm.requests[-1] if m.role == "user"]
+    assert sum("已多次改写" in text for text in notices) == 1
+    assert not any("三次脚本" in text or "预览开头" in text for text in notices)
+
+
+def test_revision_notice_does_not_consume_later_visual_repair_notice(tmp_path):
+    state = budget()
+    page = tmp_path / "report.html"
+    workspace = str(tmp_path)
+    state.observe_generated_files({page: (0, 1)}, workspace_dir=workspace)
+    for i in range(1, 7):
+        state.observe_deliverable_revisions({page: (i - 1, 1)}, {page: (i, 1)}, workspace_dir=workspace)
+        if i >= 2:
+            state.observe_completed_call("bash", {"command": "playwright report.html"},
+                                         ToolResult(success=True), workspace_dir=workspace)
+    assert len(state.pending_deliverable_guidance) == 2
+    assert "已多次改写" in state.pending_deliverable_guidance[0]
+    assert "主观审美" in state.pending_deliverable_guidance[1]
+    assert state.deliverable_verified_since_write[str(page)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["execute_code", "bash"])
 async def test_silent_html_revisions_expire_old_qa_without_claiming_other_files(tmp_path, name):
     html = tmp_path / "viewer.html"
@@ -556,7 +600,8 @@ async def test_silent_html_revisions_expire_old_qa_without_claiming_other_files(
     state = engine._budget
     assert not state.deliverable_verified_since_write[str(html)]
     assert str(tmp_path / "unrelated.html") not in state.deliverable_verified_since_write
-    assert str(html) in state.deliverable_convergence_notified
+    assert state.script_revisions[str(html)] == 4
+    assert str(html) not in state.deliverable_convergence_notified
     guidance = [str(m.content) for m in llm.requests[-1] if "已多次改写" in str(m.content)]
     assert len(guidance) == 1 and "最终版本" in guidance[0] and "动画" not in guidance[0]
     assert len(llm.requests) == 7

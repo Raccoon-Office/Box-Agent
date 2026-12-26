@@ -25,6 +25,8 @@ def test_todo_guidance_follows_tool_availability(plan):
     assert "开始一项工作前标记进行中，完成后立即更新，不要在最后集中补记" in prompt
     assert "最终回复前核对清单与实际进度是否一致" in prompt
     assert "Todo 只记录进度" in prompt
+    assert all(label in prompt for label in ("source", "user", "required", "optional"))
+    assert "自选优化不作为交付前提" in prompt
 
 
 @pytest.mark.parametrize("tools", [frozenset(), frozenset({"read_file"}),

@@ -234,12 +234,14 @@ Todo tools emit host-friendly snapshots through tool-call result `rawOutput`:
     {
       "id": "1",
       "task": "Plan host integration",
+      "source": "user",
       "status": "in_progress",
       "created_at": "..."
     },
     {
       "id": "2",
       "task": "Verify host snapshot",
+      "source": "required",
       "status": "pending",
       "created_at": "..."
     }
@@ -260,6 +262,12 @@ session. A preview with `omitted_items` only represents part of that checklist.
 Keep the ID of each task as its identity. The model omits IDs on `create` and
 provides them on `update`. Each write can change several items. The final
 list may have zero or one active task. No automatic activation occurs.
+
+An item may include the model's original `source` classification. `user` marks
+an explicit request, `required` a necessary step or repair, and `optional` a
+discretionary improvement. An optional improvement does not gate delivery.
+This label is set on creation and conveys no authorization or proof of completion.
+Omit it on updates. Treat missing or unfamiliar labels as unspecified.
 
 A blocked or cancelled item carries a `reason`. Historical tasks can also have a
 `priority`. Filtered and single-item reads return the full snapshot in

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 _VALID_STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled")
 _VALID_PRIORITIES = ("high", "medium", "low")
+_VALID_SOURCES = ("user", "required", "optional")
 _MAX_TODO_MODEL_CONTEXT_CHARS = 12_000
 
 
@@ -104,6 +105,10 @@ def _restored_items(items: list[dict]) -> dict[str, dict]:
     """Read historical snapshots without choosing a task or rewriting history."""
     _validate_todo_records(items)
     restored = {item["id"]: dict(item) for item in items}
+    # Older snapshots have no source. Unknown metadata must not discard the list.
+    for row in restored.values():
+        if row.get("source") not in _VALID_SOURCES:
+            row.pop("source", None)
     # Older snapshots could have multiple active rows. Retain their original
     # order and the first active row, leaving any additional ones pending.
     active = [row for row in restored.values() if row["status"] == "in_progress"]
@@ -121,6 +126,7 @@ def _context_item(item: dict) -> dict[str, Any]:
         "id": item.get("id"),
         **({"alias": item["alias"]} if "alias" in item else {}),
         "task": task,
+        **({"source": item["source"]} if "source" in item else {}),
         "status": item.get("status"),
         "priority": item.get("priority", "medium"),
         **({"reason": item["reason"][:500]} if item.get("reason") else {}),
@@ -232,6 +238,10 @@ class TodoStore:
                 key = str(next_id)
                 next_id += 1
                 row = candidate[key] = {"id": key, "created_at": now}
+                if "source" in patch:
+                    if patch["source"] not in _VALID_SOURCES:
+                        raise ValueError("Invalid todo source. Use user, required or optional.")
+                    row["source"] = patch["source"]
                 # Keep canonical numeric IDs stable for hosts and session recovery.
                 # A supplied number must agree with the allocated ID.
                 if "id" in patch and patch["id"].strip() != key:
@@ -251,10 +261,12 @@ class TodoStore:
                 if not ({"task", "status", "reason"} & patch.keys()):
                     raise ValueError(f"No fields to update for #{key}.")
                 row = candidate[key]
+                if "source" in patch and patch["source"] != row.get("source"):
+                    raise ValueError(f"Todo #{key} keeps its original source. Omit source on update.")
                 if row["status"] in ("completed", "cancelled") and any(
                     row.get(field) != patch[field].strip() for field in patch if field != "id"
                 ):
-                    raise ValueError(f"Todo #{key} is closed. Add a follow-up task if needed.")
+                    raise ValueError(f"Todo #{key} is closed. Add a follow-up only for an unmet request or defect.")
             touched.add(key)
             if "task" in patch:
                 row["task"] = patch["task"].strip()
@@ -344,6 +356,10 @@ class TodoWriteTool(Tool):
                         "properties": {
                             "id": {"type": "string", "description": "Omit on create. Required on update."},
                             "task": {"type": "string", "description": "Required for create."},
+                            "source": {
+                                "type": "string", "enum": list(_VALID_SOURCES),
+                                "description": "On create: user request, required step or fix, or optional enhancement.",
+                            },
                             "status": {
                                 "type": "string", "enum": list(_VALID_STATUSES),
                                 "description": "Required for create.",
@@ -366,14 +382,19 @@ class TodoWriteTool(Tool):
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}
         summary = snapshot["summary"]
-        if summary["in_progress"]:
+        actionable = [item for item in items if item["status"] in ("pending", "in_progress")]
+        if actionable and all(item.get("source") == "optional" for item in actionable):
+            hint = ("Optional work is not a delivery requirement. Cancel unnecessary enhancements with a reason. "
+                    "Check any blocked requirements separately.")
+        elif summary["in_progress"]:
             hint = "Verify actual work before completing it and select the next task."
         elif summary["pending"]:
             hint = "No task is in_progress. Mark the next task in_progress when you start it."
         elif summary["blocked"]:
             hint = "Only blocked work remains. Review alternatives or report what is needed."
         else:
-            hint = "No open tasks. Check actual deliverables against the user's request."
+            hint = ("No open tasks. Compare existing evidence with the request. Add work only for an unmet "
+                    "requirement or a concrete defect. Otherwise deliver the verified result.")
         preview = _todo_snapshot_preview(snapshot)
         context = f"Todo {action} succeeded. {summary}\n{hint}\n"
         omitted_hint = "Use todo_read for omitted tasks."
@@ -478,7 +499,8 @@ class TodoReadTool(Tool):
             icon = status_icon.get(item["status"], "?")
             pri = f" [{item['priority']}]" if item.get("priority", "medium") != "medium" else ""
             reason = f" ({item['reason']})" if item.get("reason") else ""
-            lines.append(f"  {icon} #{item['id']} {item['task']}{pri}{reason}")
+            source = f" [{item['source']}]" if item.get("source") else ""
+            lines.append(f"  {icon} #{item['id']} {item['task']}{source}{pri}{reason}")
 
         # Summary line
         total = len(items)

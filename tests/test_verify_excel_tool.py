@@ -396,6 +396,8 @@ async def test_verified_scope_and_text_are_reusable_without_a_second_checker(tmp
     }
     assert "explanatory text" in report["not_checked"]
     assert "独立核验" in report["next_step"] and "脚本" in report["next_step"]
+    assert "未满足" in report["next_step"] and "具体缺陷" in report["next_step"]
+    assert "保留" in report["next_step"] and "说明文字" in report["next_step"]
     again = await tool.invoke(args)
     assert again.raw_output["reused"] == "report" and again.raw_output["text_review"] == report["text_review"]
     bad = await tool.invoke({**args, "rules": {**example["rules"], "available": "qty + used"}})

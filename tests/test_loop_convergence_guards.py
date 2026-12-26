@@ -1608,6 +1608,34 @@ def test_short_check_reports_are_compared_across_scripts_and_reset_each_turn():
     assert "检查结果" in budget.pending_deliverable_guidance.pop()
 
 
+def test_generated_output_still_resolves_prior_failures_without_counting_as_a_check():
+    budget = ToolBudgetState({}, None, None, 3)
+    args = {"command": "python build.py"}
+    failed = ToolResult(success=False, error="broken")
+    generated = ToolResult(success=True, content='{"issues": []}')
+    for result in (failed, failed, generated, generated, generated, failed, failed):
+        budget.observe_completed_call("bash", args, result, allow_render_check=False)
+    assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("bash", args, failed, allow_render_check=False)
+    assert "三次失败" in budget.pending_deliverable_guidance.pop()
+
+
+@pytest.mark.parametrize("failure_first", [False, True])
+def test_repeated_checks_and_failures_have_independent_history_and_cooldown(failure_first):
+    budget = ToolBudgetState({}, None, None, 3)
+    failed = ToolResult(success=False, content="bad sheet")
+    report = ToolResult(success=True, content='{"expected": 1, "actual": 0}')
+    first, second = (failed, report) if failure_first else (report, failed)
+    for result in (first, second, first, second, first, second, first, second):
+        command = "python build.py" if result is failed else "python check.py"
+        budget.observe_completed_call("bash", {"command": command}, result, allow_render_check=result.success)
+    notices = budget.pending_deliverable_guidance
+    assert len(notices) == 2
+    assert "三次失败" in notices[0 if failure_first else 1]
+    assert "检查结果" in notices[1 if failure_first else 0]
+    assert budget.reserve("bash", {"command": "python build.py"}) == (True, None)
+
+
 @pytest.mark.parametrize("recovery", [False, True])
 def test_reminder_cooldown_mutes_messages_but_keeps_recent_observations(recovery):
     budget = ToolBudgetState({}, None, None, 3)

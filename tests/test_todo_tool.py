@@ -120,6 +120,58 @@ async def test_bad_batch_does_not_mutate(tools, action, changes):
     assert not result.success and tools.store.list() == before
 
 
+async def test_todo_sources_survive_status_changes_previews_and_session_recovery(tools, tmp_path):
+    log = SessionLog.create(tmp_path, session_id="sources", cwd=tmp_path)
+    try:
+        tools.write.configure_session_persistence(log, [])
+        result = await tools.write.invoke({"action": "create", "todos": [
+            {"task": "Deliver report", "status": "completed", "source": "user"},
+            {"task": "Fix missing columns", "status": "in_progress", "source": "required"},
+            {"task": "Add banner", "status": "pending", "source": "optional"},
+            {"task": "Legacy task", "status": "completed"},
+        ]})
+        assert result.success
+        assert "source" not in result.raw_output["items"][3]
+        assert '"source": "required"' in result.model_context
+        assert result.raw_output_preview["items"][0]["source"] == "required"
+        result = await update(tools, {"id": "2", "status": "completed"})
+        assert result.success and "optional" in result.model_context
+        assert "Mark the next task in_progress" not in result.model_context
+        assert tools.store.get("3")["status"] == "pending"
+    finally:
+        log.close()
+    reopened = SessionLog.open(tmp_path, session_id="sources", cwd=tmp_path)
+    try:
+        store = TodoStore()
+        writer, reader = TodoWriteTool(store), TodoReadTool(store)
+        writer.configure_session_persistence(reopened, reopened.replay().todos)
+        assert [row.get("source") for row in store.list()] == ["user", "required", "optional", None]
+        assert "optional" in (await reader.invoke({"todo_id": "3"})).content
+        assert "required" in reader.compaction_state()[1]
+        result = await writer.invoke({"action": "update", "todos": [
+            {"id": "3", "status": "cancelled", "reason": "Unrequested"},
+        ]})
+        assert result.success and "No open tasks" in result.model_context
+        assert "unmet" in result.model_context and "defect" in result.model_context
+    finally:
+        reopened.close()
+
+
+async def test_todo_source_is_not_silently_promoted_and_followup_can_continue(tools):
+    params = tools.write.parameters["properties"]["todos"]["items"]["properties"]
+    assert params["source"]["enum"] == ["user", "required", "optional"]
+    row = {"task": "Decoration", "status": "pending", "source": "optional"}
+    bad = await tools.write.invoke({"action": "create", "todos": [row, {**row, "task": "Other", "source": "bad"}]})
+    assert not bad.success and not tools.store.list()
+    assert (await tools.write.invoke({"action": "create", "todos": [row]})).success
+    before = tools.store.list()
+    for source in ("user", "unsupported"):
+        result = await update(tools, {"id": "1", "source": source, "status": "in_progress"})
+        assert not result.success and tools.store.list() == before
+    assert (await update(tools, {"id": "1", "status": "in_progress"})).success
+    assert tools.store.get("1")["source"] == "optional"
+
+
 async def test_log_roundtrip_and_no_spurious_writes(tools, tmp_path):
     root = tmp_path / "logs"
     log = SessionLog.create(root, session_id="policy", cwd=tmp_path)
@@ -275,6 +327,15 @@ async def test_write_context_bounded_and_active_item_visible(tools):
     assert result.success and len(result.model_context) <= 12000
     assert '"id": "100"' in result.model_context and "todo_read" in result.model_context
     assert len(result.raw_output["items"]) == 100
+
+
+def test_unknown_source_in_snapshot_does_not_discard_tasks_or_promote_them(tools):
+    legacy = _persisted_item("1", status="in_progress")
+    optional = {**_persisted_item("2", status="pending"), "source": "optional"}
+    items = [{**legacy, "source": "future"}, optional]
+    tools.store.restore(items)
+    assert tools.store.list() == [legacy, optional]
+    assert items[0]["source"] == "future"
 
 
 def test_file_persistence_and_id_allocation(tmp_path):

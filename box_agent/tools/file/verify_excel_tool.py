@@ -45,8 +45,9 @@ def _next_step(report: dict) -> str:
     if not isinstance(report.get("business"), dict):
         return ("结构检查通过，未做业务逐行比对。若需核对原始数据，直接给 verify_excel 补 "
                 "source、sheet、key、rules，分组和图表可加 summary。无需另装计算器或写校验脚本。")
-    return ("已按原始数据逐行回读，business 所列规则已完成独立核验。请核对规则与需求、说明文字和未覆盖项。"
-            "文件与输入未变时不要另写脚本复算已通过项。若需求已满足，可交付并说明结果。")
+    return ("已按原始数据逐行回读，business 所列规则已完成独立核验。对照用户要求核对规则和说明文字，只补查缺项。"
+            "文件与输入未变时不要另写脚本复算已通过项。只有要求未满足或发现具体缺陷时才修改工作簿。"
+            "否则保留当前版本并交付，无需额外美化或另做副本。")
 
 
 class VerifyExcelTool(ReadTool):
