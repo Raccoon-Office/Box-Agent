@@ -797,7 +797,13 @@ def deliverable_repair_convergence_guidance(
     *,
     has_publish_artifact: bool = True,
 ) -> str:
-    """One-shot nudge when one deliverable enters its 3rd+ QA-repair cycle."""
+    """Advise on repeated repairs without attesting to unchecked requirements."""
+    if Path(display_path).suffix.casefold() == ".xlsx":
+        return (
+            f"工作簿 `{display_path}` 已完成 {repair_rounds} 轮检验与修补。"
+            "核验范围以最新报告为准。只补查未覆盖的要求，发现具体问题再修改。"
+            "若需求已满足，保留当前版本并交付，无需继续调整样式。"
+        )
     closeout_action = (
         "执行必要的导出或 `publish_artifact` 后直接完成交付。"
         if has_publish_artifact

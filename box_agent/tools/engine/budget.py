@@ -204,6 +204,9 @@ class ToolBudgetState:
         self.input_file_signatures.pop(norm_path, None)
         self.preexisting_images.pop(norm_path, None)
 
+    def _uses_workbook_verifier(self, path: str | Path) -> bool:
+        return self.has_verify_excel and Path(path).suffix.casefold() == ".xlsx"
+
     def observe_generated_files(
         self, changed_files: Mapping[Path, tuple[int, int]], *, workspace_dir: str,
     ) -> None:
@@ -212,7 +215,7 @@ class ToolBudgetState:
             target = resolve_deliverable_path(str(path), workspace_dir)
             if target is None:
                 continue
-            workbook = self.has_verify_excel and path.suffix.casefold() == ".xlsx"
+            workbook = self._uses_workbook_verifier(path)
             if workbook or is_visual_deliverable_path(target):
                 self._record_deliverable_write(target, workspace_dir, signature)
             if workbook and not self._excel_hint_sent:
@@ -567,20 +570,22 @@ class ToolBudgetState:
                 allow_fallback=allow_fallback,
             )
         for path in matched:
-            self.deliverable_verified_since_write[path] = True
-            rounds = self.deliverable_repair_rounds.get(path, 0)
-            if (
-                rounds >= DELIVERABLE_REPAIR_ROUND_LIMIT
-                and path not in self.deliverable_convergence_notified
-            ):
-                self.deliverable_convergence_notified.add(path)
-                self.pending_deliverable_guidance.append(
-                    deliverable_repair_convergence_guidance(
-                        deliverable_display_name(path, workspace_dir),
-                        rounds,
-                        has_publish_artifact=self.has_publish_artifact,
-                    )
-                )
+            # Rendering a workbook cannot establish or revoke its independent readback.
+            if not self._uses_workbook_verifier(path):
+                self._record_successful_check(path, workspace_dir)
+
+    def _record_successful_check(self, path: str, workspace_dir: str | None) -> None:
+        self.deliverable_verified_since_write[path] = True
+        rounds = self.deliverable_repair_rounds.get(path, 0)
+        if rounds < DELIVERABLE_REPAIR_ROUND_LIMIT or path in self.deliverable_convergence_notified:
+            return
+        self.deliverable_convergence_notified.add(path)
+        self.pending_deliverable_guidance.append(
+            deliverable_repair_convergence_guidance(
+                deliverable_display_name(path, workspace_dir), rounds,
+                has_publish_artifact=self.has_publish_artifact,
+            )
+        )
 
     def _observe_inspection(self, tool: str, keys: tuple[bytes, ...]) -> None:
         """One reminder per identical observation, even across intervening work.
@@ -774,8 +779,11 @@ class ToolBudgetState:
 
         if tool_name == "verify_excel":
             inspected = resolve_deliverable_path(arguments.get("path"), workspace_dir)
-            if inspected in self.deliverable_verified_since_write:
-                self.deliverable_verified_since_write[inspected] = bool(result.success and keys)
+            if inspected is not None and inspected in self.deliverable_verified_since_write:
+                if result.success and keys:
+                    self._record_successful_check(inspected, workspace_dir)
+                else:
+                    self.deliverable_verified_since_write[inspected] = False
             return
 
         # A failed command may have no post-run snapshot. Only granting a
@@ -788,7 +796,8 @@ class ToolBudgetState:
                     for path in match_verified_deliverables(
                         self.deliverable_verified_since_write, hints, allow_fallback=False,
                     ):
-                        self.deliverable_verified_since_write[path] = False
+                        if not self._uses_workbook_verifier(path):
+                            self.deliverable_verified_since_write[path] = False
                 elif allow_render_check:
                     self._mark_deliverables_verified(
                         tool_name, arguments, workspace_dir=workspace_dir, allow_fallback=False,

@@ -561,6 +561,65 @@ async def test_repeated_save_receipts_are_not_independent_checks(tmp_path, name)
     assert not any("三次脚本" in text or "预览开头" in text for text in notices)
 
 
+@pytest.mark.parametrize("rendered", [False, True])
+def test_render_does_not_create_or_erase_workbook_check(tmp_path, rendered):
+    state = ToolBudgetState({}, None, None, 3, has_verify_excel=True)
+    book = str(tmp_path / "stock.xlsx")
+    state.deliverable_verified_since_write[book] = not rendered
+    state.observe_completed_call(
+        "bash", {"command": "soffice stock.xlsx"}, ToolResult(success=rendered),
+        workspace_dir=str(tmp_path),
+    )
+    assert state.deliverable_verified_since_write[book] is not rendered
+
+
+@pytest.mark.asyncio
+async def test_workbook_repair_feedback_survives_failed_preview_without_crediting_a_render(tmp_path, monkeypatch):
+    from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+
+    book = tmp_path / "stock.xlsx"
+    verifier = VerifyExcelTool(str(tmp_path), python=sys.executable)
+    checks = []
+
+    async def inspect_excel(directory):
+        checks.append(book.read_bytes())
+        return {"status": "valid", "issues": [], "business": "not_requested"}
+
+    async def script(version):
+        if version == 0:
+            return ToolResult(success=False, error="Preview unavailable")
+        if version == -1:
+            return ToolResult(success=True, content="Rendered stock.xlsx")
+        book.write_bytes(b"x" * version)
+        return ToolResult(success=True, content="Saved stock.xlsx")
+
+    monkeypatch.setattr(verifier, "_run", inspect_excel)
+    steps = [
+        call("bash", 1, command="build", version=1),
+        call("bash", 2, command="soffice stock.xlsx", version=-1),
+        call("bash", 3, command="build", version=2),
+        call("verify_excel", 4, path=book.name),
+        call("bash", 5, command="soffice stock.xlsx", version=0),
+        call("bash", 6, command="build", version=3),
+        call("verify_excel", 7, path=book.name),
+        call("bash", 8, command="build", version=4),
+        call("verify_excel", 9, path=book.name),
+        call("bash", 10, command="fix a required field", version=5),
+        call("verify_excel", 11, path=book.name),
+    ]
+    llm = ScriptedLLM([*steps, "Done."])
+    engine, events = await run_with_engine(llm, {
+        "bash": ScriptTool("bash", tmp_path, handler=script), verifier.name: verifier,
+    }, tmp_path)
+    assert checks == [b"xx", b"xxx", b"xxxx", b"xxxxx"]
+    assert events[-1].stop_reason == "end_turn"
+    assert engine._budget.deliverable_repair_rounds[str(book)] == 3
+    assert "轮检验与修补" not in str(llm.requests[8])
+    assert "2 轮检验与修补" in str(llm.requests[9])
+    notices = [str(m.content) for m in llm.requests[-1] if "轮检验与修补" in str(m.content)]
+    assert len(notices) == 1 and "核验范围" in notices[0] and "像素" not in notices[0]
+
+
 def test_revision_notice_does_not_consume_later_visual_repair_notice(tmp_path):
     state = budget()
     page = tmp_path / "report.html"
