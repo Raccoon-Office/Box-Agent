@@ -11,7 +11,7 @@
 | 执行工具 | 本次输入变化 | 使用限制 |
 | --- | --- | --- |
 | `bash` | 从 5 个参数精简到 2 个。保留必填的 `command: string` 和可选的 `run_in_background: boolean`。 | 前台等待时长由配置决定。后台命令归当前轮次管理。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。 |
-| `execute_code` | 新增 `run_in_background: boolean`。仍需 `code: string`，保留 `timeout` 和 `session_id`。 | 同一 Python 内核忙时返回 `KERNEL_BUSY`。并行执行独立代码时使用不同的 `session_id`。 |
+| `execute_code` | 新增 `run_in_background: boolean`。仍需 `code: string`，可选 `timeout`。 | 同一 Python 内核忙时返回 `KERNEL_BUSY`。等待任务完成后再使用该内核。 |
 | `sub_agent` | 只接受必填 `task: string` 和可选 `run_in_background: boolean`，默认前台。 | 继承主 Agent 的权限和执行上限。同一轮所有子任务默认共享 512 次工具执行额度。需要交互确认计费的工作放在前台。 |
 
 三个执行工具的 `run_in_background` 都默认为 `false`。后台启动或转入后台后，
@@ -61,6 +61,12 @@ Bash 已收集的输出随本次回执返回，之后只收集新增内容。沿
 
 调用 `job_kill` 后，如果执行者尚未退出，状态可能是 `stopping`。此时仍保留任务名额和写入权限。
 确认取消后才记录 `cancelled`，若任务已成功写完文件，最终状态仍可能是 `completed`。
+
+### 哪些服务可以跨轮运行
+
+一次用户请求到最终回复构成一个轮次，同一会话可有多个轮次。普通后台任务归本轮管理。临时预览检查完成后用 `job_kill` 停止服务，本轮才能结束。
+
+用户需要持续访问时，模型可以用 tmux 等独立进程管理器启动服务，验证地址后交付地址和停止命令。例如，在已安装 tmux 的机器上，用 `tmux new-session -d -s review-web 'python3 -m http.server 8765 --bind 127.0.0.1 --directory preview'` 只提供预览目录，再用 `curl -f http://127.0.0.1:8765/` 核对内容。服务跨轮、跨会话运行，ACP 退出后仍保留。显式执行 `tmux kill-session -t review-web` 才停止这个会话。端口占用时换用空闲端口，缺少持久化工具时说明限制。
 
 ### 主动读取和完成通知如何配合
 

@@ -1589,8 +1589,8 @@ def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
     assert "不要用浏览器打开 `file://`" in prompt
     assert "http.server 0 --bind 127.0.0.1" in prompt
     assert "job_output" in prompt
-    # Cleanup guidance lives in the background option.
-    assert "job_kill" not in prompt and "启动服务我看一下" not in prompt
+    assert "job_kill" in prompt and "tmux" in prompt and "停止命令" in prompt
+    assert "tmux" not in build_file_delivery_prompt(tools={"read_file"})
 
     from box_agent.tools.bash_tool import BashTool
 
@@ -2382,11 +2382,15 @@ def discover_tool(name):
 
 def invoke_discovered_tool(messages, name, call_id, **arguments):
     result = next(m for m in reversed(messages) if m.role == "tool" and m.name == "tool_search")
-    match, = json.loads(result.content)["tools"]
+    payload = json.loads(result.content)
+    if "tools" in payload:
+        match, = payload["tools"]
+        args = {"name": match["name"], "arguments": arguments}
+    else:
+        match, = payload["activated"]
+        args = {"tool_ref": match["tool_ref"], "arguments_json": json.dumps(arguments)}
     assert match["name"] == name and match["input_schema"]
-    return ToolCall(id=call_id, type="function", function=FunctionCall(
-        name="call_tool", arguments={"name": match["name"], "arguments": arguments},
-    ))
+    return ToolCall(id=call_id, type="function", function=FunctionCall(name="call_tool", arguments=args))
 
 
 class ImageGenerationLLM(DoneLLM):

@@ -34,6 +34,7 @@ from ..llm.model_routing import resolve_model_client
 from ..prompt_capabilities import render_apply_patch_guidance
 from ..schema import Message
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
+from .file_tools import WriteTool, child_file_versions
 from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult, current_tool_run_control
 from .background_delegation import PluginDelegateTool, current_jobs
 from .jupyter_tool import JupyterSandboxTool, SandboxStatusTool
@@ -683,6 +684,10 @@ class SubAgentTool(EventEmittingTool):
             )
         if not isinstance(task, str) or not task.strip():
             return ToolResult(success=False, error="A non-empty task is required.")
+        writer = child_tools.get("write_file")
+        if isinstance(writer, WriteTool):
+            child_tools["write_file"] = writer = writer.fork_for_child()
+        version_token = child_file_versions.set({})
         token = active_delegation.set((depth, context))
         state = "failed"
         try:
@@ -697,6 +702,9 @@ class SubAgentTool(EventEmittingTool):
             raise
         finally:
             active_delegation.reset(token)
+            child_file_versions.reset(version_token)
+            if isinstance(writer, WriteTool):
+                writer.cleanup_pending_writes()
             if reporter:
                 await reporter.notify(state)
 

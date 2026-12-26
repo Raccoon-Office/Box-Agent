@@ -1176,7 +1176,8 @@ class DefaultToolEngine:
             # A hook or rejection can leave just one read. Keep parallel result
             # delivery, but don't impose a batch deadline on that read.
             lone_read = (
-                parallel[0].name not in {"sub_agent", "generate_image"}
+                parallel[0].name != "generate_image"
+                and not any(getattr(call.target, "supports_parallel_handoff", False) for call in parallel)
                 and sum(request.immediate_result is None for request in requests) <= 1
             )
             async with aclosing(self._scheduler.invoke_parallel(

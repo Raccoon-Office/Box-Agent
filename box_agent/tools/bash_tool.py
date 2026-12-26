@@ -6,6 +6,7 @@ Supports both bash (Unix/Linux/macOS) and PowerShell (Windows).
 from __future__ import annotations
 
 import asyncio
+import codecs
 import logging
 import math
 import ntpath
@@ -1426,7 +1427,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 },
                 "run_in_background": {
                     "type": "boolean",
-                    "description": "Start a job and return its job_id immediately. The turn waits for completion. Use job_output or job_list to inspect it and job_kill to stop services when done.",
+                    "description": "Return job_id immediately. The turn waits for completion. Inspect with job_output or stop with job_kill. For persistent services, launch via tmux or equivalent and verify availability.",
                     "default": False,
                 },
             },
@@ -1820,11 +1821,17 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 promoted_job: list[BackgroundJob] = []
 
                 async def _read_stream(stream: Any, target: list[bytes]) -> None:
-                    while chunk := await stream.read(_BACKGROUND_READ_CHUNK_BYTES):
+                    # Keep an incomplete character with its stream across promotion.
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    while True:
+                        chunk = await stream.read(_BACKGROUND_READ_CHUNK_BYTES)
+                        data = decoder.decode(chunk, final=not chunk).encode("utf-8")
                         if promoted_job:
-                            promoted_job[0].append_output(chunk)
+                            promoted_job[0].append_output(data)
                         else:
-                            target.append(chunk)
+                            target.append(data)
+                        if not chunk:
+                            break
 
                 readers = tuple(
                     asyncio.create_task(_read_stream(stream, chunks))

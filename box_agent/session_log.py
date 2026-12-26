@@ -1004,7 +1004,8 @@ class SessionLog:
             "time": int(time.time() * 1000) if timestamp_ms is None else timestamp_ms,
             "data": data,
         }
-        if ignorable:
+        # Job facts use the reliable staging queue, but older readers can skip them.
+        if ignorable or event_type in {"job/registered", "job/settled", "job/notice"}:
             event["ignorable"] = True
         if surface_op is not None:
             event["surfaceOp"] = surface_op

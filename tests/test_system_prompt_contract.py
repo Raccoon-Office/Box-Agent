@@ -18,9 +18,9 @@ def _prompt() -> str:
 def test_system_prompt_guides_observable_background_work():
     prompt = render_system_prompt_template(_prompt())
     assert "可观察进度的后台执行" in prompt
-    assert "避免使用长时间固定 sleep" in prompt
-    assert "进程状态、输出变化和实际耗时" in prompt
-    assert "先做能独立推进的工作，确需等待时再单独调用" in prompt
+    assert "先推进独立工作" in prompt
+    assert "任务完成后本轮自动继续" in prompt
+    assert "避免轮询或固定 sleep" in prompt
 
 
 def test_system_prompt_keeps_the_stable_template_compact():

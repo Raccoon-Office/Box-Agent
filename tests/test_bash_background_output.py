@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -113,9 +114,10 @@ async def test_poll_during_drain_does_not_finish_or_duplicate_job(registry, tmp_
     )
     job = registry.get(started.bash_id)
     try:
-        async with asyncio.timeout(2):
+        async def drained_leader():
             while job.process.returncode is None or not job.output.size:
                 await asyncio.sleep(.005)
+        await asyncio.wait_for(drained_leader(), 2)
         assert (await registry.read_output(job.job_id)).output == "first"
         assert job.is_active and queue.empty()
         (tmp_path / "go").touch()
@@ -177,6 +179,53 @@ async def test_concurrent_waiters_share_one_delivery(registry, cancel_one):
     assert [r.output for r in results if r.output] == ["before\nafter"]
     assert all(r.job.exit_code == 7 for r in results)
     assert queue.empty() and not job.unread_bytes and not job._waiters
+
+
+@pytest.mark.asyncio
+async def test_cancel_last_reader_at_settlement_restores_notice(registry):
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    job = registry.register_job(kind="bash", label="cancel")
+    reader = asyncio.create_task(registry.read_output(job.job_id, wait=True))
+    await asyncio.sleep(0)
+    job.append_output(b"last")
+    registry.settle(job.job_id, status="completed", cause="producer")
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    assert queue.qsize() == 1 and "last" in queue.get_nowait().content
+    registry.mark_notice_committed(job.job_id)
+    assert not (await registry.read_output(job.job_id)).output
+
+
+@pytest.mark.asyncio
+async def test_cancel_spool_read_preserves_reference_once(registry, tmp_path, monkeypatch):
+    registry.bind_run(output_dir=tmp_path, inject_queue=InjectionManager())
+    job = registry.register_job(kind="bash", label="spool")
+    payload = b"record\n" * 50000
+    job.append_output(payload)
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    consume = JobOutputBuffer.consume
+
+    def pause(buffer, directory=None):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return consume(buffer, directory)
+
+    monkeypatch.setattr(JobOutputBuffer, "consume", pause)
+    reader = asyncio.create_task(registry.read_output(job.job_id))
+    await asyncio.wait_for(entered.wait(), 3)
+    job.append_output(b"tail\n")
+    reader.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    stored, = tmp_path.glob("job-*.txt")
+    assert stored.read_bytes() == payload
+    result = await registry.read_output(job.job_id)
+    assert str(stored) in result.output and result.output.endswith("tail")
+    assert not job.unread_bytes and not (await registry.read_output(job.job_id)).output
 
 
 @pytest.mark.asyncio
@@ -721,9 +770,10 @@ async def test_live_process_long_line_is_complete_before_exit(registry, tmp_path
         assert started.success
         job = registry.get(started.bash_id)
         assert job is not None
-        async with asyncio.timeout(5):
+        async def output_ready():
             while job.output.size < expected_bytes:
                 await asyncio.sleep(.01)
+        await asyncio.wait_for(output_ready(), 5)
         result = await reader.execute(started.bash_id)
         assert result.success
         assert result.raw_output["job"]["status"] == "running"
@@ -742,4 +792,19 @@ async def test_live_process_long_line_is_complete_before_exit(registry, tmp_path
         assert final.raw_output["job"]["exitCode"] == 0
     finally:
         release.touch()
+        await tool.cleanup_background_processes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell quoting")
+async def test_promotion_preserves_split_utf8_character(registry, tmp_path):
+    tool = bash.BashTool(workspace_dir=str(tmp_path), process_owner_id="owner", job_registry=registry)
+    tool.default_timeout_seconds = .2
+    try:
+        started = await tool.execute(r"printf 'prefix\344'; while [ ! -f go ]; do sleep .01; done; printf '\270\255tail'")
+        assert started.bash_id and "prefix" in started.stdout and "�" not in started.stdout
+        (tmp_path / "go").touch()
+        output = await registry.read_output(started.bash_id, wait=True, timeout_ms=3000)
+        assert output.output == "中tail"
+    finally:
         await tool.cleanup_background_processes()

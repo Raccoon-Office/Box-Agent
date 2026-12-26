@@ -8,12 +8,16 @@ from box_agent.tools.file_tools import MAX_FILE_TOOL_CONTENT_CHARS
 from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS, JupyterSandboxTool
 
 
-def test_execute_code_advertises_only_code_and_timeout():
+def test_execute_code_advertises_code_timeout_and_background():
     tool = JupyterSandboxTool()
     expected = {
         "type": "object",
         "properties": {
             "code": {"type": "string", "maxLength": 8000, "description": "Python code to execute."},
+            "run_in_background": {
+                "type": "boolean", "default": False,
+                "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Wait for completion before reusing this kernel.",
+            },
             "timeout": {
                 "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
                 "description": "Execution timeout in seconds.",

@@ -2398,7 +2398,19 @@ necessary inputs from files. Code is never automatically replayed."""
         """
         timeout = min(max(1, timeout), MAX_EXECUTE_CODE_TIMEOUT)
 
-        reserved = _invocation_context.reserved_kernel_id if _invocation_context else None
+        registry = self._resolve_registry(_invocation_context)
+        if registry is None:
+            async with self._execution_lock:
+                return await self._execute(code, session_id, timeout, python_path, None, None, False)
+        return await self._execute(code, session_id, timeout, python_path, registry, _invocation_context, run_in_background)
+
+    async def _execute(
+        self, code: str, session_id: str | None, timeout: int, python_path: str | None,
+        registry: BackgroundJobRegistry | None, context: ToolInvocationContext | None, run_in_background: bool,
+    ) -> ToolResult:
+        if registry is not None and self._execution_lock.locked():
+            return ToolResult(success=False, error="KERNEL_BUSY: Wait for the Python environment to become available.")
+        reserved = context.reserved_kernel_id if context else None
         kernel = reserved if reserved is not None else self.reserve_kernel(session_id)
         if isinstance(kernel, ToolResult):
             return kernel
@@ -2429,7 +2441,6 @@ necessary inputs from files. Code is never automatically replayed."""
                         raw_output={"phase": "kernel_start", "execution_status": ExecutionStatus.NOT_STARTED.value},
                     )
 
-            registry = self._resolve_registry(_invocation_context)
             can_promote = (
                 not run_in_background
                 and self.promote_on_timeout
@@ -2461,7 +2472,7 @@ necessary inputs from files. Code is never automatically replayed."""
                     label=code,
                     task=cell_task,
                     cancel_scope=cancel_scope,
-                    invocation_context=_invocation_context,
+                    invocation_context=context,
                     origin_tool_name=self.name,
                 )
                 if job is not None:
@@ -2470,7 +2481,7 @@ necessary inputs from files. Code is never automatically replayed."""
                     notice, raw_output = format_promoted_notice(
                         job,
                         timeout_seconds=timeout,
-                        detail="The kernel remains busy until this job finishes.",
+                        detail="(kernel busy until completion)",
                         extra_raw={"session_id": session_id},
                     )
                     return ToolResult(success=True, content=notice, raw_output=raw_output)
@@ -2737,6 +2748,8 @@ class InstallPythonPackagesTool(Tool):
             return ToolResult(success=False, error="Expected Python distribution names only.")
         sandbox = self._sandbox
         async with sandbox._execution_lock:
+            if sandbox.session_id and sandbox._session_key(sandbox.session_id) in sandbox._busy_kernels:
+                return ToolResult(success=False, error="KERNEL_BUSY: Wait for the running cell before installing packages.")
             session = sandbox._sessions.get(sandbox._session_key(sandbox.session_id)) if sandbox.session_id else None
             env = getattr(session, "sandbox_env", None)
             try:

@@ -48,7 +48,7 @@ from box_agent.tools.jobs import (
     JobOutputTool,
     default_job_registry,
 )
-from box_agent.tools.jupyter_tool import JupyterSandboxTool
+from box_agent.tools.jupyter_tool import ExecutionStatus, JupyterSandboxTool, KernelResult
 from box_agent.tools.sub_agent_tool import SubAgentTool
 
 
@@ -404,7 +404,7 @@ async def test_background_script_reports_artifact_and_observes_result_once(tmp_p
     registry = BackgroundJobRegistry()
     if mode in {"python", "python-preview"}:
         tool = JupyterSandboxTool(workspace_dir=str(tmp_path), job_registry=registry)
-        monkeypatch.setitem(tool._sessions, "artifact", SimpleNamespace(is_alive=lambda: True, workspace=tmp_path))
+        monkeypatch.setitem(tool._sessions, tool._session_key("artifact"), SimpleNamespace(is_alive=lambda: True, workspace=tmp_path))
         monkeypatch.setattr(tool, "_get_sandbox_env", lambda: SimpleNamespace(ensure_ready=lambda **kw: asyncio.sleep(0)))
 
         async def execute(*args):
@@ -413,8 +413,8 @@ async def test_background_script_reports_artifact_and_observes_result_once(tmp_p
                 from box_agent.tools.output_capture import bound_output_text
 
                 output = bound_output_text("x" * 70_000 + "\n[out.csv]\n", tmp_path / ".box-agent", with_reference=True)
-                return output, [], None
-            return "", [], None
+                return KernelResult(ExecutionStatus.COMPLETED, output, [])
+            return KernelResult(ExecutionStatus.COMPLETED, "", [])
 
         monkeypatch.setattr(tool, "_execute_owned_code", execute)
         arguments = {"code": "save()", "session_id": "artifact", "run_in_background": True}
@@ -760,7 +760,7 @@ async def test_session_log_persists_job_events_and_marks_unsettled_lost_on_resum
     reopened = SessionLog.open(session_id="sess-log-jobs", cwd=str(tmp_path), root=log_root)
     try:
         registered, = reopened.events_of_type("job/registered")
-        assert not registered.get("ignorable")
+        assert registered["ignorable"] is True
         appended = reopened.prepare_resume()
         lost_events = [e for e in appended if e["type"] == "job/settled" and e["data"]["status"] == "lost"]
         assert len(lost_events) == 1
@@ -803,6 +803,24 @@ async def test_session_log_persists_job_events_and_marks_unsettled_lost_on_resum
         assert reopened.unnotified_lost_jobs() == []
     finally:
         reopened.close()
+
+    # An older reader knows no job events. It must still be able to continue the session.
+    import box_agent.session_log as logs
+    with monkeypatch.context() as patch:
+        patch.setattr(logs, "KNOWN_EVENT_TYPES", {t for t in logs.KNOWN_EVENT_TYPES if not t.startswith("job/")})
+        old = SessionLog.open(session_id="sess-log-jobs", cwd=str(tmp_path), root=log_root)
+        try:
+            old.append("session/end-seed", {})
+            old.flush()
+        finally:
+            old.close()
+    restored = SessionLog.open(session_id="sess-log-jobs", cwd=str(tmp_path), root=log_root)
+    try:
+        assert not restored.repair_unsettled_jobs()
+        assert not restored.unnotified_lost_jobs()
+        assert len(list(restored.events_of_type("job/notice"))) == 1
+    finally:
+        restored.close()
 
 
 @pytest.mark.asyncio
@@ -1132,7 +1150,7 @@ async def test_execute_code_foreground_timeout_promotes_to_background_and_guards
         observed_timeouts.append(exec_timeout)
         await release.wait()
         (tmp_path / "late.csv").write_text("data")
-        return ("[late.csv]\ncell-finished-output", [], None)
+        return KernelResult(ExecutionStatus.COMPLETED, "[late.csv]\ncell-finished-output", [])
 
     tool._sessions[session_key] = _StubSession()  # type: ignore[assignment]
     tool._get_sandbox_env = lambda: type(  # type: ignore[method-assign]
@@ -1806,7 +1824,7 @@ async def test_jupyter_reserves_before_start_and_cancel_check_is_not_recursive(t
             return True
 
     async def execute(*_):
-        return ("cancelled" if tool_cancellation_requested() else "ok", [], None)
+        return KernelResult(ExecutionStatus.COMPLETED, "cancelled" if tool_cancellation_requested() else "ok", [])
 
     monkeypatch.setattr(tool, "_create_session", lambda *_: Session())
     monkeypatch.setattr(tool, "_execute_owned_code", execute)
@@ -1814,7 +1832,12 @@ async def test_jupyter_reserves_before_start_and_cancel_check_is_not_recursive(t
         ensure_ready=lambda **kw: asyncio.sleep(0), _explicit_python=False,
     ))
     if restart:
-        tool._sessions["first-start"] = SimpleNamespace(is_alive=lambda: False, stop=lambda: asyncio.sleep(0))
+        tool._sessions[tool._session_key("first-start")] = SimpleNamespace(
+            is_alive=lambda: False, stop=lambda: asyncio.sleep(0),
+        )
+        dead = await tool.execute("print(1)", session_id="first-start")
+        assert not dead.success and "KERNEL_DIED" in dead.error
+        assert dead.raw_output["execution_status"] == ExecutionStatus.NOT_STARTED.value and not sessions
     first = asyncio.create_task(tool.execute("print(1)", session_id="first-start"))
     try:
         await asyncio.wait_for(ready.wait(), 1)
@@ -1824,13 +1847,9 @@ async def test_jupyter_reserves_before_start_and_cancel_check_is_not_recursive(t
     finally:
         release.set()
         result = await asyncio.wait_for(first, 1)
-        tool._sessions.pop(tool._session_id, None)
-    if restart:
-        assert not result.success and "KERNEL_DIED" in result.error
-        assert tool._session_id != "first-start"
-    else:
-        assert result.success and result.content == "ok"
-    assert "first-start" not in tool._busy_kernels
+        tool._sessions.pop(tool._session_key("first-start"), None)
+    assert result.success and result.content == "ok"
+    assert tool._session_key("first-start") not in tool._busy_kernels
 
 
 @pytest.mark.asyncio
@@ -2021,3 +2040,26 @@ async def test_unread_final_result_survives_preview_and_history_pressure(tmp_pat
     else:
         assert read.output == (f"{error}\n{text}" if error else text)
     assert registry.has_capacity() and job.task is None
+
+
+@pytest.mark.parametrize("large", [False, True])
+async def test_background_python_delivers_model_projection_and_preserves_host_evidence(tmp_path, large):
+    from box_agent.tools.jupyter_tool import ExecutionStatus
+
+    registry = BackgroundJobRegistry()
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue, output_dir=tmp_path)
+    text = "value\n" * (10000 if large else 1)
+    result = JupyterSandboxTool._format_result(
+        tmp_path, ExecutionStatus.COMPLETED, text + '<!--PLOT_DATA:{"type":"bar","filename":"plot.png"}-->\n', ["[plot.png]"], {"plot.png"}, None, False,
+    )
+    job = registry.start_coroutine_job(
+        kind="execute_code", label="plot", coro_factory=lambda: asyncio.sleep(0, result=result),
+    )
+    await asyncio.wait_for(job._finished.wait(), 5)
+    assert "PLOT_DATA" in job.final_result.content
+    assert "PLOT_DATA" not in queue.get_nowait().content
+    output = (await registry.read_output(job.job_id)).output
+    assert "PLOT_DATA" not in output and "value" in output
+    if large:
+        assert "Full output saved to:" in output

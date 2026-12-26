@@ -213,10 +213,10 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
     preview_directory = '"$PWD"'
     preview_guidance = (
-        "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`；用 bash 后台运行 "
+        "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`。临时检查用 bash 后台运行 "
         "`${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 "
-        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `job_output` 读端口后访问 "
-        "`http://127.0.0.1:<port>/...`。"
+        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `job_output` 读端口，检查后用 `job_kill` 停止。"
+        "需持续访问时用 tmux 等独立启动，验证后告知地址和停止命令，退出会话后保留。"
     )
     prompt = (
         "- **目录**：所有工具" + ("（含 `generate_image`）" if image else "") + "的相对路径均从当前会话工作目录开始。"

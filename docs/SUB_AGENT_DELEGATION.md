@@ -4,7 +4,7 @@ Use `sub_agent` for one independently verifiable task. The child has its own mes
 
 ## Request
 
-By default, V2 sessions use `tool_search` with `{"tool_names":["sub_agent"]}`, then pass the returned `tool_ref` and the JSON-encoded arguments below to `call_tool` as `arguments_json`. V1 sessions and sessions with on-demand discovery disabled call `sub_agent` directly.
+New sessions discover `sub_agent` with `tool_search` using `{"tool_names":["sub_agent"]}`, then use `call_tool(name="sub_agent", arguments={...})`. Restored sessions retain their original protocol. V2 uses the returned `tool_ref` and `arguments_json`. V1 calls the tool directly.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -33,6 +33,7 @@ Delegation is limited to one level. The parent at depth 0 can start multiple chi
 - Children cannot drive the user's browser or desktop or access arbitrary MCP tools. Managed browser operations require isolation and exclude file uploads.
 - Python variables and managed browser contexts are isolated and cleaned up per child. The Python environment and workspace files are shared. If a separate process kernel is unavailable, `execute_code` returns `ISOLATED_KERNEL_UNAVAILABLE`. Set `BOX_AGENT_SANDBOX_PYTHON` to a suitable interpreter.
 - Give concurrent children different paths such as `review/api.md` and `review/tests.md`. Paths in task instructions coordinate work. Session permissions govern access.
+- Each child must use `read_file` before changing an existing file. If two children read `report.md` and one updates it, the other gets `FS_STALE_VERSION` from `write_file`, `edit_file`, `append_file` or `apply_patch`. It can reread and reconcile the changes while other work continues. Bash and Python scripts must coordinate their own writes.
 
 ## Budgets and results
 

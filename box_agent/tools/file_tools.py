@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from copy import copy
 import hashlib
 import json
 import logging
@@ -33,7 +34,7 @@ from .file_change_receipts import (
 from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult, check_tool_cancellation
 from .completion_checks import CompletionContext, CompletionIssue
 from .argument_limits import MAX_GENERATED_BODY_CHARS
-from .file.atomic_write import open_draft, replace_preserving_access
+from .file.atomic_write import draft_bytes, open_draft, replace_preserving_access
 from .file.path_candidates import home_relative_path_candidates
 from .pptx_safety import detect_pptx_self_check_bypass
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
@@ -923,6 +924,13 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             relative_root_dir=self.relative_root_dir,
         ).resolve(strict=False)
 
+    def fork_for_child(self) -> WriteTool:
+        # Keep the live permission engine, never share a partial write or a replay receipt.
+        child = copy(self)
+        child._pending = {}
+        child._committed = {}
+        return child
+
     def _permission_error(self, target: Path) -> ToolResult | None:
         from .attachment_versions import guard_unrestricted_tool
         if error := guard_unrestricted_tool(self, target, write=True):
@@ -945,7 +953,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             error = validate_path_in_workspace(target, self.workspace_dir)
             if error:
                 return ToolResult(success=False, error=error)
-        return None
+        return check_child_write(target)
 
     @staticmethod
     def _write_bytes(path: Path, data: bytes, *, append: bool) -> None:
@@ -1299,6 +1307,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             state.temporary.unlink()
             created = True
         self._pending.pop(state.target, None)
+        record_child_write(state.target)
         from .attachment_versions import record_unrestricted_write
         await asyncio.to_thread(record_unrestricted_write, self, state.target, digest)
         if self._perm:
@@ -1688,6 +1697,8 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             if size_error:
                 return ToolResult(success=False, content="", error=size_error)
 
+            if error := check_child_write(file_path):
+                return error
             existed = file_path.exists()
             from .attachment_versions import attachment_baseline, check_pinned_version
             source_version = attachment_baseline(self, file_path)
@@ -1714,9 +1725,13 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             if error := await asyncio.to_thread(check_pinned_version, file_path, source_version):
                 return ToolResult(success=False, error=error)
             check_tool_cancellation()
-            with file_path.open("a", encoding="utf-8") as f:
-                f.write(content)
             expected = original + content.replace("\n", os.linesep).encode("utf-8")
+            if child_file_versions.get() is not None:
+                if error := await run_session_io(_replace_child_file, file_path.resolve(), expected):
+                    return error
+            else:
+                with file_path.open("a", encoding="utf-8") as f:
+                    f.write(content)
             digest = hashlib.sha256(expected).hexdigest()
             from .attachment_versions import record_unrestricted_write
             await asyncio.to_thread(record_unrestricted_write, self, file_path, digest)
@@ -1763,6 +1778,43 @@ def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
     # as ctime after another name is added. Compare the same clock on both sides.
     stamp = getattr(info, "st_birthtime_ns", info.st_ctime_ns) if os.name == "nt" else info.st_ctime_ns
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp)
+
+
+# A fresh observation map follows each delegated run, including its I/O workers.
+child_file_versions: ContextVar[dict[Path, tuple[int, ...]] | None] = ContextVar("child_file_versions", default=None)
+
+
+def check_child_write(target: Path) -> ToolResult | None:
+    versions = child_file_versions.get()
+    if versions is None:
+        return None
+    target = target.resolve()
+    try:
+        current = _file_stamp(target.stat())
+    except FileNotFoundError:
+        current = None
+    if versions.get(target) != current:
+        return ToolResult(
+            success=False, raw_output={"code": "FS_STALE_VERSION", "path": str(target)},
+            error=f"FS_STALE_VERSION: Read {target} with read_file and reconcile the latest contents before writing.",
+        )
+    return None
+
+
+def record_child_write(target: Path) -> None:
+    versions = child_file_versions.get()
+    if versions is not None:
+        versions[target] = _file_stamp(target.stat())
+
+
+def _replace_child_file(target: Path, data: bytes) -> ToolResult | None:
+    with draft_bytes(target, data) as draft:
+        if error := check_child_write(target):
+            return error
+        check_tool_cancellation()
+        replace_preserving_access(draft, target)
+        record_child_write(target)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1949,6 +2001,8 @@ class EditTool(FileChangeReceiptMixin, Tool):
                 if error:
                     return ToolResult(success=False, content="", error=error)
 
+            if error := check_child_write(file_path):
+                return error
             if not file_path.exists():
                 return ToolResult(
                     success=False,
@@ -2081,7 +2135,11 @@ class EditTool(FileChangeReceiptMixin, Tool):
         if file_path.resolve() != target or _file_stamp(target.stat()) != edit.stamp:
             return ToolResult(success=False, error=stale)
         check_tool_cancellation()
-        target.write_bytes(edit.encoded)
+        if child_file_versions.get() is not None:
+            if error := _replace_child_file(target, edit.encoded):
+                return error
+        else:
+            target.write_bytes(edit.encoded)
         digest = hashlib.sha256(edit.encoded).hexdigest()
         record_unrestricted_write(self, file_path, digest)
         if self._perm:

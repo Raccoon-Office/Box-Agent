@@ -73,7 +73,7 @@
     "bash": {
       "run_in_background": {
         "type": "boolean",
-        "description": "Start a job and return its job_id immediately. The turn waits for completion. Use job_output or job_list to inspect it and job_kill to stop services when done.",
+        "description": "Return job_id immediately. The turn waits for completion. Inspect with job_output or stop with job_kill. For persistent services, launch via tmux or equivalent and verify availability.",
         "default": false
       }
     },
@@ -81,7 +81,7 @@
       "run_in_background": {
         "type": "boolean",
         "default": false,
-        "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Use a distinct session_id if running another cell concurrently."
+        "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Wait for completion before reusing this kernel."
       }
     }
   },

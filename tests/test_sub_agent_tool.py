@@ -467,7 +467,7 @@ async def test_agent_passes_permission_negotiator_only_to_running_child(tmp_path
     )])
     tool = SubAgentTool(llm=llm, parent_tools={})
     agent = Agent(llm_client=llm, system_prompt="parent", tools=[tool],
-                  workspace_dir=str(tmp_path), max_steps=1, deferred_mcp_loading_enabled=False)
+                  workspace_dir=str(tmp_path), max_steps=1, deferred_mcp_loading_enabled=False, tool_interface_version=1)
     negotiator = AsyncMock()
     agent.set_permission_negotiator(negotiator)
     run = AsyncMock(return_value=ToolResult(success=True, content="done"))
@@ -1434,3 +1434,78 @@ def test_add_workspace_tools_wires_sub_agent_token_limit(tmp_path, token_limit) 
     sub_agent = next(t for t in tools if t.name == "sub_agent")
     assert sub_agent._token_limit == token_limit
     assert sub_agent._tool_limits.general.max_delegated_tool_calls == 512
+
+
+@pytest.mark.parametrize("operation", ["write_file", "append_file", "edit_file", "apply_patch"])
+async def test_parallel_children_must_reread_before_overwriting_a_peer(tmp_path, monkeypatch, operation):
+    from box_agent.tools import ApplyPatchTool
+    from box_agent.tools.file_tools import AppendTool, EditTool
+
+    target = tmp_path / "shared.txt"
+    target.write_text("base\n", encoding="utf-8")
+    tools = {t.name: t for t in (
+        cls(workspace_dir=str(tmp_path), allow_full_access=False)
+        for cls in (ReadTool, WriteTool, AppendTool, EditTool, ApplyPatchTool)
+    )}
+    delegate = SubAgentTool(llm=AsyncMock(), parent_tools=tools)
+    both_read = asyncio.Event()
+    published = asyncio.Event()
+
+    async def child(task, local, *_):
+        read = local["read_file"]
+        write = local["write_file"]
+        path = {"path": target.name}
+        assert (await read.invoke(path)).success
+        if task == "first":
+            await both_read.wait()
+            result = await write.invoke({**path, "content": "peer\n"})
+            published.set()
+            return result
+        blocked = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+        denied = await write.invoke({"path": str(blocked), "content": "denied"})
+        assert not denied.success and not blocked.exists()
+        both_read.set()
+        await published.wait()
+        arguments = {
+            "write_file": {**path, "content": "updated\n"},
+            "append_file": {**path, "content": "updated\n"},
+            "edit_file": {**path, "old_str": "peer", "new_str": "updated"},
+            "apply_patch": {"patch": "*** Begin Patch\n*** Update File: shared.txt\n@@\n-peer\n+updated\n*** End Patch"},
+        }[operation]
+        stale = await local[operation].invoke(arguments)
+        assert not stale.success and stale.raw_output["code"] == "FS_STALE_VERSION"
+        assert "read_file" in stale.error and target.read_text() == "peer\n"
+        assert (await write.invoke({"path": "other.txt", "content": "independent"})).success
+        assert "peer" in (await read.invoke(path)).content
+        return await local[operation].invoke(arguments)
+
+    monkeypatch.setattr(delegate, "_execute_child", child)
+    results = await asyncio.wait_for(asyncio.gather(
+        delegate.execute(task="first"), delegate.execute(task="second", run_in_background=True),
+    ), 5)
+    assert all(r.success for r in results), results
+    assert target.read_text() == ("peer\nupdated\n" if operation == "append_file" else "updated\n")
+    assert (tmp_path / "other.txt").read_text() == "independent"
+    assert (await tools["write_file"].invoke({"path": target.name, "content": "parent"})).success
+
+
+async def test_child_cannot_blindly_replace_existing_file_or_use_parent_read(tmp_path, monkeypatch):
+    target = tmp_path / "existing.txt"
+    target.write_text("old")
+    tools = {"read_file": ReadTool(str(tmp_path)), "write_file": WriteTool(str(tmp_path))}
+    delegate = SubAgentTool(llm=AsyncMock(), parent_tools=tools)
+    assert (await tools["read_file"].invoke({"path": target.name})).success
+
+    async def child(task, local, *_):
+        write = local["write_file"]
+        args = {"path": target.name, "content": "new"}
+        assert (await write.invoke(args)).raw_output["code"] == "FS_STALE_VERSION"
+        assert (await local["read_file"].invoke({"path": target.name})).success
+        replacement = tmp_path / "replacement"
+        replacement.write_text("old")
+        replacement.replace(target)
+        return await write.invoke(args)
+
+    monkeypatch.setattr(delegate, "_execute_child", child)
+    result = await delegate.execute(task="update")
+    assert result.raw_output["code"] == "FS_STALE_VERSION" and target.read_text() == "old"

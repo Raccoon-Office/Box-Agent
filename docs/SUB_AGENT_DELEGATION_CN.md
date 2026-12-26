@@ -4,7 +4,7 @@
 
 ## 工具参数
 
-默认的 V2 会话先用 `tool_search` 查询 `{"tool_names":["sub_agent"]}`，再把返回的 `tool_ref` 和下表参数编码后的 `arguments_json` 交给 `call_tool`。V1 或关闭按需发现的会话直接调用 `sub_agent`。
+新会话默认用 `tool_search` 查询 `{"tool_names":["sub_agent"]}`，再用 `call_tool(name="sub_agent", arguments={...})` 调用。恢复旧会话时沿用原协议。V2 使用搜索返回的 `tool_ref` 和 `arguments_json`，V1 直接调用。
 
 | 参数 | 类型 | 用法 |
 | --- | --- | --- |
@@ -33,6 +33,7 @@
 - 子任务不能操作用户浏览器或桌面。只开放支持隔离的托管浏览器操作，排除文件上传。普通 MCP 工具不会自动开放。
 - Python 变量和托管浏览器上下文按子任务隔离，结束时单独清理。Python 环境和工作区文件共享。缺少独立进程内核时，`execute_code` 返回 `ISOLATED_KERNEL_UNAVAILABLE`，可通过 `BOX_AGENT_SANDBOX_PYTHON` 配置独立解释器。
 - 并行任务应使用不同的输出路径。例中的 `review/api.md` 由一个子任务写入，其他子任务可写 `review/tests.md`，由主 Agent 合并。任务描述中的路径只用于分工，不构成权限边界。
+- 每个子任务独立记录 `read_file` 读到的文件版本。覆盖已有文件前须由该子任务先读。假设两个子任务都读了 `report.md`，第一个写入后，第二个使用 `write_file`、`edit_file`、`append_file` 或 `apply_patch` 会收到 `FS_STALE_VERSION`。它可以重新读取并合并改动，其他任务照常执行。该检查只保护这些文件工具，Bash 和 Python 脚本仍需自行协调写入。
 
 ## 预算与结果
 
