@@ -319,6 +319,7 @@ class TodoWriteTool(Tool):
         return (
             "Create and update a user-visible task list for multi-step work.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
+            "For create, supply task and status and omit id on every item. IDs are assigned automatically. "
             "Mark a task in_progress before starting it and completed once verified. "
             "Tasks running concurrently can all be in_progress. Update related tasks together. "
             "Provide a reason for blocked or cancelled tasks. "

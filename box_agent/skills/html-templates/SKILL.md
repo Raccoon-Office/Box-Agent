@@ -9,7 +9,7 @@ keywords: [html, website, landing page, template, visual, style, poster, posters
 ## 先区分交付物
 
 For a new PPT/PPTX or HTML slide deck, load `get_skill(skill_name="ppt-fast")`
-before composing slides. Choose a visual profile without asking the user. This applies only to visual-profile selection.
+before composing slides unless that workflow is already active. Choose a visual profile without asking the user. This applies only to visual-profile selection.
 
 - 海报、已选定制作流程的幻灯片读取 `references/slides-and-posters.md`，保留原有 32 套模板和匹配规则。以下网页规则不用于这两类产物。
 - 以比较指标、筛选、图表或数据分析为主的看板和报告，使用 `get_skill(skill_name="data-dashboard")` 负责数据、交互与验收。若已在该流程中，沿用现有方案，只补所需网页建议，跳过模板匹配。
@@ -27,6 +27,7 @@ before composing slides. Choose a visual profile without asking the user. This a
 
 ## 在已有预览中验收
 
+- 自包含的静态网页交付前运行一次 `"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/check_html.py" <HTML文件> --standalone`，检查正文和外部资源依赖。普通网页无需模板 ID。按需用 `--require` 核对指定文案、用 `--max-text-chars` 核对正文字数。此检查不执行脚本，动态渲染的内容以离线预览为准。同一版本已检查过的项目无需重复检查。
 - 自包含网页优先运行 `"$BOX_AGENT_NODE" "<Skill Root Directory>/scripts/preview.cjs" <HTML文件>`。脚本复用宿主浏览器，分别预览桌面和手机页面，手机端模拟触屏。已有项目预览时沿用现有流程。环境不可用时核查 CSS 并说明未实测项，不全盘搜索或安装浏览器。
 - 脚本返回首屏截图路径、横向溢出（`overflow`）和可疑侧边框（`sideAccents`）。如果手机布局宽度（`layoutWidth`）大于屏幕宽度（`width`），即使没有溢出，也要检查 `<meta name="viewport">` 是否缺失或配置不当，导致整页缩小。
 - 查看截图和 `sideAccents` 对应元素，包括首屏以外的内容。删掉仅为强调而画的色条，保留用户指定的样式、交互状态和数据标记。核对主要操作、断行、对比度和裁切，只复查有问题的部分，避免反复换风格。
