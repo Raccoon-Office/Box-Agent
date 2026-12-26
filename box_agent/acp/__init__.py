@@ -4140,7 +4140,7 @@ class BoxACPAgent:
             session_log = state.agent.session_log
             events = session_log._active_events(checkpoint=checkpoint)
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
-            replay_status, anchors, hidden_inputs = replay_anchors(
+            replay_status, anchors, hidden_inputs, skill_usage = replay_anchors(
                 session_id, events, history, replay_device_inputs, checkpoint,
             )
             if replay_from_turn_id is not None:
@@ -4151,10 +4151,12 @@ class BoxACPAgent:
                         "code": "REPLAY_CURSOR_NOT_FOUND", "turnId": replay_from_turn_id,
                     })
                 history = [item for item in history if item[0] >= starts[0]]
-            return history, replay_status, sorted(anchors.items())
+            return history, replay_status, sorted(anchors.items()), skill_usage
 
         try:
-            history, replay_status, turn_anchors = await run_session_write(state.agent.session_log, prepare_history)
+            history, replay_status, turn_anchors, skill_usage = await run_session_write(
+                state.agent.session_log, prepare_history,
+            )
             log.info("session/replay", session_id=session_id, request_id=request_id,
                      phase="history_ready", duration_ms=round((perf_counter() - started) * 1000))
             replay_turn_id = None
@@ -4168,12 +4170,13 @@ class BoxACPAgent:
                 assert replay_turn_id is not None
                 args = (seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status, request_id)
                 if (message.input_facts or {}).get("images"):
-                    updates = await run_session_io(history_updates, *args, image_store=state.agent.image_context.store)
+                    updates = await run_session_io(history_updates, *args, image_store=state.agent.image_context.store,
+                                                   skill_usage=skill_usage.get(seq))
                 else:
-                    updates = history_updates(*args)
+                    updates = history_updates(*args, skill_usage=skill_usage.get(seq))
                 for update in updates:
                     call_id = getattr(update, "tool_call_id", None)
-                    if isinstance(call_id, str):
+                    if isinstance(call_id, str) and getattr(update, "raw_output", None) is None:
                         app_marker = self._mcp_apps.marker(state, call_id)
                         if app_marker is not None:
                             update.field_meta["mcpApp"] = app_marker
@@ -5758,9 +5761,12 @@ class BoxACPAgent:
                         session_id=state.upstream_session_id or session_id, turn_id=turn_id,
                     )
                 async with memory_scope:
+                    # Autopilot continuations share the original business turn.
+                    skill_invocations: dict[str, dict[str, Any]] = {}
                     stop_reason = await self._run_turn(
                         state,
                         session_id,
+                        skill_invocations=skill_invocations,
                         message_display=message_display,
                         task_context=task_context,
                         turn_id=turn_id,
@@ -5805,6 +5811,7 @@ class BoxACPAgent:
                         stop_reason = await self._run_turn(
                             state,
                             session_id,
+                            skill_invocations=skill_invocations,
                             message_display=message_display,
                             task_context=task_context,
                             turn_id=turn_id,
@@ -7388,6 +7395,7 @@ class BoxACPAgent:
         plan_approval: dict[str, Any] | None = None,
         plan_start_text: str | None = None,
         explicitly_selected_skill_names: tuple[str, ...] = (),
+        skill_invocations: dict[str, dict[str, Any]] | None = None,
         ui_language: str = "zh",
         clear_prompt_grants: bool = True,
         message_display: MessageDisplay | None = None,
@@ -7444,9 +7452,9 @@ class BoxACPAgent:
                     log.exception("expert_team/progress_send_error", exc, session_id=session_id)
 
         skill_name_by_tool_call_id: dict[str, str] = {}
-        used_skill_names: list[str] = []
-        skill_invocations: list[dict[str, Any]] = []
-        recorded_skill_invocation_ids: set[str] = set()
+        if skill_invocations is None:
+            skill_invocations = {}
+        used_skill_names = [item["skillName"] for item in skill_invocations.values()]
         used_tool_counts: dict[str, int] = {}
         used_mcp_tool_counts: dict[tuple[str, str], int] = {}
         observer = RunObserver(
@@ -7469,7 +7477,23 @@ class BoxACPAgent:
             value = value.strip()
             return value or None
 
-        def _record_skill_invocation(
+        async def _save_skill_usage(invocations: list[dict[str, Any]]) -> None:
+            # Commit each new receipt before publishing it. The producer may
+            # already have written turn/end while ACP drains queued events.
+            store = agent.session_log
+            if store is None:
+                return
+
+            def commit() -> None:
+                store.append("turn/skill_usage", {
+                    "turnId": turn_id, "taskId": task_context.task_id,
+                    "skillInvocations": invocations,
+                }, ignorable=True)
+                store.flush()
+
+            await run_session_write(store, commit)
+
+        async def _record_skill_invocation(
             skill_name: str,
             activation_source: str,
             *,
@@ -7485,7 +7509,7 @@ class BoxACPAgent:
                 )
             )
             invocation_id = f"skill_{sha256(invocation_key.encode('utf-8')).hexdigest()[:32]}"
-            if invocation_id in recorded_skill_invocation_ids:
+            if invocation_id in skill_invocations:
                 return None
 
             invocation: dict[str, Any] = {
@@ -7544,8 +7568,8 @@ class BoxACPAgent:
                 if expert_context.team is not None:
                     invocation["contextTeamId"] = expert_context.team.id
 
-            recorded_skill_invocation_ids.add(invocation_id)
-            skill_invocations.append(invocation)
+            skill_invocations[invocation_id] = invocation
+            await _save_skill_usage([invocation])
             return invocation
 
         def _skill_usage_attribution(skill_name: str, metadata: dict[str, Any]) -> tuple[str, str | None]:
@@ -7570,7 +7594,7 @@ class BoxACPAgent:
                 parent = parents[parent]
             return "dependency", parent
 
-        def _record_skill_usage(skill_name: str | None, raw_output: Any = None) -> dict[str, Any] | None:
+        async def _record_skill_usage(skill_name: str | None, raw_output: Any = None) -> dict[str, Any] | None:
             if not skill_name:
                 return None
             metadata = raw_output.get("skill_reference", {}) if isinstance(raw_output, dict) else {}
@@ -7585,8 +7609,8 @@ class BoxACPAgent:
             if skill_name not in used_skill_names:
                 used_skill_names.append(skill_name)
             role, dependency = _skill_usage_attribution(skill_name, metadata)
-            _record_skill_invocation(skill_name, "get_skill", usage_role=role,
-                                     dependency_of=dependency, metadata=metadata)
+            await _record_skill_invocation(skill_name, "get_skill", usage_role=role,
+                                           dependency_of=dependency, metadata=metadata)
             return {
                 "type": "skills_usage",
                 "skills": list(used_skill_names),
@@ -7664,7 +7688,7 @@ class BoxACPAgent:
                 "taskId": task_context.task_id,
                 "turnId": turn_id,
                 "skills": list(used_skill_names),
-                "skillInvocations": list(skill_invocations),
+                "skillInvocations": list(skill_invocations.values()),
                 "tools": [
                     {"name": name, "count": count}
                     for name, count in used_tool_counts.items()
@@ -7731,6 +7755,7 @@ class BoxACPAgent:
             await self._send(
                 session_id, turn_id,
                 update_tool_call(tool_call_id, raw_output=payload),
+                best_effort=True,
             )
 
         delivered_explicit_names: set[str] = set()
@@ -7747,8 +7772,8 @@ class BoxACPAgent:
                 if name not in used_skill_names:
                     used_skill_names.append(name)
                 role, dependency = _skill_usage_attribution(name, metadata)
-                _record_skill_invocation(name, "preloaded", usage_role=role,
-                                         dependency_of=dependency, metadata=metadata)
+                await _record_skill_invocation(name, "preloaded", usage_role=role,
+                                               dependency_of=dependency, metadata=metadata)
                 state.preloaded_skill_names.append(name)
                 state.preloaded_skill_hashes[name] = metadata["revision"]
                 state.preloaded_skill_attributions[name] = SkillPreloadAttribution(
@@ -8173,7 +8198,7 @@ class BoxACPAgent:
                                     user_visible=user_visible,
                                 )
                             skill_usage_payload = (
-                                _record_skill_usage(skill_name_by_tool_call_id.get(tid), raw_output)
+                                await _record_skill_usage(skill_name_by_tool_call_id.get(tid), raw_output)
                                 if tname == "get_skill" and ok
                                 else None
                             )
@@ -8326,6 +8351,8 @@ class BoxACPAgent:
                             log.debug("step/end", session_id=session_id, step=s, duration_ms=int(el * 1000), total_ms=int(tot * 1000))
 
                         case DoneEvent(stop_reason=reason, final_content=final_content):
+                            if not skill_invocations:
+                                await _save_skill_usage([])
                             log.debug("done", session_id=session_id, stop_reason=reason.value)
                             if pending := run_options.pending_plan_approval(event):
                                 # A written proposal still waits for consent and suppresses goal autopilot.
@@ -8383,7 +8410,7 @@ class BoxACPAgent:
                                 and inner.tool_name == "get_skill"
                                 and inner.success
                             ):
-                                skill_usage_payload = _record_skill_usage(
+                                skill_usage_payload = await _record_skill_usage(
                                     skill_name_by_tool_call_id.get(inner.tool_call_id), inner.raw_output,
                                 )
                                 if skill_usage_payload:

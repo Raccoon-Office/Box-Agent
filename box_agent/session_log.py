@@ -153,6 +153,7 @@ KNOWN_EVENT_TYPES = frozenset(
     {
         "turn/start",
         "turn/binding",
+        "turn/skill_usage",
         "history/revise",
         "turn/end",
         "step/start",
@@ -535,6 +536,9 @@ def _retain_display_data(event: dict[str, Any], summary: bool) -> None:
             else:
                 has_content = payload["role"] == "tool"
             event["data"]["hasDisplayContent"] = has_content
+    elif not summary and kind == "turn/skill_usage":
+        # Keep the same optional facts as full load. Lists only need message boundaries.
+        event["data"] = {key: data[key] for key in ("turnId", "taskId", "skillInvocations") if key in data}
     elif not summary and kind == "tool/call":
         event["data"] = {"callId": data.get("callId")}
     elif not summary and kind == "mcp-app/snapshot":
