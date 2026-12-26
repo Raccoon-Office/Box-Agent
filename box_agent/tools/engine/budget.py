@@ -609,9 +609,6 @@ class ToolBudgetState:
                     return
                 success = status == "completed"
                 text = (getattr(result, "stdout", "") or "").strip()
-        if self._check_cooldown:
-            self._check_cooldown -= 1
-            return
         key = None
         if probe is not None:
             if success:
@@ -632,6 +629,10 @@ class ToolBudgetState:
                 key = sha256(sample.encode("utf-8", errors="replace")).digest()
         edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
         self._recent_checks.append(_REPAIR_EDIT if edited else key)
+        # Mute reminders, not evidence or successful recovery, during backoff.
+        if self._check_cooldown:
+            self._check_cooldown -= 1
+            return
         if key is None:
             return
         repeated = self._recent_checks.count(key) >= 3

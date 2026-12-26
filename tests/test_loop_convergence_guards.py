@@ -1606,3 +1606,28 @@ def test_short_check_reports_are_compared_across_scripts_and_reset_each_turn():
             ToolResult(success=True, content='{"expected": 30, "actual": 7}'),
         )
     assert "检查结果" in budget.pending_deliverable_guidance.pop()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_reminder_cooldown_mutes_messages_but_keeps_recent_observations(recovery):
+    budget = ToolBudgetState({}, None, None, 3)
+    args = {"command": "python verify.py"}
+    for _ in range(3):
+        budget.observe_completed_call("bash", args, ToolResult(success=False, content="first error"))
+    assert len(budget.pending_deliverable_guidance) == 1
+    budget.pending_deliverable_guidance.clear()
+    failed = ToolResult(success=False, content="another issue")
+    for _ in range(13):
+        budget.observe_completed_call("bash", args, failed)
+    budget.observe_completed_call("bash", args, ToolResult(success=True))
+    for _ in range(2):
+        budget.observe_completed_call("bash", args, failed)
+    assert not budget.pending_deliverable_guidance  # All 16 calls were muted.
+    if recovery:
+        budget.observe_completed_call("bash", args, ToolResult(success=True))
+        for _ in range(2):
+            budget.observe_completed_call("bash", args, failed)
+        assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("bash", args, failed)
+    assert "三次失败" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", args) == (True, None)
