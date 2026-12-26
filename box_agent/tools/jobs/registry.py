@@ -206,6 +206,7 @@ class BackgroundJob:
     exit_code: int | None = None
     output: JobOutputBuffer = field(default_factory=JobOutputBuffer)
     final_result: ToolResult | None = None
+    invocation_started: asyncio.Event | None = field(default=None, repr=False)
     _unread_result_bytes: int = 0
     notice_pending: bool = False
     _notice_output: JobOutputBuffer | None = field(default=None, repr=False)
@@ -225,6 +226,14 @@ class BackgroundJob:
     _cancel_cause: JobCause | None = field(default=None, repr=False)
     _discard_on_cancel: bool = field(default=False, repr=False)
     _run_token: object | None = field(default=None, repr=False)
+
+    @property
+    def executed(self) -> bool:
+        """Whether a settled job entered the tool and passed its permission gate."""
+        if self.invocation_started is not None and not self.invocation_started.is_set():
+            return False
+        result = self.final_result
+        return result is None or not (result._invocation_rejected or result.permission_request)
 
     @property
     def unread_bytes(self) -> int:
@@ -696,7 +705,14 @@ class BackgroundJobRegistry:
             with bind_tool_cancellation(cancelled):
                 return await coro_factory()
 
-        self._track_invocation(job, asyncio.create_task(runner(), name=f"bg-job-{job.job_id}"))
+        coro = runner()
+        try:
+            task = asyncio.create_task(coro, name=f"bg-job-{job.job_id}")
+        except BaseException:
+            self._jobs.pop(job.job_id, None)
+            coro.close()
+            raise
+        self._track_invocation(job, task)
         return job
 
     def adopt_task_job(

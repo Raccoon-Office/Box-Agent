@@ -30,6 +30,7 @@ _ACTIONS = {
                           ("dispatch_id",), ("page",)),
     "stop_worker": ("Stop only this exact dispatch and its descendants.", ("dispatch_id",), ()),
 }
+DELEGATION_TOOL_NAMES = frozenset(_ACTIONS)
 
 
 def reply(data: dict[str, Any]) -> ToolResult:

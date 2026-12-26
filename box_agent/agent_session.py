@@ -303,14 +303,23 @@ class AgentSession:
     def open_orchestrator(self, models, *, interactive: bool = True):
         """Attach a single session-owned root writer to a prepared host catalog."""
         from .orchestration_session import OrchestrationSession
+        from .tools.sub_agent_capabilities import delegation_depth
 
         if (self._closed or self._closing or self.config is None or self._run_handle.is_active
                 or self.turn_active or self._active_run_task is not None or self._preparing_input):
             raise RuntimeError("session is not available for orchestration")
+        if delegation_depth(self.agent.session_log) > 0:
+            raise RuntimeError("a delegated session cannot open an orchestrator")
         if self.orchestration is None:
             settings = self.config.agent
+            options = self.build_run_options()
+            # KernelServices belongs to one run (model, catalog, log, broker and
+            # history). Recompose it per branch from the session's hook inputs.
+            services = options.kernel_services
+            hooks = services.hook_bus.hooks if services is not None else options.hooks
             self.orchestration = OrchestrationSession(
                 models=models, catalog=self.agent.tools, workspace=self.agent.workspace_dir,
+                hooks=hooks, plugins=options.plugins,
                 log=self.agent.session_log, grant_store=self.grant_store, interactive=interactive,
                 capacity=settings.max_parallel_tools, max_steps=settings.max_steps,
                 budget=self.config.tool_limits.general.max_delegated_tool_calls,

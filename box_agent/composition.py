@@ -550,6 +550,8 @@ async def run_agent_loop_with_default_services(
             except BaseException as error:
                 cleanup_errors.append(error)
             if cleanup_errors:
+                if (control := run_arguments.get("run_control")) is not None:
+                    control.mark_cleanup_failed()
                 cleanup_error = _combined_cleanup_error(cleanup_errors)
                 if primary_error is None:
                     raise cleanup_error

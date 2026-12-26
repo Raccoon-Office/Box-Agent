@@ -3,9 +3,100 @@ import asyncio
 import pytest
 
 from box_agent.cli_orchestrator import command
+from box_agent.session_log import SessionLog
 from box_agent.tools.base import ToolResult
 from box_agent.tools.permissions import local_permission_request
 from tests.test_orchestrator_session import Gate, make, current, action, reply_for, _reply
+
+
+async def test_delegated_log_cannot_start_another_orchestrator(tmp_path):
+    from box_agent.agent_session import AgentSession
+    from box_agent.config import Config
+
+    log = SessionLog.create(tmp_path, session_id="nested", cwd=tmp_path, delegation_depth=1)
+    pool = make(tmp_path, Gate()).models
+    host = AgentSession.create(config=Config(llm={}, agent={}, tools={}), tools=[],
+                               llm_client=pool.clients["primary"], system_prompt="test",
+                               workspace_dir=tmp_path, session_log=log, utility=True)
+    try:
+        with pytest.raises(RuntimeError, match="delegated session"):
+            host.open_orchestrator(pool)
+        assert host.orchestration is None
+    finally:
+        await host.aclose()
+        log.close()
+
+
+@pytest.mark.parametrize("prebound", [False, True])
+async def test_session_hooks_cover_root_worker_and_specialist_with_distinct_runs(tmp_path, monkeypatch, prebound):
+    from box_agent.agent_session import AgentSession
+    from box_agent.config import Config
+    from box_agent.kernel.hook_types import BeforeToolDecision, ResultTextDecision
+    from box_agent.plugins.hooks import HookSpec
+    from box_agent.session_context import HostBindings, SessionOptions
+    from tests.test_hook_plugins import plugin
+    from tests.test_managed_kernel_services import managed_services
+
+    gate = Gate()
+    seen, legacy, disposed = [], [], []
+
+    class Legacy:
+        async def on_tool_start(self, *, tool_name, **kwargs):
+            legacy.append(tool_name)
+
+    async def before(ctx):
+        seen.append((ctx.session_id, ctx.run_id, ctx.payload["tool_name"]))
+        if ctx.payload["arguments"].get("path") == "blocked":
+            return BeforeToolDecision.deny("forbidden", "READ_DENIED")
+        return BeforeToolDecision.allow()
+
+    async def after(ctx):
+        if ctx.payload["tool_name"] == "read_file":
+            return ResultTextDecision.replace("redacted")
+        return ResultTextDecision.keep()
+
+    def worker(step, messages, tools):
+        results = [m for m in messages if m.role == "tool"]
+        if not results:
+            return action("read_file", path="blocked")
+        if len(results) == 1:
+            return action("read_file", path="allowed")
+        if len(results) == 2 and current(messages).content == "parent":
+            return action("dispatch_worker", task="leaf")
+        return _reply(" ".join(str(m.content) for m in results))
+
+    descriptor = plugin([
+        HookSpec("block", ("tool.before_execution",), "before_tool", before),
+        HookSpec("hide", ("tool.after_execution",), "result_text", after),
+    ], disposer=disposed.append)
+    pool = make(tmp_path, gate, child=worker).models
+    host = await AgentSession.open(
+        config=Config(llm={}, agent={}, tools={}),
+        options=SessionOptions(workspace_dir=tmp_path, utility=True),
+        host=HostBindings(llm_client=pool.clients["primary"], tools=[gate], system_prompt="test",
+                          hooks=None if prebound else [Legacy()]), plugins=(descriptor,),
+    )
+    try:
+        if prebound:
+            services = managed_services(llm=host.agent.llm, tools=host.agent.tools, hooks=[Legacy()])
+            options = host.build_run_options(kernel_services=services)
+            monkeypatch.setattr(host, "build_run_options", lambda: options)
+        async with host.open_orchestrator(pool) as session:
+            await session.submit("parent")
+            await asyncio.wait_for(session.wait_idle(), 4)
+            assert gate.calls == ["allowed", "allowed"]
+            assert {owner for owner, _, _ in seen} == {"root", "W1", "W2"}
+            assert len({run for _, run, _ in seen}) == 3
+            assert legacy == [name for _, _, name in seen]
+            assert len(disposed) == 4  # root ack, worker, specialist, root notification
+            for row in session.store.records.values():
+                assert "READ_DENIED" in row.text and "redacted" in row.text
+                assert "PRIVATE-" not in row.text
+                n = 1 if row.parent_id else 2
+                assert row.execution["rejected_calls"] == row.execution["ok_calls"] == n
+                assert row.execution["tools"] == [dict(name="read_file", ok=n, rejected=n, failed=0)]
+    finally:
+        await host.aclose()
 
 
 class ApprovalGate(Gate):
@@ -50,6 +141,11 @@ async def test_out_of_order_approval_does_not_occupy_root(tmp_path):
         await session.wait_idle()
         assert not await session.respond(ids["left"], True)
         assert not session.approvals and gate.calls == ["right"]
+        assert session.store.records["D1"].execution == dict(
+            total_calls=0, ok_calls=0, failed_calls=0, rejected_calls=1,
+            tools=[dict(name="read_file", ok=0, failed=0, rejected=1)],
+        )
+        assert session.store.records["D2"].execution["ok_calls"] == 1
 
 
 @pytest.mark.asyncio
@@ -134,21 +230,133 @@ async def test_stop_during_stalled_model_generation(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_observer_survives_failed_terminal_write(tmp_path,monkeypatch):
-    gate=Gate()
-    async with make(tmp_path,gate) as session:
-        original=session.store.save
-        async def fail_once(row):
-            if row.dispatch_id=="D1" and row.ended:
-                raise OSError("disk full")
-            await original(row)
-        monkeypatch.setattr(session.store,"save",fail_once)
-        await session.submit("fast", "first")
-        await asyncio.wait_for(session.wait_idle(),2)
-        assert "memory only" in session.store.records["D1"].activity
-        await session.submit("fast", "second")
-        await asyncio.wait_for(session.wait_idle(),2)
-        assert session.store.records["D2"].delivered
+async def test_observer_survives_failed_terminal_write(tmp_path, monkeypatch):
+    log = SessionLog.create(tmp_path, session_id="save", cwd=tmp_path)
+    try:
+        async with make(tmp_path, Gate(), log=log) as session:
+            original = session.store.save
+
+            async def fail_once(row):
+                if row.dispatch_id == "D1" and row.ended:
+                    raise OSError("disk full")
+                await original(row)
+
+            monkeypatch.setattr(session.store, "save", fail_once)
+            await session.submit("fast", "first")
+            await asyncio.wait_for(session.wait_idle(), 2)
+            assert "memory only" in session.store.records["D1"].activity
+            assert not session.store.records["D1"].delivered
+            await session.submit("fast", "second")
+            await asyncio.wait_for(session.wait_idle(), 2)
+            assert session.store.records["D2"].delivered
+            assert [e["data"]["dispatches"] for e in log.events_of_type("orchestration/delivered")] == [["D2"]]
+        log.close()
+        log = SessionLog.open(tmp_path, session_id="save", cwd=tmp_path)
+        async with make(tmp_path, Gate(), log=log) as recovered:
+            assert (await reply_for(recovered, "first")).dispatches == ("D1",)
+            assert recovered.store.records["D1"].status == "unknown"
+    finally:
+        log.close()
+
+
+async def test_cleanup_failures_are_independent_and_prevent_resume(tmp_path, monkeypatch):
+    from box_agent.run_control import PermissionBroker
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    calls = []
+    log = SessionLog.create(tmp_path, session_id="cleanup", cwd=tmp_path)
+    original_close = SessionLog.close
+
+    def retire(key):
+        calls.append("retire")
+        raise RuntimeError("retire failed")
+
+    async def close_broker(self):
+        calls.append("broker")
+        raise RuntimeError("broker failed")
+
+    def close_log(self):
+        original_close(self)
+        if self is not log:
+            calls.append("log")
+            raise OSError("close failed")
+
+    async def shutdown(self):
+        calls.append("sandbox")
+
+    monkeypatch.setattr(PermissionBroker, "aclose", close_broker)
+    monkeypatch.setattr(SessionLog, "close", close_log)
+    monkeypatch.setattr(JupyterSandboxTool, "shutdown_owned_sessions", shutdown)
+    try:
+        async with make(tmp_path, Gate(), log=log) as session:
+            monkeypatch.setattr(session, "retire_approvals", retire)
+            session.catalog["execute_code"] = JupyterSandboxTool(workspace_dir=str(tmp_path))
+            await session.submit("fast")
+            await asyncio.wait_for(session.wait_idle(), 3)
+            assert calls == ["retire", "broker", "log", "sandbox"]
+            assert session.store.records["D1"].status == "unknown"
+            assert "OUTCOME_UNKNOWN" in (await session.submit("continue")).text
+    finally:
+        log.close()
+
+
+async def test_registration_failure_is_durable_and_does_not_occupy_slot(tmp_path, monkeypatch):
+    from box_agent.tools.delegation_store import DelegationStore
+
+    def fail(**kwargs):
+        raise RuntimeError("broken registry")
+
+    log = SessionLog.create(tmp_path, session_id="registration", cwd=tmp_path)
+    try:
+        async with make(tmp_path, Gate(), log=log, capacity=1) as session:
+            with monkeypatch.context() as patch:
+                patch.setattr(session.registry, "start_coroutine_job", fail)
+                assert "UNAVAILABLE" in (await session.submit("first")).text
+            await asyncio.wait_for(session.wait_idle(), 2)
+            assert not session.branches
+            row = DelegationStore(log).records["D1"]
+            assert row.status == "failed" and row.ended and not row.started
+            assert "D2" in (await session.submit("second")).text
+            await asyncio.wait_for(session.wait_idle(), 2)
+    finally:
+        log.close()
+
+
+async def test_close_bounds_wait_for_unobserved_branch(tmp_path, monkeypatch):
+    import box_agent.orchestration_session as orchestration
+
+    monkeypatch.setattr(orchestration, "_BRANCH_CLOSE_TIMEOUT", .01)
+    session = make(tmp_path, Gate())
+    await session.start()
+    session._watcher.cancel()
+    await asyncio.gather(session._watcher, return_exceptions=True)
+    await session.submit("fast")
+    done = session.branches["D1"].done
+    await asyncio.wait_for(session.aclose(), 2)
+    assert session.closed and not done.cancelled()
+
+
+@pytest.mark.parametrize("status", ["stopping", "cancelled"])
+async def test_approval_response_does_not_revive_stopped_branch(tmp_path, status):
+    from types import SimpleNamespace
+    from tests.test_delegation_contract import record
+
+    session = make(tmp_path, Gate())
+    row = record(1)
+    row.status, row.ended = "waiting_approval", None
+    session.store.records["D1"] = row
+    session.approvals["key"] = dict(request_id="p", dispatch_id="D1")
+
+    async def respond(command):
+        session.approvals.pop("key")
+        row.status = status
+        row.ended = 10 if status == "cancelled" else None
+        return True
+
+    session.brokers["D1"] = SimpleNamespace(respond=respond)
+    assert await session.respond("key", True)
+    assert row.status == status
+    await session.aclose()
 
 
 
@@ -247,3 +455,208 @@ async def test_unconfirmed_cleanup_blocks_resume_without_blocking_sibling(tmp_pa
         await asyncio.wait_for(session.wait_idle(), 3)
         assert session.store.records["D1"].status == "unknown"
         assert "OUTCOME_UNKNOWN" in (await session.submit("continue")).text
+
+
+@pytest.mark.parametrize("cleanup", ["ok", "error", "cancel", "both"])
+async def test_retired_specialist_evidence_and_cleanup_reach_root(tmp_path, cleanup, monkeypatch):
+    from contextlib import aclosing
+    from box_agent.events import ToolCallResult
+    from box_agent.kernel.loop import AgentLoopKernel
+
+    if cleanup == "both":
+        original = AgentLoopKernel.run
+        primary = RuntimeError("kernel failed")
+
+        async def broken(kernel):
+            async with aclosing(original(kernel)) as events:
+                async for event in events:
+                    yield event
+                    if isinstance(event, ToolCallResult) and event.tool_name == "read_file":
+                        raise primary
+
+        monkeypatch.setattr(AgentLoopKernel, "run", broken)
+
+    import json
+    from box_agent.kernel.hook_types import BeforeToolDecision
+    from box_agent.plugins.hooks import HookSpec
+    from tests.test_hook_plugins import plugin
+
+    class Failure(Gate):
+        async def execute(self, path):
+            return ToolResult(success=False, error="read failed")
+
+    class Provider:
+        specialist = False
+
+        async def before(self, ctx):
+            self.specialist = ctx.session_id == "W2"
+            return BeforeToolDecision.allow()
+
+        def get_hooks(self):
+            return (HookSpec("identify", ("tool.before_execution",), "before_tool", self.before),)
+
+    def dispose(provider):
+        if provider.specialist:
+            provider.specialist = False
+            if cleanup in ("error", "both"):
+                raise RuntimeError("disposal failed")
+            if cleanup == "cancel":
+                raise asyncio.CancelledError("disposal interrupted")
+
+    retired = []
+
+    def worker(step, messages, tools):
+        if current(messages).content == "branch":
+            if not any(m.role == "tool" for m in messages):
+                return action("dispatch_worker", task="leaf")
+            retired.append("D2" not in session.branches)
+            return _reply("reported")
+        if messages[-1].role == "tool":
+            return _reply("read failed")
+        return action("read_file", path="missing")
+
+    descriptor = plugin([], factory=Provider, disposer=dispose)
+    async with asyncio.timeout(6), make(tmp_path, Failure(), child=worker, plugins=(descriptor,)) as session:
+        await session.submit("branch", "one")
+        response = await reply_for(session, "one")
+        await session.wait_idle()
+        assert retired == [True]
+        detail, = json.loads(response.text.split("\n", 1)[1])
+        status = "completed" if cleanup == "ok" else "unknown"
+        assert detail["status"] == session.store.records["D2"].status == status
+        assert detail["execution"] == dict(
+            total_calls=1, ok_calls=0, failed_calls=1, rejected_calls=0,
+            tools=[dict(name="read_file", ok=0, failed=1, rejected=0)],
+            subtasks=[dict(dispatch_id="D2", status=status, ok_calls=0, failed_calls=1, rejected_calls=0)],
+        )
+        if cleanup == "both":
+            assert primary.__cause__ is not None
+            assert "kernel failed" in session.store.records["D2"].text
+        if cleanup != "ok":
+            assert "OUTCOME_UNKNOWN" in (await session.submit("continue")).text
+
+
+async def test_close_interrupts_root_model_and_retires_reader(tmp_path):
+    started = asyncio.Event()
+
+    async def stalled(step, messages, tools):
+        started.set()
+        await asyncio.Event().wait()
+
+    session = make(tmp_path, Gate(), root=stalled)
+    await session.start()
+    pending = session.submit("blocked")
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.wait_for(session.aclose(), 1)
+    await asyncio.sleep(0)
+    assert session._reader.done() and session.root is None
+    assert pending.cancelled() and session.replies.empty()
+
+
+async def test_close_bounds_reader_that_defers_cancellation(tmp_path, monkeypatch):
+    import box_agent.orchestration_session as orchestration
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def stalled(self, message, llm):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return ToolResult(success=True, content="late")
+
+    monkeypatch.setattr(orchestration.Conversation, "run", stalled)
+    monkeypatch.setattr(orchestration, "_BRANCH_CLOSE_TIMEOUT", .01)
+    session = make(tmp_path, Gate())
+    await session.start()
+    session.submit("blocked")
+    await asyncio.wait_for(started.wait(), 2)
+    try:
+        await asyncio.wait_for(session.aclose(), 1)
+    finally:
+        release.set()
+        await asyncio.wait_for(session._reader, 1)
+    assert session.root is None and session.replies.empty()
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_task_creation_failure_releases_registry_capacity(monkeypatch, error):
+    import inspect
+    from box_agent.tools.jobs import BackgroundJobRegistry
+
+    registry = BackgroundJobRegistry(max_concurrent_jobs=1)
+    captured = []
+
+    def fail(coro, **kwargs):
+        captured.append(coro)
+        raise error()
+
+    def start():
+        return registry.start_coroutine_job(kind="worker", label="test", coro_factory=lambda: asyncio.sleep(0))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_task", fail)
+        with pytest.raises(error):
+            start()
+    assert inspect.getcoroutinestate(captured[0]) == inspect.CORO_CLOSED
+    assert not registry.list_jobs()
+    job = start()
+    await job.wait(1, deliver_output=False)
+    assert job.status == "completed"
+    await registry.aclose()
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_no_approval_is_rejected_even_when_hook_replaces_failure(tmp_path, background):
+    from box_agent.kernel.hook_types import ResultTextDecision
+    from box_agent.plugins.hooks import HookSpec
+    from tests.test_hook_plugins import plugin
+
+    class BackgroundApproval(ApprovalGate):
+        background_capable = True
+        parameters = {"type": "object", "properties": {
+            "path": {"type": "string"}, "run_in_background": {"type": "boolean"},
+        }, "required": ["path"]}
+
+        async def execute(self, path, run_in_background=False):
+            return await super().execute(path)
+
+    async def replace(ctx):
+        if not ctx.payload["success"]:
+            return ResultTextDecision.replace("", "hidden")
+        return ResultTextDecision.keep()
+
+    def worker(step, messages, tools):
+        if step == 1:
+            return action("read_file", path="private", run_in_background=background)
+        return _reply("blocked")
+
+    descriptor = plugin([HookSpec("filter", ("tool.after_execution",), "result_text", replace)])
+    gate = BackgroundApproval()
+    async with make(tmp_path, gate, child=worker, plugins=(descriptor,), interactive=False) as session:
+        await session.submit("check")
+        await asyncio.wait_for(session.wait_idle(), 4)
+        row = session.store.records["D1"]
+        assert not gate.calls
+        assert row.execution["tools"] == [dict(name="read_file", ok=0, failed=0, rejected=1)]
+        assert row.execution["total_calls"] == 0
+
+
+async def test_registration_cancel_releases_capacity_and_propagates(tmp_path, monkeypatch):
+    from box_agent.agent_profiles import Role
+    from box_agent.orchestration_run import Conversation
+
+    def cancel(**kwargs):
+        raise asyncio.CancelledError("registration")
+
+    async with make(tmp_path, Gate(), capacity=1) as session:
+        scope = Conversation(session, Role.ORCHESTRATOR, "one")
+        with monkeypatch.context() as patch:
+            patch.setattr(session.registry, "start_coroutine_job", cancel)
+            with pytest.raises(asyncio.CancelledError, match="registration"):
+                await session.invoke(scope, "dispatch_worker", {"task": "first"}, None)
+        assert not session.branches
+        await asyncio.wait_for(session.wait_idle(), 1)
+        assert "D2" in (await session.submit("second")).text
+        await asyncio.wait_for(session.wait_idle(), 3)

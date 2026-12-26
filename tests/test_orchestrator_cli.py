@@ -12,6 +12,16 @@ from box_agent.schema import StreamEvent
 from tests.test_orchestrator_session import call
 
 
+@pytest.mark.parametrize("value", ["null", "false", "[]", "{bad: null}", "''", "17"])
+def test_invalid_optional_orchestration_yaml_keeps_classic_settings(tmp_path, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"api_key: test\nprofile: {value}\nworker_models: {value}\n"
+                    f"agent:\n  worker_defaults: {value}\n  max_parallel_tools: 3\n")
+    agent = Config.from_yaml(path).agent
+    assert agent.profile == "classic" and agent.worker_models == agent.worker_defaults == {}
+    assert agent.max_parallel_tools == 3
+
+
 @pytest.mark.asyncio
 async def test_public_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("BOX_AGENT_HOME",raising=False)
@@ -73,15 +83,20 @@ async def test_public_cli(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.asyncio
-async def test_one_shot_keeps_prior_notifications_separate_and_returns_all_results(tmp_path, capsys):
+@pytest.mark.parametrize("body", ["", "ANSWER", "ANSWER 42"])
+async def test_one_shot_keeps_prior_notifications_separate_and_returns_all_results(tmp_path, capsys, body):
     from box_agent.cli_orchestrator import run_cli
     from tests.test_delegation_contract import record
     from tests.test_orchestrator_session import Gate, current, main_model, make, _reply
 
     def root(step, messages, tools):
         last = next(m for m in reversed(messages) if m.source != "runtime")
+        if current(messages).content == "pair" and body == "ANSWER 42":
+            if last.role != "tool":
+                return _reply(body, [call("list_workers")])
+            return _reply("", [call("dispatch_worker", tag=k, task=k) for k in ("slow", "fast")])
         if current(messages).content == "pair" and last.role != "tool":
-            return _reply(tool_calls=[call("dispatch_worker", tag=k, task=k)
+            return _reply(body, tool_calls=[call("dispatch_worker", tag=k, task=k)
                                       for k in ("slow", "fast")])
         return main_model(step, messages, tools)
 
@@ -106,5 +121,12 @@ async def test_one_shot_keeps_prior_notifications_separate_and_returns_all_resul
         await asyncio.gather(release, return_exceptions=True)
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result["artifacts"] == [] and not old.delivered
-    assert "OLD" not in result["final_content"]
+    receipt = "[D2 · W2] slow; [D3 · W3] fast"
+    first, = session._requests.values()
+    assert first.result().text == (body + "\n\n" if body else "") + receipt
+    assert "OLD" not in result["final_content"] and receipt not in result["final_content"]
+    assert result["final_content"].count("ANSWER") == int(bool(body))
+    if body:
+        assert result["final_content"].startswith(body + "\n")
+        assert sum(m.content == body for m in session.histories["root"]) == 1
     assert all("finished " + name in result["final_content"] for name in ("fast", "slow"))

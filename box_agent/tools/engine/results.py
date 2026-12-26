@@ -365,6 +365,8 @@ def process_tool_result(
         image_content=result.image_content if result.success else None,
         image_source=result.image_source,
         image_context_eligible=result.image_context_eligible,
+        executed=pipeline_input.executed,
+        hook_text_modified=hook_text_modified,
     )
     if pipeline_input.commit_result is None:
         pipeline_input.messages.append(tool_message)

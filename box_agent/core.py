@@ -337,6 +337,7 @@ async def run_agent_loop(
     kernel_services: KernelServices | None = None,
     run_control: Any | None = None,
     completion_checks_enabled: bool = True,
+    stop_after_step: Callable[[int], str | None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Delegate one run while honoring monkeypatched core timing defaults."""
     run_arguments = dict(locals())

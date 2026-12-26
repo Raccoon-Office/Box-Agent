@@ -136,6 +136,8 @@ class ToolCallResult:
     image_content: list[dict[str, Any]] | None = field(default=None, repr=False, compare=False)
     image_source: str | None = field(default=None, repr=False, compare=False)
     image_context_eligible: bool = field(default=True, repr=False, compare=False)
+    executed: bool = field(default=False, repr=False, compare=False)
+    hook_text_modified: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

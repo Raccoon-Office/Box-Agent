@@ -26,6 +26,7 @@ from .tools.delegations import failure, reply
 from .tools.jobs import BackgroundJobLimitError, BackgroundJobRegistry
 
 _log = logging.getLogger(__name__)
+_BRANCH_CLOSE_TIMEOUT = 10.0
 
 
 @dataclass
@@ -35,6 +36,7 @@ class Reply:
     success: bool
     dispatches: tuple[str, ...] = ()
     artifacts: list[dict[str, Any]] = field(default_factory=list)
+    ack_body: str | None = None
 
 
 @dataclass
@@ -52,12 +54,17 @@ class OrchestrationSession:
         log: SessionLog | None = None, grant_store=None, interactive: bool = True,
         capacity: int = 8, max_steps: int | None = None, budget: int = 512, tool_limits=None,
         batch_timeout: float | None = 900, token_limit: int = 113400,
+        hooks: list[Any] | None = None, plugins: tuple[Any, ...] = (),
+        auto_ack_dispatches: bool = True,
         on_state: Callable[[str, dict], None] | None = None,
     ) -> None:
         self.models, self.catalog = models, catalog
+        self.hooks, self.plugins = hooks, plugins
+        self.auto_ack_dispatches = auto_ack_dispatches
         self.workspace = Path(workspace).resolve()
         self.log = log
         self.store = DelegationStore(log)
+        self._unsaved_results: set[str] = set()
         self.capacity = max(1, capacity)
         self.interactive, self.grant_store = interactive, grant_store
         self.max_steps, self.budget, self.tool_limits = max_steps, budget, tool_limits
@@ -139,7 +146,7 @@ class OrchestrationSession:
             self._idle.set()
 
     async def _serve(self) -> None:
-        while True:
+        while not self.closed:
             key, text, rows = await self.inbox.get()
             if rows is self._batch:
                 self._batch = None
@@ -154,11 +161,14 @@ class OrchestrationSession:
                             + json.dumps([r.detail() for r in rows], ensure_ascii=False))
                 message = Message(role="user", source="runtime" if rows else "user", content=text)
                 result = await scope.run(message, self.models.clients["primary"])
+                if self.closed:
+                    break
                 response = Reply(key, result.content or result.error or "", result.success, ids,
-                                 [a for r in rows for a in r.artifacts])
-                if rows and result.success:
-                    await self.store.append("delivered", {"dispatches": list(ids)})
-                    for r in rows:
+                                 [a for r in rows for a in r.artifacts], ack_body=scope.ack_body)
+                saved = [r for r in rows if r.dispatch_id not in self._unsaved_results]
+                if saved and result.success:
+                    await self.store.append("delivered", {"dispatches": [r.dispatch_id for r in saved]})
+                    for r in saved:
                         r.delivered = True
             except asyncio.CancelledError:
                 if self.closed:
@@ -167,7 +177,8 @@ class OrchestrationSession:
             except Exception as exc:
                 _log.exception("Root reply failed")
                 response = Reply(key, f"Reply failed ({type(exc).__name__}). Check /status.", False, ids)
-            self.root = None
+            finally:
+                self.root = None
             self.replies.put_nowait(response)
             if not rows and not self._requests[key].done():
                 self._requests[key].set_result(response)
@@ -293,12 +304,23 @@ class OrchestrationSession:
                 self.registry.start_coroutine_job, kind="worker", label=row.title, lifetime="runtime",
                 coro_factory=lambda: self._execute(branch, args["task"], budgets),
             )
-        except BackgroundJobLimitError:
-            self.branches.pop(row.dispatch_id)
-            row.status, row.activity, row.ended = "failed", "Not started: capacity unavailable", now()
-            await self.store.save(row)
+        except Exception as exc:
+            self.branches.pop(row.dispatch_id, None)
+            busy = isinstance(exc, BackgroundJobLimitError)
+            if not busy:
+                _log.exception("Could not register dispatch %s", row.dispatch_id)
+            row.status, row.ended = "failed", now()
+            row.activity = "Not started: capacity unavailable" if busy else "Not started: job registration failed"
+            try:
+                await self.store.save(row)
+            finally:
+                self._check_idle()
+            return failure("BUSY" if busy else "UNAVAILABLE", row.activity)
+        except BaseException:
+            self.branches.pop(row.dispatch_id, None)
+            row.status, row.activity, row.ended = "cancelled", "Not started", now()
             self._check_idle()
-            return failure("BUSY", row.activity)
+            raise
         self.emit("accepted", row.short())
         return branch
 
@@ -315,10 +337,16 @@ class OrchestrationSession:
                 self.stop(child.scope.row.dispatch_id)
             if descendants:
                 await asyncio.gather(*(asyncio.shield(child.done) for child in descendants))
-                if any(child.scope.row.status == "unknown" for child in descendants):
-                    scope.control.mark_cleanup_failed()
+            if scope.role == Role.WORKER:
+                # Completed specialists have already left the live branch table.
+                for child in self.store.records.values():
+                    if child.parent_id == row.dispatch_id:
+                        if child.status == "unknown":
+                            scope.control.mark_cleanup_failed()
+                        row.include_subtask(child)
             if not scope.control.cleanup_confirmed:
                 await scope.control.wait_cleanup(timeout=5)
+            scope.settle_background(final=True)
 
     async def _observe(self) -> None:
         while True:
@@ -341,10 +369,11 @@ class OrchestrationSession:
                 row.updated = row.ended = now()
                 try:
                     await self.store.save(row)
-                except (OSError, ValueError, RuntimeError):
+                except Exception:
                     # Leave the result accessible in memory and retain its backing
                     # job. Failure to persist one result must not kill the watcher.
                     _log.exception("Could not persist dispatch %s", key)
+                    self._unsaved_results.add(key)
                     row.activity = "Result available in memory only. Verify before repeating."
                     self.emit("warning", row.detail())
                 else:
@@ -404,32 +433,35 @@ class OrchestrationSession:
             ControlCommandKind.PERMISSION_RESPONSE, request["request_id"], {"approved": approved},
         )):
             return False
-        del self.approvals[token]
+        self.approvals.pop(token, None)
         if not any(a["dispatch_id"] == key for a in self.approvals.values()):
             row = self.store.records[key]
-            row.status = "running"
-            self.progress(row, "Approved" if approved else "Denied")
+            if not row.ended and row.status == "waiting_approval":
+                row.status = "running"
+                self.progress(row, "Approved" if approved else "Denied")
         return True
 
-    async def receipt(self, scope, name, args, event):
+    async def receipt(self, scope, name, event):
         raw = event.raw_output or {}
         if scope.role != Role.WORKER:
             return
         if name == "validate_table":
             if not raw.get("validation_complete") or not raw.get("data_valid") or raw.get("dry_run"):
                 return
-            path = args.get("path")
+            path = raw.get("path")
         else:
             if raw.get("type") != "artifact" or raw.get("placement") != "primary":
                 return
             path = raw.get("abs_path")
-        if not path:
+        if not isinstance(path, str) or not path:
             return
-        target = self.workspace / path
         try:
-            relative = target.relative_to(self.workspace).as_posix()
-        except ValueError:
+            target = await run_session_io((self.workspace / path).resolve, strict=True)
+        except (OSError, RuntimeError, ValueError):
             return
+        if not target.is_relative_to(self.workspace):
+            return
+        relative = target.relative_to(self.workspace).as_posix()
 
         def version():
             try:
@@ -462,10 +494,16 @@ class OrchestrationSession:
             self.stop(key)
         if self._reader:
             self._reader.cancel()
-            await asyncio.gather(self._reader, return_exceptions=True)
+            _, pending = await asyncio.wait([self._reader], timeout=_BRANCH_CLOSE_TIMEOUT)
+            if pending:
+                _log.warning("Timed out closing orchestrator root")
         if self.branches:
             await self.registry.cancel_all()
-            await asyncio.gather(*(asyncio.shield(b.done) for b in list(self.branches.values())))
+            pending = [b.done for b in self.branches.values()]
+            if pending:
+                _, unfinished = await asyncio.wait(pending, timeout=_BRANCH_CLOSE_TIMEOUT)
+                if unfinished:
+                    _log.warning("Timed out closing %d orchestrator branches", len(unfinished))
         await self.registry.aclose()
         if self._watcher:
             self._watcher.cancel()

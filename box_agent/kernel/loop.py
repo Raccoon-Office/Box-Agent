@@ -613,6 +613,7 @@ async def _run_agent_loop_impl(
     run_control: Any | None = None,
     initial_context_transition: InitialContextTransition | None = None,
     completion_checks_enabled: bool = True,
+    stop_after_step: Callable[[int], str | None] | None = None,
     tool_run_context_sink: Callable[[ToolRunContext], None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Execute the agent loop, yielding structured events.
@@ -3481,6 +3482,15 @@ async def _run_agent_loop_impl(
         if hook_mgr.hooks:
             await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
 
+        if stop_after_step is not None and not cancelled():
+            final_text = stop_after_step(step + 1)
+            if final_text:
+                messages.append(Message(role="assistant", content=final_text))
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_done(stop_reason=StopReason.END_TURN, final_content=final_text)
+                yield DoneEvent(stop_reason=StopReason.END_TURN, final_content=final_text)
+                return
+
         # ── Periodic memory extraction (background) ──────────
         if memory_extractor:
             asyncio.create_task(
@@ -3676,6 +3686,7 @@ async def run_agent_loop(
     context_resource_dedup_enabled: bool = True,
     session_turn: int | None = None,
     completion_checks_enabled: bool = True,
+    stop_after_step: Callable[[int], str | None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Run with capabilities resolved by the outer composition layer."""
     run_arguments = dict(locals())

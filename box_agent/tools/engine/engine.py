@@ -555,10 +555,20 @@ class DefaultToolEngine:
             return arg_error
         label = self._background_job_label(call.name, exec_args)
 
+        # A cancelled producer may never return a ToolResult. Track actual entry
+        # independently of both the startup receipt and the terminal job status.
+        started = asyncio.Event()
+
+        def on_invoke() -> None:
+            started.set()
+            if request.on_invoke:
+                request.on_invoke()
+
         async def _run_in_bg() -> ToolResult:
-            result = await self._scheduler.invoke_background(replace(request, arguments=exec_args), tool)
+            invocation = replace(request, arguments=exec_args, on_invoke=on_invoke)
+            result = await self._scheduler.invoke_background(invocation, tool)
             if result.permission_request is not None:
-                return ToolResult(
+                denied = ToolResult(
                     success=False,
                     content=result.content,
                     error=(
@@ -567,6 +577,8 @@ class DefaultToolEngine:
                     ),
                     raw_output={"code": "BACKGROUND_PERMISSION_REQUIRED", "tool": call.name},
                 )
+                denied._invocation_rejected = True
+                return denied
             return result
 
         if isinstance(tool, JupyterSandboxTool):
@@ -591,6 +603,7 @@ class DefaultToolEngine:
                 error=str(exc),
                 raw_output={"code": "BACKGROUND_JOB_LIMIT", "active_jobs": exc.active_ids},
             )
+        job.invocation_started = started
         if isinstance(tool, JupyterSandboxTool):
             # Includes cancellation before the first instruction of the coroutine.
             job.task.add_done_callback(lambda _: tool.release_kernel(kernel))
@@ -674,11 +687,14 @@ class DefaultToolEngine:
         step = context.step_getter() if context.step_getter else 0
 
         async def background_result(result: ToolResult) -> ToolResult:
-            resolution = await self._result_text_hook(call, step, result, executed=True)
+            executed = call.invoked and not result._invocation_rejected and not result.permission_request
+            resolution = await self._result_text_hook(call, step, result, executed=executed)
             if not resolution.modified:
                 return result
             # Replaced text must also take precedence over any raw persistence copy.
-            return ToolResult(success=result.success, content=resolution.text.content, error=resolution.text.error)
+            visible = ToolResult(success=result.success, content=resolution.text.content, error=resolution.text.error)
+            visible._invocation_rejected = result._invocation_rejected
+            return visible
 
         async def background_finished(result: ToolResult, chunks: Iterator[str] | None) -> None:
             if context.is_cancelled() or not call.invoked or result._invocation_rejected:

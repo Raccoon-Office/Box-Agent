@@ -92,7 +92,9 @@ async def run_cli(session: OrchestrationSession, *, task: str | None, json_summa
                 for r in results for dispatch_id in r.dispatches
             )
             if json_summary:
-                final = [r.text for r in results if r.dispatches] or [first.text]
+                # A notification can itself trigger another automatic dispatch.
+                bodies = (r.text if r.ack_body is None else r.ack_body for r in results)
+                final = [body for body in bodies if body.strip()] or [first.text]
                 print(json.dumps(dict(success=success, final_content="\n".join(final),
                                       artifacts=[a for r in results for a in r.artifacts]),
                                  ensure_ascii=False))

@@ -1,6 +1,7 @@
 """Session-log projection of direct membership and individual dispatches."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import json
 import time
@@ -8,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..session_log import SessionLog, run_session_write
+from .delegations import DELEGATION_TOOL_NAMES
 
 
 def now() -> float:
@@ -37,6 +39,55 @@ class Dispatch:
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     ended: float | None = None
     delivered: bool = False
+    execution: dict[str, Any] | None = field(default_factory=lambda: dict(
+        total_calls=0, ok_calls=0, failed_calls=0, rejected_calls=0, tools=[],
+    ))
+
+    def tool_counts(self, name: str) -> dict[str, Any]:
+        assert self.execution is not None
+        tools = self.execution["tools"]
+        for counts in tools:
+            if counts["name"] == name:
+                return counts
+        counts = dict(name=name, ok=0, failed=0, rejected=0)
+        tools.append(counts)
+        return counts
+
+    def record_result(self, name: str, *, executed: bool, success: bool) -> None:
+        if name in DELEGATION_TOOL_NAMES:
+            return
+        assert self.execution is not None
+        outcome = "rejected"
+        if executed:
+            self.execution["total_calls"] += 1
+            outcome = "ok" if success else "failed"
+        self.execution[outcome + "_calls"] += 1
+        self.tool_counts(name)[outcome] += 1
+
+    def record_incomplete(self, name: str) -> None:
+        assert self.execution is not None
+        self.execution["incomplete_calls"] = self.execution.get("incomplete_calls", 0) + 1
+        counts = self.tool_counts(name)
+        counts["incomplete"] = counts.get("incomplete", 0) + 1
+
+    def include_subtask(self, child: Dispatch) -> None:
+        assert self.execution is not None
+        ledger = child.execution
+        summary: dict[str, Any] = dict(dispatch_id=child.dispatch_id, status=child.status)
+        self.execution.setdefault("subtasks", []).append(summary)
+        if ledger is None:
+            summary["execution"] = None
+            return
+        self.execution["total_calls"] += ledger["total_calls"]
+        for key in ("ok_calls", "failed_calls", "rejected_calls", "incomplete_calls"):
+            if key in ledger:
+                summary[key] = ledger[key]
+                self.execution[key] = self.execution.get(key, 0) + ledger[key]
+        for tool in ledger["tools"]:
+            counts = self.tool_counts(tool["name"])
+            for key in ("ok", "failed", "rejected", "incomplete"):
+                if key in tool:
+                    counts[key] = counts.get(key, 0) + tool[key]
 
     def short(self) -> dict[str, str]:
         return dict(worker_id=self.worker_id, dispatch_id=self.dispatch_id,
@@ -47,11 +98,16 @@ class Dispatch:
         if page < 1 or (page > 1 and start >= len(self.text)):
             return dict(error="INVALID_ARGUMENTS", hint="Use an existing page, starting at 1.")
         at = self.ended or now()
-        return dict(**self.short(), activity=self.activity,
-                    elapsed_s=max(0, int(at - self.created)), idle_s=max(0, int(at - self.updated)),
-                    text=self.text[start:start+2000] if self.ended else None,
-                    next_page=page + 1 if len(self.text) > start + 2000 else None,
-                    receipts=self.receipts.copy())
+        detail = dict(**self.short(), activity=self.activity,
+                      elapsed_s=max(0, int(at - self.created)), idle_s=max(0, int(at - self.updated)),
+                      text=self.text[start:start+2000] if self.ended else None,
+                      next_page=page + 1 if len(self.text) > start + 2000 else None,
+                      receipts=self.receipts.copy(), execution=deepcopy(self.execution),
+                      artifacts=[a["rel_path"] for a in self.artifacts if a.get("rel_path")])
+        if (self.ended and self.status == "completed" and isinstance(self.execution, dict)
+                and self.execution.get("total_calls", 0) == 0):
+            detail["note"] = "No business tool was executed in this dispatch."
+        return detail
 
 
 class DelegationStore:
@@ -64,7 +120,7 @@ class DelegationStore:
         self.revision = 0
         if log:
             for event in log.events_of_type("orchestration/dispatch"):
-                row = Dispatch(**event["data"])
+                row = Dispatch(**{"execution": None, **event["data"]})
                 self.records[row.dispatch_id] = row
             for event in log.events_of_type("orchestration/delivered"):
                 for key in event["data"]["dispatches"]:

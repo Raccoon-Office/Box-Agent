@@ -8,6 +8,7 @@ from box_agent.llm.worker_models import WorkerModels
 from box_agent.orchestration_session import OrchestrationSession
 from box_agent.schema import ToolCall, FunctionCall
 from box_agent.session_log import SessionLog
+from box_agent.tools.delegation_store import DelegationStore
 from box_agent.tools.base import Tool, ToolResult
 from tests.test_async_background_jobs import _ScriptedLLM, _reply
 
@@ -89,7 +90,9 @@ async def test_follow_up_while_first_dispatch_is_blocked(tmp_path, persistent):
     try:
         async with asyncio.timeout(10), make(tmp_path, gate, log=log) as session:
             first = await session.submit("slow", "a")
-            assert "D1" in first.text
+            assert first.text == "[D1 · W1] slow"
+            primary = session.models.clients["primary"]
+            assert len(primary.calls) == 1
             await asyncio.wait_for(gate.started.wait(), 2)
             assert (await session.submit("question")).text == "independent answer"
             assert "D2" in (await session.submit("fast", "b")).text
@@ -100,21 +103,128 @@ async def test_follow_up_while_first_dispatch_is_blocked(tmp_path, persistent):
             await session.wait_idle()
             assert gate.calls == ["slow", "fast"]
             assert not session.registry.list_jobs()
+            history = log.replay().messages if log else session.histories["root"]
+            assert [m.role for m in history] == [
+                "user", "assistant", "tool", "assistant", "user", "assistant",
+                "user", "assistant", "tool", "assistant", "user", "assistant", "user", "assistant",
+            ]
+            assert history[3].content == first.text
+            assert history[10].source == history[12].source == "runtime"
+            for request in (primary.calls[1], primary.calls[3]):
+                check_provider_messages(request, first.text)
         if log:
             log.close()
             log = SessionLog.open(tmp_path, session_id="test", cwd=tmp_path)
-            assert any(m.source == "runtime" for m in log.replay().messages)
+            assert log.replay().messages == history
+            assert [e["data"]["reason"] for e in log.events_of_type("turn/end")] == [
+                {"kind": "completed"}] * 5
             async with make(tmp_path, gate, log=log) as session:
-                assert "D3" in (await session.submit("continue", "next")).text
+                assert "[D3 · W1]" in (await session.submit("continue", "next")).text
                 assert "context restored" in (await reply_for(session, "next")).text
+                assert len(session.models.clients["primary"].calls) == 2
     finally:
         if log:
             log.close()
 
 
+def check_provider_messages(messages, ack):
+    from box_agent.llm.anthropic_client import AnthropicClient
+    from box_agent.llm.openai_client import OpenAIClient
+
+    _, openai = OpenAIClient(api_key="test")._convert_messages(messages)
+    _, anthropic = AnthropicClient(api_key="test")._convert_messages(messages)
+    assert [m["role"] for m in anthropic] == ["user", "assistant"] * (len(anthropic) // 2) + ["user"]
+    for i, msg in enumerate(openai):
+        if msg.get("tool_calls"):
+            result, reply, follow_up = openai[i+1:i+4]
+            assert result["role"] == "tool" and result["tool_call_id"] == msg["tool_calls"][0]["id"]
+            assert reply["role"] == "assistant" and follow_up["role"] == "user"
+    assert any(m["content"] == ack for m in openai)
+    assert any(m["content"] == ack for m in anthropic)
+    for i, msg in enumerate(anthropic):
+        if msg["role"] == "assistant" and isinstance(msg["content"], list):
+            use = next(b for b in msg["content"] if b["type"] == "tool_use")
+            result = anthropic[i+1]["content"][0]
+            assert result["type"] == "tool_result" and result["tool_use_id"] == use["id"]
+
+
+@pytest.mark.parametrize("enabled, expected", [(True, 1), (False, 2)])
+async def test_dispatch_ack_model_calls_and_body(tmp_path, enabled, expected):
+    def root(step, messages, tools):
+        if step == 1:
+            return _reply("The answer is 42.", [call("dispatch_worker", task="slow")])
+        return _reply("model receipt")
+
+    gate = Gate()
+    async with make(tmp_path, gate, root=root, auto_ack_dispatches=enabled) as session:
+        reply = await session.submit("question and work")
+        assert len(session.models.clients["primary"].calls) == expected
+        assert reply.text == ("The answer is 42.\n\n[D1 · W1] slow" if enabled else "model receipt")
+        gate.release.set()
+        await asyncio.wait_for(session.wait_idle(), 3)
+
+
+@pytest.mark.parametrize("extra", [
+    call("dispatch_worker", "bad", task=" "),
+    call("resume_worker", "missing", worker_id="W99", task="continue"),
+    call("list_workers", "list"),
+    call("get_worker_result", "get", dispatch_id="D1"),
+    call("stop_worker", "stop", dispatch_id="D1"),
+    call("dispatch_worker", "second", task="other"),
+])
+async def test_only_all_successful_dispatches_short_circuit(tmp_path, extra):
+    def root(step, messages, tools):
+        if step == 1:
+            return _reply(tool_calls=[call("dispatch_worker", task="slow"), extra])
+        return _reply("continued")
+
+    async with make(tmp_path, Gate(), root=root) as session:
+        reply = await session.submit("pair")
+        if extra.id == "second":
+            assert reply.text == "[D1 · W1] slow; [D2 · W2] other"
+        else:
+            assert reply.text == "continued"
+
+
+@pytest.mark.parametrize("include_success", [False, True])
+async def test_execution_ledger_in_notification_and_replay(tmp_path, include_success):
+    class FailingGate(Gate):
+        async def execute(self, path):
+            return ToolResult(success=path == "ok", content=path, error=None if path == "ok" else "failed")
+
+    def worker(step, messages, tools):
+        if step == 1:
+            batch = [call("read_file", "a", path="bad"), call("read_file", "b", path="worse"),
+                     call("read_file", "invalid"), call("missing_tool", "unknown")]
+            if include_success:
+                batch.append(call("read_file", "c", path="ok"))
+            return _reply(tool_calls=batch)
+        return _reply("finished")
+
+    log = SessionLog.create(tmp_path, session_id="ledger", cwd=tmp_path)
+    try:
+        async with make(tmp_path, FailingGate(), child=worker, log=log) as session:
+            await session.submit("verify", "task")
+            response = await reply_for(session, "task")
+            await session.wait_idle()
+            n = int(include_success)
+            expected = dict(total_calls=2+n, ok_calls=n, failed_calls=2, rejected_calls=2, tools=[
+                dict(name="read_file", ok=n, failed=2, rejected=1),
+                dict(name="missing_tool", ok=0, failed=0, rejected=1),
+            ])
+            assert json.loads(response.text.split("\n", 1)[1])[0]["execution"] == expected
+            assert session.store.records["D1"].execution == expected
+        log.close()
+        log = SessionLog.open(tmp_path, session_id="ledger", cwd=tmp_path)
+        assert DelegationStore(log).records["D1"].execution == expected
+    finally:
+        log.close()
+
+
 
 @pytest.mark.asyncio
-async def test_real_worker_python_deduplication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("background", [False, True])
+async def test_real_worker_python_deduplication(tmp_path, monkeypatch, background):
     import sys
     from unittest.mock import AsyncMock
     from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment
@@ -129,9 +239,9 @@ async def test_real_worker_python_deduplication(tmp_path, monkeypatch):
     )
 
     def worker(step, messages, tools):
-        if messages[-1].role == "tool":
-            return _reply(str(messages[-1].content))
-        return action("execute_code", code=code)
+        if step == 1:
+            return action("execute_code", code=code, run_in_background=background)
+        return _reply(str(messages[-1].content))
 
     sandbox = JupyterSandboxTool(
         workspace_dir=str(tmp_path),
@@ -146,3 +256,246 @@ async def test_real_worker_python_deduplication(tmp_path, monkeypatch):
         assert "COUNT 846" in result.text, result.text
         assert (tmp_path / "dedup.txt").read_text() == "846"
         assert not sandbox.has_live_kernel
+        assert session.store.records["D1"].execution["tools"] == [
+            dict(name="execute_code", ok=1, failed=0, rejected=0),
+        ]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_dispatch_lifecycle_and_mixed_answer_history(tmp_path, enabled, persistent):
+    lifecycle = []
+
+    class Observer:
+        async def on_agent_start(self, **kwargs):
+            if asyncio.current_task() is session._reader:
+                lifecycle.append("start")
+
+        async def on_step_end(self, *, step, **kwargs):
+            if asyncio.current_task() is session._reader:
+                lifecycle.append(step)
+
+        async def on_done(self, *, stop_reason, **kwargs):
+            if asyncio.current_task() is session._reader:
+                lifecycle.append(stop_reason.value)
+
+    def root(step, messages, tools):
+        if step == 1:
+            return _reply("ANSWER", [call("dispatch_worker", task="slow")])
+        return _reply("manual")
+
+    gate = Gate()
+    log = SessionLog.create(tmp_path, session_id="mixed", cwd=tmp_path) if persistent else None
+    try:
+        async with make(tmp_path, gate, root=root, log=log, hooks=[Observer()],
+                        auto_ack_dispatches=enabled) as session:
+            first = await session.submit("both")
+            assert lifecycle == (["start", 1, "end_turn"] if enabled else ["start", 1, 2, "end_turn"])
+            history = log.replay().messages if log else session.histories["root"]
+            receipt = "[D1 · W1] slow"
+            assert [m.content for m in history if m.role == "assistant"] == [
+                "ANSWER", receipt if enabled else "manual",
+            ]
+            assert first.text == ("ANSWER\n\n" + receipt if enabled else "manual")
+            if log:
+                assert [e["data"]["reason"]["kind"] for e in log.events_of_type("turn/end")] == ["completed"]
+            gate.release.set()
+            await asyncio.wait_for(session.wait_idle(), 4)
+    finally:
+        if log:
+            log.close()
+
+
+@pytest.mark.parametrize("suppress", [True, False])
+async def test_filtered_dispatch_never_synthesizes_original_title(tmp_path, suppress):
+    from box_agent.kernel.hook_types import ResultTextDecision
+    from box_agent.plugins.hooks import HookSpec
+    from tests.test_hook_plugins import plugin
+
+    async def filter_text(ctx):
+        if ctx.payload["tool_name"] == "dispatch_worker":
+            return ResultTextDecision.suppress("hidden") if suppress else ResultTextDecision.replace("filtered")
+        return ResultTextDecision.keep()
+
+    def root(step, messages, tools):
+        if step == 1:
+            return action("dispatch_worker", task="slow", title="SECRET")
+        return _reply("safe")
+
+    descriptor = plugin([HookSpec("filter", ("tool.after_execution",), "result_text", filter_text)])
+    gate = Gate()
+    async with make(tmp_path, gate, root=root, plugins=(descriptor,)) as session:
+        first = await session.submit("work")
+        assert first.text == "safe" and first.ack_body is None
+        assert len(session.models.clients["primary"].calls) == 2
+        assert "SECRET" not in str([m.content for m in session.histories["root"]])
+        gate.release.set()
+        await asyncio.wait_for(session.wait_idle(), 4)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
+async def test_background_ledger_tracks_settlement_not_start(tmp_path, outcome):
+    from tests.test_async_background_jobs import _SlowBackgroundTool
+
+    tool = _SlowBackgroundTool(name="read_file", fail=outcome == "failed")
+
+    def worker(step, messages, tools):
+        if step == 1:
+            args = dict(tag="job", run_in_background=True, delay=60 if outcome == "cancelled" else .05)
+            return _reply(tool_calls=[ToolCall(id="bg", type="function",
+                                               function=FunctionCall(name="read_file", arguments=args))])
+        return _reply("done")
+
+    started = asyncio.Event()
+
+    def observe(kind, data):
+        if data.get("activity") == "Background job started: read_file":
+            started.set()
+
+    async with asyncio.timeout(6), make(tmp_path, tool, child=worker, on_state=observe) as session:
+        await session.submit("job")
+        await started.wait()
+        row = session.store.records["D1"]
+        assert row.execution["total_calls"] == row.execution["rejected_calls"] == 0
+        if outcome == "cancelled":
+            session.stop("D1")
+        await session.wait_idle()
+        ok = int(outcome == "completed")
+        assert row.execution == dict(total_calls=1, ok_calls=ok, failed_calls=1-ok, rejected_calls=0,
+                                     tools=[dict(name="read_file", ok=ok, failed=1-ok, rejected=0)])
+        assert tool.completed_runs == ([] if outcome == "cancelled" else ["job"])
+
+
+async def test_unconfirmed_background_receipt_is_incomplete(tmp_path):
+    class Unconfirmed(Gate):
+        async def execute(self, path):
+            return ToolResult(success=True, content="starting", raw_output={"job_id": "no-settlement"})
+
+    async with make(tmp_path, Unconfirmed()) as session:
+        await session.submit("run")
+        await asyncio.wait_for(session.wait_idle(), 4)
+        assert session.store.records["D1"].execution == dict(
+            total_calls=0, ok_calls=0, failed_calls=0, rejected_calls=0, incomplete_calls=1,
+            tools=[dict(name="read_file", ok=0, failed=0, rejected=0, incomplete=1)],
+        )
+
+
+async def test_background_quota_rejection_never_counts_as_failed_execution(tmp_path):
+    from tests.test_async_background_jobs import _SlowBackgroundTool
+
+    tool = _SlowBackgroundTool(name="read_file")
+
+    def worker(step, messages, tools):
+        if step <= 2:
+            args = dict(tag=str(step), run_in_background=step == 2)
+            return _reply(tool_calls=[ToolCall(id=str(step), type="function",
+                                               function=FunctionCall(name="read_file", arguments=args))])
+        return _reply("done")
+
+    async with asyncio.timeout(5), make(tmp_path, tool, child=worker, budget=1) as session:
+        await session.submit("job")
+        await session.wait_idle()
+        assert tool.completed_runs == ["1"]
+        assert session.store.records["D1"].execution == dict(
+            total_calls=1, ok_calls=1, failed_calls=0, rejected_calls=1,
+            tools=[dict(name="read_file", ok=1, failed=0, rejected=1)],
+        )
+
+
+@pytest.mark.parametrize("reason", ["admission", "cancelled"])
+async def test_background_rejected_before_invocation(tmp_path, reason, monkeypatch):
+    from dataclasses import replace
+    from box_agent.tools.engine.scheduler import ToolEngine
+    from tests.test_async_background_jobs import _SlowBackgroundTool
+
+    original = ToolEngine.invoke_background
+
+    async def reject(engine, request, tool):
+        if reason == "cancelled":
+            raise asyncio.CancelledError()
+        return await original(engine, replace(request, admission_check=lambda: "not admitted"), tool)
+
+    monkeypatch.setattr(ToolEngine, "invoke_background", reject)
+    tool = _SlowBackgroundTool(name="read_file")
+
+    def worker(step, messages, tools):
+        if step == 1:
+            args = dict(tag="never", run_in_background=True)
+            return _reply(tool_calls=[ToolCall(id="bg", type="function",
+                                               function=FunctionCall(name="read_file", arguments=args))])
+        return _reply("done")
+
+    async with asyncio.timeout(5), make(tmp_path, tool, child=worker) as session:
+        await session.submit("job")
+        await session.wait_idle()
+        assert not tool.completed_runs
+        assert session.store.records["D1"].execution == dict(
+            total_calls=0, ok_calls=0, failed_calls=0, rejected_calls=1,
+            tools=[dict(name="read_file", ok=0, failed=0, rejected=1)],
+        )
+
+
+async def test_bash_background_capacity_rejected_before_launch(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.jobs import BackgroundJobRegistry
+
+    registry = BackgroundJobRegistry(max_concurrent_jobs=1)
+    bash = BashTool(workspace_dir=str(tmp_path), job_registry=registry)
+    monkeypatch.setattr(bash, "_resolve_registry", lambda context: registry)
+    launch = AsyncMock(side_effect=AssertionError("unexpected subprocess"))
+    monkeypatch.setattr(bash, "_create_subprocess", launch)
+
+    def worker(step, messages, tools):
+        if step == 1:
+            return action("bash", command="echo hello", run_in_background=True)
+        return _reply("saw limit" if "BACKGROUND_JOB_LIMIT" in str(messages) else "missing")
+
+    async with asyncio.timeout(5), make(tmp_path, Gate(), child=worker) as session:
+        session.catalog["bash"] = bash
+        with registry.reserve_start(bash.process_owner_id):
+            await session.submit("job")
+            await session.wait_idle()
+        launch.assert_not_called()
+        row = session.store.records["D1"]
+        assert row.text == "saw limit"
+        assert row.execution == dict(
+            total_calls=0, ok_calls=0, failed_calls=0, rejected_calls=1,
+            tools=[dict(name="bash", ok=0, failed=0, rejected=1)],
+        )
+
+
+async def test_mixed_answer_survives_mid_turn_compaction(tmp_path, monkeypatch):
+    from box_agent import orchestration_run
+    from box_agent.events import StepStart
+    from box_agent.schema import Message
+
+    loop = orchestration_run.run_agent_loop
+
+    async def compact(**kwargs):
+        async for event in loop(**kwargs):
+            if kwargs["stop_after_step"] and isinstance(event, StepStart) and event.step == 2:
+                messages = kwargs["messages"]
+                messages[1:] = [Message(role="user", content="summary")]
+            yield event
+
+    monkeypatch.setattr(orchestration_run, "run_agent_loop", compact)
+
+    def root(step, messages, tools):
+        if step == 1:
+            return _reply("FIRST", [call("list_workers")])
+        if step == 2:
+            return _reply("SECOND", [call("dispatch_worker", tag="c2", task="slow")])
+        return _reply("done")
+
+    gate = Gate()
+    async with make(tmp_path, gate, root=root, auto_ack_dispatches=True) as session:
+        session.histories["root"] = [Message(role="assistant", content="OLD") for _ in range(6)]
+        first = await session.submit("both")
+        gate.release.set()
+        assert first.text == "FIRST\n\nSECOND\n\n[D1 · W1] slow"
+        assert [m.content for m in session.histories["root"] if m.role == "assistant"] == [
+            "SECOND", "[D1 · W1] slow",
+        ]
+        await asyncio.wait_for(session.wait_idle(), 4)

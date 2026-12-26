@@ -361,6 +361,19 @@ class AgentConfig(BaseModel):
     memory_promotion_hit_threshold: int = 5  # min explicit-search hits before suggesting promotion
     memory_promotion_cooldown_days: int = 14  # skip re-proposing for this long
 
+    @field_validator("profile", mode="before")
+    @classmethod
+    def _valid_profile(cls, value: Any) -> str:
+        return value if value in ("classic", "orchestrator") else "classic"
+
+    @field_validator("worker_models", "worker_defaults", mode="before")
+    @classmethod
+    def _valid_worker_mapping(cls, value: Any) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        return {k: v for k, v in value.items()
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()}
+
     @field_validator("tool_interface_version", mode="before")
     @classmethod
     def _upgrade_retired_protocol(cls, value):

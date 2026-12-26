@@ -1778,7 +1778,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     with registry.reserve_start(self.process_owner_id):
                         process = await self._create_subprocess(command, merge_stderr=True)
                 except BackgroundJobLimitError as exc:
-                    return BashOutputResult(
+                    result = BashOutputResult(
                         success=False,
                         error=str(exc),
                         stdout="",
@@ -1786,6 +1786,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         exit_code=-1,
                         raw_output={"code": "BACKGROUND_JOB_LIMIT", "active_jobs": exc.active_ids},
                     )
+                    result._invocation_rejected = True
+                    return result
 
                 job = attach_process_job(
                     registry,

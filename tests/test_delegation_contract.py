@@ -3,11 +3,62 @@ import json
 
 import pytest
 
-from box_agent.agent_profiles import Role
+from box_agent.agent_profiles import PROMPTS, Role
 from box_agent.orchestration_run import Conversation
 from box_agent.tools.delegation_store import Dispatch
 from box_agent.tools.delegations import delegation_tools
 from tests.test_orchestrator_session import Gate, make
+
+
+def test_dispatch_before_execution_ledger(tmp_path):
+    from dataclasses import asdict
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.delegation_store import DelegationStore
+
+    log = SessionLog.create(tmp_path, session_id="legacy", cwd=tmp_path)
+    try:
+        data = asdict(record(1))
+        del data["execution"]
+        log.append("orchestration/dispatch", data)
+        log.flush()
+        row = DelegationStore(log).records["D1"]
+        detail = row.detail()
+        assert detail["execution"] is row.execution is None and detail["artifacts"] == []
+        assert "note" not in detail
+        assert "null execution" in PROMPTS[Role.ORCHESTRATOR]
+    finally:
+        log.close()
+
+
+def test_zero_call_note_only_for_completed_dispatches():
+    row = record(1)
+    assert row.detail()["note"] == "No business tool was executed in this dispatch."
+    row.status = "failed"
+    assert "note" not in row.detail()
+    row.status, row.ended = "running", None
+    assert "note" not in row.detail()
+    row.status = "completed"
+    assert "note" not in row.detail()
+    row.ended = 101
+    row.record_result("read_file", executed=True, success=True)
+    assert "note" not in row.detail()
+
+
+def test_business_ledger_excludes_coordination_and_detail_is_an_independent_snapshot():
+    from box_agent.tools.delegations import DELEGATION_TOOL_NAMES
+
+    row = record(1)
+    for name in DELEGATION_TOOL_NAMES:
+        row.record_result(name, executed=True, success=True)
+    assert row.execution == dict(total_calls=0, ok_calls=0, failed_calls=0, rejected_calls=0, tools=[])
+    child = record(2)
+    child.record_result("read_file", executed=True, success=False)
+    row.include_subtask(child)
+    snapshot = row.detail()["execution"]
+    snapshot["tools"][0]["failed"] = 5
+    snapshot["subtasks"][0]["status"] = "unknown"
+    assert row.execution["tools"][0]["failed"] == 1
+    assert row.execution["subtasks"][0]["status"] == "completed"
 
 
 def record(i, *, owner="root", worker=None):
