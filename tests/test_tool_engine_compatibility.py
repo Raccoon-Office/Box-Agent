@@ -773,7 +773,12 @@ def _assert_schema_contract(tools, profile):
         if tool.name == "execute_code":
             properties = entry["schema"]["input_schema"]["properties"]
             del properties["session_id"]
-            properties["code"]["description"] = "Python code to execute."
+            assert properties["code"]["maxLength"] == 8000
+            properties["code"]["maxLength"] = 24000
+            properties["code"]["description"] = (
+                "Python code, up to 24000 characters. For longer scripts, "
+                "use write_file and run the saved script."
+            )
             properties["timeout"] = {
                 "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
                 "description": "Execution timeout in seconds.",
