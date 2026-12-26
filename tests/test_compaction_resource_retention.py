@@ -113,14 +113,21 @@ def test_current_method_protects_previously_read_required_skills(tmp_path):
     assert 'ANALYSIS_BODY' in str(result)
 
 
-def test_budget_and_changed_skill_use_reread_notice(tmp_path):
+@pytest.mark.parametrize("append_only", [False, True])
+def test_budget_and_changed_skill_use_reread_notice(tmp_path, append_only):
+    from box_agent.tools.skill_tool import GetSkillTool
+
     runtime, context, history = skill_context(tmp_path)
+    runtime.append_only_context = append_only
     read(context, history, 'analysis')
     result = context.compact_history(history, history[:2], budget_tokens=0)
     assert 'ANALYSIS_BODY' not in str(result) and 'Use get_skill' in str(result)
     path = tmp_path / 'skills/analysis/SKILL.md'
     path.write_text(path.read_text().replace('ANALYSIS_BODY', 'NEW_METHOD'))
     runtime.loader.discover_skills()
+    runtime.select(["analysis"])
+    assert not runtime.materialize_selected_messages(result, reader=GetSkillTool(runtime.loader))
+    assert "NEW_METHOD" not in str(context.prepare_request(result, budget_chars=50000).messages)
     result = context.compact_history(history, history[:2])
     assert 'ANALYSIS_BODY' not in str(result) and 'NEW_METHOD' not in str(result)
 
@@ -233,7 +240,7 @@ def test_reused_tool_read_updates_compaction_order(tmp_path):
     assert invoked.content.index('### Skill: analysis') < invoked.content.index('### Skill: slides')
 
 
-def test_skills_compaction_limits_each_body_and_leaves_older_locators(tmp_path):
+def test_skills_compaction_keeps_whole_bodies_and_leaves_older_locators(tmp_path):
     names = [f'method-{index}' for index in range(6)]
     for name in names:
         path = tmp_path / 'skills' / name / 'SKILL.md'
@@ -253,19 +260,18 @@ def test_skills_compaction_limits_each_body_and_leaves_older_locators(tmp_path):
     sections = payload.split('### Skill: ')[1:]
     assert [section.splitlines()[0] for section in sections] == list(reversed(names))
     assert estimate_text_tokens(payload) <= 25000
+    assert estimate_text_tokens(sections[0]) > 5000
     for section in sections:
-        assert estimate_text_tokens('### Skill: ' + section.rstrip()) <= 5000
-    assert 'BEGIN_method-5' in sections[0] and 'TAIL_method-5' not in sections[0]
-    assert "[... skill content truncated for compaction; use get_skill on 'method-5'" in sections[0]
+        assert ("BEGIN_" in section) == ("TAIL_" in section)
+    assert 'TAIL_method-5' in sections[0]
     assert 'BEGIN_method-0' not in sections[-1] and 'Use get_skill' in sections[-1]
     assert str(tmp_path / 'skills/method-0/SKILL.md') in sections[-1]
 
+    runtime.begin_turn()
     runtime.select([names[-1], names[0]])
     projection = context.prepare_request(compacted, budget_chars=50000)
-    assert projection.messages == compacted
-    reread = context.read(names[-1])
-    assert not reread.raw_output['skill_reference'].get('reused')
-    assert 'TAIL_method-5' in reread.model_context
+    assert 'TAIL_method-0' in str(projection.messages)
+    assert context.read(names[-1]).raw_output['skill_reference']['reused']
 
 
 def test_compaction_does_not_promote_selected_bodies_before_request_delivery(tmp_path):
@@ -291,9 +297,9 @@ def test_compaction_includes_updated_restored_reference_after_confirmed_delivery
     assert 'ANALYSIS_BODY' not in str(history) and 'no longer current' in history[-1].content
 
     request = context.prepare_request(history, budget_chars=50000, defer_delivery=True)
-    assert 'ANALYSIS_BODY' in str(request.messages)
-    request.on_committed()
-    request.on_response()
+    assert 'ANALYSIS_BODY' not in str(request.messages)
+    # Only an explicit read can adopt the replacement revision.
+    assert context.read('analysis').success
     result = context.compact_history(history, history[:2])
     assert 'ANALYSIS_BODY' in result[-1].content
 
@@ -334,6 +340,8 @@ async def test_compaction_validates_skill_sources_off_the_event_loop(tmp_path, m
     monkeypatch.setattr(runtime.loader, 'validate_references', tracked)
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
+    from box_agent.tools.skill_tool import GetSkillTool
+    engine.bind_skill_reader({"get_skill": GetSkillTool(runtime.loader)})
     result = await engine.acompact_history(history, history[:2])
 
     (thread, names), = calls
@@ -459,14 +467,345 @@ async def test_agent_new_turn_preserves_prefix_then_compaction_persists_invoked_
         third = [event async for event in agent.run_events()]
         assert any(isinstance(event, SummarizationEvent) for event in third)
         assert not any(isinstance(event, ErrorEvent) for event in third)
-        assert 'ANALYSIS_BODY' in str(model.normal_messages)
+        assert 'ANALYSIS_BODY' not in str(model.normal_messages)
         assert 'SLIDES_BODY' in str(model.normal_messages)
         replayed = log.replay().messages
-        assert 'ANALYSIS_BODY' in str(replayed) and 'SLIDES_BODY' in str(replayed)
+        assert 'ANALYSIS_BODY' not in str(replayed) and 'SLIDES_BODY' in str(replayed)
         restored_context = SkillReferenceContext(SkillRuntime(runtime.loader, append_only_context=True))
         restored_context.prepare_request(replayed, budget_chars=50000)
-        assert restored_context.read('analysis').raw_output['skill_reference']['reused']
+        assert 'ANALYSIS_BODY' in restored_context.read('analysis').model_context
         assert restored_context.read('slides').raw_output['skill_reference']['reused']
         assert model.normal_messages[0].content == prefix[0]['content']
     finally:
         log.close()
+
+
+def test_zero_body_limit_never_renders_and_partial_pages_stay_partial(tmp_path, monkeypatch):
+    from box_agent import skill_context as module
+
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis", limit=1)
+    assert "Incomplete Skill" in context.compact_history(history, history[:2])[-1].content
+    monkeypatch.setattr(module, "_compacted_skill_body", lambda *args: pytest.fail("unneeded body"))
+    for kwargs in ({"max_skill_bodies": 0}, {"budget_tokens": 0}):
+        compacted = context.compact_history(history, history[:2], **kwargs)
+        assert not context.prepare_request(compacted, budget_chars=50000).materialized_messages
+        assert not runtime.read_facts[0].delivered_complete
+
+
+def test_required_dependency_survives_read_and_independent_invalid_selection(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    runtime.loader.get_skill("slides").required_skills = ["analysis"]
+    runtime.select(["missing", "slides"])
+    assert "analysis" in runtime.turn_deliveries
+    assert runtime.required_dependency_names == {"analysis"}
+    compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    runtime.begin_turn()
+    assert runtime.tier1_names == {"missing", "slides", "analysis"}
+    request = context.prepare_request(compacted, budget_chars=50000)
+    assert "ANALYSIS_BODY" in str(request.messages) and "SLIDES_BODY" in str(request.messages)
+    assert all("missing" not in m.content or "diagnostic" in m.content for m in request.materialized_messages)
+
+
+def test_explicit_selection_isolates_unrelated_history_even_with_invalid_root(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    read(context, history, "slides")
+    runtime.begin_turn()
+    runtime.select(["missing", "slides"])
+    assert not context.summary_skill_names(history)
+    result = context.compact_history(history, history[:2], active_skills=frozenset({"analysis"}))
+    assert "SLIDES_BODY" in result[-1].content and "ANALYSIS_BODY" not in result[-1].content
+    runtime.select([])
+    again = context.compact_history(result, history[:2])
+    assert "ANALYSIS_BODY" not in str(again)
+    assert "ANALYSIS_BODY" not in str(context.prepare_request(again, budget_chars=50000).messages)
+
+
+@pytest.mark.parametrize("policy", ["blocked_dependency", "scope", "grant", "missing_reader", "allowed"])
+def test_hidden_reader_does_not_change_replay_authorization(tmp_path, policy):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    runtime.loader.get_skill("slides").required_skills = ["analysis"]
+    read(context, history, "slides")
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    reader = GetSkillTool(runtime.loader,
+                          blocked_skill_names={"analysis"} if policy == "blocked_dependency" else set(),
+                          allowed_skill_names=frozenset({"slides"}) if policy == "scope" else None,
+                          skill_access_filter=lambda skill: policy != "grant")
+    engine.bind_skill_reader({} if policy == "missing_reader" else {"get_skill": reader})
+    hidden = prepare_tools([])
+    engine.prepared_tools = hidden
+    assert ("SLIDES_BODY" in str(engine.compact_history(history, history[:2]))) == (policy == "allowed")
+    locators = context.compact_history(history, history[:2], max_skill_bodies=0)
+    request = engine.prepare_request(locators, prepared_tools=hidden, token_limit=42000)
+    assert not request.blocked_reason
+    assert ("SLIDES_BODY" in str(request.messages)) == (policy == "allowed")
+
+
+@pytest.mark.asyncio
+async def test_caller_read_with_unrelated_block_and_no_local_definition(tmp_path):
+    from box_agent.tools.skill_tool import GetSkillTool
+    from box_agent.tools.base import ToolInvocationContext
+
+    runtime, context, _ = skill_context(tmp_path)
+    runtime.register_reference("custom", "CALLER_METHOD")
+    invocation = ToolInvocationContext(skill_reader=context.read)
+    for blocked, allowed in [({"unrelated"}, True), ({"custom"}, False)]:
+        reader = GetSkillTool(runtime.loader, blocked_skill_names=blocked)
+        result = await reader.invoke({"skill_name": "custom"}, context=invocation)
+        assert result.success == allowed
+        if allowed:
+            assert "CALLER_METHOD" in result.content
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("xlsx, data-analysis-workflow, xlsx", frozenset({"xlsx"})),
+    ("docx", None),
+    ("none", frozenset()),
+])
+def test_active_skills_intersects_candidates_without_clearing_on_no_match(value, expected):
+    from box_agent.kernel.context_engine import _extract_active_skills
+
+    summary = "<summary>Continue.</summary>"
+    reply = f"{summary}\n<active_skills>{value}</active_skills>"
+    assert _extract_active_skills(reply, ("xlsx",)) == (summary, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tag,keep_history", [
+    ("", True), ("<active_skills></active_skills>", True), ("<active_skills>slides", True),
+    ("<active_skills>slides, unknown</active_skills>", False),
+    ("<active_skills>unknown</active_skills>", True),
+    ("~~~xml\n<active_skills>none</active_skills>\n~~~", True),
+    ("<active_skills>\nnone\n</active_skills>", True),
+    ("<active_skills>\nnone\nextra", True),
+    ("<active_skills>none</active_skills>\n<active_skills>slides</active_skills>", True),
+    ("<active_skills>analysis</active_skills>", True),
+    ("<active_skills>slides</active_skills>", False), ("<active_skills>none</active_skills>", False),
+])
+async def test_summary_hint_only_filters_visible_tier_two_without_retry(tmp_path, tag, keep_history):
+    from box_agent.schema import StreamEvent, FunctionCall, ToolCall
+
+    runtime, context, history = skill_context(tmp_path)
+    for name in ("analysis", "slides"):
+        runtime.begin_turn()
+        call = ToolCall(id=f"read-{len(history)+1}", type="function",
+                        function=FunctionCall(name="get_skill", arguments={"skill_name": name}))
+        history.append(Message(role="assistant", content="", tool_calls=[call]))
+        read(context, history, name)
+    history.append(Message(role="user", content="continue"))
+
+    class Provider(_SummaryProvider):
+        async def generate_stream(self, messages, **kwargs):
+            assert messages[:-1] == history
+            assert '["analysis", "slides"]' in messages[-1].content
+            yield StreamEvent(type="text", delta="<summary>Continue.</summary>\n" + tag)
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    def project(messages, *, active_skills=None):
+        return context.compact_history(history, messages, active_skills=active_skills)
+
+    result = await DefaultCompactEngine().compact_if_needed(CompactionInput(
+        history=tuple(history), force=True, token_limit=42000, llm=Provider(),
+        summary_skill_names=context.summary_skill_names, compaction_source_projector=context.compaction_source,
+        compacted_history_projector=project,
+    ))
+    assert result.summary_calls == 1 and not result.summary_retries and result.mode == "summary"
+    assert result.messages[1].summary_body == "Continue." and "active_skills" not in str(result.messages)
+    assert "SLIDES_BODY" in str(result.messages)
+    assert ("ANALYSIS_BODY" in str(result.messages)) == keep_history
+
+
+def test_real_ppt_four_methods_replay_only_inside_safe_watermark(tmp_path):
+    from pathlib import Path
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(Path(__file__).parents[1] / "box_agent/skills", skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader, append_only_context=True)
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    engine.bind_skill_reader({"get_skill": GetSkillTool(loader)})
+    history = [Message(role="system", content="BASE"), Message(role="user", content="制作 PPT")]
+    names = ["pptx", "sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-dsl"]
+    for name in names:
+        engine.references.prepare_request(history, budget_chars=200000)
+        result = engine.references.read(name)
+        assert result.success and result.raw_output["skill_reference"]["complete"]
+        history.append(Message(role="tool", name="get_skill", tool_call_id=name, content=result.model_context))
+    small = engine.compact_history(history, history[:2], token_limit=42000)
+    assert estimate_text_tokens(small[-1].content) <= 12600
+    compacted = engine.compact_history(history, history[:2], token_limit=113400)
+    assert 22000 < estimate_text_tokens(compacted[-1].content) <= 25000
+    assert [entry["name"] for entry in compacted[-1].skill_compaction_ranges if not entry["has_body"]] == ["pptx"]
+
+    def prepare(limit):
+        return engine.prepare_request(compacted, prepared_tools=prepare_tools([]), token_limit=limit)
+
+    roomy = prepare(113400)
+    assert not roomy.blocked_reason and len(roomy.materialized_skill_messages) == 1
+    assert all(any(record.prompt in m.content for m in roomy.messages) for record in runtime.read_facts)
+    boundary = roomy.total_input_tokens + 8000
+    for _ in range(2):
+        constrained = prepare(boundary)
+        assert not constrained.blocked_reason and not constrained.materialized_skill_messages
+        assert constrained.total_input_tokens < boundary - 8000
+    runtime.begin_turn()
+    assert not prepare(113400).materialized_skill_messages
+    continued = engine.compact_history(compacted, history[:2], active_skills=frozenset(names))
+    assert [e["name"] for e in continued[-1].skill_compaction_ranges if e["has_body"]] == list(reversed(names[1:]))
+
+
+def test_real_analysis_to_docx_switch_with_and_without_hint(tmp_path):
+    from pathlib import Path
+
+    loader = SkillLoader(Path(__file__).parents[1] / "box_agent/skills", skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader, append_only_context=True)
+    context = SkillReferenceContext(runtime)
+    history = [Message(role="system", content="BASE"), Message(role="user", content="核对数据")]
+    for name in ("data-analysis-workflow", "docx"):
+        runtime.begin_turn()
+        assert read(context, history, name).raw_output["skill_reference"]["complete"]
+    both = context.compact_history(history, history[:2])[-1]
+    switched = context.compact_history(history, history[:2], active_skills=frozenset({"docx"}))[-1]
+    assert all(record.prompt in both.content for record in runtime.read_facts)
+    assert [e["name"] for e in switched.skill_compaction_ranges if e["has_body"]] == ["docx"]
+    assert 5500 < estimate_text_tokens(both.content) - estimate_text_tokens(switched.content) < 6500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidates", [(), ("analysis",)])
+@pytest.mark.parametrize("literal", ["<active_skills>none</active_skills>", "<active_skills>bad and further prose"])
+async def test_summary_metadata_is_optional_even_on_strict_retry(candidates, literal):
+    from box_agent.kernel.context_engine import _create_summary
+    from box_agent.schema import StreamEvent
+
+    class Provider(_SummaryProvider):
+        async def generate_stream(self, messages, **kwargs):
+            assert ("outside the summary" in messages[-1].content) == bool(candidates)
+            yield StreamEvent(type="text", delta=f"<summary>Continue.\n{literal}</summary>")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    hints = []
+    summary = await _create_summary(Provider(), [Message(role="user", content="continue")], 2,
+                                    strict_format=True, skill_names=candidates, on_active_skills=hints.append)
+    assert summary == f"Continue.\n{literal}" and hints == [None]
+
+
+def test_replayed_locator_can_be_confirmed_on_retry_without_duplicate_body(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "slides")
+    runtime.restore_records(runtime.log_records())
+    runtime.begin_turn()
+    compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    first = context.prepare_request(compacted, budget_chars=50000, defer_delivery=True)
+    assert len(first.materialized_messages) == 1
+    first.on_committed()
+    compacted.extend(first.materialized_messages)
+    # No response was received. A retry sees the durable tail and must
+    # confirm it, even though the preceding attachment still has a locator.
+    retry = context.prepare_request(compacted, budget_chars=50000, defer_delivery=True)
+    assert not retry.materialized_messages
+    retry.on_committed()
+    retry.on_response()
+    runtime.begin_turn()
+    assert not runtime.restoring_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["blocked", "scope", "grant", "unrelated", "host"])
+async def test_caller_access_is_consistent_for_paging_replay_and_selection(tmp_path, policy):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    runtime.register_reference("custom", "CALLER_METHOD")
+    runtime.select([])
+    read(context, history, "custom")
+    runtime.select(["custom"])
+    reader = GetSkillTool(runtime.loader,
+                          blocked_skill_names={"custom"} if policy == "blocked" else {"other"},
+                          allowed_skill_names=frozenset({"other"}) if policy == "scope" else None,
+                          skill_access_filter=lambda skill: policy != "grant" and skill.source == "caller")
+    tools = {} if policy == "host" else {reader.name: reader}
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    engine.bind_skill_reader(tools)
+    engine.prepared_tools = prepare_tools(list(tools.values()))
+    allowed = policy in {"host", "unrelated"}
+    if tools:
+        invocation = ToolInvocationContext(skill_reader=context.read)
+        result = await reader.invoke({"skill_name": "custom"}, context=invocation)
+        assert result.success == allowed
+    assert engine._can_page(("custom",)) == (allowed and bool(tools))
+    assert ("CALLER_METHOD" in str(engine.compact_history(history, history[:2]))) == allowed
+    locators = context.compact_history(history, history[:2], max_skill_bodies=0)
+    assert "CALLER_METHOD" not in str(locators)
+    for messages in (locators, history[:2]):
+        request = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=42000)
+        assert ("CALLER_METHOD" in str(request.messages)) == allowed
+    assert ("CALLER_METHOD" in str(runtime.materialize_selected_messages(history[:2], reader=tools.get("get_skill")))) == allowed
+
+
+@pytest.mark.parametrize("selection", ["selected", "restoring"])
+@pytest.mark.parametrize("policy", ["disabled", "no_reader"])
+def test_no_locator_does_not_bypass_local_replay_scope(tmp_path, selection, policy):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    if selection == "selected":
+        runtime.select(["analysis"])
+    else:
+        runtime.restore_records(runtime.log_records())
+        runtime.begin_turn()
+    reader = GetSkillTool(runtime.loader, blocked_skill_names={"analysis"})
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    engine.bind_skill_reader({reader.name: reader} if policy == "disabled" else {})
+    tiny = engine.compact_history(history, history[:2], token_limit=1)
+    assert not any(message.skill_compaction_ranges for message in tiny)
+    request = engine.prepare_request(tiny, prepared_tools=prepare_tools([]), token_limit=42000)
+    assert "ANALYSIS_BODY" not in str(request.messages)
+
+
+@pytest.mark.asyncio
+async def test_reloading_a_demoted_locator_does_not_create_a_pending_delivery(tmp_path):
+    from pathlib import Path
+
+    loader = SkillLoader(Path(__file__).parents[1] / "box_agent/skills", skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader, append_only_context=True)
+    context = SkillReferenceContext(runtime)
+    history = [Message(role="system", content="BASE"), Message(role="user", content="check tables")]
+    for name in ("xlsx", "docx"):
+        runtime.begin_turn()
+        assert read(context, history, name).raw_output["skill_reference"]["complete"]
+    runtime.select(["docx"])
+    compacted = context.compact_history(history, history[:2])
+    assert [entry["name"] for entry in compacted[-1].skill_compaction_ranges if not entry["has_body"]] == ["xlsx"]
+    reloaded = SkillRuntime(loader, append_only_context=True)
+    await reloaded.arestore_records(runtime.log_records())
+    context = SkillReferenceContext(reloaded)
+    for _ in range(2):
+        reloaded.begin_turn()
+        projection = context.prepare_request(compacted, budget_chars=200000)
+        assert "xlsx" not in reloaded.tier1_names
+        assert reloaded.state.reads["xlsx"].prompt not in str(projection.messages).replace("\\n", "\n")
+        assert not projection.materialized_messages
+    reloaded.select(["xlsx"])
+    projection = context.prepare_request(compacted, budget_chars=200000)
+    assert any(reloaded.state.reads["xlsx"].prompt in m.content for m in projection.materialized_messages)

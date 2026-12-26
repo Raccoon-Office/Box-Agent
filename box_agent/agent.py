@@ -1151,7 +1151,16 @@ class Agent:
         # The resulting runtime message becomes ordinary durable history, so
         # ContextEngine does not need to rediscover Skill bodies per request.
         materialize = getattr(self.skill_runtime, "materialize_selected_messages", None)
-        materialized = materialize(self.messages) if callable(materialize) and not self.stable_prefix else ()
+        materialized = ()
+        if callable(materialize) and not self.stable_prefix:
+            import inspect
+            from .tools.skill_tool import GetSkillTool
+
+            if "reader" in inspect.signature(materialize).parameters:
+                reader = next((tool for tool in self.tools.values() if isinstance(tool, GetSkillTool)), None)
+                materialized = materialize(self.messages, reader=reader)
+            else:
+                materialized = materialize(self.messages)
         user_message = Message(role="user", source=input_source, content=content, host_connector_status=host_connector_status,
                                input_facts=input_facts)
         if image_content:

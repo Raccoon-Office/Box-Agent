@@ -105,6 +105,7 @@ class CompactionInput:
     rejected_request_input: RequestInputMeasurement | None = None
     # Budget the complete main projection, including overlays reserved for the main call.
     main_request_history: tuple[Message, ...] | None = None
+    summary_skill_names: Callable[[list[Message]], tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

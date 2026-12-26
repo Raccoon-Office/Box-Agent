@@ -303,10 +303,8 @@ class ToolBudgetState:
             if raw.get("code") == "REPEATED_TOOL_FAILURE":
                 continue
             if not result.success:
-                # Invalid arguments never execute. Changing just the text of a
-                # rejected deferral also evades the ordinary exact-retry check.
                 invalid = raw.get("code") == "INVALID_TOOL_ARGUMENTS"
-                if call.invoked and (invalid or "not_needed_reason" in call.arguments):
+                if call.invoked and invalid:
                     name = call.arguments.get("skill_name")
                     observations.append(("invalid", name if isinstance(name, str) else None))
                     continue

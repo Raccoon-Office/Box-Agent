@@ -468,12 +468,19 @@ async def test_app_call_after_user_decision_keeps_model_checkpoint_and_history(
                                      turnId="waiting-turn")
         assert response.field_meta["lastStopReason"] == "waiting_for_user"
         assert agent.active_tool_run_context is None
-        checkpoint = list(agent.session_log.events_of_type("completion.paused"))[-1]["data"]
-        assert "get_skill" in checkpoint["checks"]
+        paused = list(agent.session_log.events_of_type("completion.paused"))
+        assert paused and "write_file" in paused[-1]["data"]["checks"]
+        assert "get_skill" not in paused[-1]["data"]["checks"]
+        # Reproduce a pre-retirement pause. A standalone app call must leave
+        # migration (including rejection of damaged state) to the model turn.
+        checkpoint = deepcopy(paused[-1]["data"])
+        checkpoint["checks"]["get_skill"] = {
+            "version": 1, "deferred": {}, "work_attempted": True, "recovering": ["flights"],
+        }
         if invalid_checkpoint:
-            checkpoint = {**checkpoint, "version": 99}
-            agent.session_log.append("completion.paused", checkpoint, ignorable=True)
-            agent.session_log.flush()
+            checkpoint["version"] = 99
+        agent.session_log.append("completion.paused", checkpoint, ignorable=True)
+        agent.session_log.flush()
         checkpoint_before = deepcopy(checkpoint)
         if reload_session:
             await host.load_session(str(tmp_path), session_id)

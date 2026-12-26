@@ -5,7 +5,6 @@ from tests.acp_helpers import acp_params, resume_created_session
 from hashlib import sha256
 from types import SimpleNamespace
 
-import json
 import pytest
 
 from box_agent.agent import Agent
@@ -326,16 +325,18 @@ async def test_clearing_restored_references_still_strips_verified_legacy_system_
 
 
 @pytest.mark.asyncio
-async def test_restoration_without_reader_continues_with_bounded_source_across_runs(tmp_path):
+@pytest.mark.parametrize("caller", [False, True])
+async def test_restoration_without_reader_only_replays_bounded_host_input_across_runs(tmp_path, caller):
     from box_agent.skill_runtime import SkillRuntime
 
     loader = loader_at(tmp_path / "skills")
     path = tmp_path / "skills" / "demo" / "SKILL.md"
     path.write_text("---\nname: demo\ndescription: example\n---\nMETHOD_BODY\n" + ("x" * 79 + "\n") * 500)
     provider = CapturingProvider()
-    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], skill_runtime=SkillRuntime(loader),
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], skill_runtime=SkillRuntime(None if caller else loader),
                   workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=False, token_limit=5000, max_steps=3)
-    agent.restore_active_skill_instructions([("demo", "old text", sha256(b"old text").hexdigest(), 1)])
+    prompt = path.read_text() if caller else "old text"
+    agent.restore_active_skill_instructions([("demo", prompt, sha256(prompt.encode()).hexdigest(), 1)])
     for turn in range(2):
         agent.add_user_message("continue using the restored method")
         events = [event async for event in agent.run_events()]
@@ -346,9 +347,9 @@ async def test_restoration_without_reader_continues_with_bounded_source_across_r
                 block.get("text", "") for block in message.content
             ) for message in provider.requests[-1]
         )
-        assert "METHOD_BODY" in request
-        assert json.dumps(str(path), ensure_ascii=False)[1:-1] in request
-        assert '"truncated": true' in request
+        assert ("METHOD_BODY" in request) == caller
+        assert ('"truncated": true' in request) == caller
+        assert ("unavailable in the current scope" in request) != caller
         assert agent.skill_runtime.turn_deliveries == {}
     assert "get_skill" not in agent.tools
     assert path.read_text().count("x" * 79) == 500
@@ -431,3 +432,36 @@ async def test_next_run_retries_pending_skill_write_before_requesting_model(tmp_
         assert log.replay().skills == []
     finally:
         log.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_explicit_host_revision_replaces_old_locator_only_when_allowed(tmp_path, version, blocked):
+    from box_agent.skill_context import SkillReferenceContext, compacted_skill_locators
+
+    provider = CapturingProvider()
+    loader = loader_at(tmp_path / "skills") if blocked else None
+    tools = [GetSkillTool(loader)] if blocked else []
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=tools, skill_runtime=SkillRuntime(loader),
+                  workspace_dir=str(tmp_path), tool_interface_version=version,
+                  deferred_mcp_loading_enabled=False, max_steps=1)
+    assert agent.stable_prefix == (version == 2)
+    agent.activate_skill_instructions("demo", "FIRST_HOST_BODY")
+    agent.add_user_message("first task")
+    _ = [event async for event in agent.run_events()]
+    assert "FIRST_HOST_BODY" in str(provider.requests[-1])
+    context = SkillReferenceContext(agent.skill_runtime)
+    agent.messages[:] = context.compact_history(agent.messages, agent.messages[:2], max_skill_bodies=0)
+    assert "demo" in compacted_skill_locators(agent.messages)
+    assert "FIRST_HOST_BODY" not in str(agent.messages)
+
+    if blocked:
+        agent.tools["get_skill"].blocked_skill_names = {"demo"}
+    agent.activate_skill_instructions("demo", "SECOND_HOST_BODY")
+    agent.add_user_message("new task")
+    _ = [event async for event in agent.run_events()]
+    assert len(provider.requests) == 2
+    assert "FIRST_HOST_BODY" not in str(provider.requests[-1])
+    assert str(provider.requests[-1]).count("SECOND_HOST_BODY") == int(not blocked)
+    assert agent.skill_runtime.state.reads["demo"].delivered_complete == (not blocked)

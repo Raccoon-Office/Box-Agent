@@ -14,7 +14,7 @@ from .skill_dependencies import SkillDependencyError, resolve_required_skills
 from .skill_state import SkillReferenceSnapshot, SkillRead, SkillSessionState
 from .skill_restore import invalid_restore, recover_available_records, validate_restore_records
 from .tools.base import ToolResult
-from .skill_context import has_compacted_skill_reference, read_reference, render_reference
+from .skill_context import compacted_skill_locators, has_compacted_skill_reference, read_reference, render_reference
 
 from box_agent.tools.skill_loader import (
     SKILL_USAGE_GUIDANCE, SKILL_VALIDATION_TIMEOUT_SECONDS, SkillLoader, SkillValidation,
@@ -44,6 +44,7 @@ class SkillRuntime:
         self._legacy_system_suffix = ""
         self._legacy_system_suffixes: tuple[str, ...] = ()
         self._restore_generation = 0
+        self._restore_history_pending = False
         self._deferred_restore_records: list[dict[str, Any]] = []
         self._reference_validation: SkillValidation | None = None
         self.validation_timeout_seconds = SKILL_VALIDATION_TIMEOUT_SECONDS
@@ -78,6 +79,15 @@ class SkillRuntime:
                 return None
         return Message(role="user", source="runtime", runtime_kind="skill_catalog", content=content)
 
+    def reconcile_restored_history(self, messages: list[Any]) -> None:
+        """A saved locator is a read fact, not an outstanding delivery on reload."""
+        if not self._restore_history_pending or not messages:
+            return
+        self._restore_history_pending = False
+        locators = compacted_skill_locators(messages)
+        self._restore_pending = tuple(name for name in self._restore_pending if name not in locators)
+        self._restoring = tuple(name for name in self._restoring if name not in locators)
+
     def begin_turn(self) -> None:
         # Mark only: normal requests retain their exact historical prefix.
         self._compaction_candidates = set(self.state.reads)
@@ -87,25 +97,51 @@ class SkillRuntime:
         self._restoring = self._restore_pending
 
     @property
+    def required_dependency_names(self) -> frozenset[str]:
+        """Resolve each root independently. A dependency may itself be a turn read."""
+        validation = self._reference_validation
+        loader = validation.catalog if validation is not None else self.loader
+        dependencies = set()
+        if loader is not None:
+            for name in dict.fromkeys((*self.selected_names, *self.restoring_names, *self.turn_deliveries)):
+                record = self.state.reads.get(name)
+                if record is not None and record.source == "caller":
+                    continue
+                try:
+                    closure = resolve_required_skills(loader, [name])
+                except SkillDependencyError:
+                    continue
+                dependencies.update(skill.name for skill in closure if skill.name != name)
+        return frozenset(dependencies)
+
+    @property
+    def tier1_names(self) -> frozenset[str]:
+        return self.required_dependency_names.union(self.selected_names, self.restoring_names, self.turn_deliveries)
+
+    @property
     def reclaimable_after_compaction(self) -> frozenset[str]:
-        active = set(self.selected_names) | set(self.restoring_names) | set(self.turn_deliveries)
-        if self.loader is not None and active:
-            names = sorted(name for name in active
-                           if name not in self.state.reads or self.state.reads[name].source != "caller")
-            try:
-                active.update(skill.name for skill in resolve_required_skills(self.loader, names))
-            except SkillDependencyError:
-                # A failed selection is not evidence that older methods can
-                # be discarded. Normal request validation reports the error.
-                return frozenset()
-        # A new turn alone does not establish a task switch. Without a current
-        # method selection/read, conservatively preserve possible continuation.
+        active = self.tier1_names
         return frozenset(self._compaction_candidates - active) if active else frozenset()
 
     def select(self, names: list[str] | tuple[str, ...]) -> None:
         self.state.selected = tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
 
-    def materialize_selected_messages(self, messages: list[Any]) -> tuple[tuple[str, str], ...]:
+    def allows_reference(self, reader: Any, name: str) -> bool:
+        # Only the first, explicit host input can use a previously validated
+        # catalog snapshot during a slow refresh. Replays require fresh proof.
+        record = self.state.reads.get(name)
+        caller = record is not None and record.source == "caller"
+        first_input = name in self.selected_names and record is None
+        if reader is None:
+            return caller or first_input
+        validation = self._reference_validation
+        if validation is not None and validation.timed_out and not first_input:
+            return False
+        return reader.check_access(
+            name, caller=caller, catalog=validation.catalog if validation else None, refresh=validation is None,
+        ) is None
+
+    def materialize_selected_messages(self, messages: list[Any], *, reader: Any = None) -> tuple[tuple[str, str], ...]:
         """Return durable runtime messages for explicitly selected Skills.
 
         Selection is resolved at the user-message boundary so the request
@@ -134,8 +170,11 @@ class SkillRuntime:
         # restored references retain their existing deferred-delivery path,
         # even if a later host activate/select also names them this turn.
         pending_restore = set(self._restore_pending) | set(self._restoring)
+        # A changed locator must wait for a deliberate read, even if the
+        # selection persists across a subsequent user-message boundary.
+        locators = compacted_skill_locators(messages, pending_inputs=self.read_facts)
         for name in self.state.selected:
-            if name in pending_restore:
+            if name in pending_restore or name in locators:
                 continue
             try:
                 skill = self.resolve_reference(name)
@@ -158,6 +197,8 @@ class SkillRuntime:
                     "notice": "Selected Skill is unavailable; do not infer or follow its instructions.",
                 }
                 materialized.append((name, render_reference(diagnostic, message)))
+                continue
+            if not self.allows_reference(reader, name):
                 continue
             prompt = skill.prompt
             revision = skill.revision
@@ -374,6 +415,7 @@ class SkillRuntime:
                                        sequence=max((item.order for item in restored.values()), default=0))
         self._restore_diagnostics = diagnostics
         self._restore_pending = tuple(restored)
+        self._restore_history_pending = bool(restored)
         self._restoring = ()
         self._restore_generation += 1
         self._deferred_restore_records = []

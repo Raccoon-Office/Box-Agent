@@ -693,6 +693,9 @@ async def _run_agent_loop_impl(
     calibration = getattr(context_engine, "token_calibration", None) or ContextTokenCalibration()
     compaction_state = getattr(context_engine, "compaction_state", None) or ContextCompactionState()
     if context_engine is not None:
+        bind_reader = getattr(context_engine, "bind_skill_reader", None)
+        if callable(bind_reader):
+            bind_reader(tools)
         bind_model = getattr(context_engine, "bind_model", None)
         if callable(bind_model):
             bind_model(llm, thinking_enabled=thinking_enabled)
@@ -1171,11 +1174,15 @@ async def _run_agent_loop_impl(
         if initial_context_transition is not None:
             summary_projector = getattr(context_engine, "preview_summary", summary_projector)
 
-        async def project_compacted_history(history, *, max_skill_bodies=None):
-            if stable_tool_context and not named_tool_context:
-                history = tool_exposure_manager.restore_compacted_descriptions(history)
-            if not named_tool_context or not prepared_tools.routed_definitions:
-                append_tool_descriptions(history, compaction=True)
+        async def project_compacted_history(history, *, max_skill_bodies=None, target=None,
+                                            active_skills=None, fallback=False):
+            if fallback and not getattr(_services.skill_engine, "read_facts", ()):
+                return history
+            if not fallback:
+                if stable_tool_context and not named_tool_context:
+                    history = tool_exposure_manager.restore_compacted_descriptions(history)
+                if not named_tool_context or not prepared_tools.routed_definitions:
+                    append_tool_descriptions(history, compaction=True)
             project = getattr(context_engine, "acompact_history", None)
             if not callable(project):
                 project = getattr(context_engine, "compact_history", None)
@@ -1183,8 +1190,14 @@ async def _run_agent_loop_impl(
                 return history
             parameters = inspect.signature(project).parameters
             kwargs = {}
+            if fallback:
+                if "skills_only" not in parameters:
+                    return history
+                kwargs["skills_only"] = True
             if "token_limit" in parameters:
-                kwargs["token_limit"] = history_token_limit
+                kwargs["token_limit"] = target if target is not None else history_token_limit
+            if "active_skills" in parameters:
+                kwargs["active_skills"] = active_skills
             if "max_skill_bodies" in parameters:
                 kwargs["max_skill_bodies"] = max_skill_bodies
             if "defer_skill_budget" in parameters:
@@ -1218,6 +1231,7 @@ async def _run_agent_loop_impl(
             request_headroom_tokens=request_headroom_tokens,
             compacted_history_projector=project_compacted_history,
             compaction_source_projector=getattr(context_engine, "compaction_source", None),
+            summary_skill_names=getattr(context_engine, "summary_skill_names", None),
             calibration=calibration,
             summary_tools=tuple(tool_list),
             main_request_history=main_request, summary_request_history=main_request if share_prefix else None,

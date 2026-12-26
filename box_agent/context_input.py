@@ -174,6 +174,7 @@ class DefaultContextEngine:
         self._input_guard: ModelInputGuard | None = None
         self._request_image_count_limit: int | None = None
         self.references: SkillReferenceContext | None = None
+        self._skill_reader = None
         self.prepared_tools: PreparedTools | None = None
         self._history: list[Message] = []
         self._extra_messages: tuple[Message, ...] = ()
@@ -209,6 +210,7 @@ class DefaultContextEngine:
         self.references = (SkillReferenceContext(skill_engine, session_store=session_store)
                            if skill_engine is not None else None)
         self.prepared_tools = None
+        self._skill_reader = None
         self._history = []
 
     def bind_model(self, llm: Any, *, thinking_enabled: bool = False) -> None:
@@ -376,14 +378,38 @@ class DefaultContextEngine:
     def tool_reader(self):
         return self._read_reference if self.references is not None else None
 
+    def bind_skill_reader(self, tools: Any) -> None:
+        """Bind session policy independently of the temporarily offered tools."""
+        from .tools.skill_tool import GetSkillTool
+
+        self._skill_reader = next((tool for tool in tools.values() if isinstance(tool, GetSkillTool)), None)
+
+    def _can_replay_skill(self, record: Any) -> bool:
+        allows = getattr(self.references.runtime, "allows_reference", None)
+        return callable(allows) and allows(self._skill_reader, record.name)
+
+    def _can_project_skill(self, record: Any) -> bool:
+        # Legacy ports own their explicit inputs. Preserve their normal delivery
+        # path while respecting an installed reader's scope.
+        if not callable(getattr(self.references.runtime, "allows_reference", None)):
+            return self._skill_reader is None or self._skill_reader.check_access(
+                record.name, caller=record.source == "caller",
+            ) is None
+        return self._can_replay_skill(record)
+
+    def summary_skill_names(self, messages: list[Message]) -> tuple[str, ...]:
+        return self.references.summary_skill_names(messages) if self.references else ()
+
     def compact_history(
         self, original: list[Message], compacted: list[Message], *, token_limit: int | None = None,
         max_skill_bodies: int | None = None, defer_skill_budget: bool = False,
+        active_skills: frozenset[str] | None = None, skills_only: bool = False,
     ) -> list[Message]:
         """Apply resource retention only after the existing compaction decision."""
         from .memory import is_memory_history_message
 
-        compacted = [message for message in compacted if not is_memory_history_message(message)]
+        if not skills_only:
+            compacted = [message for message in compacted if not is_memory_history_message(message)]
         if self.references is not None:
             definitions = self.prepared_tools.definitions if self.prepared_tools is not None else ()
             limit = self._token_limit if token_limit is None else min(self._token_limit, token_limit)
@@ -396,8 +422,11 @@ class DefaultContextEngine:
             kwargs = {} if defer_skill_budget else {"budget_tokens": budget}
             compacted = self.references.compact_history(
                 original, compacted, count_text_tokens=context_text_counter(self.llm),
-                max_skill_bodies=max_skill_bodies, **kwargs,
+                max_skill_bodies=max_skill_bodies, target=limit, active_skills=active_skills,
+                can_replay=self._can_replay_skill, **kwargs,
             )
+        if skills_only:
+            return compacted
         latest_date = _latest_current_date(original)
         retained_date = _latest_current_date(compacted)
         if latest_date is not None and (retained_date is None or retained_date.content != latest_date.content):
@@ -412,6 +441,7 @@ class DefaultContextEngine:
     async def acompact_history(
         self, original: list[Message], compacted: list[Message], *, token_limit: int | None = None,
         max_skill_bodies: int | None = None, defer_skill_budget: bool = False,
+        active_skills: frozenset[str] | None = None, skills_only: bool = False,
     ) -> list[Message]:
         """Keep source reads bounded and off the event loop on the compaction path."""
         runtime = self.references.runtime if self.references is not None else None
@@ -424,10 +454,16 @@ class DefaultContextEngine:
         with runtime.reference_scope(validation) if validation is not None else nullcontext():
             parameters = inspect.signature(self.compact_history).parameters
             kwargs = {}
+            if skills_only:
+                if "skills_only" not in parameters:
+                    return compacted
+                kwargs["skills_only"] = True
             if "token_limit" in parameters:
                 kwargs["token_limit"] = token_limit
             if "max_skill_bodies" in parameters:
                 kwargs["max_skill_bodies"] = max_skill_bodies
+            if "active_skills" in parameters:
+                kwargs["active_skills"] = active_skills
             if "defer_skill_budget" in parameters:
                 kwargs["defer_skill_budget"] = defer_skill_budget
             return self.compact_history(original, compacted, **kwargs)
@@ -454,10 +490,14 @@ class DefaultContextEngine:
         for name, target in self.prepared_tools.targets.items():
             if not isinstance(target, GetSkillTool) or self.prepared_tools.validate_call(name) is not None:
                 continue
-            validation = getattr(self.references.runtime, "_reference_validation", None) if self.references else None
-            if all(target.check_access(skill_name, catalog=validation.catalog if validation else None,
-                                       refresh=validation is None) is None for skill_name in names):
-                return True
+            allows = getattr(self.references.runtime, "allows_reference", None)
+            if callable(allows):
+                if all(allows(target, skill_name) for skill_name in names):
+                    return True
+            else:
+                callers = {record.name for record in self.references.runtime.read_facts if record.source == "caller"}
+                if all(target.check_access(skill_name, caller=skill_name in callers) is None for skill_name in names):
+                    return True
         return False
 
     def _read_reference(self, name: str, **arguments: Any) -> ToolResult:
@@ -673,9 +713,22 @@ class DefaultContextEngine:
         )
                              + self._transient_reserve_tokens)
         if self.references is not None:
+            # Leave room for further tool results. Use the same two estimates as
+            # final request accounting, including calibration and transient input.
+            headroom = min(token_limit // 3, max(8_000, int(token_limit * 0.15)))
+
+            def replay_fits(candidate: list[Message], charged_tokens: int) -> bool:
+                estimated = request_input_tokens(
+                    [*candidate, *request_tail], prepared_tools.definitions, llm=self.llm,
+                    calibration=self.token_calibration,
+                ) + self._transient_reserve_tokens
+                charged = base_input_tokens + self.token_calibration.provider_tokens(self.llm, charged_tokens)
+                return max(estimated, charged) < token_limit - headroom
+
             projection = self.references.prepare_request(
                 context_messages,
                 can_page=self._can_page,
+                can_replay=self._can_project_skill, replay_fits=replay_fits,
                 defer_delivery=True,
                 count_text_tokens=context_text_counter(self.llm),
                 project_system=False,

@@ -5,6 +5,7 @@ Implements Progressive Disclosure (Level 2): Load full skill content when needed
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 from contextlib import nullcontext
 import inspect
 from typing import Any, Callable, Dict, List, Mapping, MutableSet, Optional, Tuple
@@ -13,7 +14,6 @@ from ..session_log import run_session_write
 from ..execution_profile import is_skill_blocked
 from ..skill_dependencies import SkillDependencyError
 from .base import Tool, ToolResult, ToolInvocationContext
-from .completion_checks import CompletionCheck, CompletionContext
 from .skill_loader import SKILL_USAGE_GUIDANCE, SkillLoader, SkillSource, SkillValidation
 
 
@@ -56,7 +56,7 @@ class GetSkillTool(Tool):
             "Read with skill_name alone first. See list_skills for availability. Page with next_offset "
             "and revision. Read required_skills before use, related_skills are optional. "
             "Skills grant no tools or permissions. After compaction reread missing methods before "
-            "resuming, even with a summary. Defer unrelated ones with not_needed_reason. "
+            "resuming their work, even with a summary. "
             "Check every required deliverable, including separate receipts and sidecars. Embedded "
             "values cannot replace required files. Reuse passed checks only for unchanged inputs, "
             "files and requirements. Confirm the checklist before finishing. "
@@ -75,15 +75,13 @@ class GetSkillTool(Tool):
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based line offset; omit to read the whole Skill when it fits."},
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines for a bounded page."},
                 "revision": {"type": "string", "description": "Version returned by a previous page; restart if it changed."},
-                "not_needed_reason": {"type": "string", "minLength": 1, "description": "Only with skill_name alone: explain why a missing method is unrelated. Omit for reads."},
             },
             "required": ["skill_name"],
             "additionalProperties": False,
         }
 
     def to_openai_schema(self) -> dict[str, Any]:
-        # Responses bridges can otherwise make every optional field required,
-        # including the mutually exclusive page and deferral arguments.
+        # Responses bridges can otherwise make every optional field required.
         schema = super().to_openai_schema()
         schema["function"]["strict"] = False
         return schema
@@ -110,7 +108,8 @@ class GetSkillTool(Tool):
             allow_setup=self.allow_component_setup, skip_video=self.skip_video_generation,
         )
 
-    def check_access(self, skill_name: str, *, catalog=None, refresh: bool = True) -> ToolResult | None:
+    def check_access(self, skill_name: str, *, catalog=None, refresh: bool = True,
+                     caller: bool = False) -> ToolResult | None:
         """Check this reader's current scope without reading or recording a body."""
         from ..skill_dependencies import resolve_required_skills, SkillDependencyError
 
@@ -125,6 +124,13 @@ class GetSkillTool(Tool):
             return ToolResult(success=False, error=(
                 f"Skill '{name}' is disabled by the active execution profile unless the user explicitly requests it. "
                 "Continue with bounded direct work and do not retry loading this Skill."))
+        if caller and declared is None:
+            # A host reference has no local graph, but still needs a session grant.
+            if self.skill_access_filter is not None and not self.skill_access_filter(
+                SimpleNamespace(name=name, source="caller", declared_skill=None, skill_path=None)
+            ):
+                return ToolResult(success=False, error=f"Skill '{name}' is not enabled for this conversation.")
+            return None
         loader = catalog or self.skill_loader
         requirement = self.component_requirement(name, catalog=loader)
         if requirement is not None:
@@ -148,43 +154,36 @@ class GetSkillTool(Tool):
                     ))
         return None
 
-    def _read(self, skill_name: str, *, reader=None, **kwargs: Any) -> ToolResult:
+    def _reader_runtime(self, reader):
         from ..skill_runtime import SkillRuntime
 
-        denied = self.check_access(skill_name)
+        owner = getattr(reader, "__self__", None)
+        references = getattr(owner, "references", None)
+        return (getattr(references, "runtime", None) or getattr(owner, "runtime", None)
+                or (owner if isinstance(owner, SkillRuntime) else None)
+                or SkillRuntime(self.skill_loader))
+
+    def _read(self, skill_name: str, *, reader=None, **kwargs: Any) -> ToolResult:
+        name = skill_name.strip()
+        runtime = self._reader_runtime(reader)
+        caller = any(record.name == name and record.source == "caller" for record in getattr(runtime, "read_facts", ()))
+        denied = self.check_access(name, caller=caller)
         if denied is not None:
             return denied
-        name = skill_name.strip()
         # Legacy preload hashes are not evidence that text survives in this
         # request. Only the session reader can issue a verified reuse receipt.
-        read = reader or SkillRuntime(self.skill_loader).read
+        read = reader or runtime.read
         return read(name, **kwargs)
 
     async def execute(self, skill_name: str, offset: int = 0, limit: int | None = None,
-                      revision: str | None = None, not_needed_reason: str | None = None) -> ToolResult:
-        if not_needed_reason is not None:
-            return ToolResult(success=False, error="Skill deferral requires an active recovery checkpoint.")
+                      revision: str | None = None) -> ToolResult:
         return await self._aread(skill_name, offset=offset, limit=limit, revision=revision)
-
-    async def create_completion_gate(self, context: CompletionContext) -> CompletionCheck | None:
-        from .skill_recovery import SkillRecoveryGate
-
-        return SkillRecoveryGate.create(context)
-
-    async def restore_completion_gate(self, context: CompletionContext, state: dict) -> CompletionCheck:
-        from .skill_recovery import SkillRecoveryGate
-
-        return SkillRecoveryGate.restore(context, state)
 
     async def _aread(self, skill_name: str, *, reader=None, **arguments: Any) -> ToolResult:
         from ..skill_runtime import SkillRuntime
 
         name = skill_name.strip()
-        owner = getattr(reader, "__self__", None)
-        references = getattr(owner, "references", None)
-        runtime = (getattr(references, "runtime", None) or getattr(owner, "runtime", None)
-                   or (owner if isinstance(owner, SkillRuntime) else None)
-                   or SkillRuntime(self.skill_loader))
+        runtime = self._reader_runtime(reader)
         callers = runtime._caller_references((name,)) if isinstance(runtime, SkillRuntime) else {}
         validation = await self.skill_loader.avalidate_references(() if callers else (name,), allow_stale=False)
         if validation.timed_out and self.skill_loader.defer_external and not callers:
@@ -195,7 +194,7 @@ class GetSkillTool(Tool):
                 return ToolResult(success=False, error="Skill scope validation did not finish; retry later.",
                                   raw_output={"code": "SKILL_VALIDATION_TIMEOUT"})
             validation = SkillValidation(callers, validation.catalog, validation.timed_out)
-        denied = self.check_access(name, catalog=validation.catalog, refresh=False)
+        denied = self.check_access(name, catalog=validation.catalog, refresh=False, caller=bool(callers))
         if denied is not None:
             return denied
         try:
@@ -213,20 +212,6 @@ class GetSkillTool(Tool):
 
     async def _invoke_validated(self, arguments: dict[str, Any], *,
                                 context: ToolInvocationContext | None) -> ToolResult:
-        if "not_needed_reason" in arguments:
-            from .skill_recovery import SkillRecoveryGate
-
-            gate = context.completion_gate if context is not None else None
-            if not isinstance(gate, SkillRecoveryGate):
-                return ToolResult(success=False, error="Skill deferral requires an active recovery checkpoint.")
-            if any(key in arguments for key in ("offset", "limit", "revision")):
-                return ToolResult(success=False, error=(
-                    "To read, call get_skill with skill_name alone first. To defer an unrelated "
-                    "missing method, send only skill_name and not_needed_reason."
-                ))
-            return await run_session_write(
-                gate.context.session_log, gate.defer, arguments["skill_name"], arguments["not_needed_reason"],
-            )
         return await self._aread(**arguments, reader=context.skill_reader if context is not None else None)
 
 

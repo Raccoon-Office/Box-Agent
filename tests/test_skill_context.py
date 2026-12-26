@@ -321,3 +321,29 @@ def test_multibyte_body_and_status_obey_actual_reference_budget(tmp_path):
     assert page.success and page.raw_output["skill_reference"]["next_offset"] > 0
     added = "".join(block["text"] for block in projection.messages[0].content[1:])
     assert reference_cost(added) + reference_cost(page.model_context) <= 2000
+
+
+def test_shrink_page_prices_the_actual_first_line_before_reporting_exhaustion():
+    from box_agent.skill_context import reference_cost, read_reference
+
+    runtime = skill_runtime.SkillRuntime(None)
+    runtime.register_reference("abcdefghij", "x\nxx\n")
+    context = SkillReferenceContext(runtime)
+    context.prepare_request([], budget_chars=460)
+    result = context.read("abcdefghij", budget_chars=460)
+    assert result.success and reference_cost(result.model_context) == 459
+    metadata, body = read_reference(result.model_context)
+    assert body == "x\n" and metadata["next_offset"] == 1 and not metadata["complete"]
+    assert context._remaining == 1
+
+
+def test_reuse_receipt_reports_shared_budget_only_when_the_context_would_fit(tmp_path):
+    context, _ = make_context(tmp_path)
+    result = context.read("demo")
+    history = [Message(role="tool", name="get_skill", tool_call_id="first", content=result.model_context)]
+    context.prepare_request(history, budget_chars=300)
+    assert context.read("demo", budget_chars=300).success
+    assert "Other Skill reads" in context.read("demo", budget_chars=300).error
+    context.prepare_request(history, budget_chars=1)
+    error = context.read("demo", budget_chars=1).error
+    assert "compact context" in error and "Other Skill reads" not in error

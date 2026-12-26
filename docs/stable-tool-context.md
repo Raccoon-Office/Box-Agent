@@ -327,43 +327,48 @@ diagnostic result and explicitly requested file outputs remain available.
 
 Compaction does not promote discoveries into the system prompt or top-level tool definitions. It restores complete, acknowledged tool descriptions (including schemas and existing refs) at the message tail when missing. Current definition, visibility, permission and connection-generation checks still apply; stale or unacknowledged discoveries are not restored. Required/always-load descriptions also retain their existing recovery path. Compaction alone does not disconnect MCP or issue new references.
 
-A new turn only marks earlier Skill reads as candidates for cleanup; it never deletes or rewrites their historical messages. Current explicit selections, pending restores and methods actually read/reused this turn are protected. When there is no current method signal, retain earlier methods conservatively: a turn boundary alone does not prove a task switch. At actual compaction, reclaimable bodies become revision/path/reread notices, while current verified pages are retained or restored within the reference budget. Never restore unread pages or treat a summary as a complete method. If a body cannot fit or its source changed, retain a reading notice instead. This policy also applies to forced compaction; it does not introduce a new manual trigger.
+Compaction keeps verified Skill pages in a separate attachment. The attachment
+uses at most 25,000 tokens or 30% of the target input budget, whichever is smaller.
+Each Skill retains its delivered lines in source order or a locator for rereading.
+Partial reads remain partial. The Session Log records the committed result.
 
-Method bodies are managed separately from both model-generated summaries and deterministic fallback summaries. Compaction-source and result projection run only after the existing pressure/force decision, and restored resources count toward the existing post-compaction budget. Trigger thresholds, timing, cooldown and ordinary request preparation are unchanged. Session Log remains the durable source; only the committed compacted surface replaces history.
+Explicit selections, pending restores, reads and reuse in this turn, and their
+required dependencies take priority. An explicit selection leaves other methods
+as locators. Otherwise the existing summary request may identify which visible
+methods unfinished work still needs. The optional `<active_skills>` line stays
+out of the stored summary. Without a valid answer, visible methods remain
+eligible in recency order. If the result exceeds the target, the engine drops
+older historical methods first, then older rounds, then priority methods, then
+earlier user excerpts and runtime state. After removing a large round, the
+engine checks whether any displaced historical methods now fit. A local
+fallback keeps retained memory snapshots in their original positions.
 
-After compaction has already triggered, an over-budget result may shorten the
-generated summary below the preferred 2,000-character floor, first to 1,000 and
-then to 512 characters. Each candidate includes the restored resources when
-measuring the budget. This does not add a summary model call, change the trigger,
-or truncate protected user input or tool-call groups. If that protected context
-still cannot fit, the existing budget error remains.
+A locator provides a path. The next request can restore a priority method only
+after a complete previous delivery, a matching revision and source, and a
+successful access check. The request must leave room for more work. Temporarily
+hiding the reader does not change its session access policy. The same policy
+applies to host references. Reloading a session preserves locator status until
+a new selection, read or required dependency makes the method active again.
 
-In versions 2 and 3, `get_skill` owns a per-turn recovery check. If previously delivered
-instructions are absent, execution must first reread the relevant method. Readers,
-discovery, table validation and user decisions remain available. For an unrelated
-method only, `get_skill(skill_name=..., not_needed_reason=...)` explicitly defers it
-for this turn without recording a read. Current selections, dependencies and
-methods named by the current user input cannot be deferred. A new turn or user
-supplement reopens the decision; an interactive pause preserves its checkpoint.
-Start a read with just `skill_name`. The OpenAI function explicitly keeps optional
-fields optional (`strict: false`). If a provider fills every field, the complete
-page tuple (`offset`, `limit`, `revision`) takes precedence over a deferral reason.
-The read still checks access, page bounds and revision. An empty revision is
-treated as absent only at offset zero. A deferral alone still needs a checkpoint.
+Missing Skill text no longer blocks execution or completion. Read a missing
+method before resuming its work. Start with `skill_name` and follow
+`next_offset` with the returned revision. The OpenAI schema uses `strict: false`.
+A legacy call that supplies `offset`, `limit` and `revision` may include an
+ignored `not_needed_reason`. A deferral alone is invalid. An empty revision
+is accepted only at offset zero. On resume, the runtime validates and retires
+old Skill recovery checkpoints even when the reader is absent. Invalid
+checkpoints still report `COMPLETION_RESTORE_FAILED`.
 
 A step makes no progress if it only skips Skill retries, repeats the same
-pages, or repeats invalid arguments or rejected deferrals for the same Skill.
+pages, or repeats invalid arguments for the same Skill.
 After two consecutive such steps, the next model request offers other tools and omits
 `get_skill` if alternatives exist. The session tool set stays intact. A new
 user instruction clears the streak. Different pages and independent work
 also reset it.
 
-A partially read method needs its previously delivered pages again, not unread pages.
-Partial rereads cannot recover a previously complete method; summaries never count
-as reads. Required deliverables,
-including separate receipts, must be checked against the full method before
-completion. Applicability and prose requirements still require model judgment;
-the recovery check does not claim to validate every arbitrary Skill instruction.
+Check all required deliverables against the applicable method, including
+separate receipts and sidecar files. File, table and execution checks remain
+independent of Skill visibility.
 
 Recovery guidance treats a compacted summary as a source locator, not evidence.
 Before reusing facts across tasks or changing an artifact after compaction, the
@@ -371,8 +376,7 @@ model must use a tool to reopen the relevant source or verified report, then
 read back the resulting artifact. A summary or earlier assistant prose does not
 count as that readback. A list of excluded IDs or a mixed-status group does not
 establish each record's status; preserve the grouping unless the source provides
-the individual mapping, and omit optional details that cannot be verified. Deferring an
-old method does not waive this source check. User prohibitions on installation,
+the individual mapping, and omit optional details that cannot be verified. User prohibitions on installation,
 network access and delegation continue to apply during recovery and tool errors;
 general setup advice does not override them. Use existing permitted capabilities
 or report the blocker. These are model instructions, not a deterministic semantic

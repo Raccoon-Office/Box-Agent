@@ -10,6 +10,9 @@ from typing import Any, Protocol
 from ..schema import Message
 from ..session_log import run_session_write
 from ..session_trace import emit_session_trace
+from .skill_recovery import validate_retired_checkpoint
+
+_RETIRED_CHECKS = dict.fromkeys(("get_skill", "skill_recovery"), validate_retired_checkpoint)
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,20 @@ class CompletionIssue:
     advisory: bool = False
 
 
+def _valid_checkpoint(state: Any) -> bool:
+    if (not isinstance(state, dict) or type(state.get("version")) is not int
+            or state["version"] != 1 or not isinstance(state.get("checks"), dict)):
+        return False
+    repairs = state.get("repairs", 0)
+    failures = state.get("failures", [])
+    return (type(repairs) is int and repairs >= 0 and isinstance(failures, list) and all(
+        isinstance(issue, dict) and issue.keys() <= {"code", "message", "repairable", "advisory"}
+        and isinstance(issue.get("code"), str) and isinstance(issue.get("message"), str)
+        and isinstance(issue.get("repairable", True), bool) and isinstance(issue.get("advisory", False), bool)
+        for issue in failures
+    ))
+
+
 class CompletionCheck(Protocol):
     async def check(self) -> CompletionIssue | None: ...
 
@@ -67,7 +84,7 @@ class CompletionChecks:
                 if event["type"] == "completion.closed":
                     return None
                 if event["type"] == "completion.paused":
-                    return deepcopy(event["data"])
+                    return deepcopy(event.get("data") or {})
         if context.resume_scope is not None:
             for tool in tools.values():
                 pending = getattr(tool, "_pending_completion_states", {}).get(id(context.resume_scope))
@@ -85,7 +102,7 @@ class CompletionChecks:
             return checks
         checks._tools = tools
         pending = cls._pending_state(tools, context)
-        if pending is not None and pending.get("version") != 1:
+        if pending is not None and not _valid_checkpoint(pending):
             checks.failures.append(CompletionIssue("COMPLETION_RESTORE_FAILED", "Unsupported completion checkpoint", False))
         elif pending is not None:
             restorers = {tool.name: tool for tool in tools.values()
@@ -94,8 +111,13 @@ class CompletionChecks:
             checks.failures.extend(CompletionIssue(**issue) for issue in pending.get("failures", []))
             for name, state in pending.get("checks", {}).items():
                 try:
+                    if name in _RETIRED_CHECKS:
+                        _RETIRED_CHECKS[name](state)
+                        continue
                     tool = restorers[name]
                     gate = await tool.restore_completion_gate(context, state)
+                    if gate is None:
+                        raise ValueError("Missing restored completion check")
                     checks.gates[name] = gate
                     checks._tool_gates[id(tool)] = gate
                 except Exception as exc:

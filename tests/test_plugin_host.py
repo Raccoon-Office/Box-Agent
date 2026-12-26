@@ -1543,6 +1543,47 @@ async def test_default_llm_port_accepts_legacy_streaming_only_implementation() -
 
 
 @pytest.mark.asyncio
+async def test_minimal_skill_engine_port_can_run_without_runtime_extensions():
+    import box_agent.core as core
+    from box_agent.kernel.ports import SkillEnginePort
+
+    engine = _SkillEngine()
+    assert isinstance(engine, SkillEnginePort)
+    events = [event async for event in core.run_agent_loop(
+        llm=_LLM(), messages=[Message(role="user", content="respond")],
+        skill_engine=engine, tools={}, max_steps=1,
+    )]
+    assert events[-1].final_content == "done"
+
+
+def test_skill_port_without_reader_policy_preserves_input_but_does_not_replay_locators():
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.skill_context import SkillReferenceContext
+    from box_agent.skill_runtime import SkillRuntime
+    from box_agent.tools.engine.preparation import prepare_tools
+
+    runtime = SkillRuntime(None, append_only_context=True)
+    runtime.register_reference("demo", "HOST_METHOD")
+    history = [Message(role="system", content="BASE"), Message(role="user", content="task")]
+    context = SkillReferenceContext(runtime)
+    history.extend(context.prepare_request(history, budget_chars=50000).materialized_messages)
+    locators = context.compact_history(history, history[:2], max_skill_bodies=0)
+    port = _SkillEngine()
+    port.selected_names = ("demo",)
+    port.read_facts = runtime.read_facts
+    port.resolve_reference = runtime.resolve_reference
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=port)
+    tools = prepare_tools([])
+    explicit = engine.prepare_request(history[:2], prepared_tools=tools, token_limit=42000)
+    assert "HOST_METHOD" in str(explicit.messages)
+    assert "HOST_METHOD" not in str(engine.compact_history(history, history[:2]))
+    port.tier1_names = {"demo"}
+    request = engine.prepare_request(locators, prepared_tools=tools, token_limit=42000)
+    assert "HOST_METHOD" not in str(request.messages)
+
+
+@pytest.mark.asyncio
 async def test_default_composition_accepts_dynamic_llm_proxy():
     import box_agent.core as core
 

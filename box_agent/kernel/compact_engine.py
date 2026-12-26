@@ -22,6 +22,7 @@ class DefaultCompactEngine:
             request_headroom_tokens=inputs.request_headroom_tokens,
             compacted_history_projector=inputs.compacted_history_projector,
             compaction_source_projector=inputs.compaction_source_projector,
+            summary_skill_names=inputs.summary_skill_names,
             calibration=inputs.calibration,
             summary_tools=inputs.summary_tools,
             summary_request_history=inputs.summary_request_history,

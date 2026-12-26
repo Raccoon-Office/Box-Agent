@@ -1,7 +1,6 @@
 """Context owns request projection while Skill owns source and read facts."""
 
 import hashlib
-import json
 import inspect
 from dataclasses import FrozenInstanceError
 from datetime import date
@@ -338,13 +337,12 @@ def test_paging_requires_reader_access_to_selected_skills(runtime):
     tool = GetSkillTool(runtime.loader, skill_access_filter=lambda skill: skill.name in allowed)
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
+    engine.bind_skill_reader({tool.name: tool})
     messages = [Message(role="user", content="use the selected method")]
     denied = engine.prepare_request(messages, prepared_tools=prepare_tools([tool]), token_limit=5000)
     assert denied.blocked_reason is None
-    assert "METHOD_BODY" in str(denied.messages)
-    reference = denied.messages[-1].content[1]["text"].split("[Skill reference]\n", 1)[1]
-    metadata = json.loads(reference.split("\n", 1)[0])
-    assert metadata["path"] == str(runtime.loader.get_skill("demo").skill_path)
+    assert "METHOD_BODY" not in str(denied.messages)
+    assert "unavailable in the current scope" in str(denied.messages)
     assert runtime.read_facts == ()
     allowed.add("demo")
     permitted = engine.prepare_request(messages, prepared_tools=prepare_tools([tool]), token_limit=5000)

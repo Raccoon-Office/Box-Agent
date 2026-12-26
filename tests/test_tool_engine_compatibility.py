@@ -778,6 +778,12 @@ def _assert_schema_contract(tools, profile):
                 "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
                 "description": "Execution timeout in seconds.",
             }
+        if tool.name == "get_skill":
+            del entry["schema"]["input_schema"]["properties"]["not_needed_reason"]
+            entry["schema"]["description"] = entry["schema"]["description"].replace(
+                "resuming, even with a summary. Defer unrelated ones with not_needed_reason. ",
+                "resuming their work, even with a summary. ",
+            )
         if tool.name == "sub_agent":
             scope = entry["schema"]["input_schema"]["properties"]["write_scope"]
             scope["description"] = scope["description"].replace(

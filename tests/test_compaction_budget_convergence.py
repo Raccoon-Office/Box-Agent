@@ -229,10 +229,10 @@ async def test_exhausting_headroom_rebuilds_each_stage_before_accepting_hard_lim
         assert accepted.degradation == expected and len(attempts) == candidate_index + 1
         if candidate_index == 6:
             single_skill_body = accepted.messages
-    case.references.prepare_request(single_skill_body, budget_chars=50_000)
+    restored = case.references.prepare_request(single_skill_body, budget_chars=50_000)
+    assert "ZEBRA_BODY" in str(restored.materialized_messages)
     reread = case.references.read(case.skill_names[0])
-    assert reread.success and not reread.raw_output["skill_reference"].get("reused")
-    assert f"{case.skill_names[0].upper()}_BODY" in reread.model_context
+    assert reread.success and reread.raw_output["skill_reference"].get("reused")
 
 
 @pytest.mark.asyncio
@@ -331,3 +331,97 @@ async def test_reactive_degradation_retries_main_request_and_records_outcome(tmp
     assert any(message.content == "Continue the current task." for message in resumed)
     (record,) = [record["data"] for record in records if record["type"] == "compaction/end"]
     assert record["degradation"] == summary.degradation
+
+
+@pytest.mark.asyncio
+async def test_oldest_tier_two_body_is_shed_before_any_recent_work(tmp_path):
+    case = _CompactionCase(tmp_path)
+    case.references.runtime.begin_turn()
+    full, _ = await case.compact()
+    result, projected = await case.compact(limit=full.estimated_after - 1)
+    assert result.degradation == _degradation(skills=1)
+    assert len(projected) == 2 and _tool_ids(result.messages) == _tool_ids(full.messages)
+    assert "ZEBRA_BODY" not in str(result.messages) and "ALBATROSS_BODY" in str(result.messages)
+
+
+@pytest.mark.asyncio
+async def test_removing_large_round_reprices_only_eligible_tier_two_at_same_cut(tmp_path):
+    from pathlib import Path
+    from tests.test_compaction_resource_retention import read
+
+    loader = SkillLoader(Path(__file__).parents[1] / "box_agent/skills", skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader, append_only_context=True)
+    context = SkillReferenceContext(runtime)
+    original = [Message(role="system", content="BASE"), Message(role="user", content="review files")]
+    for name in ("docx", "xlsx"):
+        assert read(context, original, name).raw_output["skill_reference"]["complete"]
+    runtime.begin_turn()
+    cut = len(original)
+    original.extend([Message(role="assistant", content="huge round " * 12000), Message(role="user", content="continue")])
+    attempts = []
+
+    def project(messages, *, max_skill_bodies, active_skills, target):
+        candidate = context.compact_history(original, messages, max_skill_bodies=max_skill_bodies,
+                                             active_skills=active_skills, target=target)
+        attempts.append((max_skill_bodies, original[cut] in messages))
+        return candidate
+
+    history, tokens, degradation, final_cut = await context_engine._fit_compacted_history(
+        original, cut, "Keep going.", [], llm=_SummaryProvider(), target=42000, budget_tools=None,
+        calibration=None, session_log=None, log_hint="", projector=project, active_skills=frozenset({"xlsx"}),
+    )
+    assert attempts == [(None, True), (0, True), (0, False), (1, False)]
+    assert final_cut == cut + 1 and tokens <= 42000 and original[-1] in history
+    assert degradation == _degradation(rounds=1)
+    assert [e["name"] for e in history[-1].skill_compaction_ranges if e["has_body"]] == ["xlsx"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [True, False])
+async def test_fallback_rejects_moved_suffix_and_reports_dropped_bodies(invalid):
+    original = [Message(role="system", content="BASE"), Message(role="user", content="start"),
+                Message(role="assistant", content="round"), Message(role="user", content="continue")]
+    kwargs = dict(llm=_SummaryProvider(), target=42000, budget_tools=None, calibration=None, session_log=None,
+                  log_hint="")
+    local = await context_engine._fit_fallback(original, **kwargs)
+
+    def project(history, *, target, fallback, max_skill_bodies):
+        assert fallback and len(history) >= 4
+        if invalid:
+            history[2], history[3] = history[3], history[2]
+            return history
+        body = max_skill_bodies is None
+        return [*history, Message(role="user", source="runtime", name="invoked_skills",
+                                  content="large " * 16000 if body else "locator",
+                                  skill_compaction_ranges=({"has_body": body},))]
+
+    result = await context_engine._fit_fallback(original, projector=project, **kwargs)
+    if invalid:
+        assert result == local
+    else:
+        history, tokens, degradation, cut = result
+        assert history[-1].content == "locator" and tokens <= 42000 and cut == local[-1]
+        assert degradation == _degradation(skills=1)
+
+
+@pytest.mark.asyncio
+async def test_fallback_rejects_unlogged_same_role_swap_but_accepts_equal_copies():
+    original = [Message(role="system", content="BASE"), Message(role="user", content="start"),
+                Message(role="assistant", content="first"), Message(role="assistant", content="second")]
+    kwargs = dict(llm=_SummaryProvider(), target=42000, budget_tools=None, calibration=None, session_log=None,
+                  log_hint="")
+    local = await context_engine._fit_fallback(original, **kwargs)
+    assert local[-1] == 2 and all(m._surface_seq is None for m in original)
+    for swap in (True, False):
+        def project(history, *, target, fallback, max_skill_bodies):
+            history[2:4] = [m.model_copy() for m in history[2:4]]
+            if swap:
+                history[2], history[3] = history[3], history[2]
+            return [*history, Message(role="user", source="runtime", content="attachment")]
+
+        result = await context_engine._fit_fallback(original, projector=project, **kwargs)
+        if swap:
+            assert result == local
+        else:
+            assert result[0][:-1] == local[0] and result[0][-1].content == "attachment"
