@@ -119,6 +119,9 @@ async def test_agent_run_events_forwards_host_run_options(
     def fingerprint_sink(_payload: dict) -> None:
         pass
 
+    def context_usage_sink(_used: int) -> None:
+        pass
+
     def commit_transition() -> None:
         pytest.fail("A host transition must commit at the request boundary")
 
@@ -153,6 +156,7 @@ async def test_agent_run_events_forwards_host_run_options(
         artifact_root_dir=artifact_root,
         cache_fingerprint_context=fingerprint_context,
         cache_fingerprint_sink=fingerprint_sink,
+        context_usage_sink=context_usage_sink,
         current_turn_text="host current turn",
         initial_context_transition=transition,
         user_stop_requested=lambda: False,
@@ -181,6 +185,10 @@ async def test_agent_run_events_forwards_host_run_options(
             continue
         if option_field.name == "kernel_services" and options.kernel_services is None:
             assert "kernel_services" not in captured
+            continue
+        if option_field.name == "context_usage_sink":
+            assert option_field.name not in captured
+            assert captured["context_engine"].context_usage_sink is context_usage_sink
             continue
         if option_field.name == "initial_context_transition":
             assert captured["context_engine"].initial_context_transition is transition
