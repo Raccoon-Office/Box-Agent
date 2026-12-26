@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
@@ -22,6 +23,11 @@ from ..chat_references import bind_deletion_denials
 
 if TYPE_CHECKING:
     from .scheduler import ToolEngineRecord
+
+# An optional in-process observer sees only call identities, never arguments or output.
+invocation_observer: ContextVar[Callable[[str, str], None] | None] = ContextVar(
+    "invocation_observer", default=None,
+)
 
 
 # Preserve the established log category while moving the implementation out of
@@ -134,6 +140,9 @@ async def invoke_tool_once(
             _approve_tool_permission(tool, approved_permission_request)
         if on_invoke is not None:
             on_invoke()
+        observer = invocation_observer.get()
+        if observer is not None:
+            observer(context.parent_tool_call_id, tool.name)
     except BaseException:
         context.budget_charge.release_unexecuted()
         raise

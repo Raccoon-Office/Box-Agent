@@ -1179,6 +1179,8 @@ Examples:
   box-agent trace-viewer                 # Open the offline session trace viewer
         """,
     )
+    parser.add_argument("--profile", choices=("classic", "orchestrator"),
+                        help="Conversation profile for new sessions (default: classic)")
     parser.add_argument(
         "--workspace",
         "-w",
@@ -2120,6 +2122,7 @@ async def run_agent(
     learn: bool | None = None,
     use_experience: bool | None = None,
     permission_mode: str = "default",
+    profile: str | None = None,
 ) -> int:
     """Run Agent in interactive or non-interactive mode.
 
@@ -2346,6 +2349,15 @@ async def run_agent(
             cwd=workspace_dir, origin="cli", prepare_resume=False,
         )
         session_log = session_open.log
+        selected = profile or config.agent.profile
+        if selected not in {"classic", "orchestrator"}:
+            print("Unknown profile. Using classic.")
+            selected = "classic"
+        if session_open.resumed:
+            recorded = "orchestrator" if session_log.has_event_type("orchestration/profile") else "classic"
+            if selected != recorded:
+                print(f"Restoring {recorded} profile from session history.")
+            selected = recorded
         agent_session = await AgentSession.open(
             config=config, agent_factory=Agent,
             options=SessionOptions(
@@ -2486,6 +2498,27 @@ async def run_agent(
                     "context_token_limit": agent_session.config.llm.context_token_limit,
                 },
             )
+
+            if selected == "orchestrator":
+                from .cli_orchestrator import run_cli
+                from .llm.worker_models import WorkerModels
+
+                clients = {}
+                for alias, model in config.agent.worker_models.items():
+                    if alias == "primary" or not alias.strip() or not model.strip():
+                        continue
+                    clients[alias] = _new_client(
+                        client_factory=LLMClient, api_key=config.llm.api_key, provider=provider,
+                        api_base=config.llm.api_base, model=model,
+                        retry_config=retry_config if config.llm.retry.enabled else None,
+                        max_output_tokens=config.llm.max_output_tokens,
+                        max_request_body_bytes=config.llm.max_request_body_bytes,
+                        auth_file=config.llm.auth_file, timeout=config.llm.timeout,
+                        reasoning_effort_when_disabled=config.llm.reasoning_effort_when_disabled,
+                    )
+                models = WorkerModels(llm_client, clients, config.agent.worker_defaults)
+                runner = agent_session.open_orchestrator(models, interactive=not non_interactive)
+                return await run_cli(runner, task=task, initial_goal=initial_goal, json_summary=json_summary)
 
             # 8. Display welcome information
             if not task:
@@ -3150,6 +3183,7 @@ def main() -> int:
                 learn=getattr(args, "learn", None),
                 use_experience=getattr(args, "use_experience", None),
                 permission_mode=getattr(args, "permission_mode", "default"),
+                profile=getattr(args, "profile", None),
                 sandbox_mode=not args.no_sandbox,
                 verify_api=not args.no_verify_api,
                 json_summary=args.json,

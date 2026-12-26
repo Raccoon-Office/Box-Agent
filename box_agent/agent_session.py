@@ -101,6 +101,8 @@ class AgentSession:
         self._closed = False
         self._closing = False
         self._close_lock = asyncio.Lock()
+        self.orchestration = None
+        self._preparing_input = False
         self._active_run_task: asyncio.Task | None = None
         self._active_run_finished: asyncio.Future | None = None
         self._run_driving = False
@@ -114,7 +116,7 @@ class AgentSession:
 
     async def add_user_input(self, value, **kwargs) -> None:
         if (self._closed or self._closing or self.turn_active or self._run_handle.is_active
-                or getattr(self, "_preparing_input", False)):
+                or self.orchestration is not None or getattr(self, "_preparing_input", False)):
             raise RuntimeError("session is not available for input")
         self._preparing_input = True
         try:
@@ -298,6 +300,25 @@ class AgentSession:
                 except BaseException as cleanup_error:
                     _attach_cleanup_error(primary_error, cleanup_error)
 
+    def open_orchestrator(self, models, *, interactive: bool = True):
+        """Attach a single session-owned root writer to a prepared host catalog."""
+        from .orchestration_session import OrchestrationSession
+
+        if (self._closed or self._closing or self.config is None or self._run_handle.is_active
+                or self.turn_active or self._active_run_task is not None or self._preparing_input):
+            raise RuntimeError("session is not available for orchestration")
+        if self.orchestration is None:
+            settings = self.config.agent
+            self.orchestration = OrchestrationSession(
+                models=models, catalog=self.agent.tools, workspace=self.agent.workspace_dir,
+                log=self.agent.session_log, grant_store=self.grant_store, interactive=interactive,
+                capacity=settings.max_parallel_tools, max_steps=settings.max_steps,
+                budget=self.config.tool_limits.general.max_delegated_tool_calls,
+                tool_limits=self.config.tool_limits, token_limit=self.config.llm.context_token_limit,
+                batch_timeout=settings.parallel_tool_timeout_seconds,
+            )
+        return self.orchestration
+
     def build_run_options(self, **overrides: Any) -> AgentRunOptions:
         """Bind session state before applying explicit host turn overrides."""
         from .memory import MemoryManager
@@ -333,7 +354,7 @@ class AgentSession:
 
         if self._closed or self._closing:
             raise RuntimeError("agent session is closed")
-        if self._active_run_task is not None:
+        if self.orchestration is not None or self._active_run_task is not None:
             raise RuntimeError("session already has an active run")
         if (self._run_handle.is_active
                 and self._run_handle._runner_task is not asyncio.current_task()):
@@ -453,6 +474,8 @@ class AgentSession:
             if self._closed:
                 return
             self._closing = True
+            if self.orchestration is not None:
+                await self.orchestration.aclose()
             if self._active_run_task is None and self._run_handle.is_active:
                 await self._run_handle.aclose()
             task = self._active_run_task

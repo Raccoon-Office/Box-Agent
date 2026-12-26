@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="1120" viewBox="0 0 1100 1120" role="img" aria-labelledby="diagramTitle diagramDesc" lang="zh-CN">
+  <title id="diagramTitle">Box-Agent 编排模式架构图</title>
+  <desc id="diagramDesc">会话选择预定义配置，统一工厂装配主代理、执行代理和专项代理。任务逐级向下派发，结果逐级返回。各级共用派发服务，分开管理上级的派发历史、运行中的后台任务和成员自己的会话日志。</desc>
+  <defs>
+    <marker id="diagramArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z" fill="#087669"/></marker>
+    <marker id="diagramReturn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#ae5a2c"/></marker>
+    <style>
+      .ba-arch text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#213e4b;font-size:19px}
+      .ba-arch .heading{font-size:28px;font-weight:680;letter-spacing:.2px}
+      .ba-arch .label{font-size:22px;font-weight:640}
+      .ba-arch .sm{font-size:17px;fill:#486574}
+      .ba-arch .accent{fill:#076d60;font-weight:600}
+      .ba-arch .num{font:600 20px ui-monospace,monospace;fill:#046957;text-anchor:middle}
+      .ba-arch .white{fill:white}
+      .ba-arch .muted{fill:#c2e2db}
+      .ba-arch .down{stroke:#087669;stroke-width:2.4;fill:none;marker-end:url(#diagramArrow)}
+      .ba-arch .up{stroke:#ae5a2c;stroke-width:2.4;fill:none;marker-end:url(#diagramReturn)}
+      .ba-arch .back{fill:#9d4d23;font-weight:600}
+      .ba-arch .card{fill:#fff;stroke:#bdd2d5;stroke-width:1.5}
+      .ba-arch .tint{fill:#e0f3ec;stroke:#81bdac;stroke-width:1.5}
+    </style>
+  </defs>
+  <g class="ba-arch">
+    <rect width="1100" height="1120" rx="18" fill="#f6f9f9"/>
+    <text x="32" y="53" class="heading">编排模式如何启动、派发和续接</text>
+    <path class="down" d="M735 45h38"/><text x="787" y="51" class="sm accent">启动与派发</text>
+    <path class="up" d="M927 45h38"/><text x="978" y="51" class="sm back">回传结果</text>
+    <rect x="32" y="83" width="273" height="114" rx="12" class="card"/>
+    <text x="54" y="119" class="label">会话入口</text>
+    <text x="54" y="150">新建时选择编排模式</text>
+    <text x="54" y="177" class="sm">恢复时读取原配置版本</text>
+    <path class="down" d="M305 140H359"/>
+    <rect x="365" y="83" width="293" height="114" rx="12" class="tint"/>
+    <text x="387" y="119" class="label accent">统一启动工厂</text>
+    <text x="387" y="150">按角色装配提示词和工具</text>
+    <text x="387" y="177" class="sm">绑定模型、权限和上级身份</text>
+    <path class="down" d="M734 140H664"/>
+    <rect x="734" y="83" width="334" height="114" rx="12" class="card"/>
+    <text x="757" y="119" class="label">预定义配置 · Profile</text>
+    <text x="757" y="150">经典模式  /  编排模式</text>
+    <text x="757" y="177" class="sm">角色关系、授权模型、工具组</text>
+    <path class="down" d="M511 197V251"/>
+    <text x="530" y="232" class="sm accent">创建主代理</text>
+    <text x="35" y="233" class="sm">下级启动和续派也经过同一工厂</text>
+
+    <rect x="32" y="257" width="626" height="128" rx="14" fill="#173f49"/>
+    <circle cx="83" cy="304" r="26" fill="#e0f3ec"/>
+    <text x="83" y="311" class="num">01</text>
+    <text x="132" y="301" class="heading white">主代理</text>
+    <text x="630" y="299" class="white" text-anchor="end">会话主模型</text>
+    <text x="132" y="336" class="white">回答知识问题、派发任务、查历史、核对并汇总</text>
+    <text x="132" y="365" class="sm muted">只提供任务管理操作，无业务工具</text>
+    <path class="down" d="M156 385V452"/>
+    <text x="171" y="427" class="sm accent">新建或续派</text>
+    <path class="up" d="M410 458V391"/>
+    <text x="425" y="427" class="sm back">交付结论与产物</text>
+
+    <rect x="32" y="458" width="626" height="128" rx="14" class="tint"/>
+    <circle cx="83" cy="505" r="26" fill="white"/>
+    <text x="83" y="512" class="num">02</text>
+    <text x="132" y="502" class="heading">执行代理</text>
+    <text x="630" y="500" class="accent" text-anchor="end">专用或默认模型</text>
+    <text x="132" y="537">调用获准工具完成工作，必要时派出专项任务</text>
+    <text x="132" y="566" class="sm">小林 W7  ·  合并订单，按订单号去重，生成报告</text>
+    <path class="down" d="M156 586V653"/>
+    <text x="171" y="628" class="sm accent">按需再派一次</text>
+    <path class="up" d="M410 659V592"/>
+    <text x="425" y="628" class="sm back">交回核验依据</text>
+
+    <rect x="32" y="659" width="626" height="128" rx="14" class="card"/>
+    <circle cx="83" cy="706" r="26" fill="#e0f3ec"/>
+    <text x="83" y="713" class="num">03</text>
+    <text x="132" y="703" class="heading">专项代理</text>
+    <text x="630" y="701" class="accent" text-anchor="end">专用或默认模型</text>
+    <text x="132" y="738">调用范围更小的工具完成专项工作，不能再派发</text>
+    <text x="132" y="767" class="sm">小周  ·  核对订单 102 在两张表中的具体行号</text>
+    <path d="M658 321H695V723H658M658 522H734" stroke="#738d97" stroke-width="2" stroke-dasharray="5 5" fill="none"/>
+    <circle cx="695" cy="522" r="5" fill="#738d97"/>
+    <rect x="734" y="257" width="334" height="530" rx="14" class="card"/>
+    <text x="757" y="300" class="label">调度与记录</text>
+    <text x="757" y="329" class="sm">各层共用服务，按直属关系隔离</text>
+    <path d="M757 350H1045M757 489H1045M757 629H1045" stroke="#d4e0e1" stroke-width="1.5"/>
+    <text x="757" y="388" class="label accent">派发历史 · D17</text>
+    <text x="757" y="422">谁接了什么任务，能否续派</text>
+    <text x="757" y="454" class="sm">有效日志重建索引，先过滤权限</text>
+    <text x="757" y="528" class="label accent">后台运行 · J34（可选）</text>
+    <text x="757" y="562">默认前台，可异步或超时接管</text>
+    <text x="757" y="594" class="sm">每个上级有自己的后台任务表</text>
+    <text x="757" y="668" class="label accent">成员对话 · W7</text>
+    <text x="757" y="702">恢复小林原来的上下文</text>
+    <text x="757" y="734" class="sm">沿用同一成员的会话日志</text>
+    <text x="757" y="760" class="sm">新任务分配新的派发编号 D18</text>
+    <g transform="translate(0 163)">
+    <rect x="32" y="822" width="1036" height="103" rx="12" fill="#e6eef1"/>
+    <text x="55" y="863" class="label">全树共同约束</text>
+    <text x="243" y="863">固定三层　 /　 逐级收窄权限　 /　 共享预算　 /　 写入互斥　 /　 按分支停止</text>
+    <text x="55" y="898" class="sm">实际工具执行产生验收证据，结果逐级上交。成员完成后释放运行资源，保留可续派的身份和会话记录。</text>
+    </g>
+    <text x="32" y="835" class="label">下一轮怎样找到原成员</text>
+    <text x="1068" y="835" text-anchor="end" class="sm">检索不额外请求模型　·　命中旧轮只读结果</text>
+    <rect x="32" y="857" width="223" height="95" rx="12" class="card"/>
+    <text x="52" y="894" class="accent">上级有效历史</text>
+    <text x="52" y="926" class="sm">先按直属关系与授权过滤</text>
+    <path class="down" d="M255 905H288"/>
+    <rect x="294" y="857" width="219" height="95" rx="12" class="card"/>
+    <text x="314" y="894" class="accent">筛选和排序</text>
+    <text x="314" y="926" class="sm">资源、关键词、最近派发</text>
+    <path class="down" d="M513 905H546"/>
+    <rect x="552" y="857" width="224" height="95" rx="12" class="card"/>
+    <text x="572" y="894" class="accent">上级选择 W7</text>
+    <text x="572" y="926" class="sm">自动候选或主动查找</text>
+    <path class="down" d="M776 905H810"/>
+    <rect x="816" y="857" width="252" height="95" rx="12" class="tint"/>
+    <text x="836" y="894" class="accent">复核最新派发并锁定</text>
+    <text x="836" y="926" class="sm">D17 仍为最新才可续接 D18</text>
+  </g>
+</svg>

@@ -7,6 +7,17 @@
 #
 # Fill in your API key and customize settings as needed
 
+# Optional CLI profile. Classic remains the default. For new sessions you can
+# also pass --profile orchestrator. Each model uses the configured provider.
+# agent:
+#   profile: orchestrator
+#   worker_models:
+#     fast: "your-approved-fast-model"
+#   worker_defaults:
+#     worker: fast
+#     specialist: fast
+#     default: primary
+
 # ===== LLM Configuration =====
 # Supported providers:
 #   "anthropic" — Anthropic-compatible APIs (Anthropic, etc.)

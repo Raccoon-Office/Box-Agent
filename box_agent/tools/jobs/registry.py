@@ -375,7 +375,8 @@ class BackgroundJobRegistry:
             registry = getattr(tool, "job_registry", None)
             if registry is not None and registry is not _DEFAULT_REGISTRY:
                 return cls(owner_id=registry.default_owner_id) if nested or registry.is_bound else registry
-            if (registry is not None or getattr(tool, "background_capable", False)
+            if (registry is not None or getattr(tool, "needs_job_registry", False)
+                    or getattr(tool, "background_capable", False)
                     or getattr(tool, "supports_parallel_handoff", False)):
                 needs_registry = True
         return cls() if needs_registry else None

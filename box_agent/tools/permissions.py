@@ -33,7 +33,7 @@ from collections.abc import Container, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
@@ -718,6 +718,18 @@ class PermissionEngine:
             }),
         )
 
+@dataclass
+class _PromptGrants:
+    capabilities: set[tuple[str, str]] = field(default_factory=set)
+    directories: set[Path] = field(default_factory=set)
+    denials: set[Path] = field(default_factory=set)
+
+
+_branch_grants: ContextVar[tuple["GrantStore", _PromptGrants] | None] = ContextVar(
+    "branch_grants", default=None,
+)
+
+
 class GrantStore:
     """Tracks in-band permission grants at prompt and session scope.
 
@@ -736,12 +748,25 @@ class GrantStore:
 
     def __init__(self) -> None:
         self._session_grants: set[tuple[str, str]] = set()
-        self._prompt_grants: set[tuple[str, str]] = set()
         self._session_dirs: set[Path] = set()
-        self._prompt_dirs: set[Path] = set()
-        self._prompt_denials: set[Path] = set()
+        self._default_prompt = _PromptGrants()
         self._attachment_files: frozenset[str] = frozenset()
         self.attachment_versions = AttachmentVersions()
+
+    @property
+    def _prompt(self) -> _PromptGrants:
+        current = _branch_grants.get()
+        return current[1] if current and current[0] is self else self._default_prompt
+
+    @contextmanager
+    def isolated_prompt(self):
+        """Share permanent and attachment policy, never a sibling's temporary decisions."""
+        token = _branch_grants.set((self, _PromptGrants()))
+        try:
+            yield
+        finally:
+            self.clear_prompt_grants()
+            _branch_grants.reset(token)
 
     # ── capability-style grants ──
 
@@ -751,7 +776,7 @@ class GrantStore:
 
     def has_grant(self, scope: str, requested_scope: str) -> bool:
         key = (scope, requested_scope)
-        return key in self._session_grants or key in self._prompt_grants
+        return key in self._session_grants or key in self._prompt.capabilities
 
     def add_grant(self, scope: str, requested_scope: str, grant_scope: str) -> None:
         """Record a grant.  *grant_scope* is ``"prompt"`` or ``"session"``."""
@@ -759,7 +784,7 @@ class GrantStore:
         if grant_scope == "session":
             self._session_grants.add(key)
         else:
-            self._prompt_grants.add(key)
+            self._prompt.capabilities.add(key)
 
     def preview_attachment_files(self, paths: object) -> GrantStore:
         """Share existing directory policy but isolate the candidate file snapshot."""
@@ -816,7 +841,7 @@ class GrantStore:
         if grant_scope == "session":
             self._session_dirs.add(resolved)
         else:
-            self._prompt_dirs.add(resolved)
+            self._prompt.directories.add(resolved)
 
     def has_filesystem_dir_grant(self, target: Path) -> bool:
         """True if any granted dir equals or contains *target*.
@@ -834,7 +859,7 @@ class GrantStore:
                 return True
             except ValueError:
                 pass
-        for d in tuple(self._prompt_dirs):
+        for d in tuple(self._prompt.directories):
             if target == d:
                 return True
             try:
@@ -856,16 +881,16 @@ class GrantStore:
 
     def deny_prompt_path(self, target: Path) -> None:
         """Remember the resolved target across tools, never its siblings."""
-        self._prompt_denials.add(target)
+        self._prompt.denials.add(target)
 
     def prompt_path_denied(self, target: Path) -> bool:
-        return target in self._prompt_denials
+        return target in self._prompt.denials
 
     def clear_prompt_grants(self) -> None:
         """Called at the start of each prompt to reset prompt-level grants."""
-        self._prompt_grants.clear()
-        self._prompt_dirs.clear()
-        self._prompt_denials.clear()
+        self._prompt.capabilities.clear()
+        self._prompt.directories.clear()
+        self._prompt.denials.clear()
 
     def apply_permission_grant(
         self, request: Mapping[str, object], grant_scope: str,

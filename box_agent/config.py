@@ -272,6 +272,10 @@ class DesktopMemoryConfig(BaseModel):
 class AgentConfig(BaseModel):
     """Agent configuration"""
 
+    profile: str = "classic"
+    worker_models: dict[str, str] = Field(default_factory=dict)
+    worker_defaults: dict[str, str] = Field(default_factory=dict)
+
     max_steps: int | None = None
     # New host sessions pin this protocol in Session Log. Existing sessions
     # retain their recorded version; unmarked historical logs use v1.
