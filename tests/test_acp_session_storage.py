@@ -380,7 +380,9 @@ async def test_idle_sessions_release_writers_and_resume_in_the_original_workspac
         SessionLog.open(store.path.parent.parent, session_id=first.session_id, cwd=work).close()
         assert len(llm.requests) == 1
         if host_restores:
-            assert not host._dormant
+            # Keep the default model's budget without retaining host-owned restore parameters.
+            assert first.session_id in host._dormant
+            assert all(snapshot.params is None for snapshot in host._dormant.values())
             with pytest.raises(RequestError) as cold:
                 await host.prompt(**acp_params(request(first, "follow-up", "followup")))
             assert cold.value.data["code"] == "SESSION_RESUME_REQUIRED"
@@ -703,11 +705,11 @@ async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, 
             assert first.session_id not in host._sessions
         original_bound = host._bound_session
 
-        async def gated_bound(handle):
+        async def gated_bound(handle, **kwargs):
             if handle == first.session_id:
                 waking.set()
                 await wake_release.wait()
-            return await original_bound(handle)
+            return await original_bound(handle, **kwargs)
 
         monkeypatch.setattr(host, "_bound_session", gated_bound)
         pending = asyncio.create_task(host.prompt(**acp_params(request(first, "new input", "new-turn"))))

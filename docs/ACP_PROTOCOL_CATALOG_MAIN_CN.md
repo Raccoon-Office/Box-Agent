@@ -42,7 +42,7 @@
 
 | 方向 | 方法 / 功能 | 当前协议参数 | 当前结果 / 示例 | 应使用参数 |
 |---|---|---|---|---|
-| U→D | `initialize` 初始化 | `protocolVersion:int`，`clientCapabilities?`，`clientInfo?:{name,version,title?}`，`_meta?` 见第 3 节 | 请求 `{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"raccoon-lab","version":"1.0.0"}}`；结果含 `protocolVersion:1,agentInfo,agentCapabilities,_meta.skills?` | 保留当前。不要把 SDK 版本 `0.12.1` 放进 protocolVersion |
+| U→D | `initialize` 初始化 | `protocolVersion:int`，`clientCapabilities?`，`clientInfo?:{name,version,title?}`，`_meta?` 见第 3 节 | 请求 `{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"raccoon-lab","version":"1.0.0"}}`；结果含 `protocolVersion:1,agentInfo,agentCapabilities,_meta.skills?` | 保留当前。不要把 SDK 版本 `0.12.1` 放进 protocolVersion。响应中的 `_meta.promptThinking.protocolVersion: 1` 表示支持[逐轮设置思考档位](reasoning-configuration.md#unified-hosted-model-selection) |
 | U→D | `session/new` 创建或旧式重绑 | `cwd:string,mcpServers:array,additionalDirectories?:string[],_meta?` | `{"cwd":"/workspace/project","mcpServers":[],"_meta":{"session_id":"chat-a"}}` → `{"sessionId":"acp-v1-Y2hhdC1h","_meta":{"history_revision_id":"initial","capabilities":{"session_continuation_versions":[1],"history_revision_versions":[1],"managed_mcp_config_versions":[1]}}}` | 新建保留；重启后恢复使用已实现的 `session/load`，见2.2 |
 | U→D | `session/prompt` 执行一轮 | `sessionId,prompt:ContentBlock[],_meta?` | `{"sessionId":"acp-v1-Y2hhdC1h","prompt":[{"type":"text","text":"你好"}],"_meta":{"turn_id":"t-1"}}`；最终回包见第 5 节 | 共享有序 text/resource_link/image 输入与持久化已实现，见2.3 |
 | U→D | `session/load` 恢复既有会话 | `sessionId,cwd,mcpServers,additionalDirectories?,_meta?`；meta 不重复传 session_id | `{"sessionId":"acp-v1-Y2hhdC1h","cwd":"/workspace/project","mcpServers":[]}` → `{"_meta":{"replayed":true}}`（结果可另含 new 的元数据） | 所有回放先于成功响应；失败不降级 new，详见2.2 |
@@ -135,7 +135,7 @@ Session Log 的有效 user/message 同时保存原文字段和 `input_facts`：s
 |---|---|---|---|---|
 | U / I,N,P,L、load/resume、mcp/apps/call | 请求计费身份 | `org:string\|null` | `{"org":"team-a"}` / `{"org":null}` | 缺省或 null 均为个人；不继承登录文件或历史会话组织 |
 | U / I,N,L | 宿主身份 | `host_client_info:{name,platform,version,os_version/osVersion,channel,device_id/deviceId}` | `{"host_client_info":{"name":"raccoon-lab","platform":"windows","version":"1.0.0"}}` | 保留新名；旧 `client_info` 已被替换，标准 `clientInfo` 是另一字段 |
-| U / I,N,P,L | 模型绑定 | `llm_binding/llmBinding`：`source:builtin/profile,model,version?,profileId/profile_id?,profileRevision/profile_revision?,routingMode/routing_mode?,maxTokens/max_tokens?,contextWindow/context_window?,autoRouting/auto_routing?` | `{"llm_binding":{"source":"builtin","model":"model-name"}}` | 保留；profile 要求 version=2、profileId、profileRevision 和 routingMode:auto/manual。不得改用未实现的标准 set_config_option |
+| U / I,N,P,L | 模型绑定 | `llm_binding/llmBinding`：`source:builtin/profile,model,version?,profileId/profile_id?,profileRevision/profile_revision?,routingMode/routing_mode?,maxTokens/max_tokens?,contextWindow/context_window?,autoRouting/auto_routing?` | `{"llm_binding":{"source":"builtin","model":"model-name"}}` | 保留；profile 要求 version=2、profileId、profileRevision 和 routingMode:auto/manual。不得改用未实现的标准 set_config_option。会话创建、恢复、加载和发送消息时可同时指定[思考配置](reasoning-configuration.md#unified-hosted-model-selection)，`reasoningEffort` 与 `raccoonThinkingLevel` 互斥，冲突或取值非法时返回 `-32602` |
 | U / N | 产品会话身份 | `session_id:string` | `{"session_id":"chat-a"}` | 迁移为稳定 ACP ID 映射及 load；这是日志身份，不是 prompt 的 ACP句柄 |
 | U / N,P,L | 展示标题 | `title/session_title/sessionTitle` | `{"title":"季度分析"}` | 保留 |
 | U / N,P | 任务身份 | `task_id/taskId` | `{"task_id":"task-a"}` | 保留 |

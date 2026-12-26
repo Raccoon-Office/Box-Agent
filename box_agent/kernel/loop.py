@@ -1691,6 +1691,8 @@ async def _run_agent_loop_impl(
                     yield await cancellation_done_event()
                     return
                 if projection.blocked_reason:
+                    if initial_context_transition.on_rejected is not None:
+                        initial_context_transition.on_rejected()
                     await run_session_write(session_log, end_failed_compaction, "projection", projection.blocked_reason)
                     error_code = result.error_code if result is not None else None
                     msg = (

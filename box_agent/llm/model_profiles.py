@@ -87,6 +87,9 @@ def load_model_profile_revision(
                 validated = _validate_model_profile(key, candidate)
             except (TypeError, ValueError):
                 continue
+            # A default filled by validation is not evidence of a smaller window.
+            if candidate.get("contextWindow") is not None:
+                validated["recoveredContextWindow"] = validated["contextWindow"]
             created_at = candidate.get("createdAt")
             # OfficeV3 writes createdAt in UTC ISO format; registry order breaks ties.
             candidates.append((created_at if isinstance(created_at, str) else "", order, validated))
@@ -178,12 +181,14 @@ def client_for_model_profile(
     binding: Mapping[str, Any],
     *,
     fallback_client: LLMClient,
+    allow_revision_recovery: bool = True,
 ) -> LLMClient:
     """Construct an isolated client for a v2 Session profile binding."""
 
     expected_profile_id = _required_text(binding.get("profileId"), field="profileId")
     profile = load_model_profile_revision(
-        str(binding.get("profileRevision") or ""), profile_id=expected_profile_id
+        str(binding.get("profileRevision") or ""),
+        profile_id=expected_profile_id if allow_revision_recovery else None,
     )
     if profile["profileId"] != expected_profile_id:
         raise ModelProfileUnavailable("model profile id does not match its revision")
@@ -210,6 +215,11 @@ def client_for_model_profile(
             else {}
         ),
     )
+
+    # Keep the recovered revision's capacity for old-route compaction checks.
+    # Normal requests still use the host's explicit window above.
+    if "recoveredContextWindow" in profile:
+        client.recovered_profile_context_window = profile["recoveredContextWindow"]
 
     # The native host freezes catalog metadata in the credential profile. Never
     # trust a renderer/ACP flag or infer hosted routing from the model's name.

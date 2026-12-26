@@ -438,7 +438,7 @@ def install_fixture(acp, root):
             finally:
                 replaying_history.reset(token)
 
-        def _llm_for_binding(self, binding):
+        def _llm_for_binding(self, binding, *, allow_revision_recovery=True):
             # Host bindings are retained on the session, but this opt-in test
             # process never loads credentials or contacts a real provider.
             return self._llm
@@ -482,7 +482,7 @@ def install_fixture(acp, root):
                 }
             return await super().ext_method(method, params)
 
-        async def _new_session_with_binding(self, params, *, session_id, stored_id=None):
+        async def _new_session_with_binding(self, params, *, session_id, **kwargs):
             should_block = bool(binding_phase and (params.field_meta or {}).get("fixture_block_binding"))
             if should_block and binding_phase == "close":
                 state = self._sessions[session_id]
@@ -495,7 +495,7 @@ def install_fixture(acp, root):
                 state.plugin_session.aclose = close
             token = block_binding.set(should_block)
             try:
-                return await super()._new_session_with_binding(params, session_id=session_id, stored_id=stored_id)
+                return await super()._new_session_with_binding(params, session_id=session_id, **kwargs)
             finally:
                 block_binding.reset(token)
 

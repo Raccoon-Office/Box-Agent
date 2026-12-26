@@ -361,6 +361,11 @@ Linux are unchanged. Rollback is a runtime revert. See the
 
 ## Five-level session reasoning and unified hosted thinking (PR #257)
 
+> The record below describes PR #257. Under the [current ACP contract](../reasoning-configuration.md#unified-hosted-model-selection),
+> a missing or malformed catalog entry allows only the main request to forward
+> a level explicitly selected for that hosted model. Inherited levels and
+> auxiliary requests do not use this fallback.
+
 - **Scope and source:** [PR #257](https://github.com/Raccoon-Office/Box-Agent/pull/257)
   owns the implementation and [source protocol](https://github.com/Raccoon-Office/Box-Agent/blob/54e3e51fdb5abd44a760d44e72b070a8dbc8df09/docs/reasoning-configuration.md).
   This companion record lands ahead of that implementation; it does not activate
