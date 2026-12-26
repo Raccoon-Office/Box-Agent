@@ -187,6 +187,18 @@ def measured(tmp_path, example, verifier, monkeypatch):
     return path, options, values
 
 
+def test_verification_reports_formula_counts_without_certifying_prose(measured, verifier):
+    path, options, _ = measured
+    book = load_workbook(path)
+    book.create_sheet("Notes")["A1"] = "The summary has 99 formulas."
+    book.save(path)
+    report = verifier.verify(options)
+    assert report["status"] == "valid"
+    assert report["formulas_by_sheet"] == {"销售": 4, "By team": 2, "Notes": 0}
+    assert sum(report["formulas_by_sheet"].values()) == report["formula_check"]["count"]
+    assert "explanatory text" in report["not_checked"]
+
+
 @pytest.mark.parametrize("change, expected", [
     ("summary", "cell_mismatch"), ("chart", "chart_mismatch"), ("hardcode", "missing_formula"),
     ("duplicate_csv", "invalid_comparison"), ("duplicate_book", "invalid_comparison"),
@@ -312,3 +324,47 @@ def test_only_official_skill_resources_can_override_packaged_script(tmp_path):
     assert tool._script() == official
     tool._skill_resource = lambda *_: other
     assert tool._script() == _tool(tmp_path)._script()
+
+
+@pytest.mark.parametrize("change, expected", [
+    ("合计", None), ("Grand Total", None), ("wrong_sum", "cell_mismatch"),
+    ("constant", "missing_formula"), ("chart", "chart_mismatch"),
+    ("unrelated", "invalid_comparison"), ("misplaced", "invalid_comparison"),
+    ("missing_group", "invalid_comparison"), ("duplicate", "invalid_comparison"),
+])
+def test_summary_footer_is_checked_separately_from_groups(measured, verifier, change, expected):
+    path, options, values = measured
+    book = load_workbook(path)
+    summary = book["By team"]
+    label = {"Grand Total": "Grand Total", "unrelated": "C"}.get(change, "合计")
+    summary.append([label, 10 if change == "constant" else "=SUM(B3:B4)"])
+    values["By team"].append([label, 9 if change == "wrong_sum" else 10])
+    if change == "chart":
+        summary._charts[0].series[0].val.numRef.f = "'By team'!$B$3:$B$5"
+    elif change == "misplaced":
+        summary["A4"], summary["A5"] = label, "B"
+    elif change == "missing_group":
+        summary.delete_rows(4)
+    elif change == "duplicate":
+        summary.append(["总计", "=B5"])
+    book.save(path)
+    report = verifier.verify(options)
+    if expected:
+        assert report["status"] == "invalid"
+        assert report["issues"][0]["code"] == expected
+    else:
+        assert report["status"] == "valid"
+        assert report["business"]["total_row"] == 5
+        assert report["business"]["groups"] == 2 and report["business"]["chart"] == "amount"
+
+
+def test_real_group_named_total_is_not_a_footer(measured, verifier):
+    path, options, values = measured
+    source = Path(options["source"])
+    source.write_bytes(source.read_bytes().replace(b"02,B,", b"02,Total,"))
+    book = load_workbook(path)
+    book["销售"]["B2"] = book["By team"]["A4"] = "Total"
+    book.save(path)
+    report = verifier.verify(options)
+    assert report["status"] == "valid" and report["business"]["groups"] == 2
+    assert "total_row" not in report["business"]

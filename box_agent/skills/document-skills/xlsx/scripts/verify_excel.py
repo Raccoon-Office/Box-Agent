@@ -165,8 +165,18 @@ def _check_rows(book, calculated, options, charts, issues):
     if group:
         sheet, by = book[group["sheet"]], group["by"]
         cols, ids, header = _index(sheet, by, [by, *group["sum"]], summary=True)
+        # A final grand total is not a category. Check it against the original
+        # records, without extending the category ranges expected in the chart.
+        label = next(reversed(ids), "")
+        if label not in groups and label.strip().casefold() in {"合计", "总计", "total", "grand total"}:
+            result["total_row"] = ids.pop(label)
         if ids.keys() != groups.keys():
-            raise ValueError(f"{sheet.title}: expected exactly one row per source group")
+            missing = sorted(groups.keys() - ids.keys())[:5]
+            extra = sorted(ids.keys() - groups.keys())[:5]
+            raise ValueError(f"{sheet.title}: expected one row per {by}, missing={missing}, extra={extra}")
+        if "total_row" in result:
+            for field in group["sum"]:
+                compare(sheet, result["total_row"], cols, field, label, totals[field], formula=True)
         for label, sums in groups.items():
             for field, value in sums.items():
                 compare(sheet, ids[label], cols, field, label, value, formula=True)
@@ -182,7 +192,14 @@ def _check_rows(book, calculated, options, charts, issues):
 def verify(options):
     def inspect(book, calculated, issues):
         charts = list(_charts(book))
-        report = {"sheets": book.sheetnames, "charts": charts[:8], "business": "not_requested"}
+        report = {
+            "sheets": book.sheetnames, "charts": charts[:8], "business": "not_requested",
+            "formulas_by_sheet": {
+                sheet.title: sum(cell.data_type == "f" for cell in sheet._cells.values())
+                for sheet in book.worksheets
+            },
+            "not_checked": ["explanatory text"],
+        }
         if "source" in options:
             try:
                 report["business"] = _check_rows(book, calculated, options, charts, issues)

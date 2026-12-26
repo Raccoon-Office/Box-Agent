@@ -19,7 +19,7 @@ license: Proprietary. LICENSE.txt has complete terms
 
 The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. With only `path` it checks workbook structure and formula errors, leaving business logic unchecked. Add `preserve` with the original .xlsx for append-only edits.
 
-Compare the reported headers, sheets and applied rules with the request. On mismatch use the first cell, formula and source fields to correct the cause. After a change check the replacement. Reuse successful results for unchanged files and rules. Use `refresh` for volatile formulas. When requirements are covered, publish the file and report the outcome. Do not write a second checker, read validator source or repeat the same checks.
+Compare the reported headers, sheets and rules with the request. Check written explanations against the rules, including cases where two edge conditions coincide. Numeric checks cannot verify prose. Use `formulas_by_sheet` for counts. On mismatch use the first cell, formula and source fields to correct the cause. Check the replacement after a change. Reuse successful results for unchanged files and rules. Use `refresh` for volatile formulas. When requirements are covered, publish the file and report the outcome. Do not write a second checker, read validator source or repeat the same checks.
 
 ### Bind formulas to headers
 
