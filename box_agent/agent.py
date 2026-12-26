@@ -43,7 +43,7 @@ from .image_context import ImageContext, append_image_notices
 from .llm import LLMClient
 from .logger import AgentLogger
 from .project_context import WORKSPACE_STATEMENT_PREFIX
-from .kernel.context_engine import ContextTokenCalibration
+from .kernel.context_engine import ContextTokenCalibration, display_input_tokens
 from .kernel.context_types import ContextCompactionState, InitialContextTransition
 from .kernel.ports import KernelServices
 from .injections import InjectionManager
@@ -127,6 +127,7 @@ class AgentRunOptions:
     # Non-task turns leave capability gates and pending checkpoints untouched.
     completion_checks_enabled: bool = True
     user_stop_requested: Callable[[], bool] | None = None
+    context_usage_sink: Callable[[int], None] | None = None
 
     def pending_plan_approval(self, event: DoneEvent) -> dict[str, Any] | None:
         """A completed written proposal needs consent before execution."""
@@ -1336,6 +1337,12 @@ class Agent:
         self.goal = goal
         return goal
 
+    async def estimate_loaded_context(self) -> int:
+        """Estimate loaded messages before the first request selects its tools."""
+        return await asyncio.to_thread(
+            display_input_tokens, list(self.messages), llm=self.llm,
+        )
+
     def _apply_goal_context(self, user_content: str) -> str:
         goal = self.goal
         if goal is None:
@@ -1583,6 +1590,7 @@ class Agent:
                                                 thinking_enabled=self.thinking_enabled,
                                                 initial_context_transition=transition,
                                                 token_calibration=self._context_token_calibration,
+                                                context_usage_sink=effective_options.context_usage_sink,
                                                 compaction_state=self._context_compaction_state,
                                                 memory_owner=self,
                                                 input_permission_engine=getattr(

@@ -97,6 +97,8 @@ class TokenUsage(BaseModel):
     cache_read_input_tokens_reported: bool = Field(default=False, exclude=True)
     # OpenAI-compatible routes supply one authoritative total for both metering and context.
     _prefer_reported_total: bool = PrivateAttr(default=False)
+    # A normalized total can be just one component. Keep its origin off the wire.
+    _has_wire_total: bool = PrivateAttr(default=False)
     _request_snapshot: RequestUsageSnapshot | None = PrivateAttr(default=None)
     _request_route_unverified: bool = PrivateAttr(default=False)
 

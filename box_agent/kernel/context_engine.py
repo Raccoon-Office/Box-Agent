@@ -833,6 +833,45 @@ def reported_input_tokens(usage: TokenUsage) -> int:
             or usage.prompt_tokens)
 
 
+def display_input_tokens(
+    messages: list[Message], *, llm: Any, projected: int | None = None,
+    local: int | None = None, calibration: ContextTokenCalibration | None = None,
+) -> int:
+    """Avoid anchoring the display on an output-only count, including on resume."""
+    for message in reversed(messages):
+        usage = message.usage
+        if message.role != "assistant" or not usage or usage.context_tokens <= 0:
+            continue
+        if (not usage._has_wire_total and not reported_input_tokens(usage)
+                and (usage.output_tokens or usage.completion_tokens)):
+            # The normal projection may have treated the output as the entire
+            # prefix. Reuse the request's local measurement without changing budgets.
+            if local is None:
+                local = _fallback_context_estimate(messages, {}, llm=llm)
+            return calibration.provider_tokens(llm, local) if calibration else local
+        break
+    if projected is not None:
+        return projected
+    return local if local is not None else request_input_tokens(messages, {}, llm=llm)
+
+
+def display_response_tokens(reply: Message, estimated_input: int, llm: Any) -> int:
+    """Fill missing components only for display. Never update the metered usage."""
+    usage = reply.usage
+    if usage is None:
+        return estimated_input + _local_message_tokens(reply, context_text_counter(llm))
+    inputs = reported_input_tokens(usage)
+    outputs = usage.output_tokens or usage.completion_tokens
+    if usage._has_wire_total or usage.context_tokens > inputs + outputs:
+        return usage.context_tokens
+    if not outputs:
+        snapshot = usage._request_snapshot
+        outputs = snapshot.local_reply_tokens if snapshot else None
+        if outputs is None:
+            outputs = _local_message_tokens(reply, context_text_counter(llm))
+    return (inputs or estimated_input) + outputs
+
+
 def _message_fingerprint(message: Message) -> str:
     return hashlib.sha256(_summary_message_text(message).encode("utf-8")).hexdigest()
 

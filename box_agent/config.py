@@ -586,7 +586,8 @@ class Config(BaseModel):
             provider=data.get("provider", "anthropic"),
             image_input=data.get("image_input"),
             auth_file=data.get("auth_file") or str(config_path.parent / "auth.json"),
-            context_window=data.get("context_window", DEFAULT_CONTEXT_WINDOW),
+            # Preserve whether a window was declared. The fallback is for budgeting only.
+            **({"context_window": data["context_window"]} if "context_window" in data else {}),
             max_output_tokens=data.get("max_output_tokens", default_max_output_tokens),
             max_request_body_bytes=data.get("max_request_body_bytes"),
             timeout=float(data.get("timeout", 1200.0) or 1200.0),

@@ -136,7 +136,11 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
                 if method == 'session/resume' and not replay_meta:
                     assert result['_meta']['historyRevisionId']
                     assert 'replayed' not in result['_meta']
-                    assert updates == [] and calls() == before
+                    # A restored context reports occupancy without replaying messages.
+                    usage, = updates
+                    assert usage["sessionUpdate"] == "usage_update"
+                    assert usage["size"] == 1_000_000 and usage["used"] > 0
+                    assert calls() == before
                     continue
                 assert updates and all(update['_meta']['replay'] for update in updates)
                 assert result['_meta']['replayed'] is True
@@ -149,6 +153,12 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
                 assert any(update.get('content', {}).get('uri') == file.as_uri() for update in updates)
                 assert calls() == before
             await second.session_prompt(identifier, 'fixture:file_inputs continue', meta={'turnId': 'continued-turn'})
+            usage = [note["params"] for note in second.drain_notifications()
+                     if note.get("method") == "session/update"
+                     and note["params"]["update"].get("sessionUpdate") == "usage_update"]
+            assert usage and all(item["sessionId"] == identifier for item in usage)
+            assert usage[-1]["update"]["_meta"]["turnId"] == "continued-turn"
+            assert usage[-1]["update"]["size"] == 1_000_000
             model_input = [event for event in calls() if event['event'] == 'file_model_input'][-1]
             assert any(
                 message['role'] == 'tool' and 'SDK-719' in str(message['content'])

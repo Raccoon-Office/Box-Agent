@@ -634,6 +634,7 @@ def _token_usage_from_openai(provider_usage: Any) -> TokenUsage:
     prompt = _usage_count(provider_usage, "prompt_tokens", "input_tokens")
     completion = _usage_count(provider_usage, "completion_tokens", "output_tokens")
     total = _usage_count(provider_usage, "total_tokens")
+    has_wire_total = bool(total)
     if total is None:
         total = (prompt or 0) + (completion or 0)
     elif prompt is None and completion is not None and completion <= total:
@@ -670,6 +671,7 @@ def _token_usage_from_openai(provider_usage: Any) -> TokenUsage:
         cache_read_input_tokens_reported=cache_reported,
     )
     usage._prefer_reported_total = True
+    usage._has_wire_total = has_wire_total
     return usage
 
 

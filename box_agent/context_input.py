@@ -154,7 +154,9 @@ class DefaultContextEngine:
         input_permission_engine: Any = None,
         input_allow_full_access: bool = False,
         input_attachment_grants: Any = None,
+        context_usage_sink: Callable[[int], None] | None = None,
     ) -> None:
+        self.context_usage_sink = context_usage_sink
         self._system_prompt_projector = system_prompt_projector
         self.image_context = image_context
         self.llm = llm

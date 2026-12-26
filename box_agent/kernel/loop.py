@@ -70,6 +70,8 @@ from .context_engine import (
     accepts_request_output_tokens,
     capture_request_usage,
     context_text_counter,
+    display_input_tokens,
+    display_response_tokens,
     recover_compaction,
     reported_input_tokens,
     request_input_tokens,
@@ -994,6 +996,8 @@ async def _run_agent_loop_impl(
 
     receipt_response: Message | None = None
     model_receipts: dict[str, dict[str, int]] = {}
+    context_usage_sink = getattr(context_engine, "context_usage_sink", None)
+    usage_input_tokens = None
 
     async def commit_model_response(message: Message) -> None:
         if not (message.content or message.thinking or message.tool_calls):
@@ -1025,6 +1029,12 @@ async def _run_agent_loop_impl(
             # A cancelled await can still have committed on the worker.
             if committed and receipts and isinstance(inject_queue, InjectionManager) and inject_queue.on_model_commit is not None:
                 inject_queue.on_model_commit(receipts)
+        if context_usage_sink is not None and usage_input_tokens is not None:
+            try:
+                context_usage_sink(display_response_tokens(message, usage_input_tokens, llm))
+            except Exception:
+                # Optional telemetry must not turn an accepted response into a retry.
+                _log.debug("Response occupancy unavailable", exc_info=True)
 
     def validate_followup(result, tool, pending):
         accepted, blocks, tokens = _validate_transient_followup_result(
@@ -2001,6 +2011,16 @@ async def _run_agent_loop_impl(
                 request_local_input_tokens = _fallback_context_estimate(
                     provider_request_messages, budget_tools_by_name, llm=llm,
                 )
+                if context_usage_sink is not None:
+                    usage_input_tokens = None
+                    try:
+                        usage_input_tokens = display_input_tokens(
+                            provider_request_messages, llm=llm, local=request_local_input_tokens,
+                            projected=getattr(projection, "total_input_tokens", None), calibration=calibration,
+                        )
+                        context_usage_sink(usage_input_tokens)
+                    except Exception:
+                        _log.debug("Request occupancy unavailable", exc_info=True)
                 request_usage_snapshot = capture_request_usage(
                     provider_request_messages, len(messages), tool_list, llm,
                     local_input_tokens=request_local_input_tokens,

@@ -68,7 +68,7 @@ from acp import (
 )
 from acp.agent.connection import AgentSideConnection
 from acp.schema import Implementation, McpCapabilities, PromptCapabilities
-from acp.schema import LoadSessionResponse, SessionInfoUpdate
+from acp.schema import LoadSessionResponse, SessionInfoUpdate, UsageUpdate
 from acp.schema import (
     CloseSessionResponse, DeleteSessionResponse, SessionDeleteCapabilities,
     ResumeSessionResponse, SessionListCapabilities, ListSessionsResponse,
@@ -181,7 +181,7 @@ from box_agent.tools.browser_runtime_scope import (
     set_browser_runtime_owner,
     set_browser_session_key,
 )
-from box_agent.config import Config, derive_context_token_limit
+from box_agent.config import DEFAULT_CONTEXT_WINDOW, Config, derive_context_token_limit
 from box_agent.turn_policy import (
     text_declines_plan_execution,
     text_is_short_acknowledgement,
@@ -217,6 +217,7 @@ from box_agent.turn_runtime import sync_skill_cache_fingerprint_context
 from box_agent.client_info import ClientInfo, is_cloud_runtime, scoped_client_info
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.llm.base import closing_llm_stream
+from box_agent.llm.capabilities import model_context_window
 from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_client
 from box_agent.llm.task_budgets import (
     SMALL_TASK_MAX_OUTPUT_TOKENS, TITLE_MAX_OUTPUT_TOKENS, lightweight_output_budget,
@@ -2252,7 +2253,11 @@ class BoxACPAgent:
             mcp_servers=mcp_servers or [], additional_directories=additional_directories,
             field_meta=request_metadata(meta) or None,
         )
-        return await self._start_session_binding(params, str(uuid7()))
+        response = await self._start_session_binding(params, str(uuid7()))
+        state = self._sessions.get(response.session_id)
+        if state is not None:
+            await self._send_context_usage(response.session_id, state)
+        return response
 
     def _start_session_binding(
         self, params: NewSessionRequest, session_id: str, *, stored_id: str | None = None,
@@ -4072,6 +4077,7 @@ class BoxACPAgent:
             return ResumeSessionResponse(field_meta={
                 **(response.field_meta or {}), "replayed": True, "replayFromTurnId": replay_from,
             })
+        await self._send_context_usage(session_id, state)
         return ResumeSessionResponse(field_meta=response.field_meta)
 
     @_with_request_org
@@ -7677,21 +7683,29 @@ class BoxACPAgent:
                 payload["current"] = current
             return payload
 
-        progress_suspended_until: float | None = None
+        # The runner and ACP consumer share one event loop. Snapshot the binding
+        # here, never await transport between request commit and model invocation.
+        pending_usage: UsageUpdate | None = None
+
+        def _record_context_usage(used: int) -> None:
+            nonlocal pending_usage
+            size = self._context_usage_window(state)
+            pending_usage = (UsageUpdate(session_update="usage_update", used=used, size=size)
+                             if size is not None else None)
+
+        # A failed occupancy update must not silence progress or billing, or vice versa.
+        progress_suspended_until: dict[str, float] = {}
 
         async def _send_progress(update: Any) -> None:
-            # Bound the work of a slow progress consumer. A timeout suspends
-            # display-only progress for a cooldown, then the next update probes
-            # the host again instead of staying silent for the whole run.
-            nonlocal progress_suspended_until
+            channel = "context" if isinstance(update, UsageUpdate) else "progress"
             loop = asyncio.get_running_loop()
-            if progress_suspended_until is not None:
-                if loop.time() < progress_suspended_until:
+            if channel in progress_suspended_until:
+                if loop.time() < progress_suspended_until[channel]:
                     return
-                progress_suspended_until = None
+                del progress_suspended_until[channel]
                 log.info("session/progress_resumed", session_id=session_id)
             if not await self._send(session_id, turn_id, update, best_effort=True):
-                progress_suspended_until = loop.time() + self._SESSION_PROGRESS_RETRY_SECONDS
+                progress_suspended_until[channel] = loop.time() + self._SESSION_PROGRESS_RETRY_SECONDS
 
         async def _send_turn_usage(current: dict[str, Any] | None = None) -> None:
             payload = _turn_usage_payload(current)
@@ -7867,6 +7881,7 @@ class BoxACPAgent:
 
         run_options = run_handle.build_run_options(
             llm=llm,
+            context_usage_sink=None if state.utility_session else _record_context_usage,
             user_stop_requested=lambda: state._user_stop_requested,
             summary_llm=pending_summary_llm or state.summary_llm,
             initial_context_transition=initial_context_transition,
@@ -7962,6 +7977,12 @@ class BoxACPAgent:
                 display_meta = message_display.observe(event)
                 try:
                     await _sync_explicit_skill_deliveries()
+                    # Drain on existing events, including DoneEvent. Clear before
+                    # awaiting so a newer snapshot can arrive during the send.
+                    if pending_usage is not None:
+                        usage_update, pending_usage = pending_usage, None
+                        if self._sessions.get(session_id) is state and not state.cancelled:
+                            await _send_progress(usage_update)
                     match event:
                         case ThinkingEvent() if event._streaming:
                             # Stream thinking deltas in real-time
@@ -8548,6 +8569,41 @@ class BoxACPAgent:
         finally:
             self._session_title_tasks.pop(session_id, None)
             self._trim_idle_sessions()
+
+    def _context_usage_window(self, state: SessionState) -> int | None:
+        size = model_context_window(state.session_llm)
+        if size is None:
+            return None
+        # The default budget keeps unknown models usable but is not a declared window.
+        binding = state.llm_binding or {}
+        if size == DEFAULT_CONTEXT_WINDOW and not binding.get("contextWindow"):
+            configured = (binding.get("source") != "profile"
+                          and "context_window" in self._config.llm.model_fields_set)
+            if not configured and not any(
+                item.get("model") == state.session_llm.model and item.get("contextWindow") == size
+                for item in state.session_llm.auto_model_candidates
+            ):
+                return None
+        return size
+
+    async def _send_context_usage(self, session_id: str, state: SessionState) -> None:
+        """New and restored sessions have no active run event stream."""
+        if state.utility_session:
+            return
+        try:
+            size = self._context_usage_window(state)
+            if size is None:
+                return
+            used = await state.agent.estimate_loaded_context()
+            if self._sessions.get(session_id) is not state or state._prompt_in_progress:
+                return
+            await self._send(
+                session_id, None, UsageUpdate(session_update="usage_update", used=used, size=size),
+                best_effort=True,
+            )
+        except Exception:
+            # A missing estimate or failed notification must never fail a binding or prompt.
+            logger.debug("Context usage unavailable", exc_info=True)
 
     async def _send(self, session_id: str, turn_id: str | None, update: Any, *, best_effort: bool = False) -> bool:
         owner = _prompt_owner.get()
