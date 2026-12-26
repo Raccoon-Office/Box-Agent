@@ -230,6 +230,25 @@ def _preservation_issues(source, workbook):
                 break
 
 
+def _chart_reference_issues(sheet):
+    """Check saved data links, not the chart cache or the renderer's output."""
+    for index, chart in enumerate(sheet._charts, 1):
+        for series in chart.series:
+            for field in ("cat", "val", "xVal", "yVal"):
+                source = getattr(series, field, None)
+                for kind in ("numRef", "strRef", "multiLvlStrRef"):
+                    ref = getattr(getattr(source, kind, None), "f", None)
+                    if not isinstance(ref, str):
+                        continue
+                    # A quoted sheet name can itself contain punctuation or braces.
+                    address = re.sub(r"'(?:[^']|'')*'!", "", ref)
+                    if "#REF!" in address or re.search(r"\$\{[^{}]+\}", address):
+                        yield {
+                            "code": "invalid_chart_reference", "sheet": sheet.title,
+                            "chart": index, "field": field, "reference": ref,
+                        }
+
+
 def validate_workbook(
     filename: str | Path, expected: dict | None = None, preserve: str | Path | None = None
 ) -> dict[str, Any]:
@@ -266,6 +285,7 @@ def validate_workbook(
         stack.callback(workbook.close)
         formulas = []
         for worksheet in workbook.worksheets:
+            issues.extend(_chart_reference_issues(worksheet))
             for cell in worksheet._cells.values():
                 if cell.data_type == "f":
                     formulas.append((worksheet.title, cell.coordinate))

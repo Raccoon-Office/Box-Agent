@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -118,6 +119,9 @@ class ToolBudgetState:
     script_revisions: dict[str, int] = field(default_factory=dict)
     last_previews: frozenset[str | bytes] = frozenset()
     preview_rounds: int = 0
+    _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
+    _check_reminders: int = 0
+    _check_cooldown: int = 0
     _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
@@ -265,6 +269,8 @@ class ToolBudgetState:
             self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
+            self._recent_checks.clear()
+            self._check_reminders = self._check_cooldown = 0
             self.last_previews = frozenset()
             self.preview_rounds = 0
         for norm_path in extract_user_referenced_image_paths(
@@ -544,6 +550,34 @@ class ToolBudgetState:
                 "读到材料不代表验收通过。"
             )
 
+    def _observe_script_checks(self, name: str, args: Mapping[str, Any], result: ToolResult) -> None:
+        """Surface recurring evidence across successful edits, never infer pass/fail or block work."""
+        if self._check_cooldown:
+            self._check_cooldown -= 1
+            return
+        key = None
+        if name in {"execute_code", "bash"} and result.success:
+            text = (getattr(result, "content", "") or "").strip()
+            if len(text) >= 96:
+                command = str(args.get("code") or args.get("command") or "").casefold()
+                # Render probes often append changing page geometry or scratch paths.
+                preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
+                sample = text[:96] if preview else text
+                key = sha256(sample.encode("utf-8", errors="replace")).digest()
+        self._recent_checks.append(key)
+        if key is None or self._recent_checks.count(key) < 3:
+            return
+        self._recent_checks.clear()
+        # Back off on long-running jobs. Never suppress an actual tool call.
+        self._check_cooldown = 16 << min(self._check_reminders, 3)
+        self._check_reminders += 1
+        self.pending_deliverable_guidance.append(
+            "近期有三次脚本返回了相同的内容或相同的预览开头。命令成功不代表成品有改善。"
+            "对照用户要求确认还有哪个具体错误、哪项检查发生了变化。若只是预览差异，"
+            "保留已验证的版本，在副本上试改，核对原文件再决定是否替换。"
+            "若仍有错误，请换一种验证或修复方法。已满足要求就交付，并说明无法核实的部分。"
+        )
+
     def observe_completed_call(
         self,
         tool_name: str,
@@ -555,6 +589,7 @@ class ToolBudgetState:
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
+        self._observe_script_checks(tool_name, arguments, result)
         self.publication_drafts.observe(tool_name, arguments, result)
         self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         keys = getattr(result, "_inspection_keys", ())

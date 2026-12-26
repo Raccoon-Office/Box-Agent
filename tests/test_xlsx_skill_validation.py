@@ -657,3 +657,24 @@ def test_named_header_check_reopens_the_complete_ordered_range(tmp_path):
         assert path.read_bytes() == original
     checks["columns"]["header"][1] = "A2:B3"
     assert VALIDATOR.validate_workbook(path, checks)["status"] != "valid"
+
+
+def test_saved_chart_references_must_not_contain_unresolved_row_placeholders(tmp_path):
+    from openpyxl.chart import BarChart, Reference
+
+    path = tmp_path / "chart.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Sales {US}"
+    sheet.append(["A", 10])
+    sheet.append(["B", 20])
+    chart = BarChart()
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=2))
+    sheet.add_chart(chart, "D1")
+    book.save(path)
+    assert VALIDATOR.validate_workbook(path)["status"] == "valid"
+    chart.series[0].val.numRef.f = "'Sales {US}'!$B${start}:$B${end}"
+    book.save(path)
+    report = VALIDATOR.validate_workbook(path)
+    assert report["status"] == "invalid"
+    assert report["issues"][0]["code"] == "invalid_chart_reference"

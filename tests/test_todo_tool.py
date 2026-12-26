@@ -429,3 +429,39 @@ async def test_retired_actions_rejected_and_next_batch_can_continue(tools):
         assert not result.success and tools.store.list() == before
     assert (await update(tools, {"id": "1", "status": "completed"})).success
     assert tools.store.get("2")["status"] == "pending"
+
+
+async def test_create_and_round_trip_model_ids_without_changing_numeric_ids(tools):
+    created = await tools.write.invoke({"action": "create", "todos": [
+        {"id": "inspect", "task": "Read", "status": "in_progress"},
+        {"id": "2", "task": "Build", "status": "pending"},
+        {"id": "check-output", "task": "Check", "status": "pending"},
+    ]})
+    assert created.success
+    assert [row["id"] for row in created.raw_output["items"]] == ["1", "2", "3"]
+    restored = TodoStore()
+    restored.restore(json.loads(json.dumps(created.raw_output["items"])))
+    assert restored.get("inspect") == restored.get("#1") == restored.get("1")
+    assert restored.get("check-output")["id"] == "3"
+    assert (await tools.read.invoke({"todo_id": "#1"})).success
+    assert (await update(tools, {"id": "inspect", "status": "completed"},
+                         {"id": "#2", "status": "in_progress"})).success
+    assert tools.store.get("1")["status"] == "completed"
+    assert tools.store.get("2")["status"] == "in_progress"
+
+
+async def test_todo_aliases_do_not_guess_or_mutate_on_conflict(tools):
+    row = {"id": "build", "task": "Build", "status": "pending"}
+    assert (await tools.write.invoke({"action": "create", "todos": [row]})).success
+    before = tools.store.list()
+    for key in ("1", "#1", "build", "", "02", "##2"):
+        assert not (await tools.write.invoke({"action": "create", "todos": [
+            {**row, "task": "Other", "id": key},
+        ]})).success
+    for key in ("#1", "build"):
+        assert not (await update(tools, {"id": "1", "task": "Renamed"},
+                                 {"id": key, "status": "completed"})).success
+    assert not (await update(tools, {"task": "Build", "status": "completed"})).success
+    assert tools.store.list() == before
+    assert (await update(tools, {"id": "#1", "status": "completed"})).success
+    assert not (await update(tools, {"id": "build", "status": "pending"})).success

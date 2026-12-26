@@ -98,6 +98,12 @@ finally:
     workbook.close()
 ```
 
+### Native charts and repair checks
+
+- Build native charts from worksheet ranges. After saving, reopen the workbook and verify category and value references against the actual table, including first and last rows. Recalculate and compare the plotted totals with independent controls.
+- Keep the last checked workbook intact. Try changes on a scratch copy and replace the target only after it passes the same checks. Never replace live references with cached values to improve a preview.
+- A PDF export can clip charts or misrender labels. Unless a print layout was requested, do not repeatedly tune PDF output. If a preview looks wrong, check the saved ranges, series and anchors directly. Fix confirmed workbook defects together, recheck the changed parts and disclose any remaining visual uncertainty.
+
 ### Excel table and AutoFilter compatibility
 
 - Never set `worksheet.auto_filter.ref` on a range that overlaps an Excel `Table` on the same worksheet. A table owns its own filter definition; writing both filters over the same cells creates an OOXML package that Excel repairs by deleting the table/filter.
