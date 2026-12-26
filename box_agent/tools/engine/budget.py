@@ -556,10 +556,21 @@ class ToolBudgetState:
             self._check_cooldown -= 1
             return
         key = None
-        if name in {"execute_code", "bash"} and result.success:
+        if name in {"execute_code", "bash"}:
+            command = str(args.get("code") or args.get("command") or "")
+            probe = sha256((name + "\0" + command).encode("utf-8", errors="replace")).digest()
             text = (getattr(result, "content", "") or "").strip()
-            if len(text) >= 96:
-                command = str(args.get("code") or args.get("command") or "").casefold()
+            if result.success:
+                # A successful rerun resolves this probe, not failures of unrelated commands.
+                for old in tuple(self._recent_checks):
+                    if old and old.startswith(probe):
+                        self._recent_checks.remove(old)
+            elif command:
+                # The outer error may be just an exit code. Compare the diagnostic tail too.
+                detail = text[-96:] or getattr(result, "error", "") or ""
+                key = probe + sha256(detail.encode("utf-8", errors="replace")).digest()
+            if result.success and len(text) >= 96:
+                command = command.casefold()
                 # Render probes often append changing page geometry or scratch paths.
                 preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
                 sample = text[:96] if preview else text
@@ -571,6 +582,13 @@ class ToolBudgetState:
         # Back off on long-running jobs. Never suppress an actual tool call.
         self._check_cooldown = 16 << min(self._check_reminders, 3)
         self._check_reminders += 1
+        if not result.success:
+            self.pending_deliverable_guidance.append(
+                "近期同一脚本调用已三次失败，报错末尾相同。先比较具体报错，区分交付物问题和自检脚本问题。"
+                "只复现首个失败项，核对实际输入和预期值，再决定修改哪一处。"
+                "保留已验证的版本，避免原样重跑整套检查。"
+            )
+            return
         self.pending_deliverable_guidance.append(
             "近期有三次脚本返回了相同的内容或相同的预览开头。命令成功不代表成品有改善。"
             "对照用户要求确认还有哪个具体错误、哪项检查发生了变化。若只是预览差异，"

@@ -1482,3 +1482,23 @@ def test_distinct_checks_and_short_success_messages_do_not_trigger_loop_feedback
             budget.observe_completed_call("execute_code", {"code": "fitz.open('new.pdf')"},
                                           ToolResult(success=True, content=text))
     assert not budget.pending_deliverable_guidance
+
+
+def test_same_failing_probe_across_edits_warns_without_blocking_or_reusing_stale_failures():
+    budget = ToolBudgetState({}, None, None, 3)
+    probe = {"command": "python verify.py"}
+    failed = ToolResult(success=False, content="invalid range", error="exit 1")
+    success = ToolResult(success=True, content="ok")
+    for step in range(5):
+        budget.observe_completed_call("bash", probe, ToolResult(success=False, content=f"error {step}"))
+    assert not budget.pending_deliverable_guidance
+    for _ in range(2):
+        budget.observe_completed_call("bash", probe, failed)
+    budget.observe_completed_call("bash", probe, success)
+    for _ in range(2):
+        budget.observe_completed_call("bash", probe, failed)
+        budget.observe_completed_call("apply_patch", {}, success)
+    assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("bash", probe, failed)
+    assert "失败" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", probe) == (True, None)

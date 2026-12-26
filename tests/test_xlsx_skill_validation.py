@@ -678,3 +678,17 @@ def test_saved_chart_references_must_not_contain_unresolved_row_placeholders(tmp
     report = VALIDATOR.validate_workbook(path)
     assert report["status"] == "invalid"
     assert report["issues"][0]["code"] == "invalid_chart_reference"
+
+
+def test_invalid_scenario_range_does_not_launch_recalculation(tmp_path, monkeypatch):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Stock"
+    sheet["A1"] = 2
+    sheet["B1"] = "=A1*2"
+    path = tmp_path / "check.xlsx"
+    book.save(path)
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: pytest.fail("invalid scenario ran"))
+    with pytest.raises(ValueError, match="B1"):
+        VALIDATOR._scenario_total(path, [["Stock", "A1", 5]], [["Stock", "Stock!B1"]])
+    assert load_workbook(path).active["A1"].value == 2

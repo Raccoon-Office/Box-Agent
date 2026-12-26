@@ -106,25 +106,37 @@ def _scenario_total(path: Path, inputs: list, ranges: list) -> float | None:
                 raise ValueError(f"{title}!{address}: duplicate scenario input")
             changed.add((title, cell.coordinate))
             cell.value = value
+        checked = _detail_ranges(book, ranges)
         copy = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "scenario.xlsx"
         book.save(copy)
-        return _detail_total(book, _recalculate(copy, stack), ranges, formulas=True)
+        return _detail_total(_recalculate(copy, stack), checked, formulas=True)
 
 
-def _detail_total(workbook, calculated, ranges: list, *, formulas: bool = False) -> float | None:
+def _detail_ranges(workbook, ranges: list) -> list:
+    """Validate check definitions before launching a spreadsheet process."""
     if not isinstance(ranges, list) or not ranges:
         raise ValueError("expected a non-empty list of [sheet, range] pairs")
-    totals = []
+    checked = []
     seen: dict[str, list[str]] = {}
     for pair in ranges:
         if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
             raise ValueError("each range must be a [sheet, range] pair")
         title, reference = pair
         sheet = workbook[title]
-        left, top, right, bottom = _bounds(reference)
+        if "!" in reference:
+            raise ValueError(f"{reference}: give the sheet separately and use only A1 addresses in the range")
+        bounds = _bounds(reference)
         if any(ranges_overlap(reference, other) for other in seen.setdefault(title, [])):
             raise ValueError(f"{title}!{reference}: overlapping detail ranges")
         seen[title].append(reference)
+        checked.append((sheet, reference, bounds))
+    return checked
+
+
+def _detail_total(calculated, checked: list, *, formulas: bool = False) -> float | None:
+    totals = []
+    for sheet, reference, (left, top, right, bottom) in checked:
+        title = sheet.title
         values = []
         formula_count = 0
         # Only visit stored cells. iter_rows on large sparse ranges creates blanks.
@@ -386,7 +398,7 @@ def validate_workbook(
                         continue
                 else:
                     actual = _detail_total(
-                        workbook, calculated, check["ranges"], formulas=check.get("formulas", False)
+                        calculated, _detail_ranges(workbook, check["ranges"]), formulas=check.get("formulas", False)
                     )
                 totals[name] = actual
                 if actual is not None and not math.isclose(actual, target, rel_tol=0, abs_tol=1e-7):
