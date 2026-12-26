@@ -10,7 +10,7 @@ from box_agent.events import DoneEvent, ErrorEvent, StopReason, SummarizationEve
 from box_agent.kernel import context_engine
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
-from box_agent.skill_context import SkillReferenceContext, visible_ranges
+from box_agent.skill_context import SkillReferenceContext, _INVOKED_SKILLS_HEADER, visible_ranges
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_loader import SkillLoader
 
@@ -377,6 +377,12 @@ async def test_removing_large_round_reprices_only_eligible_tier_two_at_same_cut(
     assert [e["name"] for e in history[-1].skill_compaction_ranges if e["has_body"]] == ["xlsx"]
 
 
+def _skill_attachment(text, *, has_body=False):
+    return Message(role="user", source="runtime", name="invoked_skills", compaction_node="appended",
+                   content=_INVOKED_SKILLS_HEADER + "\n\n" + text,
+                   skill_compaction_ranges=({"has_body": has_body},))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [True, False])
 async def test_fallback_rejects_moved_suffix_and_reports_dropped_bodies(invalid):
@@ -392,16 +398,14 @@ async def test_fallback_rejects_moved_suffix_and_reports_dropped_bodies(invalid)
             history[2], history[3] = history[3], history[2]
             return history
         body = max_skill_bodies is None
-        return [*history, Message(role="user", source="runtime", name="invoked_skills",
-                                  content="large " * 16000 if body else "locator",
-                                  skill_compaction_ranges=({"has_body": body},))]
+        return [*history, _skill_attachment("large " * 16000 if body else "locator", has_body=body)]
 
     result = await context_engine._fit_fallback(original, projector=project, **kwargs)
     if invalid:
         assert result == local
     else:
         history, tokens, degradation, cut = result
-        assert history[-1].content == "locator" and tokens <= 42000 and cut == local[-1]
+        assert history[-1] == _skill_attachment("locator") and tokens <= 42000 and cut == local[-1]
         assert degradation == _degradation(skills=1)
 
 
@@ -418,13 +422,13 @@ async def test_fallback_rejects_unlogged_same_role_swap_but_accepts_equal_copies
             history[2:4] = [m.model_copy() for m in history[2:4]]
             if swap:
                 history[2], history[3] = history[3], history[2]
-            return [*history, Message(role="user", source="runtime", content="attachment")]
+            return [*history, _skill_attachment("attachment")]
 
         result = await context_engine._fit_fallback(original, projector=project, **kwargs)
         if swap:
             assert result == local
         else:
-            assert result[0][:-1] == local[0] and result[0][-1].content == "attachment"
+            assert result[0][:-1] == local[0] and result[0][-1] == _skill_attachment("attachment")
 
 
 @pytest.mark.asyncio
@@ -448,7 +452,7 @@ async def test_fallback_validates_logged_suffix_before_persisting_rewrites(tmp_p
         if projection != "copy":
             index = 2 if projection == "edited_assistant" else -1
             history[index].content = "tampered"
-        return [*history, Message(role="user", source="runtime", content="attachment")]
+        return [*history, _skill_attachment("attachment")]
 
     result = await context_engine._fit_fallback(original, projector=project, **kwargs)
     history, _, _, cut = result
@@ -458,8 +462,65 @@ async def test_fallback_validates_logged_suffix_before_persisting_rewrites(tmp_p
         assert receipt != original[3] and plan.rewrites == {original[3]._surface_seq: receipt}
         assert persisted[3] == receipt and plan.appends[-1].name == "invoked_skills"
     elif projection == "copy":
-        assert not plan.rewrites and plan.appends[-1].content == "attachment"
+        assert not plan.rewrites and plan.appends[-1] == _skill_attachment("attachment")
     else:
         assert result == local
         assert not plan.rewrites and not plan.appends
         assert persisted[2:] == original[cut:] and persisted[-1].content == latest_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("projection", [
+    "system", "head", "archive", "head_seq", "delete_notice", "edit_notice", "notice_seq",
+    "runtime", "user", "fake_skill", "logged_skill", "valid", "valid_without_notice",
+])
+async def test_fallback_preserves_local_head_and_notices_around_skill_attachments(tmp_path, projection):
+    case = _CompactionCase(tmp_path)
+    original = [*case.history[:4], case.latest]
+    with_notice = projection != "valid_without_notice"
+    if with_notice:
+        original.insert(2, Message(role="user", source="runtime", content="omitted context"))
+    for seq, message in enumerate(original[1:], 1):
+        message._surface_seq = seq
+    kwargs = dict(llm=case.llm, target=42000, budget_tools=None, calibration=None, session_log=None, log_hint="")
+    local = await context_engine._fit_fallback(original, **kwargs)
+    assert local[0][1].earlier_user_messages == [case.earlier[0]]
+    assert (local[0][-1].runtime_kind == "compaction_notice") == with_notice
+
+    def project(history, *, target, fallback, max_skill_bodies):
+        candidate = case.references.compact_history(original, history, target=target, max_skill_bodies=max_skill_bodies)
+        if projection == "system":
+            candidate[0].content = "tampered"
+        elif projection == "head":
+            candidate[1].content = "tampered"
+        elif projection == "archive":
+            candidate[1].earlier_user_messages.clear()
+        elif projection == "head_seq":
+            candidate[1]._surface_seq = 99
+        elif projection == "delete_notice":
+            candidate.pop()
+        elif projection == "edit_notice":
+            candidate[-1].omitted_ranges.clear()
+        elif projection == "notice_seq":
+            candidate[-1]._surface_seq = 99
+        elif projection in {"runtime", "user"}:
+            candidate.append(Message(role="user", source=projection, content="injected"))
+        elif projection == "fake_skill":
+            candidate.append(Message(role="user", source="runtime", name="invoked_skills", content="injected"))
+        elif projection == "logged_skill":
+            candidate[-2]._surface_seq = 99
+        return candidate
+
+    result = await context_engine._fit_fallback(original, projector=project, **kwargs)
+    history, _, _, cut = result
+    plan, persisted = context_engine._compaction_plan(original, None, cut, history)
+    assert persisted[:2] == local[0][:2]
+    if projection in {"valid", "valid_without_notice"}:
+        assert plan.appends[0].name == "invoked_skills"
+        assert plan.appends[0].content.startswith("[Invoked Skills]")
+        assert plan.appends[1:] == (local[0][-1:] if with_notice else [])
+        assert persisted[-len(plan.appends):] == plan.appends
+    else:
+        assert result == local
+        assert not plan.rewrites and plan.appends == local[0][-1:]
+        assert persisted == local[0]

@@ -835,3 +835,66 @@ async def test_reloading_a_demoted_locator_does_not_create_a_pending_delivery(tm
     reloaded.select(["xlsx"])
     projection = context.prepare_request(compacted, budget_chars=200000)
     assert any(reloaded.state.reads["xlsx"].prompt in m.content for m in projection.materialized_messages)
+
+
+@pytest.mark.parametrize("policy", ["hidden", "blocked", "scope", "grant", "no_reader"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_upgraded_locator_respects_session_reader_on_restore(tmp_path, policy, explicit):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    records = runtime.log_records()
+    compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    path = tmp_path / "skills" / "analysis" / "SKILL.md"
+    path.write_text(path.read_text().replace("ANALYSIS_BODY", "UPGRADED_BODY"))
+    runtime.loader.discover_skills()
+    runtime.restore_records(records, explicit=explicit)
+    runtime.begin_turn()
+    reader = GetSkillTool(runtime.loader,
+                          blocked_skill_names={"analysis"} if policy == "blocked" else set(),
+                          allowed_skill_names=frozenset({"slides"}) if policy == "scope" else None,
+                          skill_access_filter=lambda skill: policy != "grant")
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    engine.bind_skill_reader({} if policy == "no_reader" else {reader.name: reader})
+    request = engine.prepare_request(compacted, prepared_tools=prepare_tools([]), token_limit=42000)
+    assert runtime.restoring_names == ("analysis",)
+    assert not request.blocked_reason
+    assert ("UPGRADED_BODY" in str(request.messages)) == (policy == "no_reader")
+    assert "ANALYSIS_BODY" not in str(request.messages)
+
+
+def test_explicit_same_version_locator_retries_until_confirmed_without_reader(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    runtime.restore_records(runtime.log_records(), explicit=True)
+    for _ in range(2):
+        runtime.begin_turn()
+        # Required delivery must not depend on the optional replay watermark.
+        request = context.prepare_request(compacted, budget_chars=50000, has_reader=False, defer_delivery=True,
+                                          replay_fits=lambda messages, tokens: False)
+        assert str(request.messages).count("ANALYSIS_BODY") == 1
+        request.on_committed()
+    request.on_response()
+    runtime.begin_turn()
+    assert not runtime.restoring_names
+    assert not runtime.explicit_restore_names
+
+
+@pytest.mark.parametrize("difference", ["revision", "source", "path", "partial"])
+def test_reloading_only_demotes_complete_reads_with_matching_locator(tmp_path, difference):
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis", limit=1 if difference == "partial" else None)
+    compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    if difference != "partial":
+        compacted[-1].skill_compaction_ranges[0][difference] = "previous"
+    runtime.restore_records(runtime.log_records())
+    runtime.begin_turn()
+    runtime.reconcile_restored_history(compacted)
+    assert runtime.restoring_names == ("analysis",)
+    runtime.begin_turn()
+    assert runtime.restoring_names == ("analysis",)

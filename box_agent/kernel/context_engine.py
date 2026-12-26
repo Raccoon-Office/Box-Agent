@@ -1552,10 +1552,7 @@ async def _fit_fallback(
                     candidate = projector(draft, target=target, fallback=True, max_skill_bodies=limit)
                     candidate = await candidate if inspect.isawaitable(candidate) else candidate
                     # Keep the validated local cut on any projector contract violation.
-                    if len(candidate) < 2 + len(original) - cut or any(
-                        not _valid_fallback_message(before, after)
-                        for before, after in zip(original[cut:], candidate[2:])
-                    ):
+                    if not _valid_fallback_candidate(history, original, cut, candidate):
                         break
                     if limit is None:
                         initial_bodies = _skill_body_count(candidate)
@@ -1948,6 +1945,31 @@ def _sequence_ranges(seqs: set[int]) -> list[tuple[int, int]]:
         else:
             ranges.append((seq, seq))
     return ranges
+
+
+def _valid_fallback_candidate(
+    history: list[Message], original: list[Message], cut: int, candidate: list[Message],
+) -> bool:
+    """Allow only Skill receipts in the suffix and fresh Skill attachments around local notices."""
+    from ..skill_context import _is_invoked_skills
+
+    def unchanged(before: Message, after: Message) -> bool:
+        return _same_message_identity(before, after) and before == after
+
+    if len(candidate) < len(history) or any(not unchanged(history[i], candidate[i]) for i in (0, 1)):
+        return False
+    tail_end = 2 + len(original) - cut
+    if any(not _valid_fallback_message(before, after)
+           for before, after in zip(original[cut:], candidate[2:tail_end], strict=True)):
+        return False
+    # Skill attachments may precede the local omission notice.
+    index = tail_end
+    for message in candidate[tail_end:]:
+        if index < len(history) and unchanged(history[index], message):
+            index += 1
+        elif message._surface_seq is not None or not _is_invoked_skills(message):
+            return False
+    return index == len(history)
 
 
 def _valid_fallback_message(before: Message, after: Message) -> bool:

@@ -468,3 +468,49 @@ async def test_explicit_host_revision_replaces_old_locator_only_when_allowed(tmp
     assert "FIRST_HOST_BODY" not in str(provider.requests[-1])
     assert str(provider.requests[-1]).count("SECOND_HOST_BODY") == int(not blocked)
     assert agent.skill_runtime.state.reads["demo"].delivered_complete == (not blocked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2])
+async def test_explicit_restore_without_reader_upgrades_compacted_skill_across_runs(tmp_path, version):
+    from box_agent.skill_context import SkillReferenceContext, compacted_skill_locators
+
+    loader = loader_at(tmp_path / "skills")
+    runtime = SkillRuntime(loader)
+    provider = CapturingProvider()
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), tool_interface_version=version,
+                  deferred_mcp_loading_enabled=False, token_limit=5000, max_steps=3)
+    runtime.select(["demo"])
+    agent.add_user_message("first task")
+    _ = [event async for event in agent.run_events()]
+    assert "METHOD_BODY" in str(provider.requests[-1])
+    first = runtime.state.reads["demo"]
+    agent.messages[:] = SkillReferenceContext(runtime).compact_history(
+        agent.messages, agent.messages[:2], max_skill_bodies=0,
+    )
+    assert compacted_skill_locators(agent.messages)["demo"]["revision"] == first.revision
+    assert "METHOD_BODY" not in str(agent.messages)
+
+    path = tmp_path / "skills" / "demo" / "SKILL.md"
+    extra = ("x" * 79 + "\n") * 500 if version == 1 else ""
+    path.write_text(path.read_text().replace("METHOD_BODY", "UPGRADED_BODY") + extra + "END_OF_METHOD\n")
+    loader.discover_skills()
+    agent.restore_active_skill_instructions([("demo", first.prompt, first.revision, first.order)])
+    current = runtime.state.reads["demo"]
+    assert current.revision != first.revision
+    for turn in range(2):
+        agent.add_user_message("continue with the restored method")
+        events = [event async for event in agent.run_events()]
+        assert not any(isinstance(event, ErrorEvent) for event in events)
+        assert len(provider.requests) == turn + 2
+        request = str(provider.requests[-1])
+        assert request.count("UPGRADED_BODY") == 1 and "METHOD_BODY" not in request
+        notice = runtime.restore_diagnostics["demo"]
+        assert f"historical sha256={first.revision}" in notice and f"current sha256={current.revision}" in notice
+        if version == 1:
+            assert '"truncated": true' in request and "END_OF_METHOD" not in request
+            assert not runtime.state.reads["demo"].delivered_complete
+        else:
+            assert "END_OF_METHOD" in request and notice in request
+            assert runtime.state.reads["demo"].delivered_complete

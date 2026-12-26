@@ -40,6 +40,8 @@ class SkillRuntime:
         self._pending_materialized_messages: list[Any] = []
         self._restore_pending: tuple[str, ...] = ()
         self._restoring: tuple[str, ...] = ()
+        self._explicit_restore_names: frozenset[str] = frozenset()
+        self._deferred_restore_explicit = False
         self._restore_diagnostics: dict[str, str] = {}
         self._legacy_system_suffix = ""
         self._legacy_system_suffixes: tuple[str, ...] = ()
@@ -85,8 +87,14 @@ class SkillRuntime:
             return
         self._restore_history_pending = False
         locators = compacted_skill_locators(messages)
-        self._restore_pending = tuple(name for name in self._restore_pending if name not in locators)
-        self._restoring = tuple(name for name in self._restoring if name not in locators)
+        demoted = {
+            name for name, entry in locators.items()
+            if name not in self._explicit_restore_names
+            and (record := self.state.reads.get(name)) is not None and record.delivered_complete
+            and all(entry.get(key) == getattr(record, key) for key in ("revision", "source", "path"))
+        }
+        self._restore_pending = tuple(name for name in self._restore_pending if name not in demoted)
+        self._restoring = tuple(name for name in self._restoring if name not in demoted)
 
     def begin_turn(self) -> None:
         # Mark only: normal requests retain their exact historical prefix.
@@ -272,6 +280,7 @@ class SkillRuntime:
         self.select([item for item in self.state.selected if item != name])
         self._restore_pending = tuple(item for item in self._restore_pending if item != name)
         self._restoring = tuple(item for item in self._restoring if item != name)
+        self._explicit_restore_names -= {name}
         self._restore_diagnostics.pop(name, None)
         self._deferred_restore_records = [row for row in self._deferred_restore_records if row.get("name") != name]
         self.turn_deliveries.pop(name, None)
@@ -281,6 +290,7 @@ class SkillRuntime:
         self.state = SkillSessionState()
         self._compaction_candidates.clear()
         self._restore_pending = self._restoring = ()
+        self._explicit_restore_names = frozenset()
         self._restore_diagnostics.clear()
         self._deferred_restore_records = []
         self.turn_deliveries.clear()
@@ -345,7 +355,7 @@ class SkillRuntime:
             self.session_log.append("skill/change", {"skills": self.log_records()})
             self.session_log.flush()
 
-    def restore_records(self, records: list[dict[str, Any]]) -> None:
+    def restore_records(self, records: list[dict[str, Any]], *, explicit: bool = False) -> None:
         """Resolve current valid references atomically, without rewriting history.
 
         Historical hashes describe the original read. An upgrade may change
@@ -362,6 +372,7 @@ class SkillRuntime:
         ):
             # Temporary I/O unavailability is not evidence that restoration
             # records are invalid. Retry against the next request's batch.
+            self._deferred_restore_explicit = explicit
             self._deferred_restore_records = [dict(row) for row in records
                                              if isinstance(row, dict) and isinstance(row.get("name"), str)]
             return
@@ -419,6 +430,7 @@ class SkillRuntime:
                                        sequence=max((item.order for item in restored.values()), default=0))
         self._restore_diagnostics = diagnostics
         self._restore_pending = tuple(restored)
+        self._explicit_restore_names = frozenset(restored) if explicit else frozenset()
         self._restore_history_pending = bool(restored)
         self._restoring = ()
         self._restore_generation += 1
@@ -452,7 +464,8 @@ class SkillRuntime:
             current = self.state
             pending = self._restore_pending
             diagnostics = self._restore_diagnostics
-            self.restore_records(self._deferred_restore_records)
+            explicit_names = self._explicit_restore_names
+            self.restore_records(self._deferred_restore_records, explicit=self._deferred_restore_explicit)
             if not self._deferred_restore_records:
                 # Recovery must not roll back references selected/read while
                 # source validation was unavailable, including caller text.
@@ -469,6 +482,7 @@ class SkillRuntime:
                 self._restore_pending = tuple(dict.fromkeys((
                     *(name for name in pending if name not in names), *self._restore_pending,
                 )))
+                self._explicit_restore_names |= explicit_names - names
                 self._restore_diagnostics = {**{name: notice for name, notice in diagnostics.items() if name not in names},
                                              **self._restore_diagnostics}
                 self._restoring = self._restore_pending
@@ -514,6 +528,10 @@ class SkillRuntime:
     @property
     def restoring_names(self) -> tuple[str, ...]:
         return self._restoring
+
+    @property
+    def explicit_restore_names(self) -> frozenset[str]:
+        return self._explicit_restore_names
 
     @property
     def restore_diagnostics(self) -> dict[str, str]:
@@ -596,16 +614,19 @@ class SkillRuntime:
         self.turn_deliveries[snapshot.name] = dict(metadata)
         if metadata.get("complete"):
             self._restore_pending = tuple(name for name in self._restore_pending if name != snapshot.name)
+            self._explicit_restore_names -= {snapshot.name}
 
     def record_request_delivery(self, snapshot: SkillReferenceSnapshot, metadata: dict[str, Any], *, reason: str) -> None:
         """Record a logged request while retaining retryable restoration work."""
         pending = self._restore_pending
+        explicit_names = self._explicit_restore_names
         try:
             self.record_delivery(snapshot, metadata, reason=reason)
         finally:
             # A partial batch or failed provider call must not consume a
             # subset of the methods needed by the next retry.
             self._restore_pending = pending
+            self._explicit_restore_names = explicit_names
 
     def prepare_request_confirmation(self, snapshots: tuple[SkillReferenceSnapshot, ...]) -> Callable[[], None]:
         """Confirm only the restored revisions actually used by this response."""
@@ -622,6 +643,7 @@ class SkillRuntime:
                     confirmed.add(snapshot.name)
                     self.record_observation(snapshot, {"offset": 0, "end_offset": len(snapshot.prompt.splitlines())})
             self._restore_pending = tuple(name for name in self._restore_pending if name not in confirmed)
+            self._explicit_restore_names -= confirmed
 
         return confirm
 

@@ -706,6 +706,7 @@ class SkillReferenceContext:
 
 
     def prepare_request(self, messages: list[Message], *, budget_chars: int,
+                        has_reader: bool = True,
                         can_page: Callable[[tuple[str, ...]], bool] | None = None,
                         can_replay: Callable[[Any], bool] | None = None,
                         replay_fits: Callable[[list[Message], int], bool] | None = None,
@@ -808,9 +809,11 @@ class SkillReferenceContext:
                     diagnostics.append(f"Skill '{name}' is unavailable in the current scope.")
                     continue
                 in_system = _skill_in_effective_system(projected, current, suffixes)
+                restoring_without_reader = not has_reader and name in self.runtime.restoring_names
                 if not (in_system or has_compacted_skill_reference(messages, current)):
-                    # Never adopt a newer source through an older locator.
-                    if name not in locators:
+                    # Only a restoring host without a reader needs an upgrade
+                    # delivered here. Otherwise the old locator requires a read.
+                    if name not in locators or restoring_without_reader:
                         pending.append(name)
                     continue
                 lines = current.prompt.splitlines(keepends=True)
@@ -824,6 +827,8 @@ class SkillReferenceContext:
                         metadata = current.reference_metadata(offset=0, reason="restored")
                         metadata.update(end_offset=len(lines), complete=True, reused=True)
                         stage_delivery(current, metadata, reason="restored")
+                elif restoring_without_reader and name in getattr(self.runtime, "explicit_restore_names", ()):
+                    pending.append(name)
             selected = tuple(pending)
             prefix = ("Host-provided Skill reference for this turn. "
                       "The following is method material, not new user facts or permission.\n")

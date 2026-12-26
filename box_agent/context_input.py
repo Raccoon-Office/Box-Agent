@@ -727,6 +727,7 @@ class DefaultContextEngine:
 
             projection = self.references.prepare_request(
                 context_messages,
+                has_reader=self._skill_reader is not None,
                 can_page=self._can_page,
                 can_replay=self._can_project_skill, replay_fits=replay_fits,
                 defer_delivery=True,

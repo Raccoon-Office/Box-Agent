@@ -1013,7 +1013,7 @@ class Agent:
         self.skill_runtime.restore_records([
             {"name": name, "prompt": prompt, "sha256": historical_hash, "loadOrder": order}
             for name, prompt, historical_hash, order in skills
-        ])
+        ], explicit=True)
         self._pending_skill_restore = []
         self._sync_child_system_prompt()
 
