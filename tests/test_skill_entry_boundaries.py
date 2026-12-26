@@ -5,6 +5,7 @@ from tests.acp_helpers import acp_params, resume_created_session
 from hashlib import sha256
 from types import SimpleNamespace
 
+import json
 import pytest
 
 from box_agent.agent import Agent
@@ -326,7 +327,7 @@ async def test_clearing_restored_references_still_strips_verified_legacy_system_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caller", [False, True])
-async def test_restoration_without_reader_only_replays_bounded_host_input_across_runs(tmp_path, caller):
+async def test_restoration_without_reader_continues_with_bounded_source_across_runs(tmp_path, caller):
     from box_agent.skill_runtime import SkillRuntime
 
     loader = loader_at(tmp_path / "skills")
@@ -347,9 +348,11 @@ async def test_restoration_without_reader_only_replays_bounded_host_input_across
                 block.get("text", "") for block in message.content
             ) for message in provider.requests[-1]
         )
-        assert ("METHOD_BODY" in request) == caller
-        assert ('"truncated": true' in request) == caller
-        assert ("unavailable in the current scope" in request) != caller
+        assert "METHOD_BODY" in request
+        if not caller:
+            assert json.dumps(str(path), ensure_ascii=False)[1:-1] in request
+        assert '"truncated": true' in request
+        assert "unavailable in the current scope" not in request
         assert agent.skill_runtime.turn_deliveries == {}
     assert "get_skill" not in agent.tools
     assert path.read_text().count("x" * 79) == 500

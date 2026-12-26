@@ -425,3 +425,41 @@ async def test_fallback_rejects_unlogged_same_role_swap_but_accepts_equal_copies
             assert result == local
         else:
             assert result[0][:-1] == local[0] and result[0][-1].content == "attachment"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("projection", ["edited_user", "edited_assistant", "in_place", "receipt", "copy"])
+async def test_fallback_validates_logged_suffix_before_persisting_rewrites(tmp_path, projection):
+    case = _CompactionCase(tmp_path)
+    original = [*case.history[:4], case.latest]
+    for seq, message in enumerate(original[1:], 1):
+        message._surface_seq = seq
+    kwargs = dict(llm=case.llm, target=42000, budget_tools=None, calibration=None, session_log=None, log_hint="")
+    local = await context_engine._fit_fallback(original, **kwargs)
+    assert local[-1] == 2
+    latest_text = original[-1].content
+
+    def project(history, *, target, fallback, max_skill_bodies):
+        assert fallback
+        if projection == "receipt":
+            return case.references.compact_history(original, history, target=target, max_skill_bodies=max_skill_bodies)
+        if projection != "in_place":
+            history[2:] = [m.model_copy() for m in history[2:]]
+        if projection != "copy":
+            index = 2 if projection == "edited_assistant" else -1
+            history[index].content = "tampered"
+        return [*history, Message(role="user", source="runtime", content="attachment")]
+
+    result = await context_engine._fit_fallback(original, projector=project, **kwargs)
+    history, _, _, cut = result
+    plan, persisted = context_engine._compaction_plan(original, None, cut, history)
+    if projection == "receipt":
+        receipt = SkillReferenceContext.compact_reference_message(original[3])
+        assert receipt != original[3] and plan.rewrites == {original[3]._surface_seq: receipt}
+        assert persisted[3] == receipt and plan.appends[-1].name == "invoked_skills"
+    elif projection == "copy":
+        assert not plan.rewrites and plan.appends[-1].content == "attachment"
+    else:
+        assert result == local
+        assert not plan.rewrites and not plan.appends
+        assert persisted[2:] == original[cut:] and persisted[-1].content == latest_text

@@ -561,7 +561,7 @@ input by the local estimate of that request and uses the resulting ratio directl
 Each local estimate used for a window, threshold, output allowance or rebuilt history is
 `ceil(local_tokens × route_ratio)`. Measured usage is already in provider tokens.
 The summary route supplies its own ratio. The 15,000-token recent window, the
-2,000/10,000-token user archive quotas, the 5,000/25,000-token Skill quotas and
+2,000/10,000-token user archive quotas, the dynamic Skill attachment budget and
 the 12,000-token fallback allowance use local counts. A provider's
 context-length rejection can also supply an actual input count for calibration.
 The ratio starts at `1.0` and is held in memory for the session.
@@ -637,28 +637,30 @@ Goal, Plan, and Todo contribute through their side-effect-free `compaction_state
 contract. The runtime shares the 12,000-character budget across the blocks in that
 order, leaving room for later blocks and passing along unused capacity.
 
-Compaction restores Skill text that the model actually received, newest delivery
-first. The live Skill's revision, source, and path must still match. The
-`[Invoked Skills]` message tells the model to treat these Skills as reference and
-avoid repeating one-time setup. Each section is capped at 5,000 tokens and the
-message at 25,000. A truncated body directs the model to `get_skill` for the rest.
-Stale Skills and Skills whose bodies do not fit retain name and path locators.
-The delivery ledger credits only visible ranges, in both append-only and ordinary
-contexts. A Skill already in an effective system suffix needs no duplicate
-attachment. Shared-prefix summaries preserve historical Skill tool results. Runtime-injected Skill bodies
-can become receipts. Ordinary request delivery retains its 100,000-character reference budget. [Skill Engine](design/skill-engine.md)
+### Skill retention
+
+The `[Invoked Skills]` attachment uses at most `min(25_000, int(target * 0.30))` local tokens, where `target` is the rebuilt request’s input budget. Box-Agent reserves space for locators first, then fits bodies by tier, newest delivery first within each tier. Each body includes all previously delivered lines in source order, with gaps marked for partial reads. There is no per-Skill token cap. If a body does not fit, Box-Agent keeps just the locator with the Skill name, path and instructions for rereading with `get_skill`. If even the locator exceeds the attachment budget, it skips that Skill.
+
+- **Tier 1 (highest priority)** includes explicit selections, pending restores, Skills read or reused this turn and their required dependencies.
+- **Tier 2 (continuation)** includes other visible Skills that unfinished work may still need. An explicit selection leaves no Tier 2 candidates.
+- **Tier 3 (locator only)** covers the remaining history. A Skill also falls into this tier if delivery cannot be verified, its revision, source or path has changed, or current access is denied.
+
+When Tier 2 has candidates, the existing summary request can return an optional `<active_skills>` line after `</summary>`. Matching names narrow the candidates. Only `none` clears them all. A missing, malformed or unmatched hint leaves the candidates in recency order. The hint costs no extra model call and stays out of the stored summary.
+
+The attachment tells the model to avoid repeating one-time setup. Both append-only and ordinary contexts credit only visible ranges and skip Skills already present in the effective system suffix. Shared-prefix summaries preserve historical Skill tool results. Runtime-injected Skill bodies can become receipts. Ordinary requests retain their 100,000-character reference budget. See [Skill Engine](design/skill-engine.md).
 
 ### Fitting the compacted request
 
 After initial window selection, Box-Agent uses the following order to fit the
 rebuilt request. After each removal it rebuilds the projection, including Skill
 restoration, tool instructions, and the date, then re-estimates input tokens and
-stops as soon as the request fits the target.
+stops removing material as soon as the request fits the target.
 
-1. Drop the oldest complete assistant round. Move the cut forward and archive the task inputs that leave the recent window.
-2. Remove restored Skill bodies, oldest invocation first. Each locator retains its name, path and reread instructions.
-3. Remove ordinary visible user entries, oldest first. The newest task input and the model’s complete summary remain protected.
-4. Remove Todo, Plan and Goal in that order.
+1. Remove Tier 2 Skill bodies, oldest first.
+2. Drop the oldest complete assistant round and archive any task inputs that leave the window. Once the request fits, retry displaced, still-eligible Tier 2 bodies in priority order at the new cut.
+3. Remove Tier 1 Skill bodies, oldest first.
+4. Remove ordinary visible user entries, oldest first. Protect the latest task input and the complete summary.
+5. Remove Todo, Plan and Goal in that order.
 
 The target is the hard input limit minus any requested headroom. Once optional material is exhausted, a result inside the hard limit can proceed. A result above it is `blocked`.
 
@@ -683,7 +685,9 @@ The fallback uses the most recent task input or summary as its anchor. It keeps 
 
 On a summary error, compactor exception or oversized summary, rebuild from the original history. If local selection fails or the latest input is too large, keep the system rules, previous progress and the beginning and end of the latest request. Mark omissions and ask the model to recover missing constraints. Original messages remain in the Session Log. Recheck the complete main request budget. Cancellation, irreducible system rules and unsafe log writes still constrain continuation.
 
-Local recovery favors the previous summary or initial task and tries to retain the most recent 12 task inputs. Device delegations and user requests follow the same retention order. Remove the oldest interaction groups first, then favor removing bulky inputs before shorter ones and older entries before equally sized newer ones. Protect the latest request. Skill bodies and Todo/Plan/Goal are restored only in summary mode.
+Local recovery favors the previous summary or initial task and tries to retain the most recent 12 task inputs. Device delegations and user requests follow the same retention order. Remove the oldest interaction groups first, then favor removing bulky inputs before shorter ones and older entries before equally sized newer ones. Protect the latest request.
+
+Once the local cut fits, a projector that explicitly supports `skills_only=True` can retain Skill bodies within the remaining budget. Retained messages must stay in order and unchanged except for exact Skill receipts. If validation fails or no projection fits, the local cut stands. Only summary mode restores Todo, Plan and Goal.
 
 An omission adds one final runtime user message with `runtime_kind="compaction_notice"`. When the log and omitted seqs can both be located, it lists the ranges and the absolute `session.jsonl` path. Otherwise it just reports the omission. Only when earlier information is needed should the model query those ranges with `query_jsonl` or paginate with `read_file`. The fallback head and notice carry the union of earlier and newly omitted sequence ranges in `omitted_ranges`. Subsequent compactions read this field. With no omissions there is no final notice. Both summary and fallback write their head once. Older logs now replay workflow checkpoint and mid-turn update text at their original positions.
 

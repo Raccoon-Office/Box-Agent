@@ -127,15 +127,19 @@ class SkillRuntime:
         self.state.selected = tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
 
     def allows_reference(self, reader: Any, name: str) -> bool:
-        # Only the first, explicit host input can use a previously validated
-        # catalog snapshot during a slow refresh. Replays require fresh proof.
         record = self.state.reads.get(name)
         caller = record is not None and record.source == "caller"
-        first_input = name in self.selected_names and record is None
-        if reader is None:
-            return caller or first_input
         validation = self._reference_validation
-        if validation is not None and validation.timed_out and not first_input:
+        timed_out = validation is not None and validation.timed_out
+        if reader is None:
+            # Hosts may supply input without exposing get_skill. A loader alone
+            # does not authorize replay of an earlier tool read.
+            selected = name in self.selected_names
+            first_input = selected and record is None
+            return caller or first_input or (
+                self.loader is not None and not timed_out and (selected or name in self.restoring_names)
+            )
+        if timed_out:
             return False
         return reader.check_access(
             name, caller=caller, catalog=validation.catalog if validation else None, refresh=validation is None,

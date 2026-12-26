@@ -759,7 +759,7 @@ async def test_caller_access_is_consistent_for_paging_replay_and_selection(tmp_p
 
 
 @pytest.mark.parametrize("selection", ["selected", "restoring"])
-@pytest.mark.parametrize("policy", ["disabled", "no_reader"])
+@pytest.mark.parametrize("policy", ["disabled", "scope", "grant", "host"])
 def test_no_locator_does_not_bypass_local_replay_scope(tmp_path, selection, policy):
     from box_agent.context_input import DefaultContextEngine
     from box_agent.tools.engine.preparation import prepare_tools
@@ -772,14 +772,37 @@ def test_no_locator_does_not_bypass_local_replay_scope(tmp_path, selection, poli
     else:
         runtime.restore_records(runtime.log_records())
         runtime.begin_turn()
-    reader = GetSkillTool(runtime.loader, blocked_skill_names={"analysis"})
+    reader = GetSkillTool(runtime.loader,
+                          blocked_skill_names={"analysis"} if policy == "disabled" else set(),
+                          allowed_skill_names=frozenset({"slides"}) if policy == "scope" else None,
+                          skill_access_filter=lambda skill: policy != "grant")
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
-    engine.bind_skill_reader({reader.name: reader} if policy == "disabled" else {})
+    engine.bind_skill_reader({} if policy == "host" else {reader.name: reader})
     tiny = engine.compact_history(history, history[:2], token_limit=1)
     assert not any(message.skill_compaction_ranges for message in tiny)
     request = engine.prepare_request(tiny, prepared_tools=prepare_tools([]), token_limit=42000)
-    assert "ANALYSIS_BODY" not in str(request.messages)
+    assert ("ANALYSIS_BODY" in str(request.messages)) == (policy == "host")
+
+
+@pytest.mark.parametrize("with_reader", [False, True])
+def test_validation_timeout_prevents_selected_and_restored_loader_replay(tmp_path, with_reader):
+    from dataclasses import replace
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    runtime.restore_records(runtime.log_records())
+    runtime.begin_turn()
+    reader = GetSkillTool(runtime.loader) if with_reader else None
+    runtime.select(["slides"])
+    validation = runtime.validate_references(("analysis", "slides"))
+    with runtime.reference_scope(replace(validation, timed_out=True)):
+        assert not runtime.allows_reference(reader, "analysis")
+        assert runtime.allows_reference(reader, "slides") == (not with_reader)
+    read(context, history, "slides")
+    with runtime.reference_scope(replace(validation, timed_out=True)):
+        assert not runtime.allows_reference(reader, "slides")
 
 
 @pytest.mark.asyncio

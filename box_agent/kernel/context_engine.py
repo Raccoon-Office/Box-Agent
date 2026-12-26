@@ -1547,7 +1547,9 @@ async def _fit_fallback(
             if "fallback" in inspect.signature(projector).parameters:
                 limit = None
                 while True:
-                    candidate = projector(list(history), target=target, fallback=True, max_skill_bodies=limit)
+                    # Keep in-place projector edits out of the local cut and its validation baseline.
+                    draft = [message.model_copy(deep=True) for message in history]
+                    candidate = projector(draft, target=target, fallback=True, max_skill_bodies=limit)
                     candidate = await candidate if inspect.isawaitable(candidate) else candidate
                     # Keep the validated local cut on any projector contract violation.
                     if len(candidate) < 2 + len(original) - cut or any(
@@ -1949,14 +1951,11 @@ def _sequence_ranges(seqs: set[int]) -> list[tuple[int, int]]:
 
 
 def _valid_fallback_message(before: Message, after: Message) -> bool:
-    if before is after:
-        return True
     if not _same_message_identity(before, after):
         return False
-    if before._surface_seq is not None or before == after:
+    if before == after:
         return True
-    # Without a durable sequence, two consecutive turns can share every
-    # identity field. Accept only the exact Skill receipt for this position.
+    # A durable sequence identifies the position, not the permitted rewrite.
     from ..skill_context import SkillReferenceContext
 
     return after == SkillReferenceContext.compact_reference_message(before)
