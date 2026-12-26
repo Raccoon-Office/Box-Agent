@@ -12,6 +12,23 @@ _CHECK_AFTER = 2
 _RECHECK_AFTER = 5
 
 
+def open_todo_items(snapshot: dict | None) -> tuple[tuple[str, str], ...] | None:
+    """Keep only IDs and states, without persisting task text or trusting a partial list."""
+    if not isinstance(snapshot, dict) or snapshot.get("type") != "todo_snapshot":
+        return None
+    items = snapshot.get("items")
+    summary = snapshot.get("summary")
+    if not isinstance(items, list) or snapshot.get("omitted_items") or (
+        isinstance(summary, dict) and summary.get("total", len(items)) != len(items)
+    ):
+        return None
+    return tuple(
+        (row["id"], row["status"]) for row in items
+        if isinstance(row, dict) and row.get("status") in ("pending", "in_progress")
+        and isinstance(row.get("id"), str) and row["id"].isdecimal()
+    )
+
+
 @dataclass
 class TodoProgress:
     """Observe ordered results so a later handoff in the same batch supersedes earlier work."""
@@ -27,26 +44,23 @@ class TodoProgress:
             return
         name = result.tool_name
         if name in {"todo_write", "todo_read"} and not result.server_name:
-            snapshot = result.raw_output
-            if not isinstance(snapshot, dict) or snapshot.get("type") != "todo_snapshot":
-                return
-            items = snapshot.get("items")
-            if not isinstance(items, list):
-                return
-            # Retain only tool-assigned numeric IDs and statuses, never task text.
-            current = tuple(
-                (row["id"], row["status"]) for row in items
-                if isinstance(row, dict) and row.get("status") in ("pending", "in_progress")
-                and isinstance(row.get("id"), str) and row["id"].isdecimal()
-            )
+            current = result.todo_open_items
+            if current is None:
+                # An older engine may only have a preview. Forget stale progress.
+                current = open_todo_items(result.raw_output) or ()
             if current != self.open_items:
                 self.open_items = current
                 self.operations = 0
                 self.wrote_file = False
                 self.reminded = False
         elif self.open_items and name not in _EXCLUDED and not name.startswith("memory_"):
+            if name in _FILE_WRITES and not result.server_name:
+                # Staged chunks, cancellations, replays and no-ops can all succeed.
+                changes = result.raw_output.get("file_changes") if isinstance(result.raw_output, dict) else None
+                if not isinstance(changes, list) or not changes:
+                    return
+                self.wrote_file = True
             self.operations += 1
-            self.wrote_file |= name in _FILE_WRITES
 
     def reminder(self) -> str | None:
         if not self.open_items or self.checks >= _MAX_CHECKS:
