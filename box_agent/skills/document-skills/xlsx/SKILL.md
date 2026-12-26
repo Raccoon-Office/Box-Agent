@@ -107,7 +107,8 @@ finally:
 ### Excel table and AutoFilter compatibility
 
 - Never set `worksheet.auto_filter.ref` on a range that overlaps an Excel `Table` on the same worksheet. A table owns its own filter definition; writing both filters over the same cells creates an OOXML package that Excel repairs by deleting the table/filter.
-- For a formatted, filterable data region, prefer a `Table` and omit `worksheet.auto_filter.ref`:
+- Keep requested header rows fixed. With XlsxWriter and headers in row 1, data rows excluding headers, use `sheet.add_table(0, 0, len(rows), len(headers) - 1, options)`. Both end indices are inclusive and zero-based. If extra columns appear, correct the generator bounds and reopen the sheet. For an optional table, a plain formatted range with a filter can avoid repeated XML repairs.
+- For an openpyxl table, omit `worksheet.auto_filter.ref`. For example
   ```python
   table = Table(displayName="DataTable", ref="A1:C11")
   sheet.add_table(table)
@@ -119,6 +120,7 @@ finally:
 - On `invalid`, isolate the first failure, fix its cause and rerun the checks on the replacement. If the same failure persists, test a minimal example before rewriting. On `unverified` because no calculator (LibreOffice) is available, do not drive another spreadsheet app (Excel, Numbers, osascript/AppleScript), install one, or rerun the validator. Verify once in Python instead: reload with openpyxl, confirm each required cell holds the intended formula and that its references cover the right sheet, header column and full data range, and recompute the expected values from the source data with pandas. Then deliver and say that the formulas calculate when the file is opened and were checked by reference and independent recomputation, not by a calculator. For other `unverified` reasons, verify independently or disclose the gap. Never claim a failed or unchecked requirement passed. Separately verify date eligibility, chart data and requested layout.
 
 - Store quantities, rates and amounts as numbers, including CSV imports. Keep identifiers as text. Review `numeric_text` warnings even when formulas calculate. Include required numeric input totals in `--expect` to reject text cells.
+- Before debugging the calculation engine, look up the record ID in the saved sheet and compare the first mismatching row's inputs with the source. Titles and headers shift row numbers. Apply scenario edits only via `set_inputs` on temporary copies. Keep the baseline inputs unchanged.
 - When explaining a formula's behavior beyond the observed data, test the relevant combination of inputs. Add a named check to the same `--expect` file, e.g. `{"minimum_fee":{"set_inputs":[["Plan","B2",0]],"ranges":[["Plan","D2"]],"expected":5}}`. Each scenario recalculates a separate temporary .xlsx copy. Use existing input cells and formula outputs. Derive the expected result from the requested rule, then compare the explanation to the measured result. Never change the original to run a scenario.
 
 ## Reading and analyzing data

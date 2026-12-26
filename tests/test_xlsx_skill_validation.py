@@ -692,3 +692,13 @@ def test_invalid_scenario_range_does_not_launch_recalculation(tmp_path, monkeypa
     with pytest.raises(ValueError, match="B1"):
         VALIDATOR._scenario_total(path, [["Stock", "A1", 5]], [["Stock", "Stock!B1"]])
     assert load_workbook(path).active["A1"].value == 2
+
+
+def test_xlsx_table_example_uses_inclusive_bounds_and_separates_row_ids():
+    loader = SkillLoader(REPO_ROOT / "box_agent" / "skills")
+    loader.discover_skills()
+    skill = loader.get_skill("xlsx")
+    assert skill is not None
+    assert "sheet.add_table(0, 0, len(rows), len(headers) - 1, options)" in skill.content
+    assert "look up the record ID" in skill.content
+    assert "Keep the baseline inputs unchanged" in skill.content
