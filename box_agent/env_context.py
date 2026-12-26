@@ -32,6 +32,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .config import image_generation_enabled
+
 logger = logging.getLogger(__name__)
 
 _KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
@@ -557,6 +559,8 @@ def build_env_context_prompt(ctx: EnvContext | None) -> str:
     excluded: passthrough values must not be promoted into the model's
     high-priority context without explicit backend support.
     """
+    if ctx is not None and ctx.image_service is not None and not image_generation_enabled():
+        ctx = ctx.model_copy(update={"image_service": None})
     if ctx is None or ctx.is_empty():
         return ""
 

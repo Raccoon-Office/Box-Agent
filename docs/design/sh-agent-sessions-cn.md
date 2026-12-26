@@ -10,6 +10,12 @@
 - 工作目录为 `/data/box-agent/{user_id}/workspace/{workspace_id}/`。项目上传文件放在工作区的 `uploads/` 下。用户的 `BOX_AGENT_HOME` 为 `/data/box-agent/{user_id}/home/.box-agent/`，包含 config、skills、connectors、sessions 和 memory。同一用户多个会话可以共用工作区。后端根据登录身份校验工作区，将受控绝对路径作为 cwd 传给 Agent。会话文件、运行配置、工作文件分开保存。前端原样沿用 Agent 返回的 sessionId。配置显式 BOX_AGENT_HOME 时，[启动配置](../../box_agent/config.py) 中的默认 agent.workspace_dir 应位于该目录内。业务工作区通过 session/new 或 session/resume 的 cwd 单独指定。
 - [Session Log](../../box_agent/session_log.py) 是唯一持久会话状态来源。用户文件及会话数据跨实例保留。后端无需另存聊天正文或会话映射。授权凭证按当前登录态获取，不能从历史重建。
 
+### SH 实例的生图能力
+
+客户模型网关不提供生图服务。部署时在 **Box-Agent 进程**设置 `BOX_AGENT_IMAGE_GENERATION_ENABLED=0`，更新后重建用户实例。该开关优先于已配置的生图地址，关闭内置生图和生成式改图、已知 MCP 生图工具（`generate_image`、`seko_generate_image`）。读图、搜图、图表和已有素材排版继续可用。未设置时沿用原有行为，私有化标识本身不关闭生图。
+
+这是工具与提示词的能力控制。对于其他名称的第三方工具或独立脚本，部署方仍需按需配置准入和网络权限。
+
 ## 会话、问题与模型请求标识
 
 依据客户《身份认证与统一助手网关接入规范 V1.0》第 2.4 节。以下是 SH 对接约束，模型代理配置与计量适配单独验收。
