@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from box_agent.plugins import installed
+from box_agent.plugins import desktop_components, installed
 from box_agent.plugins.desktop_components import SKILLS, manage_component, migrate_builtins
 from box_agent.resource_paths import bundled_resource_dir
 from box_agent.plugins.standard_formats import PLUGIN_SCHEMA
@@ -278,7 +278,17 @@ def test_background_driver_update_keeps_legacy_settings_and_cannot_restore_remov
     assert not (profile / "installation.json").exists()
 
 
-def test_migrate_installed_guides_to_one_catalog_once(tmp_path):
+@pytest.mark.parametrize("bundled_browser", [True, False], ids=["full", "slim"])
+def test_migrate_installed_guides_to_one_catalog_once(tmp_path, monkeypatch, bundled_browser):
+    # Browser guides come from the runtime, independently of legacy downloads.
+    bundle = tmp_path / "bundle"
+    monkeypatch.setattr(desktop_components, "bundled_resource_dir", lambda name: bundle / name)
+    browser, = SKILLS["browser"]
+    if bundled_browser:
+        guide = bundle / "skills" / browser / "SKILL.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text(_guide(browser, "bundled"), encoding="utf-8")
+
     old = tmp_path / "plugins/skills"
     video = old / "hyperframes-video"
     _put(video / "video-plugin.json", {"plugin": "video", "skill": video.name, "archiveVersion": "v2"})
@@ -313,6 +323,10 @@ def test_migrate_installed_guides_to_one_catalog_once(tmp_path):
         assert not (root / "mcp.json").exists()
         assert records[component]["source"] == "builtin"
         assert inspect_standard_plugin(root) == records[component]["plan"]
+        if component == "browser" and not bundled_browser:
+            assert records[component]["plan"]["skills"] == []
+            assert not (root / "skills" / browser).exists()
+            continue
         for name in names:
             assert (root / "skills" / name / "SKILL.md").is_file()
     assert (tmp_path / "plugins/packages/video/root/skills/hyperframes-video/SKILL.md").read_text() == _guide(video.name, "original")
@@ -412,10 +426,16 @@ def test_missing_package_is_repairable_without_touching_shared_data(tmp_path, co
     assert _get(package / "data/user") == "keep"
 
 
-def test_real_video_guides_keep_their_contents_and_references(tmp_path):
+def test_video_guides_keep_their_contents_and_references(tmp_path):
     source = bundled_resource_dir("skills")
     staging = tmp_path / "plugins/.video-abcdef"
     video, director = SKILLS["video"]
+    # Slim distributions install both guides from a downloaded archive.
+    if not (source / video).exists() and not (source / director).exists():
+        source = tmp_path / "download"
+        for name in (video, director):
+            _put(source / name / "references/storyboard.json", {"owner": name, "frames": 3})
+            (source / name / "SKILL.md").write_text(_guide(name, "See references/storyboard.json"), encoding="utf-8")
     shutil.copytree(source / video, staging / video)
     shutil.copytree(source / director, staging / video / director)
     _put(staging / video / "video-plugin.json", {"plugin": "video", "skill": video})
