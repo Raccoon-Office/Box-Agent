@@ -32,7 +32,9 @@ def test_todo_contract_has_no_policy_switch(tools):
     assert {"enable_plan", "todo_active_policy"}.isdisjoint(ToolsConfig.model_fields)
     params = tools.write.to_schema()["input_schema"]
     assert params == tools.write.to_openai_schema()["function"]["parameters"]
-    assert set(params["properties"]) == {"action", "todos"}
+    assert set(params["properties"]) == {"action", "todos", "criteria"}
+    assert params["required"] == ["action", "todos"]
+    assert params["properties"]["criteria"]["maxItems"] == 50
     assert "Omit on create" in params["properties"]["todos"]["items"]["properties"]["id"]["description"]
     description = tools.write.description
     assert "plan_write" not in description

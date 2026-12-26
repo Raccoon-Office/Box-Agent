@@ -14,10 +14,11 @@ import sys
 import tempfile
 
 from ...resource_paths import bundled_resource_dir
-from ..base import ToolResult
+from ..base import ToolInvocationContext, ToolResult
 from ..jupyter_tool import _communicate_sandbox_process, _create_sandbox_process
 from .read_tool import ReadTool
 from .table_validation import _open_regular, fingerprint
+from .validate_table_tool import TableCompletionGate
 
 
 @dataclass(frozen=True)
@@ -40,18 +41,65 @@ class ExcelReview:
 
 def _next_step(report: dict) -> str:
     if report["status"] != "valid":
+        if any(issue.get("code") == "saved_cache_mismatch" for issue in report["issues"]):
+            return ("原件已有的公式缓存与重算值或类型不一致。若重算正确，请在生成时移除错误缓存或写入正确数值，"
+                    "保留公式，勿用全表合计填充各组。复验修改后的文件。")
         return ("本次未通过。先核对 issues 和 formula_check 中的首个差异，修正文件或参数后再用 "
                 "verify_excel 核对。仅传路径无法复核业务规则。")
     if not isinstance(report.get("business"), dict):
         return ("结构检查通过，未做业务逐行比对。若需核对原始数据，直接给 verify_excel 补 "
                 "source、sheet、key、rules，分组和图表可加 summary。无需另装计算器或写校验脚本。")
-    return ("已按原始数据逐行回读，business 所列规则已完成独立核验。对照用户要求核对规则和说明文字，只补查缺项。"
-            "文件与输入未变时不要另写脚本复算已通过项。只有要求未满足或发现具体缺陷时才修改工作簿。"
-            "否则保留当前版本并交付，无需额外美化或另做副本。")
+    return ("所列规则已按源数据逐行独立核验。对照用户要求核对规则和说明文字，只补查缺项。"
+            "文件与输入未变时不要另写脚本。再次操作前明确哪项要求未满足、具体缺陷和证据。"
+            "若已满足，保留当前版本并交付，无需美化、额外预览或另做副本。")
+
+
+def _acceptance(report: dict, context: ToolInvocationContext | None, source: Path | None, digest: str) -> dict:
+    """Separate observed facts from judgments. Never cache the current run's plan."""
+    verified, review = [], []
+    result = {"verified": verified, "review": review}
+    if context and context.execution_review and context.execution_review.criteria:
+        result["criteria"] = dict(enumerate(context.execution_review.criteria))
+    if report["status"] != "valid":
+        review.append("先处理 issues 或未核实的计算。")
+        for issue in report.get("issues", []):
+            if issue.get("code") == "saved_cache_mismatch":
+                result["defect"] = f"{issue['sheet']}!{issue['cell']} 原件缓存与重算值或类型不同"
+                break
+    else:
+        verified.append("sheets")
+    business = report.get("business")
+    if report["status"] == "valid" and isinstance(business, dict):
+        verified.extend(["headers", "source_rows", "rules"])
+        if business.get("groups"):
+            verified.append("groups")
+        if business.get("chart"):
+            verified.append("chart_links")
+    if source and context:
+        for gate in context.capability_gates:
+            if not isinstance(gate, TableCompletionGate):
+                continue
+            status = gate.input_status(source, digest)
+            if status == "validated":
+                verified.append("source_scan_unchanged")
+            elif status == "missing":
+                review.append("源表尚无正式校验。使用 validate_table 传入字段规则并设 dry_run=false，试运行不算正式校验。")
+            elif status in {"changed", "invalid"}:
+                review.append("源表内容已变或校验有误，请核对源表报告。")
+    if "text_review" in report:
+        review.append("直接对照 text_review 与规则。说明内容须自行判断，不能据数值通过判定说明正确。")
+        if isinstance(business, dict) and business.get("boundary_examples"):
+            review.append("用 boundary_examples 检查多个边界同时成立时的说明。override 是假设输入，results 是规则演算，非原表结果。")
+        if report["text_review"].get("truncated"):
+            review.append("文字截断，只补读遗漏的说明。")
+        if "text_formulas" in report:
+            review.append("text_formulas 是说明页实际执行的公式，检查是否误把公式示例当作计算。")
+    return result
 
 
 class VerifyExcelTool(ReadTool):
     aliases = ()
+    uses_invocation_context = True
     max_result_size_chars = None
 
     def __init__(
@@ -200,7 +248,11 @@ class VerifyExcelTool(ReadTool):
             raise ValueError(details[-1][:400] if details else f"Excel verifier exited with {proc.returncode}")
         return json.loads(out)
 
-    async def execute(self, path: str, refresh: bool = False, **checks) -> ToolResult:
+    async def _invoke_validated(self, arguments: dict, *, context: ToolInvocationContext | None) -> ToolResult:
+        return await self.execute(**arguments, context=context)
+
+    async def execute(self, path: str, refresh: bool = False, *, context: ToolInvocationContext | None = None,
+                      **checks) -> ToolResult:
         required = {"source", "sheet", "key", "rules"}
         if (required | {"summary"}) & checks.keys() and not required <= checks.keys():
             return ToolResult(success=False, error="Provide source, sheet, key and rules together for a row check.")
@@ -238,6 +290,7 @@ class VerifyExcelTool(ReadTool):
                     inputs = tuple((path if k == "path" else checks[k], original, digests[k])
                                    for k, original in files.items())
                     self._last = _Evidence(key, digests["path"], json.dumps(report), data, inputs)
+            report["acceptance"] = _acceptance(report, context, files.get("source"), digests.get("source", ""))
             report.update(file=path, reused=reused, next_step=_next_step(report))
             valid = report["status"] == "valid"
             result = ToolResult(

@@ -46,6 +46,69 @@ def _charts(book):
                 yield {"sheet": sheet.title, "chart": index, **refs}
 
 
+def _saved_cache(path, book, calculated, issues):
+    """A viewer may use saved results without recalculating. Empty caches are normal."""
+    saved = load_workbook(path, data_only=True)
+    present = missing = 0
+    try:
+        for sheet in book.worksheets:
+            if sheet.title not in calculated.sheetnames:
+                if any(cell.data_type == "f" for cell in sheet._cells.values()):
+                    issues.append({"code": "missing_recalculated_sheet", "sheet": sheet.title})
+                continue
+            mismatch = None
+            for cell in sheet._cells.values():
+                if cell.data_type != "f":
+                    continue
+                actual = calculated[sheet.title][cell.coordinate].value
+                if type(actual) not in (int, float):
+                    continue
+                cached = saved[sheet.title][cell.coordinate].value
+                if cached is None:
+                    missing += 1
+                    continue
+                present += 1
+                if type(cached) in (int, float) and abs(cached - actual) <= 1e-7:
+                    continue
+                if mismatch is None:
+                    mismatch = {
+                        "code": "saved_cache_mismatch", "sheet": sheet.title, "cell": cell.coordinate,
+                        "cached": cached if type(cached) in (int, float) else str(cached)[:80],
+                        "recalculated": actual, "count": 0,
+                    }
+                    issues.append(mismatch)
+                mismatch["count"] += 1
+    finally:
+        saved.close()
+    return {"present": present, "absent": missing}
+
+
+def boundary_examples(expressions, records, key):
+    """Combine observed zeros with negative results, without changing the workbook."""
+    zeros = set()
+    negative = []
+    for row in records:
+        values = expressions.evaluate(row)
+        zeros.update(name for name in expressions.fields if values[name] == 0)
+        if any(values[name] < 0 for name, _ in expressions.steps):
+            negative.append((row, values))
+    examples = []
+    for field in sorted(zeros - {key})[:12]:
+        for row, original in negative:
+            if original[field] == 0:
+                continue
+            try:
+                changed = expressions.evaluate({**row, field: "0"})
+            except ValueError:
+                continue  # Valid records need not make every synthetic combination legal.
+            results = {name: float(changed[name]) for name, _ in expressions.steps}
+            if min(results.values()) < 0 and any(changed[name] != original[name] for name in results):
+                examples.append({"key": row[key][:80], "override": {field: 0}, "results": results})
+                break
+    examples.sort(key=lambda case: 0 not in case["results"].values())
+    return examples[:2]
+
+
 def _index(sheet, key, fields, *, summary=False):
     """Locate by real header names and unique IDs, including reordered detail rows."""
     candidates = sorted(r for (r, _), c in sheet._cells.items() if c.value == key)
@@ -138,6 +201,7 @@ def _check_rows(book, calculated, options, charts, issues):
                       or ("chart" in group and group["chart"] not in group["sum"])):
             raise ValueError("summary.by must name a source field, sum derived fields and chart one of those sums")
         seen = set()
+        edge_rows = {}
         for record in reader:
             identity = record[key]
             if None in record or None in record.values() or not identity.strip() or identity in seen:
@@ -149,6 +213,12 @@ def _check_rows(book, calculated, options, charts, issues):
                 values = expressions.evaluate(record)
             except ValueError as exc:
                 raise ValueError(f"{key}={identity[:80]}: {exc}") from exc
+            if "text_sheet" in options:
+                for field in expressions.fields:
+                    if values[field] == 0:
+                        edge_rows.setdefault(field, record)
+                if any(values[name] < 0 for name in rules):
+                    edge_rows.setdefault(None, record)
             for field in headers:
                 compare(detail, rows[identity], columns, field, identity, values.get(field, record[field]), formula=False)
             for field in rules:
@@ -163,6 +233,8 @@ def _check_rows(book, calculated, options, charts, issues):
     result = {"rows": len(seen), "headers": list(columns), "fields": list(rules),
               "sheet": detail.title, "key": key, "rules": rules,
               "totals": {name: float(value) for name, value in totals.items()}}
+    if edge_rows and len(rules) <= 12:
+        result["boundary_examples"] = boundary_examples(expressions, edge_rows.values(), key)
     if group:
         sheet, by = book[group["sheet"]], group["by"]
         cols, ids, header = _index(sheet, by, [by, *group["sum"]], summary=True)
@@ -220,6 +292,14 @@ def verify(options):
         if title := options.get("text_sheet"):
             if title in report["formulas_by_sheet"]:
                 report["text_review"] = _text_review(book[title])
+                if report["formulas_by_sheet"][title]:
+                    examples = {}
+                    for cell in book[title]._cells.values():
+                        if cell.data_type == "f":
+                            examples[cell.coordinate] = str(cell.value)[:180]
+                            if len(examples) == 5:
+                                break
+                    report["text_formulas"] = examples
             else:
                 issues.append({"code": "missing_text_sheet", "sheet": title})
         if "source" in options:
@@ -228,6 +308,8 @@ def verify(options):
             except (ValueError, KeyError, ArithmeticError, SyntaxError, csv.Error) as exc:
                 report["business"] = "incomplete"
                 issues.append({"code": "invalid_comparison", "message": str(exc)[:400]})
+        if calculated is not None:
+            report["saved_cache"] = _saved_cache(options["path"], book, calculated, issues)
         return report
 
     result = validate_workbook(options["path"], preserve=options.get("preserve"),

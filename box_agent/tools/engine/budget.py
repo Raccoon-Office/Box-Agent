@@ -308,10 +308,11 @@ class ToolBudgetState:
                 unseen.append(msg)
         if not unseen:
             return
-        if any(
-            getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
-            for msg in unseen
-        ):
+        latest = next((msg for msg in reversed(unseen)
+                       if getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
+                       and getattr(msg, "is_user_request", True)), None)
+        if latest is not None:
+            self.execution_review.observe_request(latest)
             self._failed_operations.clear()
             self._stalled_skill_steps = 0
             self._last_skill_step = ()

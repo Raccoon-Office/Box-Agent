@@ -119,6 +119,51 @@ async def test_verify_rechecks_permissions_and_uses_no_workspace_scripts(tmp_pat
     assert (await tool.invoke({"path": "file.xlsx"})).success
 
 
+@pytest.mark.asyncio
+async def test_reuse_rechecks_current_requirements_and_source_scan(tmp_path, example, monkeypatch):
+    from box_agent.schema import Message
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+    from box_agent.tools.execution_result_tool import ExecutionReview
+    from box_agent.tools.file.validate_table_tool import ValidateTableTool
+
+    validator = ValidateTableTool(str(tmp_path))
+    request = Message(role="user", content="按 input.csv 汇总并保留原件")
+    gate = await validator.create_completion_gate(CompletionContext((request,), lambda: False))
+    review = ExecutionReview()
+    review.observe_request(request)
+    review.record_criteria(["汇总", "保留原件"])
+    fields = {name: {"type": "text"} for name in ["id", "team", "qty", "price", "used"]}
+    scan = {"path": "input.csv", "fields": fields}
+    tc = ToolInvocationContext(completion_gate=gate)
+    assert (await validator.invoke({**scan, "dry_run": True}, context=tc)).success
+    tool = _tool(tmp_path)
+    calls = []
+
+    async def inspect(directory):
+        calls.append(directory)
+        return {"status": "valid", "issues": [], "business": {"rows": 2, "groups": 2},
+                "text_review": {"cells": {"A1": "read me"}, "truncated": True}}
+
+    monkeypatch.setattr(tool, "_run", inspect)
+    context = ToolInvocationContext(execution_review=review, capability_gates=(gate,))
+    first = await tool.invoke(example, context=context)
+    evidence = first.raw_output["acceptance"]
+    assert first.success and evidence["criteria"] == {0: "汇总", 1: "保留原件"}
+    assert "groups" in evidence["verified"] and "chart_links" not in evidence["verified"]
+    assert "dry_run=false" in str(evidence["review"]) and "截断" in str(evidence["review"])
+    assert (await gate.check()).code == "TABLE_VALIDATION_MISSING"
+    assert (await validator.invoke(scan, context=tc)).success
+    review.observe_request(Message(role="user", content="继续检查"))
+    second = await tool.invoke(example, context=context)
+    assert len(calls) == 1 and second.raw_output["reused"] == "report"
+    updated = second.raw_output["acceptance"]
+    assert "criteria" not in updated and "dry_run" not in str(updated["review"])
+    assert "source_scan_unchanged" in updated["verified"]
+    assert gate.input_status(tmp_path / "input.csv", "changed") == "changed"
+    assert "source_scan_unchanged" not in evidence["verified"]
+
+
 @pytest.mark.parametrize("version", [1, 2, 3])
 def test_excel_is_delivered_on_skill_activation(tmp_path, version):
     tool = _tool(tmp_path)
@@ -197,6 +242,60 @@ def test_verification_reports_formula_counts_without_certifying_prose(measured, 
     assert report["formulas_by_sheet"] == {"销售": 4, "By team": 2, "Notes": 0}
     assert sum(report["formulas_by_sheet"].values()) == report["formula_check"]["count"]
     assert "explanatory text" in report["not_checked"]
+
+
+@pytest.mark.parametrize("cached,valid", [(None, True), (10, True), (0, False), (9.99, False), ("10", False)])
+def test_saved_formula_cache_is_checked_separately_from_recalculation(measured, verifier, cached, valid):
+    from zipfile import ZipFile
+    from xml.etree import ElementTree as ET
+
+    path, options, _ = measured
+    if cached is not None:
+        with ZipFile(path) as src:
+            parts = {key: src.read(key) for key in src.namelist()}
+        name = "xl/worksheets/sheet2.xml"
+        root = ET.fromstring(parts[name])
+        cell = root.find(".//{*}c[@r='B4']")
+        if isinstance(cached, str):
+            cell.set("t", "str")
+        cell.find("{*}v").text = str(cached)
+        parts[name] = ET.tostring(root)
+        with ZipFile(path, "w") as dest:
+            for key, data in parts.items():
+                dest.writestr(key, data)
+    before = path.read_bytes()
+    result = verifier.verify(options)
+    assert path.read_bytes() == before
+    assert result["formula_check"]["errors"] == 0
+    assert result["status"] == ("valid" if valid else "invalid")
+    assert result["saved_cache"]["present"] == int(cached is not None)
+    if not valid:
+        issue, = result["issues"]
+        assert issue["code"] == "saved_cache_mismatch" and issue["cell"] == "B4"
+        assert issue["cached"] == cached and issue["recalculated"] == 10
+
+
+def test_explanations_include_a_bounded_combined_rule_example(measured, verifier):
+    path, options, values = measured
+    book = load_workbook(path)
+    book.create_sheet("Notes").append(["量为零就不计费", "=A1"])
+    book.save(path)
+    options["text_sheet"] = "Notes"
+    options["rules"] = {"available": "qty - used", "amount": "max(0, price - available)"}
+    records = [{"id": "A", "qty": "1", "used": "4", "price": "2"},
+               {"id": "B", "qty": "4", "used": "1", "price": "0"}]
+    rules = verifier.RowRules(options["rules"], list(records[0]))
+    samples = verifier.boundary_examples(rules, records, "id")
+    assert any(s["key"] == "A" and s["override"] == {"price": 0}
+               and s["results"] == {"available": -3, "amount": 3} for s in samples)
+    assert records[0]["price"] == "2"
+    report = verifier.verify(options)
+    assert report["text_review"]["cells"]["A1"] == "量为零就不计费"
+    assert report["text_formulas"]["B1"] == "=A1"
+    assert {"code": "missing_recalculated_sheet", "sheet": "Notes"} in report["issues"]
+    assert "explanatory text" in report["not_checked"]
+    values.create_sheet("Notes")["B1"] = "量为零就不计费"
+    assert not any(i["code"] == "missing_recalculated_sheet" for i in verifier.verify(options)["issues"])
 
 
 @pytest.mark.parametrize("change, expected", [

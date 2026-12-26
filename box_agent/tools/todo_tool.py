@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..session_log import run_session_write
-from .base import Tool, ToolResult
+from .base import Tool, ToolInvocationContext, ToolResult
 
 if TYPE_CHECKING:
     from ..session_log import SessionLog
@@ -308,6 +308,8 @@ class TodoStore:
 class TodoWriteTool(Tool):
     """Append tasks or update existing tasks by ID in one validated batch."""
 
+    uses_invocation_context = True
+
     def __init__(self, store: TodoStore):
         self._store = store
         self._session_log: SessionLog | None = None
@@ -349,6 +351,11 @@ class TodoWriteTool(Tool):
             "required": ["action", "todos"],
             "properties": {
                 "action": {"type": "string", "enum": ["create", "update"]},
+                "criteria": {
+                    "type": "array", "maxItems": 50, "items": {"type": "string", "maxLength": 240},
+                    "description": "First plan: short verbatim user excerpts, one per deliverable requirement. "
+                                   "Zero-based criterion_index, independent of todo IDs. Later only append omissions.",
+                },
                 "todos": {
                     "type": "array", "minItems": 1,
                     "items": {
@@ -370,6 +377,13 @@ class TodoWriteTool(Tool):
                 },
             },
         }
+
+    async def _invoke_validated(self, arguments: dict, *, context: ToolInvocationContext | None) -> ToolResult:
+        result = await self.execute(arguments["action"], arguments["todos"])
+        if result.success and context is not None and context.execution_review and arguments.get("criteria"):
+            note = context.execution_review.record_criteria(arguments["criteria"])
+            result.model_context = (note + "\n" + result.model_context)[:_MAX_TODO_MODEL_CONTEXT_CHARS]
+        return result
 
     async def execute(self, action: str, todos: list[dict]) -> ToolResult:
         try:

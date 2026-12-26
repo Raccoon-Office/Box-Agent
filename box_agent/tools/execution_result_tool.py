@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..input_context import original_request
 from .base import Tool, ToolInvocationContext, ToolResult
 
 _OUTCOMES = ("completed", "partial", "blocked", "needs_input")
@@ -62,7 +64,7 @@ def _json_report(content: str) -> dict[str, Any]:
 
 @dataclass
 class ExecutionReview:
-    """Run-local record of required checks the agent itself reported as failed."""
+    """Keep request excerpts and failed checks separate from the mutable work plan."""
 
     pending: dict[str, set[str]] = field(default_factory=dict)
     verified: set[str] = field(default_factory=set)
@@ -71,6 +73,47 @@ class ExecutionReview:
     recovered: set[str] = field(default_factory=set)
     # Next line expected from a paged read of each output.
     _read_to: dict[str, int] = field(default_factory=dict)
+    criteria: list[str] = field(default_factory=list)
+    _request: str = field(default="", repr=False)
+    _earlier_criteria: set[str] = field(default_factory=set)
+    _defects: dict[str, str] = field(default_factory=dict)
+    _workspace: str = ""
+
+    def _output_key(self, reference: str) -> str:
+        return os.path.normcase(os.path.normpath(os.path.join(self._workspace, reference)))
+
+    def observe_request(self, message: Any) -> None:
+        """Only the user's text can anchor criteria, not injected context or attachments."""
+        facts = getattr(message, "input_facts", None) or {}
+        blocks = facts.get("blocks", getattr(message, "content", ""))
+        text = blocks if isinstance(blocks, str) else "\n".join(
+            b["text"] for b in blocks or () if isinstance(b, dict) and b.get("type") == "text"
+        )
+        request = original_request(text, facts.get("context", {}))
+        if request != self._request:
+            # A correction may retire an old requirement. Allow unchanged excerpts
+            # to be carried forward explicitly without binding a stale checklist.
+            self._earlier_criteria = set(self.criteria)
+            self._request = request
+            self.criteria.clear()
+
+    def record_criteria(self, excerpts: list[str]) -> str:
+        """Append omissions without renumbering or promoting a self-selected task."""
+        ignored = False
+        for excerpt in excerpts:
+            quote = excerpt.strip()
+            if quote in self.criteria:
+                continue
+            if (not quote or len(self.criteria) >= 50
+                    or (quote not in self._request and quote not in self._earlier_criteria)):
+                ignored = True
+                continue
+            self.criteria.append(quote)
+        note = "未采纳非用户原话、空白或超出上限的条目。核对原始要求，不要为此重建待办。" if ignored else ""
+        if not self.criteria:
+            return note
+        numbered = json.dumps(dict(enumerate(self.criteria)), ensure_ascii=False)
+        return note + "用户验收条目（与待办编号无关，补漏只追加），最终按这些 criterion_index 逐项提供证据。\n" + numbered
 
     def _invalidate(self) -> None:
         """A possible edit makes earlier inspections and passing reruns stale."""
@@ -98,6 +141,14 @@ class ExecutionReview:
         elif name in {"read_file", "validate_table", "verify_excel", "inspect_images"}:
             refs = self._matching(args.get("image_paths") or [args.get("path")], workspace)
             meta = getattr(result, "raw_output", None) or {}
+            if name == "verify_excel" and isinstance(args.get("path"), str):
+                self._workspace = workspace or ""
+                path = self._output_key(args["path"])
+                problem = (meta.get("acceptance") or {}).get("defect")
+                if problem:
+                    self._defects[path] = problem
+                elif result.success and meta.get("saved_cache") is not None:
+                    self._defects.pop(path, None)
             if not result.success:
                 self.verified -= refs
             elif name == "read_file":
@@ -162,7 +213,23 @@ class ExecutionReview:
                         self._read_to.pop(ref, None)
                     # Only a rerun after this report can answer it.
                     self.recovered.clear()
-        if arguments["outcome"] != "completed" or not self.pending:
+        if arguments["outcome"] != "completed" or not result.success:
+            return result
+        if self.criteria:
+            reported = {item["criterion_index"] for item in arguments["criteria_evaluations"]}
+            missing = {i: text for i, text in enumerate(self.criteria) if i not in reported}
+            extra = sorted(reported - set(range(len(self.criteria))))
+            if missing or extra:
+                return ToolResult(success=False, error=(
+                    f"按首次规划的 criterion_index 核对。漏报 {json.dumps(missing, ensure_ascii=False)}，"
+                    f"未登记编号 {extra}。已有证据直接复用，只补查缺项。尚未满足时如实报告 partial。"
+                ))
+        for path in outputs:
+            if problem := self._defects.get(self._output_key(path)):
+                return ToolResult(success=False, error=(
+                    f"{path} 最近一次核验有明确问题：{problem}。请修复后核验当前文件，或报告 partial 和限制。"
+                ))
+        if not self.pending:
             return result
         passed = {
             c["name"]: {c["reference"]} if c.get("reference") else outputs

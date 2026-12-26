@@ -199,6 +199,17 @@ class TableCompletionGate:
             return CompletionIssue("TABLE_MOVE_UNVERIFIED", f"{target}: {exc}", False)
         return None
 
+    def input_status(self, path: Path, digest: str) -> str | None:
+        """Report existing evidence only. A preview does not register a source scan."""
+        if path not in self.sources or self.source_modes.get(path, "input") != "input":
+            return None
+        receipt = self.original_receipts.get(path)
+        if receipt is None or not receipt.complete:
+            return "missing"
+        if receipt.source_sha256 != digest or self.sources[path] != digest:
+            return "changed"
+        return "validated" if receipt.valid else "invalid"
+
     async def check(self) -> CompletionIssue | None:
         """Check every declared table; undone operations outrank advisory findings.
 
