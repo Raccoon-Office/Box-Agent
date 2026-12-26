@@ -131,15 +131,15 @@ class SkillRuntime:
         caller = record is not None and record.source == "caller"
         validation = self._reference_validation
         timed_out = validation is not None and validation.timed_out
+        selected = name in self.selected_names
+        first_input = selected and record is None
         if reader is None:
             # Hosts may supply input without exposing get_skill. A loader alone
             # does not authorize replay of an earlier tool read.
-            selected = name in self.selected_names
-            first_input = selected and record is None
             return caller or first_input or (
                 self.loader is not None and not timed_out and (selected or name in self.restoring_names)
             )
-        if timed_out:
+        if timed_out and not first_input:
             return False
         return reader.check_access(
             name, caller=caller, catalog=validation.catalog if validation else None, refresh=validation is None,

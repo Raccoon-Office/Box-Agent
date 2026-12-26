@@ -799,7 +799,10 @@ def test_validation_timeout_prevents_selected_and_restored_loader_replay(tmp_pat
     validation = runtime.validate_references(("analysis", "slides"))
     with runtime.reference_scope(replace(validation, timed_out=True)):
         assert not runtime.allows_reference(reader, "analysis")
-        assert runtime.allows_reference(reader, "slides") == (not with_reader)
+        assert runtime.allows_reference(reader, "slides")
+        if with_reader:
+            blocked = GetSkillTool(runtime.loader, blocked_skill_names={"slides"})
+            assert not runtime.allows_reference(blocked, "slides")
     read(context, history, "slides")
     with runtime.reference_scope(replace(validation, timed_out=True)):
         assert not runtime.allows_reference(reader, "slides")
