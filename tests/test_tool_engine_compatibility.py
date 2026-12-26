@@ -70,7 +70,7 @@ _ALWAYS_WORKSPACE = {
     "publish_artifact", "read_video",
 }
 _FILES = {
-    "read_file", "query_jsonl", "validate_table", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
+    "read_file", "query_jsonl", "validate_table", "verify_excel", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
     "read_email", "extract_email_attachment",
 }
 _BASH = {"bash", "bash_output", "bash_kill"}
@@ -229,7 +229,7 @@ _C5_DISCOVERABLE = {
     "todo_read", "todo_write", "goal_read", "goal_write",
     "memory_read", "memory_search", "memory_write", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction", "obsidian_create_note",
     "obsidian_update_note", "obsidian_daily_note", "search_skillhub", "install_skillhub_skill",
-    "validate_table",
+    "validate_table", "verify_excel",
 }
 
 
@@ -496,6 +496,9 @@ def _assert_schema_contract(tools, profile):
     expected["read_video"] = deepcopy(_VIDEO_SCHEMA)
     expected.update(json.loads(
         (Path(__file__).parent / "fixtures/tool_engine/table_validation_schema.json").read_text(encoding="utf-8")
+    ))
+    expected.update(json.loads(
+        (Path(__file__).parent / "fixtures/tool_engine/verify_excel_schema.json").read_text(encoding="utf-8")
     ))
     expected["get_skill"]["schema"]["description"] = (
         "Read a Skill's method and resource paths. Follow next_offset with the returned revision "

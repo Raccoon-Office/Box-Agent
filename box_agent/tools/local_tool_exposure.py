@@ -28,6 +28,7 @@ _COMMON_DISCOVERABLE_LOCAL_NAMES = frozenset({
     # Delivered once a table completion gate detects an explicit CSV/TSV input;
     # the same detection enforces validation, so exposure and gate cannot diverge.
     "validate_table",
+    "verify_excel",
 })
 
 # V1 discovers Todo until a list exists. V2 offers registered Todo tools from the first request.
@@ -60,7 +61,7 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
     "ppt-fast": frozenset({"append_file", "query_jsonl", "report_execution_result"}),
     "docx": frozenset({"append_file", "report_execution_result"}),
     "pdf": frozenset({"append_file", "report_execution_result"}),
-    "xlsx": frozenset({"query_jsonl", "report_execution_result"}),
+    "xlsx": frozenset({"query_jsonl", "report_execution_result", "verify_excel"}),
     "hyperframes-video": frozenset({"append_file"}),
     "hyperframes-video-director": frozenset({"append_file"}),
     "obsidian": frozenset({"obsidian_create_note", "obsidian_update_note", "obsidian_daily_note"}),

@@ -48,7 +48,7 @@ def ranges_overlap(left: str, right: str) -> bool:
     )
 
 
-def _recalculate(path: Path, stack: ExitStack):
+def _recalculate(path: Path, stack: ExitStack, *, output_dir: Path | None = None):
     executable = (
         shutil.which(os.environ.get("BOX_AGENT_SOFFICE", ""))
         or shutil.which("soffice")
@@ -57,7 +57,8 @@ def _recalculate(path: Path, stack: ExitStack):
     if path.suffix.lower() != ".xlsx" or not executable:
         raise ValueError("formula verification requires .xlsx and LibreOffice")
     temp = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-    target = temp / f"{path.stem}.xlsx"
+    destination = output_dir or temp
+    target = destination / f"{path.stem}.xlsx"
     # Calc otherwise trusts stale OOXML caches. Force recalculation only in this profile.
     profile = temp / "profile"
     (profile / "user").mkdir(parents=True)
@@ -72,7 +73,7 @@ def _recalculate(path: Path, stack: ExitStack):
         [
             executable, f"-env:UserInstallation={profile.as_uri()}",
             "--headless", "--norestore", "--convert-to", "xlsx",
-            "--outdir", str(temp), str(path.resolve()),
+            "--outdir", str(destination), str(path.resolve()),
         ],
         check=True, timeout=60, capture_output=True,
     )
@@ -326,7 +327,8 @@ def _chart_reference_issues(sheet):
 
 
 def validate_workbook(
-    filename: str | Path, expected: dict | None = None, preserve: str | Path | None = None
+    filename: str | Path, expected: dict | None = None, preserve: str | Path | None = None,
+    *, inspect=None, recalculate=None,
 ) -> dict[str, Any]:
     """Compare detail ranges to source totals independently of in-file summaries."""
     path = Path(filename)
@@ -417,7 +419,7 @@ def validate_workbook(
         formula_check = {"status": "not_applicable", "count": len(formulas), "errors": 0}
         if formulas:
             try:
-                calculated = _recalculate(path, stack)
+                calculated = (recalculate or _recalculate)(path, stack)
                 formula_check["status"] = "calculated"
                 for title, coordinate in formulas:
                     result = calculated[title][coordinate]
@@ -432,6 +434,9 @@ def validate_workbook(
                         formula_check.update(status="unverified", reason="missing formula results")
             except Exception as exc:
                 formula_check.update(status="unverified", reason=str(exc))
+
+        # A caller can compare the very same in-memory calculation with original rows.
+        details = inspect(workbook, calculated, issues) if inspect else {}
 
         # Retain at most one edited calculation per invocation for adjacent output blocks.
         scenario = stack.enter_context(ExitStack())
@@ -523,6 +528,7 @@ def validate_workbook(
         }] if numeric_text else [],
         "formula_check": formula_check,
         "totals": totals,
+        **details,
     }
 
 

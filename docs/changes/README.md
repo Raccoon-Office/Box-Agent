@@ -6,6 +6,30 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-26 — Saved Excel verification
+
+[PR #572](https://github.com/Raccoon-Office/Box-Agent/pull/572) adds
+`verify_excel` to the file tools. Activating the [xlsx Skill](../../box_agent/skills/document-skills/xlsx/SKILL.md)
+supplies its schema. A path alone checks the saved structure and recalculates
+formulas on a copy. CSV/TSV row checks also require the original source,
+the sheet, a unique key and numeric rules. Optional grouped sums and chart
+references use those same source records. The Agent chooses the rules and
+remains responsible for requirements outside the declared comparisons.
+
+The tool checks read permissions on every call and uses the managed Python
+runtime with openpyxl. Recalculation requires LibreOffice. An unavailable
+calculator leaves formulas unverified and the Agent can continue. The last
+successful report and up to 4 MiB of recalculated workbook data stay in
+memory per tool instance. Identical inputs and checks can reuse the report.
+A change to the workbook or `refresh: true` requires a new calculation.
+Use fresh calculations for volatile inputs. The command-line validator
+remains available for explicit scenarios.
+
+See [regressions](../../tests/test_verify_excel_tool.py) and
+[tool contracts](../../tests/test_tool_engine_compatibility.py).
+Ship or revert tool registration, worker scripts and Skill instructions together.
+No ACP or session migration is required.
+
 ## 2026-12-25 — Concurrent tool groups
 
 The [tool workflow](../design/tool-skill-workflows.md#同一条回复中的工具调度)

@@ -95,7 +95,7 @@ class ExecutionReview:
             self._invalidate()
         elif name in {"bash", "execute_code"}:
             self._observe_command(args, result, workspace, unchanged)
-        elif name in {"read_file", "validate_table", "inspect_images"}:
+        elif name in {"read_file", "validate_table", "verify_excel", "inspect_images"}:
             refs = self._matching(args.get("image_paths") or [args.get("path")], workspace)
             meta = getattr(result, "raw_output", None) or {}
             if not result.success:

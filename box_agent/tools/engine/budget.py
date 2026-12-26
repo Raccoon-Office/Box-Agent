@@ -747,6 +747,12 @@ class ToolBudgetState:
         if not self.deliverable_verified_since_write:
             return
 
+        if tool_name == "verify_excel":
+            inspected = resolve_deliverable_path(arguments.get("path"), workspace_dir)
+            if inspected in self.deliverable_verified_since_write:
+                self.deliverable_verified_since_write[inspected] = bool(result.success and keys)
+            return
+
         # A failed command may have no post-run snapshot. Only granting a
         # successful check requires evidence that the invocation made no edits.
         if tool_name in {"bash", "execute_code"}:
