@@ -2234,7 +2234,8 @@ async def _run_agent_loop_impl(
                         if cancelled():
                             break
                         generated_output |= bool(
-                            chunk.delta or chunk.tool_calls or chunk.type == "finish"
+                            chunk.delta or chunk.tool_calls
+                            or (chunk.type == "finish" and chunk.finish_reason != "provider_stale")
                             or (chunk.activity or {}).get("phase") == "tool_arguments"
                         )
                         # A stream can enter recovery after output but before its finish event.

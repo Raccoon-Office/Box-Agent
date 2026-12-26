@@ -163,6 +163,24 @@ async def test_recovery_does_not_repeat_progress_check(mode, status):
         assert all("待办进度核对" not in str(m.content) for m in llm.message_calls[-1])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, thinking", [("", ""), ("partial", ""), ("", "thought")])
+async def test_only_empty_stale_stream_keeps_the_pending_check(text, thinking):
+    llm = CapturingStreamLLM([
+        response(create_todos(), call("a", text="a"), call("b", text="b")),
+        LLMResponse(content=text, thinking=thinking, finish_reason="provider_stale"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={"todo_write": TodoWriteTool(TodoStore()), "echo": EchoTool()},
+        max_steps=8,
+    ))
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult)] == ["create", "a", "b"]
+    hints = [any("待办进度核对" in str(m.content) for m in request) for request in llm.message_calls]
+    assert hints == [False, True, not (text or thinking)]
+
+
 def result(tool="read_file", **kwargs):
     return ToolCallResult("call", tool, kwargs.pop("success", True), "ok", **kwargs)
 
