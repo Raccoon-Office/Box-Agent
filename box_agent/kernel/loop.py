@@ -1575,10 +1575,10 @@ async def _run_agent_loop_impl(
             if pending_transient_followup_blocks
             else None
         )
-        transient_tokens = (max(pending_transient_followup_tokens,
-            request_input_tokens([transient_message], {}, llm=llm, calibration=calibration)) if transient_message is not None else 0)
         extra_tokens = (request_input_tokens(request_context_messages, {}, llm=llm, calibration=calibration)
                         if request_context_messages else 0)
+        transient_tokens = (max(pending_transient_followup_tokens,
+            request_input_tokens([transient_message], {}, llm=llm, calibration=calibration)) if transient_message is not None else 0)
         history_token_limit = max(
             1,
             token_limit - extra_tokens - transient_tokens,
@@ -1843,12 +1843,12 @@ async def _run_agent_loop_impl(
         reactive_request_retry = 0
         retried_image_count = False
         projection_input_limit = token_limit
+        allow_progress_check = (not step_budget_exhausted and not plan_approval_gate_enabled
+                                and "todo_write" in prepared_tools.targets)
 
         async def prepare_progress_check(request: list[Message]) -> tuple[Message | None, int]:
             """Spend only spare room after compaction, image selection and other request overlays."""
-            if step_budget_exhausted or plan_approval_gate_enabled or "todo_write" not in prepared_tools.targets:
-                return None, 0
-            hint = todo_progress.reminder()
+            hint = todo_progress.reminder() if allow_progress_check else None
             if not hint:
                 return None, 0
             check = Message(role="user", source="runtime", content=format_runtime_context_update(hint))
@@ -2101,6 +2101,8 @@ async def _run_agent_loop_impl(
                 if output_override is not None:
                     stream_kwargs["max_output_tokens"] = output_override
                 request_only_input_tokens = request_overlay_tokens
+                if progress_check is not None and not any(m is progress_check for m in provider_request_messages):
+                    progress_check = None
                 request_local_input_tokens = _fallback_context_estimate(
                     provider_request_messages, budget_tools_by_name, llm=llm,
                 )
@@ -2128,6 +2130,11 @@ async def _run_agent_loop_impl(
                             chunk.delta or chunk.tool_calls or chunk.type == "finish"
                             or (chunk.activity or {}).get("phase") == "tool_arguments"
                         )
+                        # A stream can enter recovery after output but before its finish event.
+                        if progress_check is not None and generated_output:
+                            todo_progress.mark_sent()
+                            request_only_input_tokens += check_tokens
+                            progress_check = None
                         if chunk.type == "thinking":
                             thinking_chunk_count += 1
                             candidate = thinking_content + (chunk.delta or "")
@@ -2240,9 +2247,6 @@ async def _run_agent_loop_impl(
                     yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
                     return
 
-                if progress_check is not None and any(m is progress_check for m in provider_request_messages):
-                    request_only_input_tokens += check_tokens
-                    todo_progress.mark_sent()
                 # A provider refusal takes precedence over local tool recovery.
                 finish_reason = (
                     "content_filter"
@@ -2355,6 +2359,14 @@ async def _run_agent_loop_impl(
                     if cancelled():
                         yield await cancellation_done_event()
                         return
+                    # The provider may have a smaller window than advertised. Drop the
+                    # optional check once in this step before compacting user input.
+                    if progress_check is not None and not generated_output:
+                        allow_progress_check = False
+                        if context_engine is not None:
+                            projection = await prepare_request(messages, input_limit=projection_input_limit)
+                        if context_engine is None or not projection.blocked_reason:
+                            continue
                     actual_input = error_details.get("actualInputTokens")
                     reported_window = error_details.get("contextWindowTokens")
                     reported_input_limit = error_details.get("inputLimitTokens")

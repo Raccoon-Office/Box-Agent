@@ -6,8 +6,9 @@ from box_agent.context_input import DefaultContextEngine
 from box_agent.events import DoneEvent, StopReason, SummarizationEvent, ToolCallResult
 from box_agent.image_context import ImageContext
 from box_agent.runtime import run_agent_loop
-from box_agent.schema import FunctionCall, LLMResponse, ToolCall
+from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
 from box_agent.tools.file_tools import WriteTool
+from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 from box_agent.tools.todo_progress import TodoProgress
 from box_agent.tools.todo_tool import TodoStore, TodoWriteTool
 from tests.test_core import CapturingStreamLLM, EchoTool, _msgs, collect
@@ -106,6 +107,51 @@ async def test_optional_check_yields_to_projected_uploads(limit, wire, expected,
     assert not any("待办进度核对" in str(m.content) for m in messages)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["overflow", "partial", "repeated"])
+async def test_recovery_does_not_repeat_progress_check(mode):
+    class Overflow(Exception):
+        status_code = 400
+        code = "context_length_exceeded"
+
+    class Provider(CapturingStreamLLM):
+        capabilities = {"image_input": True}
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if len(self.message_calls) == 1:
+                self.message_calls.append(list(messages))
+                if mode == "repeated":
+                    for _ in range(12):
+                        yield StreamEvent(type="text", delta="</think>")
+                    return
+                if mode == "partial":
+                    yield StreamEvent(type="text", delta="partial")
+                raise Overflow("This model's maximum context length is 4250 tokens. "
+                               "However, your messages resulted in 4390 tokens.")
+            async for chunk in super().generate_stream(messages, tools, **kwargs):
+                yield chunk
+
+    llm = Provider([response(create_todos(), call("a", text="a"), call("b", text="b")),
+                    LLMResponse(content="done", finish_reason="stop")])
+    messages = _msgs()
+    images = ImageContext()
+    images.register(messages[-1], [image_block((i, 0, 0)) for i in range(5)], source="user_upload")
+    events = await collect(run_agent_loop(
+        llm=llm, messages=messages, tools={"todo_write": TodoWriteTool(TodoStore()), "echo": EchoTool()},
+        context_engine=DefaultContextEngine(image_context=images, llm=llm), max_steps=8,
+    ))
+    assert not any(isinstance(e, SummarizationEvent) for e in events)
+    assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult)] == ["create", "a", "b"]
+    assert len(llm.message_calls) == (2 if mode == "partial" else 3)
+    assert events[-1].stop_reason == (StopReason.ERROR if mode == "partial" else StopReason.END_TURN)
+    rejected = llm.message_calls[1]
+    assert len(image_blocks(rejected)) == 5 and "待办进度核对" in str(rejected[-1].content)
+    if mode == "overflow":
+        assert llm.message_calls[-1] == rejected[:-1]
+    elif mode == "repeated":
+        assert all("待办进度核对" not in str(m.content) for m in llm.message_calls[-1])
+
+
 def result(tool="read_file", **kwargs):
     return ToolCallResult("call", tool, kwargs.pop("success", True), "ok", **kwargs)
 
@@ -143,6 +189,44 @@ async def test_only_committed_file_changes_count_as_progress(tmp_path):
     assert progress.operations == 0
 
 
+@pytest.mark.asyncio
+async def test_publication_counts_only_a_committed_change(tmp_path):
+    publisher = PublishArtifactTool(tmp_path)
+    progress = TodoProgress()
+    progress.observe(snapshot("in_progress", "pending"))
+
+    async def publish(**args):
+        receipt = await publisher.invoke(args)
+        assert receipt.success
+        progress.observe(result(publisher.name, raw_output=receipt.raw_output))
+        return receipt.raw_output
+
+    first = await publish(action="begin", path="a.txt")
+    await publish(action="abort", write_id=first["write_id"])
+    assert progress.operations == 0
+    second = await publish(action="begin", path="a.txt")
+    assert progress.operations == 0
+    with open(second["staging_path"], "w") as staged:
+        staged.write("hello")
+    await publish(action="commit", write_id=second["write_id"])
+    assert progress.operations == 1 and progress.reminder()
+
+
+@pytest.mark.asyncio
+async def test_full_access_new_file_counts_once_without_workspace_receipt(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    writer = WriteTool(workspace_dir=str(workspace), allow_full_access=True)
+    progress = TodoProgress()
+    progress.observe(snapshot("in_progress", "pending"))
+    for _ in range(2):
+        receipt = await writer.invoke({"path": str(tmp_path / "outside.txt"), "content": "ok",
+                                       "chunk_index": 0, "final": True})
+        assert receipt.success and "file_changes" not in receipt.raw_output
+        progress.observe(result(writer.name, raw_output=receipt.raw_output))
+    assert progress.operations == 1 and progress.reminder()
+
+
 def test_checks_ignore_setup_failures_repeated_snapshots_and_hidden_results():
     progress = TodoProgress()
     for event in [result(), result("write_file"), result("todo_write", raw_output={}),
@@ -174,10 +258,11 @@ def test_preview_without_full_state_does_not_keep_a_stale_check():
     assert progress.reminder() is None
 
 
-def test_file_handoff_rechecks_less_often_and_limits_total_per_run():
+@pytest.mark.parametrize("tool", ["write_file", "extract_email_attachment"])
+def test_file_handoff_rechecks_less_often_and_limits_total_per_run(tool):
     progress = TodoProgress()
     progress.observe(snapshot("in_progress", "pending", "pending"))
-    changed = result("write_file", raw_output={"file_changes": [{"path": "a.txt"}]})
+    changed = result(tool, raw_output={"file_changes": [{"path": "a.txt"}]})
     progress.observe(changed)
     assert progress.reminder()
     progress.mark_sent()

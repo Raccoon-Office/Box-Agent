@@ -54,12 +54,17 @@ class TodoProgress:
                 self.wrote_file = False
                 self.reminded = False
         elif self.open_items and name not in _EXCLUDED and not name.startswith("memory_"):
-            if name in _FILE_WRITES and not result.server_name:
-                # Staged chunks, cancellations, replays and no-ops can all succeed.
-                changes = result.raw_output.get("file_changes") if isinstance(result.raw_output, dict) else None
-                if not isinstance(changes, list) or not changes:
+            if not result.server_name:
+                raw = result.raw_output if isinstance(result.raw_output, dict) else {}
+                changes = raw.get("file_changes")
+                # New files outside the workspace have no relative change receipt.
+                created = (name == "write_file" and raw.get("transaction_state") == "committed"
+                           and raw.get("created") and not raw.get("replayed"))
+                if created or (isinstance(changes, list) and changes):
+                    self.wrote_file = True
+                elif name in _FILE_WRITES or (name == "publish_artifact" and raw.get("type") != "artifact"):
+                    # Staging, cancellation, replay and no-op writes can all succeed.
                     return
-                self.wrote_file = True
             self.operations += 1
 
     def reminder(self) -> str | None:
