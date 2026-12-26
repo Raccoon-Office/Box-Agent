@@ -26,6 +26,7 @@ from typing import Any, Callable, Final
 from urllib.parse import urlsplit
 
 from ..cache_fingerprint import build_cache_fingerprint
+from ..image_context import measure_image_request
 from ..tool_interface import without_native_descriptions
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
@@ -1576,16 +1577,6 @@ async def _run_agent_loop_impl(
         )
         transient_tokens = (max(pending_transient_followup_tokens,
             request_input_tokens([transient_message], {}, llm=llm, calibration=calibration)) if transient_message is not None else 0)
-        if (not step_budget_exhausted and not plan_approval_gate_enabled
-                and "todo_write" in prepared_tools.targets and (hint := todo_progress.reminder())):
-            # Request-only feedback: never append to history or spend another model step.
-            check = Message(role="user", source="runtime", content=format_runtime_context_update(hint))
-            estimated = request_input_tokens(
-                [*messages, *request_context_messages, check], budget_tools_by_name, llm=llm, calibration=calibration,
-            )
-            if estimated + transient_tokens + REQUEST_INPUT_HEADROOM_TOKENS < token_limit:
-                request_context_messages.append(check)
-                todo_progress.mark_sent()
         extra_tokens = (request_input_tokens(request_context_messages, {}, llm=llm, calibration=calibration)
                         if request_context_messages else 0)
         history_token_limit = max(
@@ -1852,6 +1843,45 @@ async def _run_agent_loop_impl(
         reactive_request_retry = 0
         retried_image_count = False
         projection_input_limit = token_limit
+
+        async def prepare_progress_check(request: list[Message]) -> tuple[Message | None, int]:
+            """Spend only spare room after compaction, image selection and other request overlays."""
+            if step_budget_exhausted or plan_approval_gate_enabled or "todo_write" not in prepared_tools.targets:
+                return None, 0
+            hint = todo_progress.reminder()
+            if not hint:
+                return None, 0
+            check = Message(role="user", source="runtime", content=format_runtime_context_update(hint))
+            candidate = list(request)
+            candidate.insert(len(candidate) - int(transient_message is not None), check)
+            cost = request_input_tokens([check], {}, llm=llm, calibration=calibration)
+            estimated = request_input_tokens(candidate, budget_tools_by_name, llm=llm, calibration=calibration)
+            if context_engine is not None:
+                # The projection may also reserve tokens not represented in message text.
+                estimated = max(estimated, projected_input_tokens(projection) + cost)
+            elif transient_message is not None:
+                estimated += transient_tokens - request_input_tokens(
+                    [transient_message], {}, llm=llm, calibration=calibration,
+                )
+            if estimated + REQUEST_INPUT_HEADROOM_TOKENS >= projection_input_limit:
+                return None, 0
+            size = (image_manifest or {}).get("requestSize")
+            if isinstance(size, dict):
+                try:
+                    metrics, fits = await asyncio.to_thread(
+                        measure_image_request, candidate, llm=llm, tools=tool_list,
+                        thinking_enabled=thinking_enabled and not retry_without_thinking,
+                        measure_fallback=bool(size.get("image_count")),
+                    )
+                except Exception as exc:
+                    _log.debug("Optional progress check skipped on preflight: %s", type(exc).__name__)
+                    return None, 0
+                if not fits:
+                    return None, 0
+                if metrics is not None:
+                    size.update(metrics)
+            return check, cost
+
         while True:
             request_overlay_tokens = pending_transient_followup_tokens if transient_message is not None else 0
             skill_references = ()
@@ -1912,6 +1942,17 @@ async def _run_agent_loop_impl(
                     is_tool_visible=browser_intent_policy.is_tool_visible,
                 )
 
+            progress_check, check_tokens = await prepare_progress_check(provider_request_messages)
+            if progress_check is not None:
+                request_messages = [*request_messages, progress_check]
+                # Late input revocations update the prepared list in place. Never
+                # detach it from those callbacks or append to durable history.
+                if provider_request_messages is messages:
+                    provider_request_messages = list(provider_request_messages)
+                provider_request_messages.insert(
+                    len(provider_request_messages) - int(transient_message is not None), progress_check,
+                )
+
             configured_max_output = getattr(llm, "max_output_tokens", None)
             request_max_output = configured_max_output if type(configured_max_output) is int else None
             output_override = requested_output_boost
@@ -1919,8 +1960,9 @@ async def _run_agent_loop_impl(
             windows = [value for value in (declared_window, reactive_window) if value is not None]
             window = min(windows, default=None) if request_output_override else None
             if window is not None and request_max_output is not None:
+                measured = getattr(projection, "total_input_tokens", None) if context_engine is not None else None
                 input_tokens = (
-                    projected_input_tokens(projection) if context_engine is not None
+                    measured + check_tokens if measured is not None
                     else request_input_tokens(provider_request_messages, budget_tools_by_name, llm=llm,
                                               calibration=calibration)
                 )
@@ -2198,6 +2240,9 @@ async def _run_agent_loop_impl(
                     yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
                     return
 
+                if progress_check is not None and any(m is progress_check for m in provider_request_messages):
+                    request_only_input_tokens += check_tokens
+                    todo_progress.mark_sent()
                 # A provider refusal takes precedence over local tool recovery.
                 finish_reason = (
                     "content_filter"

@@ -136,6 +136,8 @@ class ToolCallResult:
     image_content: list[dict[str, Any]] | None = field(default=None, repr=False, compare=False)
     image_source: str | None = field(default=None, repr=False, compare=False)
     image_context_eligible: bool = field(default=True, repr=False, compare=False)
+    # Internal progress tracking must see changes outside the bounded host preview.
+    todo_open_items: tuple[tuple[str, str], ...] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

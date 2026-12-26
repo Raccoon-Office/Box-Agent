@@ -23,6 +23,7 @@ from box_agent.tool_result_storage import (
 )
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.file.read_tool import ReadTool
+from box_agent.tools.todo_progress import TodoProgress
 from box_agent.tools.web_search_runtime import _dedupe_web_search_content
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.output_capture import OUTPUT_REPLY_BYTES, OutputCapture
@@ -383,6 +384,33 @@ async def test_todo_owns_its_large_snapshot_preview_and_keeps_active_work(tmp_pa
     assert len(json.dumps(projected, ensure_ascii=False).encode()) <= MAX_RAW_OUTPUT_BYTES
     assert json.loads(Path(projected["_persisted_output"]["path"]).read_text(encoding="utf-8")) == raw
     assert "raw_output_preview" not in result.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_progress_observes_changes_beyond_the_todo_preview(tmp_path):
+    store = TodoStore()
+    writer = TodoWriteTool(store)
+    reader = TodoReadTool(store)
+    progress = TodoProgress()
+
+    async def observe(tool, **args):
+        result = await tool.execute(**args)
+        event = process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool.name, tool=tool)).events[0]
+        assert event.success and event.raw_output["omitted_items"] > 0
+        assert all(item["id"] != "70" for item in event.raw_output["items"])
+        assert "todo_open_items" not in json.dumps(EventEnvelope("r", "r:1", 1, event).to_dict())
+        progress.observe(event)
+
+    await observe(writer, action="create", todos=[
+        {"task": f"{i} " + "x" * 1000, "status": "pending" if i else "in_progress"} for i in range(70)
+    ])
+    for key in ("a", "b"):
+        progress.observe(ToolCallResult(key, "echo", True, "ok"))
+    await observe(reader, todo_id="1")
+    assert progress.reminder()
+    await observe(writer, action="update", todos=[{"id": "70", "status": "completed"}])
+    assert store.get("70")["status"] == "completed"
+    assert progress.reminder() is None
 
 
 def test_invalid_tool_preview_falls_back_without_mutating_unknown_fields(tmp_path):

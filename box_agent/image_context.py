@@ -192,6 +192,26 @@ def _request_image_limit(reported: int | None) -> int:
     return _MAX_REQUEST_IMAGES if reported is None else min(reported, _MAX_REQUEST_IMAGES)
 
 
+def measure_image_request(messages: list[Message], *, llm: Any, tools: Any, thinking_enabled: bool,
+                          measure_fallback: bool) -> tuple[dict[str, Any] | None, bool]:
+    """Check the wire budget without selecting or evicting images."""
+    preflight = getattr(llm, "preflight_image_request", None)
+    if callable(preflight) and not inspect.iscoroutinefunction(preflight):
+        metrics = preflight(messages, tools, thinking_enabled=thinking_enabled)
+        if isinstance(metrics, dict):
+            body_bytes = metrics.get("required_body_bytes", metrics.get("body_bytes", 0))
+            return metrics, metrics.get("fits", True) and body_bytes <= MAX_IMAGE_CONTEXT_BODY_BYTES
+        if inspect.iscoroutine(metrics):
+            metrics.close()
+    if not measure_fallback:
+        return None, True
+    # Custom adapters without wire preflight expose only messages and tool schemas.
+    body = {"messages": [m.model_dump(include={"role", "content", "tool_calls", "tool_call_id",
+                                               "thinking", "name"}, exclude_none=True) for m in messages],
+            "tools": [tool.to_schema() if hasattr(tool, "to_schema") else tool for tool in tools or ()]}
+    return None, request_body_bytes(body) <= MAX_IMAGE_CONTEXT_BODY_BYTES
+
+
 def limit_projected_image_count(messages: list[Message], limit: int | None) -> list[Message]:
     """Omit the oldest image blocks from an already projected request."""
     oldest, _ = _removal_order([], messages, oldest_first=True)
@@ -741,8 +761,6 @@ class ImageContext:
                 if purpose != "summary":
                     removals[key] = self._notice(ref, reason)
 
-        preflight = getattr(llm, "preflight_image_request", None)
-        metrics = None
         blocked = None
         while True:
             image_messages = overlays()
@@ -757,12 +775,11 @@ class ImageContext:
                 provider_messages.append(message)
             if len(messages) in image_messages:
                 provider_messages.append(image_messages[len(messages)])
-            if callable(preflight) and not inspect.iscoroutinefunction(preflight):
-                metrics = preflight(provider_messages, tools, thinking_enabled=thinking_enabled)
-                if not isinstance(metrics, dict):
-                    if inspect.iscoroutine(metrics):
-                        metrics.close()
-                    metrics = None
+            metrics, fits = measure_image_request(
+                provider_messages, llm=llm, tools=tools, thinking_enabled=thinking_enabled,
+                # Avoid serializing oversized image batches before enforcing the count limit.
+                measure_fallback=bool(candidates or raw_images) and len(victims) <= max_image_count,
+            )
             # Each remaining occurrence maps to one image for adapters without wire counts.
             image_count = metrics.get("image_count") if metrics is not None else None
             if type(image_count) is not int:
@@ -780,19 +797,6 @@ class ImageContext:
                     remove_image(key, _PROVIDER_IMAGE_COUNT_LIMIT)
                 victims = deque(key for key in victims if key not in removed)
                 continue
-            if metrics is not None:
-                body_bytes = metrics.get("required_body_bytes", metrics.get("body_bytes", 0))
-                fits = metrics.get("fits", True) and body_bytes <= MAX_IMAGE_CONTEXT_BODY_BYTES
-            elif candidates or raw_images:
-                # Custom adapters without wire preflight can only expose their
-                # model-facing messages and tool schemas.
-                body = {"messages": [m.model_dump(include={"role", "content", "tool_calls", "tool_call_id",
-                                                           "thinking", "name"}, exclude_none=True)
-                                     for m in provider_messages],
-                        "tools": [tool.to_schema() if hasattr(tool, "to_schema") else tool for tool in tools or ()]}
-                fits = request_body_bytes(body) <= MAX_IMAGE_CONTEXT_BODY_BYTES
-            else:
-                fits = True
             if fits:
                 break
             if not victims:

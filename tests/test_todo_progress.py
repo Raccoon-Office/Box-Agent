@@ -2,12 +2,30 @@
 
 import pytest
 
-from box_agent.events import DoneEvent, StopReason, ToolCallResult
+from box_agent.context_input import DefaultContextEngine
+from box_agent.events import DoneEvent, StopReason, SummarizationEvent, ToolCallResult
+from box_agent.image_context import ImageContext
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, LLMResponse, ToolCall
+from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.todo_progress import TodoProgress
 from box_agent.tools.todo_tool import TodoStore, TodoWriteTool
 from tests.test_core import CapturingStreamLLM, EchoTool, _msgs, collect
+from tests.test_image_context import image_block, image_blocks
+
+
+def response(*calls):
+    return LLMResponse(content="", tool_calls=list(calls), finish_reason="tool")
+
+
+def call(key, name="echo", **args):
+    return ToolCall(id=key, type="function", function=FunctionCall(name=name, arguments=args))
+
+
+def create_todos():
+    return call("create", "todo_write", action="create", todos=[
+        {"task": "Research", "status": "in_progress"}, {"task": "Verify", "status": "pending"},
+    ])
 
 
 @pytest.mark.parametrize("tight_budget", [False, True])
@@ -25,21 +43,12 @@ async def test_progress_check_reaches_only_the_next_model_request(monkeypatch, t
 
         monkeypatch.setattr(loop, "request_input_tokens", count)
 
-    def response(*calls):
-        return LLMResponse(content="", tool_calls=list(calls), finish_reason="tool")
-
-    def call(key, name="echo", **args):
-        return ToolCall(id=key, type="function", function=FunctionCall(name=name, arguments=args))
-
-    create = call("create", "todo_write", action="create", todos=[
-        {"task": "Research", "status": "in_progress"}, {"task": "Verify", "status": "pending"},
-    ])
     conflict = call("conflict", "todo_write", action="update", todos=[{"id": "2", "status": "in_progress"}])
     switch = call("switch", "todo_write", action="update", todos=[
         {"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"},
     ])
     llm = CapturingStreamLLM([
-        response(create, call("a", text="a")),
+        response(create_todos(), call("a", text="a")),
         response(conflict, call("b", text="b")),
         response(call("c", text="c")),
         response(call("d", text="d"), call("e", text="e"), switch),
@@ -60,6 +69,43 @@ async def test_progress_check_reaches_only_the_next_model_request(monkeypatch, t
     assert [item["status"] for item in store.list()] == ["completed", "in_progress"]
 
 
+@pytest.mark.parametrize("limit, wire, expected", [
+    (4250, None, False), (113400, None, True), (113400, "full", False), (113400, "error", False),
+])
+@pytest.mark.asyncio
+async def test_optional_check_yields_to_projected_uploads(limit, wire, expected, monkeypatch):
+    llm = CapturingStreamLLM([
+        response(create_todos(), call("a", text="a"), call("b", text="b")),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    llm.capabilities = {"image_input": True}
+    if wire:
+        def preflight(messages, tools, **kwargs):
+            has_check = any("待办进度核对" in str(m.content) for m in messages)
+            if has_check and wire == "error":
+                raise ValueError("Optional message rejected")
+            return {"fits": not has_check}
+
+        llm.preflight_image_request = preflight
+    messages = _msgs()
+    images = ImageContext()
+    uploads = [image_block((i, 0, 0)) for i in range(5)]
+    images.register(messages[-1], uploads, source="user_upload")
+    progress = TodoProgress()
+    monkeypatch.setattr("box_agent.kernel.loop.TodoProgress", lambda: progress)
+    events = await collect(run_agent_loop(
+        llm=llm, messages=messages, tools={"todo_write": TodoWriteTool(TodoStore()), "echo": EchoTool()},
+        context_engine=DefaultContextEngine(image_context=images, llm=llm), token_limit=limit, max_steps=20,
+    ))
+    assert not any(isinstance(e, SummarizationEvent) for e in events)
+    assert [e.stop_reason for e in events if isinstance(e, DoneEvent)] == [StopReason.END_TURN]
+    assert len(llm.message_calls) == 2
+    assert [b["data"] for b in image_blocks(llm.message_calls[-1])] == [b["data"] for b in uploads]
+    assert any("待办进度核对" in str(m.content) for m in llm.message_calls[-1]) is expected
+    assert progress.checks == int(expected)
+    assert not any("待办进度核对" in str(m.content) for m in messages)
+
+
 def result(tool="read_file", **kwargs):
     return ToolCallResult("call", tool, kwargs.pop("success", True), "ok", **kwargs)
 
@@ -69,6 +115,32 @@ def snapshot(*statuses, tool="todo_write"):
         {"id": str(i), "status": status, "task": "private title"}
         for i, status in enumerate(statuses, 1)
     ]})
+
+
+@pytest.mark.asyncio
+async def test_only_committed_file_changes_count_as_progress(tmp_path):
+    writer = WriteTool(workspace_dir=str(tmp_path))
+    progress = TodoProgress()
+    progress.observe(snapshot("in_progress", "pending"))
+
+    async def write(content, **options):
+        receipt = await writer.invoke({"path": "a.txt", "content": content, **options})
+        assert receipt.success, receipt.error
+        progress.observe(result("write_file", raw_output=receipt.raw_output))
+
+    await write("a", chunk_index=0, final=False)
+    assert not (tmp_path / "a.txt").exists()
+    assert progress.reminder() is None
+    await write("a", chunk_index=0, final=False)
+    await write("", cancel=True)
+    assert progress.operations == 0
+    await write("a", chunk_index=0, final=False)
+    await write("b", chunk_index=1, final=True)
+    assert (tmp_path / "a.txt").read_text() == "ab"
+    assert progress.operations == 1 and progress.reminder()
+    progress.mark_sent()
+    await write("b", chunk_index=1, final=True)
+    assert progress.operations == 0
 
 
 def test_checks_ignore_setup_failures_repeated_snapshots_and_hidden_results():
@@ -90,20 +162,33 @@ def test_checks_ignore_setup_failures_repeated_snapshots_and_hidden_results():
     assert TodoProgress().reminder() is None
 
 
+def test_preview_without_full_state_does_not_keep_a_stale_check():
+    progress = TodoProgress()
+    progress.observe(snapshot("in_progress", "pending"))
+    progress.observe(result())
+    progress.observe(result())
+    assert progress.reminder()
+    event = snapshot("in_progress", "pending")
+    event.raw_output.update(preview=True, omitted_items=68, summary={"total": 70})
+    progress.observe(event)
+    assert progress.reminder() is None
+
+
 def test_file_handoff_rechecks_less_often_and_limits_total_per_run():
     progress = TodoProgress()
     progress.observe(snapshot("in_progress", "pending", "pending"))
-    progress.observe(result("write_file"))
+    changed = result("write_file", raw_output={"file_changes": [{"path": "a.txt"}]})
+    progress.observe(changed)
     assert progress.reminder()
     progress.mark_sent()
     for _ in range(4):
-        progress.observe(result("write_file"))
+        progress.observe(changed)
         assert not progress.reminder()
     progress.observe(result())
     assert progress.reminder()
     progress.mark_sent()
     progress.observe(snapshot("completed", "in_progress", "pending"))
-    progress.observe(result("write_file"))
+    progress.observe(changed)
     assert progress.reminder()
     progress.mark_sent()
     for _ in range(20):
@@ -119,7 +204,7 @@ def test_same_batch_completion_clears_due_check_and_paused_items_stay_quiet():
     assert "没有进行中项" in progress.reminder()
     progress.observe(snapshot("completed", "in_progress"))
     assert progress.reminder() is None
-    progress.observe(result("write_file"))
+    progress.observe(result("write_file", raw_output={"file_changes": [{"path": "a.txt"}]}))
     assert progress.reminder() is None
     progress.observe(result())
     assert progress.reminder()
