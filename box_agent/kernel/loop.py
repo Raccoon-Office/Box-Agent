@@ -30,6 +30,7 @@ from ..tool_interface import without_native_descriptions
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
 from ..tools.local_tool_exposure import event_reports_file_change, triggered_local_tools
+from ..tools.todo_progress import TodoProgress
 from ..tools.web_search_preview import iter_signed_preview_images
 from ..config import AgentConfig, OUTPUT_RESERVE_CAP_TOKENS, ToolLimitsConfig
 from ..llm.capabilities import bound_context_token_limit, model_context_window
@@ -904,6 +905,7 @@ async def _run_agent_loop_impl(
     single_tool_streak = 0
     batching_suggested = False
     batch_reminders = 0
+    todo_progress = TodoProgress()
     completion_checks = await CompletionChecks.create(
         tools,
         CompletionContext(tuple(messages), cancelled, session_log, turn_id, resume_scope=messages,
@@ -1572,10 +1574,20 @@ async def _run_agent_loop_impl(
             if pending_transient_followup_blocks
             else None
         )
-        extra_tokens = (request_input_tokens(request_context_messages, {}, llm=llm, calibration=calibration)
-                        if request_context_messages else 0)
         transient_tokens = (max(pending_transient_followup_tokens,
             request_input_tokens([transient_message], {}, llm=llm, calibration=calibration)) if transient_message is not None else 0)
+        if (not step_budget_exhausted and not plan_approval_gate_enabled
+                and "todo_write" in prepared_tools.targets and (hint := todo_progress.reminder())):
+            # Request-only feedback: never append to history or spend another model step.
+            check = Message(role="user", source="runtime", content=format_runtime_context_update(hint))
+            estimated = request_input_tokens(
+                [*messages, *request_context_messages, check], budget_tools_by_name, llm=llm, calibration=calibration,
+            )
+            if estimated + transient_tokens + REQUEST_INPUT_HEADROOM_TOKENS < token_limit:
+                request_context_messages.append(check)
+                todo_progress.mark_sent()
+        extra_tokens = (request_input_tokens(request_context_messages, {}, llm=llm, calibration=calibration)
+                        if request_context_messages else 0)
         history_token_limit = max(
             1,
             token_limit - extra_tokens - transient_tokens,
@@ -3286,6 +3298,8 @@ async def _run_agent_loop_impl(
                 if isinstance(record, ToolStepSummary):
                     tool_summary = record
                 else:
+                    if isinstance(record, ToolCallResult):
+                        todo_progress.observe(record)
                     if not receipt_tool_exposed and event_reports_file_change(record):
                         # A changed file (here or in a child agent) is when the prompt asks for
                         # a receipt; make the deferred tool direct instead of a search away.

@@ -292,8 +292,11 @@ class TodoWriteTool(Tool):
         return (
             "Create and update a user-visible task list for multi-step work.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
+            'Create without IDs, e.g. {"action":"create","todos":[{"task":"Check inputs","status":"in_progress"},'
+            '{"task":"Verify output","status":"pending"}]}. Use the returned IDs for updates. '
             "Mark a task in_progress before starting it and completed once verified. "
             "Keep at most one task in_progress. You can complete the current task and start the next in one update. "
+            "On a phase change, put this update before the next work call, even in the same batch. "
             "Provide a reason for blocked or cancelled tasks. "
             "Only call this tool when the list changes."
         )
@@ -335,8 +338,14 @@ class TodoWriteTool(Tool):
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}
         summary = snapshot["summary"]
-        if summary["in_progress"]:
-            hint = "Verify actual work before completing it and select the next task."
+        if summary["in_progress"] and summary["pending"]:
+            hint = (
+                "每次操作前先对照下方进行中项。即使连续调用同一工具，处理不同对象也可能属于不同待办。"
+                "切换时先用一次 todo_write 将已核实的当前项标为 completed、下一项标为 in_progress，"
+                "再做下一项。可以在同一轮先更新再操作，别等到最后补记。"
+            )
+        elif summary["in_progress"]:
+            hint = "Verify actual work before completing it."
         elif summary["pending"]:
             hint = "No task is in_progress. Mark the next task in_progress when you start it."
         elif summary["blocked"]:
