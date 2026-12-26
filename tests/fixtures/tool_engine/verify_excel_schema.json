@@ -2,7 +2,7 @@
   "verify_excel": {
     "schema": {
       "name": "verify_excel",
-      "description": "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. For editable CSV/TSV models supply source, sheet, key and rules together to check ALL inputs and formula cells by ID. Derive rules from the request, not the saved formulas. Use this instead of writing a checker. Reuses unchanged checks.",
+      "description": "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. For editable CSV/TSV models supply source, sheet, key and rules together to check ALL inputs and formula cells by ID. Derive rules from the request, not the saved formulas. This is the independent readback for the checked rules. Reuse it instead of writing a checker.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -73,6 +73,11 @@
             "type": "string",
             "minLength": 1,
             "description": "Original .xlsx for append-only preservation checks."
+          },
+          "text_sheet": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional sheet of explanations. Returns static text for you to review (120 cells, 3000 characters)."
           },
           "refresh": {
             "type": "boolean",

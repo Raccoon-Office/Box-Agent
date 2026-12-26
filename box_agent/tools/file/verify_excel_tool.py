@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -25,6 +26,27 @@ class _Evidence:
     workbook: str
     report: str
     calculation: bytes | None
+    inputs: tuple[tuple[str, Path, str], ...]
+
+
+@dataclass
+class ExcelReview:
+    """One turn's reminder, including a possible checker awaiting its file arguments."""
+
+    key: bytes
+    helper: str = ""
+    missing: tuple[int, ...] = ()
+
+
+def _next_step(report: dict) -> str:
+    if report["status"] != "valid":
+        return ("本次未通过。先核对 issues 和 formula_check 中的首个差异，修正文件或参数后再用 "
+                "verify_excel 核对。仅传路径无法复核业务规则。")
+    if not isinstance(report.get("business"), dict):
+        return ("结构检查通过，未做业务逐行比对。若需核对原始数据，直接给 verify_excel 补 "
+                "source、sheet、key、rules，分组和图表可加 summary。无需另装计算器或写校验脚本。")
+    return ("已按原始数据逐行回读，business 所列规则已完成独立核验。请核对规则与需求、说明文字和未覆盖项。"
+            "文件与输入未变时不要另写脚本复算已通过项。若需求已满足，可交付并说明结果。")
 
 
 class VerifyExcelTool(ReadTool):
@@ -51,7 +73,7 @@ class VerifyExcelTool(ReadTool):
             "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. "
             "For editable CSV/TSV models supply source, sheet, key and rules together to check ALL "
             "inputs and formula cells by ID. Derive rules from the request, not the saved formulas. "
-            "Use this instead of writing a checker. Reuses unchanged checks."
+            "This is the independent readback for the checked rules. Reuse it instead of writing a checker."
         )
 
     @property
@@ -79,6 +101,7 @@ class VerifyExcelTool(ReadTool):
                     "required": ["sheet", "by", "sum"], "additionalProperties": False,
                 },
                 "preserve": {**text, "description": "Original .xlsx for append-only preservation checks."},
+                "text_sheet": {**text, "description": "Optional sheet of explanations. Returns static text for you to review (120 cells, 3000 characters)."},
                 "refresh": {"type": "boolean", "description": "Force fresh recalculation, e.g. for volatile data."},
             },
             "required": ["path"], "additionalProperties": False,
@@ -120,6 +143,46 @@ class VerifyExcelTool(ReadTool):
             if script and script.is_relative_to(self._builtin_skills_dir):
                 return script
         return bundled_resource_dir("skills") / "document-skills/xlsx/scripts/verify_excel.py"
+
+    def repeats_row_check(self, review: ExcelReview, name: str, args: dict) -> bool:
+        """Advisory only. Check a likely independent re-read against the exact verified files."""
+        last = self._last
+        if last is None or review.key != last.key or len(last.inputs) < 2:
+            return False
+        field = {"write_file": "content", "execute_code": "code", "bash": "command"}.get(name)
+        code = str(args.get(field) or "")
+        helper = Path(str(args.get("path") or "")).name if name == "write_file" else ""
+        if helper and helper == review.helper:
+            review.helper = ""
+        if not code or "--expect" in code:
+            return False
+
+        def mentions(ref: str) -> bool:
+            return bool(re.search(r"(?<![\w./\\-])" + re.escape(ref) + r"(?![\w./\\-])", code))
+
+        if name == "bash" and review.helper and mentions(review.helper):
+            # Never execute or read a helper to infer its intent.
+            for var in ["OLDPWD", "PWD", *re.findall(r'(\w+)="\$PWD"', code)]:
+                code = code.replace("$" + var + "/", "")
+            targets = review.missing
+        else:
+            reads_rows = ("load_workbook(" in code or "read_excel(" in code) and (
+                "csv.reader(" in code or "DictReader(" in code or "read_csv(" in code
+            )
+            if not reads_rows or not ("assert " in code or "raise " in code):
+                return False
+            targets = (0, 1)
+        missing = tuple(i for i in targets if not any(mentions(str(ref)) for ref in last.inputs[i][:2]))
+        if missing and helper.endswith(".py") and "sys.argv" in code:
+            review.helper, review.missing = helper, missing
+        if missing or ".save(" in code or ".to_excel(" in code:
+            return False
+        for raw, path, digest in last.inputs:
+            if self._resolve_file_path(raw).resolve() != path or self._validate_readable_file(path, raw, text_only=False):
+                return False
+            if fingerprint(path)[0] != digest:
+                return False
+        return self._last is last
 
     async def _run(self, directory: Path) -> dict:
         if not self.python:
@@ -171,8 +234,10 @@ class VerifyExcelTool(ReadTool):
                     data = None
                     if calculated.is_file() and calculated.stat().st_size <= 4 * 1024 * 1024:
                         data = await asyncio.to_thread(calculated.read_bytes)
-                    self._last = _Evidence(key, digests["path"], json.dumps(report), data)
-            report.update(file=path, reused=reused)
+                    inputs = tuple((path if k == "path" else checks[k], original, digests[k])
+                                   for k, original in files.items())
+                    self._last = _Evidence(key, digests["path"], json.dumps(report), data, inputs)
+            report.update(file=path, reused=reused, next_step=_next_step(report))
             valid = report["status"] == "valid"
             result = ToolResult(
                 success=valid, raw_output=report, content=json.dumps(report, ensure_ascii=False),

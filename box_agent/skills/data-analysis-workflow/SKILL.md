@@ -74,7 +74,7 @@ def duplicate_scope(rows, key, eligible):
 | Creating or editing formatted/formula `.xlsx`, `.docx`, `.pdf`, `.pptx` deliverables | `xlsx` / `docx` / `pdf` / `pptx` |
 | Interactive single-file HTML dashboard / BI report | `data-dashboard` |
 
-> When delivering a formatted `.xlsx` with Excel tables or formulas after analysis, also follow `xlsx`'s keyword-only `to_excel(..., sheet_name=..., index=False)` and `validate_xlsx.py` rules.
+> When delivering a formatted `.xlsx` with tables or formulas, follow `xlsx` for keyword-only `to_excel(..., sheet_name=..., index=False)` and verify the saved workbook with `verify_excel`.
 
 ---
 
@@ -135,7 +135,7 @@ print(f"Sheets: {sheet_rows}, total_rows={total_rows}")
 - **Clean & aggregate**: normalize units before aggregating. Use vectorized operations on large DataFrames. Keep explicit totals fixed per resource. A permitted proxy weight needs a stated basis and impact. Never invent a missing parameter or silently discard its total.
 - **Numeric plausibility gate (before any total)**: for every amount/price/quantity/rate column, flag values outside robust bounds *within comparable groups* (per product/category/unit; a whole-column IQR hides outliers when groups differ in scale) and sentinel values such as `999999`, `-1`, `0`. Print the flagged row count and the key totals with and without them, then state in the deliverable whether they were excluded, kept or capped. A negative quantity or amount is often a return, refund or correction, not an error: check the data (e.g. a matching product/date, a status column) before calling it invalid. When the user defines the calculation (e.g. revenue = units × unit_price), apply it literally to every row, negatives included, for the primary answer; report the flagged rows and the alternative total beside it instead of excluding them. If a growth/decline or margin finding is driven by flagged rows, say so instead of attributing it to business causes.
 - **Chart fonts**: apply the local font setup in the first section of the Excel patterns reference before figure layout or export.
-- **Export**: keep intermediates in scratch space. Derive charts, ranks, subtotals, notes and the reply from one structured result. Independently compare the saved detail against original constraints, including per-group totals, date boundaries and any required unchanged cells. For XLSX use the `xlsx` validator's `--expect` and, for append-only work, `--preserve`. Fix the failing step and repeat affected checks. Report unresolved discrepancies, never claim full coverage or completion without evidence.
+- **Export**: keep intermediates in scratch space. Derive charts, ranks, subtotals, notes and the reply from one structured result. Independently compare the saved detail against original constraints, including per-group totals, date boundaries and any required unchanged cells. For XLSX, a successful `verify_excel` row check covers its declared rules. Use `preserve` for append-only work. Check remaining requirements separately. Fix the failing step and repeat affected checks. Report unresolved discrepancies, never claim full coverage or completion without evidence.
 
 ---
 

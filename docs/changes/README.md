@@ -16,6 +16,13 @@ the sheet, a unique key and numeric rules. Optional grouped sums and chart
 references use those same source records. The Agent chooses the rules and
 remains responsible for requirements outside the declared comparisons.
 
+The report lists the checked rules. Optional `text_sheet` returns up to
+120 static text cells and 3,000 characters for the Agent to review. It
+does not establish that the explanations are correct. A successful row
+check can prompt a reminder when another script appears to repeat it.
+The reminder rechecks access and file contents, and never prevents a
+tool from running or decides when to finish the task.
+
 The tool checks read permissions on every call and uses the managed Python
 runtime with openpyxl. Recalculation requires LibreOffice. An unavailable
 calculator leaves formulas unverified and the Agent can continue. The last

@@ -12,7 +12,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
 import pytest
 
-from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+from box_agent.tools.file.verify_excel_tool import ExcelReview, VerifyExcelTool
 from box_agent.agent import Agent
 from box_agent.tools.engine.engine import DefaultToolEngine
 
@@ -368,3 +368,88 @@ def test_real_group_named_total_is_not_a_footer(measured, verifier):
     report = verifier.verify(options)
     assert report["status"] == "valid" and report["business"]["groups"] == 2
     assert "total_row" not in report["business"]
+
+
+@pytest.mark.asyncio
+@requires_calc
+async def test_verified_scope_and_text_are_reusable_without_a_second_checker(tmp_path, example):
+    path = tmp_path / example["path"]
+    book = load_workbook(path)
+    notes = book.create_sheet("Notes")
+    notes.append(["An explanation to compare with the rules", "=1+2"])
+    book.save(path)
+    tool = _tool(tmp_path)
+    structural = await tool.invoke({"path": path.name})
+    assert structural.success
+    assert "逐行" in structural.raw_output["next_step"] and "source" in structural.content
+    assert "text_review" not in structural.raw_output
+    args = {**example, "text_sheet": "Notes"}
+    result = await tool.invoke(args)
+    assert result.success
+    report = json.loads(result.content)
+    assert report["reused"] == "calculation"
+    assert report["business"]["key"] == "id"
+    assert report["business"]["rules"] == example["rules"]
+    assert report["business"]["summary"] == example["summary"]
+    assert report["text_review"] == {
+        "sheet": "Notes", "cells": {"A1": "An explanation to compare with the rules"}, "truncated": False,
+    }
+    assert "explanatory text" in report["not_checked"]
+    assert "独立核验" in report["next_step"] and "脚本" in report["next_step"]
+    again = await tool.invoke(args)
+    assert again.raw_output["reused"] == "report" and again.raw_output["text_review"] == report["text_review"]
+    bad = await tool.invoke({**args, "rules": {**example["rules"], "available": "qty + used"}})
+    assert not bad.success and "独立核验" not in bad.raw_output["next_step"]
+    missing = await tool.invoke({**args, "text_sheet": "Absent"})
+    assert not missing.success and "text_review" not in missing.raw_output
+    assert (await tool.invoke(args)).success
+
+
+def test_optional_text_readback_marks_truncation(measured, verifier):
+    path, options, _ = measured
+    book = load_workbook(path)
+    notes = book.create_sheet("Notes")
+    notes.append(["long" * 3000])
+    book.save(path)
+    report = verifier.verify({**options, "text_sheet": "Notes"})
+    text = report["text_review"]
+    assert text["truncated"] and 0 < len(text["cells"]["A1"]) <= 3000
+    assert "explanatory text" in report["not_checked"]
+
+
+@pytest.mark.asyncio
+async def test_checker_arguments_need_the_same_inputs_and_read_permission(tmp_path, example, monkeypatch):
+    tool = _tool(tmp_path)
+
+    async def worker(directory):
+        return {"status": "valid", "business": {"rows": 2}}
+
+    monkeypatch.setattr(tool, "_run", worker)
+    result = await tool.invoke(example)
+    review = ExcelReview(result._inspection_keys[0])
+    code = "book = load_workbook(sys.argv[1]); rows = csv.DictReader(open(sys.argv[2])); assert len(list(rows))"
+    helper = {"path": "scratch/evaluate.py", "content": code}
+    assert not tool.repeats_row_check(review, "write_file", helper)
+
+    def matches(command):
+        return tool.repeats_row_check(review, "bash", {"command": command})
+
+    command = 'cd scratch && python evaluate.py "$OLDPWD/sales.xlsx" "$OLDPWD/input.csv"'
+    assert not matches(command.replace("evaluate", "other"))
+    assert not matches(command.replace("sales.xlsx", "other/sales.xlsx"))
+    assert not matches(command.replace("input.csv", "backup-input.csv"))
+    assert not matches(command + " --expect changed")
+    assert not tool.repeats_row_check(ExcelReview(review.key), "bash", {"command": command})
+    assert matches(command)
+    assert not tool.repeats_row_check(review, "write_file", {**helper, "content": "print(1)"})
+    assert not matches(command)
+    assert not tool.repeats_row_check(review, "write_file", helper)
+    source = tmp_path / example["source"]
+    original, stat = source.read_bytes(), source.stat()
+    source.write_bytes(original.replace(b"0.3", b"0.4"))
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert not matches(command)
+    source.write_bytes(original)
+    assert matches(command)
+    monkeypatch.setattr(tool, "_validate_readable_file", lambda *a, **kw: "denied")
+    assert not matches(command)

@@ -927,3 +927,57 @@ def test_explicit_failure_revokes_only_the_checked_file(tmp_path, content):
     state.observe_completed_call("bash", {"command": "playwright invoice.html"},
                                  ToolResult(success=True, content=content), workspace_dir=str(tmp_path))
     assert state.deliverable_verified_since_write == {names[0]: False, names[1]: True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "rows", "structure", "invalid", "unverified", "workbook_changed", "source_changed",
+    "other_workbook", "text_check", "no_tool",
+])
+async def test_generated_excel_review_is_specific_to_the_saved_inputs(tmp_path, monkeypatch, case):
+    from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+
+    output, source = tmp_path / "sales.xlsx", tmp_path / "orders.csv"
+    source.write_bytes(b"id,qty\n1,3\n")
+    tool = VerifyExcelTool(str(tmp_path), allow_full_access=False, python=sys.executable)
+    executed = []
+
+    async def worker(directory):
+        if case in ("invalid", "unverified"):
+            return {"status": case, "issues": [{"code": "failed_comparison"}]}
+        return {"status": "valid", "issues": [],
+                "business": "not_requested" if case == "structure" else {"rows": 1, "fields": ["net"]}}
+
+    monkeypatch.setattr(tool, "_run", worker)
+
+    async def script(version):
+        executed.append(version)
+        if version == 0:
+            output.write_bytes(b"original")
+            return ToolResult(success=True, content="Saved sales.xlsx")
+        if version == 1 and case in ("workbook_changed", "source_changed"):
+            changed = output if case == "workbook_changed" else source
+            changed.write_bytes(b"changed!")
+        return ToolResult(success=True, content="ok")
+
+    tools = {"bash": ScriptTool("bash", tmp_path, handler=script)}
+    args = {"path": output.name}
+    if case != "structure":
+        args.update(source=source.name, sheet="Orders", key="id", rules={"net": "qty * 2"})
+    steps = [call("bash", 0, version=0, command="python create.py")]
+    if case != "no_tool":
+        tools[tool.name] = tool
+        steps.append(call(tool.name, 1, **args))
+    target = "other.xlsx" if case == "other_workbook" else output.name
+    cmd = f"book = load_workbook('{target}'); rows = csv.DictReader(open('orders.csv')); assert book['Orders']['B2'].value == 6"
+    if case == "text_check":
+        cmd = "print(load_workbook('sales.xlsx')['Notes']['A1'].value)"
+    steps.extend(call("bash", index+1, version=index, command=cmd) for index in (1, 2))
+    llm = ScriptedLLM([*steps, "Done."])
+    engine, events = await run_with_engine(llm, tools, tmp_path)
+    assert executed == [0, 1, 2] and events[-1].stop_reason == "end_turn"
+    assert ("verify_excel" in str(llm.requests[1])) == (case != "no_tool")
+    if case != "no_tool":
+        assert str(output) in engine._budget.generated_paths
+    notices = [msg for msg in llm.requests[-1] if "本轮已按原始数据" in str(msg.content)]
+    assert len(notices) == int(case == "rows")

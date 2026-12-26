@@ -22,6 +22,7 @@ from ...loop_guards import (
 )
 from ..base import ToolInvocationRejected, ToolResult
 from ..execution_result_tool import ExecutionReview, ReportExecutionResultTool
+from ..file.verify_excel_tool import ExcelReview
 from ..skill_tool import GetSkillTool
 from .call_contracts import ToolCallRecord
 from .delivery_review import PublicationDrafts
@@ -135,6 +136,9 @@ class ToolBudgetState:
     search_files_empty_result_limit: int
     logger: logging.Logger | None = None
     has_publish_artifact: bool = True
+    has_verify_excel: bool = field(default=False, kw_only=True)
+    excel_review: ExcelReview | None = field(default=None, init=False)
+    _excel_hint_sent: bool = field(default=False, init=False)
     tool_call_counts: dict[str, int] = field(default_factory=dict)
     tool_call_total: int = 0
     delegated_tool_call_total: int = 0
@@ -206,8 +210,18 @@ class ToolBudgetState:
         """Consume files corroborated by this call's output and a workspace change."""
         for path, signature in changed_files.items():
             target = resolve_deliverable_path(str(path), workspace_dir)
-            if target is not None and is_visual_deliverable_path(target):
+            if target is None:
+                continue
+            workbook = self.has_verify_excel and path.suffix.casefold() == ".xlsx"
+            if workbook or is_visual_deliverable_path(target):
                 self._record_deliverable_write(target, workspace_dir, signature)
+            if workbook and not self._excel_hint_sent:
+                self._excel_hint_sent = True
+                self.pending_deliverable_guidance.append(
+                    "已保存 Excel。优先用 verify_excel 一次完成独立回读，无需自写核验脚本或安装计算器。"
+                    "按原始 CSV/TSV 核对时传 path、source、sheet、key、rules，汇总与图表用 summary，"
+                    "需要核对说明文字可加 text_sheet。"
+                )
 
     def observe_deliverable_revisions(
         self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]] | None,
@@ -300,6 +314,8 @@ class ToolBudgetState:
             self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
+            self.excel_review = None
+            self._excel_hint_sent = False
             self._background_probes.clear()
             self._recent_checks.clear()
             self._check_reminders = self._check_cooldown = 0
@@ -692,6 +708,12 @@ class ToolBudgetState:
         keys = getattr(result, "_inspection_keys", ())
         if keys and result.success:
             self._observe_inspection(tool_name, keys)
+        if tool_name == "verify_excel":
+            self._excel_hint_sent = True
+            self.excel_review = (
+                ExcelReview(keys[0]) if result.success and keys and arguments.get("rules")
+                and isinstance((result.raw_output or {}).get("business"), dict) else None
+            )
         domain, outcome = extract_blocked_external_domain(
             tool_name, arguments, result
         )

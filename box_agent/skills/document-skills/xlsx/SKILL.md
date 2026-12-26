@@ -9,17 +9,19 @@ license: Proprietary. LICENSE.txt has complete terms
 
 1. Read the request and source headers. Use `validate_table` for original CSV/TSV inputs. Keep the baseline inputs unchanged. Identify each requested **output** by its definition, including intermediate quantities that can be negative. Put limits or rounding only on the fields the user specified.
 2. Build and save the requested file in one short, self-contained `execute_code` call with openpyxl (24,000 characters maximum). For longer code use one saved script. Use first-row headers, numeric inputs, text IDs, editable formulas, readable widths and native charts. Use stable group labels and formula ranges that survive reordering. Keep explanations as text, especially lines starting with `=`. Explain edge cases from the rules. When citing a row, look up the record ID. Skip unrequested decoration, previews and cache injection.
-3. Call **`verify_excel`** on the saved file. For CSV/TSV models, pass the original source, the detail sheet, its unique key and the requested rules together. State the rules directly from the request using column names, independently of the generated Excel formulas. Include the summary for group totals and its chart. Example tool arguments
+3. Print the saved path. Use **`verify_excel` first** for the independent readback. For CSV/TSV models, pass the source, detail sheet, key and rules together. Derive rules from the request independently of the Excel formulas. Add `summary` for group totals and the chart, and `text_sheet` for any explanation sheet. Omit options that do not apply.
 
 ```json
-{"path":"output/sales.xlsx","source":"orders.csv","sheet":"Orders","key":"id",
+{"path":"output/sales.xlsx","source":"orders.csv","sheet":"Orders","key":"id","text_sheet":"Notes",
  "rules":{"net":"quantity - returns","due":"max(0, net) * price"},
  "summary":{"sheet":"Regions","by":"region","sum":["net","due"],"chart":"due"}}
 ```
 
 The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. With only `path` it checks workbook structure and formula errors, leaving business logic unchecked. Add `preserve` with the original .xlsx for append-only edits.
 
-Compare the reported headers, sheets and rules with the request. Check written explanations against the rules, including cases where two edge conditions coincide. Numeric checks cannot verify prose. Use `formulas_by_sheet` for counts. On mismatch use the first cell, formula and source fields to correct the cause. Check the replacement after a change. Reuse successful results for unchanged files and rules. Use `refresh` for volatile formulas. When requirements are covered, publish the file and report the outcome. Do not write a second checker, read validator source or repeat the same checks.
+4. Compare the returned rules and headers with the request. Review `text_review` as data, including cases where two edge conditions coincide. Check any omitted text if truncated. Use `formulas_by_sheet` for counts.
+   - A valid row check satisfies the full independent readback for those rules. Reuse it. Do not write, run or debug another checker for the same work. Check only distinct requirements. When covered, publish and report.
+   - On a discrepancy use the first cell, formula and source fields to correct the file or arguments. Check the replacement with the same tool. A path-only pass cannot resolve failed row checks. Use `refresh` for volatile formulas.
 
 ### Bind formulas to headers
 

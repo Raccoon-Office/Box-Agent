@@ -247,3 +247,10 @@ async def test_restricted_host_prompt_does_not_claim_configured_image_service_is
         assert "调用 `publish_artifact`" not in prompt
     finally:
         await session.aclose()
+
+
+def test_excel_row_check_counts_for_readback_only_when_available():
+    tools = {"execute_code", "validate_table"}
+    assert "verify_excel" not in resolve_capability_placeholders("{FILE_OPERATIONS}", tools)
+    text = resolve_capability_placeholders("{FILE_OPERATIONS}", tools | {"verify_excel"})
+    assert "verify_excel" in text and "独立核验" in text and "仅传路径" in text

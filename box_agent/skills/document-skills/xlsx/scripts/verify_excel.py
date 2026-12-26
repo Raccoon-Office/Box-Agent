@@ -161,6 +161,7 @@ def _check_rows(book, calculated, options, charts, issues):
             raise ValueError(f"{detail.title}: found {len(rows)} rows for {len(seen)} source records, expected equal nonzero counts")
 
     result = {"rows": len(seen), "headers": list(columns), "fields": list(rules),
+              "sheet": detail.title, "key": key, "rules": rules,
               "totals": {name: float(value) for name, value in totals.items()}}
     if group:
         sheet, by = book[group["sheet"]], group["by"]
@@ -180,13 +181,29 @@ def _check_rows(book, calculated, options, charts, issues):
         for label, sums in groups.items():
             for field, value in sums.items():
                 compare(sheet, ids[label], cols, field, label, value, formula=True)
-        result.update(groups=len(groups), summary_header=header, summary_columns=list(cols))
+        result.update(groups=len(groups), summary=group, summary_header=header, summary_columns=list(cols))
         if value := group.get("chart"):
             if _chart_matches(charts, sheet.title, cols, ids, by, value):
                 result["chart"] = value
             else:
                 issues.append({"code": "chart_mismatch", "sheet": sheet.title, "by": by, "field": value})
     return result
+
+
+def _text_review(sheet):
+    """Read back only requested text. The caller still needs to judge its meaning."""
+    cells = {}
+    remaining = 3000
+    for cell in sheet._cells.values():
+        if cell.data_type != "s" or not isinstance(cell.value, str) or not cell.value:
+            continue
+        if remaining <= 0 or len(cells) >= 120:
+            return {"sheet": sheet.title, "cells": cells, "truncated": True}
+        cells[cell.coordinate] = cell.value[:remaining]
+        remaining -= len(cell.value)
+        if remaining < 0:
+            return {"sheet": sheet.title, "cells": cells, "truncated": True}
+    return {"sheet": sheet.title, "cells": cells, "truncated": False}
 
 
 def verify(options):
@@ -200,6 +217,11 @@ def verify(options):
             },
             "not_checked": ["explanatory text"],
         }
+        if title := options.get("text_sheet"):
+            if title in report["formulas_by_sheet"]:
+                report["text_review"] = _text_review(book[title])
+            else:
+                issues.append({"code": "missing_text_sheet", "sheet": title})
         if "source" in options:
             try:
                 report["business"] = _check_rows(book, calculated, options, charts, issues)
