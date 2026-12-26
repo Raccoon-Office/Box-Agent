@@ -74,6 +74,35 @@ _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
 )
 
 
+def _check_observation(text: str) -> bytes | None:
+    """Recognize short check reports and result vectors without retaining their content."""
+    if len(text) > 4096:
+        return None
+    if text.startswith("{"):
+        try:
+            report = json.loads(text)
+        except (ValueError, RecursionError):
+            return None
+        if {"expected", "actual"} <= report.keys() or "issues" in report or "errors" in report:
+            return b"report:" + sha256(json.dumps(report, sort_keys=True).encode()).digest()
+        return None
+    if "[" not in text:
+        return None
+    observation = None
+    for match in re.finditer(r"\[([-+\d., eE]{5,256})\]", text):
+        parts = tuple(part.strip() for part in match[1].split(","))
+        if not 3 <= len(parts) <= 16 or not all(
+            re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", p) for p in parts
+        ):
+            continue
+        if observation is not None and parts != observation:
+            return None  # A second, changing series can be evidence of progress.
+        observation = parts
+    if observation is None:
+        return None
+    return b"vector:" + sha256(",".join(observation).encode()).digest()
+
+
 def _reported_failure(content: str) -> bool:
     """Recognize explicit failures from render probes even when the process exits zero."""
     if not isinstance(content, str):
@@ -593,7 +622,9 @@ class ToolBudgetState:
             else:
                 detail = text[-96:] or getattr(result, "error", "") or ""
                 key = probe + sha256(detail.encode("utf-8", errors="replace")).digest()
-            if success and command and len(text) >= 96:
+            if success and command:
+                key = _check_observation(text)
+            if success and command and key is None and len(text) >= 96:
                 command = command.casefold()
                 # Render probes often append changing page geometry or scratch paths.
                 preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
@@ -614,6 +645,14 @@ class ToolBudgetState:
         # Back off on long-running jobs. Never suppress an actual tool call.
         self._check_cooldown = 16 << min(self._check_reminders, 3)
         self._check_reminders += 1
+        if key.startswith((b"vector:", b"report:")):
+            finding = "同一组数值" if key.startswith(b"vector:") else "相同检查结果"
+            self.pending_deliverable_guidance.append(
+                f"近期三次脚本检查出现{finding}。先对照原始输入和预期值，确认每个引用对应的字段、"
+                "记录和计算步骤。若没有新证据，换一个能区分原因的检查。复用已确认的结果，"
+                "继续核对必要的缺项，不要因数值重复就判定通过。"
+            )
+            return
         if not repeated:
             self.pending_deliverable_guidance.append(
                 "近期同一脚本已失败至少四次，报错在变化。先核对目标文件和最早失败的输入。"

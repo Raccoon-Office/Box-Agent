@@ -822,3 +822,33 @@ def test_scenario_cells_recalculation_failure_is_unverified(tmp_path, monkeypatc
     monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
     check = {"set_inputs": [["Sheet", "A1", 0]], "cells": ["Sheet", "B1"], "expected": [[4]]}
     assert VALIDATOR.validate_workbook(path, {"edit": check})["status"] == "unverified"
+
+
+def test_cell_mismatch_shows_formula_and_recalculated_scenario_inputs(tmp_path, monkeypatch):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Units", "Tax", "Unit price", "Extended"])
+    sheet.append([4, 1, 9, "=IF(A2>0,$A2*B$2,0)"])
+    book.save(path)
+    original = path.read_bytes()
+
+    def recalc(file, stack):
+        data = load_workbook(file)
+        stack.callback(data.close)
+        data.active["D2"] = data.active["A2"].value * data.active["B2"].value
+        return data
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    check = {"cells": ["Sheet", "D2"], "expected": [[36]]}
+    result = VALIDATOR.validate_workbook(path, {
+        "base": check, "scenario": {**check, "set_inputs": [["Sheet", "B2", 3]]},
+    })
+    assert result["status"] == "invalid"
+    assert [issue["actual"] for issue in result["issues"]] == [4, 12]
+    for issue, tax in zip(result["issues"], (1, 3)):
+        sample = issue["formula_sample"]
+        assert sample["formula"] == sheet["D2"].value
+        assert sample["row_1_by_reference"] == {"A2": "Units", "B2": "Tax"}
+        assert sample["value_by_reference"] == {"A2": 4, "B2": tax}
+    assert path.read_bytes() == original

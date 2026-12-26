@@ -1575,3 +1575,34 @@ def test_background_success_resets_failures_and_stale_receipts_are_ignored():
         _shell_feedback(budget, job, "start")
         _shell_feedback(budget, job, "failed")
     assert not budget.pending_deliverable_guidance
+
+
+def test_numeric_probe_results_survive_changing_labels_but_not_changing_values():
+    budget = ToolBudgetState({}, None, None, 3)
+    for n in range(6):
+        budget.observe_completed_call(
+            "execute_code", {"code": f"check({n})"},
+            ToolResult(success=True, content=f"run {n}: [4, 12, 1, 5] changed [1, 2, {n}]"),
+        )
+    for n in range(3):
+        assert not budget.pending_deliverable_guidance
+        budget.observe_completed_call(
+            "execute_code", {"code": f"recheck({n})"},
+            ToolResult(success=True, content=f"variant {n} [4,12,1,5]\nother [4, 12, 1, 5]"),
+        )
+    assert "数值" in budget.pending_deliverable_guidance.pop()
+    assert not budget.deliverable_verified_since_write
+    assert budget.reserve("execute_code", {"code": "recheck(4)"}) == (True, None)
+
+
+def test_short_check_reports_are_compared_across_scripts_and_reset_each_turn():
+    budget = ToolBudgetState({}, None, None, 3)
+    for n in range(5):
+        if n == 2:
+            budget.sync_user_messages([Message(role="user", content="Check again")])
+        assert not budget.pending_deliverable_guidance
+        budget.observe_completed_call(
+            "execute_code", {"code": f"check({n})"},
+            ToolResult(success=True, content='{"expected": 30, "actual": 7}'),
+        )
+    assert "检查结果" in budget.pending_deliverable_guidance.pop()

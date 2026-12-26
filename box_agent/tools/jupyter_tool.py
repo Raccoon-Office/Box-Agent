@@ -216,7 +216,11 @@ async def _start_sandbox_kernel(
 ) -> None:
     """Start a Jupyter kernel without blocking the host event loop forever."""
     async_start = getattr(kernel_manager, "_async_start_kernel", None)
-    start_kwargs: dict[str, Any] = {"env": dict(env)} if env is not None else {}
+    # ipykernel forwards child output over IOPub and mirrors it to its inherited
+    # stdout. Never let the mirror (or native writes) reach the host ACP pipe.
+    start_kwargs: dict[str, Any] = {"stdout": subprocess.DEVNULL}
+    if env is not None:
+        start_kwargs["env"] = dict(env)
     if sys.platform == "win32":
         # Give the kernel its own hidden console so its console control events
         # never reach ACP. Jupyter interrupts through its own Win32 event.

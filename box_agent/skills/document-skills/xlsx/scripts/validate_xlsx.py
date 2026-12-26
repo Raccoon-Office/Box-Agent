@@ -206,6 +206,10 @@ def _check_cells(workbook, calculated, check: dict) -> dict | None:
                         "actual": actual if type(actual) in (int, float) else str(actual)[:100],
                         "count": 0,
                     }
+                    if calculated is not None:
+                        sample = _formula_sample(workbook, [(sheet.title, cell.coordinate)], calculated)
+                        if sample:
+                            mismatch["formula_sample"] = sample
                 mismatch["count"] += 1
     return mismatch
 
@@ -229,11 +233,11 @@ def _saved_headers(workbook, check: dict) -> list[str | None]:
     return values
 
 
-def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
+def _formula_sample(workbook, ranges: list, calculated=None) -> dict[str, Any] | None:
     """Show direct inputs of one example, without asserting which row is wrong."""
     for title, reference in ranges[:3]:
         left, top, _, _ = _bounds(reference)
-        if top < 2:
+        if top < 2 and calculated is None:
             continue
         sheet = workbook[title]
         cell = sheet._cells.get((top, left))
@@ -246,6 +250,7 @@ def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
         except (TokenizerError, IndexError, ValueError):
             continue
         labels = {}
+        values = {}
         for token in tokens:
             if token.type != "OPERAND" or token.subtype != "RANGE":
                 continue
@@ -253,13 +258,23 @@ def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
             match = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", address)
             if not match or int(match[2]) != top:
                 continue  # Only simple same-row references on this sheet.
-            label = sheet._cells.get((1, column_index_from_string(match[1])))
-            if label and label.data_type == "s" and isinstance(label.value, str):
+            column = column_index_from_string(match[1])
+            if column > 16384:
+                continue
+            label = sheet._cells.get((1, column))
+            if top > 1 and label and label.data_type == "s" and isinstance(label.value, str):
                 labels[address] = label.value[:64]
-            if len(labels) == 8:
+            if calculated is not None:
+                source = calculated[title]._cells.get((top, column))
+                value = source.value if source else None
+                values[address] = value if value is None or type(value) in (int, float, bool) else str(value)[:64]
+            if max(len(labels), len(values)) == 8:
                 break
-        if labels:
-            return {"sheet": title, "cell": cell.coordinate, "row_1_by_reference": labels}
+        if labels or calculated is not None:
+            sample = {"sheet": title, "cell": cell.coordinate, "row_1_by_reference": labels}
+            if calculated is not None:
+                sample.update(formula=cell.value[:256], value_by_reference=values)
+            return sample
     return None
 
 
