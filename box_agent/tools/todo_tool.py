@@ -317,9 +317,9 @@ class TodoWriteTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Create and update a user-visible task list for multi-step work.\n\n"
+            "Track multi-step work in a user-visible task list.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
-            "For create, supply task and status and omit id on every item. IDs are assigned automatically. "
+            "On create, supply task and status but omit id. "
             "Mark a task in_progress before starting it and completed once verified. "
             "Tasks running concurrently can all be in_progress. Update related tasks together. "
             "Provide a reason for blocked or cancelled tasks. "
