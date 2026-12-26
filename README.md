@@ -103,14 +103,19 @@ limits, compatibility behavior, and host diagnostics.
 
 ### Sandboxed Code Execution
 
-Python runs in an isolated Jupyter kernel with pre-installed data science packages (`pandas`, `numpy`, `matplotlib`, `scikit-learn`, `openpyxl`, `xlrd`). Generated files (charts, CSVs, PDFs) are automatically detected and surfaced as structured artifacts.
+`execute_code` runs Python in a persistent Jupyter subprocess. It returns printed
+output, displays and the final expression in order. On failure, earlier output
+and the diagnostic share one result budget. For standard Jupyter tracebacks the
+model sees the exception, failing line and user call chain. Above 4,000
+characters the model normally sees a preview with a path
+to the complete cleaned result. Streams over 32 KiB
+are saved during capture. Read the returned path in pages for the complete text.
+The tool reports storage failures explicitly.
 
-`execute_code` keeps a bounded 32 KiB head/tail preview of stdout/stderr.
-Larger output is streamed in full to an internal file; model replies, UI events,
-and traces carry the preview and file reference instead of the full text.
-Read that file in bounded pages to recover omitted content. If output persistence
-fails, the reply explicitly reports that the full output is unavailable and keeps
-the preview, without interrupting the Agent loop or rerunning the code.
+Execution uses a prepared Python runtime. It never installs a missing package or
+repeats a cell automatically. After an interruption, check for partial file
+changes and restore variables if the kernel was retired. See the
+[development guide](docs/DEVELOPMENT_GUIDE_CN.md#execute_code) for standalone setup.
 
 ### Multi-Provider LLM
 

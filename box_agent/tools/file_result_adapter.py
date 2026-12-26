@@ -198,7 +198,8 @@ def _tool_message_content_for_model(
         # field with the original, even in mixed structured/legacy hook chains.
         content_changed = content != result.content
         error_changed = visible_error != result.error
-        if not result.success and result.model_context is not None:
+        projected = result.model_context is not None or result._model_context_stream is not None
+        if not result.success and projected:
             if not content_changed:
                 content = ""
             if not error_changed:
@@ -206,7 +207,7 @@ def _tool_message_content_for_model(
         elif hook_text_source == "legacy":
             if error_changed and not content_changed:
                 content = ""
-            elif result.model_context is not None and content_changed and not error_changed:
+            elif projected and content_changed and not error_changed:
                 visible_error = None
         # Suppression puts a single notice in both fields on failure.
         if content == visible_error:

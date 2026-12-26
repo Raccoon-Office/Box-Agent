@@ -500,7 +500,7 @@ def test_python_builder_and_child_keep_sourcing_without_a_suffix(tmp_path):
 
 @pytest.mark.parametrize("with_delivery", [True, False])
 @pytest.mark.parametrize("with_search", [True, False])
-def test_parent_and_child_have_one_actionable_attachment_lookup(tmp_path, with_delivery, with_search):
+def test_parent_and_child_keep_attachment_lookup_in_delivery_only(tmp_path, with_delivery, with_search):
     from box_agent.session_assembly import build_session_prompt
 
     template = "{SANDBOX_INFO}"
@@ -514,8 +514,11 @@ def test_parent_and_child_have_one_actionable_attachment_lookup(tmp_path, with_d
     prompt = build_session_prompt(config, template, workspace=tmp_path, session_mode=None,
                                   available_tools=frozenset(tools), child_prompt_segments=child)
     for text in (prompt, "\n".join(child)):
-        assert ("上传文件按「附件定位」规则读取。" in text) == with_delivery
-        if with_search:
+        assert text.count("## Python 计算环境") == 1
+        assert text.count("**附件定位**") == int(with_delivery)
+        if not with_delivery:
+            assert "search_files" not in text
+        elif with_search:
             assert text.count("将搜索 `path` 与返回的相对路径拼接为绝对路径再重试") == 1
             assert text.count("无结果或多个同名结果时请用户确认") == 1
         else:

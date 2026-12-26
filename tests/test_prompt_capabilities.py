@@ -192,7 +192,8 @@ async def test_real_session_prompt_respects_disabled_capabilities(tmp_path, monk
             assert "**用 bash**" not in prompt
         if not sandbox:
             assert "always prefer `execute_code`" not in prompt
-            assert "## Python Sandbox (execute_code)" not in prompt
+        assert prompt.count("## Python 计算环境") == int(sandbox)
+        assert ("系统命令和 Git 操作使用 bash" in prompt) == (sandbox and bash)
     finally:
         await session.aclose()
 
@@ -222,7 +223,7 @@ async def test_utility_prompt_does_not_instruct_unregistered_tools(tmp_path, pro
         assert "`extract_email_attachment`" not in prompt
         assert "文本正文用 `read_file`" not in prompt
         assert "大文件使用 `write_file`" not in prompt
-        assert "## Python Sandbox (execute_code)" not in prompt
+        assert "## Python 计算环境" not in prompt
         assert "使用 Bash 执行" not in prompt
         assert "`request_user_decision`" not in prompt
         assert "`sub_agent`" not in prompt

@@ -42,7 +42,6 @@ from box_agent.tools.engine.convergence import (
 )
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
-from box_agent.tools.setup import build_sandbox_info_prompt
 
 
 def _png_bytes(width: int = 80, height: int = 60, color: str = "red") -> bytes:
@@ -1276,10 +1275,6 @@ def test_compaction_keeps_visible_uploads_and_omits_uploads_outside_the_retained
 def test_write_file_chunk_guidance_uses_24000_while_preserving_5500_for_staged_recovery():
     assert RECOMMENDED_WRITE_FILE_CHUNK_CHARS == 24_000
     assert RECOMMENDED_GENERATED_BODY_CHARS == 5_500
-    sandbox_prompt = build_sandbox_info_prompt(
-        {"execute_code", "write_file", "read_file", "bash"}
-    )
-    assert "24,000" in sandbox_prompt
 
 
 @pytest.mark.asyncio

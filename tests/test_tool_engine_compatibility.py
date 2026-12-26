@@ -76,7 +76,7 @@ _FILES = {
 _BASH = {"bash", "bash_output", "bash_kill"}
 _TODO = {"todo_read", "todo_write"}
 _MEMORY = {"memory_read", "memory_write", "memory_search", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction"}
-_SANDBOX = {"execute_code", "sandbox_status"}
+_SANDBOX = {"execute_code", "sandbox_status", "install_python_packages"}
 _GOALS = {"goal_read", "goal_write"}
 _FLAGS_OFF = {
     "enable_file_tools": False,
@@ -426,6 +426,29 @@ def _assert_schema_contract(tools, profile):
     ]
     expected.update(_TODO_SCHEMAS)
     # Preserve the old fixture and enumerate the Skill Engine's public additions.
+    expected["install_python_packages"] = {
+        "aliases": [],
+        "schema": {
+            "name": "install_python_packages",
+            "description": (
+                "Install missing Python distributions for execute_code. Use PyPI names, "
+                "e.g. python-slugify for import slugify. Does not rerun code. "
+                "After success, retry the import and continue from the failed step."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "packages": {
+                        "type": "array", "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Distribution names only, without pip options, URLs or paths.",
+                    },
+                },
+                "required": ["packages"],
+                "additionalProperties": False,
+            },
+        },
+    }
     expected["apply_patch"] = {
         "aliases": [],
         "schema": {
@@ -705,28 +728,8 @@ def _assert_schema_contract(tools, profile):
             lifetime = entry["schema"]["input_schema"]["properties"]["lifetime"]
             assert lifetime["description"].startswith("Optional background-process lifetime. 'turn' (default) is automatically")
             lifetime["description"] = _BASH_LIFETIME_PARAMETER
-        if tool.name == "execute_code":
-            properties = entry["schema"]["input_schema"]["properties"]
-            assert "python_path" not in properties
-            properties["python_path"] = {
-                "type": "string",
-                "description": (
-                    "Optional absolute path to a verified application-managed Python with ipykernel. "
-                    "Prefer omitting this to use the default managed environment. Do not use this "
-                    "parameter to switch to a system, project or third-party runtime. Retained for "
-                    "this kernel session; a path change requires a new session_id."
-                ),
-            }
         if tool.name in _COMPACT_EXECUTOR_DESCRIPTIONS:
             entry["schema"]["description"] = _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
-        if tool.name == "execute_code":
-            anchor = "Use only application-managed Python."
-            assert entry["schema"]["description"].count(anchor) == 1
-            entry["schema"]["description"] = entry["schema"]["description"].replace(anchor, (
-                "Read selected originals before editing. Their writable handles are closed at the end of each execute_code call, including on errors. "
-                "Open, write and close an original in the same call; do not reuse its writable handles across cells. "
-                "Before another save, close all writers and read the completed content again, even in the same call.\n" + anchor
-            ))
         if tool.name == "request_user_decision":
             anchor = "yourself. Do not use it for missing facts; use request_user_input instead. "
             assert entry["schema"]["description"].count(anchor) == 1
@@ -767,6 +770,14 @@ def _assert_schema_contract(tools, profile):
                 target = target[key]
             assert target[field] == change["before"], (tool.name, change["path"])
             target[field] = change["after"]
+        if tool.name == "execute_code":
+            properties = entry["schema"]["input_schema"]["properties"]
+            del properties["session_id"]
+            properties["code"]["description"] = "Python code to execute."
+            properties["timeout"] = {
+                "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
+                "description": "Execution timeout in seconds.",
+            }
         if tool.name == "sub_agent":
             scope = entry["schema"]["input_schema"]["properties"]["write_scope"]
             scope["description"] = scope["description"].replace(

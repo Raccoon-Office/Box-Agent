@@ -28,7 +28,6 @@ from box_agent.llm.capabilities import image_input_support, model_candidate_has_
 from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
 from box_agent.llm.task_budgets import LONG_TASK_MAX_OUTPUT_TOKENS
 from box_agent.tools.base import Tool
-from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 from box_agent.tools.bash_tool import BashKillTool, BashOutputTool, BashTool
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file import JsonlQueryTool, ReadTool
@@ -47,8 +46,8 @@ from box_agent.tools.image_generation_tool import (
     resolve_image_generation_endpoint,
 )
 from box_agent.tools.jupyter_tool import (
+    InstallPythonPackagesTool,
     JupyterSandboxTool,
-    MAX_EXECUTE_CODE_CHARS,
     SandboxEnvironment,
     SandboxStatusTool,
 )
@@ -178,54 +177,22 @@ def _image_capable_llm(llm: Any | None) -> Any | None:
     return None if current_support is False else llm
 
 
-def build_sandbox_info_prompt(
-    tools: Collection[str] | None = None, *, file_delivery_included: bool = False,
-) -> str:
-    """Build the sandbox prompt block for the registered session tools."""
+def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
+    """Describe the Python tools available in the current session."""
     if tools is not None and "execute_code" not in tools:
         return ""
-    location_line = (
-        "存盘路径按任务决定，不要默认创建或使用 `output/` 目录，禁写 `/mnt/data/`、`sandbox:` 前缀。"
-    )
-    if file_delivery_included:
-        location_line += "上传文件按「附件定位」规则读取。"
-    elif tools is not None and "search_files" not in tools:
-        location_line += "读取上传文件时优先使用 host 提供的完整路径，缺少路径时请求确认，不猜测目录层级。"
-    else:
-        location_line += (
-            "读取上传文件时优先原样使用 host 提供的完整路径；只有文件名或路径报 `FileNotFoundError` 时，"
-            "不要猜测 `../` 层级，调用 `search_files`（`path` 为 Current workspace，`pattern` 为原文件名，"
-            "`target=\"files\"`）定位，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或多个同名结果时请用户确认。"
-        )
+    prompt = """
+## Python 计算环境
 
-    bash = tools is None or "bash" in tools
-    lines = [
-        "",
-        "## Python Sandbox (execute_code)",
-        "",
-        "`execute_code` 在**隔离 Jupyter kernel** 中运行（独立 `sys.executable`，cwd 为当前会话工作目录，状态跨调用保留），"
-        "用于数据分析、可视化、文件与 Office 文档处理和多步计算"
-        + ("；仓库代码、测试构建、系统命令和 git 用 `bash`。" if bash else "。"),
-        "",
-        f"- **运行位置**：{location_line}",
-        "- **预装包**：pandas、numpy、matplotlib、seaborn、scikit-learn、openpyxl、xlrd、python-docx、pypdf、"
-        "pdfplumber、reportlab、python-pptx、beautifulsoup4、lxml、pillow、requests 等已预装，**不要重装**；"
-        "确认缺失才在 kernel 内 `%pip install`（shell 中用目标解释器的 `-m pip`）。",
-        f"- **调用粒度**：单次代码不超过 {MAX_EXECUTE_CODE_CHARS} 字符，大脚本提前分段；"
-        "不依赖外部结果的读取、计算、生成和核验在一次调用中按依赖顺序完成。",
-        "- **大文件落盘**：静态正文（HTML/CSS/JS/JSON/base64 等）不要塞进 `execute_code` 或 `bash`，用 `write_file` 写入"
-        f"（过长时按工具说明分块，每块不超过 {RECOMMENDED_WRITE_FILE_CHUNK_CHARS:,} 字符），写完用 `read_file` 读回校验。",
-        "- **必须执行**：用户要求“用/运行 Python”得到具体结果时，必须实际运行并返回真实结果"
-        "（可用 `execute_code` 或可用的 shell Python），不要只给代码示例。",
-        "- **文档**：Word 写后用 `python-docx` 按实际结构（含表格）读回核对一次，含修订时用 "
-        "`pandoc --track-changes=all`（不可用时读 `word/document.xml` 的 `w:ins`/`w:del`，仍无法确认就注明修订未核对）；除非用户要求版式，不转图片检查。"
-        "复杂版式、OOXML 精操作、模板化生成或公式重算先加载对应格式 Skill。",
-        "",
-    ]
-    if tools is not None and not {"write_file", "read_file"} <= set(tools):
-        lines = [line for line in lines if not line.startswith("- **大文件落盘**")]
-    return "\n".join(lines)
-
+- 使用 execute_code 执行确定性计算、批量数据处理、可视化、文件生成与内容验证。
+- 默认复用当前会话的 Python 环境，无需指定解释器或会话 ID。
+- 大量数据在 Python 内完成处理，只向上下文返回必要的计算结果、关键证据、校验结论和有限样例。
+- 重要中间结果和最终产物保存到工作目录，生成后按需验证。
+- 执行失败或中断时，先检查已有结果和可能产生的副作用，避免重复执行。
+"""
+    if tools is None or "bash" in tools:
+        prompt += "- 仓库开发、构建测试、系统命令和 Git 操作使用 bash。\n"
+    return prompt
 
 
 def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
@@ -956,6 +923,7 @@ def _workspace_tool_registrations(
 
         yield "execute_code", create_sandbox
         yield "sandbox_status", lambda: SandboxStatusTool(sandbox_tool)
+        yield "install_python_packages", lambda: InstallPythonPackagesTool(sandbox_tool)
         _out(f"{Colors.GREEN}✅ Loaded Jupyter sandbox tool (execute_code){Colors.RESET}")
         _out(f"{Colors.GREEN}✅ Loaded sandbox status tool{Colors.RESET}")
 

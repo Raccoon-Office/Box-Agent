@@ -122,10 +122,17 @@ def build_skill_execution_env(
         path_ops = ntpath if is_windows else os.path
         host_modules = path_ops.dirname(path_ops.dirname(host_playwright))
         node_path = _dedupe_paths([host_modules, *node_path], is_windows=is_windows)
+    # Bash may have a separate Python. Share execute_code's extra packages
+    # only when the host selects the same interpreter for both tools.
+    sandbox_python = runtime_env.get("BOX_AGENT_SANDBOX_PYTHON")
+    extra_paths = []
+    if sandbox_python and sandbox_python == runtime_env.get("BOX_AGENT_PYTHON"):
+        extra_paths.append(str(state_path("runtime-packages", env=inherited, home_dir=home_dir)))
     python_path = _dedupe_paths(
         [
             str(python_user_site),
             *_split_env_paths(inherited.get("PYTHONPATH"), separator),
+            *extra_paths,
         ],
         is_windows=is_windows,
     )

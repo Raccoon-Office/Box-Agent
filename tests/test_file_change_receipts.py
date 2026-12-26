@@ -113,7 +113,7 @@ async def test_bash_can_call_a_nested_sdk_writer(tmp_path, monkeypatch, disjoint
 @pytest.mark.parametrize('kernel', [False, True])
 async def test_python_can_call_a_nested_sdk_writer_without_popen_patches(tmp_path, monkeypatch, kernel):
     import subprocess
-    from box_agent.tools.jupyter_tool import JupyterSandboxTool, JupyterKernelSession
+    from box_agent.tools.jupyter_tool import ExecutionStatus, JupyterSandboxTool, JupyterKernelSession, KernelResult
     monkeypatch.setenv('BOX_AGENT_HOME', str(tmp_path / 'profile'))
     original = subprocess.Popen.__init__
     tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
@@ -136,9 +136,9 @@ async def test_python_can_call_a_nested_sdk_writer_without_popen_patches(tmp_pat
     else:
         def execute(code, timeout):
             exec(code, {})
-            return '', [], None
+            return KernelResult(ExecutionStatus.COMPLETED, '', [])
         session = SimpleNamespace(workspace=tmp_path, is_alive=lambda: True, execute=execute, stop=AsyncMock())
-    monkeypatch.setattr(tool, '_sessions', {'s1': session})
+    monkeypatch.setattr(tool, '_sessions', {tool._session_key('s1'): session})
     try:
         for _ in range(2):
             result = await asyncio.wait_for(tool.invoke({'code': code, 'session_id': 's1', 'timeout': 10}), 20)

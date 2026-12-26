@@ -22,6 +22,9 @@ class _DiagnosticKernelClient:
         self.pending = []
 
     def execute(self, code, silent=False):
+        if "_box_guard_sys" in code:
+            self.pending = [{"msg_type": "status", "content": {"execution_state": "idle"}}]
+            return "guard"
         self.pending = [
             {"msg_type": "stream", "content": {"name": "stdout", "text": "buffer length: 0\n"}},
             {"msg_type": "stream", "content": {"name": "stderr", "text": "warning: empty input\n"}},
@@ -52,7 +55,7 @@ async def test_execute_code_retains_diagnostics_in_model_history(
     class ReadySandbox:
         _explicit_python = False
 
-        async def ensure_ready(self, on_progress=None):
+        async def ensure_ready(self, on_progress=None, *, provision=True):
             pass
 
     env = ReadySandbox()
@@ -64,8 +67,8 @@ async def test_execute_code_retains_diagnostics_in_model_history(
     )
     session._kc = _DiagnosticKernelClient(outcome)
     session._km = SimpleNamespace(is_alive=lambda: True, shutdown_kernel=lambda **kwargs: None)
-    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {"s1": session})
     tool = JupyterSandboxTool(workspace_dir=str(workspace))
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {tool._session_key("s1"): session})
     monkeypatch.setattr(tool, "_get_sandbox_env", lambda: env)
 
     result = await tool.execute("print('buffer length:', 0)", session_id="s1", timeout=1)
@@ -81,10 +84,10 @@ async def test_execute_code_retains_diagnostics_in_model_history(
     assert "warning: empty input" in model_content
     if outcome == "error":
         assert "ValueError: missing record" in model_content
-        assert "s1" in tool._sessions
+        assert tool._session_key("s1") in tool._sessions
     elif outcome == "timeout":
         assert "timed out" in model_content
-        assert "s1" not in tool._sessions
+        assert tool._session_key("s1") not in tool._sessions
 
 
 @pytest.mark.parametrize("session_type", [JupyterKernelSession, InProcessKernelSession])
@@ -121,9 +124,13 @@ def test_kernel_error_reports_only_matching_submitted_line(
         else session_type("s1", tmp_path)
     )
     session._kc = Client("error")
-    stdout, _, error = session.execute("def check():\n    assert n == 4\ncheck()")
+    result = session.execute("def check():\n    assert n == 4\ncheck()")
+    stdout, error = result.output, result.error
     assert "buffer length: 0" in stdout
-    assert error == (f"{ename}: \n" + expected).strip()
+    if ename == "SyntaxError":
+        assert "^" in error and "line 2" in error and "assert n == 4" in error
+    else:
+        assert error == (f"{ename}: \n" + expected).strip()
 
 
 @pytest.mark.parametrize("session_type", [JupyterKernelSession, InProcessKernelSession])
@@ -151,7 +158,7 @@ def test_error_in_script_includes_only_nearest_user_frames(session_type, tmp_pat
         else session_type("s1", workspace)
     )
     session._kc = Client("error")
-    _, _, error = session.execute("try: run()\nexcept Exception:\n    raise")
+    error = session.execute("try: run()\nexcept Exception:\n    raise").error
     assert error == (
         "ValueError: missing record\nLine 3: raise\n"
         "report.py:9: check()\nreport.py:2: assert total == 42"
@@ -159,7 +166,7 @@ def test_error_in_script_includes_only_nearest_user_frames(session_type, tmp_pat
 
 
 def test_script_trace_handles_syntax_errors_and_missing_source(tmp_path):
-    from box_agent.tools.jupyter_tool import _script_trace
+    from box_agent.tools.jupyter_output import _script_trace
 
     error = {"ename": "SyntaxError", "traceback": [
         None, "File ../other.py:2\n    wrong",
@@ -169,22 +176,43 @@ def test_script_trace_handles_syntax_errors_and_missing_source(tmp_path):
     assert _script_trace(error, tmp_path) == "build.py:7: if 3 x\n"
 
 
+def test_model_traceback_scopes_scripts_and_preserves_previous_cell_identity(tmp_path):
+    from box_agent.tools.jupyter_output import compact_output
+
+    workspace, scratch = tmp_path / "work", tmp_path / "scratch"
+    trace = (
+        "AssertionError                      Traceback (most recent call last)\n"
+        "Cell In[8], line 3\n----> 3 check()\n"
+        "Cell In[2], line 1, in check()\n----> 1 run()\n"
+        "File outer.py:4\n----> 4 run()\n"
+        f"File {workspace}/report.py:9\n----> 9 check()\n"
+        f"File {scratch}/total.py:2\n----> 2 assert total == 42\n"
+        "File ../other.py:8\n----> 8 unrelated()\n"
+        f"File {tmp_path}/elsewhere.py:4\n----> 4 unrelated()\n"
+        "Line 3: check()\nAssertionError:"
+    )
+    assert compact_output("", workspace, error=trace, scratch=str(scratch)) == (
+        "Error: AssertionError\nLine 3: check()\nCell In[2], line 1, in check(): run()\n"
+        "report.py:9: check()\ntotal.py:2: assert total == 42"
+    )
+
+
 @pytest.mark.parametrize("session_type", [JupyterKernelSession, InProcessKernelSession])
 @pytest.mark.parametrize(
-    ("ename", "evalue", "expected_package"),
+    ("ename", "evalue", "missing_import"),
     [
-        ("AssertionError", "", None),
-        ("ValueError", "unexpected output\nModuleNotFoundError: No module named 'pandas'", None),
-        ("ModuleNotFoundError", "custom import failed", None),
-        ("ModuleNotFoundError", "No module named 'pandas'", "pandas"),
-        ("ModuleNotFoundError", "No module named 'sklearn.ensemble'", "scikit-learn"),
+        ("AssertionError", "", False),
+        ("ValueError", "unexpected output\nModuleNotFoundError: No module named 'pandas'", False),
+        ("ModuleNotFoundError", "custom import failed", False),
+        ("ModuleNotFoundError", "No module named 'pandas'", True),
+        ("ModuleNotFoundError", "No module named 'sklearn.ensemble'", True),
     ],
 )
-async def test_auto_install_uses_kernel_exception_only(
-    tmp_path, monkeypatch, session_type, ename, evalue, expected_package,
+async def test_kernel_errors_never_install_or_replay(
+    tmp_path, monkeypatch, session_type, ename, evalue, missing_import,
 ):
     code = """assert "ModuleNotFoundError: No module named 'pandas'" in log"""
-    if expected_package:
+    if missing_import:
         code = "import " + evalue.split("'")[1]
     attempts = []
 
@@ -217,18 +245,14 @@ async def test_auto_install_uses_kernel_exception_only(
     )
     session._kc = Client("success")
     session._km = SimpleNamespace(is_alive=lambda: True)
-    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {"s1": session})
     tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {tool._session_key("s1"): session})
     monkeypatch.setattr(tool, "_get_sandbox_env", lambda: env)
 
     result = await tool.execute(code, session_id="s1")
-    if expected_package:
-        env.install_packages.assert_awaited_once_with([expected_package])
-        assert result.success and len(attempts) == 2
-    else:
-        env.install_packages.assert_not_awaited()
-        assert not result.success and len(attempts) == 1
-        assert f"Line 1: {code}" in result.error
-        assert "report.py:3: assert" in result.error
-        assert result.error.startswith(f"{ename}:")
+    env.install_packages.assert_not_awaited()
+    assert not result.success and attempts == [code]
+    assert f"Line 1: {code}" in result.error
+    assert "report.py:3: assert" in result.error
+    assert result.error.startswith(f"{ename}:")
     assert (await tool.execute("print(123)", session_id="s1")).success

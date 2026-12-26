@@ -26,7 +26,7 @@ async def test_cancelled_kernel_start_preserves_physical_worker(tmp_path, monkey
             assert release.wait(5)
             if worker_error:
                 raise ValueError("synthetic startup worker error")
-            return "", [], None
+            return jupyter_tool.KernelResult(jupyter_tool.ExecutionStatus.COMPLETED, "", [])
         finally:
             finished.set()
 

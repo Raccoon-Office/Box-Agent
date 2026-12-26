@@ -77,6 +77,14 @@ async def test_kernel_stop_reaps_process_and_both_same_directory_sessions_contin
 
                     await asyncio.wait_for(old_exited(), 6)
                     evidence["old_kernel_exited"] = True
+                    failed_cell = await asyncio.wait_for(prompt(a, "kernel_error"), 10)
+                    assert failed_cell.stop_reason == "end_turn"
+                    failed_updates = [
+                        item["update"] for item in updates
+                        if item["session_id"] == a and item["update"].get("status") == "failed"
+                    ]
+                    content = json.dumps(failed_updates[-1]["content"])
+                    assert "saved row 21" in content and "ValueError: bad input" in content
                     assert process.returncode is None
                     assert evidence["b_before_stop"] == "end_turn"
                 finally:

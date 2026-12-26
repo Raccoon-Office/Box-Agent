@@ -127,3 +127,9 @@ def test_non_fatal_error_renders_as_warning_and_fatal_as_error(capsys):
     renderer.render(ErrorEvent(message="boom", is_fatal=True))
     failure = capsys.readouterr().out
     assert "❌ Error:" in failure
+
+
+def test_failed_python_keeps_result_before_the_error(capsys):
+    CliRenderer().render(ToolCallResult("py", "execute_code", False, "row 21", error="ValueError: bad row"))
+    text = capsys.readouterr().out
+    assert text.index("row 21") < text.index("ValueError: bad row")

@@ -214,12 +214,13 @@ def build_persisted_output(
     result: PersistedToolResult,
     *,
     preview_label: str | None = None,
+    size_label: str | None = None,
 ) -> str:
     """Build the stable preview shown to the model for a persisted result."""
 
     message = (
         f"{PERSISTED_OUTPUT_TAG}\n"
-        f"Output too large ({_format_size(result.original_size)}). "
+        f"Output too large ({size_label or _format_size(result.original_size)}). "
         f"Full output saved to: {result.path}\n"
     )
     if result.preview:
@@ -323,7 +324,7 @@ def _safe_path_segment(value: str, fallback: str) -> str:
     return safe[:180] or fallback
 
 
-def _save_result_text(path: Path, text: str) -> Path:
+def _save_result_text(path: Path, text: str | Iterator[str]) -> Path:
     """Publish complete files without overwriting a previous use of the call ID."""
     path.parent.mkdir(parents=True, exist_ok=True)
     # Keep temporary names independent of caller-supplied IDs so publishing a
@@ -334,10 +335,11 @@ def _save_result_text(path: Path, text: str) -> Path:
     keep_pending = False
     try:
         with stream:
-            for offset in range(0, len(text), 8192):
-                chunk = text[offset:offset + 8192].encode("utf-8")
-                stream.write(chunk)
-                digest.update(chunk)
+            for part in (text,) if isinstance(text, str) else text:
+                for offset in range(0, len(part), 8192):
+                    chunk = part[offset:offset + 8192].encode("utf-8")
+                    stream.write(chunk)
+                    digest.update(chunk)
         alternate = path.with_name(f"{path.stem}-{digest.hexdigest()[:12]}{path.suffix}")
         for candidate in (path, alternate):
             try:
@@ -435,6 +437,36 @@ class ToolResultStorage:
             saved = replace(saved, preview=saved.preview + "\n" + "\n".join(diagnostics))
         return build_persisted_output(saved, preview_label="Partial log (head, tail, diagnostics). "
                                       "Read exact ranges from the saved output before relying on omitted data")
+
+    def _python_receipt(self, chunks: Iterator[str], call_id: str, *, session_id: str) -> str:
+        """Save the entire cleaned output, retaining more room for the final result."""
+        head_limit, tail_limit = 800, 1200
+        head = tail = ""
+        size = 0
+
+        def measured() -> Iterator[str]:
+            nonlocal size, head, tail
+            for chunk in chunks:
+                size += len(chunk)
+                if len(head) < head_limit:
+                    head += chunk[:head_limit - len(head)]
+                tail = (tail + chunk[-tail_limit:])[-tail_limit:]
+                yield chunk
+
+        path = _save_result_text(self._result_path(session_id, call_id), measured())
+        # Prefer whole lines unless that would discard most of a long row.
+        end = head.rfind("\n")
+        if end > head_limit // 2:
+            head = head[:end].removesuffix("\r")
+        start = tail.find("\n")
+        if 0 <= start < tail_limit // 2:
+            tail = tail[start + 1:]
+        omitted = size - len(head) - len(tail)
+        preview = f"{head}\n... [{omitted:,} characters omitted] ...\n{tail}"
+        return build_persisted_output(
+            PersistedToolResult(path, size, False, preview, True),
+            preview_label="Preview (head + tail)", size_label=f"{size:,} characters",
+        )
 
     def prepare_delivery(
         self,
@@ -564,7 +596,7 @@ class ToolResultStorage:
         *,
         tool: Tool | None,
         session_id: str = "",
-        persistence_content: str | list[dict[str, Any]] | None = None,
+        persistence_content: str | list[dict[str, Any]] | Iterator[str] | None = None,
         content_already_processed: bool = False,
     ) -> Message:
         """Keep the store port independent of tool-specific call arguments."""
@@ -579,7 +611,7 @@ class ToolResultStorage:
         *,
         tool: Tool | None,
         session_id: str,
-        persistence_content: str | list[dict[str, Any]] | None,
+        persistence_content: str | list[dict[str, Any]] | Iterator[str] | None,
         content_already_processed: bool,
         search_context: SearchDelivery | None,
     ) -> Message:
@@ -587,7 +619,8 @@ class ToolResultStorage:
 
         ``persistence_content`` lets a tool keep a bounded host-facing result
         while handing the complete text to this single persistence owner. It
-        is never used as a second model-facing representation.
+        is never used as a second model-facing representation. For a spill
+        the iterator supplies the complete text including any diagnostic.
 
         ``content_already_processed`` exempts an already bounded projection
         from both limits. A failure's ``model_context`` can still be a full
@@ -606,7 +639,8 @@ class ToolResultStorage:
             )
 
         require_budget = message.tool_result_budget_exempt is False
-        if persistence_content is not None:
+        stream = persistence_content if isinstance(persistence_content, Iterator) else None
+        if persistence_content is not None and stream is None:
             persisted = self._persist_content(
                 persistence_content,
                 message.tool_call_id,
@@ -622,7 +656,7 @@ class ToolResultStorage:
             )
             return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": not require_budget})
 
-        if content_already_processed:
+        if content_already_processed and stream is None:
             return message.model_copy(update={"tool_result_budget_exempt": True})
 
         declared_limit = getattr(tool, "max_result_size_chars", None)
@@ -634,8 +668,21 @@ class ToolResultStorage:
         threshold = self.default_result_limit
         if isinstance(declared_limit, (int, float)):
             threshold = min(int(declared_limit), threshold)
-        if _content_size(model_content) <= threshold:
+        if stream is None and _content_size(model_content) <= threshold:
             return message
+
+        if stream is not None or (message.name == "execute_code" and isinstance(model_content, str)
+                                  and len(model_content) > PREVIEW_SIZE_CHARS):
+            try:
+                replacement = self._python_receipt(
+                    stream if stream is not None else iter((model_content,)),
+                    message.tool_call_id, session_id=session_id,
+                )
+            except (OSError, ValueError) as exc:
+                # A spill already has a bounded capture reference. Preserve that recovery path.
+                replacement = (f"{model_content}\nClean output storage failed ({type(exc).__name__})."
+                               if stream is not None else _unsaved_preview(model_content))
+            return message.model_copy(update={"content": replacement, "tool_result_budget_exempt": False})
 
         if message.name == "web_search" and isinstance(model_content, str):
             search = SearchPreview.parse(model_content, search_context.query if search_context else "")

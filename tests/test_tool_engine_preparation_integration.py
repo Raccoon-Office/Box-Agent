@@ -111,7 +111,9 @@ async def test_preparation_preserves_legacy_order_schemas_and_aliases(
     expected_names.add("ensure_cua_ready")
     expected_names.add("read_video")
     expected_names.update(_EMAIL_SCHEMAS)
-    if not all_capabilities:
+    if all_capabilities:
+        expected_names.add("install_python_packages")
+    else:
         expected_names -= {
             "inspect_images", "generate_image", "execute_code", "sandbox_status",
             "memory_read", "memory_write", "memory_search",

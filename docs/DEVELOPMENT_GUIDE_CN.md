@@ -219,6 +219,40 @@ class MyTool(Tool):
 参数 Schema；别名不会转换其他 Agent 的参数格式。`read_file`、`write_file`、
 `search_files`、`execute_code`、`memory_search` 等已经同名的等价工具无需额外别名。
 
+#### execute_code
+
+模型调用只需传入 `code`（最多 8,000 个字符），可选的 `timeout` 为 1 到 600 之间的整数秒，默认值从 60 秒调整为 300 秒。新调用省略 `session_id` 和 `python_path`，由当前会话复用内核和解释器。已有 Python 调用仍可传入这两个参数。需要检查解释器时，使用 `local_environment` 的 Python `load` 操作。
+
+工具对外继续返回 `ToolResult`。直接调用 `JupyterKernelSession.execute`、`InProcessKernelSession.execute` 的代码及测试替身需要将旧的 `(stdout, images, error)` 三元组迁移到 `KernelResult(status, output, images, error=None)`。按 `ExecutionStatus` 判断结果，错误文本仅用于诊断。
+
+| 状态 | 可以确认的事实 | 继续方式 |
+| --- | --- | --- |
+| `NOT_STARTED` | 本次用户代码尚未提交 | 处理环境或初始化问题 |
+| `COMPLETED` | Python 正常结束 | 使用结果，留意清理或文件发现提示 |
+| `FAILED` | Python 报错，此前的语句可能已经生效 | 查看输出和 traceback，只补做必要步骤 |
+| `TIMED_OUT` | 等待执行结果超过时限 | 核实已写文件，在新内核中恢复所需状态 |
+| `UNKNOWN` | 通信中断等原因导致结果无法确认 | 先核实副作用，避免重复写入 |
+
+检查模型实际收到的内容时，需要区分 Jupyter 的 IOPub 消息、工具事件的 `content` 和下一轮请求里的 `role=tool` 消息。Session Log 中的工具结果已经过处理。验证原始输出时，应使用相同的解释器、输入和调用顺序，在独立工作目录回放经审核的代码，直接观察内核消息。
+
+工具先整理模型需要的完整文本。相同的字体回退警告保留次数和实际字重，相邻的缺字警告按调用位置和字体合并，并列出缺失字符。省略 PIL 对象的内存地址和识别出的内嵌图片数据，保留图片模式、尺寸、说明和显示文件引用。仅在本次生成对应 PNG 时移除图表元数据。正文已包含明确文件路径时，省略重复追加的同一路径。普通数据行、数值警告、失败前的部分输出和异常诊断仍会保留。
+
+结果钩子处理完毕后，`ToolResultStorage` 对整理后的文本应用一次单条预算。4,000 字符以内直接交付。超限时完整保存到会话的 `tool-results` 目录，预览最多保留开头 800 字符和结尾 1,200 字符，尽量保留整行，并标明实际省略的字符数和文件路径。`ToolResult.model_context` 保留单次调用的交付文本。后续批量预算可缩短预览并沿用同一文件。使用 `read_file` 从 `byte_offset=0` 开始按 `next_byte_offset` 读取，可恢复整理后的全文。合并警告本身不会触发存储。内核采集层对超过 32 KiB 的原始流另有内存保护，先暂存到工作区，整理时读取完整文件。显示图片保留单独的文件引用。
+
+`ToolResult.error` 保留采集到的异常记录。对标准 IPython 堆栈，模型收到异常原因、出错语句和用户函数调用链。语法错误指示符、异常链和无法识别的格式保留原有细节。整理后的异常和报错前的输出合并计算预算，超限时通过统一返回的路径读取整理后的全文。
+
+业务代码不自动重放。正常的 Python 异常允许继续使用内核。超时、结果不明或保护措施清理失败时，工具弃用该内核。新内核可以读取原工作区的文件，不能恢复原进程的变量。文件识别是辅助反馈，写入目标可能不完整，关键文件仍需读回验证。跨调用的动态读取会按当次授权检查常规 Python 文件打开操作。该检查不提供操作系统级隔离，无法撤回已读入内存的数据或覆盖所有原生库和子进程。
+
+缺包时，模型可以在获得安装许可后调用 `install_python_packages(packages=["python-slugify"])`。该工具接受 Python 发行包名，不使用包名白名单，拒绝 pip 参数、路径和 URL。安装后应重试导入，从失败处继续，避免重复已经完成的写入。工具不会自动重放代码，也不会改动显式指定的自定义解释器。
+
+使用宿主 Python 时，依赖安装到 Box-Agent 用户目录的 `runtime-packages`。当 Bash 与内核配置的解释器路径一致时，Bash 也能从该目录导入包。内核优先使用宿主自带的包，Bash 遵循 `PYTHONPATH` 顺序，存在同名包时应核对实际加载的文件。
+
+宿主提供的 `BOX_AGENT_SANDBOX_PYTHON` 应指向已具备 `ipykernel` 的解释器。独立开发环境也可显式准备专用沙箱。以下命令会按需创建虚拟环境并安装依赖，仅在允许安装时运行。
+
+```bash
+uv run python -c "import asyncio; from box_agent.tools.jupyter_tool import SandboxEnvironment; asyncio.run(SandboxEnvironment().ensure_ready())"
+```
+
 #### 修改已有文本
 
 `edit_file` 用 `old_str` 和 `new_str` 做精确替换，可以只替换一行中的片段，也可以跨行。

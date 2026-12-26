@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from box_agent.tools.runtime_environment_tool import RuntimeEnvironmentTool
-from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment
+from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment, KernelResult, ExecutionStatus
 
 
 def test_environment_guidance_reads_more_logs_only_when_needed():
@@ -27,12 +27,10 @@ def test_environment_and_python_tool_guidance_uses_only_managed_runtimes():
     assert "Use only application-managed Python, Node and Git" in environment.description
     assert "diagnostic information, not permission to switch environments" in environment.description
     assert "Do not use or install alternate runtimes" in environment.description
-    assert "Use only application-managed Python" in python.description
-    assert 'local_environment(action="ensure", capability="python")' in python.description
-    assert "Do not use or install alternate runtimes" in python.description
-    for tool in (environment, python):
-        assert "application-managed Python" in tool.parameters["properties"]["python_path"]["description"]
-    assert "Bypasses host preparation" not in python.parameters["properties"]["python_path"]["description"]
+    assert "application-managed Python" in environment.parameters["properties"]["python_path"]["description"]
+    assert "python_path" not in python.parameters["properties"]
+    assert "python_path" not in python.description
+    assert "execute_code uses its session's Python" in environment.description
 
 
 @pytest.mark.parametrize("is_windows,bundled_bash", [(True, None), (True, "managed/bash.exe"), (False, None)])
@@ -285,7 +283,8 @@ async def test_execute_code_returns_facts_without_waiting_or_installing(monkeypa
     facts = json.loads(result.content)
     assert facts["status"] == status
     assert facts["components"][0]["missing"] == ["ipykernel"]
-    assert "example-credential" in facts["logTail"]
+    assert "example-credential" not in result.content
+    assert "private-host-field" not in result.content
     assert "pip pending" in result.model_context and "ipykernel" in result.model_context
     assert "example-credential" not in result.model_context and "private-host-field" not in result.model_context
     assert result.model_context.count("RUNTIME_NOT_READY") == 1
@@ -354,7 +353,7 @@ async def test_python_preparation_success_continues_same_call(monkeypatch, tmp_p
     session = SimpleNamespace(start=ensure_ready, workspace=tmp_path)
     monkeypatch.setattr(tool, '_get_workspace', lambda key: tmp_path)
     monkeypatch.setattr(tool, '_create_session', lambda key, workspace, env: session)
-    monkeypatch.setattr(tool, '_execute_session_code', lambda session, code, timeout: ('1', [], None))
+    monkeypatch.setattr(tool, '_execute_session_code', lambda session, code, timeout: KernelResult(ExecutionStatus.COMPLETED, '1', []))
     result = await tool.execute('print(1)')
     assert order == ['prepared', 'kernel-init']
     assert result.success

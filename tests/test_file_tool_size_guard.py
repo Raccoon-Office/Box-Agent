@@ -14,7 +14,7 @@ from box_agent.tools.file_tools import (
     MAX_WRITE_FILE_CHUNKS,
     WriteTool,
 )
-from box_agent.tools.setup import SANDBOX_INFO_PROMPT, add_workspace_tools
+from box_agent.tools.setup import add_workspace_tools
 
 
 def test_write_file_schema_has_no_content_size_limit_and_supports_chunks():
@@ -698,11 +698,14 @@ def test_workspace_file_tools_expose_only_write_file_for_transactional_writes(tm
     assert "staged_file_write" not in names
 
 
-def test_sandbox_prompt_routes_large_files_to_write_file_chunks():
-    # The chunk protocol itself lives in the write_file schema.
-    assert "用 `write_file` 写入（过长时按工具说明分块" in SANDBOX_INFO_PROMPT
-    assert "`staged_file_write`" not in SANDBOX_INFO_PROMPT
-    assert "不要塞进 `execute_code` 或 `bash`" in SANDBOX_INFO_PROMPT
+def test_system_prompt_routes_large_files_to_write_file_chunks():
+    from box_agent.prompt_capabilities import resolve_capability_placeholders
+
+    template = Path("box_agent/config/system_prompt.md").read_text(encoding="utf-8")
+    prompt = resolve_capability_placeholders(template, {"execute_code", "bash", "write_file"})
+    assert "大文件使用 `write_file` 有序分块" in prompt
+    assert "`staged_file_write`" not in prompt
+    assert "不要为绕过摘要保护而改用 `execute_code` 或 `bash` 写静态正文" in prompt
 
 
 def test_write_file_schema_owns_chunk_protocol_without_system_prompt_duplication():

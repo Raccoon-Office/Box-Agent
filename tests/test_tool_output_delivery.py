@@ -36,6 +36,177 @@ def _pipeline(tmp_path, result, **kwargs):
     )
 
 
+@pytest.mark.parametrize("size", [4000, 4001])
+def test_python_model_context_uses_shared_character_budget(tmp_path, size):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    text = ("库存汇总\n" + "采购额 " * size)[:size - 4] + "核验完成"
+    result = ToolResult(success=True, content="host-only output", model_context=text)
+    request = _pipeline(tmp_path, result, tool=tool)
+    delivered = process_tool_result(request)
+    assert delivered.visible_content == "host-only output"
+    if size == 4000:
+        assert delivered.model_content == text
+        assert not delivered.tool_message.tool_result_budget_exempt
+        assert not list(tmp_path.rglob("*.txt"))
+    else:
+        path, = tmp_path.rglob("*.txt")
+        assert path == tmp_path / "session-1/tool-results/python-1.txt"
+        assert str(path) in delivered.model_content and len(delivered.model_content) < size
+        assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("size", [4000, 4001, 80000])
+@pytest.mark.parametrize("success", [True, False])
+def test_python_final_context_is_one_recoverable_head_tail_preview(tmp_path, size, success):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool, ExecutionStatus
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    error = None if success else "ValueError: invalid data"
+    diagnostic = "" if success else f"\n\nError: {error}"
+    warning = "findfont: Font family 'PingFang SC' not found."
+    summary = warning + " (×2)\n"
+    table = "库" * (size - len(summary) - len(diagnostic) - 4) + "核对完毕"
+    expected = summary + table + diagnostic
+    capture = OutputCapture(tmp_path / "raw")
+    capture.append((warning + "\n") * 2 + table)
+    status = ExecutionStatus.COMPLETED if success else ExecutionStatus.FAILED
+    result = tool._format_result(tmp_path, status, capture.finish(with_reference=True), [], set(), error, False)
+    request = _pipeline(tmp_path / "sessions", result, tool=tool)
+    delivery = process_tool_result(request)
+    assert result.model_context == delivery.model_content == request.messages[-1].content
+    assert result._model_context_stream is None
+    if size == 4000:
+        assert result.model_context == expected
+        assert not (tmp_path / "sessions").exists()
+        return
+    saved, = (tmp_path / "sessions").rglob("*.txt")
+    assert saved.read_bytes() == expected.encode()
+    preview = result.model_context.split("Preview (head + tail):\n", 1)[1].removesuffix("\n</persisted-output>")
+    head, tail = preview.split(f"\n... [{size - 2000:,} characters omitted] ...\n")
+    assert head == expected[:800] and tail == expected[-1200:]
+    assert result.model_context.count("Full output saved to:") == 1
+    assert result.model_context.count("ValueError: invalid data") == int(not success)
+
+
+def test_python_preview_uses_whole_lines_and_one_file_even_if_batch_shrinks_it(tmp_path):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    rows = "\r\n".join(f"{i:04},库存,100" for i in range(500))
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    request = _pipeline(tmp_path, ToolResult(success=True, content=rows), tool=tool)
+    outcome = process_tool_result(request)
+    preview = outcome.model_content.split("Preview (head + tail):\n")[1].removesuffix("\n</persisted-output>")
+    head, marker, tail = preview.partition("\n... [")
+    count, tail = tail.split(" characters omitted] ...\n")
+    assert marker and int(count.replace(",", "")) == len(rows) - len(head) - len(tail)
+    assert 400 < len(head) <= 800 and 600 < len(tail) <= 1200
+    assert rows.startswith(head + "\r\n") and rows.endswith("\r\n" + tail)
+    request.result_storage.aggregate_budget = 1500
+    budget = request.result_storage.enforce_fresh_budget(request.messages, tools={tool.name: tool})
+    assert budget.remaining_chars <= 1500
+    path, = tmp_path.rglob("*.txt")
+    assert str(path) in request.messages[-1].content
+    assert path.read_bytes() == rows.encode()
+
+
+def test_python_output_under_limit_is_not_a_log_preview_in_batch_checks(tmp_path, monkeypatch):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    monkeypatch.setattr("box_agent.tools.engine.results.batch_checks_enabled", lambda: True)
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    rows = "\n".join(f"{i},华北,企业" for i in range(410))
+    assert 3200 < len(rows) <= 4000
+    outcome = process_tool_result(_pipeline(tmp_path, ToolResult(success=True, content=rows), tool=tool))
+    assert outcome.model_content == rows
+    assert not list(tmp_path.rglob("*.txt"))
+
+
+def test_python_storage_failure_does_not_report_a_saved_clean_result(tmp_path):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("unavailable")
+    text = "HEAD\n" + "库存,10,90\n" * 1000 + "TAIL"
+    result = ToolResult(success=True, content="host only", model_context=text)
+    request = _pipeline(blocker, result, tool=tool)
+    outcome = process_tool_result(request)
+    assert outcome.events[0].success
+    assert "storage failed" in outcome.model_content and "Full output saved to:" not in outcome.model_content
+    assert len(outcome.model_content) < 4000 and "HEAD" in outcome.model_content and "TAIL" in outcome.model_content
+    assert process_tool_result(_pipeline(blocker, ToolResult(success=True, content="ok"), tool=tool)).model_content == "ok"
+
+
+@pytest.mark.parametrize("size", [4000, 4001])
+def test_python_traceback_shares_the_output_budget_and_keeps_the_caller(tmp_path, size):
+    from box_agent.tools.jupyter_output import append_exception
+    from box_agent.tools.jupyter_tool import ExecutionStatus, JupyterSandboxTool
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    capture = OutputCapture(tmp_path / "captures", "error")
+    code = "df['utc'] = pd.to_datetime(df['ts'], utc=True)"
+    failure = "ValueError: invalid timestamp"
+    frames = [
+        "ValueError                                Traceback (most recent call last)",
+        "Cell In[4], line 1", f"----> 1 {code}",
+        "File /runtime/lib/python3.12/site-packages/pandas/core/tools/datetimes.py:435, in convert()",
+        "--> 435 convert(values)", failure,
+    ]
+    append_exception(capture, {"ename": "ValueError", "evalue": "invalid timestamp", "traceback": frames}, code)
+    error = capture.finish().strip()
+    assert "convert(values)" in error and error.count(failure) == 1
+    diagnostic = f"\n\nError: {failure}\nLine 1: {code}"
+    stdout = "rows processed\n".ljust(size - len(diagnostic), "1")
+    expected = stdout + diagnostic
+    assert len(expected) == size and not list(tmp_path.rglob("*.txt"))
+    result = tool._format_result(tmp_path, ExecutionStatus.FAILED, stdout, [], set(), error, False)
+    assert result.error == error and result.model_context == expected
+    outcome = process_tool_result(_pipeline(tmp_path, result, tool=tool))
+    assert not outcome.events[0].success
+    assert "rows processed" in outcome.model_content and code in outcome.model_content
+    assert failure in outcome.model_content and "traceback-" not in outcome.model_content
+    if size == 4000:
+        assert outcome.model_content == expected
+        assert not list(tmp_path.rglob("*.txt"))
+    else:
+        path, = tmp_path.rglob("*.txt")
+        assert str(path) in outcome.model_content
+        assert path.read_text() == expected
+
+
+@pytest.mark.parametrize("mode", ["normal", "hook", "storage-failure"])
+def test_spilled_python_diagnostic_respects_shared_delivery(tmp_path, mode):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool, ExecutionStatus
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    capture = OutputCapture(tmp_path / "captures", "errors")
+    detail = "ValueError: invalid rows\n" + "库存,10,90\n" * 6000 + "end of diagnostic"
+    capture.append(detail)
+    error = capture.finish(with_reference=True, preview_chars=1000)
+    result = tool._format_result(tmp_path, ExecutionStatus.FAILED, "partial results", [], set(), error, False)
+    root = tmp_path / "sessions"
+    request = _pipeline(root, result, tool=tool)
+    if mode == "hook":
+        request = replace(request, visible_content="redacted", hook_text_modified=True)
+    if mode == "storage-failure":
+        root.write_text("not a directory")
+    outcome = process_tool_result(request)
+    assert not outcome.events[0].success
+    if mode == "hook":
+        assert outcome.model_content == "redacted\n\nTool reported failure."
+        assert not root.exists()
+    elif mode == "storage-failure":
+        assert "Clean output storage failed" in outcome.model_content
+        assert str(error.complete_path) in outcome.model_content
+        assert error.complete_path.read_text() == detail
+    else:
+        path, = root.rglob("*.txt")
+        assert path.read_text() == f"partial results\n\nError: {detail}"
+        assert str(path) in outcome.model_content and outcome.model_content.count("Full output saved to:") == 1
+
+
 @pytest.mark.parametrize("success", [False, True])
 def test_oversized_results_are_bounded_for_model_event_and_trace(tmp_path, success):
     text = "HEAD\n" + "\\x00中文\n" * 500_000 + "TAIL\n"
@@ -321,9 +492,10 @@ def test_raw_path_does_not_reopen_text_bounded_during_delivery(tmp_path):
     assert outcome.tool_message.tool_result_budget_exempt
 
 
-def test_raw_path_preserves_explicit_model_context_and_counts_it_on_replay(tmp_path):
+@pytest.mark.parametrize("tool_name", ["execute_code", "mcp_query"])
+def test_raw_path_counts_explicit_model_context_on_replay(tmp_path, tool_name):
     result = ToolResult(success=True, content="visible", model_context="s" * 4_000, raw_output={"body": "y" * 70_000})
-    outcome = process_tool_result(_pipeline(tmp_path, result))
+    outcome = process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool_name))
     protected = Message.model_validate_json(outcome.tool_message.model_dump_json())
     assert protected.content.startswith(result.model_context)
     assert outcome.events[0].raw_output["_persisted_output"]["path"] in protected.content
@@ -333,8 +505,13 @@ def test_raw_path_preserves_explicit_model_context_and_counts_it_on_replay(tmp_p
 
     assert budget.original_chars == len(protected.content) + 3_000
     assert budget.remaining_chars == sum(len(m.content) for m in messages) <= 5_000
-    assert messages[0] is protected
-    assert set(budget.edits) == {1}
+    if tool_name == "execute_code":
+        assert 0 in budget.edits
+        stored = Path(messages[0].content.split("Full output saved to: ", 1)[1].splitlines()[0])
+        assert stored.read_text() == protected.content
+    else:
+        assert messages[0] is protected
+        assert set(budget.edits) == {1}
 
 
 @pytest.mark.parametrize("failure", ["open", "write", "close", "cycle"])

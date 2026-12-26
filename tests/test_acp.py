@@ -60,7 +60,6 @@ from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, TokenUsage,
 from box_agent.session_log import SessionLog, SessionLogIncompatible
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager
-from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
 from box_agent.tools.skill_tool import create_skill_tools
@@ -1553,47 +1552,36 @@ async def test_acp_session_creation_and_restore_do_not_scan_skills_on_event_loop
                 state.agent.session_log.close()
 
 
-def test_sandbox_prompt_requires_real_python_results_without_forcing_one_tool():
-    assert "用户要求“用/运行 Python”得到具体结果时" in SANDBOX_INFO_PROMPT
-    assert "必须实际运行并返回真实结果" in SANDBOX_INFO_PROMPT
-    assert "可用 `execute_code` 或可用的 shell Python" in SANDBOX_INFO_PROMPT
-    assert "必须调用 `execute_code`" not in SANDBOX_INFO_PROMPT
-    assert "不要只给代码示例" in SANDBOX_INFO_PROMPT
+def test_sandbox_prompt_describes_persistent_python_and_safe_recovery():
+    assert SANDBOX_INFO_PROMPT.strip() == """## Python 计算环境
+
+- 使用 execute_code 执行确定性计算、批量数据处理、可视化、文件生成与内容验证。
+- 默认复用当前会话的 Python 环境，无需指定解释器或会话 ID。
+- 大量数据在 Python 内完成处理，只向上下文返回必要的计算结果、关键证据、校验结论和有限样例。
+- 重要中间结果和最终产物保存到工作目录，生成后按需验证。
+- 执行失败或中断时，先检查已有结果和可能产生的副作用，避免重复执行。
+- 仓库开发、构建测试、系统命令和 Git 操作使用 bash。"""
 
 
-def test_sandbox_prompt_targets_package_installation_without_banning_shell():
-    assert "shell 中用目标解释器的 `-m pip`" in SANDBOX_INFO_PROMPT
-    assert "**绝对禁止** `bash` 跑 `pip install`" not in SANDBOX_INFO_PROMPT
+def test_sandbox_prompt_only_recommends_available_tools():
+    assert build_sandbox_info_prompt({"bash"}) == ""
+    assert build_sandbox_info_prompt({"execute_code", "bash"}) == SANDBOX_INFO_PROMPT
+    assert build_sandbox_info_prompt({"execute_code"}).strip() == SANDBOX_INFO_PROMPT.strip().rsplit("\n", 1)[0]
 
 
-def test_sandbox_prompt_limits_single_execute_code_argument_size():
-    assert f"单次代码不超过 {MAX_EXECUTE_CODE_CHARS} 字符，大脚本提前分段" in SANDBOX_INFO_PROMPT
-    assert "静态正文（HTML/CSS/JS/JSON/base64 等）不要塞进 `execute_code` 或 `bash`" in SANDBOX_INFO_PROMPT
-
-
-def test_sandbox_prompt_uses_stable_session_cwd():
-    prompt = build_sandbox_info_prompt()
-
-    assert "cwd 为当前会话工作目录" in prompt
+def test_file_delivery_prompt_rebuilds_absolute_attachment_path_from_workspace_search():
+    prompt = build_file_delivery_prompt()
     assert "不要默认创建或使用 `output/`" in prompt
-    assert "cwd 已是 `{workspace}/output/`" not in prompt
-
-
-def test_output_prompts_rebuild_absolute_attachment_path_from_workspace_search():
-    sandbox_prompt = build_sandbox_info_prompt()
-    delivery_prompt = build_file_delivery_prompt()
-
-    for prompt in (sandbox_prompt, delivery_prompt):
-        assert "BOX_AGENT_WORKSPACE_DIR" not in prompt
-        assert "../<name>" not in prompt
-        assert "FileNotFoundError" in prompt
-        assert "不要猜测 `../` 层级" in prompt
-        assert "`search_files`" in prompt
-        assert "Current workspace" in prompt
-        assert '`target="files"`' in prompt
-        assert "绝对路径" in prompt and "重试" in prompt
-        assert "多个同名结果时请用户确认" in prompt
-        assert "host" in prompt
+    assert "BOX_AGENT_WORKSPACE_DIR" not in prompt
+    assert "../<name>" not in prompt
+    assert "FileNotFoundError" in prompt
+    assert "不要猜测 `../` 层级" in prompt
+    assert "`search_files`" in prompt
+    assert "Current workspace" in prompt
+    assert '`target="files"`' in prompt
+    assert "绝对路径" in prompt and "重试" in prompt
+    assert "多个同名结果时请用户确认" in prompt
+    assert "host" in prompt
 
 
 def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
@@ -6425,7 +6413,7 @@ async def test_acp_deprecated_artifact_mode_is_ignored(tmp_path, capsys):
         tools=ToolsConfig(),
     )
     conn = DummyConn()
-    agent = BoxACPAgent(conn, config, DoneLLM(), [], "system {SANDBOX_INFO}")
+    agent = BoxACPAgent(conn, config, DoneLLM(), [], "system {SANDBOX_INFO}\n{FILE_DELIVERY_INFO}")
 
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"artifact_mode": "project"}))
