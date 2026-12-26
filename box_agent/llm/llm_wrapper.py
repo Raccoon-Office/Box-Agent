@@ -301,6 +301,17 @@ class LLMClient:
             client._client._ephemeral_max_output_tokens = None
         return client
 
+    def apply_binding_output_limit(self, limit: int) -> None:
+        """Only SH's private DeepSeek binding treats maxTokens as a hard ceiling."""
+        if self.provider != LLMProvider.OPENAI or self.model != "deepseek-flash":
+            return
+
+        from ..auth import is_private_service_url
+        from .reasoning import is_raccoon_gateway
+
+        if is_private_service_url(self.api_base) and not is_raccoon_gateway(self._client):
+            self._client.binding_output_limit = limit
+
     def for_model(self, model: str, *, max_output_tokens: int | None = None) -> "LLMClient":
         """Return a client with the same endpoint/auth settings for ``model``.
 
@@ -319,6 +330,8 @@ class LLMClient:
         client._client = copy(self._client)
         if normalized_model != self.model:
             client.context_window = None
+            if getattr(client._client, "binding_output_limit", None) is not None:
+                client._client.binding_output_limit = None
         client.model = normalized_model
         client._client.model = normalized_model
         if max_output_tokens is not None:

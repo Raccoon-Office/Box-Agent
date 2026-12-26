@@ -734,6 +734,7 @@ class OpenAIClient(LLMClientBase):
         self.max_request_body_bytes = min(max_request_body_bytes or MAX_IMAGE_CONTEXT_BODY_BYTES,
                                           MAX_IMAGE_CONTEXT_BODY_BYTES)
         self.max_output_tokens = max_output_tokens
+        self.binding_output_limit: int | None = None
         # One-shot override applied to the next request only. The agent loop
         # sets this before retrying a truncated turn so the model has more
         # room to finish tool-call JSON, then it clears itself after the
@@ -792,6 +793,9 @@ class OpenAIClient(LLMClientBase):
         max_tokens: int, thinking_enabled: bool, stream: bool,
     ) -> dict[str, Any]:
         """Build the same body for read-only preflight and actual transport."""
+        # Apply the binding ceiling after per-call overrides and one-shot boosts.
+        if (limit := getattr(self, "binding_output_limit", None)) is not None:
+            max_tokens = min(max_tokens, limit)
         params: dict[str, Any] = {"messages": api_messages, "max_tokens": max_tokens}
         if self.model:
             params["model"] = self.model

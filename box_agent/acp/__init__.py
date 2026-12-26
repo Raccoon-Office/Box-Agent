@@ -1864,14 +1864,15 @@ class BoxACPAgent:
         if binding is None:
             return self._llm
         if binding.get("source") == "profile":
-            return client_for_model_profile(binding, fallback_client=self._llm)
-        clone_for_model = getattr(self._llm, "for_model", None)
-        if not callable(clone_for_model):
-            raise ValueError("configured LLM client does not support session model binding")
-        return clone_for_model(
-            binding["model"],
-            max_output_tokens=binding.get("maxTokens"),
-        )
+            client = client_for_model_profile(binding, fallback_client=self._llm)
+        else:
+            clone_for_model = getattr(self._llm, "for_model", None)
+            if not callable(clone_for_model):
+                raise ValueError("configured LLM client does not support session model binding")
+            client = clone_for_model(binding["model"], max_output_tokens=binding.get("maxTokens"))
+        if "maxTokens" in binding and isinstance(client, LLMClient):
+            client.apply_binding_output_limit(binding["maxTokens"])
+        return client
 
     def _config_for_session(self, state: SessionState) -> Config:
         """Bind adapter defaults once for legacy states wrapping an Agent."""
