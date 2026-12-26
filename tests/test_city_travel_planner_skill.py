@@ -4,6 +4,10 @@ import pytest
 
 from box_agent.tools.skill_loader import SkillLoader
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("city-travel-planner")
+
 
 SKILL_DIR = (
     Path(__file__).resolve().parents[1]

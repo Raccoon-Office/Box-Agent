@@ -114,8 +114,7 @@ def main() -> int:
             print(f"- {error}")
         return 1
 
-    # The design Skill also ships independently with this checker.
-    script = Path(__file__).resolve().parents[3] / "presentation-design/skills/sn-ppt-dsl/scripts/check_numbers.py"
+    script = Path(__file__).resolve().with_name("check_numbers.py")
     try:
         check = runpy.run_path(str(script))["check_numbers"]
         report = check(Path(args.pptx), args.source, numeric_dates=args.numeric_dates)

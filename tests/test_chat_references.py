@@ -1,7 +1,5 @@
 """File operations, ordinary approvals, and compatibility with old sessions."""
 
-import ast
-import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -85,12 +83,9 @@ def delivered_deck(tmp_path):
     deck = tmp_path / "deck"
     for subdir in ("slides", "assets", "fonts", "qa"):
         (deck / subdir).mkdir(parents=True)
-    script = (Path(__file__).parents[1] / "box_agent/skills/presentation-suite/skills/"
-              "sn-ppt-standard/scripts/deck.py")
-    template = next(ast.literal_eval(node.value) for node in ast.parse(script.read_text(encoding="utf-8")).body
-                    if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "TPL")
+    # Permission checks only need a delivered player referencing the linked pages.
     slides = ["slides/slide_01.html", "slides/slide_02.html"]
-    player = template.replace("__SLIDES__", json.dumps(slides)).replace("__CW__", "1280").replace("__CH__", "720")
+    player = "".join(f'<iframe src="{path}"></iframe>' for path in slides)
     (deck / "present.html").write_text(player, encoding="utf-8")
     (deck / slides[0]).write_text('<img src="../assets/photo.png">')
     (deck / slides[1]).write_text('<style>@font-face{src:url(../fonts/text.woff2)}</style>')

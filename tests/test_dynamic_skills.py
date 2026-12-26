@@ -12,6 +12,10 @@ import pytest
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_loader import SkillLoader
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("dynamic-motion-design")
+
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 MOTION_ROOT = SKILLS_ROOT / "dynamic-motion-design"

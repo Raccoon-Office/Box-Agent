@@ -16,9 +16,14 @@ import time
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
 
-pytestmark = pytest.mark.skipif(os.environ.get("PPT_RENDER_BROWSER_TESTS") != "1",
-                                reason="opt-in installed Chromium lifecycle check")
+
+pytestmark = [
+    pytest.mark.skipif(os.environ.get("PPT_RENDER_BROWSER_TESTS") != "1",
+        reason="opt-in installed Chromium lifecycle check"),
+    requires_bundle("presentation-suite")
+]
 REPO = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"
 

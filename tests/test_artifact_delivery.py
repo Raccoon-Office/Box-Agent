@@ -12,6 +12,8 @@ from box_agent.tools.engine.artifact_results import (
     _detect_file_artifacts, _detect_tool_artifacts, _snapshot_workspace_signatures,
 )
 
+from tests.skill_bundles import requires_bundle
+
 REPO = Path(__file__).resolve().parents[1]
 FAST = REPO / "box_agent/skills/document-skills/pptx/scripts"
 STANDARD = REPO / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"
@@ -186,6 +188,7 @@ def test_fast_producer_declaration_and_explicit_deliveries(tmp_path):
     assert [event.filename for event in events] == ["image.png"]
 
 
+@requires_bundle("presentation-suite")
 def test_standard_prepare_declares_scope_and_build_registers_final_deliveries(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(STANDARD))
     main = runpy.run_path(str(STANDARD / "deck.py"))["main"]
@@ -218,6 +221,7 @@ def test_standard_prepare_declares_scope_and_build_registers_final_deliveries(tm
     assert published(tmp_path) == {"present.html", "contact-sheet.png"}
 
 
+@requires_bundle("presentation-suite")
 def test_standard_failed_build_does_not_publish_partial_html(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(STANDARD))
     main = runpy.run_path(str(STANDARD / "deck.py"))["main"]
@@ -236,6 +240,7 @@ def test_standard_failed_build_does_not_publish_partial_html(tmp_path, monkeypat
     assert published(tmp_path) == set()
 
 
+@requires_bundle("presentation-suite")
 def test_standard_asset_contact_is_private_until_explicitly_requested(tmp_path, monkeypatch, capsys):
     from PIL import Image
 
@@ -258,6 +263,7 @@ def test_standard_asset_contact_is_private_until_explicitly_requested(tmp_path, 
     assert published(tmp_path) == {"hero.png"}
 
 
+@requires_bundle("presentation-suite")
 def test_standard_cannot_publish_files_outside_its_scope(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(STANDARD))
     main = runpy.run_path(str(STANDARD / "deck.py"))["main"]

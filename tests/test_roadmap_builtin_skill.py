@@ -5,6 +5,8 @@ import pytest
 from box_agent.tools.skill_loader import SkillLoader, SkillSelector
 from box_agent.tools.skill_tool import GetSkillTool
 
+from tests.skill_bundles import requires_bundle
+
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 
@@ -15,6 +17,7 @@ def _loader() -> SkillLoader:
     return loader
 
 
+@requires_bundle("roadmap")
 @pytest.mark.parametrize(
     "query",
     [
@@ -71,6 +74,7 @@ def test_plain_ppt_query_does_not_match_roadmap_metadata() -> None:
     assert "roadmap" not in matched_names
 
 
+@requires_bundle("roadmap")
 def test_roadmap_is_a_top_level_builtin_skill() -> None:
     loader = _loader()
     skill = loader.get_skill("roadmap")
@@ -80,6 +84,7 @@ def test_roadmap_is_a_top_level_builtin_skill() -> None:
     assert "document-skills" not in skill.skill_path.parts
 
 
+@requires_bundle("roadmap")
 def test_roadmap_skill_keeps_generated_deliverables_in_selected_directory() -> None:
     skill = _loader().get_skill("roadmap")
 

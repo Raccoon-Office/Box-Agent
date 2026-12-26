@@ -9,10 +9,15 @@ import sys
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
 CHECK = Path(__file__).parents[1] / "box_agent/skills/browser-use/scripts/check_motion.py"
 FFMPEG = os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg"
 FFPROBE = os.getenv("HYPERFRAMES_FFPROBE_PATH") or "ffprobe"
-pytestmark = pytest.mark.skipif(not all(map(shutil.which, (FFMPEG, FFPROBE))), reason="requires FFmpeg")
+pytestmark = [
+    pytest.mark.skipif(not all(map(shutil.which, (FFMPEG, FFPROBE))), reason="requires FFmpeg"),
+    requires_bundle("browser-use")
+]
 
 
 def encode(tmp_path, source, audio=False):

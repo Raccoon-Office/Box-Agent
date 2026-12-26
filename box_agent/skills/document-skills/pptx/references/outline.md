@@ -210,14 +210,9 @@ research**. Pick the branch that fits:
 
 4. **The topic needs facts you don't have** (claims, market/industry/company/
    policy data, anything that must be sourced) and the material is thin or
-   absent. **Do not fabricate, and do not write a flat rejection.** Load the
-   research workflow first, then build the outline from the sourced findings:
-
-   ```
-   get_skill(skill_name="research-synthesis")
-   ```
-
-   Follow `research-synthesis` to produce
+   absent. **Do not fabricate, and do not write a flat rejection.** Use available search tools to verify public facts within the user's
+   source boundaries. If sources are unavailable, mark gaps explicitly.
+   For research-backed decks, produce
    `{output_dir}/research/research_plan_{topic}.md` and
    `{output_dir}/research/{topic}_final.md` with cited sources. Do not replace that workflow with
    a PPT-specific four-query scan: a one-line request for a sourced factual

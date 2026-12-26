@@ -1,6 +1,0 @@
-.DS_Store
-node_modules/
-tmp/
-
-# SEKO results are downloaded into assets/video; keep the raw receipts under tmp/.
-# Consider Git LFS before committing generated PNG and MP4 assets.

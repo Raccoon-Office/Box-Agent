@@ -11,7 +11,7 @@ from box_agent.tools.engine.delivery_review import PublicationDrafts
 
 
 SKILLS = Path(__file__).parents[1] / "box_agent/skills"
-numbers = runpy.run_path(str(SKILLS / "presentation-design/skills/sn-ppt-dsl/scripts/check_numbers.py"))
+numbers = runpy.run_path(str(SKILLS / "document-skills/pptx/scripts/check_numbers.py"))
 PresentationReview = numbers["PresentationReview"]
 
 
@@ -78,17 +78,6 @@ def test_corrupt_deck_is_reported_as_unverified(tmp_path):
     assert numbers["check_numbers"](deck)["status"] == "unverified"
 
 
-def test_motion_probe_separates_final_jumps_from_slow_capture_and_still_frames():
-    findings = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["findings"]
-    record = dict(first=0, last=9, end=9, distance=720, sceneWidth=900, frames=900,
-                  outside=0, maxMove=5, jump={"ms": 17})
-    assert findings(record) == []
-    assert "跳变" in findings(dict(record, maxMove=190))[0]
-    assert "采样间隔" in findings(dict(record, maxMove=190, jump={"ms": 120}))[0]
-    assert "越出" in findings(dict(record, outside=4))[0]
-    assert len(findings(dict(record, distance=0, last=0))) == 2
-
-
 def test_streaks_recomputed_from_unique_consecutive_source_periods(tmp_path):
     review = PresentationReview()
     review.source("完成率 Q1 70%、Q2 69%、Q3 60%、Q4 65%。")
@@ -112,80 +101,10 @@ def test_period_check_handles_ties_and_does_not_infer_missing_months(tmp_path):
     assert "最长连续1" in review.check(outline)
 
 
-def test_motion_uses_frame_displacement_not_distance_over_the_whole_route():
-    findings = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["findings"]
-    frame = dict(first=0, last=15000, end=15000, min=0, frames=1501, distance=1800,
-                 sceneWidth=900, outside=0, maxMove=48, jump={"ms": 9})
-    assert "跳变" in findings(frame)[0]
-    assert "范围" in findings(dict(frame, maxMove=2), [0, 15])[0]
-    assert findings(dict(frame, maxMove=2), [0, 15000]) == []
-    invalid = dict(frame, maxMove=2, invalidTransform={"time": 500, "value": "translate(NaN 0)"})
-    assert "非数值" in findings(invalid)[0]
-
-
 def test_subtraction_in_markdown_list_still_gets_recomputed(tmp_path):
     outline = tmp_path / "outline.md"
     outline.write_text("计算依据如下。\n- 82 − 19 = 62件")
     assert "63" in PresentationReview().check(outline)
-
-
-def test_bar_length_check_rejects_reversed_and_distorted_scales():
-    check = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["bar_findings"]
-    assert not check([224, 56, 0], [80, 20, 0])
-    assert not check([110.4, 220], [10, 20])
-    assert "比例" in check([54, 90, 200], [60, 30, 10])[0]
-    assert "比例" in check([300, 249, 100], [60, 30, 10])[0]
-    assert check([300, 0], [10, 0, 0])
-    assert check([0, 0], [35, 65])
-    assert check([1, 2], [2, float("nan")])
-
-
-def test_percentage_axis_must_share_origin_and_scale_with_bars():
-    check = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["axis_findings"]
-    axis = {"zero": 80, "size": 500}
-    assert not check(axis, [80, 80], [125, 375], [25, 75])
-    assert "零刻度" in check(axis, [110, 110], [125, 375], [25, 75])[0]
-    assert "刻度不符" in check(axis, [80, 80], [100, 300], [25, 75])[0]
-    assert "无法核对" in check(axis, [80], [125], [25, 75])[0]
-
-
-def test_playback_distinguishes_scrolling_from_motion_and_sweeps_inputs():
-    import json
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("The motion observer requires a JavaScript runtime")
-    observe = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["_OBSERVE"]
-    harness = """
-    const bar = {type:'range', min:'0', max:'2', step:'1', valueAsNumber:0,
-                 dispatchEvent(e){if (e.type !== 'input') throw Error('expected input')}};
-    let y = 300, now = 0, shift = 0, seeking = false;
-    const scene = {getBoundingClientRect:()=>({x:0,y,left:0,top:y,right:800,bottom:y+300,width:800})};
-    const item = {getAttribute:()=>'', closest:()=>scene, getBoundingClientRect:()=>{
-      const x = 20 + bar.valueAsNumber * shift;
-      return {x, y:y+10, width:20,height:20, left:x,top:y+10,right:x+20,bottom:y+30};
-    }};
-    globalThis.window = {addEventListener(){}, removeEventListener(){}};
-    globalThis.document = {querySelector:s=>s==='bar'?bar:item};
-    globalThis.requestAnimationFrame = cb=>queueMicrotask(()=>{
-      now += 16;
-      y = now===16 ? 300 : 180;
-      if (!seeking) bar.valueAsNumber = Math.min(2, now/16-1);
-      cb(now);
-    });
-    async function sample(step, sweep) {
-      shift=step; now=0; seeking=sweep; bar.valueAsNumber=0;
-      return await observe({target:'item',slider:'bar',timeout:1000,sweep});
-    }
-    (async()=>console.log(JSON.stringify([await sample(2,false),await sample(90,true)])))();
-    """
-    output = subprocess.check_output([node, "-e", "const observe=" + observe + ";\n" + harness], text=True)
-    play, sweep = json.loads(output)
-    assert play["maxMove"] == 2 and play["outside"] == 0
-    assert sweep["sweep"] and sweep["frames"] == 3 and sweep["last"] == 2
-    assert sweep["maxMove"] == 90 and len(sweep["spikes"]) == 2
 
 
 def test_dates_retain_source_spelling_without_mistaking_ratios_or_page_numbers(tmp_path):
@@ -213,58 +132,6 @@ def test_date_preference_is_advisory_and_respects_explicit_user_format(tmp_path)
     assert "第2页" in hint and "4月19日" in hint
 
 
-def test_chart_tracks_check_origins_extent_and_scale_independently_of_colored_bars():
-    check = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["track_findings"]
-    axis = {"zero": 70, "size": 400}
-    tracks = [{"zero": 70, "size": 400}, {"zero": 70, "size": 400}]
-    assert check(tracks, [70, 70], [80, 320], [20, 80], axis) == []
-    assert check(tracks, [70, 70], [80, 320], [20, 80], None) == []
-    assert "起点" in check([{"zero": 115, "size": 400}] * 2, [70, 70], [80, 320], [20, 80], axis)[0]
-    assert "长度" in check([tracks[0], {"zero": 70, "size": 320}], [70, 70], [80, 320], [20, 80], axis)[0]
-    assert "选择器" in check(tracks[:1], [70, 70], [80, 320], [20, 80], None)[0]
-
-
-def test_local_spike_uses_adjacent_speeds_only_for_real_playback():
-    import json
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("The motion observer requires a JavaScript runtime")
-    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
-    harness = """
-    const bar = {type:'range',min:'0',max:'4',valueAsNumber:0};
-    let now, x, index, frames;
-    const scene = {getBoundingClientRect:()=>({x:0,y:0,left:0,top:0,right:1000,bottom:200,width:1000})};
-    const item = {getAttribute:()=>'',closest:()=>scene,getBoundingClientRect:()=>({
-      x,y:10,left:x,top:10,right:x+10,bottom:20,width:10,height:10
-    })};
-    globalThis.window = {addEventListener(){}, removeEventListener(){}};
-    globalThis.document = {querySelector:s=>s==='bar'?bar:item};
-    globalThis.requestAnimationFrame = cb=>queueMicrotask(()=>{
-      const [dt,dx]=frames[index] || [16,0];
-      x+=dx; now+=dt; bar.valueAsNumber=Math.min(4,index++);
-      cb(now);
-    });
-    async function play(ms,step,previous=8) {
-      x=30; index=0; now=0; bar.valueAsNumber=0;
-      frames=[[8,0],[previous,1],[ms,step],[8,1],[8,1]];
-      return await observe({target:'object',slider:'bar',timeout:1000,sweep:false});
-    }
-    (async()=>console.log(JSON.stringify([await play(8,18),await play(120,15),await play(8,1),
-        await play(8,42,450),await play(8,42)])))();
-    """
-    raw = subprocess.check_output([node, "-e", "const observe=" + script["_OBSERVE"] + ";\n" + harness],
-                                  text=True)
-    jump, delayed, smooth, lagged, large = json.loads(raw)
-    assert lagged["maxMove"] == large["maxMove"] == 42
-    assert "采样间隔" in script["findings"](lagged)[0]
-    assert "疑似跳变" in script["findings"](large)[0]
-    assert "局部" in script["findings"](jump)[0]
-    assert not script["findings"](delayed) and not script["findings"](smooth)
-
-
 @pytest.mark.parametrize("action", ["abort", "commit"])
 def test_finished_transaction_no_longer_scans_its_temp_file(tmp_path, action):
     from box_agent.artifact_publication import STAGING_DIRECTORY
@@ -281,59 +148,6 @@ def test_finished_transaction_no_longer_scans_its_temp_file(tmp_path, action):
     observe("publish_artifact", {"action": action, "write_id": "draft"}, {})
     observe("bash", {}, {})
     assert not review.needs_flush and not review.drafts
-
-
-def test_motion_command_help_includes_track_and_axis_options():
-    import subprocess
-    import sys
-
-    script = SKILLS / "browser-use/scripts/check_motion.py"
-    help_text = subprocess.check_output([sys.executable, str(script), "--help"], text=True)
-    assert "--tracks" in help_text and "--axis" in help_text
-    assert "--stage" in help_text and "--phase START LABEL" in help_text
-    assert "0% to 100%" in help_text and "0%%" not in help_text
-
-
-def test_smooth_motion_still_reports_late_or_unobserved_status_changes():
-    import json
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("The motion observer requires a JavaScript runtime")
-    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
-    harness = """
-    const bar = {type:'range',min:'5', max:'10', step:'0.1',valueAsNumber:5};
-    const item = {getAttribute:()=>'',closest:()=>null,getBoundingClientRect:()=>({
-      x:bar.valueAsNumber*10,y:0,width:10,height:10
-    })};
-    globalThis.window = {scrollX:0, scrollY:0, addEventListener(){}, removeEventListener(){}};
-    globalThis.innerWidth = 500;
-    const status = {innerText:'', getClientRects:()=>[{}]};
-    globalThis.document = {querySelector:s=>s==='bar'?bar:s==='status'?status:item};
-    let step, switchAt, now;
-    globalThis.requestAnimationFrame=cb=>queueMicrotask(()=>{
-      bar.valueAsNumber=Math.min(10,bar.valueAsNumber+step);
-      status.innerText=bar.valueAsNumber < switchAt ? 'Loading' : 'Running now';
-      cb(now+=10);
-    });
-    async function sample(change,inc) {
-      now=performance.now(); step=inc; switchAt=change; bar.valueAsNumber=5;
-      return await observe({target:'item',slider:'bar',stage:'status',timeout:2000,
-        phases:[[5,'Loading'],[7,'Running']]});
-    }
-    (async()=>console.log(JSON.stringify([
-      await sample(7,.1), await sample(8,.1), await sample(7,2.5)
-    ])))();
-    """
-    output = subprocess.check_output([node, "-e", "const observe=" + script["_OBSERVE"] + ";\n" + harness],
-                                     text=True)
-    good, late, missing = json.loads(output)
-    assert not script["findings"](good)
-    assert "阶段" in script["findings"](late)[0]
-    assert late["phases"][1]["mismatch"]["actual"] == "Loading"
-    assert "未采到" in script["findings"](missing)[0]
 
 
 @pytest.mark.parametrize(("claim", "detail", "ratio"), [
@@ -398,64 +212,3 @@ def test_current_streak_can_be_shorter_than_an_earlier_run(tmp_path):
         _write_slide_order(z, (1,), notes_on=1)
     hint = review.check(deck)
     assert "第1页备注" in hint and "末尾连续1季度" in hint and "最长连续" not in hint
-
-
-@pytest.mark.parametrize(("custom", "method", "sizes"), [
-    (False, "timeline.seek", [30, 70]), (True, "seekHyperframes", [60, 140]),
-])
-@pytest.mark.asyncio
-async def test_chart_probe_reports_manual_sampling_and_uses_the_render_entry(custom, method, sizes):
-    import json
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("The chart observer requires a JavaScript runtime")
-    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
-
-    async def evaluate(expression, options):
-        harness = """
-        let paused = custom, ready = false, scale = 0;
-        const timeline = {
-          paused:()=>paused, pause(){paused=true;return this}, seek(){scale=1}
-        };
-        globalThis.window = {__timelines:{main:timeline}};
-        globalThis.document = {
-          fonts:{ready:Promise.resolve()},querySelectorAll:()=>[30,70].map(n=>({
-            getBoundingClientRect:()=>({left:0,width:n*scale})
-          }))
-        };
-        globalThis.requestAnimationFrame=cb=>queueMicrotask(cb);
-        if (custom) {
-          window.hyperframesReady=Promise.resolve().then(()=>{ready=true});
-          window.seekHyperframes=async t=>{
-            if(!ready || t!==args.seconds) throw Error("wrong seek");
-            await Promise.resolve(); scale=2;
-          };
-        }
-        observe(args).then(x=>console.log(JSON.stringify(x)));
-        """
-        setup = f"const observe={expression};const args={json.dumps(options)},custom={json.dumps(custom)};\n"
-        return json.loads(subprocess.check_output([node, "-e", setup + harness], text=True))
-
-    args = SimpleNamespace(bars="rect", at=4, axis=None, tracks=None, vertical=False, values=[30, 70])
-    result = await script["observe_bars"](SimpleNamespace(evaluate=evaluate), args, [])
-    assert result["lengths"] == sizes and not result["issues"]
-    assert result["method"] == method and result["pausedBeforeSeek"] is custom
-    assert "自动播放" in result["note"]
-
-
-@pytest.mark.asyncio
-async def test_unrendered_chart_fails_without_suggesting_a_change_to_the_axis():
-    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
-
-    async def blank_sample(expression, options):
-        return {"count": 2, "method": "timeline.seek", "lengths": [0, 0], "origins": [10, 10],
-                "axis": {"zero": 40, "size": 300}}
-
-    args = SimpleNamespace(bars="rect", at=6, axis=".scale", tracks=None, vertical=False, values=[40, 60])
-    result = await script["observe_bars"](SimpleNamespace(evaluate=blank_sample), args, ["load error"])
-    assert result["issues"][0] == "load error"
-    assert "全为零" in " ".join(result["issues"])
-    assert "偏离" not in " ".join(result["issues"])

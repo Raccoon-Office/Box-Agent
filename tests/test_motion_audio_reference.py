@@ -11,12 +11,17 @@ import sys
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
 
 CHECK = Path(__file__).parents[1] / "box_agent/skills/browser-use/scripts/check_motion.py"
 PYTHON = os.getenv("BOX_AGENT_TEST_PYTHON") or sys.executable
 FFMPEG = os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg"
 FFPROBE = os.getenv("HYPERFRAMES_FFPROBE_PATH") or "ffprobe"
-pytestmark = pytest.mark.skipif(not all(map(shutil.which, (FFMPEG, FFPROBE))), reason="requires FFmpeg")
+pytestmark = [
+    pytest.mark.skipif(not all(map(shutil.which, (FFMPEG, FFPROBE))), reason="requires FFmpeg"),
+    requires_bundle("browser-use")
+]
 requires_numpy = pytest.mark.skipif(not os.getenv("BOX_AGENT_TEST_PYTHON") and not importlib.util.find_spec("numpy"),
                                     reason="audio comparison requires managed Python or NumPy")
 

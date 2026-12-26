@@ -6,7 +6,7 @@ keywords: [ppt, pptx, slide, slides, deck, presentation, powerpoint, pitch deck,
 capabilities: [presentation.authoring]
 related_skills: [html-templates]
 metadata:
-  user_visible: false
+  user_visible: true
   allow_override: false
 ---
 
@@ -14,7 +14,7 @@ metadata:
 
 Create controlled, editable HTML presentations. A request to make a PPT/PowerPoint
 requires a `.pptx` file alongside the HTML; the user need not separately ask to
-“export”. Carry that format request through mode selection and task continuation.
+“export”. Preserve that format request when continuing a task.
 Explicit HTML-only or outline-only requests need no PPTX. A request for a finished PPT includes
 pages, not just an outline, unless it says “只要大纲/内容方案” or “不要生成页面”. Existing PPTX/template edits
 preserve the original file structure; `python-pptx` must not create a new deck.

@@ -90,7 +90,7 @@ async def test_restricted_guide_does_not_block_other_skill_reads(loader, tmp_pat
     tool = GetSkillTool(loader, blocked_skill_names=blocked)
     denied = await tool.execute(skill_name="visual-design")
     assert not denied.success and "#63E8C0" not in (denied.content or "")
-    assert (await tool.execute(skill_name="pptx")).success
+    assert (await tool.execute(skill_name="ppt-fast")).success
 
 
 def test_child_preserves_the_assigned_palette_and_uses_its_own_tools(loader):

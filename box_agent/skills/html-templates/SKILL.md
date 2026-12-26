@@ -1,6 +1,6 @@
 ---
 name: html-templates
-description: 设计、生成或美化 HTML 网页，包括活动邀请、菜单、产品页、文章和图文报告，处理响应式布局与视觉验收。也为海报和已确定制作模式的演示提供风格参考。HTML slide decks start with pptx.
+description: 设计、生成或美化 HTML 网页，包括活动邀请、菜单、产品页、文章和图文报告，处理响应式布局与视觉验收。也为海报和已确定制作模式的演示提供风格参考。HTML slide decks start with ppt-fast.
 keywords: [html, website, landing page, template, visual, style, poster, posters, 网页, 网页设计, 网页美化, 落地页, 去 AI 味, 视觉风格, 模板]
 ---
 
@@ -8,13 +8,8 @@ keywords: [html, website, landing page, template, visual, style, poster, posters
 
 ## 先区分交付物
 
-For a request to create a PPT/PPTX or HTML slide deck, first use
-`get_skill(skill_name="pptx")` unless its production mode has already been confirmed by the
-user's explicit fast/design mode request, an explicit dynamic presentation request, or a host
-fast/design mode-card response. A detailed outline or visual brief
-does not confirm a production mode. Complete the entry's mode-selection step before composing slides. Choosing a visual profile does not
-choose a production mode. An established presentation workflow may use this reference without
-repeating mode selection. Choose a visual profile without asking the user. This applies only to visual-profile selection.
+For a new PPT/PPTX or HTML slide deck, load `get_skill(skill_name="ppt-fast")`
+before composing slides. Choose a visual profile without asking the user. This applies only to visual-profile selection.
 
 - 海报、已选定制作流程的幻灯片读取 `references/slides-and-posters.md`，保留原有 32 套模板和匹配规则。以下网页规则不用于这两类产物。
 - 以比较指标、筛选、图表或数据分析为主的看板和报告，使用 `get_skill(skill_name="data-dashboard")` 负责数据、交互与验收。若已在该流程中，沿用现有方案，只补所需网页建议，跳过模板匹配。

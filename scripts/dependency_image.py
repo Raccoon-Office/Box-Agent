@@ -44,12 +44,16 @@ def source_requirements(project: Path) -> dict:
     skills = project / "box_agent/skills"
     locks = {}
     for name, relative in NODE_SKILLS.items():
+        if not (skills / Path(relative).parts[0]).exists():
+            continue  # SH packages only ppt-fast, without the optional renderers.
         path = skills / relative / "package-lock.json"
         if path.resolve() != path or not path.is_file():
             raise ValueError(f"Missing or redirected dependency lock: {path}")
         locks[name] = file_sha256(path)
     return {"nodePackageLockSha256": locks,
-            "fontTreeSha256": {name: tree_sha256(project / "box_agent" / relative) for name, relative in FONT_RESOURCES.items()}}
+            "fontTreeSha256": {name: tree_sha256(project / "box_agent" / relative)
+                               for name, relative in FONT_RESOURCES.items()
+                               if name != "design" or name in locks}}
 
 
 def check_manifest(path: Path, project: Path) -> dict:
@@ -65,7 +69,8 @@ def check_manifest(path: Path, project: Path) -> dict:
     if system.get("architecture") != "x86_64" or system.get("pythonAbi") != "cpython-310":
         raise ValueError("Dependency image requires the Linux x64 / Python 3.10 AIO baseline")
     for name, expected in source_requirements(project).items():
-        if manifest.get(name) != expected:
+        actual = manifest.get(name)
+        if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
             raise ValueError(f"Dependency image does not match Skill resources: {name}")
     return {"schemaVersion": 1, "manifestSha256": hashlib.sha256(raw).hexdigest(),
             "version": manifest["version"]}

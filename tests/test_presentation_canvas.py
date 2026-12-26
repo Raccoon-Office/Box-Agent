@@ -12,6 +12,10 @@ import zipfile
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-suite")
+
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"
 

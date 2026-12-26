@@ -15,6 +15,8 @@ from box_agent.tools.obsidian_tool import (
 )
 from box_agent.tools.skill_loader import SkillLoader
 
+from tests.skill_bundles import requires_bundle
+
 
 @pytest.fixture
 def vault(tmp_path: Path) -> Path:
@@ -216,13 +218,18 @@ async def test_permission_request_then_retry_launches_app(
     assert calls == [[str(cli), "create", "path=t.md", "content=c", "open"]]
 
 
-def test_obsidian_skill_remains_discoverable_after_market_install() -> None:
+def test_obsidian_skill_remains_discoverable_after_market_install(tmp_path) -> None:
     skills_dir = Path(__file__).resolve().parent.parent / "box_agent" / "skills"
     builtin_loader = SkillLoader(sources=[(skills_dir, "builtin")])
     builtin_loader.discover_skills()
     assert builtin_loader.get_skill("obsidian") is None
 
-    loader = SkillLoader(sources=[(skills_dir / "obsidian", "user")])
+    installed = tmp_path / "obsidian"
+    installed.mkdir()
+    (installed / "SKILL.md").write_text(
+        "---\nname: obsidian\ndescription: Manage notes in a vault\n---\n# User notes\n"
+    )
+    loader = SkillLoader(sources=[(skills_dir, "builtin"), (tmp_path, "user")])
     loader.discover_skills()
 
     skill = loader.get_skill("obsidian")
@@ -231,6 +238,7 @@ def test_obsidian_skill_remains_discoverable_after_market_install() -> None:
     assert "obsidian" in loader.list_skills()
 
 
+@requires_bundle("obsidian")
 def test_obsidian_skill_mentions_context_writeback_policy() -> None:
     skill_path = Path(__file__).resolve().parent.parent / "box_agent" / "skills" / "obsidian" / "SKILL.md"
     text = skill_path.read_text(encoding="utf-8")

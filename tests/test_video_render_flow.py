@@ -8,11 +8,16 @@ import subprocess
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
 
 SCRIPTS = Path(__file__).parents[1] / 'box_agent/skills/hyperframes-video-director/scripts'
 PYTHON = os.getenv('BOX_AGENT_TEST_PYTHON')
-pytestmark = pytest.mark.skipif(not (PYTHON and shutil.which('ffmpeg') and shutil.which('ffprobe')),
-                                reason='requires the managed browser, Python and FFmpeg')
+pytestmark = [
+    pytest.mark.skipif(not (PYTHON and shutil.which('ffmpeg') and shutil.which('ffprobe')),
+        reason='requires the managed browser, Python and FFmpeg'),
+    requires_bundle("hyperframes-video-director")
+]
 
 
 def command(root, name, *extra, success=True):

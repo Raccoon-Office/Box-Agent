@@ -10,6 +10,8 @@ import sys
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
 
 REPO = Path(__file__).resolve().parents[1]
 FAST = REPO / "box_agent/skills/document-skills/pptx/scripts"
@@ -27,7 +29,11 @@ def assert_no_sidecars(root):
     assert not list(root.rglob(".artifact-delivery.json"))
 
 
-@pytest.mark.parametrize("producer", ["node", "python"])
+@pytest.mark.parametrize("producer", [
+    "node",
+    "fast-python",
+    pytest.param("dazzle-python", marks=requires_bundle("presentation-suite")),
+])
 def test_standalone_producers_write_shared_records_for_external_unicode_outputs(tmp_path, producer):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -44,6 +50,15 @@ def test_standalone_producers_write_shared_records_for_external_unicode_outputs(
             pytest.skip("Node required")
         code = "const d=require(process.argv[1]); d.declareScope(process.argv[2]); d.markIntermediate(process.argv[3]); d.publishArtifact(process.argv[4]);"
         command = [node, "-e", code, str(FAST / "artifact_delivery.js"), str(outputs), str(image), str(final)]
+    elif producer == "fast-python":
+        code = """
+import runpy, sys
+metadata = runpy.run_path(sys.argv[1])
+metadata["write_scope"](sys.argv[2], {"schema_version": 1, "default": "intermediate"})
+metadata["write_metadata"](sys.argv[3], {"type": "intermediate_asset"})
+metadata["write_metadata"](sys.argv[4], {"type": "artifact"})
+"""
+        command = [sys.executable, "-c", code, str(FAST / "artifact_metadata.py"), str(outputs), str(image), str(final)]
     else:
         # Load the shipped producer without importing the installed box_agent package.
         script = SUITE / "sn-ppt-dazzle/scripts/render_deck.py"
@@ -99,6 +114,7 @@ def test_node_producer_resolves_standalone_workspace(tmp_path, marker):
     assert_no_sidecars(workspace)
 
 
+@requires_bundle("presentation-suite")
 def test_offline_regeneration_adds_portable_helpers_and_preserves_local_dependencies(tmp_path):
     import runpy
 
@@ -194,8 +210,14 @@ def test_offline_migration_converts_legacy_renderer_and_adds_verified_helpers(tm
 
 def test_shipped_python_helpers_match_shared_storage_source():
     expected = (REPO / "box_agent/artifact_metadata.py").read_bytes()
-    for directory in [FAST, *(SUITE / f"sn-ppt-{name}/scripts" for name in ("standard", "dazzle", "entry"))]:
-        assert (directory / "artifact_metadata.py").read_bytes() == expected
+    assert (FAST / "artifact_metadata.py").read_bytes() == expected
+
+
+@requires_bundle("presentation-suite")
+def test_suite_helpers_match_shared_storage_source():
+    expected = (REPO / "box_agent/artifact_metadata.py").read_bytes()
+    for name in ("standard", "dazzle", "entry"):
+        assert (SUITE / f"sn-ppt-{name}/scripts/artifact_metadata.py").read_bytes() == expected
 
 
 def test_node_explicit_workspace_overrides_environment_and_nearest_marker(tmp_path):

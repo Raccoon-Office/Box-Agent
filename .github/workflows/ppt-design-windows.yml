@@ -3,6 +3,9 @@ name: Windows PPT design package
 on:
   pull_request:
     paths:
+      - 'box_agent/skills/document-skills/pptx/**'
+      - 'box_agent/skills/_manifest.json'
+      - 'scripts/verify_ppt_fast.py'
       - 'box_agent/skills/presentation-design/**'
       - 'scripts/build_runtime.py'
       - 'scripts/build_win_runtime.py'
@@ -21,6 +24,7 @@ jobs:
     timeout-minutes: 45
     env:
       PYTHONUTF8: '1'
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,7 +46,12 @@ jobs:
           python -c "from pathlib import Path; import sys; from scripts.build_runtime import _install_portable_python_win; _install_portable_python_win(Path(sys.argv[1]))" "$env:RUNNER_TEMP/ppt-host"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "BOX_AGENT_PYTHON=$env:RUNNER_TEMP/ppt-host/runtime/python/python.exe" >> $env:GITHUB_ENV
+      - name: Prepare Chromium for ppt-fast
+        run: |
+          python -m pip install playwright==1.60.0
+          python -m playwright install chromium
       - name: Set up the Windows client's upstream preview tool versions
+        if: hashFiles('box_agent/skills/presentation-design/**') != ''
         shell: pwsh
         run: |
           for ($attempt = 1; $attempt -le 2; $attempt++) {
@@ -58,7 +67,12 @@ jobs:
           $raster = Get-Command pdftoppm.exe -CommandType Application -ErrorAction Stop
           "BOX_AGENT_SOFFICE=$($office.FullName)" >> $env:GITHUB_ENV
           "BOX_AGENT_PDFTOPPM=$($raster.Source)" >> $env:GITHUB_ENV
+      - name: Verify ppt-fast from the clean install
+        run: >-
+          python scripts/verify_ppt_fast.py --runtime "$env:RUNNER_TEMP/ppt-installed"
+          --expected-version ci-clean --evidence-dir "$env:RUNNER_TEMP/ppt-evidence/clean/ppt-fast"
       - name: Build the image project and render its final pages from the clean install
+        if: hashFiles('box_agent/skills/presentation-design/**') != ''
         run: >-
           python scripts/verify_ppt_design_runtime.py "$env:RUNNER_TEMP/ppt-installed" ci-clean
           --evidence-dir "$env:RUNNER_TEMP/ppt-evidence/clean"
@@ -66,7 +80,12 @@ jobs:
         run: >-
           python scripts/build_win_runtime.py --version ci-update --exe-only --no-tar
           --output "$env:RUNNER_TEMP/ppt-build" --install-to "$env:RUNNER_TEMP/ppt-installed"
+      - name: Verify ppt-fast from the updated install
+        run: >-
+          python scripts/verify_ppt_fast.py --runtime "$env:RUNNER_TEMP/ppt-installed"
+          --expected-version ci-update --evidence-dir "$env:RUNNER_TEMP/ppt-evidence/updated/ppt-fast"
       - name: Build the image project and render its final pages from the updated install
+        if: hashFiles('box_agent/skills/presentation-design/**') != ''
         run: >-
           python scripts/verify_ppt_design_runtime.py "$env:RUNNER_TEMP/ppt-installed" ci-update
           --evidence-dir "$env:RUNNER_TEMP/ppt-evidence/updated"

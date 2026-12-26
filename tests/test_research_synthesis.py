@@ -10,6 +10,10 @@ import yaml
 
 from box_agent.tools.skill_loader import SkillLoader
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("research-synthesis")
+
 
 SKILL_ROOT = (
     Path(__file__).resolve().parents[1]

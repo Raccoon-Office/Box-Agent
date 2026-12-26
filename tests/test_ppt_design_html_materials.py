@@ -9,6 +9,10 @@ import sys
 
 import pytest
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-design")
+
 
 SCRIPT = (Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-design"
           / "skills/sn-ppt-design-entry/scripts/parse_user_docs.py")

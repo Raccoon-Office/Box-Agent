@@ -9,6 +9,8 @@ import pytest
 pymupdf = pytest.importorskip("pymupdf")
 from PIL import Image  # noqa: E402
 
+from tests.skill_bundles import requires_bundle
+
 SKILLS = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 CONVERT = SKILLS / "document-skills" / "pdf" / "scripts" / "convert_pdf_to_images.py"
 STAGE = SKILLS / "presentation-suite" / "skills" / "sn-ppt-standard" / "scripts" / "stage_materials.py"
@@ -95,6 +97,7 @@ def write_svg(path):
     )
 
 
+@requires_bundle("presentation-suite")
 def test_svg_is_rasterized_with_transparency_when_cairosvg_is_unavailable(tmp_path, monkeypatch):
     without_modules(monkeypatch, "cairosvg")
     stage = load(STAGE, "stage_materials_svg")
@@ -110,6 +113,7 @@ def test_svg_is_rasterized_with_transparency_when_cairosvg_is_unavailable(tmp_pa
         assert image.getpixel((1, 1))[3] == 0
 
 
+@requires_bundle("presentation-suite")
 def test_svg_failure_reports_both_rasterizers(tmp_path, monkeypatch):
     without_modules(monkeypatch, "cairosvg", "pymupdf", "fitz")
     stage = load(STAGE, "stage_materials_svg_failure")

@@ -10,6 +10,10 @@ import pytest
 
 from box_agent.tools.request_user_decision_tool import RequestUserDecisionTool
 
+from tests.skill_bundles import requires_bundle
+
+pytestmark = requires_bundle("presentation-suite", source_env="PRESENTATION_ENTRY_SOURCE")
+
 
 REPO = Path(__file__).resolve().parents[1]
 ENTRY = Path(os.environ.get("PRESENTATION_ENTRY_SOURCE", REPO

@@ -462,9 +462,7 @@ def test_pil_repr_keeps_mode_and_dimensions_without_memory_address(tmp_path):
     from PIL import Image
     from box_agent.tools.jupyter_output import compact_output
 
-    asset = Path(__file__).parents[1] / "box_agent/skills/hyperframes-video-director/assets/examples/race/media/asphalt.jpg"
-    with Image.open(asset) as source:
-        image = source.convert("RGB")
+    image = Image.new("RGB", (1024, 768))
     raw = repr(image)
     reply = compact_output(raw, tmp_path / ".box-agent" / "tool-results")
     assert "0x" not in reply and "PIL.Image" in reply and image.mode in reply
@@ -501,10 +499,17 @@ def test_matplotlib_glyph_warnings_retain_source_characters_and_result(tmp_path)
 @pytest.mark.parametrize("prefix_size", [0, 65520])
 def test_embedded_image_from_file_preserves_surrounding_text(tmp_path, prefix_size):
     import base64
-    from box_agent.tools.jupyter_output import compact_output
+    import io
+    import random
 
-    asset = Path(__file__).parents[1] / "box_agent/skills/hyperframes-video-director/assets/examples/race/media/asphalt.jpg"
-    data = base64.b64encode(asset.read_bytes()).decode()
+    from PIL import Image
+
+    # Keep the payload larger than the capture limit without a bundled video sample.
+    buffer = io.BytesIO()
+    pixels = random.Random(42).randbytes(1024 * 768 * 3)
+    Image.frombytes("RGB", (1024, 768), pixels).save(buffer, format="JPEG")
+    assert buffer.tell() > OUTPUT_REPLY_BYTES
+    data = base64.b64encode(buffer.getvalue()).decode()
     prefix = " " * prefix_size + '<img src="'
     suffix = '" alt="asphalt">\nverified'
     capture = OutputCapture(tmp_path)

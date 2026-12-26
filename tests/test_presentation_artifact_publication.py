@@ -15,11 +15,14 @@ from box_agent.tools.engine.artifact_results import (
     _snapshot_workspace_signatures,
 )
 
+from tests.skill_bundles import requires_bundle
+
 
 REPO = Path(__file__).resolve().parents[1]
 STANDARD = REPO / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"
 
 
+@requires_bundle("presentation-suite")
 @pytest.mark.parametrize("all_pages", [False, True], ids=["single-page", "whole-deck"])
 def test_dynamic_renderer_skips_marked_pages_and_observes_contact_sheet(
     tmp_path, monkeypatch, all_pages
@@ -49,6 +52,7 @@ def test_dynamic_renderer_skips_marked_pages_and_observes_contact_sheet(
     assert (tmp_path / "page_01.png").read_bytes() == sample["png"]
 
 
+@requires_bundle("presentation-suite")
 def test_review_contact_delivers_overview_and_marks_review_images_as_process(
     tmp_path, monkeypatch, capsys
 ):
