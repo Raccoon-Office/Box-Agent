@@ -33,6 +33,7 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
   const monitors = [];
   const ray = new THREE.Raycaster();
   const origin = new THREE.Vector3();
+  const projected = new THREE.Vector3();
   const watch = (name, object, margin=0.02, active=()=>true, blockers=[], minimum) => {
     const points=Array.isArray(object) ? object : [object];
     const required=minimum ?? points.length;
@@ -97,12 +98,12 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
       });
       if(hit) return {reason:'occluded: '+name+' by '+(hit.object.name||hit.object.type)};
     }
-    vector.project(camera);
-    const {x,y,z}=vector;
+    const {x,y,z}=projected.copy(vector).project(camera);
     if(![x,y,z].every(Number.isFinite))
       return {reason:'out-of-frame: '+name, sample:{projection:'non-finite'}};
     if(Math.abs(z)>1 || Math.max(Math.abs(x),Math.abs(y))>1-2*margin)
-      return {reason:'out-of-frame: '+name, sample:{screen:[(x+1)/2,(1-y)/2], depth:z, margin}};
+      return {reason:'out-of-frame: '+name, sample:{screen:[(x+1)/2,(1-y)/2], depth:z, margin,
+        world:vector.toArray(), cameraWorld:origin.toArray()}};
   }
   function audit(t) {
     scene.updateMatrixWorld(true);

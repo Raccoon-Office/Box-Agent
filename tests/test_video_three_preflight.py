@@ -215,6 +215,31 @@ def test_preview_measures_gap_and_projection_without_splitting_findings(tmp_path
     assert sample['worldB'] == pytest.approx([-1.3, 3, 0])
     assert projection['sample']['screen'][1] < 0
     assert projection['sample']['margin'] == 0.02
+    assert projection['sample']['world'] == pytest.approx([-1.5, 3, 0])
+    assert projection['sample']['cameraWorld'] == pytest.approx([0, 0, 5])
+
+
+def test_framing_sample_uses_world_positions_at_first_reproduced_frame(tmp_path):
+    project(tmp_path, setup="""
+      const stage = new T.Group(), rig = new T.Group();
+      stage.position.set(.45, 0, 1.25);
+      stage.scale.x = 2;
+      rig.position.x = .3;
+      scene.add(stage, rig);
+      stage.add(marker);
+      rig.add(camera);
+    """, seek="""
+      marker.position.set(frame === 7 || frame === 8 ? 3 : 0, .2, -.05);
+      camera.position.x = 1.2 * t;
+    """)
+    report = run(tmp_path, 'tracking', success=False)
+    assert report['mode'] == 'preflight'
+    finding, = report['findings']
+    assert finding['spans'] == [[7, 8]]
+    sample = finding['sample']
+    assert sample['frame'] == 7 and sample['screen'][0] > 1
+    assert sample['world'] == pytest.approx([6.45, .2, 1.2])
+    assert sample['cameraWorld'] == pytest.approx([.65, 0, 5])
 
 
 def test_invalid_joint_registration_names_the_mismatched_anchors(tmp_path):

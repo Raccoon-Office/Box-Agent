@@ -33,7 +33,19 @@
 
 先让主镜头跟住主体，再加特写。用同一条时间轴算位置、转角、机位和检查点。已知起落时刻的简单运动优先分段求解。例如无阻力、同高度起落时，在 `[a,b]` 内离地高度为 `g*(t-a)*(b-t)/2`，其中 `g` 为重力加速度的大小，慢放时统一换算到物理时间。无滑动滚动的转角等于行程除以半径。
 
-扫描模型旋转后，最低点可能改变。下例适用于水平地面，`body` 是直接放在未变换场景里的刚体组，只含主体。在 `seek` 中先设置本帧位置、旋转和缩放，再按实际顶点调整。贴地时 `gap` 为零，腾空时保留离地高度。
+导入的 GLB 可能自带位置偏移。若刚体要绕外形中心旋转，在 `create` 中先用外层组居中，保留原有节点变换。带关节的部件按实际转轴处理。
+
+```js
+const {THREE:T, studio, scene} = ctx;
+const {root} = await studio.model('主体.glb');
+const body = new T.Group(), offset = new T.Group();
+offset.add(root);
+offset.position.sub(new T.Box3().setFromObject(root, true).getCenter(new T.Vector3()));
+body.add(offset);
+scene.add(body);
+```
+
+旋转后最低点可能改变。下例适用于水平地面和未变换的场景。在 `seek` 中先设置本帧的 `body` 位置、旋转和缩放，再按实际顶点调整。贴地时 `gap` 为零，腾空时保留离地高度。
 
 ```js
 body.updateWorldMatrix(true, true);
@@ -41,7 +53,7 @@ const bottom = new T.Box3().setFromObject(body, true).min.y;
 body.position.y += floorY + gap - bottom;
 ```
 
-在 `check` 中复测接触，区分离地与贴地时段。若报告出画，先按该帧的实际位置调整跟拍目标和距离，保留原有可见性检查。切镜也要更新 `cuts`。见 [运动和摄影](direction.md)。
+在 `check` 中复测网格最低点，区分离地与贴地时段。若报告出画，先用 `camera.lookAt(body.position)` 确认镜头跟住这个组，再调整构图和距离，保留原有可见性检查。切镜也要更新 `cuts`。见 [运动和摄影](direction.md)。
 
 ## 执行命令
 
