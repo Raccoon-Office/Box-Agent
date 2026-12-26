@@ -35,6 +35,7 @@ from ..file_result_adapter import (
     _repeatable_framework_error,
     _tool_message_content_for_model,
 )
+from ..todo_progress import open_todo_items
 from ..web_search_preview import SearchDelivery
 from ..web_search_runtime import (
     _bind_web_search_citations,
@@ -374,6 +375,12 @@ def process_tool_result(
         image_content=result.image_content if result.success else None,
         image_source=result.image_source,
         image_context_eligible=result.image_context_eligible,
+        todo_open_items=(
+            open_todo_items(result.raw_output)
+            if pipeline_input.tool_name in {"todo_write", "todo_read"} and not pipeline_input.server_name
+            and pipeline_input.user_visible and result.success
+            else None
+        ),
     )
     if pipeline_input.commit_result is None:
         pipeline_input.messages.append(tool_message)

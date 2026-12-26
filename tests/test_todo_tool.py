@@ -38,6 +38,8 @@ def test_todo_contract_has_no_policy_switch(tools):
     assert "plan_write" not in description
     assert "user-visible task list" in description
     assert "Use 'create' to append tasks and 'update' to modify existing tasks by ID" in description
+    assert "Create without IDs" in description
+    assert "before the next work call" in description
     assert "in_progress before starting it and completed once verified" in description
     assert "Keep at most one task in_progress" in description
     assert "Provide a reason for blocked or cancelled tasks" in description

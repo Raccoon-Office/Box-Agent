@@ -30,7 +30,7 @@
     "aliases": [],
     "schema": {
       "name": "todo_write",
-      "description": "Create and update a user-visible task list for multi-step work.\n\nUse 'create' to append tasks and 'update' to modify existing tasks by ID. Mark a task in_progress before starting it and completed once verified. Keep at most one task in_progress. You can complete the current task and start the next in one update. Provide a reason for blocked or cancelled tasks. Only call this tool when the list changes.",
+      "description": "Create and update a user-visible task list for multi-step work.\n\nUse 'create' to append tasks and 'update' to modify existing tasks by ID. Create without IDs, e.g. {\"action\":\"create\",\"todos\":[{\"task\":\"Check inputs\",\"status\":\"in_progress\"},{\"task\":\"Verify output\",\"status\":\"pending\"}]}. Use the returned IDs for updates. Mark a task in_progress before starting it and completed once verified. Keep at most one task in_progress. You can complete the current task and start the next in one update. On a phase change, put this update before the next work call, even in the same batch. Provide a reason for blocked or cancelled tasks. Only call this tool when the list changes.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,
