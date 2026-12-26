@@ -6,7 +6,7 @@ from ..events import ToolCallResult
 from ..loop_guards import FINAL_SUMMARY_EXCLUDED_TOOLS
 
 _EXCLUDED = FINAL_SUMMARY_EXCLUDED_TOOLS | {"tool_search", "report_execution_result", "goal_read", "goal_write"}
-_FILE_WRITES = {"write_file", "append_file", "edit_file", "apply_patch"}
+_FILE_WRITES = {"write_file", "staged_file_write", "append_file", "edit_file", "apply_patch"}
 _MAX_CHECKS = 3
 _CHECK_AFTER = 2
 _RECHECK_AFTER = 5

@@ -12,6 +12,7 @@ from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+from box_agent.tools.staged_file_write_tool import StagedFileWriteTool
 from box_agent.tools.todo_progress import TodoProgress
 from box_agent.tools.todo_tool import TodoStore, TodoWriteTool
 from tests.test_core import CapturingStreamLLM, EchoTool, _msgs, collect
@@ -111,11 +112,13 @@ async def test_optional_check_yields_to_projected_uploads(limit, wire, expected,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["overflow", "partial", "repeated"])
-async def test_recovery_does_not_repeat_progress_check(mode):
+@pytest.mark.parametrize("mode, status", [
+    ("overflow", 400), ("overflow", 413), ("partial", 400), ("partial", 413), ("repeated", None),
+])
+async def test_recovery_does_not_repeat_progress_check(mode, status):
     class Overflow(Exception):
-        status_code = 400
-        code = "context_length_exceeded"
+        status_code = status
+        code = "context_length_exceeded" if status == 400 else None
 
     class Provider(CapturingStreamLLM):
         capabilities = {"image_input": True}
@@ -129,6 +132,8 @@ async def test_recovery_does_not_repeat_progress_check(mode):
                     return
                 if mode == "partial":
                     yield StreamEvent(type="text", delta="partial")
+                if status == 413:
+                    raise Overflow("Request body too large")
                 raise Overflow("This model's maximum context length is 4250 tokens. "
                                "However, your messages resulted in 4390 tokens.")
             async for chunk in super().generate_stream(messages, tools, **kwargs):
@@ -193,6 +198,26 @@ async def test_only_committed_file_changes_count_as_progress(tmp_path):
     progress.mark_sent()
     await write("b", chunk_index=1, final=True)
     assert progress.operations == 0
+
+
+@pytest.mark.asyncio
+async def test_staged_file_counts_only_the_commit(tmp_path):
+    writer = StagedFileWriteTool(workspace_dir=str(tmp_path))
+    progress = TodoProgress()
+    progress.observe(snapshot("in_progress", "pending"))
+
+    async def stage(**args):
+        receipt = await writer.invoke(args)
+        assert receipt.success, receipt.error
+        progress.observe(result(writer.name, raw_output=receipt.raw_output))
+        return receipt.raw_output
+
+    first = await stage(action="begin", path="a.txt", expected_chunks=1)
+    await stage(action="append_text", write_id=first["write_id"], chunk_index=0, content="ok")
+    assert not (tmp_path / "a.txt").exists()
+    assert progress.operations == 0 and progress.reminder() is None
+    await stage(action="commit", write_id=first["write_id"])
+    assert progress.operations == 1 and progress.reminder()
 
 
 @pytest.mark.asyncio

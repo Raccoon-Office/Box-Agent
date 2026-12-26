@@ -2401,6 +2401,22 @@ async def _run_agent_loop_impl(
                 from ..retry import StreamInterrupted
 
                 provider_request_id = None
+                error_details = client_error_details(exc, llm, chat=not call_kind)
+                error_code = error_details.get("code")
+                if isinstance(exc, StreamInterrupted):
+                    generated_output |= bool(exc.partial_text or exc.partial_thinking)
+                # Drop the optional check before resizing images or compacting history.
+                # Leave it off for this run so the same limit cannot reject it every step.
+                if (progress_check is not None and not generated_output
+                        and error_details["category"] in {"context_length", "request_body_too_large"}):
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    allow_progress_check = False
+                    if context_engine is not None:
+                        projection = await prepare_request(messages, input_limit=projection_input_limit)
+                    if context_engine is None or not projection.blocked_reason:
+                        continue
                 if (isinstance(exc, RequestBodyTooLargeError) and exc.can_retry_images
                         and pending_transient_followup_blocks and request_size_recoveries < 3
                         and has_next_step and not cancelled()):
@@ -2436,10 +2452,6 @@ async def _run_agent_loop_impl(
                     yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                     advance_step = True
                     break
-                error_details = client_error_details(exc, llm, chat=not call_kind)
-                error_code = error_details.get("code")
-                if isinstance(exc, StreamInterrupted):
-                    generated_output |= bool(exc.partial_text or exc.partial_thinking)
                 if error_details["category"] == "image_count_limit":
                     error_code = "IMAGE_COUNT_LIMIT_EXCEEDED"
                     if cancelled():
@@ -2466,14 +2478,6 @@ async def _run_agent_loop_impl(
                     if cancelled():
                         yield await cancellation_done_event()
                         return
-                    # A smaller provider window can reject the same optional check
-                    # on every step. Retry without it and leave it off for this run.
-                    if progress_check is not None and not generated_output:
-                        allow_progress_check = False
-                        if context_engine is not None:
-                            projection = await prepare_request(messages, input_limit=projection_input_limit)
-                        if context_engine is None or not projection.blocked_reason:
-                            continue
                     actual_input = error_details.get("actualInputTokens")
                     reported_window = error_details.get("contextWindowTokens")
                     reported_input_limit = error_details.get("inputLimitTokens")
