@@ -196,6 +196,7 @@ class InjectionManager(asyncio.Queue[Any]):
         self._committing: set[str] = set()
         self._run_finished = False
         self.prepare_input = None
+        self.turn_instruction: str | None = None
         self.request_injections: Callable[[list[Message]], Iterable[MessageInjection]] | None = None
         self.model_response_receipts: Callable[[list[Message]], dict[str, dict[str, int]]] | None = None
         self.on_model_commit: Callable[[dict[str, dict[str, int]]], None] | None = None
@@ -214,6 +215,11 @@ class InjectionManager(asyncio.Queue[Any]):
                 event = injection.apply(messages)
                 if injection.kind is not InjectionKind.REQUEST_INSTRUCTION:
                     events.append(event)
+        if self.turn_instruction:
+            MessageInjection(
+                InjectionKind.REQUEST_INSTRUCTION, self.turn_instruction,
+                user_visible=False, message_name="turn_instruction",
+            ).apply(messages)
         return messages, events
 
 

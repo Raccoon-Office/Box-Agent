@@ -682,7 +682,7 @@ class Agent:
 
         if self.mcp_tool_exposure is not None:
             discovery_instructions = (
-                "Results carry input_schema and tool_ref (e.g. query_jsonl, create_scheduled_task, "
+                "Results carry input_schema and tool_ref (e.g. query_jsonl, "
                 "read_video, read_email); call them via `call_tool` with that tool_ref and an "
                 "arguments_json object string, never by name, and search again if a reference is stale. "
                 "Skill catalogs and loaded instructions arrive as runtime reference messages: follow them "

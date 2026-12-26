@@ -952,6 +952,7 @@ async def _run_agent_loop_impl(
     pending_transient_followup_tokens = 0
     request_overlay_tokens = 0
     request_context_messages: list[Message] = []
+    has_turn_instruction = False
     correction_messages: list[Message] = []
     tool_list: list[Any] = []
 
@@ -1201,7 +1202,9 @@ async def _run_agent_loop_impl(
 
         # Request-only tool follow-ups and embedded Skill references are priced
         # in the main request, but must not be forwarded to the summary.
-        share_prefix = transient_message is None and not getattr(main_projection, "input_tokens", 0)
+        # A turn instruction must not become part of a durable summary.
+        share_prefix = (not has_turn_instruction and transient_message is None
+                        and not getattr(main_projection, "input_tokens", 0))
         inputs = CompactionInput(
             history=tuple(effective_messages), durable_history=tuple(messages), token_limit=history_token_limit,
             llm=llm, api_total_tokens=api_total_tokens,
@@ -1505,7 +1508,8 @@ async def _run_agent_loop_impl(
             if message is not None
         ]
         request_context_messages.extend(correction_messages)
-        if isinstance(inject_queue, InjectionManager) and inject_queue.request_injections is not None:
+        has_turn_instruction = isinstance(inject_queue, InjectionManager) and bool(inject_queue.turn_instruction)
+        if isinstance(inject_queue, InjectionManager) and (inject_queue.request_injections is not None or has_turn_instruction):
             async with session_write_lock(session_log):
                 runtime_messages, runtime_events = inject_queue.prepare_request_context(messages)
             request_context_messages.extend(runtime_messages)

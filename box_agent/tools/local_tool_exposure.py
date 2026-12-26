@@ -44,7 +44,7 @@ V2_CAPABILITY_HINTS = {
 
 # V2 routes these tools through call_tool. V1 sessions retain their direct names.
 V2_DISCOVERABLE_LOCAL_NAMES = _COMMON_DISCOVERABLE_LOCAL_NAMES | frozenset(V2_CAPABILITY_HINTS) | {
-    "create_scheduled_task", "read_video",
+    "read_video",
     "read_email", "extract_email_attachment",
     "search_connectors", "suggest_connectors",
 }

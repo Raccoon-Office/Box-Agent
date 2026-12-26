@@ -28,7 +28,7 @@ from box_agent.tools.mcp_loader import MCPTool
 from box_agent.tools.runtime import SkillRuntimeContext
 
 
-_ALWAYS_BASE = {"create_scheduled_task", "mcp_config"}
+_ALWAYS_BASE = {"mcp_config"}
 _SKILLS = {"get_skill", "list_skills"}
 _ENSURE_CUA_READY_SCHEMA = {
     "aliases": [],

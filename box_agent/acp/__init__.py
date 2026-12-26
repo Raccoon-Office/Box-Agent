@@ -99,6 +99,7 @@ from box_agent.session_assembly import (
 from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
 from box_agent.tools.base import bind_tool_cancellation
+from box_agent.tools.schedule_policy import scheduled_turn
 from box_agent.agent_runtime import (
     build_agent,
     build_llm_client,
@@ -3245,6 +3246,8 @@ class BoxACPAgent:
                     return projection, True
                 session_log = SessionLog.create(
                     session_root, session_id=upstream_session_id, cwd=workspace,
+                    # Session provenance is display-only. Tool policy reads the current prompt.
+                    schedule_task_id=_meta_string(meta, "scheduleTaskId") or None,
                 )
                 return session_log.replay(), False
 
@@ -4358,7 +4361,15 @@ class BoxACPAgent:
                     # Capture this immutable owner, not state.cancelled: the
                     # next prompt may reset mutable session flags while an old
                     # task is still unwinding.
-                    with bind_tool_cancellation(lambda: control.cancelled, control):
+                    with (
+                        bind_tool_cancellation(lambda: control.cancelled, control),
+                        scheduled_turn(
+                            bool(meta.get("scheduleTaskId")), state.inject_queue,
+                            skills=_meta_string_list(meta, "selected_skill_names"),
+                            has_files=any(block.type == "resource_link" for block in params.prompt),
+                            has_connectors=bool(meta.get("selected_connector_ids")),
+                        ),
+                    ):
                         try:
                             if state.device_expert_id and wake_turn is None:
                                 return await self._prompt_for_device_expert(

@@ -211,8 +211,10 @@ def _summary(directory: Path, root_for: RootResolver, cwd: str | None) -> Sessio
     if last_visible is None:
         return None
     title = next((event["data"]["title"] for event in events if event["type"] == "session/title"), None)
+    task_id = header.get("scheduleTaskId")
+    meta = {"scheduleTaskId": task_id} if isinstance(task_id, str) and task_id.strip() else None
     return SessionInfo(session_id=handle, cwd=header["cwd"], title=title,
-                       updated_at=_timestamp(events[last_visible]["time"]))
+                       updated_at=_timestamp(events[last_visible]["time"]), field_meta=meta)
 
 
 def list_saved(root_for: RootResolver, cwd: str | None, title: str = "") -> ListSessionsResponse:

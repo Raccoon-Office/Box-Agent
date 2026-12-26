@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -12,10 +11,10 @@ from box_agent.events import ToolCallResult, ToolCallStart
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.tools.base import build_tool_name_index
+from box_agent.tools.local_tool_exposure import V2_DISCOVERABLE_LOCAL_NAMES
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
-from box_agent.tools.skill_loader import SkillLoader
 from box_agent.tools.sub_agent_capabilities import (
-    CapabilityFailure, CapabilityResolver, DelegationSpec, parse_delegation_spec,
+    BUILTIN_TOOL_CAPABILITIES, CapabilityFailure, CapabilityResolver, DelegationSpec, parse_delegation_spec,
 )
 from tests.test_tool_engine_compatibility import _apply_schedule_schema_changes
 
@@ -92,7 +91,9 @@ async def test_original_schedule_name_preserves_call_id_and_host_draft(requested
     assert messages[2].tool_calls[0].function.name == requested_name
 
 
-def test_schedule_retains_external_side_effect_delegation_rejection():
+def test_legacy_schedule_is_not_discoverable_or_delegable():
+    assert SCHEDULE_NAME not in V2_DISCOVERABLE_LOCAL_NAMES
+    assert SCHEDULE_NAME not in BUILTIN_TOOL_CAPABILITIES
     requested_name = SCHEDULE_NAME
     spec = parse_delegation_spec(task="准备任务草稿", required_tools=[requested_name])
     assert isinstance(spec, DelegationSpec)
@@ -101,23 +102,13 @@ def test_schedule_retains_external_side_effect_delegation_rejection():
     )
     assert isinstance(result, CapabilityFailure)
     assert result.code == "CAPABILITY_CONSTRAINT_CONFLICT"
-    assert result.details["denied_reason"] == "external_side_effect_disabled"
+    assert result.details["denied_reason"] == "unknown_capability_metadata"
 
 
-def test_scheduled_task_skill_remains_byte_identical_to_original():
-    skill_path = ROOT / "box_agent/skills/scheduled-task/SKILL.md"
-    text = skill_path.read_text(encoding="utf-8")
-    assert hashlib.sha256(text.encode()).hexdigest() == "a370df5f9edc2afcebd9458b63af777b2d335877533dd6e42d01a33850d9ce70"
-    assert SCHEDULE_NAME in text
-    loader = SkillLoader(sources=[(ROOT / "box_agent/skills", "builtin")])
-    loader.discover_skills()
-    skill = loader.get_skill("scheduled-task")
-    assert skill is not None
-    assert SCHEDULE_NAME in skill.description
-    assert SCHEDULE_NAME in skill.to_prompt()
+def test_schedule_skill_is_not_bundled_or_injected_into_the_stable_prompt():
+    assert (ROOT / "examples/legacy-skills/scheduled-task/SKILL.md").is_file()
+    assert not (ROOT / "box_agent/skills/scheduled-task").exists()
     prompt = (ROOT / "box_agent/config/system_prompt.md").read_text(encoding="utf-8")
-    # The stable prompt has no schedule-specific instruction to migrate;
-    # the Tool description and this Skill own the draft/save semantics.
     assert SCHEDULE_NAME not in prompt
 
 

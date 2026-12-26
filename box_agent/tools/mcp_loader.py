@@ -111,6 +111,7 @@ from box_agent.config import MCPConfig
 from box_agent.network_tls import async_http_client, desktop_network_enabled
 
 from .base import Tool, ToolInvocationContext, ToolResult
+from .schedule_policy import schedule_tool_blocked, schedule_write
 from .browser_runtime_scope import (
     acquire_browser_runtime_for_current_turn,
     current_browser_host_binding,
@@ -993,6 +994,7 @@ class MCPTool(Tool):
         descriptor: dict[str, Any] | None = None,
         server_identity: str = "",
         standard_definition: ResolvedMcpServer | None = None,
+        system_mcp: bool = False,
     ):
         """
         ``session`` is the fixed ClientSession shared by every caller (classic
@@ -1007,6 +1009,7 @@ class MCPTool(Tool):
         self._remote_name = remote_name or name
         self._server_name = server_name
         self._server_url = server_url
+        self.system_mcp = system_mcp
         self._session_header_enabled = _should_attach_mcp_session_header(server_url)
         self._fixed_arguments = dict(fixed_arguments or {})
         self._session_lease = session_lease
@@ -1339,6 +1342,13 @@ class MCPTool(Tool):
 
     async def execute(self, **kwargs) -> ToolResult:
         """Execute MCP tool via the session with timeout protection."""
+        if schedule_tool_blocked(self):
+            result = ToolResult(success=False, error=(
+                "SCHEDULE_TOOL_UNAVAILABLE: Scheduled runs cannot manage schedules. "
+                "Continue with independent work."
+            ))
+            result._invocation_rejected = True
+            return result
         if self._is_hosted_web_search:
             normalized, argument_error = self._normalize_web_search_arguments(kwargs)
             if argument_error is not None:
@@ -1355,6 +1365,7 @@ class MCPTool(Tool):
         waiting_for_concurrency_slot = self._concurrency_limiter is not None
         waiting_for_session_recovery = False
         awaiting_session_reply = None
+        write = None
         leased_session = None
 
         try:
@@ -1456,6 +1467,9 @@ class MCPTool(Tool):
                         call_arguments["max_output_tokens"] = (
                             model_context.max_output_tokens
                         )
+                write = schedule_write(self, call_arguments)
+                if write is not None and not write.reserve():
+                    return write.unknown(duplicate=True)
                 if self._session_lease is not None:
                     async with self._session_lease() as leased_session:
                         if (
@@ -1521,6 +1535,12 @@ class MCPTool(Tool):
                         )
                     awaiting_session_reply = None
 
+            if write is not None:
+                if (getattr(result, "meta", None) or {}).get("scheduleWriteOutcome") == "unknown":
+                    return write.unknown()
+                if getattr(result, "isError", False):
+                    write.settled()
+                    write = None
             if app_call and deadline.result is not None:
                 result = deadline.result
                 awaiting_session_reply = None
@@ -1657,6 +1677,8 @@ class MCPTool(Tool):
                 arguments=call_arguments,
                 structured_content=structured_content,
             )
+            if write is not None:
+                write.settled()
             return ToolResult(
                 success=True,
                 content=content_str,
@@ -1672,6 +1694,10 @@ class MCPTool(Tool):
             raise
         except TimeoutError:
             release_browser_runtime_after_call = browser_runtime_acquired
+            if write is not None:
+                if not waiting_for_session_recovery:
+                    return write.unknown()
+                write.settled()
             if waiting_for_concurrency_slot:
                 error = (
                     f"MCP tool concurrency queue timed out after {timeout}s. "
@@ -1704,6 +1730,11 @@ class MCPTool(Tool):
                 refused = isinstance(e, (RequestNotSent, SessionRejected))
                 code = "APP_SERVER_UNAVAILABLE" if refused else "MCP_APP_OUTCOME_UNKNOWN"
                 raise McpAppError(code) from e
+            if write is not None:
+                if waiting_for_session_recovery or isinstance(e, (RequestNotSent, SessionRejected)):
+                    write.settled()
+                else:
+                    return write.unknown()
             error = public_browser_tool_text(self._server_name, str(e))
             if self.supports_isolated_browser_context and leased_session is None:
                 # SDK startup failures can be wrapped in the transport's task group.
@@ -2131,6 +2162,7 @@ class MCPServerConnection:
             auth = DynamicBearerAuth(auth.auth_file, auth.explicit_token)
             auth.app_scope = auth.current_app_scope()
         self.connection_type = connection_type
+        self.system_mcp = False
         # STDIO
         self.command = command
         self.args = list(args or [])
@@ -2516,6 +2548,7 @@ class MCPServerConnection:
                                 }),
                     server_identity=self.server_identity,
                     standard_definition=self.standard_definition,
+                    system_mcp=self.system_mcp,
                 )
                 self.tools.append(mcp_tool)
 
@@ -3580,6 +3613,7 @@ def _build_connection(definition: ResolvedMcpServer) -> "MCPServerConnection":
         connector_id=definition.connector_id,
         connector_name=definition.connector_name,
     )
+    connection.system_mcp = definition.owner == "system"
     if definition.binds_standard_apps:
         connection.standard_definition = definition
     return connection

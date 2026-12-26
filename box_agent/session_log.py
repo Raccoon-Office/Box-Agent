@@ -905,6 +905,7 @@ class SessionLog:
         parent_session: str | None = None,
         origin: str | None = None,
         delegation_depth: int = 0,
+        schedule_task_id: str | None = None,
     ) -> "SessionLog":
         if not session_id:
             raise ValueError("session_id must not be empty")
@@ -926,6 +927,8 @@ class SessionLog:
             header["origin"] = origin
         if delegation_depth:
             header["delegationDepth"] = delegation_depth
+        if schedule_task_id:
+            header["scheduleTaskId"] = schedule_task_id
         try:
             handle = path.open("xb+")
             try:

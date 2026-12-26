@@ -82,7 +82,6 @@ from box_agent.tools.runtime import SkillRuntimeContext, build_skill_runtime_con
 from box_agent.tools.skill_execution_env import build_skill_execution_env
 from box_agent.tools.skill_scratch import SessionSkillScratch
 from box_agent.tools.mcp_config_tool import McpConfigTool
-from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_tool import create_skill_tools
 from box_agent.tools.standard_plugin_projection import standard_plugin_path, standard_plugin_root_candidate
 from box_agent.tools.sub_agent_tool import SubAgentTool
@@ -418,13 +417,6 @@ async def initialize_base_tools(
         bash_kill_tool = BashKillTool()
         tools.append(bash_kill_tool)
         _out(f"{Colors.GREEN}✅ Loaded Bash Kill tool{Colors.RESET}")
-
-    # 1b. Scheduled-task draft tool (workspace-independent).
-    # Pops a pre-filled "create scheduled task" window on the desktop host via
-    # ToolResult.raw_output → tool_call_update.rawOutput. Does not persist anything
-    # itself; the renderer owns the actual save.
-    tools.append(CreateScheduledTaskTool())
-    _out(f"{Colors.GREEN}✅ Loaded Scheduled Task tool (create_scheduled_task){Colors.RESET}")
 
     tools.append(McpConfigTool())
     _out(f"{Colors.GREEN}✅ Loaded MCP Config tool (mcp_config){Colors.RESET}")

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from ..base import Tool, build_tool_name_index
 from ..mcp_tool_catalog import legacy_mcp_call_names
+from ..schedule_policy import schedule_tool_blocked
 from .contracts import PreparedTools, ToolDefinitionView
 
 if TYPE_CHECKING:
@@ -109,6 +110,7 @@ def prepare_tools(
         offered = exposure.tools
         generations = dict(exposure.mcp_generations)
     else:
+        offered = [tool for tool in offered if not schedule_tool_blocked(tool)]
         generations = {
             tool.name: tool.mcp_generation
             for tool in offered

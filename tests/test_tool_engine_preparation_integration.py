@@ -47,7 +47,8 @@ async def test_v2_desktop_tools_are_callable_after_discovery_without_growing_the
     # A Skill hint must not eagerly reintroduce JSONL in v2.
     agent.local_tool_exposure.require_tools(("query_jsonl",))
     first = engine.prepare_tools()
-    names = {"query_jsonl", "create_scheduled_task", "read_video",
+    assert "create_scheduled_task" not in agent.tools
+    names = {"query_jsonl", "read_video",
              "read_email", "extract_email_attachment", "generate_image", "sub_agent"}
     assert names.isdisjoint(first.targets)
     assert {"tool_search", "call_tool", "bash", "execute_code", "inspect_images", "request_user_decision"} <= first.targets.keys()
@@ -102,7 +103,7 @@ async def test_preparation_preserves_legacy_order_schemas_and_aliases(
     legacy_names = build_tool_name_index(legacy_tools)
     baseline = json.loads(_SCHEMA_FIXTURE.read_text(encoding="utf-8"))["tools"]
     # The frozen C1 inventory predates removal of the built-in Plan tools.
-    expected_names = _c5_names(set(baseline) - {"plan_read", "plan_write"}) - _C5_DISCOVERABLE
+    expected_names = _c5_names(set(baseline) - {"plan_read", "plan_write", "create_scheduled_task"}) - _C5_DISCOVERABLE
     expected_names.add("list_skills")
     expected_names.add("query_jsonl")  # The existing file configuration supplies JSONL directly.
     expected_names.add("apply_patch")
@@ -119,9 +120,11 @@ async def test_preparation_preserves_legacy_order_schemas_and_aliases(
         }
     assert {tool.name for tool in legacy_tools} == expected_names
 
-    # Only the enumerated frequency descriptions change the schedule C1 contract.
-    schedule = agent.tools["create_scheduled_task"]
-    assert "create_scheduled_task" in expected_names
+    # The desktop draft implementation is retained but not registered in SH.
+    from box_agent.tools.schedule_tool import CreateScheduledTaskTool
+
+    assert "create_scheduled_task" not in agent.tools
+    schedule = CreateScheduledTaskTool()
     assert schedule.aliases == ()
     expected_schedule = _apply_schedule_schema_changes(baseline["create_scheduled_task"]["schema"])
     schedule_schema = _normalized_schema(schedule.to_schema(), isolated_setup.profile)
@@ -133,9 +136,7 @@ async def test_preparation_preserves_legacy_order_schemas_and_aliases(
             "parameters": expected_schedule["input_schema"],
         },
     }
-    _assert_schema_contract(
-        [tool for tool in legacy_tools if tool is not schedule], isolated_setup.profile,
-    )
+    _assert_schema_contract(legacy_tools, isolated_setup.profile)
 
     prepared = DefaultToolEngine(
         tools=agent.tools, tool_exposure=agent.mcp_tool_exposure,
