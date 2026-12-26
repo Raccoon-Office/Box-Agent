@@ -368,3 +368,15 @@ def test_moving_foreground_reveals_second_action_without_black_or_freeze(tmp_pat
                 assert frame.getpixel((x,20))[:3] == expected
                 if delta:
                     assert frame.getpixel((x,4*i+1))[:3] == (255,255,255)
+
+
+def test_preview_flags_identical_samples_without_rejecting_holds(tmp_path):
+    frames = ('--frames', '0', '5', '9')
+    project(tmp_path, 'i = 0;')
+    result = draw(tmp_path, 'hold', *frames)
+    assert '预览帧完全相同' in result.stderr
+    assert (tmp_path / 'hold/review-01.jpg').is_file()
+    assert '预览帧完全相同' not in draw(tmp_path, 'single', '--frames', '0').stderr
+
+    project(tmp_path)
+    assert '预览帧完全相同' not in draw(tmp_path, 'move', *frames).stderr

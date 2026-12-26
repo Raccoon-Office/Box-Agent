@@ -134,9 +134,20 @@ def check(movie,timeline,out):
     indices={min(n-1,max(0,i)) for i in indices}
     ff=[tool('ffmpeg'),'-nostdin','-v','error','-xerror','-i',str(movie)]
     peak=loudness=true_peak=None
+    sound_starts=None
     if a:
-        res=sp.run([ff[0],'-nostdin','-hide_banner','-nostats','-xerror','-abort_on','empty_output','-i',str(movie),
-                    '-map','0:a:0','-af','volumedetect','-f','null','-'],stderr=sp.PIPE,text=True)
+        volume=[ff[0],'-nostdin','-hide_banner','-nostats','-xerror','-abort_on','empty_output',
+                '-i',str(movie),'-map','0:a:0','-af']
+        # Frame metadata records a return to sound, unlike the log line that
+        # also closes trailing silence at EOF. Keep the original volume check
+        # available on FFmpeg builds without these optional filters.
+        detect='silencedetect=noise=-40dB:duration=0.1,ametadata=mode=print:key=lavfi.silence_end'
+        res=sp.run([*volume,detect+',volumedetect','-f','null','-'],stderr=sp.PIPE,text=True)
+        if res.returncode and 'No such filter' in res.stderr:
+            res=sp.run([*volume,'volumedetect','-f','null','-'],stderr=sp.PIPE,text=True)
+        elif not res.returncode:
+            times=re.findall(r'^\[Parsed_ametadata_[^]]+\] lavfi\.silence_end=(\d+(?:\.\d+)?)$',res.stderr,re.M)
+            sound_starts=[float(t) for t in times]
         if res.returncode:
             raise ValueError('音轨为空或解码失败')
         m=re.search(r'max_volume: ([-.0-9]+) dB',res.stderr)
@@ -269,6 +280,10 @@ def check(movie,timeline,out):
               edit=edit,integratedLufs=loudness,truePeakDb=true_peak,
               seconds=count/rate,audio=a['codec_name'] if a else None,peakDb=peak,sampleFrames=sorted(indices),
               sheets=sheet_count,errors=problems,warnings=warnings)
+    if sound_starts is not None:
+        data['soundAfterSilence']=sound_starts
+        if sound_starts:
+            print('静音后有声的时刻（秒），请对照动作复核',sound_starts[:12])
     checks={'video_decode':count>0}
     if a:
         checks['audio_decode']=True

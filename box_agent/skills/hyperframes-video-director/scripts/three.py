@@ -154,6 +154,7 @@ def check_states(page,review,setup):
             repeated=starts.get(index,set()).intersection(frame['issues'])
             if repeated:
                 confirmed[index]=repeated
+                review.measurements(index,{k:v for k,v in frame['samples'].items() if k in repeated})
                 (review.out/f'frame-{index:05}.jpg').write_bytes(base64.b64decode(frame['data'],validate=True))
     except Error as exc:
         # Custom checks can require state from earlier draws. If seeking fails,
@@ -173,7 +174,7 @@ def check_states(page,review,setup):
         from verify import write_review
         write_review(path,report,{'scene_preflight':False})
         for item in findings[:10]:
-            print('error',item['reason'],item['spans'][:5])
+            print('error',item['reason'],item['spans'][:5],item.get('sample',''))
         raise SystemExit(f'Preflight failed before encoding. Inspect {path} and frame-*.jpg.')
     return checked
 
@@ -241,6 +242,7 @@ def shoot(project,film,review,software,record,*,preflight=False):
                 fail_fast(index)
                 for issue in r['issues']:
                     review.issue(issue,index)
+                review.measurements(index,r['samples'])
                 for note in r['notes']:
                     review.issue(note,index,'warning')
                 data=base64.b64decode(r['data'],validate=True)

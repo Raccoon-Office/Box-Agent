@@ -61,8 +61,17 @@ def source(root,item,cache):
         info=json.loads(raw)
         streams={k:next((s for s in info['streams'] if s['codec_type']==k),None)
                  for k in ('video','audio')}
-        cache[path]=dict(options=opt,ext=ext,length=info['format'].get('duration'),**streams)
+        cache[path]=dict(options=opt,ext=ext,length=info['format'].get('duration'),
+                         origin=float(info['format'].get('start_time',0)),**streams)
     return cache[path]
+
+
+def stream_delay(src,kind):
+    # FFmpeg seeks relative to the container, not the first packet of each stream.
+    stream=src[kind]
+    if src['ext'] not in VIDEO or not stream or 'start_time' not in stream:
+        return 0
+    return max(0,float(stream['start_time'])-src['origin'])
 
 
 def available(src,kind,offset):
@@ -70,6 +79,8 @@ def available(src,kind,offset):
     if value in (None,'N/A'):
         return None
     seconds=float(value)-offset
+    if src[kind].get('duration'):
+        seconds+=stream_delay(src,kind)
     if seconds<=0:
         raise ValueError('素材起点 in 应小于源片长')
     return seconds
@@ -181,7 +192,7 @@ def render_shot(path,shot,overlays,w,h,fps):
     elif still:
         vf+=f'tpad=stop_mode=clone:stop={n},'
     else:
-        vf+=f'fps={fps},tpad=stop_mode=clone:stop={fps},'
+        vf+=f'fps={fps}:start_time=0,tpad=stop_mode=clone:stop={fps},'
     graph=[vf+f'trim=end_frame={n},setpts=N/({fps}*TB),format=yuv420p[v0]']
     index=0
     for image,at,until,fade_in,fade_out in overlays:
@@ -230,9 +241,19 @@ def mix(path,listing,audio,length):
     samples=round(length*RATE)
     graph=[f'anullsrc=r={RATE}:cl=stereo,atrim=end_sample={samples}[a0]']
     for i,(src,item,start,offset,duration,role) in enumerate(audio,1):
-        args+=['-ss',str(offset),'-t',str(duration),*src['options']]
-        af=(f'[{i}:a:0]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,'
-            f'asetpts=PTS-STARTPTS,atrim=end_sample={round(duration*RATE)},volume={item.get("db",0)}dB,')
+        # Seeking before the first video keyframe can discard leading audio.
+        # In that interval decode from the start, then trim on the shared clock.
+        prefix=0
+        if offset<stream_delay(src,'video'):
+            prefix=offset
+        elif offset:
+            args+=['-ss',str(offset)]
+        args+=['-t',str(duration+prefix),*src['options']]
+        clock=':first_pts=0' if src['ext'] in VIDEO else ''
+        first=round(prefix*RATE)
+        af=(f'[{i}:a:0]aresample={RATE}{clock},aformat=sample_fmts=fltp:channel_layouts=stereo,'
+            f'atrim=start_sample={first}:end_sample={first+round(duration*RATE)},'
+            f'asetpts=PTS-STARTPTS,volume={item.get("db",0)}dB,')
         fade_in,fade_out=fades(item,duration)
         if fade_in:
             af+=f'afade=t=in:d={fade_in},'

@@ -87,6 +87,8 @@ def test_joint_gap_between_independently_moving_parts_is_found_before_export(tmp
     report = run(tmp_path, 'joint', success=False)
     assert report['mode'] == 'preflight'
     assert any('hinge' in f['reason'] and f['spans'] == [[17, 17]] for f in report['findings'])
+    assert report["findings"][0]["sample"]["gap"] == pytest.approx(.1)
+    assert report["findings"][0]["sample"]["frame"] == 17
 
 
 def test_one_custom_error_remains_one_interval_across_batches(tmp_path):
@@ -145,3 +147,47 @@ def test_suspicion_must_survive_real_draw_without_assuming_random_access(tmp_pat
     report = run(tmp_path, 'history')
     assert report['mode'] == 'encoded' and report['framesChecked'] == 24
     assert not report['findings']
+
+
+def test_preview_measures_gap_and_projection_without_splitting_findings(tmp_path):
+    project(tmp_path, setup="""
+      const other = new T.Group(), a = new T.Object3D(), b = new T.Object3D();
+      scene.add(other); marker.add(a); other.add(b);
+      watchJoint('pivot', a, b, 0.01);
+    """, seek="""
+      marker.position.y = 3 + t;
+      other.position.copy(marker.position);
+      other.position.x += 0.2 + t;
+    """)
+    report = run(tmp_path, "look", action="preview", success=False)
+    assert report['status'] == 'repair'
+    joint, = [f for f in report['findings'] if 'pivot' in f['reason']]
+    projection, = [f for f in report['findings'] if 'out-of-frame' in f['reason']]
+    sample = joint['sample']
+    assert sample['frame'] == 0 and sample['gap'] == pytest.approx(0.2)
+    assert sample['worldA'] == pytest.approx([-1.5, 3, 0])
+    assert sample['worldB'] == pytest.approx([-1.3, 3, 0])
+    assert projection['sample']['screen'][1] < 0
+    assert projection['sample']['margin'] == 0.02
+
+
+def test_invalid_joint_registration_names_the_mismatched_anchors(tmp_path):
+    project(tmp_path, setup="""
+      const a = new T.Object3D(), b = new T.Object3D();
+      marker.add(a, b);
+      watchJoint('hinge', a, b, 0.01);
+    """)
+    out = tmp_path / 'invalid'
+    result = subprocess.run([PYTHON, THREE, 'preview', tmp_path, '--out', out],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    message = (out / 'error.txt').read_text(encoding='utf-8')
+    assert 'Invalid joint registration' in message and 'hinge' in message
+    assert 'different parts' in message
+
+
+def test_point_on_camera_plane_preserves_valid_review_json(tmp_path):
+    project(tmp_path, seek="marker.position.copy(camera.position);")
+    report = run(tmp_path, 'camera', action='preview', success=False)
+    assert 'out-of-frame' in report['findings'][0]['reason']
+    json.dumps(report, allow_nan=False)

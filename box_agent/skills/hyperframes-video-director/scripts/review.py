@@ -82,6 +82,12 @@ class Review:
             spans[-1][1]=i
         else:
             spans.append([i,i])
+    def measurements(self,index,samples):
+        # Keep issue names stable for interval grouping. Only record actual captures.
+        for reason,values in samples.items():
+            item=self.issues.get(('error',reason))
+            if item and 'sample' not in item:
+                item['sample']=dict(frame=index,**values)
     def frame(self,index,image):
         self.total+=1
         image=image.convert('RGB')
@@ -147,7 +153,7 @@ class Review:
         write_review(self.out/'review.json',data,checks,warnings=any(f['level']=='warning' for f in findings))
         print(self.out/'review.json',data['status'],flush=True)
         for item in findings[:10]:
-            print(item['level'],item['reason'],item['spans'][:5])
+            print(item['level'],item['reason'],item['spans'][:5],item.get('sample',''))
         print('Inspect',len(self.images),'samples in', (len(self.images)+11)//12,'review-*.jpg sheets',flush=True)
         if bad:
             raise SystemExit('Review failed. See review.json and review-*.jpg, fix the project and retry.')
