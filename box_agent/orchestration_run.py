@@ -1,6 +1,7 @@
 """One serial model conversation for the root or one independently owned worker."""
 from __future__ import annotations
 
+import inspect
 import logging
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -11,6 +12,10 @@ from .agent_profiles import PROMPTS, Role
 from .events import (ArtifactEvent, DoneEvent, ErrorEvent, StepEnd, StepStart, StopReason,
                      ToolCallResult, ToolCallStart)
 from .injections import InjectionKind, InjectionManager, MessageInjection
+from .prompt_capabilities import (
+    CODE_ENGINEERING_SKILL, render_apply_patch_guidance, render_image_generation_policy,
+    render_skill_routing, render_web_access_policy,
+)
 from .run_control import PermissionBroker, RunControl
 from .runtime import run_agent_loop
 from .schema import Message
@@ -21,12 +26,45 @@ from .tools.delegations import DELEGATION_TOOL_NAMES, delegation_tools
 from .tools.engine.execution import invocation_observer
 from .tools.jobs import BackgroundJob, BackgroundJobRegistry
 from .tools.permissions import scoped_device_approval_turn
+from .tools.skill_tool import GetSkillTool
 from .tools.sub_agent_capabilities import can_delegate_tool
 
 if TYPE_CHECKING:
     from .orchestration_session import OrchestrationSession
 
 _log = logging.getLogger(__name__)
+
+
+def _skill_catalog_prompt(loader, reader: Tool, names: frozenset[str], catalog_filter) -> str:
+    renderer = getattr(loader, "get_skills_metadata_prompt", None)
+    if not callable(renderer):
+        return ""
+    # Hosts can implement the original no-argument renderer or either extension.
+    try:
+        parameters = inspect.signature(renderer).parameters
+    except (TypeError, ValueError):
+        return ""
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+    def supports(key: str) -> bool:
+        return accepts_kwargs or (key in parameters and parameters[key].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        ))
+
+    def visible(skill) -> bool:
+        if catalog_filter is not None and not catalog_filter(skill):
+            return False
+        return not isinstance(reader, GetSkillTool) or reader.check_access(skill.name, refresh=False) is None
+
+    options = {}
+    if supports("tools"):
+        options["tools"] = names
+    if supports("skill_filter"):
+        options["skill_filter"] = visible
+    elif catalog_filter is not None or (isinstance(reader, GetSkillTool) and reader.has_access_restrictions):
+        # A legacy renderer cannot safely project a restricted session.
+        return ""
+    return renderer(**options)
 
 
 @dataclass
@@ -97,7 +135,46 @@ class Conversation:
                 log.append("turn/end", {"turn": self.turn, "reason": {"kind": reason}})
         log.flush()
 
-    def _prepare(self, value: Message) -> list[Message]:
+    def _capability_prompt(self, tools: dict[str, Tool]) -> str:
+        """Render guidance against the exact tool set passed to this child run."""
+        from .tools.runtime import build_skill_runtime_context, build_skill_runtime_prompt
+        from .tools.setup import build_file_delivery_prompt, build_image_generation_prompt, build_sandbox_info_prompt
+
+        names = frozenset(tools)
+        parts = [render_web_access_policy(names), render_apply_patch_guidance(names)]
+        if policy := render_image_generation_policy(names):
+            parts.append(policy)
+            if self.session.config is not None:
+                parts.append(build_image_generation_prompt(self.session.config, tools=names))
+            elif "generate_image" in names:
+                parts.append("Use `generate_image` for images. Do not default to drawing bitmap posters with code.")
+
+        delivery = build_file_delivery_prompt(names) if names & {"publish_artifact", "validate_table"} else ""
+        if "execute_code" in names:
+            parts.append(build_sandbox_info_prompt(names, file_delivery_included=bool(delivery)))
+        parts.append(delivery)
+
+        if "get_skill" in names:
+            reader = tools["get_skill"]
+            if (not isinstance(reader, GetSkillTool) or not reader.has_access_restrictions
+                    or reader.check_access(CODE_ENGINEERING_SKILL, refresh=False) is None):
+                parts.append(render_skill_routing(names))
+            runtime = self.session.skill_runtime_context
+            if runtime is None and self.session.env_context is not None:
+                runtime = build_skill_runtime_context(
+                    sandbox_mode="execute_code" in names, env_context=self.session.env_context,
+                )
+            if runtime is not None:
+                shell_name = getattr(tools.get("bash"), "shell_name", None)
+                parts.append(build_skill_runtime_prompt(runtime, shell_name=shell_name, tools=names))
+            loader = self.session.skill_loader
+            if loader is None:
+                loader = getattr(reader, "skill_loader", None)
+            catalog_filter = getattr(tools.get("list_skills"), "skill_filter", None)
+            parts.append(_skill_catalog_prompt(loader, reader, names, catalog_filter))
+        return "\n\n".join(part for part in parts if part)
+
+    def _prepare(self, value: Message, tools: dict[str, Tool] | None = None) -> list[Message]:
         if self.row and self.session.log:
             root = self.session.log.path.parent.parent
             options = dict(session_id=self.row.child_log, cwd=self.session.workspace)
@@ -114,12 +191,12 @@ class Conversation:
         else:
             history = self.session.histories.setdefault(self.owner, [])
             self.turn = len(history) + 1
-        prompt = PROMPTS[self.role]
+        prompt = PROMPTS[self.role] + "\nShared workspace: " + str(self.session.workspace)
         if self.role == Role.ORCHESTRATOR:
             names = sorted(self._business_tools(Role.WORKER))
             prompt += "\nWorker available tools: " + (", ".join(names) or "none")
-        if self.row:
-            prompt += "\nShared workspace: " + str(self.session.workspace)
+        elif capabilities := self._capability_prompt(tools if tools is not None else self.tools()):
+            prompt += "\n\n" + capabilities
         messages = [Message(role="system", content=prompt), *history, value]
         self._record(messages)
         return messages
@@ -144,6 +221,9 @@ class Conversation:
         tools = delegation_tools(self)
         if self.row:
             tools.update(self._business_tools(self.role))
+            reader = tools.get("get_skill")
+            if isinstance(reader, GetSkillTool):
+                tools["get_skill"] = reader.for_tools(frozenset(tools))
         return tools
 
     @contextmanager
@@ -177,9 +257,9 @@ class Conversation:
                                           on_request=lambda req: session.approval(self, req, broker))
                 session.brokers[self.row.dispatch_id] = broker
             if self.log:
-                messages = await run_session_write(self.log, self._prepare, value)
+                messages = await run_session_write(self.log, self._prepare, value, tools)
             else:
-                messages = await run_session_io(self._prepare, value)
+                messages = await run_session_io(self._prepare, value, tools)
             if self.row:
                 self.row.started = True
                 await session.store.save(self.row)

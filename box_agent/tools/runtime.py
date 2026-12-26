@@ -11,6 +11,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -122,17 +123,22 @@ def managed_python_shell_command(shell_name: str) -> str:
     return '"$BOX_AGENT_PYTHON"'
 
 
-def build_skill_runtime_prompt(ctx: SkillRuntimeContext, *, shell_name: str | None = None) -> str:
+def build_skill_runtime_prompt(
+    ctx: SkillRuntimeContext, *, shell_name: str | None = None, tools: Collection[str] | None = None,
+) -> str:
     """Render runtime facts and rules for the ACP/CLI system prompt."""
     python = ctx.get("python")
     node = ctx.get("node")
 
+    if tools is not None and "bash" not in tools:
+        shell_name = None
+    local_environment = tools is None or "local_environment" in tools
     lines = ["## Skill Runtime Context"]
     if shell_name is not None:
         shell_label = "Bash" if shell_name == "bash" else shell_name
         lines.append(
-            f"- 当前 shell：`{shell_label}`，`bash` 工具使用该 shell 的语法；"
-            "`local_environment` 返回 `shell` 时以最新返回为准。"
+            f"- 当前 shell：`{shell_label}`，`bash` 工具使用该 shell 的语法"
+            + ("；`local_environment` 返回 `shell` 时以最新返回为准。" if local_environment else "。")
         )
 
     if python.available:
@@ -164,10 +170,13 @@ def build_skill_runtime_prompt(ctx: SkillRuntimeContext, *, shell_name: str | No
         node_line += f" — {'; '.join(node.notes)}"
     lines.append(node_line)
 
+    recovery = (
+        "缺失时若有 local_environment，用对应 capability 的 action=ensure 补装或等待，失败按日志重试或说明原因。"
+        if local_environment else "运行时缺失时说明原因。"
+    )
     lines.append(
         "- Runtime policy: Python / Node / Git（含第三方 skill）只用应用内置或受管运行时，"
-        "不切换到系统、项目虚拟环境或第三方自带运行时，也不让用户换环境；缺失时若有 local_environment，"
-        "用对应 capability 的 action=ensure 补装或等待，失败按日志重试或说明原因。确认依赖缺失才安装；"
+        f"不切换到系统、项目虚拟环境或第三方自带运行时，也不让用户换环境；{recovery}确认依赖缺失才安装；"
         "`npm install -g` 已重定向到 `$BOX_AGENT_SKILL_TOOLS_ROOT`，禁止 `sudo` 或 `--prefix` 绕到系统目录。"
         "普通聊天不检查运行时。"
     )

@@ -4,9 +4,10 @@ Skill Tool - Tool for Agent to load Skills on-demand
 Implements Progressive Disclosure (Level 2): Load full skill content when needed
 """
 
-from pathlib import Path
 from contextlib import nullcontext
+from copy import copy
 import inspect
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, MutableSet, Optional, Tuple
 
 from ..session_log import run_session_write
@@ -14,7 +15,7 @@ from ..execution_profile import is_skill_blocked
 from ..skill_dependencies import SkillDependencyError
 from .base import Tool, ToolResult, ToolInvocationContext
 from .completion_checks import CompletionCheck, CompletionContext
-from .skill_loader import SKILL_USAGE_GUIDANCE, SkillLoader, SkillSource, SkillValidation
+from .skill_loader import SkillLoader, SkillSource, SkillValidation, skill_usage_guidance
 
 
 class GetSkillTool(Tool):
@@ -22,6 +23,17 @@ class GetSkillTool(Tool):
 
     aliases = ("skill_view",)
     uses_invocation_context = True
+    _visible_tools: frozenset[str] | None = None
+
+    def for_tools(self, tools: frozenset[str]) -> "GetSkillTool":
+        """Scope only the model-facing text, retaining the session reader and live grants."""
+        view = copy(self)
+        view._visible_tools = tools
+        return view
+
+    @property
+    def _can_list(self) -> bool:
+        return self._visible_tools is None or "list_skills" in self._visible_tools
 
     def __init__(
         self,
@@ -53,14 +65,16 @@ class GetSkillTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Read with skill_name alone first. See list_skills for availability. Page with next_offset "
+            "Read with skill_name alone first. "
+            + ("See list_skills for availability. " if self._can_list else "")
+            + "Page with next_offset "
             "and revision. Read required_skills before use, related_skills are optional. "
             "Skills grant no tools or permissions. After compaction reread missing methods before "
             "resuming, even with a summary. Defer unrelated ones with not_needed_reason. "
             "Check every required deliverable, including separate receipts and sidecars. Embedded "
             "values cannot replace required files. Reuse passed checks only for unchanged inputs, "
             "files and requirements. Confirm the checklist before finishing. "
-            + SKILL_USAGE_GUIDANCE
+            + skill_usage_guidance(self._visible_tools)
         )
 
     @property
@@ -70,7 +84,8 @@ class GetSkillTool(Tool):
             "properties": {
                 "skill_name": {
                     "type": "string",
-                    "description": "Name of the skill to retrieve (use list_skills to view available skills)",
+                    "description": "Name of the skill to retrieve"
+                    + (" (use list_skills to view available skills)" if self._can_list else ""),
                 },
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based line offset; omit to read the whole Skill when it fits."},
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines for a bounded page."},
@@ -110,6 +125,11 @@ class GetSkillTool(Tool):
             allow_setup=self.allow_component_setup, skip_video=self.skip_video_generation,
         )
 
+    @property
+    def has_access_restrictions(self) -> bool:
+        return (self.allowed_skill_names is not None or self.skill_access_filter is not None
+                or bool(self.blocked_skill_names))
+
     def check_access(self, skill_name: str, *, catalog=None, refresh: bool = True) -> ToolResult | None:
         """Check this reader's current scope without reading or recording a body."""
         from ..skill_dependencies import resolve_required_skills, SkillDependencyError
@@ -129,7 +149,7 @@ class GetSkillTool(Tool):
         requirement = self.component_requirement(name, catalog=loader)
         if requirement is not None:
             return requirement
-        if self.allowed_skill_names is not None or self.skill_access_filter is not None or self.blocked_skill_names:
+        if self.has_access_restrictions:
             try:
                 dependencies = resolve_required_skills(loader, [name])
             except SkillDependencyError as exc:

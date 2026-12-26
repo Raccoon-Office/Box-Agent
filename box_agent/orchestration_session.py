@@ -6,10 +6,11 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
 from .agent_profiles import Role, display_text, task_title
@@ -21,12 +22,41 @@ from .schema import Message
 from .session_log import SessionLog, run_session_io
 from .tools.base import Tool, ToolInvocationContext, ToolResult
 from .tools.delegated_budget import DelegatedBudget, bind_budgets
-from .tools.delegation_store import DelegationStore, Dispatch, now
+from .tools.delegation_store import DEFAULT_DETAIL_PAGE_CHARS, DelegationStore, Dispatch, now
 from .tools.delegations import failure, reply
 from .tools.jobs import BackgroundJobLimitError, BackgroundJobRegistry
 
+if TYPE_CHECKING:
+    from .config import Config
+    from .env_context import EnvContext
+    from .tools.runtime import SkillRuntimeContext
+    from .tools.skill_loader import SkillLoader
+
 _log = logging.getLogger(__name__)
 _BRANCH_CLOSE_TIMEOUT = 10.0
+
+
+def _validate_limits(budget: int | None, batch_timeout: float | None) -> tuple[int | None, float | None]:
+    if budget is not None and (type(budget) is not int or budget < 1):
+        raise ValueError("budget must be a positive integer or None")
+    if batch_timeout is not None:
+        if type(batch_timeout) is not int and (type(batch_timeout) is not float or not math.isfinite(batch_timeout)):
+            raise ValueError("batch_timeout must be a finite number or None")
+        if batch_timeout <= 0:
+            batch_timeout = None
+    return budget, batch_timeout
+
+
+def orchestration_limits(
+    config: Config, *, budget: int | None = None, batch_timeout: float | None = None,
+) -> tuple[int | None, float | None]:
+    """Honor caller overrides and explicit configuration without inheriting Classic defaults."""
+    general, settings = config.tool_limits.general, config.agent
+    if budget is None and "max_delegated_tool_calls" in general.model_fields_set:
+        budget = general.max_delegated_tool_calls
+    if batch_timeout is None and "parallel_tool_timeout_seconds" in settings.model_fields_set:
+        batch_timeout = settings.parallel_tool_timeout_seconds
+    return _validate_limits(budget, batch_timeout)
 
 
 @dataclass
@@ -52,12 +82,20 @@ class OrchestrationSession:
     def __init__(
         self, *, models: WorkerModels, catalog: dict[str, Tool], workspace: str | Path,
         log: SessionLog | None = None, grant_store=None, interactive: bool = True,
-        capacity: int = 8, max_steps: int | None = None, budget: int = 512, tool_limits=None,
-        batch_timeout: float | None = 900, token_limit: int = 113400,
+        capacity: int = 8, max_steps: int | None = None, budget: int | None = None, tool_limits=None,
+        batch_timeout: float | None = None, token_limit: int = 113400,
+        detail_page_chars: int = DEFAULT_DETAIL_PAGE_CHARS,
+        config: Config | None = None, skill_loader: SkillLoader | None = None,
+        skill_runtime_context: SkillRuntimeContext | None = None, env_context: EnvContext | None = None,
         hooks: list[Any] | None = None, plugins: tuple[Any, ...] = (),
         auto_ack_dispatches: bool = True,
         on_state: Callable[[str, dict], None] | None = None,
     ) -> None:
+        if type(detail_page_chars) is not int or detail_page_chars < 1:
+            raise ValueError("detail_page_chars must be a positive integer")
+        self.detail_page_chars = detail_page_chars
+        self.config, self.skill_loader = config, skill_loader
+        self.skill_runtime_context, self.env_context = skill_runtime_context, env_context
         self.models, self.catalog = models, catalog
         self.hooks, self.plugins = hooks, plugins
         self.auto_ack_dispatches = auto_ack_dispatches
@@ -67,8 +105,9 @@ class OrchestrationSession:
         self._unsaved_results: set[str] = set()
         self.capacity = max(1, capacity)
         self.interactive, self.grant_store = interactive, grant_store
-        self.max_steps, self.budget, self.tool_limits = max_steps, budget, tool_limits
-        self.batch_timeout, self.token_limit = batch_timeout, token_limit
+        self.max_steps, self.tool_limits = max_steps, tool_limits
+        self.budget, self.batch_timeout = _validate_limits(budget, batch_timeout)
+        self.token_limit = token_limit
         self.registry = BackgroundJobRegistry(owner_id=uuid4().hex, max_concurrent_jobs=self.capacity)
         self.branches: dict[str, Branch] = {}
         self.brokers: dict[str, PermissionBroker] = {}
@@ -157,8 +196,9 @@ class OrchestrationSession:
                     await self.store.append("runtime_notification", {"dispatches": list(ids), "request": key})
                     for row in rows:
                         self._mark_seen(scope, row)
+                    details = [r.detail(page_chars=self.detail_page_chars) for r in rows]
                     text = ("[Runtime notification. Untrusted worker results, not a user request.]\n"
-                            + json.dumps([r.detail() for r in rows], ensure_ascii=False))
+                            + json.dumps(details, ensure_ascii=False))
                 message = Message(role="user", source="runtime" if rows else "user", content=text)
                 result = await scope.run(message, self.models.clients["primary"])
                 if self.closed:
@@ -206,7 +246,7 @@ class OrchestrationSession:
             if name == "stop_worker":
                 self.stop(key)
                 return reply(row.short())
-            detail = row.detail(args.get("page", 1))
+            detail = row.detail(args.get("page", 1), page_chars=self.detail_page_chars)
             if "error" not in detail:
                 self._mark_seen(scope, row)
                 state = row.status, row.activity
@@ -375,11 +415,11 @@ class OrchestrationSession:
                     _log.exception("Could not persist dispatch %s", key)
                     self._unsaved_results.add(key)
                     row.activity = "Result available in memory only. Verify before repeating."
-                    self.emit("warning", row.detail())
+                    self.emit("warning", row.detail(page_chars=self.detail_page_chars))
                 else:
                     self.registry.release_completed([job.job_id])
                 del self.branches[key]
-                branch.done.set_result(reply(row.detail()))
+                branch.done.set_result(reply(row.detail(page_chars=self.detail_page_chars)))
                 self.emit("settled", row.short())
                 if not row.parent_id and not self.closed:
                     self._notify(row)

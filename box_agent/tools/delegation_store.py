@@ -9,7 +9,10 @@ from typing import Any
 from uuid import uuid4
 
 from ..session_log import SessionLog, run_session_write
+from ..tool_result_storage import DEFAULT_MAX_RESULT_SIZE_CHARS
 from .delegations import DELEGATION_TOOL_NAMES
+
+DEFAULT_DETAIL_PAGE_CHARS = DEFAULT_MAX_RESULT_SIZE_CHARS
 
 
 def now() -> float:
@@ -93,15 +96,17 @@ class Dispatch:
         return dict(worker_id=self.worker_id, dispatch_id=self.dispatch_id,
                     title=self.title, status=self.status)
 
-    def detail(self, page: int = 1) -> dict[str, Any]:
-        start = (page - 1) * 2000
+    def detail(self, page: int = 1, *, page_chars: int = DEFAULT_DETAIL_PAGE_CHARS) -> dict[str, Any]:
+        if type(page_chars) is not int or page_chars < 1:
+            raise ValueError("page_chars must be a positive integer")
+        start = (page - 1) * page_chars
         if page < 1 or (page > 1 and start >= len(self.text)):
             return dict(error="INVALID_ARGUMENTS", hint="Use an existing page, starting at 1.")
         at = self.ended or now()
         detail = dict(**self.short(), activity=self.activity,
                       elapsed_s=max(0, int(at - self.created)), idle_s=max(0, int(at - self.updated)),
-                      text=self.text[start:start+2000] if self.ended else None,
-                      next_page=page + 1 if len(self.text) > start + 2000 else None,
+                      text=self.text[start:start + page_chars] if self.ended else None,
+                      next_page=page + 1 if len(self.text) > start + page_chars else None,
                       receipts=self.receipts.copy(), execution=deepcopy(self.execution),
                       artifacts=[a["rel_path"] for a in self.artifacts if a.get("rel_path")])
         if (self.ended and self.status == "completed" and isinstance(self.execution, dict)

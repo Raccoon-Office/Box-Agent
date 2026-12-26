@@ -17,7 +17,7 @@ _FIELDS = {
     "worker_id": ("string", "Direct member ID, e.g. W7. In list_workers, select its dispatch history."),
     "dispatch_id": ("string", "Exact dispatch ID such as D18, never a worker ID."),
     "cursor": ("string", "Copy next_cursor from the previous page, preserving the same worker filter."),
-    "page": ("integer", "Result page starting at 1. Default 1, up to 2000 characters per page."),
+    "page": ("integer", "Result page starting at 1. Default 1."),
     "run_in_background": ("boolean", "Return immediately instead of waiting for this specialist. Default false."),
 }
 _ACTIONS = {
@@ -71,6 +71,10 @@ class DelegationTool(Tool):
                 for key in required + optional
             },
         }
+        if "page" in optional:
+            self._parameters["properties"]["page"]["description"] += (
+                f" Up to {scope.session.detail_page_chars} characters per page."
+            )
 
     @property
     def name(self) -> str:

@@ -167,7 +167,7 @@ class GeneralToolLimitsConfig(ToolLimitsModel):
 
     # Only explicitly bounded SDK runs supply a direct tool budget.
     max_tool_calls: int | None = Field(default=None, ge=1, le=512)
-    max_delegated_tool_calls: int = Field(default=512, ge=1, le=4096)
+    max_delegated_tool_calls: int = Field(default=512, ge=1, le=4096, strict=True)
     wrapup_remaining_steps: int = Field(default=10, ge=0, le=50)
 
 
@@ -290,7 +290,7 @@ class AgentConfig(BaseModel):
     # Wall-clock cap for one batch of parallel_safe tool calls. Completed
     # sibling results are kept; unfinished siblings get synthetic timeout
     # failures so the parent can continue instead of waiting forever.
-    parallel_tool_timeout_seconds: float = 1800.0
+    parallel_tool_timeout_seconds: float = Field(default=1800.0, strict=True, allow_inf_nan=False)
     # Seconds a streaming response may go without a new provider chunk before
     # the loop treats it as stale and triggers bounded recovery. The default
     # matches the shared runtime fallback; raise it for slow/deep-thinking
@@ -684,6 +684,8 @@ class Config(BaseModel):
         if isinstance(general, dict):
             general.pop("max_tool_calls", None)
             general.pop("final_summary_after_calls", None)
+            if general.get("max_delegated_tool_calls") is None:
+                general.pop("max_delegated_tool_calls", None)
         tool_limits_config = ToolLimitsConfig(**tool_limits_data)
 
         # Parse top-level AgentConfig keys without duplicating their defaults.

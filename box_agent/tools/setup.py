@@ -219,7 +219,8 @@ def build_sandbox_info_prompt(
         "确认缺失才在 kernel 内 `%pip install`（shell 中用目标解释器的 `-m pip`）。",
         f"- **调用粒度**：单次代码不超过 {MAX_EXECUTE_CODE_CHARS} 字符，大脚本提前分段；"
         "不依赖外部结果的读取、计算、生成和核验在一次调用中按依赖顺序完成。",
-        "- **大文件落盘**：静态正文（HTML/CSS/JS/JSON/base64 等）不要塞进 `execute_code` 或 `bash`，用 `write_file` 写入"
+        "- **大文件落盘**：静态正文（HTML/CSS/JS/JSON/base64 等）不要塞进 `execute_code`"
+        + (" 或 `bash`" if bash else "") + "，用 `write_file` 写入"
         f"（过长时按工具说明分块，每块不超过 {RECOMMENDED_WRITE_FILE_CHUNK_CHARS:,} 字符），写完用 `read_file` 读回校验。",
         "- **必须执行**：用户要求“用/运行 Python”得到具体结果时，必须实际运行并返回真实结果"
         "（可用 `execute_code` 或可用的 shell Python），不要只给代码示例。",

@@ -6,7 +6,118 @@ from box_agent.cli_orchestrator import command
 from box_agent.session_log import SessionLog
 from box_agent.tools.base import ToolResult
 from box_agent.tools.permissions import local_permission_request
-from tests.test_orchestrator_session import Gate, make, current, action, reply_for, _reply
+from tests.test_orchestrator_session import Gate, make, current, action, call, reply_for, _reply
+
+
+@pytest.mark.parametrize("yaml,overrides,expected,explicit", [
+    ("", {}, (None, None), (False, False)),
+    ("parallel_tool_timeout_seconds: null\n", {}, (None, None), (False, False)),
+    ("tool_limits:\n  general:\n    max_delegated_tool_calls: null\n", {}, (None, None), (False, False)),
+    ("parallel_tool_timeout_seconds: 1800\ntool_limits:\n  general:\n    max_delegated_tool_calls: 512\n",
+     {}, (512, 1800), (True, True)),
+    ("agent:\n  parallel_tool_timeout_seconds: 2.5\n", {}, (None, 2.5), (False, True)),
+    ("tool_limits:\n  general:\n    max_delegated_tool_calls: 7\n", {}, (7, None), (True, False)),
+    ("parallel_tool_timeout_seconds: 0\n", {}, (None, None), (False, True)),
+    ("parallel_tool_timeout_seconds: 9\ntool_limits:\n  general:\n    max_delegated_tool_calls: 7\n",
+     {"budget": 1, "batch_timeout": 0.5}, (1, 0.5), (True, True)),
+    ("parallel_tool_timeout_seconds: 9\n", {"batch_timeout": -1}, (None, None), (False, True)),
+])
+async def test_orchestrator_inherits_only_explicit_yaml_limits(tmp_path, yaml, overrides, expected, explicit):
+    from box_agent.agent_session import AgentSession
+    from box_agent.config import Config
+    from tests.test_cli_config import _write_config
+
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    with path.open("a") as stream:
+        stream.write(yaml)
+    config = Config.from_yaml(path)
+    assert ("max_delegated_tool_calls" in config.tool_limits.general.model_fields_set,
+            "parallel_tool_timeout_seconds" in config.agent.model_fields_set) == explicit
+    pool = make(tmp_path, Gate()).models
+    host = AgentSession.create(config=config, tools=[], llm_client=pool.clients["primary"],
+                               system_prompt="test", workspace_dir=tmp_path, utility=True,
+                               skill_loader=object(), env_context=object(), skill_runtime_context=object())
+    try:
+        session = host.open_orchestrator(pool, **overrides)
+        assert (session.budget, session.batch_timeout) == expected
+        assert session.config is config and session.skill_loader is host.skill_loader
+        assert session.skill_runtime_context is host.skill_runtime_context and session.env_context is host.env_context
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("key,invalid", [
+    *(("budget", value) for value in (True, False, 0, -1, 1.0, 1.5, float("nan"), "1")),
+    *(("batch_timeout", value) for value in (True, False, float("nan"), float("inf"), -float("inf"), "1")),
+])
+def test_invalid_orchestrator_limits_rejected_by_both_sdk_paths(tmp_path, key, invalid):
+    from box_agent.config import Config
+    from box_agent.orchestration_session import orchestration_limits
+
+    options = {key: invalid}
+    with pytest.raises(ValueError, match=key):
+        orchestration_limits(Config(llm={}, agent={}, tools={}), **options)
+    with pytest.raises(ValueError, match=key):
+        make(tmp_path, Gate(), **options)
+
+
+@pytest.mark.parametrize("yaml", [
+    *(f"parallel_tool_timeout_seconds: {value}" for value in ("true", "false", ".nan", ".inf", "-.inf", '"2"')),
+    *(f"tool_limits:\n  general:\n    max_delegated_tool_calls: {value}"
+      for value in ("true", "0", "-1", "1.0", ".nan", ".inf", '"2"')),
+])
+def test_invalid_orchestrator_yaml_limits_are_not_coerced(tmp_path, yaml):
+    from box_agent.config import Config
+    from box_agent.orchestration_session import orchestration_limits
+    from tests.test_cli_config import _write_config
+
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    with path.open("a") as stream:
+        stream.write(yaml + "\n")
+    with pytest.raises(ValueError, match="parallel_tool_timeout_seconds|max_delegated_tool_calls|budget|batch_timeout"):
+        orchestration_limits(Config.from_yaml(path))
+
+
+@pytest.mark.parametrize("timeout", [None, 0, -1, 0.05])
+async def test_orchestrator_batch_limits_reach_all_runs(tmp_path, monkeypatch, timeout):
+    from box_agent import orchestration_run
+
+    loop = orchestration_run.run_agent_loop
+    limits = []
+
+    def capture(**options):
+        limits.append((options["max_delegated_tool_calls"], options["parallel_tool_timeout_seconds"]))
+        return loop(**options)
+
+    def worker(step, messages, tools):
+        if current(messages).content == "parent" and not any(m.role == "tool" for m in messages):
+            return action("dispatch_worker", task="leaf")
+        return _reply("done")
+
+    monkeypatch.setattr(orchestration_run, "run_agent_loop", capture)
+    options = {} if timeout is None else {"batch_timeout": timeout}
+    async with make(tmp_path, Gate(), child=worker, **options) as session:
+        await session.submit("parent")
+        await asyncio.wait_for(session.wait_idle(), 4)
+        assert limits == [(None, 0.05 if timeout == 0.05 else None)] * 4
+
+
+async def test_explicit_batch_timeout_keeps_worker_and_completed_result(tmp_path):
+    class ParallelRead(Gate):
+        parallel_safe = True
+
+    def worker(step, messages, tools):
+        if step == 1:
+            return _reply("", [call("read_file", tag=path, path=path) for path in ("slow", "fast")])
+        return _reply(" ".join(str(m.content) for m in messages if m.role == "tool"))
+
+    async with make(tmp_path, ParallelRead(), child=worker, batch_timeout=0.2) as session:
+        await session.submit("work", "a")
+        result = await reply_for(session, "a")
+        assert "PRIVATE-fast" in result.text and "timed out" in result.text
+        assert session.store.records["D1"].status == "completed"
 
 
 async def test_delegated_log_cannot_start_another_orchestrator(tmp_path):

@@ -300,9 +300,12 @@ class AgentSession:
                 except BaseException as cleanup_error:
                     _attach_cleanup_error(primary_error, cleanup_error)
 
-    def open_orchestrator(self, models, *, interactive: bool = True):
+    def open_orchestrator(
+        self, models, *, interactive: bool = True,
+        budget: int | None = None, batch_timeout: float | None = None,
+    ):
         """Attach a single session-owned root writer to a prepared host catalog."""
-        from .orchestration_session import OrchestrationSession
+        from .orchestration_session import OrchestrationSession, orchestration_limits
         from .tools.sub_agent_capabilities import delegation_depth
 
         if (self._closed or self._closing or self.config is None or self._run_handle.is_active
@@ -312,6 +315,7 @@ class AgentSession:
             raise RuntimeError("a delegated session cannot open an orchestrator")
         if self.orchestration is None:
             settings = self.config.agent
+            budget, batch_timeout = orchestration_limits(self.config, budget=budget, batch_timeout=batch_timeout)
             options = self.build_run_options()
             # KernelServices belongs to one run (model, catalog, log, broker and
             # history). Recompose it per branch from the session's hook inputs.
@@ -322,9 +326,10 @@ class AgentSession:
                 hooks=hooks, plugins=options.plugins,
                 log=self.agent.session_log, grant_store=self.grant_store, interactive=interactive,
                 capacity=settings.max_parallel_tools, max_steps=settings.max_steps,
-                budget=self.config.tool_limits.general.max_delegated_tool_calls,
+                config=self.config, skill_loader=self.skill_loader,
+                skill_runtime_context=self.skill_runtime_context, env_context=self.env_context,
+                budget=budget, batch_timeout=batch_timeout,
                 tool_limits=self.config.tool_limits, token_limit=self.config.llm.context_token_limit,
-                batch_timeout=settings.parallel_tool_timeout_seconds,
             )
         return self.orchestration
 
