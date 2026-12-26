@@ -313,8 +313,11 @@ class TodoWriteTool(Tool):
         return (
             "Create and update a user-visible task list for multi-step work.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
+            'Create without IDs, e.g. {"action":"create","todos":[{"task":"Check inputs","status":"in_progress"},'
+            '{"task":"Verify output","status":"pending"}]}. Use the returned IDs for updates. '
             "Mark a task in_progress before starting it and completed once verified. "
             "Tasks running concurrently can all be in_progress. Update related tasks together. "
+            "On a phase change, update the relevant tasks before the next work call, even in the same batch. "
             "Provide a reason for blocked or cancelled tasks. "
             "Only call this tool when the list changes."
         )
