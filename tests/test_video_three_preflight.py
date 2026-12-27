@@ -112,6 +112,32 @@ export function build({film,THREE:T}, {id,lift}) {
     assert result.returncode != 0 and 'actors[1].lift' in result.stderr
 
 
+def test_motion_keeps_flush_scenery_visible_above_the_default_floor(tmp_path):
+    root = init_motion(tmp_path)
+    film = dict(width=160, height=120, fps=12, duration=1, samples=1,
+                actors=[dict(id='subject')], view=[[0, 10, 19, .55], [.9, 48, 27, .55]])
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'lib/design.js').write_text("""
+export function decorate({THREE:T,scene}, {ground}) {
+  ground.material.color.set(0);
+  ground.material.emissive.set(0x0000ff);
+  const stage=new T.Mesh(new T.BoxGeometry(8,.15,8),new T.MeshBasicMaterial({color:0x00ff00}));
+  stage.position.y=-.075;
+  scene.add(stage);
+}
+export function build({THREE:T}) {
+  return new T.Mesh(new T.BoxGeometry(),new T.MeshNormalMaterial());
+}
+""")
+    report = run(root, 'look', action='preview')
+    for i in report['sampleFrames']:
+        with Image.open(root / f'look/frame-{i:05d}.jpg') as image:
+            # The green stage covers the foreground. The blue floor must never bleed through.
+            patch = image.crop((20, 102, 140, 116)).resize((1, 1))
+            _, green, blue = patch.getpixel((0, 0))
+            assert green > blue * 2, (i, green, blue)
+
+
 def test_motion_spaces_unpositioned_subjects_without_changing_authored_positions(tmp_path):
     root = init_motion(tmp_path)
     film = dict(width=192,height=96,duration=1,fps=10,samples=1,

@@ -34,6 +34,8 @@ export async function create(ctx) {
 
   const maps=film.surface ? await studio.maps(film.surface) : {};
   const ground=new T.Mesh(new T.PlaneGeometry(80,80),new T.MeshStandardMaterial({
+    // Let flush scenery win the depth test without moving the contact plane.
+    polygonOffset:true, polygonOffsetFactor:1, polygonOffsetUnits:2,
     color:maps.map?0xffffff:0x333c3f, roughness:maps.roughnessMap?1:.48, ...maps
   }));
   ground.position.y=film.groundY ?? 0;
