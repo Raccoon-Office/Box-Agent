@@ -21,7 +21,7 @@
 
 ### 1.1 源码基线与证据级别
 
-**后台任务接口更新**（2026-12-22）。T05 和第 4.2 节保留盘点时的工具清单。当前 Bash 通过 `run_in_background=true` 启动当轮任务，使用 `job_output`、`job_list` 和 `job_kill` 管理任务。只有宿主管理的服务可以跨轮，Bash 调用方不能指定生命周期。
+**后台任务接口更新**（2026-12-22）。T05 和第 4.2 节保留盘点时的工具清单。当前 Bash 通过 `run_in_background=true` 启动当轮任务，使用 `job_output`、`job_list` 和 `job_kill` 管理任务。默认生命周期为 `turn`。用户需要跨轮访问预览时，主会话可同时指定 `run_in_background=true` 和 `lifetime=runtime`。
 
 | 对象 | 本次基线 | 证据边界 |
 | --- | --- | --- |

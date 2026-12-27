@@ -5122,6 +5122,68 @@ async def test_acp_prompt_waits_for_background_bash_at_turn_end(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_background_result_blocks_only_same_session(tmp_path, policy_connection, monkeypatch):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.jobs import registry as jobs
+
+    host, llm, client = policy_connection
+    monkeypatch.setattr(jobs, "_CANCEL_GRACE_SECONDS", 0.02)
+    running, writing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    generate = llm.generate_stream
+
+    async def hold_first_prompt(*args, **kwargs):
+        if not running.is_set():
+            running.set()
+            await release.wait()
+        async for event in generate(*args, **kwargs):
+            yield event
+
+    async def prepare(result):
+        writing.set()
+        await release.wait()
+        return result
+
+    async def prompt(handle):
+        return await client.send_request("session/prompt", {
+            "sessionId": handle, "prompt": [{"type": "text", "text": "work"}],
+        })
+
+    monkeypatch.setattr(llm, "generate_stream", hold_first_prompt)
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    handles = []
+    for name in ("first", "peer"):
+        session = await client.send_request("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [], "_meta": {"sessionId": name},
+        })
+        handles.append(session["sessionId"])
+    handle, peer = handles
+    pending = asyncio.create_task(prompt(handle))
+    followup = None
+    try:
+        await asyncio.wait_for(running.wait(), 3)
+        registry = host._sessions[handle].job_registry
+        assert registry.is_bound
+        job = registry.start_coroutine_job(
+            kind="test", label="slow result", coro_factory=lambda: asyncio.sleep(0, result=ToolResult(success=True)),
+            invocation_context=ToolInvocationContext(background_result_hook=prepare),
+        )
+        await asyncio.wait_for(writing.wait(), 3)
+        await client.send_notification("session/cancel", {"sessionId": handle})
+        response = await asyncio.wait_for(pending, 3)
+        assert response["stopReason"] == "cancelled"
+        assert response["_meta"]["cleanup_pending"] is True
+        followup = asyncio.create_task(prompt(handle))
+        assert (await asyncio.wait_for(prompt(peer), 3))["stopReason"] == "end_turn"
+        assert not (await asyncio.wait({followup}, timeout=0.05))[0]
+        release.set()
+        assert (await asyncio.wait_for(followup, 4))["stopReason"] == "end_turn"
+        assert job.status == "completed"
+    finally:
+        release.set()
+        await asyncio.gather(*(t for t in (pending, followup) if t is not None), return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_acp_rejects_invalid_bash_lifetime_and_allows_followup(tmp_path, policy_connection, monkeypatch):
     host, llm, client = policy_connection
     script = BackgroundBashLLM(lifetime="invalid", command="echo should-not-run")

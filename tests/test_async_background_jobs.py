@@ -1693,6 +1693,45 @@ async def test_cancelled_handoff_does_not_pin_interruption_receipt(cause):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_producer_hands_cleanup_to_result_writer(monkeypatch):
+    from box_agent.tools.jobs import registry as jobs
+
+    monkeypatch.setattr(jobs, "_CANCEL_GRACE_SECONDS", 0.01)
+    registry = BackgroundJobRegistry()
+    control = RunControl()
+    registry.bind_run(run_control=control)
+    started, writing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def worker():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return ToolResult(success=True, content="completed before stop")
+
+    async def prepare(result):
+        writing.set()
+        await release.wait()
+        return result
+
+    job = registry.start_coroutine_job(
+        kind="test", label="late write", coro_factory=worker,
+        invocation_context=ToolInvocationContext(background_result_hook=prepare),
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await registry.cancel_current_turn_jobs()
+        await asyncio.wait_for(writing.wait(), 1)
+        registry.unbind_run()
+        assert not await control.wait_cleanup(0.01)
+        assert not control.cleanup_confirmed
+    finally:
+        release.set()
+    assert await control.wait_cleanup(1)
+    assert control.cleanup_confirmed and job.status == "completed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("close_session", [False, True])
 async def test_late_cancel_retains_ownership_and_result(monkeypatch, close_session):
     from box_agent.tools.jobs import registry as jobs

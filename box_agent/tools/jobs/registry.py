@@ -26,6 +26,7 @@ from ..base import (
     bind_tool_cancellation,
     current_tool_run_control,
 )
+from ..process_cleanup import start_cleanup
 
 log = logging.getLogger("box_agent.jobs")
 
@@ -971,14 +972,20 @@ class BackgroundJobRegistry:
 
         if job._cancel_fn is None and job.task is not None and was_active:
             task = job.task
+            control = current_tool_run_control() or (self._binding.run_control if self._binding else None)
+            if first_stop and control is not None:
+                # The producer can hand off to a result writer even after cancellation.
+                # Only settlement covers both tasks, including the gap between them.
+                start_cleanup(
+                    job._finished.wait(), name="background-job-settlement",
+                    owner=("job-settlement", job_id), control=control,
+                )
             if not task.done() and first_stop and not job._preparing_result:
-                control = current_tool_run_control() or (self._binding.run_control if self._binding else None)
                 if control is not None:
                     control.cancel_task(task)
                     control.retain_cleanup_task(task, owner=("job", job_id))
                 else:
                     task.cancel()
-            # The done callback also owns asynchronous result processing.
             await job.wait(_CANCEL_GRACE_SECONDS, deliver_output=preserve_output and cause == "model_kill")
             if job.is_active:
                 return job, ""

@@ -70,8 +70,8 @@ result = await client.run(RunRequest(
 Bash 结果的 `bash_id` 保留相同的值。已注册通道的本机插件通过 `plugin_delegate` 使用 `wait_for` 和
 `read_result` 收取结果，避免同一任务被重复消费。
 
-- Bash 只接受 `command` 和 `run_in_background`。旧调用请移除 `timeout`、`lifetime`、`temporary_files`。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。前台等待时间由 `bash_default_timeout_seconds` 配置。超时转入后台时，使用返回的 `job_id` 查询进度，避免重复执行。
-- Bash 后台任务只在当前轮次运行。正常结束前会等待任务完成并通知模型。预览服务用完后请调用 `job_kill`，用户取消时运行时会请求停止本轮任务。
+- Bash 接受 `command`、`run_in_background` 和 `lifetime`。旧调用请移除 `timeout` 和 `temporary_files`。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。前台等待时间由 `bash_default_timeout_seconds` 配置。超时转入后台时，使用返回的 `job_id` 查询进度，避免重复执行。
+- Bash 后台任务默认为 `lifetime=turn`，正常结束前会等待任务完成并通知模型，用户取消时会请求停止本轮任务。用户需要跨轮访问预览时，主会话可指定 `run_in_background=true` 和 `lifetime=runtime`。服务持续到调用 `job_kill` 或运行时退出。
 - Bash 以主进程退出码为准，退出后最多再收集 500ms 的标准输出和错误输出。需要等子进程时，请在命令中显式等待，例如 `bash(command="build & wait $!")`。
 - 运行时重启后不会自动重跑任务。若日志只有启动记录且找不到原任务，会标记为 `lost`。重试可能有副作用的操作前，应先检查实际结果。
 
