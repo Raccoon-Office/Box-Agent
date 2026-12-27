@@ -1,7 +1,6 @@
 """Turn-local restrictions for the Backend's system schedule MCP server."""
 
 import json
-import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -118,10 +117,47 @@ def _fire_time(value: str) -> str:
         return value  # Leave validation to the server.
 
 
-def _cron_field_key(field: str) -> str:
-    # Normalize spelling only. Leave validation and schedule evaluation to Backend.
-    field = re.sub(r"\b0+(?=[0-9])", "", field.lower())
-    return ",".join(sorted(set(field.split(","))))
+_CRON_FIELDS = (
+    (0, 59, {}), (0, 59, {}), (0, 23, {}), (1, 31, {}),
+    (1, 12, dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13)))),
+    (0, 6, dict(zip("sun mon tue wed thu fri sat".split(), range(7)))),
+)
+
+
+def _cron_field_key(field: str, low: int, high: int, names: dict[str, int]) -> tuple[list[int], bool]:
+    values = set()
+    wildcard = False
+    for part in field.lower().split(","):
+        if not part:
+            continue  # Backend's Cron parser ignores empty comma-separated entries.
+        span, slash, stride = part.partition("/")
+        step = int(stride) if slash else 1
+        if span in ("*", "?"):
+            start, end = low, high
+            wildcard |= step == 1
+        else:
+            first, dash, last = span.partition("-")
+            start = int(names.get(first, first))
+            end = high if slash else start
+            if dash:
+                end = int(names.get(last, last))
+        if not low <= start <= end <= high or step < 1:
+            raise ValueError
+        values.update(range(start, end + 1, step))
+    return sorted(values), wildcard
+
+
+def _cron_key(fields: list[str]) -> tuple:
+    # Compare bounded field values only. Never compute fire times or rewrite
+    # the MCP request. Unrecognized syntax stays opaque for Backend validation.
+    if len(fields) == 5:
+        fields = ["0", *fields]
+    try:
+        parts = [_cron_field_key(field, *bounds) for field, bounds in zip(fields, _CRON_FIELDS, strict=True)]
+    except ValueError:
+        return tuple(fields)
+    # Backend combines day-of-month and weekday differently if either is a wildcard.
+    return [values for values, _ in parts], parts[3][1] or parts[5][1]
 
 
 def _trigger_key(arguments: dict) -> tuple:
@@ -132,9 +168,7 @@ def _trigger_key(arguments: dict) -> tuple:
     zone = arguments.get("timezone") or ("UTC" if legacy else "Asia/Shanghai")
     if fields and fields[0].startswith(("TZ=", "CRON_TZ=")):
         zone = fields.pop(0).partition("=")[2]
-    if len(fields) == 5:
-        fields.insert(0, "0")  # Optional seconds default to zero.
-    return kind, [_cron_field_key(f) for f in fields], zone if fields else None, fire_at
+    return kind, _cron_key(fields) if fields else (), zone if fields else None, fire_at
 
 
 def _resource_key(key: str, value):
