@@ -187,12 +187,13 @@ function actor({scene,watch,film}, root, spec, floor) {
   const last=new T.Vector3(), rotation=new T.Quaternion(), landings=[];
   let travel=0, degrees=0, low=Infinity, high=-Infinity, airborne=false;
   const round=x=>Math.round(x*1e5)/1e5;
-  let peakTilt;
+  let peakTilt, lastMoveFrame=null;
   function measure(index,camera) {
     const gap=bounds.min.y-floor;
     if (low!==Infinity) {
       travel+=Math.hypot(body.position.x-last.x,body.position.z-last.z);
       const angle=rotation.angleTo(body.quaternion);
+      if (angle>1e-7 || body.position.distanceToSquared(last)>(size*1e-7)**2) lastMoveFrame=index;
       if (angle>1e-7) degrees+=T.MathUtils.radToDeg(angle);
     }
     low=Math.min(low,gap);
@@ -203,7 +204,7 @@ function actor({scene,watch,film}, root, spec, floor) {
     last.copy(body.position);
     rotation.copy(body.quaternion);
     const result={id,travel:round(travel),rotationDeg:round(degrees),
-                  clearance:[round(low),round(high)],landings};
+                  clearance:[round(low),round(high)],landings,lastMoveFrame};
     if (!rollRadius) {
       // Compare authored axes with gravity and the actual view, including
       // camera orbits. Euler signs alone do not say which side went down.

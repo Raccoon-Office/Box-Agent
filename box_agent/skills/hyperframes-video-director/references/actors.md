@@ -1,6 +1,6 @@
 # 用动作表编排三维镜头
 
-动作、跟拍、打光和贴图都能写成 JSON，小数写 0.5。新工程默认内置编排，选择保存在 lib/director.json。只需制作计划。编辑已有工程时改 film.json，保留原来的入口。
+动作、跟拍、打光和贴图都能写成 JSON，小数写 0.5。用 make 直接生成，地面与背景用 surface 和 lighting，完整物体放 actors。编辑已有工程时改 film.json。lib/director.json 是动作工程标记，保留原样。
 
 ## 普通新片
 
@@ -11,15 +11,15 @@
 - 单个部件可写 color、metalness、roughness、clearcoat（透明亮漆强度）、clearcoatRoughness（亮漆粗糙度）及 maps，数值范围 0 到 1，或用 `"material":"名称"` 引用顶层 materials 中同名的整组参数。例如 `"materials":{"oak":{"maps":{"color":"纹理.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[2,1]}}}`。只复制使用的材质贴图。贴图为相对计划的文件路径，或用 --assets 指定共同目录。地面贴图放顶层 surface。groundColor 为地面底色，无纹理时也可直接调色。灯光用 lighting，fog 为非负雾密度，0 关闭。
 - `"lockCamera":true` 配一行 view 固定机位，按各主体轨迹和起落时间一次取景。不要再添加运镜行。缺省会随物体位置调整构图。
 
-## 分步编辑或先看角度
+## 需要先看角度或分步制作时
 
 新片默认 `detail`。用户要求电影级、广告大片、精密特写或最高画质时用 `cinema`，先按 [素材要求](art.md) 填写记录。已有工程沿用原档位。以下命令在任务目录执行，脚本用技能提供的完整路径，PowerShell 用 `& "$env:BOX_AGENT_PYTHON"`。
 
-- **判断原模型朝向**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --model "附件.glb" --draft` 看模型各面和原始尺寸。打开 shot/film.json，保留 model，改写主体动作和相机路径并核对规格。其他贴图复制到 shot/media/ 后按下文绑定。填了 model 就直接加载附件，不会调用 build。纯导入工程的 lib/design.js 只用 decorate 搭布景。
-- **多模型或现成计划**。在素材旁写 plan.json，按下例替换规格、动作和文件名。执行 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --plan plan.json --draft`。命令创建全新工程，复制指定的内嵌材质 GLB 和地面贴图到 media/，渲染 shot/draft/。路径可含子目录，用正斜线。如果计划在 output/、素材在任务根目录，从任务根目录运行 `init output/shot --plan output/plan.json --assets . --draft`。无需先建目录或写 JS。
-- **手写复杂造型**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --example motion`，按需求修改 shot/film.json 和 shot/lib/design.js。将模型所用的其他素材复制到 shot/media/。替换示意物后执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/draft-01`。
+- **判断原模型朝向**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --model "附件.glb" --draft` 看模型各面和原始尺寸。接下来在原附件旁写 plan.json，填 model、动作与地面贴图，再 make plan.json。已备妥素材的工程可直接改 film.json 再 make shot。
+- **需要先预览复杂动作**。在素材旁写 plan.json，按下例替换规格、动作和文件名。执行 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --plan plan.json --draft`。命令创建全新工程，复制指定的内嵌材质 GLB 和地面贴图到 media/，渲染 shot/draft/。路径可含子目录，用正斜线。如果计划在 output/、素材在任务根目录，从任务根目录运行 `init output/shot --plan output/plan.json --assets . --draft`。无需先建目录或写 JS。
+- **仅在外形无法用 parts、回转轮廓或 GLB 表达时**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --example motion`，按需求修改 shot/film.json 和 shot/lib/design.js。将模型所用的其他素材复制到 shot/media/。替换示意物后执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/draft-01`。
 
-`size` 是物体原始包围盒最长边缩放后的长度，默认 1。水平面高度 `groundY` 默认 0。地面有贴图时在 film 顶层放 `"surface":{"color":"底色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[32,32]}`，地面宽、深各 80 单位，repeat 为两个方向的平铺次数。也可用纯色 `"surface":{"color":"#dcd7ce","roughness":0.6}`，按需要单独替换任一贴图通道。颜色用 #RRGGBB，roughness 和 metalness 用 0 到 1 的数值。
+`size` 是物体原始包围盒最长边缩放后的长度，默认 1。水平面高度 `groundY` 默认 0。地面有贴图时在 film 顶层放 `"surface":{"color":"底色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[32,32]}`，地面宽、深各 80 单位，repeat 为两个方向的平铺次数。也可用纯色 `"surface":{"color":"#dcd7ce","roughness":0.6}`，按需要单独替换任一贴图通道。颜色用 #RRGGBB，roughness 和 metalness 用 0 到 1 的数值。地面粗糙度、金属度图可以分别乘 roughnessFactor、metalnessFactor 调整强度。
 
 **先判断原模型的朝向**。`--model --draft` 的拼图只移动相机。黄色标注 from 是机位，两侧的 LEFT 和 RIGHT 指出画面左右对应的轴。review.json 的 inspectionViews 给出对应帧和方向。+Z、+X、−Z、−X 分别对应 view 方位角 0、90、180、270。看清长边和突出部件后把 view 改成实际镜头。
 
@@ -71,9 +71,13 @@
 - 要求移动而 travel 为 0，补 path。要求转向、倾斜而 rotationDeg 为 0，补 turn。检查方向和先后顺序还要看图。定稿前确认没有把调机位用的静止姿态留在工程里。
 - 看 `review-*.jpg` 和动作帧。预览会抽查轨迹关键帧。接触时刻尽量用整帧（帧号除以帧率），重要时刻可在 film.json 顶层指定 `"keyframes":[0.5,1.2]`。后续改生成的 film.json，不重复 init。scene.js 和 lib/motion.js 由插件提供。
 - review.json 的 subjectSizes 按 XYZ 给出原始尺寸与缩放后的尺寸。见 rollRadius 提示时核对轮轴、接触半径和转动方向。bounds overlap 是两个主体的外接框重叠，不能据此断定碰撞。看提示时刻的实际画面，检查错身顺序和遮挡，需要时调整路径、离地高度和时刻。
+- 普通镜头看过成片后，只改有实质缺陷的字段，再用 make 导出。下列自写造型与分步命令只在上面的入口不能满足要求时使用。
+
+## 扩展布景、手写几何与电影版
+
 - 优先改 film.json 的 lighting。需要额外布景时，在 `lib/design.js` 的 `export async function decorate(ctx,{sun,rim,ground})` 里往 ctx.scene 添加背景和参照物。已有地面 ground，勿在同一高度叠面。保留灯光和地面的引用。
 - 自建支撑物时把顶面放到 groundY 高度。若希望看到下方结构，在 decorate 里把默认地面挪低或隐藏。见 check groundY 提示时，检查布景是否穿进主体。这个提示只沿主体中心向下取样，空心部件可能正常套合，需看图判断。
-- 自建主体省略 model。`export async function build(ctx,spec)` 按 spec.id 返回新建的 Mesh 或 Group，不加入场景。`const T=ctx.THREE`，贴图用 `await ctx.studio.maps({color:"颜色.jpg",normal:"法线.jpg",roughness:"粗糙度.jpg"})`，文件相对 media/，见 [材质](materials.md)。有 model 的条目直接加载，不调用 build。
+- 自建主体先用 parts。仅当某项缺少 model 和 parts 时才调用下列造型接口。`export async function build(ctx,spec)` 按 spec.id 返回新建的 Mesh 或 Group，不加入场景。`const T=ctx.THREE`，贴图用 `await ctx.studio.maps({color:"颜色.jpg",normal:"法线.jpg",roughness:"粗糙度.jpg"})`，文件相对 media/，见 [材质](materials.md)。有 model 的条目直接加载，不调用 build。
 - 同一物体有多种材质，优先分成几个 Mesh。若给一个 Mesh 传材质数组，几何体必须有对应的面分组 groups。没有分组时该网格不会显示。
-- 用 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --out shot/look-01` 完整预览，按 [验收说明](review.md) 检查报告和图片。修正后换新编号重试。电影版看全图、填 visual.json，并在下面的 render 追加 `--review shot/look-01`。
+- 手写造型的精细版仍能直接 `make shot --out output/name.mp4 --archive`。电影版用 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --out shot/look-01` 完整预览，按 [验收说明](review.md) 检查报告和图片。修正后换新编号重试。电影版看全图、填 visual.json，并在下面的 render 追加 `--review shot/look-01`。
 - `"$BOX_AGENT_PYTHON" scripts/three.py render shot --out shot/movie-01`。长任务放后台，检查退出状态、review.json 和全部解码拼图。render 已经检查视频规格和逐帧解码，图中没有疑点就直接交付 shot/movie-01/video.mp4 和所需工程。用户指定文件名时复制成片到指定路径。保留本次渲染的文件，按 projectFiles [归档](package.md)。声音、切镜和其他档位见 [三维视频](three.md)。

@@ -140,6 +140,11 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     guide = root / "references/actors.md"
     assert str(guide) in body and "actors.md" in three
     motion = guide.read_text(encoding="utf-8")
+    for name in ("three", "actors", "materials", "scene"):
+        text = (root / "references" / f"{name}.md").read_text(encoding="utf-8")
+        assert "make " in text[:450]
+        assert "新工程用 init" not in text and '{"entry":"scene"}' not in text
+    assert body.index("make plan.json") < body.replace("\\", "/").index("references/three.md")
     assert str(root / "scripts/three.py") in body and '--model "附件.glb" --draft' in body
     assert "--plan plan.json --draft" in body and "--plan plan.json --draft" in motion
     assert "rollAxis" in motion and "bounds overlap" in motion and "subjectSizes" in motion

@@ -1,6 +1,8 @@
 # 检查与修正
 
-先看 review.json。帧号除以 fps 得到秒数。mode 为 preflight 时尚未编码。findings 列出状态异常区间，sampleFrames 和 frame-*.jpg 标明实绘复现的起点。stateFramesChecked 只统计状态检查。未能独立复现时，仍按正式渲染结果判断。
+用 make 时先核对命令输出的 subjectMotion 和全部成片拼图。possible freeze 是画面帧差小的片段。frame 到 through 是帧范围，poseChanges 是这段内主体位置或角度变化的帧数。结合起落、停稳和慢动作要求看图，位姿变化不保证画面可见，停顿符合要求就无需重做。
+
+需要查细节时看 review.json。帧号除以 fps 得到秒数。mode 为 preflight 时尚未编码。findings 列出状态异常区间，sampleFrames 和 frame-*.jpg 标明实绘复现的起点。stateFramesChecked 只统计状态检查。未能独立复现时，仍按正式渲染结果判断。
 
 预览和成片看全部 review-*.jpg。完整渲染还会保留异常区间首尾帧。漏掉短暂事件时，在 film.json 的 review 补上对应时刻及相邻帧。一次修正相关问题，保留上一版供对比。
 

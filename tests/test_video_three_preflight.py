@@ -105,9 +105,22 @@ def test_motion_default_and_explicit_custom_route(tmp_path):
     entry.write_text('{"entry":"unknown"}')
     result = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True)
     assert result.returncode != 0 and 'director.json' in result.stderr
+    # A copied script plus a changed marker must not replace the director,
+    # even when the entire motion plan was rewritten in the meantime.
     entry.write_text('{"entry":"scene"}')
-    project(root, actors=[dict(id='extra', lift={'type': 'invalid'})])
-    assert run(root, 'custom', action='preview')['entry'] == 'scene'
+    project(root)
+    switched = subprocess.run([PYTHON, THREE, 'preview', root, '--out', root / 'redirect'],
+                              capture_output=True, text=True, timeout=45)
+    assert switched.returncode != 0 and 'lib/director.json' in switched.stderr
+    assert not (root / 'redirect/review.json').exists()
+    entry.write_text('{"entry":"motion"}')
+    missing = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True)
+    assert missing.returncode != 0 and 'actors' in missing.stderr and 'make' in missing.stderr
+    # An existing, explicitly custom project remains fully editable.
+    custom = tmp_path / 'custom'
+    custom.mkdir()
+    project(custom, actors=[dict(id='extra', lift={'type': 'invalid'})])
+    assert run(custom, 'custom', action='preview')['entry'] == 'scene'
     other = tmp_path / 'starter'
     subprocess.run([PYTHON, THREE, 'init', other, '--example', 'starter'], check=True, capture_output=True)
     assert (other / 'scene.js').is_file()
@@ -153,8 +166,9 @@ def test_motion_make_validates_decoded_frames_and_reopens_from_archive(tmp_path)
 def test_motion_parts_use_consistent_axis_finish_and_surface_inputs(tmp_path):
     plan = tmp_path / 'plan.json'
     Image.new('RGB', (4, 4), '#8080ff').save(tmp_path / 'n.png')
+    Image.new('L', (4, 4), 192).save(tmp_path / 'r.png')
     settings = dict(width=160, height=112, fps=8, duration=1, samples=1,
-                    surface=dict(color='#908080', normal='n.png', roughness=.6, metalness=0),
+                    surface=dict(color='#908080', normal='n.png', roughness='r.png', roughnessFactor=.6, metalness=0),
                     actors=[dict(id='cap', parts=[
                         dict(shape='cylinder', size=[.4, .4, .15], radius=.02,
                              color='#334488', clearcoat=.8, clearcoatRoughness=.12),
@@ -168,13 +182,13 @@ def test_motion_parts_use_consistent_axis_finish_and_surface_inputs(tmp_path):
     root = tmp_path / 'item-project'
     report = json.loads((root / 'render/review.json').read_text())
     assert report['subjectSizes'][0]['original'] == pytest.approx([1, .365, 1], abs=1e-5)
-    assert report['loadedMedia'] == ['n.png']
+    assert set(report['loadedMedia']) == {'n.png', 'r.png'}
     assert 'package.py' not in result.stdout and '成片 item.mp4' in result.stdout
     assert 'item-project/render/review-01.jpg' in result.stdout and 'item-source.zip' in result.stdout
     (root / 'lib/design.js').write_text("""
 export function decorate({scene},{ground}) {
   if (ground.material.roughness!==.6 || ground.material.color.getHex()!==0x908080 ||
-      !ground.material.normalMap) throw Error('surface values missing');
+      !ground.material.normalMap || !ground.material.roughnessMap) throw Error('surface values missing');
   scene.onBeforeRender=()=>{
     let matches=0;
     scene.traverse(obj=>{
@@ -232,6 +246,21 @@ export function decorate({scene,camera}) {
     report = run(root, 'jump')
     assert report['subjectMotion'][0]['clearance'] == [0, 1.5]
     assert report['subjectMotion'][0]['landings'] == [21]
+
+
+def test_motion_freeze_warnings_distinguish_holding_from_subtle_movement(tmp_path):
+    root = init_motion(tmp_path)
+    conf = dict(width=160, height=90, duration=4, fps=12, samples=1, lockCamera=True,
+                actors=[dict(id='piece', parts=[dict(shape='box', size=[1, 1, 1])],
+                             path=[[1, -1, 0], [2, 1, 0], [3.8, 1.0002, 0]])])
+    (root / 'film.json').write_text(json.dumps(conf))
+    result = run(root, 'movie')
+    warnings = [item for item in result['findings'] if item['reason'].startswith('possible freeze')]
+    assert all(item['level'] == 'warning' for item in warnings)
+    assert 'warnings' in result['verification']['needs_review']
+    assert warnings[0]['sample']['poseChanges'] == 0
+    assert warnings[-1]['sample']['poseChanges'] > 0
+    assert result['subjectMotion'][0]['lastMoveFrame'] == 46
 
 
 def test_motion_make_does_not_downgrade_or_publish_a_failed_job(tmp_path):

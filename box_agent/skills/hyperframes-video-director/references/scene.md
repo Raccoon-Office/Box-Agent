@@ -1,10 +1,12 @@
 # 可编辑工程与运行接口
 
+普通三维物件与导入模型按 [动作表](actors.md) 写计划，用 `three.py make plan.json --out output/name.mp4 --archive`。只需额外外形时保留内置编排，使用 build 钩子。以下底层接口用于独立关节、网格形变、自定义模拟和已有脚本。
+
 工程根目录放 film.json。motion 工程的入口由插件提供。自定义场景才需要另写 scene.js。自定义模块放 lib/，用户的模型、贴图、音频、字体放 media/。保持相对路径。脚本使用 Playwright 在临时的无头浏览器上下文中提供本地资源。无需自行搭建服务器或写 HTML。导入 Three.js 使用 `from 'three'`。可用扩展见下方，禁止依赖远程 CDN。只运行自己编写或确认可信的场景代码。
 
 如果要编排一个或多个完整物件的移动、起落、转向或跟拍，先按 [动作表](actors.md) 生成 motion 工程，把以下接口用于添加布景和造型。灯光、近景、滚动与接地已有内置实现。
 
-已有 GLB 用 `init shot --model "附件.glb" --draft`。工程里的 `lib/design.js` 只需编写造型和布景，动作、灯光与机位由 film.json 设置。确实需要从头计算物理量时，再看[自定义求解示例](solver.md)。
+有必要核对 GLB 朝向时可用 `init shot --model "附件.glb" --draft`。工程里的 `lib/design.js` 只需编写造型和布景，动作、灯光与机位由 film.json 设置。确实需要从头计算物理量时，再看[自定义求解示例](solver.md)。
 
 ## 时间、场景与采样
 

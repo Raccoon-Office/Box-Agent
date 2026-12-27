@@ -69,10 +69,14 @@ def surface_inputs(value):
             raise ValueError('surface.color: specify #RRGGBB or an image path')
         params['color']=maps.pop('color')
     for name in ('roughness','metalness'):
-        if name in maps and not isinstance(maps[name],str):
-            v=maps.pop(name)
+        # A scalar factor can modulate an image without replacing its path.
+        key=name+'Factor' if name+'Factor' in maps else name
+        if key!=name and name in maps and not isinstance(maps[name],str):
+            raise ValueError(f'surface.{name}: use a single value or an image with {key}')
+        if key in maps and (key!=name or not isinstance(maps[key],str)):
+            v=maps.pop(key)
             if type(v) not in (float,int) or not 0<=v<=1:
-                raise ValueError(f'surface.{name}: specify 0 to 1 or an image path')
+                raise ValueError(f'surface.{key}: specify 0 to 1 or an image path')
             params[name]=v
     return maps,params
 
@@ -87,7 +91,9 @@ def prepare_actions(film):
             film['surfaceValues']=params
     actors=film.get('actors')
     if not isinstance(actors,list) or not actors:
-        raise ValueError('Keep a non-empty actors list in film.json. See references/actors.md.')
+        raise ValueError('Keep a non-empty actors list in film.json. 动作工程用 model 或 parts 描述主体，'
+                         '用 path、lift、turn 和 view 编排，改好后用 make 工程目录 --out 新文件.mp4。'
+                         'See references/actors.md.')
     for i,actor in enumerate(actors):
         if not isinstance(actor,dict):
             raise ValueError(f'actors[{i}]: expected an object')

@@ -42,20 +42,19 @@ def read_settings(path):
         raise ValueError(f'{path.name} line {exc.lineno}, column {exc.colno}: {reason}') from None
 
 def project_entry(project):
-    # The plan and the shape module are routinely replaced wholesale. Keep
-    # the choice of director separate, including in the editable archive.
+    # A motion project stays a motion project even if the author replaces
+    # both film.json and the design module. Custom projects have their own
+    # scene.js and no motion marker. Preserve that legacy layout.
     path=project/'lib/director.json'
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return 'scene' if (project/'scene.js').is_file() else 'motion'
-    if not path.resolve().is_relative_to(project.resolve()):
-        raise ValueError('lib/director.json must be inside the project')
+    if not path.is_file() or not path.resolve().is_relative_to(project.resolve()):
+        raise ValueError('lib/director.json must be a file inside the project')
     config=read_settings(path)
-    entry=config.get('entry') if isinstance(config,dict) else None
-    if entry not in ('motion','scene'):
-        raise ValueError('lib/director.json: use {"entry":"motion"} or {"entry":"scene"}')
-    if entry=='scene' and not (project/'scene.js').is_file():
-        raise ValueError('lib/director.json selects scene but scene.js is missing. Use entry "motion" for actors.')
-    return entry
+    if not isinstance(config,dict) or config.get('entry')!='motion':
+        raise ValueError('lib/director.json 是动作工程标记。请还原为 {"entry":"motion"}，'
+                         '保留 film.json 的 actors 和 view。新计划直接用 make plan.json --out 新文件.mp4。')
+    return 'motion'
 
 
 def read_film(project,quality=None):
@@ -305,6 +304,8 @@ def shoot(project,film,review,software,record,*,preflight=False):
                 for note in r['notes']:
                     review.issue(note,index,'warning')
                 data=base64.b64decode(r['data'],validate=True)
+                if entry=='motion' and not review.preview and r.get('subjectMotion'):
+                    review.pose_changes.append(any(m['lastMoveFrame']==index for m in r['subjectMotion']))
                 if review.preview:
                     review.frame(index,Image.open(io.BytesIO(data)))
                 else:
@@ -410,7 +411,7 @@ def encode(project,film,review,software,temp,music):
 def render_summary(meta,out):
     if meta['entry']=='motion':
         print('这是完整的内置动作工程。看过成片后可直接交付。'
-              '如需归档，核对以下工程文件后传给 package.py 的 --include，见 references/package.md。')
+              '需要归档时，按实际清单用 package.py --include，无需重做成片。')
         print('projectFiles',json.dumps(meta['projectFiles'],ensure_ascii=False))
     print(out/'video.mp4')
 
@@ -437,7 +438,8 @@ def deliver(project,out,target,archive,meta):
     print('已完成逐帧预检、编码和解码校验。用 inspect_images 一次查看以下成片拼图。')
     print(*(display(p) for p in sorted([*out.glob('review-*.jpg'),*out.glob('compare-*.jpg')])),sep='\n')
     if any(x['reason'].startswith('possible freeze') for x in read_settings(out/'review.json')['findings']):
-        print('possible freeze 是连续变化很小的帧段。核对是否为要求的停顿或停稳，检查运动中途是否意外静止。')
+        print('possible freeze 表示画面变化小。poseChanges 是这段内主体位姿发生变化的帧数。'
+              '对照拼图确认停顿、停稳或微动符合要求，检查运动中途是否意外静止。')
     print('结合 subjectMotion 和拼图核对需求。达标后直接交付上述文件，无需重复验证、打包或改写脚本。')
 
 
@@ -546,8 +548,8 @@ def main():
                         raise ValueError('make handles detail. For cinema use init PROJECT --plan PLAN.json, '
                                          'full preview and render --review REVIEWED_DIRECTORY.')
                     if not all('model' in item or 'parts' in item for item in settings['actors']):
-                        raise ValueError('make: each actor needs a model or parts. For a custom build() '
-                                         'use init PROJECT --plan PLAN.json and edit lib/design.js.')
+                        raise ValueError('make: each actor needs a model or parts. 地面使用顶层 surface。'
+                                         '有附件用 model，搭造型用 parts。已有动作工程可直接 make 工程目录。')
         except (OSError,ValueError) as exc:
             ap.error(str(exc))
         if args.example=='motion':
@@ -581,7 +583,10 @@ def main():
                 print('所有主体均直接加载 model 文件。动作只写在 film.json 的 actors 中，'
                       '不会调用 lib/design.js 里的 build 或 seek。')
             elif not ready:
-                print('未填 model 或 parts 的主体由 lib/design.js 的 build 返回造型。')
+                print('已有示意物。改 film.json 中的 actors，每个主体选择 parts 或 model，'
+                      '地面用 surface。只有两者都不能表达的独立造型才用 lib/design.js 的 build。')
+            if settings['quality']=='detail' and not args.draft:
+                print('普通镜头填好后运行 three.py make',display(project),'--out output/name.mp4 --archive。')
         if target:
             args.action='render'
         elif not args.draft:
@@ -636,6 +641,9 @@ def main():
                       'make plan.json --out output/name.mp4 --archive。可在同一计划加 surface 贴图和 lighting。'
                       '倾斜用 turn.lower 和 turn.keys。固定轴滚动只填原模型的 rollAxis（x、y 或 z）'
                       '和直线 path，内置接地和旋转。无需改模型或自写脚本。')
+            elif not cinematic and meta['entry']=='motion':
+                print('核对主体、动作和镜头。满足要求时用 three.py make',display(project),
+                      '--out output/name.mp4 --archive 直接交付，无需另建场景或重复预览。')
             if cinematic and not args.draft:
                 cinema.prepare(out,film)
         else:

@@ -115,6 +115,7 @@ class Review:
         self.previous=None
         self.hold=None
         self.motion=[]
+        self.pose_changes=[]
         self.total=0
     def issue(self,reason,i,level='error'):
         e=self.issues.setdefault((level,reason),{'level':level,'reason':reason,'spans':[]})
@@ -158,7 +159,13 @@ class Review:
         self.previous=y
     def end_hold(self,i):
         if self.hold is not None and i-self.hold>=max(3,self.film['fps']*.65):
-            self.issue('possible freeze through frame '+str(i),self.hold,'warning')
+            reason='possible freeze through frame '+str(i)
+            self.issue(reason,self.hold,'warning')
+            # Keep the pixel warning independent of the intended motion.
+            # Count only transitions within the decoded low-change interval.
+            if len(self.pose_changes)>i:
+                changes=sum(self.pose_changes[self.hold+1:i+1])
+                self.issues['warning',reason]['sample']=dict(frame=self.hold,through=i,poseChanges=changes)
         self.hold=None
     def finish(self,meta):
         if self.film.get('quality')=='cinema':

@@ -14,17 +14,17 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 
 | 需求 | 制作与导出 |
 | --- | --- |
+| 3D 物件、GLB、模拟实拍、产品 | 默认写实和真实材质贴图。只要是整体运动，先按下方「三维动作」写一份计划，用 `three.py make plan.json` 出片并看图。 |
 | 城市、旅行、风光 | 无素材默认用 `generate_image` 生图，按动作拆空景、主体和遮挡物，用 `film/scene.json` 或分层合成。见 `references/assets-and-motion.md`。 |
 | 设计镜头、引导视线 | 比较前后保留参照，看不清细节或空间关系再换景别或角度。见 `references/shots.md`。 |
 | 连续动作、电影化转场 | 沿动作、轮廓或遮挡切镜，避免反复闪白淡黑。二维关节与跨镜衔接用 `await continuity(c)`，见 `references/continuity.md`。 |
 | 物理实验、数学公式、讲解 | 优先 HTML 动画，图形、公式和读数共用计算结果，见 `references/hyperframes-render.md`。 |
-| 3D 物件、GLB、模拟实拍、产品 | 默认写实和真实材质贴图。按下方「三维动作」用 make 编排与导出。 |
 | 独立关节、网格形变、已有自定义三维工程 | 见 `references/three.md`。用户要求 Blender 时按 `references/blender.md` 探测本机，不可用就跳过。 |
 | 原片剪辑、字幕、合成 | 先看原片和音轨。保留同期声时在 shots 中直接写原片 file、in 和 duration，按原时间戳同步裁切，无需拆音轨或补偿起点差。常规字幕用 overlays 中的 text 图层，直接保留文字和起止时间。导出后对照 soundAfterSilence（静音结束时刻）和动作帧。按 `references/assembly.md` 写 `film/timeline.json`，分层见 `references/motion.md`。用 `"$BOX_AGENT_PYTHON" "scripts/produce.py" film --out film/movie-01`。 |
 | 网页、实操演示 | 录制原页面和操作，保留原动画，见 `references/recording.md`。 |
 | 明确要求相册、幻灯片或逐页图文 | 见 `references/slides.md`。动效用 `assets/slides.js`，静图按时切换。 |
 
-二维先抽关键帧做低成本预览，剪辑看切点两侧，三维用成片拼图检查动作、镜头、遮挡和光照。电影版在正式渲染前仍要完整预览。长渲染放后台，先做其他独立工作。
+二维先抽关键帧做低成本预览，剪辑看切点两侧，三维用成片拼图检查动作、镜头、遮挡和光照。电影版在正式渲染前仍要完整预览。短片直接运行。长渲染放后台，处理其他必要工作后用 `bash_output(wait_for="completion", wait_seconds=60)` 等待结果，避免频繁查询。
 
 生图计费由宿主确认。不可用时说明并选现有素材或绘制。通常 1080p、30 帧，画幅和时长按平台与内容定。
 
@@ -34,7 +34,7 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 
 ## 三维动作
 
-**普通三维新片优先用内置编排。** 写一份 plan.json，在同目录运行 make，再看成片拼图。用用户要求的输出名。要可编辑工程就加 --archive。常规镜头按这里即可，先不建工程、读参考文档或单独测试环境。默认 detail，不填 quality。
+**普通新片的第一份制作文件是 plan.json。** 整体运动、固定机位、跟拍、自建外形、真实贴图和可编辑工程都用这个入口。看过素材就按下面的结构写计划，无需先读其他指南、建目录、写 JS、检查环境或预览。用用户要求的输出名，要工程时加 --archive。默认精细版 detail。
 
 `"$BOX_AGENT_PYTHON" "scripts/three.py" make plan.json --out output/name.mp4 --archive`
 
@@ -47,11 +47,12 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
  "view":[[0,26,19,0.7],[3.6,5,12,0.9,"smooth"]]}
 ```
 
-- 每个整体一个 actor。附件 GLB 用 `"model":"原始路径.glb"` 替换 parts。自己搭造型就组合 parts，局部位置 at，三轴角度 rotate。size 填 box 长高深、sphere 半径、cylinder 顶半径底半径高度、cone 底半径高度、torus 环半径管半径。默认都以 Y 向上，圆环平放，竖立加 `"rotate":[90,0,0]`。重复件写 count 和 step 三维间距。actor.size 是整体最长边。
-- 部件用 `"maps":{"color":"颜色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg"}`。地面在顶层 surface 填相同贴图字段和 `"repeat":[32,32]`，纯色用 groundColor。素材路径相对计划。box 和等径 cylinder 加较小的 radius 倒圆角。金属用 metalness、roughness，光亮涂层加 `"clearcoat":1,"clearcoatRoughness":0.12`。可复用材质和灯光见 `references/actors.md`。
+- 地面由插件提供，不放进 actors。每个整体一个 actor。附件 GLB 用 `"model":"原始路径.glb"` 替换 parts。自己搭造型就组合 parts，局部位置 at，三轴角度 rotate。size 填 box 长高深、sphere 半径、cylinder 顶半径底半径高度、cone 底半径高度、torus 环半径管半径。默认都以 Y 向上，圆环平放，竖立加 `"rotate":[90,0,0]`。重复件写 count 和 step 三维间距。自定义回转外形用 lathe 加 profile，按从底到顶的 [半径,Y] 点列写轮廓。actor.size 是整体最长边。
+- 部件用 `"maps":{"color":"颜色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg"}`。地面在顶层 surface 填相同贴图字段和 `"repeat":[32,32]`，纯色用 groundColor。素材路径相对计划。box 和等径 cylinder 加较小的 radius 倒圆角。金属用 metalness、roughness，光亮涂层加 `"clearcoat":1,"clearcoatRoughness":0.12`。复用材质写在顶层 materials，部件填 material 名称。调灯光在顶层 lighting，包含 ambient、exposure、sun 和 rim。
 - 动作用 path [秒,X,Z]、turn [秒,X角,Y角,Z角]、lift [秒,离地高度]。跳起用 `"lift":{"type":"jump","start":1,"end":3,"height":0.6}`，落下用 drop，回弹次数填 rebounds。转动用度，最后一帧略早于片长。直线滚动只填原模型轴向 rollAxis（x、y 或 z）和 path，末行加 `"out"` 减速，自动对齐、测半径和旋转，无需叠加 turn。自由滚动用 rollRadius。view [秒,方位角,仰角,占比] 自动跟拍，固定镜头用一行 view 加顶层 `"lockCamera":true`。
-- make 已逐帧预检、渲染、解码和校验。用 inspect_images 一次看命令末尾的所有成片拼图，结合输出的 subjectMotion 核对用户要求。达标就交付指定 MP4 和可选的 -source.zip。无需另写场景、查看器、检查或打包脚本。确有问题时直接改计划或工程，用 `make plan.json` 或 `make 工程目录` 配新 --out 和 --archive 重做，保留前版。
-- 需要先判断模型朝向时用 `init shot --model "附件.glb" --draft` 看各面，再用原始附件和计划 make。要预览复杂编排用 `init shot --plan plan.json --draft`。只有复杂造型需要手写时，`init shot --example motion` 后在 lib/design.js 建模，动作仍在 film.json。电影版按 `references/three.md` 完整预览、看图记录后再 render。
+- make 一次完成预检、渲染、逐帧解码和工程包回读。结束后一次 inspect_images 看全部成片拼图，结合输出的 subjectMotion 核对用户要求。要求停稳时确认静止帧段。达标就直接交付指定 MP4 和可选的 -source.zip，写明解压后用同一插件 make 工程目录即可。无需重复验证、重打包或另写场景、查看器。
+- 确认存在具体缺陷时，集中改一次计划，换新 --out 再 make。保留上一版。改已有动作工程用 `make 工程目录`，保留 actors 和原入口。动作、造型与材质字段的详细说明见 `references/actors.md`。
+- 需要先判断模型朝向时用 `init shot --model "附件.glb" --draft` 看各面，再用原始附件和计划 make。要预览复杂编排用 `init shot --plan plan.json --draft`。只有现有部件、回转轮廓和外部模型都无法表达的几何细节才用 `init shot --example motion` 的 build 钩子。保留内置编排。电影版按 `references/three.md` 完整预览、看图记录后再 render。
 
 ## 独立绘制
 
