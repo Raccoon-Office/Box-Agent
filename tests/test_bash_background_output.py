@@ -615,6 +615,74 @@ async def test_kill_drains_final_partial_output_and_closes_spool(registry, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("preserve", [True, False], ids=["job_kill", "session_end"])
+async def test_slow_stop_keeps_unread_output_only_for_explicit_kill(registry, monkeypatch, preserve):
+    from box_agent.run_control import RunControl
+
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", AsyncMock())
+    monkeypatch.setattr(bash, "_PROCESS_CLEANUP_TIMEOUT", 0.02)
+    control = RunControl()
+    registry.bind_run(run_control=control)
+    job = make_job(registry, returncode=0)
+    job.append_output(b"unread diagnostic\nfinal fragment")
+    stream = job.output._stream
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def on_exit(code):
+        entered.set()
+        await release.wait()
+
+    monitor = bash.start_process_monitor(registry, job, on_exit=on_exit)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if preserve:
+            result = await JobKillTool(job_registry=registry, process_owner_id="owner").execute(job.job_id)
+            assert result.raw_output["job"]["status"] == "stopping"
+            assert "unread diagnostic" not in result.content
+        else:
+            await registry.cancel_owner("owner", cause="session_end")
+        assert not control.cleanup_confirmed
+    finally:
+        release.set()
+        await asyncio.wait_for(monitor, 2)
+        assert await control.wait_cleanup(2)
+    assert job.status == "cancelled"
+    if preserve:
+        reader = JobOutputTool(job_registry=registry, process_owner_id="owner")
+        output = await reader.execute(job.job_id)
+        assert "unread diagnostic\nfinal fragment" in output.content
+        assert output.success and result.success
+        assert "unread diagnostic" not in (await reader.execute(job.job_id)).content
+    assert stream.closed and not job.unread_bytes
+
+
+@pytest.mark.asyncio
+async def test_stop_timeout_then_pipe_deadline_settles_with_diagnostic(registry, monkeypatch):
+    from box_agent.run_control import RunControl
+
+    control = RunControl()
+    registry.bind_run(run_control=control)
+    job = make_job(registry)
+    job.append_output(b"partial")
+    started = asyncio.Event()
+
+    async def read(size):
+        started.set()
+        await asyncio.Event().wait()
+
+    job.process.stdout = SimpleNamespace(read=read)
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", AsyncMock())
+    monkeypatch.setattr(bash, "_PROCESS_CLEANUP_TIMEOUT", 0.01)
+    monkeypatch.setattr(bash, "_MONITOR_DRAIN_SECONDS", 0.1)
+    bash.start_process_monitor(registry, job)
+    await asyncio.wait_for(started.wait(), 2)
+    await registry.kill(job.job_id)
+    assert await control.wait_cleanup(2)
+    assert job.status == "cancelled" and "Timed out draining" in job.output_error
+    assert (await registry.read_output(job.job_id)).output == "partial"
+
+
+@pytest.mark.asyncio
 async def test_cleanup_closes_unread_spool_without_materializing_output(registry, monkeypatch):
     job = make_job(registry)
     job.append_output(("x" * (512 * 1024) + "\n").encode("utf-8"))

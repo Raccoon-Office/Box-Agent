@@ -26,7 +26,7 @@ from ..base import (
     bind_tool_cancellation,
     current_tool_run_control,
 )
-from ..process_cleanup import start_cleanup
+from ..process_cleanup import CleanupPending, start_cleanup
 
 log = logging.getLogger("box_agent.jobs")
 
@@ -997,6 +997,9 @@ class BackgroundJobRegistry:
         elif job._cancel_fn is not None and needs_cancel:
             try:
                 await job._cancel_fn(reason, preserve_output)
+            except CleanupPending:
+                # This is a bounded stop acknowledgement, not a producer error.
+                return job, ""
             except Exception as exc:
                 log.warning("jobs/cancel_failed job_id=%s error=%s", job_id, exc)
                 job.output_error = job.output_error or f"Job cancellation encountered an error: {exc}"

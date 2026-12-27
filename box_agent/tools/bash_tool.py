@@ -765,11 +765,20 @@ def attach_process_job(
                     await asyncio.sleep(0)  # Run queued pipe-close callbacks.
                 if win_job := getattr(process, "_box_agent_windows_job", None):
                     win_job.close()
-        except BaseException:
-            job.output.close()
-            raise
+            # The caller may already have returned and a reader cancelled at
+            # its drain deadline cannot settle itself.
+            if job.status == "stopping":
+                registry.settle(
+                    job.job_id, status="cancelled", cause=job.cancel_cause or "model_kill",
+                    exit_code=job.exit_code, output_error=job.output_error,
+                )
+        finally:
+            # A timed-out job_kill still owes its unread bytes to job_output.
+            # Only teardown requests discarding them, even on a repeated stop.
+            if job._discard_on_cancel:
+                job.output.close()
 
-    async def _cancel_process(_reason: str | None, preserve_output: bool) -> None:
+    async def _cancel_process(_reason: str | None, _preserve_output: bool) -> None:
         job = job_holder[0]
         if not cleanup_state["has_control"]:
             cleanup_state["control"] = registry.cleanup_control
@@ -782,17 +791,7 @@ def attach_process_job(
                 owner=("bash", id(job)),
                 control=cleanup_state["control"],
             )
-        try:
-            await await_cleanup(task, timeout=_PROCESS_CLEANUP_TIMEOUT)
-        except BaseException:
-            if preserve_output:
-                # An interrupted job_kill will never consume its final output.
-                def release_output(done: asyncio.Task[Any]) -> None:
-                    if not done.cancelled() and done.exception() is None:
-                        job.output.close()
-
-                task.add_done_callback(release_output)
-            raise
+        await await_cleanup(task, timeout=_PROCESS_CLEANUP_TIMEOUT)
 
     job = registry.register_job(
         kind="bash",
