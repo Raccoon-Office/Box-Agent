@@ -2449,7 +2449,7 @@ necessary inputs from files. Code is never automatically replayed."""
             )
             cell_timeout = (
                 max(timeout, _BACKGROUND_CELL_MAX_TIMEOUT_SECONDS)
-                if (run_in_background or can_promote)
+                if can_promote
                 else timeout
             )
             cell_kwargs = dict(session=session, session_id=session_id, code=code, timeout=cell_timeout)

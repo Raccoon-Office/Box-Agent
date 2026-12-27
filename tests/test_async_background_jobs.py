@@ -2063,3 +2063,57 @@ async def test_background_python_delivers_model_projection_and_preserves_host_ev
     assert "PLOT_DATA" not in output and "value" in output
     if large:
         assert "Full output saved to:" in output
+
+
+@pytest.mark.asyncio
+async def test_explicit_background_python_preserves_timeout_and_releases_kernel(tmp_path, monkeypatch):
+    registry = BackgroundJobRegistry()
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), job_registry=registry, promote_on_timeout=True)
+    tools = {tool.name: tool, "job_output": JobOutputTool(job_registry=registry)}
+    timeouts = []
+
+    async def execute(_fn, _session, _code, timeout):
+        timeouts.append(timeout)
+        return KernelResult(ExecutionStatus.TIMED_OUT, "", [])
+
+    async def prepare(*args):
+        return {}
+
+    retired = []
+
+    async def start(key, workspace, env):
+        session = SimpleNamespace(workspace=workspace, is_alive=lambda: True)
+        tool._sessions[key] = session
+        return session
+
+    async def stop(key, session):
+        retired.append(key)
+
+    monkeypatch.setattr(tool, "_prepare_environment", prepare)
+    monkeypatch.setattr(tool, "_start_session", start)
+    monkeypatch.setattr(tool, "_stop_kernel", stop)
+    monkeypatch.setattr(tool, "_execute_owned_code", execute)
+
+    async def respond(step, messages, _tools):
+        if step == 1:
+            return _reply(tool_calls=[ToolCall(type="function", id="cell", function=FunctionCall(
+                name=tool.name, arguments={"code": "slow()", "run_in_background": True, "timeout": 1},
+            ))])
+        if step == 2:
+            job, = registry.list_jobs()
+            await asyncio.wait_for(job._finished.wait(), 3)
+        return _reply(content="Continue.")
+
+    events = await _collect_events(run_agent_loop(
+        _services=_services_for(_ScriptedLLM(respond), tools), messages=[Message(role="user", content="Run")],
+        workspace_dir=str(tmp_path), max_steps=5, completion_checks_enabled=False,
+    ))
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert timeouts == [1]
+    assert retired == [tool._session_key(tool.session_id)]
+    assert retired[0] not in tool._sessions
+    job, = registry.list_jobs()
+    assert job.status == "failed" and "timed out (1s)" in job.final_result.error
+    kernel = tool.reserve_kernel(None)
+    assert isinstance(kernel, str)
+    tool.release_kernel(kernel)
