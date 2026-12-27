@@ -126,6 +126,45 @@ def test_motion_default_and_explicit_custom_route(tmp_path):
     assert (other / 'scene.js').is_file()
 
 
+@pytest.mark.parametrize('nested', [False, True])
+def test_public_video_entry_calls_the_installed_director_for_a_plain_plan(tmp_path, nested):
+    root = tmp_path / 'video plugin'
+    entry = root / 'hyperframes-video'
+    director = (entry if nested else root) / 'hyperframes-video-director'
+    shutil.copytree(THREE.parents[2] / entry.name, entry)
+    shutil.copytree(THREE.parents[1], director)
+    script = entry / 'scripts/make3d.py'
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps(dict(width=160, height=90, duration=1, fps=8, samples=1,
+                                    actors=[dict(id='item', parts=[dict(shape='box', size=[1, 1, 1])],
+                                                 lift=dict(type='jump', start=0, end=.75, height=.5))],
+                                    lockCamera=True)))
+    (tmp_path / 'scene.js').write_text("throw Error('unrelated custom scene')")
+    output = tmp_path / 'video.mp4'
+    result = subprocess.run([PYTHON, script, plan, '--out', output, '--archive'],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads((tmp_path / 'video-check/review.json').read_text())
+    assert report['entry'] == 'motion' and report['framesChecked'] == 8
+    assert report['subjectMotion'][0]['clearance'][1] == pytest.approx(.5)
+    with ZipFile(tmp_path / 'video-source.zip') as z:
+        assert set(z.namelist()) == {'film.json', 'lib/director.json'}
+
+
+def test_motion_collects_independent_part_errors_before_encoding(tmp_path):
+    plan = tmp_path / 'plan.json'
+    parts = [dict(shape='cone', size=[1, 1, 1]), dict(shape='box', size=[.5, 1, .04], radius=.1),
+             dict(shape='cylinder', size=[.4, .4, .06], radius=.1)]
+    plan.write_text(json.dumps(dict(actors=[dict(id='model', parts=parts)])))
+    output = tmp_path / 'movie.mp4'
+    result = subprocess.run([PYTHON, THREE, 'make', plan, '--out', output, '--archive'],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0
+    for index, message in enumerate(['cone.size', '0.02', '0.03']):
+        assert f'model.parts[{index}]' in result.stderr and message in result.stderr
+    assert not output.exists() and not (tmp_path / 'movie-source.zip').exists()
+
+
 def test_motion_make_validates_decoded_frames_and_reopens_from_archive(tmp_path):
     inputs = tmp_path / '素材'
     inputs.mkdir()

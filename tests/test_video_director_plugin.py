@@ -11,6 +11,7 @@ from zipfile import ZipFile
 import pytest
 
 from box_agent.tools.skill_loader import SkillLoader, SkillSelector
+from box_agent.tools.skill_preload import build_auto_loaded_skills_prompt
 from box_agent.tools.skill_tool import GetSkillTool
 
 
@@ -131,6 +132,14 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     three = (root / "references/three.md").read_text(encoding="utf-8")
     assert "watchJoint" in three and "check(t)" in three and "编码前" in three
     assert "three.py make" in entry.content and "make plan.json --out" in body
+    public = plugin.get_skill(ENTRY).skill_path.parent / "scripts/make3d.py"
+    assert public.is_file() and str(public) in entry.content
+    selected = build_auto_loaded_skills_prompt(plugin, "base", [ENTRY])
+    assert selected.loaded_names == (ENTRY,)
+    assert str(public) in selected.system_prompt and "plan.json" in selected.system_prompt
+    assert entry.content.index("make3d.py") < entry.content.index('get_skill("hyperframes-video-director")')
+    first_plan = json.loads(entry.content.split("```json")[1].split("```")[0])
+    assert first_plan['actors'][0]['parts'] and first_plan['view']
     assert '--archive' in body and 'lib/director.json' in three
     assert '--design design.js' in body and '--design design.js' in three
     assert '"saturation":0' in body

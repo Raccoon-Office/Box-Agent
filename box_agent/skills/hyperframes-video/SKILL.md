@@ -7,9 +7,32 @@ related_skills: [html-templates, hyperframes-video-director]
 
 # HyperFrames Video
 
-按用户指定的工具、素材和规格制作。制作三维动画、设计镜头、剪辑、配音或检查成片时，读取 `get_skill("hyperframes-video-director")`。只分析视频或讨论方案时无需启动渲染。
+按用户指定的工具、素材和规格制作，保留原件。禁止调用生视频模型。只分析视频或讨论方案时无需启动渲染。
 
-3D 由导演技能内置的 Three.js 离线渲染。支持自建模型、GLB 附件、真实贴图、物体动作和相机编排。普通三维新片加载导演技能后，直接按「三维动作」写 plan.json，运行 three.py make，再一次看完拼图。自建物件用 parts 组合，导入模型用 model。运动和取景交给动作表。命令会生成并校验 MP4 和所需工程包。无需依次读取指南、写脚本或另行打包。
+## 三维物体直接制作
+
+写实三维物件、产品、GLB、贴图、运动演示都从这里开始。内置编排负责运动、接地、相机、灯光和检查。默认精细画质。多个物体有各自的动作也适用。写实、高清、可编辑都可以用这个流程。
+
+1. 看附件，在素材旁写一份 plan.json。按下面的样式换成所需主体、规格和时间。普通镜头到这里直接制作，无需先读其他指南、建工程目录或编写脚本。
+2. 运行 `"$BOX_AGENT_PYTHON" "scripts/make3d.py" plan.json --out output/name.mp4 --archive`。使用用户指定文件名。此入口调用导演的 three.py make。素材在其他目录时加 --assets 目录。无需工程包可省略 --archive。
+3. 一次 inspect_images 看全部成片拼图，对照 subjectMotion 核对主体动作与静止时段。命令已逐帧预检、编码、解码并回读工程包。达标后交付 MP4 和所需的 -source.zip。解压即为可编辑工程。发现明确问题时集中改原计划，换新输出名再运行一次。
+
+```json
+{"width":1280,"height":720,"fps":24,"duration":4,
+ "actors":[{"id":"item","size":1,"parts":[
+   {"shape":"box","size":[1,0.7,0.45],"radius":0.04,"color":"#247877","clearcoat":0.65},
+   {"shape":"sphere","size":[0.08],"at":[-0.3,0,0.22],"count":4,"step":[0.2,0,0],"metalness":0.7}],
+   "path":[[0,-1,0],[2,0,0,"out"]],"turn":[[0,0,0,0],[3,0,90,0,"smooth"]]}],
+ "view":[[0,20,15,0.75]],"groundColor":"#dedcd8"}
+```
+
+- 每个刚性整体一个 actor。附件用 `"model":"原名.glb"` 替换 parts。自建物体先用 parts 组合，坐标 Y 向上，at 是局部中心，rotate 是三轴角度。actor.size 是整体最长边。部件 size 按 box 长高深、sphere 半径、cylinder 顶半径底半径高、cone 底半径高、torus 环半径管半径填数组。圆环平放，竖起用 `"rotate":[90,0,0]`。重复细节用 count 和 step。box 和等径圆柱可加小于最薄尺寸一半的圆角 radius。旋转体用 lathe 和从下往上排列的 profile 半径与高度点对。
+- 贴图用 `"maps":{"color":"颜色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg"}` 放部件上。材质可用 color、metalness、roughness、clearcoat、clearcoatRoughness。顶层 surface 接相同贴图字段，铺地面加 `"repeat":[32,32]`，去除偏色加 `"saturation":0`。纯色地面用顶层 groundColor。顶层 lighting 可调 exposure、ambient、sun、rim、fog、background。
+- 时间单位秒。path 是位置 [秒,X,Z]，turn 是 [秒,X角,Y角,Z角]，lift 是 [秒,离地高度]。跳起与落下可用 `"lift":{"type":"jump","start":0.5,"end":3,"height":0.8,"rebounds":1}`，从高处落下把 jump 换成 drop，rebounds 为回弹次数。直线滚动用 path 和滚轴 rollAxis（x、y 或 z），内置按路程转动。动作行末加 "out" 减速或 "smooth" 缓动。view 是 [秒,方位角,仰角,构图占比]，自动跟拍。固定机位用一行 view 加顶层 `"lockCamera":true`。
+
+## 其他制作方法
+
+独立关节、网格形变、已有自定义工程、用户指定电影版或 Blender，以及剪辑、二维动画、配音和专项检查，读取 `get_skill("hyperframes-video-director")`。仅造型超出部件能力时查该技能的造型扩展，仍用计划安排整体运动。普通三维短片无需切换流程。
 
 仅自建 HyperFrames HTML 或保真录制网页时看 `references/authoring.md`。自建合成严格渲染，Canvas 随注册的 GSAP 时间轴同步绘制，单靠 seekHyperframes 预览回调可能导出静帧。
 

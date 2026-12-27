@@ -467,7 +467,7 @@ def fresh_folder(target,suffix):
     return path
 
 
-def main():
+def main(argv=None):
     ap=argparse.ArgumentParser()
     ap.add_argument('action',choices=['make','init','preview','render'])
     ap.add_argument('project',type=Path,help='For make, supply a plan JSON or motion project. Otherwise a project folder.')
@@ -489,7 +489,7 @@ def main():
     group.add_argument('--music',action='store_true',help='Add the original race score and retain the effects-only version')
     group.add_argument('--music-file',help='Music filename relative to project/media')
     with ExitStack() as staging:
-        execute(ap,ap.parse_args(),staging)
+        execute(ap,ap.parse_args(argv),staging)
 
 
 def execute(ap,args,staging):

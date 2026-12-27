@@ -11,8 +11,10 @@ function vector(label,v,n) {
 // Keep planar cap UVs for photographs. Round only the two side rims.
 function cylinder(top,bottom,height,radius) {
   if (!radius) return new T.CylinderGeometry(top,bottom,height,64);
-  if (top!==bottom || !Number.isFinite(radius) || radius<0 || radius>=Math.min(top,height/2))
-    throw Error('cylinder radius needs equal ends and must be smaller than the width and height halves');
+  if (top!==bottom) throw Error('cylinder rounding needs equal ends; omit radius for tapered shapes');
+  const limit=Math.min(top,height/2);
+  if (!Number.isFinite(radius) || radius<0 || radius>=limit)
+    throw Error('cylinder radius must be >= 0 and < '+limit+' for this size');
   const sides=64, steps=4;
   const geo=new T.CylinderGeometry(top-radius,top-radius,height,sides,2*steps+1);
   const {position,normal,uv}=geo.attributes;
@@ -48,7 +50,7 @@ function geometry({shape,size,radius=0,profile}) {
   switch (shape) {
     case 'box':
       if (!Number.isFinite(radius) || radius<0 || radius>Math.min(...size)/2)
-        throw Error('box radius must be between 0 and half the smallest side');
+        throw Error('box radius must be between 0 and '+Math.min(...size)/2+' for this size');
       return radius ? new RoundedBoxGeometry(a,b,c,4,radius) : new T.BoxGeometry(a,b,c);
     case 'cylinder': return cylinder(a,b,c,radius);
     case 'cone': return new T.ConeGeometry(a,b,64);
@@ -73,7 +75,7 @@ export function builder({film,studio}) {
   const cache=new Map();
   return async ({id,parts})=>{
     if (!Array.isArray(parts) || !parts.length) throw Error(id+': expected non-empty parts');
-    const group=new T.Group();
+    const group=new T.Group(), errors=[];
     for (const [index,p] of parts.entries()) {
       try {
         const {at=[0,0,0],rotate=[0,0,0],count=1,step,material:name}=p;
@@ -95,9 +97,10 @@ export function builder({film,studio}) {
           group.add(mesh);
         }
       } catch (e) {
-        throw Error(id+'.parts['+index+']: '+e.message);
+        errors.push(id+'.parts['+index+']: '+e.message);
       }
     }
+    if (errors.length) throw Error(errors.join('\n'));
     return group;
   };
 }
