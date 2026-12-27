@@ -1,34 +1,6 @@
 # Slides and posters only
 
-Paths below are relative to the Skill root.
-
-## Asset
-
-Read `references/visual_dna.json` once. The root is an object with a `templates` array.
-Each of the 32 entries contains:
-
-- `profile` — `industry_fit`, `mood_tone`, `visual_density`
-- `color_palette` — `bg_main`, `text_main`, `accent`, `muted` are descriptions. One value can contain several hex colors, labels, or no hex at all.
-- `style_rules_text` — 150-250 字中文铁律，描述性而非像素级（保留 hex、em、%、fr、unitless 数值与 CSS 关键字；不含 px / vw / vh / clamp 等画布相关数值）
-- `typography` is one descriptive string. Read it directly. There is no `font` field or nested font object.
-- `decoration_tokens` maps selector names to descriptions of their roles and CSS.
-
-For example, set `dna_path` to the reference path above and keep all profiles in one Python session.
-
-```python
-import json, re
-from pathlib import Path
-
-profiles = json.loads(Path(dna_path).read_text(encoding="utf-8"))["templates"]
-by_id = {p["template_id"]: p for p in profiles}
-for p in profiles:
-    print(p["template_id"], p["profile"], p["color_palette"]["bg_main"])
-
-# After matching, substitute the chosen ID.
-chosen = by_id["soft-editorial"]
-print(chosen["typography"], chosen["style_rules_text"], chosen["decoration_tokens"])
-colors = re.findall(r"#[0-9a-fA-F]{6}", " ".join(chosen["color_palette"].values()))
-```
+Paths below are relative to the Skill root. The catalog reads `references/visual_dna.json` for you.
 
 ## Workflow
 
@@ -38,7 +10,7 @@ the caller's workflow and required choices still apply.
 
 ### 1. Extract
 
-Before reading the JSON, distill the user's brief into a structured signal block. Infer aggressively when the user didn't say something explicitly — a "周报模板" implies medium-high density and quiet formality even if the user never used those words.
+Distill the user's brief into a structured signal block. Infer aggressively when the user didn't say something explicitly — a "周报模板" implies medium-high density and quiet formality even if the user never used those words.
 
 ```
 intent:          deck | poster | report | landing | dashboard | one-pager
@@ -64,8 +36,17 @@ carry the message.
 
 ### 2. Match
 
-Score all profiles together from the compact list in memory. Avoid separate tool calls per template
-and repeated dumps of the file. Use these weights:
+If the user supplied an exact `template_id`, go straight to step 3. Otherwise run this
+command once to compare all 32 styles. It returns one row per ID with industries, mood,
+density, background and accent colors. Keep the full catalog out of the conversation.
+
+```sh
+python scripts/template_catalog.py
+```
+
+Run the examples in a shell or use `subprocess.run` with `sys.executable` and an argument
+list in Python. Keep stdout and errors in tool results. Do not paste the index or JSON
+into the user-facing reply. Score the rows together using these weights:
 
 - mood_tone fit (semantic similarity to `mood_signals`) — **×3**
 - industry_fit overlap with `industry_signals` — **×2**
@@ -77,7 +58,16 @@ Pick the highest-scoring entry. Ties broken by mood_tone, then by industry_fit, 
 
 ### 3. Inject
 
-Treat the chosen entry's fields as **hard constraints**:
+Fetch only the winner. Replace `soft-editorial` with the chosen ID. Reuse the result
+throughout this artifact. If an ID is unknown, use the available IDs in the diagnostic.
+
+```sh
+python scripts/template_catalog.py soft-editorial
+```
+
+The result is one complete JSON object. Its `typography` is a string. There is no `font`
+field. Palette descriptions may contain multiple hex colors, labels or no hex at all.
+Use the full palette here for generation. Treat these fields as **hard constraints**:
 
 - `color_palette` — these are the only colors allowed. No drift.
 - `style_rules_text` — every qualitative rule (粗/细、紧凑/宽松、对称/错位、圆角形态、网格比例) must be honored. The DNA is canvas-agnostic; you choose the absolute pixel/rem values that fit the user's canvas while preserving the described proportions and contrasts.

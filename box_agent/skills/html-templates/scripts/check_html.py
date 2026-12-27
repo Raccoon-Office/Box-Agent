@@ -1,13 +1,11 @@
 """Check a generated page without executing it, loading assets or rendering it."""
 
 import argparse
-import json
 import re
 from html.parser import HTMLParser
 from pathlib import Path
 
-DNA = Path(__file__).resolve().parents[1] / "references" / "visual_dna.json"
-HEX = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])")
+from template_catalog import HEX, load_templates
 
 
 class Page(HTMLParser):
@@ -82,8 +80,7 @@ def main():
     args = parser.parse_args()
     template = None
     if args.template_id is not None:
-        profiles = json.loads(DNA.read_text(encoding="utf-8"))["templates"]
-        by_id = {item["template_id"]: item for item in profiles}
+        by_id = load_templates()
         if args.template_id not in by_id:
             parser.error("Unknown template_id. Choose one of " + ", ".join(by_id))
         template = by_id[args.template_id]
