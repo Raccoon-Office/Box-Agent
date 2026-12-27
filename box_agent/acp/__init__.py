@@ -1191,6 +1191,7 @@ class SessionState(AgentSession):
     _prompt_turn_id: str = field(default="", init=False, repr=False)
     _last_prompt_turn_id: str = field(default="", init=False, repr=False)
     _prompt_control: RunControl | None = field(default=None, init=False, repr=False)
+    _registered_task: TaskContext | None = field(default=None, init=False, repr=False)
     _prompt_task: asyncio.Task[PromptResponse] | None = field(default=None, init=False, repr=False)
     _cancelled_prompt_tasks: weakref.WeakSet[asyncio.Task] = field(
         default_factory=weakref.WeakSet, init=False, repr=False,
@@ -1245,6 +1246,16 @@ class SessionState(AgentSession):
             self.resume_params.field_meta.update(values)
             self.resume_params.field_meta["idle_session_resume"] = False
             self.host_can_resume = False
+
+    async def finish_execution(self, status: str) -> None:
+        task = self._registered_task
+        if task is None:
+            return
+        try:
+            await run_session_io(finish_task, self.agent.workspace_dir, task, execution_status=status)
+        except Exception as exc:
+            log.warn("task_registry/finish_failed", session_id=task.session_id,
+                     task_id=task.task_id, error=str(exc))
 
     def request_cancel(self) -> None:
         super().request_cancel()
@@ -4385,13 +4396,17 @@ class BoxACPAgent:
                     with bind_tool_cancellation(lambda: control.cancelled, control):
                         try:
                             if state.device_expert_id and wake_turn is None:
-                                return await self._prompt_for_device_expert(
+                                reply = await self._prompt_for_device_expert(
                                     params, session_id, state, turn_id, prepared_input,
                                 )
-                            async with self_evolve_turn(state, **experience_options):
-                                return await self._prompt_for_session(
-                                    params, session_id, state, turn_id, context, prepared_input,
-                                )
+                            else:
+                                async with self_evolve_turn(state, **experience_options):
+                                    reply = await self._prompt_for_session(
+                                        params, session_id, state, turn_id, context, prepared_input,
+                                    )
+                            if control.cancelled:
+                                reply.stop_reason = "cancelled"
+                            return reply
                         except Exception:
                             if state._retired_after_cancel:
                                 # A revoked runtime may reach a closed log while
@@ -4399,6 +4414,14 @@ class BoxACPAgent:
                                 # outcomes; this retired request ends cancelled.
                                 return PromptResponse(stop_reason="cancelled")
                             raise
+                        finally:
+                            # run_session_io drains any in-flight write first. Cancellation
+                            # can still win during postprocessing, until this owner exits.
+                            try:
+                                if control.cancelled:
+                                    await state.finish_execution("cancelled")
+                            finally:
+                                state._registered_task = None
 
                 task = state._prompt_task = asyncio.create_task(execute_prompt(), name="acp-prompt-execution")
                 stop_waiter = asyncio.create_task(control.wait_cancelled())
@@ -4429,8 +4452,6 @@ class BoxACPAgent:
                 finally:
                     stop_waiter.cancel()
                     await asyncio.gather(stop_waiter, return_exceptions=True)
-                if control.cancelled:
-                    response.stop_reason = "cancelled"
                 return response_with_cleanup(response)
         except asyncio.CancelledError:
             state.request_cancel()
@@ -5102,6 +5123,7 @@ class BoxACPAgent:
             task_id=task_id,
             turn_id=turn_id,
         )
+        state._registered_task = task_context
         try:
             begin_task(
                 state.agent.workspace_dir,
@@ -5284,15 +5306,6 @@ class BoxACPAgent:
         finally:
             reset_token_meter(attachment_meter_token)
 
-        async def finish_execution(status: str) -> None:
-            try:
-                await run_session_io(
-                    finish_task, state.agent.workspace_dir, task_context, execution_status=status,
-                )
-            except Exception as exc:
-                log.warn("task_registry/finish_failed", session_id=session_id,
-                         task_id=task_id, error=str(exc))
-
         try:
             await self._ensure_mcp_loaded()
             if state.expert_context is None:
@@ -5300,7 +5313,6 @@ class BoxACPAgent:
         except asyncio.CancelledError:
             if not state.cancelled:
                 raise
-            await finish_execution("cancelled")
             return PromptResponse(stop_reason="cancelled", field_meta={"ok": True})
 
         # An expert's ordinary turns use its published catalog. Explicit
@@ -5615,7 +5627,6 @@ class BoxACPAgent:
                     },
                 )
             if state.cancelled:
-                await finish_execution("cancelled")
                 raise
             state.last_error = "Agent execution was interrupted unexpectedly."
             stop_reason = StopReason.ERROR.value
@@ -5731,7 +5742,8 @@ class BoxACPAgent:
             if wrap_up_incomplete
             else "completed"
         )
-        await finish_execution(execution_status)
+        if not state.cancelled:
+            await state.finish_execution(execution_status)
         turn_total_tokens = turn_meter.total_tokens if turn_meter else 0
         duration_ms = int((perf_counter() - prompt_start) * 1000)
 

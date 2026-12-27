@@ -221,6 +221,8 @@ async def test_stopping_postprocessing_uses_the_same_prompt_owner(tmp_path, monk
         await host.cancel(a.session_id, cancelReason="user", turnId="old")
         assert (await asyncio.wait_for(running, 3)).stop_reason == "cancelled"
         assert exited.is_set()
+        record, = (tmp_path / ".box-agent/task-registry/tasks").glob("*.json")
+        assert json.loads(record.read_text())["execution_status"] == "cancelled"
         assert (await _prompt(host, a, "continue", "new")).stop_reason == "end_turn"
     finally:
         if running is not None and not running.done():
@@ -279,4 +281,36 @@ async def test_slow_preparation_cleanup_precedes_runtime_replacement(tmp_path, m
         release.set()
         if running is not None:
             await asyncio.gather(running, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_finishing_persists_cancelled_without_followup(tmp_path, monkeypatch):
+    from box_agent import acp
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    host = adapter(tmp_path, CaptureLLM())
+    entered, release = threading.Event(), threading.Event()
+    finish = acp.finish_task
+
+    def delayed_finish(workspace, context, *, execution_status):
+        if context.turn_id == "stopping" and execution_status == "completed":
+            entered.set()
+            release.wait(5)
+        return finish(workspace, context, execution_status=execution_status)
+
+    monkeypatch.setattr(acp, "finish_task", delayed_finish)
+    try:
+        session = await host.new_session(str(tmp_path))
+        pending = asyncio.create_task(_prompt(host, session, "work", "stopping"))
+        assert await asyncio.to_thread(entered.wait, 3)
+        await host.cancel(session.session_id, cancelReason="user", turnId="stopping")
+        release.set()
+        response = await asyncio.wait_for(pending, 3)
+        assert response.stop_reason == response.field_meta["runStatus"] == "cancelled"
+        assert response.field_meta["completed"] is False
+        record, = (tmp_path / ".box-agent/task-registry/tasks").glob("*.json")
+        assert json.loads(record.read_text())["execution_status"] == "cancelled"
+    finally:
+        release.set()
         await host.aclose()
