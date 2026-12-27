@@ -8844,6 +8844,18 @@ def _ignore_windows_console_interrupts() -> bool:
     return enabled
 
 
+async def _stop_background_shells(server_adapter: BoxACPAgent | None) -> None:
+    terminated_bash_ids: list[str] = []
+    registries = server_adapter._job_registries.values() if server_adapter is not None else ()
+    for reg in [*registries, default_job_registry()]:
+        terminated_bash_ids.extend(await reg.cancel_all(cause="shutdown"))
+    if terminated_bash_ids:
+        log.info(
+            "bash/runtime_cleanup", count=len(terminated_bash_ids),
+            bash_ids=terminated_bash_ids,
+        )
+
+
 async def run_acp_server(config: Config | None = None) -> None:
     """Run Box-Agent as an ACP-compatible stdio server."""
     _ignore_windows_console_interrupts()
@@ -9052,17 +9064,6 @@ async def run_acp_server(config: Config | None = None) -> None:
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-        async def stop_background_shells():
-            terminated_bash_ids: list[str] = []
-            registries = server_adapter._job_registries.values() if server_adapter is not None else ()
-            for reg in [*registries, default_job_registry()]:
-                terminated_bash_ids.extend(await reg.cancel_all(cause="shutdown"))
-            if terminated_bash_ids:
-                log.info(
-                    "bash/runtime_cleanup", count=len(terminated_bash_ids),
-                    bash_ids=terminated_bash_ids,
-                )
-
         from box_agent.session_assembly import attach_cleanup_error
 
         primary_error = sys.exc_info()[1]
@@ -9071,7 +9072,7 @@ async def run_acp_server(config: Config | None = None) -> None:
             async with AsyncExitStack() as shutdown:
                 for shutdown_signal in installed_signal_handlers:
                     shutdown.callback(loop.remove_signal_handler, shutdown_signal)
-                shutdown.push_async_callback(stop_background_shells)
+                shutdown.push_async_callback(_stop_background_shells, server_adapter)
                 shutdown.push_async_callback(close_owned_clients, (llm, lite_llm))
                 shutdown.push_async_callback(cleanup_mcp_connections)
                 shutdown.push_async_callback(JupyterSandboxTool.shutdown_all)

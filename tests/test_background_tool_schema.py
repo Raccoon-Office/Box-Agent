@@ -30,7 +30,7 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
         requests.append(body)
         assert body["stream"] is True
         schemas = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
-        assert set(schemas["bash"]["properties"]) == {"command", "run_in_background"}
+        assert set(schemas["bash"]["properties"]) == {"command", "run_in_background", "lifetime"}
         assert set(schemas["job_output"]["properties"]) == {"job_id", "wait", "timeout_ms"}
         assert schemas["job_list"]["properties"] == {}
         assert set(schemas["job_kill"]["properties"]) == {"job_id", "reason"}

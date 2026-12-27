@@ -428,6 +428,11 @@ class BackgroundJobRegistry:
         # Notices left in an ended turn can no longer be committed.
         for job in self._jobs.values():
             job.restore_notice()
+            if job.lifetime == JOB_LIFETIME_RUNTIME:
+                # A later job_output call runs its own hooks. Never dispatch
+                # service output through the closed turn's hooks or budget.
+                job._result_hook = None
+                job._on_finished = None
         self._prune_completed()
 
     def has_live_jobs(self) -> bool:

@@ -73,8 +73,17 @@
     "bash": {
       "run_in_background": {
         "type": "boolean",
-        "description": "Return job_id immediately. The turn waits for completion. Inspect with job_output or stop with job_kill. For persistent services, launch via tmux or equivalent and verify availability.",
+        "description": "Return job_id immediately. Inspect with job_output or stop with job_kill.",
         "default": false
+      },
+      "lifetime": {
+        "type": "string",
+        "enum": [
+          "turn",
+          "runtime"
+        ],
+        "default": "turn",
+        "description": "The turn waits for background jobs by default. For a requested persistent service only, use runtime with run_in_background=true. Verify the URL and report it with the job_id. Stops on job_kill or runtime exit."
       }
     },
     "execute_code": {

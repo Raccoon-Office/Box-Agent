@@ -1427,8 +1427,18 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 },
                 "run_in_background": {
                     "type": "boolean",
-                    "description": "Return job_id immediately. The turn waits for completion. Inspect with job_output or stop with job_kill. For persistent services, launch via tmux or equivalent and verify availability.",
+                    "description": "Return job_id immediately. Inspect with job_output or stop with job_kill.",
                     "default": False,
+                },
+                "lifetime": {
+                    "type": "string",
+                    "enum": [BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME],
+                    "default": BASH_LIFETIME_TURN,
+                    "description": (
+                        "The turn waits for background jobs by default. For a requested persistent "
+                        "service only, use runtime with run_in_background=true. Verify the URL and "
+                        "report it with the job_id. Stops on job_kill or runtime exit."
+                    ),
                 },
             },
             "required": ["command"],
@@ -1440,11 +1450,24 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         command: str,
         *,
         run_in_background: bool = False,
+        lifetime: str = BASH_LIFETIME_TURN,
         _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         # Take one-shot consent before any preflight await or early return.
         # A filesystem retry receives it again only from this permission chain.
         approvals, self._approved_safety_commands = self._approved_safety_commands, set()
+        if lifetime not in (BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME) or (
+            lifetime == BASH_LIFETIME_RUNTIME and not run_in_background
+        ):
+            return _bash_failure(
+                "Use lifetime=turn or set run_in_background=true for lifetime=runtime.",
+                exit_code=-1, raw_output={"code": "INVALID_TOOL_ARGUMENTS"},
+            )
+        if lifetime == BASH_LIFETIME_RUNTIME and self._resolve_registry(_invocation_context) is not self.job_registry:
+            return _bash_failure(
+                "A persistent service needs the main session. Use a turn job or ask the parent to start it.",
+                exit_code=-1, raw_output={"code": "BACKGROUND_NOT_SUPPORTED"},
+            )
         # Scratch is optional for a shell command: an access error is logged
         # and the command still runs. A path rejected by a safety check (or
         # not yet validated) is never handed to the command.
@@ -1456,7 +1479,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 if SKILL_SCRATCH_ENV in command.upper() or str(self._skill_scratch_dir.path) in command:
                     return _bash_failure(str(exc), exit_code=-1, raw_output={"code": exc.code})
         return await self._execute_command(
-            command, approvals=approvals, run_in_background=run_in_background,
+            command, approvals=approvals, run_in_background=run_in_background, lifetime=lifetime,
             invocation_context=_invocation_context,
         )
 
@@ -1466,6 +1489,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         *,
         approvals: set[str],
         run_in_background: bool = False,
+        lifetime: str = BASH_LIFETIME_TURN,
         invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         transferred = False
@@ -1794,6 +1818,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     command=command,
                     owner_id=self.process_owner_id,
                     entry="explicit",
+                    lifetime=lifetime,
                     on_exit=finalize,
                     invocation_context=invocation_context,
                     origin_tool_name=self.name,

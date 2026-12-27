@@ -468,6 +468,19 @@ async def test_background_script_reports_artifact_and_observes_result_once(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_nested_bash_cannot_leave_a_service_in_a_disposable_registry(tmp_path):
+    tool = BashTool(workspace_dir=str(tmp_path), job_registry=BackgroundJobRegistry())
+    nested = BackgroundJobRegistry()
+    result = await tool.invoke(
+        {"command": "echo leaked > unexpected", "run_in_background": True, "lifetime": "runtime"},
+        context=ToolInvocationContext(job_registry=nested),
+    )
+    assert result.raw_output["code"] == "BACKGROUND_NOT_SUPPORTED"
+    assert not nested.list_jobs() and not (tmp_path / "unexpected").exists()
+    assert (await tool.execute("echo ok")).success
+
+
+@pytest.mark.asyncio
 async def test_runtime_job_does_not_block_turn_completion(tmp_path: Path):
     registry = BackgroundJobRegistry(owner_id="sess-runtime")
     job = registry.register_job(kind="service", label="host", lifetime=BASH_LIFETIME_RUNTIME)

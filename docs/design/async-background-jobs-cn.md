@@ -10,8 +10,8 @@
 
 | 执行工具 | 本次输入变化 | 使用限制 |
 | --- | --- | --- |
-| `bash` | 从 5 个参数精简到 2 个。保留必填的 `command: string` 和可选的 `run_in_background: boolean`。 | 前台等待时长由配置决定。后台命令归当前轮次管理。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。 |
-| `execute_code` | 新增 `run_in_background: boolean`。仍需 `code: string`，可选 `timeout`。 | 同一 Python 内核忙时返回 `KERNEL_BUSY`。等待任务完成后再使用该内核。 |
+| `bash` | 保留必填的 `command` 和可选的 `run_in_background`、`lifetime`。 | 前台等待时长由配置决定。后台命令默认归当前轮次管理。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。 |
+| `execute_code` | 新增 `run_in_background: boolean`。仍需 `code: string`，可选 `timeout`。 | 显式后台执行遵守 `timeout` 指定的执行秒数。前台允许转后台时，`timeout` 是前台等待时间。同一 Python 内核忙时返回 `KERNEL_BUSY`。等待任务完成后再使用该内核。 |
 | `sub_agent` | 只接受必填 `task: string` 和可选 `run_in_background: boolean`，默认前台。 | 继承主 Agent 的权限和执行上限。同一轮所有子任务默认共享 512 次工具执行额度。需要交互确认计费的工作放在前台。 |
 
 三个执行工具的 `run_in_background` 都默认为 `false`。后台启动或转入后台后，
@@ -23,7 +23,7 @@
 | `bash_output` → `job_output` | `job_id: string` | `wait: boolean = false`、`timeout_ms: integer = 30000` | 默认立即读取进度。开启等待后等任务结束，期间有新输出也会继续等待。 |
 | `bash_kill` → `job_kill` | `job_id: string` | `reason: string` | 请求停止任务，返回当前状态和可用的剩余输出。适合在预览结束后关闭服务器。 |
 
-迁移时，Bash 调用去掉 `timeout`、`lifetime` 和 `temporary_files`，`job_output` 去掉 `wait_for` 和 `filter_str`。
+迁移时，Bash 调用去掉 `timeout` 和 `temporary_files`，`job_output` 去掉 `wait_for` 和 `filter_str`。
 后台任务的工具结果去掉了 `lifetime` 和 `will_survive_turn_end`，`job_list` 也去掉了 `cause`。
 `tools.bash_default_timeout_seconds` 决定 Bash 在前台等待多久才转入后台，默认 300 秒。
 旧配置中的 `tools.bash_max_timeout_seconds` 会被忽略，可以删除。
@@ -66,7 +66,9 @@ Bash 已收集的输出随本次回执返回，之后只收集新增内容。沿
 
 一次用户请求到最终回复构成一个轮次，同一会话可有多个轮次。普通后台任务归本轮管理。临时预览检查完成后用 `job_kill` 停止服务，本轮才能结束。
 
-用户需要持续访问时，模型可以用 tmux 等独立进程管理器启动服务，验证地址后交付地址和停止命令。例如，在已安装 tmux 的机器上，用 `tmux new-session -d -s review-web 'python3 -m http.server 8765 --bind 127.0.0.1 --directory preview'` 只提供预览目录，再用 `curl -f http://127.0.0.1:8765/` 核对内容。服务跨轮、跨会话运行，ACP 退出后仍保留。显式执行 `tmux kill-session -t review-web` 才停止这个会话。端口占用时换用空闲端口，缺少持久化工具时说明限制。
+用户明确需要在回复后继续访问预览时，在主会话调用 `bash`，传入 `run_in_background=true` 和 `lifetime="runtime"`。用当前 shell 的托管 Python 启动服务，例如在 Bash 中执行 `"$BOX_AGENT_PYTHON" -u -m http.server 0 --bind 127.0.0.1 --directory preview`，在 PowerShell 中将命令开头换成 `& "$env:BOX_AGENT_PYTHON"`。只提供预览目录，从 `job_output` 读取实际端口，验证页面后告知用户地址和 `job_id`。
+
+服务由运行时管理，无需 tmux，不阻塞本轮结束。同一会话后续可用 `job_list` 查询、`job_kill` 停止，运行时退出会清理服务。默认 `lifetime="turn"`，不允许前台命令或仅供子任务使用的临时任务列表持有跨轮服务。
 
 ### 主动读取和完成通知如何配合
 

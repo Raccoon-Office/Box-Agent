@@ -1589,13 +1589,13 @@ def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
     assert "不要用浏览器打开 `file://`" in prompt
     assert "http.server 0 --bind 127.0.0.1" in prompt
     assert "job_output" in prompt
-    assert "job_kill" in prompt and "tmux" in prompt and "停止命令" in prompt
-    assert "tmux" not in build_file_delivery_prompt(tools={"read_file"})
+    assert "job_kill" in prompt and "lifetime=runtime" in prompt and "tmux" not in prompt
+    assert "lifetime=runtime" not in build_file_delivery_prompt(tools={"read_file"})
 
     from box_agent.tools.bash_tool import BashTool
 
     properties = BashTool().parameters["properties"]
-    assert "lifetime" not in properties and "timeout" not in properties
+    assert properties["lifetime"]["default"] == "turn" and "timeout" not in properties
     assert "job_kill" in properties["run_in_background"]["description"]
 
 
@@ -5122,9 +5122,9 @@ async def test_acp_prompt_waits_for_background_bash_at_turn_end(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_rejects_legacy_bash_lifetime_and_allows_followup(tmp_path, policy_connection, monkeypatch):
+async def test_acp_rejects_invalid_bash_lifetime_and_allows_followup(tmp_path, policy_connection, monkeypatch):
     host, llm, client = policy_connection
-    script = BackgroundBashLLM(lifetime="runtime", command="echo should-not-run")
+    script = BackgroundBashLLM(lifetime="invalid", command="echo should-not-run")
     monkeypatch.setattr(llm, "generate_stream", script.generate_stream)
     await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
     for name in ("first", "peer"):
@@ -5139,8 +5139,63 @@ async def test_acp_rejects_legacy_bash_lifetime_and_allows_followup(tmp_path, po
     assert script.calls >= 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["job_kill", "shutdown"])
+async def test_runtime_preview_survives_followup_until_stopped_or_shutdown(tmp_path, policy_connection, monkeypatch, stop):
+    from box_agent.tools.runtime import managed_python_shell_command
+
+    host, llm, client = policy_connection
+    (tmp_path / "index.html").write_text("preview-ready")
+
+    script = BackgroundBashLLM(lifetime="runtime")
+    monkeypatch.setattr(llm, "generate_stream", script.generate_stream)
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    session = await client.send_request("session/new", {
+        "cwd": str(tmp_path), "mcpServers": [],
+        "_meta": {"envContext": {"runtimes": {
+            "python": {"path": sys.executable, "ready": True, "provider": "host"},
+        }}},
+    })
+    handle = session["sessionId"]
+    tools = host._sessions[handle].agent.tools
+    python = managed_python_shell_command(tools["bash"].shell_name)
+    script.command = f"{python} -u -m http.server 0 --bind 127.0.0.1 --directory ."
+    try:
+        for text in ("start preview", "keep it running"):
+            response = await asyncio.wait_for(client.send_request("session/prompt", {
+                "sessionId": handle, "prompt": [{"type": "text", "text": text}],
+            }), 5)
+            assert response["stopReason"] == "end_turn"
+        job, = host._sessions[handle].job_registry.list_jobs()
+        assert job.lifetime == "runtime" and job.is_active
+        for _ in range(150):
+            result = await tools["job_output"].execute(job_id=job.job_id)
+            if " port " in result.content:
+                break
+            await asyncio.sleep(.02)
+        assert " port " in result.content, result.content
+        port = int(result.content.split(" port ")[1].split()[0])
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(b"GET / HTTP/1.0\r\n\r\n")
+            await writer.drain()
+            assert b"preview-ready" in await asyncio.wait_for(reader.read(), 3)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        if stop == "job_kill":
+            assert (await tools["job_kill"].execute(job_id=job.job_id)).success
+        else:
+            await host.aclose()
+            await acp_module._stop_background_shells(host)
+        await asyncio.wait_for(job._finished.wait(), 3)
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", port)
+    finally:
+        await tools["bash"].cleanup_background_processes()
+
+
 async def _start_host_service(bash, command):
-    # Only the host can own a runtime service across ACP handle replacements.
     from box_agent.tools.bash_tool import attach_process_job
 
     return attach_process_job(
