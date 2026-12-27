@@ -1359,6 +1359,146 @@ async def test_session_keeps_demoted_skills_after_repeated_fallback(tmp_path, om
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("append_only", [False, True])
+@pytest.mark.parametrize("omitted", [False, True])
+async def test_reselected_skill_survives_fallback_and_reopen(tmp_path, append_only, omitted):
+    from contextlib import closing
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.engine.preparation import prepare_tools
+    from tests.test_context_compaction_recovery import _fallback
+
+    def text(messages):
+        return "".join(m.content if isinstance(m.content, str) else "".join(b["text"] for b in m.content)
+                       for m in messages)
+
+    runtime, context, history = skill_context(tmp_path)
+    runtime.append_only_context = append_only
+    tools = prepare_tools([])
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="reselect", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        for name in ("analysis", "slides"):
+            call = ToolCall(id=f"read-{len(history) + 1}", type="function",
+                            function=FunctionCall(name="get_skill", arguments={"skill_name": name}))
+            history.append(Message(role="assistant", content="", tool_calls=[call]))
+            read(context, history, name)
+        body = runtime.state.reads["analysis"].prompt
+        orders = {r.name: r.order for r in runtime.read_facts}
+        history.append(Message(role="user", content="Continue"))
+        log.append_unlogged_messages(history[1:], turn=1, step=1)
+        runtime.begin_turn()
+        summary = await DefaultCompactEngine().compact_if_needed(CompactionInput(
+            history=tuple(history), token_limit=42000, force=True, llm=_SummaryProvider(), session_log=log,
+            compacted_history_projector=lambda messages: context.compact_history(
+                history, messages, target=100 if omitted else 42000, active_skills=frozenset(),
+            ),
+        ))
+        assert summary.mode == "summary"
+        entries = {e["name"]: e for m in summary.messages for e in m.skill_compaction_ranges or ()}
+        assert set(entries) == {"analysis", "slides"}
+        assert all(e["tier"] == 3 and not e["has_body"] and e.get("omitted", False) is omitted
+                   for e in entries.values())
+        log.commit_compaction(summary.plan, turn=1, step=1)
+
+        messages = [history[0], *log.replay().messages, Message(role="user", content="Use analysis again")]
+        runtime.select(["analysis"])
+        if not append_only:
+            materialized = [Message(role="user", source="runtime", content=content)
+                            for _, content in runtime.materialize_selected_messages(messages)]
+            assert bool(materialized) is omitted
+            messages.extend(materialized)
+            runtime.defer_materialized_acknowledgement(materialized)
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=runtime, session_store=log)
+        selected = engine.prepare_request(messages, prepared_tools=tools, token_limit=42000)
+        assert not selected.blocked_reason and text(selected.messages).count(body) == 1
+        messages.extend(selected.materialized_skill_messages)
+        log.append_unlogged_messages(messages[1:], turn=2, step=1)
+        selected.on_committed()
+        selected.on_response()
+        messages.append(Message(role="user", content="Continue again"))
+        log.append_unlogged_messages(messages[1:], turn=3, step=1)
+        fallback = await _fallback(messages, log=log)
+        assert fallback.mode == "fallback" and fallback.summary_calls > 0
+        log.commit_compaction(fallback.plan, turn=3, step=1)
+
+    with closing(SessionLog.open(root, session_id="reselect", cwd=tmp_path)) as log:
+        saved = log.replay()
+        assert "ANALYSIS_BODY" not in text(saved.messages) and "SLIDES_BODY" not in text(saved.messages)
+        restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=append_only)
+        restored.restore_records(saved.skills)
+        restored.begin_turn()
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=restored, session_store=log)
+        request = engine.prepare_request([history[0], *saved.messages], prepared_tools=tools, token_limit=42000)
+        assert not request.blocked_reason
+        assert restored._restore_pending == restored.restoring_names == ("analysis",)
+        assert text(request.messages).count(body) == 1 and "SLIDES_BODY" not in text(request.messages)
+        request.on_committed()
+        assert restored._restore_pending == ("analysis",)
+        request.on_response()
+        restored.begin_turn()
+        assert restored._restore_pending == restored.restoring_names == ()
+        assert {name: e["order"] for name, e in entries.items()} == orders
+        records = {r["name"]: r for r in saved.skills}
+        assert records["slides"]["loadOrder"] == orders["slides"]
+        assert records["analysis"]["loadOrder"] == max(orders.values()) + 1
+        assert records["analysis"]["reason"] == "explicit"
+        # Only request projections without a durable reference need the order check on reopen.
+        carried = {e["name"] for e in saved.messages[0].skill_compaction_ranges}
+        assert carried == ({"slides"} if append_only or omitted else {"analysis", "slides"})
+
+
+@pytest.mark.parametrize("order,demoted", [("legacy", True), (True, False), (1.0, False), (None, False),
+                                          (0, False), (1, True), (2, True)])
+def test_demotion_requires_an_applicable_delivery_order(tmp_path, order, demoted):
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    runtime.begin_turn()
+    compacted = context.compact_history(history, history[:2], active_skills=frozenset())
+    entry, = compacted[-1].skill_compaction_ranges
+    assert entry["tier"] == 3 and entry.pop("order") == 1
+    if order != "legacy":
+        entry["order"] = order
+    runtime.restore_records(runtime.log_records())
+    runtime.begin_turn()
+    runtime.reconcile_restored_history(compacted)
+    assert runtime._restore_pending == runtime.restoring_names == (() if demoted else ("analysis",))
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_fallback_supersedes_only_prior_demotions_for_trusted_deliveries(retained):
+    from box_agent.kernel.context_engine import _carry_skill_demotions
+    from box_agent.skill_context import render_reference
+
+    def reference(name, **extra):
+        return render_reference({"name": name, "revision": "v1", "kind": "runtime_skill_instructions", **extra}, "body")
+
+    names = ("get_skill", "skill_view", "runtime", "user", "diagnostic", "no_id", "invalid", "bad_revision", "before")
+    entries = tuple({"name": name, "tier": 3, "has_body": False} for name in names)
+    system = Message(role="system", content="BASE")
+    history = [
+        system,
+        Message(role="user", source="runtime", content=reference("before")),
+        Message(role="user", source="runtime", content="Summary", compaction_node="summary_head",
+                skill_compaction_ranges=entries),
+        Message(role="tool", name="get_skill", tool_call_id="a", content=reference("get_skill")),
+        Message(role="tool", name="skill_view", tool_call_id="b", content=reference("skill_view")),
+        Message(role="user", source="runtime", content=reference("runtime")),
+        Message(role="user", content=reference("user")),
+        Message(role="user", source="runtime", content=reference("diagnostic", kind="runtime_skill_diagnostic")),
+        Message(role="tool", name="get_skill", content=reference("no_id")),
+        Message(role="user", source="runtime", content=reference("invalid").replace("{", "{!")),
+        Message(role="user", source="runtime", content=reference("bad_revision", revision=1)),
+    ]
+    result = [system, Message(role="user", source="runtime", content="Fallback", compaction_node="fallback_head")]
+    _carry_skill_demotions(history, 3 if retained else len(history), result)
+    assert {e["name"] for e in result[1].skill_compaction_ranges} == set(names[3:])
+
+
+@pytest.mark.asyncio
 async def test_fallback_only_carries_latest_runtime_demotions_without_model_text():
     from tests.test_context_compaction_recovery import _fallback
 

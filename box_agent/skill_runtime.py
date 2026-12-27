@@ -115,6 +115,7 @@ class SkillRuntime:
             name: entry["tier"] for name, entry in locators.items()
             if (record := self.state.reads.get(name)) is not None
             and type(entry.get("tier")) is int
+            and ("order" not in entry or (type(entry.get("order")) is int and entry["order"] >= record.order))
             and all(entry.get(key) == getattr(record, key) for key in ("revision", "source", "path"))
         }
         demoted = {name for name, tier in tiers.items() if tier in (2, 3)}
@@ -307,7 +308,18 @@ class SkillRuntime:
                 prompt=parsed[1],
                 metadata_json=json.dumps(metadata, ensure_ascii=False),
             )
-            self.record_observation(snapshot, metadata)
+            record = self.state.reads.get(name)
+            if (name in self.state.selected and record is not None and record.delivered_complete
+                    and record.revision == snapshot.revision and record.source == snapshot.source
+                    and record.path == snapshot.path):
+                # A same-version reselection supersedes any earlier compaction demotion.
+                self.state.sequence += 1
+                self.state.reads[name] = replace(record, order=self.state.sequence, reason="explicit")
+                if self.session_log is not None:
+                    self.session_log.append("skill/change", {"skills": self.log_records()})
+                    self.session_log.flush()
+            else:
+                self.record_observation(snapshot, metadata)
             self.turn_deliveries[name] = dict(metadata)
 
     def defer_materialized_acknowledgement(self, messages: list[Any]) -> None:

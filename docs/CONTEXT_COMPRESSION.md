@@ -638,11 +638,13 @@ order, leaving room for later blocks and passing along unused capacity.
 
 ### Skill retention
 
-The `[Invoked Skills]` attachment uses at most `min(25_000, int(target * 0.30))` local tokens, where `target` is the rebuilt request’s input budget. Box-Agent reserves space for locators first, then fits bodies by tier, newest delivery first within each tier. Each body includes all previously delivered lines in source order, with gaps marked for partial reads. There is no per-Skill token cap. If a body does not fit, Box-Agent keeps just the locator with the Skill name, path and instructions for rereading with `get_skill`. If even the locator exceeds the attachment budget, it skips that Skill.
+The `[Invoked Skills]` attachment uses at most `min(25_000, int(target * 0.30))` local tokens, where `target` is the rebuilt request’s input budget. Box-Agent reserves space for locators first, then fits bodies by tier, newest delivery first within each tier. Each body includes all previously delivered lines in source order, with gaps marked for partial reads. There is no per-Skill token cap. If a body does not fit, Box-Agent keeps just the locator with the Skill name, path and instructions for rereading with `get_skill`. If even the locator exceeds the attachment budget, Box-Agent keeps its metadata in the session log and omits it from the model input.
 
 - **Tier 1 (highest priority)** includes explicit selections, pending restores, Skills read or reused this turn and their required dependencies.
 - **Tier 2 (continuation)** includes other visible Skills that unfinished work may still need. An explicit selection leaves no Tier 2 candidates.
-- **Tier 3 (locator only)** covers the remaining history. A Skill also falls into this tier if delivery cannot be verified, its revision, source or path has changed, or current access is denied.
+- **Tier 3 (locator only)** covers the remaining history. This includes historical Skills whose delivery cannot be verified or whose revision, source or path has changed.
+
+If the current read policy denies replay of a Tier 1 Skill or the permission check raises an exception, compaction keeps the Tier 1 locator with `has_body=False`. The body stays out of the request while access is denied and can be restored once the check succeeds.
 
 Only when Tier 2 has candidates does the summary request ask for an optional `<active_skills>` line after `</summary>`. Matching names narrow the candidates. Only `none` clears them all. A missing, malformed or unmatched hint leaves the candidates in recency order. The hint stays out of the stored summary and never triggers a retry on its own. Extra prose outside the summary and hint, or multiple summary blocks, still fails validation.
 

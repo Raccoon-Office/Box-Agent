@@ -486,6 +486,8 @@ class SkillReferenceContext:
         if target is not None:
             attachment_limit = min(attachment_limit, int(target * 0.30))
         for tier, allow_body, identity, locator, record in sorted(sections, key=lambda row: (row[0], not row[1])):
+            if record is not None:
+                identity["order"] = record.order
             # Separate rounded section counts can each undercount by a token.
             locator_cost = count_text_tokens("\n\n" + locator) + 1
             if used_tokens + locator_cost > attachment_limit:

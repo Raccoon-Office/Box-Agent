@@ -1412,11 +1412,36 @@ def _omission_notice(ranges: list[tuple[int, int]], path: PurePath | None) -> Me
 _FALLBACK_HEAD_TEXT = "Earlier conversation context was omitted."
 
 
+def _delivered_skill_name(message: Message) -> str | None:
+    """Recognize a framework Skill reference without loading the Skill runtime."""
+    tool = message.role == "tool" and message.name in ("get_skill", "skill_view") and bool(message.tool_call_id)
+    runtime = message.role == "user" and message.source == "runtime"
+    content = message.content
+    start, end = "[Skill reference]\n", "\n[/Skill reference]"
+    if not ((tool or runtime) and isinstance(content, str) and content.startswith(start) and content.endswith(end)):
+        return None
+    boundary = content.find("\n\n", len(start), -len(end))
+    if boundary < 0:
+        return None
+    try:
+        header = json.loads(content[len(start):boundary])
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(header, dict) or not isinstance(header.get("revision"), str)
+            or not isinstance(header.get("name"), str)
+            or (runtime and header.get("kind") != "runtime_skill_instructions")):
+        return None
+    return header["name"]
+
+
 def _carry_skill_demotions(messages: list[Message], cut: int, new_messages: list[Message]) -> None:
     """Preserve prior demotions across a local cut without adding model-visible locators."""
     demoted = {}
-    for message in messages[:cut]:
-        if not (message.role == "user" and message.source == "runtime" and (
+    for index, message in enumerate(messages):
+        # A later delivery supersedes a demotion on either side of the cut.
+        if demoted and (name := _delivered_skill_name(message)) is not None:
+            demoted.pop(name, None)
+        if index >= cut or not (message.role == "user" and message.source == "runtime" and (
             message.compaction_node in ("summary_head", "fallback_head") or message.name == "invoked_skills"
         )):
             continue
