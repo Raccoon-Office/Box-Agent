@@ -16,7 +16,7 @@ related_skills: [html-templates, hyperframes-video-director]
 1. 核对附件文件名，直接在旁边写一份 plan.json。普通物体第一版只写这份 JSON。用 model 导入原模型或用 parts 做全外形，台面直接用 surface。默认已有影棚、灯光、阴影和环境反射。不要先读引擎源码、调用其他技能、写 JS 或搭第二个场景。
 2. 用 `"$BOX_AGENT_PYTHON" "scripts/make3d.py" plan.json --out output/name.mp4 --archive --check-plan`。改成用户指定文件名。此命令直接运行导演的 three.py make，自动完成逐帧预检、渲染、编码、解码和工程回读。素材在其他目录时加 --assets 目录。无需工程包可省略 --archive。
 3. 一次 inspect_images 看完返回的拼图，核对外形、材质和构图。动作看 subjectMotion 的逐帧实测。airborneStarts 和 landings 分别是离开支撑面、重新接触的首帧，lastMoveFrame 是最后变化帧。不要用压缩像素复算位姿。达标就交付 MP4 和所需的 -source.zip，解压即为可编辑工程。规格与工程内容直接引用命令返回的解码结果和 projectFiles，除非用户另有检查要求，无需再跑 ffprobe、解包或写验证脚本。
-4. 只有未满足的要求才需要返工。保留可用版本，按检查提示或画面定位到计划字段。尺寸、间隙、遮挡、贴图问题先只改对应部件，不换成 JS。用新 --out 导出，对比同帧，没改善就回到较好的计划。最终核对指定文件名。
+4. 只有未满足的要求才需要返工。保留可用版本，按检查提示或画面定位到计划字段。尺寸、间隙、遮挡、贴图问题先只改对应部件，不换成 JS。用新 --out 导出，对比同帧，没改善就回到较好的计划。从同一次成功回执取 MP4 和 -source.zip 成对交付。指定了文件名就先成对移开自己的旧稿，再把选中版本的两份文件一起改名，保留用户原件。不要只替换视频或为了改名重渲。
 
 ```json
 {"width":1280,"height":720,"fps":24,"duration":4,"lockCamera":true,
