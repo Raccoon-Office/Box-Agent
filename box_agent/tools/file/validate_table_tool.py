@@ -82,6 +82,7 @@ class TableCompletionGate:
         self.validation_locks: dict[Path, asyncio.Lock] = {}
         self.contracts: dict[Path, dict] = {}
         self.purpose: str | None = None
+        self.limitations_reported = False
 
     @property
     def required_tools(self) -> tuple[str, ...]:
@@ -119,6 +120,7 @@ class TableCompletionGate:
         return gate
 
     async def include_inputs(self, context: CompletionContext) -> None:
+        self.limitations_reported = False
         latest = next((m.content for m in reversed(context.messages)
                        if m.role == "user" and m.source == "user"), "")
         # A reply may refer to the new name after a move. Its original gate
@@ -210,6 +212,15 @@ class TableCompletionGate:
             return "changed"
         return "validated" if receipt.valid else "invalid"
 
+    def execution_result_reported(self, outcome: str) -> None:
+        self.limitations_reported = outcome != "completed"
+
+    async def check_delivery(self, outputs: set[str]) -> CompletionIssue | None:
+        # Invalid rows in an original input are findings, not an incomplete
+        # operation. The same check already makes that distinction for chat.
+        self.limitations_reported = False
+        return await self.check()
+
     async def check(self) -> CompletionIssue | None:
         """Check every declared table; undone operations outrank advisory findings.
 
@@ -226,6 +237,10 @@ class TableCompletionGate:
                 return issue
             elif issue is not None and advisory is None:
                 advisory = issue
+        if self.limitations_reported:
+            # An accepted partial or blocked report already declares limitations.
+            # Never waive an unfinished write, move or delete above.
+            return None
         if advisory is not None:
             return advisory
         if missing:

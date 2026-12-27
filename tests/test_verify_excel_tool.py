@@ -12,7 +12,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
 import pytest
 
-from box_agent.tools.file.verify_excel_tool import ExcelReview, VerifyExcelTool
+from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
 from box_agent.agent import Agent
 from box_agent.tools.engine.engine import DefaultToolEngine
 
@@ -125,15 +125,11 @@ async def test_reuse_rechecks_current_requirements_and_source_scan(tmp_path, exa
     from box_agent.tool_result_storage import ToolResultStorage
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.completion_checks import CompletionContext
-    from box_agent.tools.execution_result_tool import ExecutionReview
     from box_agent.tools.file.validate_table_tool import ValidateTableTool
 
     validator = ValidateTableTool(str(tmp_path))
     request = Message(role="user", content="按 input.csv 汇总并保留原件")
     gate = await validator.create_completion_gate(CompletionContext((request,), lambda: False))
-    review = ExecutionReview()
-    review.observe_request(request)
-    review.record_criteria(["汇总", "保留原件"])
     fields = {name: {"type": "text"} for name in ["id", "team", "qty", "price", "used"]}
     scan = {"path": "input.csv", "fields": fields}
     tc = ToolInvocationContext(completion_gate=gate)
@@ -147,7 +143,7 @@ async def test_reuse_rechecks_current_requirements_and_source_scan(tmp_path, exa
                 "text_review": {"cells": {"A1": "read me"}, "truncated": True}}
 
     monkeypatch.setattr(tool, "_run", inspect)
-    context = ToolInvocationContext(execution_review=review, capability_gates=(gate,))
+    context = ToolInvocationContext(capability_gates=(gate,))
     first = await tool.invoke(example, context=context)
     evidence = first.raw_output["acceptance"]
     delivered = ToolResultStorage(tmp_path).prepare_delivery(
@@ -157,12 +153,11 @@ async def test_reuse_rechecks_current_requirements_and_source_scan(tmp_path, exa
     )
     assert first.success and delivered.model_content == first.content
     assert delivered.raw_output == json.loads(first.content)
-    assert evidence["criteria"] == {"0": "汇总", "1": "保留原件"}
+    assert "criteria" not in evidence
     assert "groups" in evidence["verified"] and "chart_links" not in evidence["verified"]
     assert "dry_run=false" in str(evidence["review"]) and "截断" in str(evidence["review"])
     assert (await gate.check()).code == "TABLE_VALIDATION_MISSING"
     assert (await validator.invoke(scan, context=tc)).success
-    review.observe_request(Message(role="user", content="继续检查"))
     second = await tool.invoke(example, context=context)
     assert len(calls) == 1 and second.raw_output["reused"] == "report"
     updated = second.raw_output["acceptance"]
@@ -394,7 +389,7 @@ async def test_only_verified_target_is_recorded_and_repeats_are_advisory(tmp_pat
     for _ in range(2):
         outcome = await tool.invoke(args)
         budget.observe_completed_call(tool.name, args, outcome, workspace_dir=str(tmp_path))
-    assert budget.deliverable_verified_since_write == {outputs[0]: True, outputs[1]: False}
+    assert not any(budget.deliverable_verified_since_write.values())  # No visual QA credit.
     assert budget.execution_review.verified == {outputs[0]}
     assert len(budget.pending_deliverable_guidance) == 1
     assert not tool.ends_turn_after_success(outcome)
@@ -488,7 +483,7 @@ async def test_verified_scope_and_text_are_reusable_without_a_second_checker(tmp
     tool = _tool(tmp_path)
     structural = await tool.invoke({"path": path.name})
     assert structural.success
-    assert "逐行" in structural.raw_output["next_step"] and "source" in structural.content
+    assert "逐行" in str(structural.raw_output["acceptance"]["review"]) and "source" in structural.content
     assert "text_review" not in structural.raw_output
     args = {**example, "text_sheet": "Notes"}
     result = await tool.invoke(args)
@@ -502,13 +497,13 @@ async def test_verified_scope_and_text_are_reusable_without_a_second_checker(tmp
         "sheet": "Notes", "cells": {"A1": "An explanation to compare with the rules"}, "truncated": False,
     }
     assert "explanatory text" in report["not_checked"]
-    assert "独立核验" in report["next_step"] and "脚本" in report["next_step"]
-    assert "未满足" in report["next_step"] and "具体缺陷" in report["next_step"]
-    assert "保留" in report["next_step"] and "说明文字" in report["next_step"]
+    assert "next_step" not in report
+    assert "rules" in report["acceptance"]["verified"]
+    assert "说明文字" in str(report["acceptance"]["review"])
     again = await tool.invoke(args)
     assert again.raw_output["reused"] == "report" and again.raw_output["text_review"] == report["text_review"]
     bad = await tool.invoke({**args, "rules": {**example["rules"], "available": "qty + used"}})
-    assert not bad.success and "独立核验" not in bad.raw_output["next_step"]
+    assert not bad.success and bad.raw_output["acceptance"]["failed"]
     missing = await tool.invoke({**args, "text_sheet": "Absent"})
     assert not missing.success and "text_review" not in missing.raw_output
     assert (await tool.invoke(args)).success
@@ -527,38 +522,182 @@ def test_optional_text_readback_marks_truncation(measured, verifier):
 
 
 @pytest.mark.asyncio
-async def test_checker_arguments_need_the_same_inputs_and_read_permission(tmp_path, example, monkeypatch):
+async def test_version_and_permissions_are_checked_on_delivery_and_after_resume(tmp_path, example, monkeypatch):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+
     tool = _tool(tmp_path)
+    context = CompletionContext((), lambda: False)
+    gate = await tool.create_completion_gate(context)
 
     async def worker(directory):
-        return {"status": "valid", "business": {"rows": 2}}
+        return {"status": "valid", "issues": [], "business": {"rows": 2}}
 
     monkeypatch.setattr(tool, "_run", worker)
-    result = await tool.invoke(example)
-    review = ExcelReview(result._inspection_keys[0])
-    code = "book = load_workbook(sys.argv[1]); rows = csv.DictReader(open(sys.argv[2])); assert len(list(rows))"
-    helper = {"path": "scratch/evaluate.py", "content": code}
-    assert not tool.repeats_row_check(review, "write_file", helper)
-
-    def matches(command):
-        return tool.repeats_row_check(review, "bash", {"command": command})
-
-    command = 'cd scratch && python evaluate.py "$OLDPWD/sales.xlsx" "$OLDPWD/input.csv"'
-    assert not matches(command.replace("evaluate", "other"))
-    assert not matches(command.replace("sales.xlsx", "other/sales.xlsx"))
-    assert not matches(command.replace("input.csv", "backup-input.csv"))
-    assert not matches(command + " --expect changed")
-    assert not tool.repeats_row_check(ExcelReview(review.key), "bash", {"command": command})
-    assert matches(command)
-    assert not tool.repeats_row_check(review, "write_file", {**helper, "content": "print(1)"})
-    assert not matches(command)
-    assert not tool.repeats_row_check(review, "write_file", helper)
-    source = tmp_path / example["source"]
-    original, stat = source.read_bytes(), source.stat()
-    source.write_bytes(original.replace(b"0.3", b"0.4"))
-    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    assert not matches(command)
-    source.write_bytes(original)
-    assert matches(command)
+    assert (await tool.invoke(example, context=ToolInvocationContext(completion_gate=gate))).success
+    await gate.check_invocation("publish_artifact", {"path": "sales.xlsx"})
+    gate = await tool.restore_completion_gate(context, json.loads(json.dumps(gate.snapshot())))
+    assert not await gate.check()
+    for name in ("source", "path"):
+        path = tmp_path / example[name]
+        original, stat = path.read_bytes(), path.stat()
+        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+        if name == "path":
+            assert (await tool.invoke({"path": example[name]}, context=ToolInvocationContext(completion_gate=gate))).success
+            assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"  # Rows still refer to original bytes.
+        path.write_bytes(original)
+        assert (await tool.invoke(example, context=ToolInvocationContext(completion_gate=gate))).success
+        assert not await gate.check()
     monkeypatch.setattr(tool, "_validate_readable_file", lambda *a, **kw: "denied")
-    assert not matches(command)
+    assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+
+
+@pytest.mark.asyncio
+async def test_verified_copy_can_replace_output_only_for_the_checked_scope(tmp_path, example, monkeypatch):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+
+    tool = _tool(tmp_path)
+    gate = await tool.create_completion_gate(CompletionContext((), lambda: False))
+    ctx = ToolInvocationContext(completion_gate=gate)
+
+    async def check(directory):
+        return {"status": "valid", "issues": [], "business": {"rows": 2}}
+
+    monkeypatch.setattr(tool, "_run", check)
+    assert (await tool.invoke(example, context=ctx)).success
+    output, checked = tmp_path / example["path"], tmp_path / "checked.xlsx"
+    checked.write_bytes(output.read_bytes() + b"version 2")
+    assert (await tool.invoke({"path": checked.name}, context=ctx)).success
+    shutil.copyfile(checked, output)
+    assert (await gate.check_delivery({output.name})).code == "WORKBOOK_CHECK_STALE"
+    assert (await tool.invoke(dict(example, path=checked.name), context=ctx)).success
+    checked.unlink()
+    assert not await gate.check()
+    (tmp_path / example["source"]).write_text("another version")
+    assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+
+
+def _receipt(path="sales.xlsx"):
+    return {
+        "outcome": "completed", "summary": "ready",
+        "changes": [{"reference": path, "summary": "exported"}],
+        "checks": [{"name": "check", "status": "passed"}],
+        "criteria_evaluations": [
+            {"criterion_index": 0, "status": "passed", "summary": "checked", "evidence": ["all fine"]},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "scope"), [
+    ("formula_error", "structure"), ("saved_cache_mismatch", "structure"),
+    ("missing_formula", "rows"), ("cell_mismatch", "rows"), ("input_mismatch", "rows"),
+    ("chart_mismatch", "chart"), ("invalid_chart_reference", "structure"),
+])
+async def test_current_output_findings_reach_both_completion_paths(tmp_path, example, monkeypatch, code, scope):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    tool = _tool(tmp_path)
+    receipt = ReportExecutionResultTool()
+    tools = {tool.name: tool, receipt.name: receipt}
+    checks = await CompletionChecks.create(tools, CompletionContext((), lambda: False))
+    gate = checks.gates.get(tool.name)
+    context = ToolInvocationContext(completion_gate=gate, capability_gates=tuple(checks.gates.values()))
+    bad = {"code": code, "sheet": "销售", "cell": "F3", "field": "available"}
+    report = {"status": "invalid", "issues": [bad]}
+
+    async def worker(directory):
+        return dict(report)
+
+    monkeypatch.setattr(tool, "_run", worker)
+    failed = await tool.invoke(example, context=context)
+    assert not failed.success
+    uri = (tmp_path / example["path"]).as_uri()
+    assert not (await receipt.invoke(_receipt(uri), context=context)).success
+    rejected = await receipt.invoke(_receipt("./sales.xlsx"), context=context)
+    assert not rejected.success and code in rejected.error
+    issues = await checks.check()
+    assert len(issues) == 1 and code in issues[0].message and issues[0].advisory
+    assert (await receipt.invoke(_receipt("other/sales.xlsx"), context=context)).success
+    assert not await checks.check()
+    assert not (await receipt.invoke(_receipt(), context=context)).success
+    partial = {**_receipt(), "outcome": "partial", "known_limitations": ["F3 needs review"]}
+    assert (await receipt.invoke(partial, context=context)).success
+    assert not await checks.check()
+    report = {"status": "valid", "issues": [], "saved_cache": {"present": 0}}
+    if scope != "structure":
+        assert (await tool.invoke({"path": "sales.xlsx"}, context=context)).success
+        assert not (await receipt.invoke(_receipt(), context=context)).success
+        if scope == "chart":
+            report["business"] = {"rows": 2, "groups": 2}
+            no_chart = {**example, "summary": {k: v for k, v in example["summary"].items() if k != "chart"}}
+            assert (await tool.invoke(no_chart, context=context)).success
+            assert not (await receipt.invoke(_receipt(), context=context)).success
+    report["business"] = {"rows": 2, "groups": 2, "chart": "amount"}
+    assert (await tool.invoke(example, context=context)).success
+    assert (await receipt.invoke(_receipt(), context=context)).success
+    assert not await checks.check()
+
+
+@pytest.mark.asyncio
+async def test_unknown_calculation_or_incomplete_comparison_is_not_a_confirmed_defect(tmp_path, example, monkeypatch):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+
+    tool = _tool(tmp_path)
+    gate = await tool.create_completion_gate(CompletionContext((), lambda: False))
+    context = ToolInvocationContext(completion_gate=gate)
+    reports = iter([
+        {"status": "unverified", "issues": [], "formula_check": {"status": "unverified"}},
+        {"status": "invalid", "business": "incomplete", "issues": [{"code": "invalid_comparison"}]},
+        {"status": "valid", "issues": []},
+        {"status": "valid", "business": {"rows": 2}, "issues": []},
+    ])
+
+    async def run(directory):
+        return next(reports)
+
+    monkeypatch.setattr(tool, "_run", run)
+    for _ in range(2):
+        result = await tool.invoke(example, context=context)
+        assert not result.success and result.raw_output["acceptance"]["failed"] == []
+        assert (await gate.check_delivery({"sales.xlsx"})).code == "WORKBOOK_UNVERIFIED"
+    assert (await tool.invoke({"path": "sales.xlsx"}, context=context)).success
+    assert (await gate.check()).code == "WORKBOOK_UNVERIFIED"
+    assert (await tool.invoke(example, context=context)).success
+    assert not await gate.check()
+
+
+@pytest.mark.asyncio
+async def test_preview_cannot_support_completion_but_diagnosis_of_bad_data_can(tmp_path):
+    from box_agent.schema import Message
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+    from box_agent.tools.file.validate_table_tool import ValidateTableTool
+
+    (tmp_path / "input.csv").write_text("id\nnot-a-number\n")
+    validator = ValidateTableTool(str(tmp_path))
+    gate = await validator.create_completion_gate(CompletionContext(
+        (Message(role="user", content="Diagnose input.csv"),), lambda: False,
+    ))
+    context = ToolInvocationContext(completion_gate=gate, capability_gates=(gate,))
+    scan = {"path": "input.csv", "fields": {"id": {"type": "integer"}}}
+    assert (await validator.invoke({**scan, "dry_run": True}, context=context)).success
+    tool = ReportExecutionResultTool()
+    report = _receipt("notes.md")
+    result = await tool.invoke(report, context=context)
+    assert not result.success and "TABLE_VALIDATION_MISSING" in result.error
+    assert (await gate.check()).code == "TABLE_VALIDATION_MISSING"
+    partial = {**report, "outcome": "partial", "known_limitations": ["Input not scanned."]}
+    assert (await tool.invoke(partial, context=context)).success
+    assert not await gate.check()
+    assert not (await tool.invoke(report, context=context)).success
+    scan_result = await validator.invoke(scan, context=context)
+    assert scan_result.raw_output["data_valid"] is False
+    assert (await tool.invoke(report, context=context)).success

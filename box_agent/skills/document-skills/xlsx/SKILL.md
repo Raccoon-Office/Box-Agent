@@ -7,7 +7,7 @@ license: Proprietary. LICENSE.txt has complete terms
 
 ## New workbooks with tables and formulas
 
-1. Use the original requirements from planning. When using `todo_write`, include short verbatim user clauses in its top-level `criteria` on the first call. Use `validate_table` for original CSV/TSV inputs. A dry run is a preview. Finish the actual scan with the field rules. Keep the baseline inputs unchanged. Derive each requested output from its definition. Limit or round only the specified fields.
+1. Use `validate_table` for original CSV/TSV inputs. A dry run is a preview. Finish the actual scan with the field rules. Keep the baseline inputs unchanged. Derive each requested output from its definition. Limit or round only the specified fields.
 2. Build and save the requested file in one short, self-contained `execute_code` call with openpyxl (24,000 characters maximum). For longer code use one saved script. Use first-row headers, numeric inputs, text IDs, editable formulas, readable widths and native charts. Use stable group labels and formula ranges that survive reordering. Keep explanations as text, especially lines starting with `=`. Explain edge cases from the rules. When citing a row, look up the record ID. Skip unrequested decoration, previews and cache injection.
 3. Print the saved path. Use **`verify_excel` first** for the independent readback. For CSV/TSV models, pass the source, detail sheet, key and rules together. Derive rules from the request independently of the Excel formulas. Add `summary` for group totals and the chart, and `text_sheet` for any explanation sheet. Omit options that do not apply.
 
@@ -20,7 +20,7 @@ license: Proprietary. LICENSE.txt has complete terms
 The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. With only `path` it checks workbook structure and formula errors, leaving business logic unchecked. Add `preserve` with the original .xlsx for append-only edits.
 
 4. Read `acceptance` against the original request. Match headers and rules to each requirement. Use `formulas_by_sheet` for counts. Compare `text_review` with the rules and `boundary_examples` (hypothetical inputs, not original rows). In particular, check whether a stated exception still holds when a second condition applies. Read omitted text only if necessary.
-   - Reuse verified results. No second checker, edits or previews just for reassurance. Before more work, identify the unmet requirement, the evidence and the specific correction. If covered, publish the verified file and report by the original criterion indices with the final reply. Preserve explicitly requested visual checks.
+   - Reuse covered checks for unchanged files. If the request is satisfied, deliver the verified file. Keep explicitly requested visual checks.
    - On a discrepancy use the first cell, formula and source fields to correct the file or arguments. Check the replacement with the same tool. A path-only pass cannot resolve failed row checks. Use `refresh` for volatile formulas.
 
 ### Bind formulas to headers

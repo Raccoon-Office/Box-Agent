@@ -22,7 +22,6 @@ from ...loop_guards import (
 )
 from ..base import ToolInvocationRejected, ToolResult
 from ..execution_result_tool import ExecutionReview, ReportExecutionResultTool
-from ..file.verify_excel_tool import ExcelReview
 from ..skill_tool import GetSkillTool
 from .call_contracts import ToolCallRecord
 from .delivery_review import PublicationDrafts
@@ -75,35 +74,6 @@ _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
 )
 
 
-def _check_observation(text: str) -> bytes | None:
-    """Recognize short check reports and result vectors without retaining their content."""
-    if len(text) > 4096:
-        return None
-    if text.startswith("{"):
-        try:
-            report = json.loads(text)
-        except (ValueError, RecursionError):
-            return None
-        if {"expected", "actual"} <= report.keys() or "issues" in report or "errors" in report:
-            return b"report:" + sha256(json.dumps(report, sort_keys=True).encode()).digest()
-        return None
-    if "[" not in text:
-        return None
-    observation = None
-    for match in re.finditer(r"\[([-+\d., eE]{5,256})\]", text):
-        parts = tuple(part.strip() for part in match[1].split(","))
-        if not 3 <= len(parts) <= 16 or not all(
-            re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", p) for p in parts
-        ):
-            continue
-        if observation is not None and parts != observation:
-            return None  # A second, changing series can be evidence of progress.
-        observation = parts
-    if observation is None:
-        return None
-    return b"vector:" + sha256(",".join(observation).encode()).digest()
-
-
 def _reported_failure(content: str) -> bool:
     """Recognize explicit failures from render probes even when the process exits zero."""
     if not isinstance(content, str):
@@ -136,9 +106,6 @@ class ToolBudgetState:
     search_files_empty_result_limit: int
     logger: logging.Logger | None = None
     has_publish_artifact: bool = True
-    has_verify_excel: bool = field(default=False, kw_only=True)
-    excel_review: ExcelReview | None = field(default=None, init=False)
-    _excel_hint_sent: bool = field(default=False, init=False)
     tool_call_counts: dict[str, int] = field(default_factory=dict)
     tool_call_total: int = 0
     delegated_tool_call_total: int = 0
@@ -156,7 +123,8 @@ class ToolBudgetState:
     _background_probes: dict[str, bytes] = field(default_factory=dict)
     _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
     _check_step: int = 0
-    _check_backoff: dict[str, tuple[int, int]] = field(default_factory=dict)
+    _failure_cooldown: int = 0
+    _failure_delay: int = 16
     _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
@@ -204,9 +172,6 @@ class ToolBudgetState:
         self.input_file_signatures.pop(norm_path, None)
         self.preexisting_images.pop(norm_path, None)
 
-    def _uses_workbook_verifier(self, path: str | Path) -> bool:
-        return self.has_verify_excel and Path(path).suffix.casefold() == ".xlsx"
-
     def observe_generated_files(
         self, changed_files: Mapping[Path, tuple[int, int]], *, workspace_dir: str,
     ) -> None:
@@ -215,16 +180,10 @@ class ToolBudgetState:
             target = resolve_deliverable_path(str(path), workspace_dir)
             if target is None:
                 continue
-            workbook = self._uses_workbook_verifier(path)
-            if workbook or is_visual_deliverable_path(target):
+            if is_visual_deliverable_path(target):
                 self._record_deliverable_write(target, workspace_dir, signature)
-            if workbook and not self._excel_hint_sent:
-                self._excel_hint_sent = True
-                self.pending_deliverable_guidance.append(
-                    "已保存 Excel。优先用 verify_excel 一次完成独立回读，无需自写核验脚本或安装计算器。"
-                    "按原始 CSV/TSV 核对时传 path、source、sheet、key、rules，汇总与图表用 summary，"
-                    "需要核对说明文字可加 text_sheet。"
-                )
+            else:
+                self.record_generated_path(target)
 
     def observe_deliverable_revisions(
         self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]] | None,
@@ -312,18 +271,16 @@ class ToolBudgetState:
                        if getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
                        and getattr(msg, "is_user_request", True)), None)
         if latest is not None:
-            self.execution_review.observe_request(latest)
             self._failed_operations.clear()
             self._stalled_skill_steps = 0
             self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
-            self.excel_review = None
-            self._excel_hint_sent = False
             self._background_probes.clear()
             self._recent_checks.clear()
             self._check_step = 0
-            self._check_backoff.clear()
+            self._failure_cooldown = 0
+            self._failure_delay = 16
             self.last_previews = frozenset()
             self.preview_rounds = 0
         for norm_path in extract_user_referenced_image_paths(
@@ -571,8 +528,7 @@ class ToolBudgetState:
                 allow_fallback=allow_fallback,
             )
         for path in matched:
-            # Rendering a workbook cannot establish or revoke its independent readback.
-            if not self._uses_workbook_verifier(path):
+            if is_visual_deliverable_path(path):
                 self._record_successful_check(path, workspace_dir)
 
     def _record_successful_check(self, path: str, workspace_dir: str | None) -> None:
@@ -605,15 +561,14 @@ class ToolBudgetState:
                 "读到材料不代表验收通过。"
             )
 
-    def _observe_script_checks(
-        self, name: str, args: Mapping[str, Any], result: ToolResult, *, allow_check: bool,
+    def _observe_script_failures(
+        self, name: str, args: Mapping[str, Any], result: ToolResult,
     ) -> None:
-        """Surface recurring evidence across successful edits, never infer pass/fail or block work."""
+        """Count failed commands across intervening edits, including terminal background results."""
         # Starting a job and reading its output can both succeed even if the command fails.
         # Keep only the command digest until the first terminal receipt in this turn.
         probe = None
         success = result.success
-        command = ""
         text = ""
         job = getattr(result, "bash_id", None)
         if name in {"execute_code", "bash"}:
@@ -625,7 +580,8 @@ class ToolBudgetState:
                     self._background_probes.pop(next(iter(self._background_probes)))
                 self._background_probes[job] = probe
                 return
-            text = (getattr(result, "content", "") or "").strip()
+            if not success:
+                text = (getattr(result, "content", "") or "").strip()
         elif name == "bash_output" and job:
             status = getattr(result, "status", None)
             if status in {"failed", "completed", "terminated", "error"}:
@@ -642,62 +598,28 @@ class ToolBudgetState:
                     if old and old.startswith(probe):
                         self._recent_checks.remove(old)
             else:
-                detail = text[-96:] or getattr(result, "error", "") or ""
-                key = probe + sha256(detail.encode("utf-8", errors="replace")).digest()
-            # A successful generator can clear its own failures, but an identical
-            # save receipt says nothing about the contents of successive files.
-            if success and command and allow_check:
-                key = _check_observation(text)
-                if key is None and len(text) >= 96:
-                    command = command.casefold()
-                    # Render probes often append changing page geometry or scratch paths.
-                    preview = "fitz.open(" in command or any(s in command for s in _RENDER_CHECK_SNIPPETS)
-                    sample = text[:96] if preview else text
-                    key = sha256(sample.encode("utf-8", errors="replace")).digest()
+                detail = getattr(result, "error", "") or ""
+                key = probe + sha256((detail + "\0" + text).encode("utf-8", errors="replace")).digest()
         edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
         self._recent_checks.append(_REPAIR_EDIT if edited else key)
         self._check_step += 1
         if key is None:
             return
-        # A repeated check must not consume an unrelated failure warning (or vice versa).
-        channel = "check" if success else "failure"
-        muted_through, delay = self._check_backoff.get(channel, (0, 16))
-        if self._check_step <= muted_through:
+        if self._check_step <= self._failure_cooldown:
             return
         repeated = self._recent_checks.count(key) >= 3
         if not repeated:
             # Repairs can change the traceback on every run of the same failing script.
-            if success or probe is None or _REPAIR_EDIT not in self._recent_checks or sum(
+            if _REPAIR_EDIT not in self._recent_checks or sum(
                 1 for old in self._recent_checks if old and old.startswith(probe)
             ) < 4:
                 return
         # The old observations expire within the first 16-call cooldown.
-        self._check_backoff[channel] = (self._check_step + delay, min(delay * 2, 128))
-        if key.startswith((b"vector:", b"report:")):
-            finding = "同一组数值" if key.startswith(b"vector:") else "相同检查结果"
-            self.pending_deliverable_guidance.append(
-                f"近期三次脚本检查出现{finding}。先对照原始输入和预期值，确认每个引用对应的字段、"
-                "记录和计算步骤。若没有新证据，换一个能区分原因的检查。复用已确认的结果，"
-                "继续核对必要的缺项，不要因数值重复就判定通过。"
-            )
-            return
-        if not repeated:
-            self.pending_deliverable_guidance.append(
-                "近期同一脚本已失败至少四次，报错在变化。先核对目标文件和最早失败的输入。"
-                "区分用户要求与自加的辅助步骤。若反复修补仍无可用结果，保留已有工作，"
-                "尝试在独立副本用更简单的实现先生成完整成品，再用现有工具核验。不要省略必要检查。"
-            )
-            return
-        if not success:
-            self.pending_deliverable_guidance.append(
-                "近期同一脚本调用已三次失败，报错末尾相同。先比较具体报错，区分交付物问题和自检脚本问题。"
-                "只复现首个失败项，核对实际输入和预期值，再决定修改哪一处。"
-                "保留已验证的版本，避免原样重跑整套检查。"
-            )
-            return
+        self._failure_cooldown = self._check_step + self._failure_delay
+        self._failure_delay = min(self._failure_delay * 2, 128)
+        reason = "同一命令近期三次失败，错误相同。" if repeated else "同一命令经修改后仍有四次失败。"
         self.pending_deliverable_guidance.append(
-            "近期三次脚本返回了相同内容或相同的预览开头。复用已有证据，只补查尚未覆盖的要求。"
-            "若仍有具体错误，请针对它换一种检查或修复方法。需求已满足就保留已验证的版本并交付。"
+            reason + "先区分产物缺陷和检查本身出错，再针对首个差异调整。"
         )
 
     def observe_completed_call(
@@ -711,18 +633,12 @@ class ToolBudgetState:
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
-        self._observe_script_checks(tool_name, arguments, result, allow_check=allow_render_check)
+        self._observe_script_failures(tool_name, arguments, result)
         self.publication_drafts.observe(tool_name, arguments, result)
         self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         keys = getattr(result, "_inspection_keys", ())
         if keys and result.success:
             self._observe_inspection(tool_name, keys)
-        if tool_name == "verify_excel":
-            self._excel_hint_sent = True
-            self.excel_review = (
-                ExcelReview(keys[0]) if result.success and keys and arguments.get("rules")
-                and isinstance((result.raw_output or {}).get("business"), dict) else None
-            )
         domain, outcome = extract_blocked_external_domain(
             tool_name, arguments, result
         )
@@ -778,15 +694,6 @@ class ToolBudgetState:
         if not self.deliverable_verified_since_write:
             return
 
-        if tool_name == "verify_excel":
-            inspected = resolve_deliverable_path(arguments.get("path"), workspace_dir)
-            if inspected is not None and inspected in self.deliverable_verified_since_write:
-                if result.success and keys:
-                    self._record_successful_check(inspected, workspace_dir)
-                else:
-                    self.deliverable_verified_since_write[inspected] = False
-            return
-
         # A failed command may have no post-run snapshot. Only granting a
         # successful check requires evidence that the invocation made no edits.
         if tool_name in {"bash", "execute_code"}:
@@ -797,7 +704,7 @@ class ToolBudgetState:
                     for path in match_verified_deliverables(
                         self.deliverable_verified_since_write, hints, allow_fallback=False,
                     ):
-                        if not self._uses_workbook_verifier(path):
+                        if is_visual_deliverable_path(path):
                             self.deliverable_verified_since_write[path] = False
                 elif allow_render_check:
                     self._mark_deliverables_verified(

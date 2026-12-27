@@ -32,9 +32,8 @@ def test_todo_contract_has_no_policy_switch(tools):
     assert {"enable_plan", "todo_active_policy"}.isdisjoint(ToolsConfig.model_fields)
     params = tools.write.to_schema()["input_schema"]
     assert params == tools.write.to_openai_schema()["function"]["parameters"]
-    assert set(params["properties"]) == {"action", "todos", "criteria"}
+    assert set(params["properties"]) == {"action", "todos"}
     assert params["required"] == ["action", "todos"]
-    assert params["properties"]["criteria"]["maxItems"] == 50
     assert "Omit on create" in params["properties"]["todos"]["items"]["properties"]["id"]["description"]
     description = tools.write.description
     assert "plan_write" not in description
@@ -53,14 +52,14 @@ def test_todo_contract_has_no_policy_switch(tools):
 async def test_first_zero_and_zero_during_handoff(tools):
     reminder = "No task is in_progress. Mark the next task in_progress when you start it."
     initial = await create(tools, "pending", "pending")
-    assert initial.success and reminder in initial.model_context
+    assert initial.success and reminder not in initial.model_context
     assert initial.raw_output["summary"]["in_progress"] == 0
     assert (await update(tools, {"id": "1", "status": "in_progress"})).success
     complete = {"id": "1", "status": "completed"}
     activate = {"id": "2", "status": "in_progress"}
     result = await update(tools, complete)
     assert result.success and tools.store.get("2")["status"] == "pending"
-    assert reminder in result.model_context
+    assert reminder not in result.model_context
     assert (await update(tools, activate)).success
     final = await update(tools, {"id": "2", "status": "completed"})
     assert final.success and final.raw_output["summary"]["completed"] == 2
@@ -153,8 +152,8 @@ async def test_todo_sources_survive_status_changes_previews_and_session_recovery
         result = await writer.invoke({"action": "update", "todos": [
             {"id": "3", "status": "cancelled", "reason": "Unrequested"},
         ]})
-        assert result.success and "No open tasks" in result.model_context
-        assert "unmet" in result.model_context and "defect" in result.model_context
+        assert result.success and result.raw_output["summary"]["pending"] == 0
+        assert "Otherwise deliver" not in result.model_context
     finally:
         reopened.close()
 
@@ -266,7 +265,7 @@ async def test_no_active_when_last_available_task_blocks(tools):
     result = await update(tools, block, {"id": "2", "status": "blocked", "reason": "Dependency"})
     assert result.success and result.raw_output["summary"]["blocked"] == 2
     assert result.raw_output["summary"]["in_progress"] == 0
-    assert "Only blocked work remains" in result.model_context
+    assert "Missing input" in result.model_context and "Dependency" in result.model_context
     assert "Mark the next task" not in result.model_context
 
 

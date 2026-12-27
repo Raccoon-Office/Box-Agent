@@ -1448,7 +1448,7 @@ def test_near_limit_reserves_verification_before_the_actual_tool_cutoff():
     assert "旧版" in exhausted and "未验证" in exhausted
 
 
-def test_recurrent_script_evidence_survives_successful_intervening_work():
+def test_shared_preview_prefix_does_not_trigger_repair_guidance():
     budget = ToolBudgetState({}, None, None, 3)
     evidence = "Category totals and monthly figures\n" + "Sales   17.00\n" * 8
     for index in range(3):
@@ -1457,22 +1457,8 @@ def test_recurrent_script_evidence_survives_successful_intervening_work():
             "execute_code", {"code": f"fitz.open('preview-{index}.pdf')"},
             ToolResult(success=True, content=evidence + f"\npage {index}"),
         )
-    assert len(budget.pending_deliverable_guidance) == 1
-    assert "开头" in budget.pending_deliverable_guidance[0]
+    assert not budget.pending_deliverable_guidance
     assert not budget.deliverable_verified_since_write
-    budget.pending_deliverable_guidance.clear()
-    for _ in range(8):
-        budget.observe_completed_call("execute_code", {"code": "fitz.open('old.pdf')"},
-                                      ToolResult(success=True, content=evidence))
-    assert not budget.pending_deliverable_guidance
-    budget.sync_user_messages([Message(role="user", content="Now check another file")])
-    for _ in range(2):
-        budget.observe_completed_call("execute_code", {"code": "fitz.open('new.pdf')"},
-                                      ToolResult(success=True, content=evidence))
-    assert not budget.pending_deliverable_guidance
-    budget.observe_completed_call("execute_code", {"code": "fitz.open('new.pdf')"},
-                                  ToolResult(success=True, content=evidence))
-    assert len(budget.pending_deliverable_guidance) == 1
 
 
 def test_distinct_checks_and_short_success_messages_do_not_trigger_loop_feedback():
@@ -1577,7 +1563,7 @@ def test_background_success_resets_failures_and_stale_receipts_are_ignored():
     assert not budget.pending_deliverable_guidance
 
 
-def test_numeric_probe_results_survive_changing_labels_but_not_changing_values():
+def test_repeated_numbers_do_not_imply_repeated_work():
     budget = ToolBudgetState({}, None, None, 3)
     for n in range(6):
         budget.observe_completed_call(
@@ -1590,12 +1576,12 @@ def test_numeric_probe_results_survive_changing_labels_but_not_changing_values()
             "execute_code", {"code": f"recheck({n})"},
             ToolResult(success=True, content=f"variant {n} [4,12,1,5]\nother [4, 12, 1, 5]"),
         )
-    assert "数值" in budget.pending_deliverable_guidance.pop()
+    assert not budget.pending_deliverable_guidance
     assert not budget.deliverable_verified_since_write
     assert budget.reserve("execute_code", {"code": "recheck(4)"}) == (True, None)
 
 
-def test_short_check_reports_are_compared_across_scripts_and_reset_each_turn():
+def test_equal_json_from_distinct_scripts_does_not_imply_repeated_work():
     budget = ToolBudgetState({}, None, None, 3)
     for n in range(5):
         if n == 2:
@@ -1605,7 +1591,7 @@ def test_short_check_reports_are_compared_across_scripts_and_reset_each_turn():
             "execute_code", {"code": f"check({n})"},
             ToolResult(success=True, content='{"expected": 30, "actual": 7}'),
         )
-    assert "检查结果" in budget.pending_deliverable_guidance.pop()
+    assert not budget.pending_deliverable_guidance
 
 
 def test_generated_output_still_resolves_prior_failures_without_counting_as_a_check():
@@ -1621,7 +1607,7 @@ def test_generated_output_still_resolves_prior_failures_without_counting_as_a_ch
 
 
 @pytest.mark.parametrize("failure_first", [False, True])
-def test_repeated_checks_and_failures_have_independent_history_and_cooldown(failure_first):
+def test_repeated_check_output_neither_masks_nor_creates_failures(failure_first):
     budget = ToolBudgetState({}, None, None, 3)
     failed = ToolResult(success=False, content="bad sheet")
     report = ToolResult(success=True, content='{"expected": 1, "actual": 0}')
@@ -1630,9 +1616,7 @@ def test_repeated_checks_and_failures_have_independent_history_and_cooldown(fail
         command = "python build.py" if result is failed else "python check.py"
         budget.observe_completed_call("bash", {"command": command}, result, allow_render_check=result.success)
     notices = budget.pending_deliverable_guidance
-    assert len(notices) == 2
-    assert "三次失败" in notices[0 if failure_first else 1]
-    assert "检查结果" in notices[1 if failure_first else 0]
+    assert len(notices) == 1 and "三次失败" in notices[0]
     assert budget.reserve("bash", {"command": "python build.py"}) == (True, None)
 
 

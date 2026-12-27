@@ -269,12 +269,10 @@ discretionary improvement. An optional improvement does not gate delivery.
 This label is set on creation and conveys no authorization or proof of completion.
 Omit it on updates. Treat missing or unfamiliar labels as unspecified.
 
-For file tasks the first `todo_write` call may include a top-level `criteria`
-list of short excerpts from the user's request. These are run-local acceptance
-criteria, separate from the host's todo items. The final execution report uses
-the zero-based indices returned to the model. Subsequent plans may append
-omitted excerpts. After a new user instruction, the model can restate the
-still-applicable excerpts along with the new ones. Clients need no migration.
+Todo items track progress only. The original request and subsequent user
+corrections remain authoritative. Older calls with top-level `criteria`
+are accepted for compatibility. These excerpts do not define or renumber
+acceptance criteria in the host's execution report.
 
 A blocked or cancelled item carries a `reason`. Historical tasks can also have a
 `priority`. Filtered and single-item reads return the full snapshot in

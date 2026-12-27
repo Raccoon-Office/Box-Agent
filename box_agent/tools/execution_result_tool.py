@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..input_context import original_request
 from .base import Tool, ToolInvocationContext, ToolResult
+from .completion_checks import CompletionContext, CompletionIssue
 
 _OUTCOMES = ("completed", "partial", "blocked", "needs_input")
 _CHANGE_KINDS = ("code", "document", "design", "configuration", "other")
@@ -64,7 +63,7 @@ def _json_report(content: str) -> dict[str, Any]:
 
 @dataclass
 class ExecutionReview:
-    """Keep request excerpts and failed checks separate from the mutable work plan."""
+    """Record explicitly failed checks independently of the mutable work plan."""
 
     pending: dict[str, set[str]] = field(default_factory=dict)
     verified: set[str] = field(default_factory=set)
@@ -73,47 +72,24 @@ class ExecutionReview:
     recovered: set[str] = field(default_factory=set)
     # Next line expected from a paged read of each output.
     _read_to: dict[str, int] = field(default_factory=dict)
-    criteria: list[str] = field(default_factory=list)
-    _request: str = field(default="", repr=False)
-    _earlier_criteria: set[str] = field(default_factory=set)
-    _defects: dict[str, str] = field(default_factory=dict)
-    _workspace: str = ""
 
-    def _output_key(self, reference: str) -> str:
-        return os.path.normcase(os.path.normpath(os.path.join(self._workspace, reference)))
+    _acknowledged: bool = False
 
-    def observe_request(self, message: Any) -> None:
-        """Only the user's text can anchor criteria, not injected context or attachments."""
-        facts = getattr(message, "input_facts", None) or {}
-        blocks = facts.get("blocks", getattr(message, "content", ""))
-        text = blocks if isinstance(blocks, str) else "\n".join(
-            b["text"] for b in blocks or () if isinstance(b, dict) and b.get("type") == "text"
-        )
-        request = original_request(text, facts.get("context", {}))
-        if request != self._request:
-            # A correction may retire an old requirement. Allow unchanged excerpts
-            # to be carried forward explicitly without binding a stale checklist.
-            self._earlier_criteria = set(self.criteria)
-            self._request = request
-            self.criteria.clear()
+    async def check(self) -> CompletionIssue | None:
+        if self.pending and not self._acknowledged:
+            return CompletionIssue(
+                "REQUIRED_CHECK_UNRESOLVED",
+                f"{next(iter(self.pending))}: 仍有未解决的必需检查，请提交复验结果或如实报告限制。",
+                advisory=True,
+            )
+        return None
 
-    def record_criteria(self, excerpts: list[str]) -> str:
-        """Append omissions without renumbering or promoting a self-selected task."""
-        ignored = False
-        for excerpt in excerpts:
-            quote = excerpt.strip()
-            if quote in self.criteria:
-                continue
-            if (not quote or len(self.criteria) >= 50
-                    or (quote not in self._request and quote not in self._earlier_criteria)):
-                ignored = True
-                continue
-            self.criteria.append(quote)
-        note = "未采纳非用户原话、空白或超出上限的条目。核对原始要求，不要为此重建待办。" if ignored else ""
-        if not self.criteria:
-            return note
-        numbered = json.dumps(dict(enumerate(self.criteria)), ensure_ascii=False)
-        return note + "用户验收条目（与待办编号无关，补漏只追加），最终按这些 criterion_index 逐项提供证据。\n" + numbered
+    def snapshot(self) -> dict:
+        # Recheck on resume. Never save command strings or unconfirmed passes.
+        return {"pending": {name: sorted(refs) for name, refs in self.pending.items()}}
+
+    def execution_result_reported(self, outcome: str) -> None:
+        self._acknowledged = True
 
     def _invalidate(self) -> None:
         """A possible edit makes earlier inspections and passing reruns stale."""
@@ -141,14 +117,6 @@ class ExecutionReview:
         elif name in {"read_file", "validate_table", "verify_excel", "inspect_images"}:
             refs = self._matching(args.get("image_paths") or [args.get("path")], workspace)
             meta = getattr(result, "raw_output", None) or {}
-            if name == "verify_excel" and isinstance(args.get("path"), str):
-                self._workspace = workspace or ""
-                path = self._output_key(args["path"])
-                problem = (meta.get("acceptance") or {}).get("defect")
-                if problem:
-                    self._defects[path] = problem
-                elif result.success and meta.get("saved_cache") is not None:
-                    self._defects.pop(path, None)
             if not result.success:
                 self.verified -= refs
             elif name == "read_file":
@@ -201,6 +169,7 @@ class ExecutionReview:
                 self.verified.add(ref)
 
     def review(self, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
+        self._acknowledged = False
         checks = arguments.get("checks") or []
         outputs = {c["reference"] for c in arguments.get("changes") or []}
         for check in checks:
@@ -215,20 +184,6 @@ class ExecutionReview:
                     self.recovered.clear()
         if arguments["outcome"] != "completed" or not result.success:
             return result
-        if self.criteria:
-            reported = {item["criterion_index"] for item in arguments["criteria_evaluations"]}
-            missing = {i: text for i, text in enumerate(self.criteria) if i not in reported}
-            extra = sorted(reported - set(range(len(self.criteria))))
-            if missing or extra:
-                return ToolResult(success=False, error=(
-                    f"按首次规划的 criterion_index 核对。漏报 {json.dumps(missing, ensure_ascii=False)}，"
-                    f"未登记编号 {extra}。已有证据直接复用，只补查缺项。尚未满足时如实报告 partial。"
-                ))
-        for path in outputs:
-            if problem := self._defects.get(self._output_key(path)):
-                return ToolResult(success=False, error=(
-                    f"{path} 最近一次核验有明确问题：{problem}。请修复后核验当前文件，或报告 partial 和限制。"
-                ))
         if not self.pending:
             return result
         passed = {
@@ -269,17 +224,31 @@ class ReportExecutionResultTool(Tool):
     partial_supported: bool = True
     uses_invocation_context = True
 
+    async def create_completion_gate(self, context: CompletionContext) -> ExecutionReview:
+        return ExecutionReview()
+
+    async def restore_completion_gate(self, context: CompletionContext, state: dict) -> ExecutionReview:
+        return ExecutionReview(pending={name: set(refs) for name, refs in state["pending"].items()})
+
     async def _invoke_validated(
         self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
     ) -> ToolResult:
         result = await super()._invoke_validated(arguments, context=context)
-        if context is not None and context.execution_review is not None:
-            result = context.execution_review.review(arguments, result)
+        if context is not None and result.success and arguments["outcome"] == "completed":
+            outputs = {change["reference"] for change in arguments["changes"]}
+            for gate in context.capability_gates:
+                check = getattr(gate, "check_delivery", None)
+                if check is not None and (issue := await check(outputs)) is not None:
+                    return ToolResult(success=False, error=f"{issue.code}: {issue.message}")
+        if context is not None:
+            review = context.execution_review or context.completion_gate
+            if isinstance(review, ExecutionReview):
+                result = review.review(arguments, result)
         if result.success and context is not None:
             for gate in context.capability_gates:
                 reported = getattr(gate, "execution_result_reported", None)
                 if reported is not None:
-                    reported()
+                    reported(arguments["outcome"])
         return result
 
     @property

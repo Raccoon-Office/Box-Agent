@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..session_log import run_session_write
-from .base import Tool, ToolInvocationContext, ToolResult
+from .base import Tool, ToolResult
 
 if TYPE_CHECKING:
     from ..session_log import SessionLog
@@ -308,7 +308,6 @@ class TodoStore:
 class TodoWriteTool(Tool):
     """Append tasks or update existing tasks by ID in one validated batch."""
 
-    uses_invocation_context = True
 
     def __init__(self, store: TodoStore):
         self._store = store
@@ -351,11 +350,6 @@ class TodoWriteTool(Tool):
             "required": ["action", "todos"],
             "properties": {
                 "action": {"type": "string", "enum": ["create", "update"]},
-                "criteria": {
-                    "type": "array", "maxItems": 50, "items": {"type": "string", "maxLength": 240},
-                    "description": "First plan: short verbatim user excerpts, one per deliverable requirement. "
-                                   "Zero-based criterion_index, independent of todo IDs. Later only append omissions.",
-                },
                 "todos": {
                     "type": "array", "minItems": 1,
                     "items": {
@@ -365,7 +359,7 @@ class TodoWriteTool(Tool):
                             "task": {"type": "string", "description": "Required for create."},
                             "source": {
                                 "type": "string", "enum": list(_VALID_SOURCES),
-                                "description": "On create: user request, required step or fix, or optional enhancement.",
+                                "description": "Optional planning label only.",
                             },
                             "status": {
                                 "type": "string", "enum": list(_VALID_STATUSES),
@@ -378,12 +372,11 @@ class TodoWriteTool(Tool):
             },
         }
 
-    async def _invoke_validated(self, arguments: dict, *, context: ToolInvocationContext | None) -> ToolResult:
-        result = await self.execute(arguments["action"], arguments["todos"])
-        if result.success and context is not None and context.execution_review and arguments.get("criteria"):
-            note = context.execution_review.record_criteria(arguments["criteria"])
-            result.model_context = (note + "\n" + result.model_context)[:_MAX_TODO_MODEL_CONTEXT_CHARS]
-        return result
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        # Older plans included model-selected quotes. They never change the user's request.
+        if "criteria" in arguments:
+            return {key: value for key, value in arguments.items() if key != "criteria"}
+        return arguments
 
     async def execute(self, action: str, todos: list[dict]) -> ToolResult:
         try:
@@ -396,21 +389,8 @@ class TodoWriteTool(Tool):
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}
         summary = snapshot["summary"]
-        actionable = [item for item in items if item["status"] in ("pending", "in_progress")]
-        if actionable and all(item.get("source") == "optional" for item in actionable):
-            hint = ("Optional work is not a delivery requirement. Cancel unnecessary enhancements with a reason. "
-                    "Check any blocked requirements separately.")
-        elif summary["in_progress"]:
-            hint = "Verify actual work before completing it and select the next task."
-        elif summary["pending"]:
-            hint = "No task is in_progress. Mark the next task in_progress when you start it."
-        elif summary["blocked"]:
-            hint = "Only blocked work remains. Review alternatives or report what is needed."
-        else:
-            hint = ("No open tasks. Compare existing evidence with the request. Add work only for an unmet "
-                    "requirement or a concrete defect. Otherwise deliver the verified result.")
         preview = _todo_snapshot_preview(snapshot)
-        context = f"Todo {action} succeeded. {summary}\n{hint}\n"
+        context = f"Todo {action} succeeded. {summary}\n"
         omitted_hint = "Use todo_read for omitted tasks."
         for item in preview["items"]:
             line = json.dumps(item, ensure_ascii=False) + "\n"

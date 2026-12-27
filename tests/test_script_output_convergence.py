@@ -553,17 +553,16 @@ async def test_repeated_save_receipts_are_not_independent_checks(tmp_path, name)
         name: ScriptTool(name, tmp_path, handler=generate), verifier.name: verifier,
     }, tmp_path)
     assert events[-1].stop_reason == "end_turn"
-    assert engine._budget.script_revisions[str(output)] == 2
-    assert not engine._budget.deliverable_verified_since_write[str(output)]
-    assert "check" not in engine._budget._check_backoff
+    assert str(output) not in engine._budget.deliverable_repair_rounds
+    assert str(output) not in engine._budget.deliverable_verified_since_write
     notices = [str(m.content) for m in llm.requests[-1] if m.role == "user"]
-    assert sum("已多次改写" in text for text in notices) == 1
+    assert not any("已多次改写" in text or "已保存 Excel" in text for text in notices)
     assert not any("三次脚本" in text or "预览开头" in text for text in notices)
 
 
 @pytest.mark.parametrize("rendered", [False, True])
 def test_render_does_not_create_or_erase_workbook_check(tmp_path, rendered):
-    state = ToolBudgetState({}, None, None, 3, has_verify_excel=True)
+    state = ToolBudgetState({}, None, None, 3)
     book = str(tmp_path / "stock.xlsx")
     state.deliverable_verified_since_write[book] = not rendered
     state.observe_completed_call(
@@ -574,7 +573,7 @@ def test_render_does_not_create_or_erase_workbook_check(tmp_path, rendered):
 
 
 @pytest.mark.asyncio
-async def test_workbook_repair_feedback_survives_failed_preview_without_crediting_a_render(tmp_path, monkeypatch):
+async def test_workbook_checks_are_independent_of_visual_repairs_and_previews(tmp_path, monkeypatch):
     from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
 
     book = tmp_path / "stock.xlsx"
@@ -613,11 +612,9 @@ async def test_workbook_repair_feedback_survives_failed_preview_without_creditin
     }, tmp_path)
     assert checks == [b"xx", b"xxx", b"xxxx", b"xxxxx"]
     assert events[-1].stop_reason == "end_turn"
-    assert engine._budget.deliverable_repair_rounds[str(book)] == 3
-    assert "轮检验与修补" not in str(llm.requests[8])
-    assert "2 轮检验与修补" in str(llm.requests[9])
-    notices = [str(m.content) for m in llm.requests[-1] if "轮检验与修补" in str(m.content)]
-    assert len(notices) == 1 and "核验范围" in notices[0] and "像素" not in notices[0]
+    assert str(book) not in engine._budget.deliverable_repair_rounds
+    assert not any("轮检验与修补" in str(m.content) or "无需继续调整样式" in str(m.content)
+                   for m in llm.requests[-1])
 
 
 def test_revision_notice_does_not_consume_later_visual_repair_notice(tmp_path):
@@ -1038,7 +1035,7 @@ def test_explicit_failure_revokes_only_the_checked_file(tmp_path, content):
     "rows", "structure", "invalid", "unverified", "workbook_changed", "source_changed",
     "other_workbook", "text_check", "no_tool",
 ])
-async def test_generated_excel_review_is_specific_to_the_saved_inputs(tmp_path, monkeypatch, case):
+async def test_script_content_never_triggers_a_workbook_verdict(tmp_path, monkeypatch, case):
     from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
 
     output, source = tmp_path / "sales.xlsx", tmp_path / "orders.csv"
@@ -1077,11 +1074,25 @@ async def test_generated_excel_review_is_specific_to_the_saved_inputs(tmp_path, 
     if case == "text_check":
         cmd = "print(load_workbook('sales.xlsx')['Notes']['A1'].value)"
     steps.extend(call("bash", index+1, version=index, command=cmd) for index in (1, 2))
-    llm = ScriptedLLM([*steps, "Done."])
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    receipt = ReportExecutionResultTool()
+    tools[receipt.name] = receipt
+    fallback = case in ("workbook_changed", "source_changed", "invalid", "unverified")
+    steps.append("Done.")
+    if fallback:
+        steps.append(call(receipt.name, 5, outcome="partial", summary="Draft",
+                          changes=[{"reference": output.name, "summary": "Created"}],
+                          known_limitations=["Not verified"]))
+    llm = ScriptedLLM(steps)
     engine, events = await run_with_engine(llm, tools, tmp_path)
+    assert len(llm.requests) == len(steps)
+    if fallback:
+        assert "WORKBOOK_" in str(llm.requests[-1])
+        assert events[-1].final_content == "Draft"
     assert executed == [0, 1, 2] and events[-1].stop_reason == "end_turn"
-    assert ("verify_excel" in str(llm.requests[1])) == (case != "no_tool")
+    assert "已保存 Excel" not in str(llm.requests[1])
     if case != "no_tool":
         assert str(output) in engine._budget.generated_paths
     notices = [msg for msg in llm.requests[-1] if "本轮已按原始数据" in str(msg.content)]
-    assert len(notices) == int(case == "rows")
+    assert not notices

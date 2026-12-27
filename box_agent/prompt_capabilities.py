@@ -71,10 +71,7 @@ _SCHEMA_NOTE = "参数和状态转换以当前工具 schema 为准。"
 _TODO_GUIDANCE = (
     "对于包含 3 个及以上独立步骤的任务、用户提出的多项任务或明确的清单要求，"
     "主动使用 `todo_write` 跟踪进度。执行中发现任务复杂时及时补建。"
-    "首次规划文件交付时同时填顶层 criteria，逐项摘录用户原文中要交付的结果和限制，省略实现步骤。"
-    "与待办分开，按返回的零起始编号逐项核对，只补漏项。用户更正时以最新要求为准。"
-    "创建时每项填 task 和 status，省略 id。用 source 标明用户要求(user)、必要步骤或修复(required)、自选优化(optional)。"
-    '自选优化不作为交付前提。更新时每项带上返回的编号，例如 {"id":"1","status":"completed"}。'
+    '创建时每项填 task 和 status，省略 id。更新时使用返回的编号，例如 {"id":"1","status":"completed"}。'
     "开始一项工作前标记进行中，完成后立即更新，不要在最后集中补记。"
     "最终回复前核对清单与实际进度是否一致。"
 )
@@ -217,11 +214,6 @@ def render_code_search_tools(tools: Collection[str] | None) -> str:
 
 
 def _render_tabular_processing(tools: Collection[str] | None) -> str:
-    excel = (
-        "\n- 公式工作簿保存后先用 `verify_excel`。按原始数据和字段规则逐行比对通过，"
-        "已覆盖的项目就完成了回读和独立核验，不再另写脚本复算。仅传路径不核对业务值。"
-        if _has(tools, "verify_excel") else ""
-    )
     validation = (
         # Parameter, role and file-operation details live only in the
         # validate_table schema; the system prompt states when it is required.
@@ -251,7 +243,7 @@ def _render_tabular_processing(tools: Collection[str] | None) -> str:
         "生成后对全部最终产物做一轮完整回读，核对记录数、关键汇总及全部数值、正负号、单位、分母和舍入口径；"
         "该轮同时满足保存后和交付前的核验，产物和输入未改变且验收项已覆盖时不重复读回。"
         "新增数字须先补计算与断言；校验覆盖全部数值结论，发现不一致先修复并复核受影响内容。"
-        + validation + excel
+        + validation
     )
 
 

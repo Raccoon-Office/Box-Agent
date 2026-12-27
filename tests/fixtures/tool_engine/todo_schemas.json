@@ -46,15 +46,6 @@
               "update"
             ]
           },
-          "criteria": {
-            "type": "array",
-            "maxItems": 50,
-            "items": {
-              "type": "string",
-              "maxLength": 240
-            },
-            "description": "First plan: short verbatim user excerpts, one per deliverable requirement. Zero-based criterion_index, independent of todo IDs. Later only append omissions."
-          },
           "todos": {
             "type": "array",
             "minItems": 1,
@@ -77,7 +68,7 @@
                     "required",
                     "optional"
                   ],
-                  "description": "On create: user request, required step or fix, or optional enhancement."
+                  "description": "Optional planning label only."
                 },
                 "status": {
                   "type": "string",

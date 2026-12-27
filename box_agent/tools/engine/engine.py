@@ -36,12 +36,11 @@ from ...session_log import SessionLogDurabilityError, run_session_io, run_sessio
 from ...session_trace import emit_session_trace
 from ..background_delegation import current_jobs, wait_instruction
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
-from ..execution_result_tool import ReportExecutionResultTool
+from ..execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ExecutionReview, ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..bash_tool import BashTool
 from ..file_tools import WriteTool
-from ..file.verify_excel_tool import VerifyExcelTool
 from ..image_generation_tool import GenerateImageTool
 from ..browser_result_adapter import (
     _prepare_browser_snapshot_output, _prepare_browser_screenshot_output,
@@ -170,8 +169,10 @@ class DefaultToolEngine:
             search_files_empty_result_limit=options.search_files_empty_result_limit,
             logger=_log,
             has_publish_artifact="publish_artifact" in self._tools,
-            has_verify_excel="verify_excel" in self._tools,
         )
+        review = context.completion_gates.get(EXECUTION_RESULT_TOOL_NAME)
+        if isinstance(review, ExecutionReview):
+            self._budget.execution_review = review
         self._budget.sync_user_messages(
             context.messages, workspace_dir=context.workspace_dir
         )
@@ -473,6 +474,7 @@ class DefaultToolEngine:
             deletion_denials=self._deletion_denials,
             completion_gate=self._context.completion_gates.get(call.name),
             execution_review=self._budget.execution_review,
+            was_generated=self._budget.generated_paths.__contains__,
             capability_gates=tuple(self._context.completion_gates.values()),
             managed_browser_click_requested=self._context.managed_browser_click_requested,
             browser_qa_budget=self._budget if call.name == "browser_repl_js" else None,
@@ -600,18 +602,6 @@ class DefaultToolEngine:
         self._budget.record_delegated_tool_budget(call.name, result.raw_output, call.call_id)
         self._wait_guidance.observe(call.name, call.arguments, result)
         if call.executed:
-            if self._budget.excel_review and (
-                call.name in {"bash", "execute_code"} or (call.name == "write_file" and result.success)
-            ):
-                verifier = self._tools.get("verify_excel")
-                if isinstance(verifier, VerifyExcelTool) and await _discover_files(
-                    verifier.repeats_row_check, self._budget.excel_review, call.name, call.arguments,
-                ):
-                    self._budget.excel_review = None
-                    self._budget.pending_deliverable_guidance.append(
-                        "本轮已按原始数据逐行核验过这份工作簿，文件和输入未变。请复用 verify_excel 已通过的项目。"
-                        "如果脚本只重复这些计算，无需继续调试。请继续处理新证据、不同规则或尚未覆盖的要求。"
-                    )
             if call.screenshot_target is not None and result.success:
                 self._budget.record_generated_path(
                     str(call.screenshot_target.resolve(strict=False))

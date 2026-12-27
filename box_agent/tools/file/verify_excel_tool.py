@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 import shutil
 import sys
 import tempfile
 
 from ...resource_paths import bundled_resource_dir
 from ..base import ToolInvocationContext, ToolResult
+from ..completion_checks import CompletionContext, CompletionIssue
 from ..jupyter_tool import _communicate_sandbox_process, _create_sandbox_process
 from .read_tool import ReadTool
 from .table_validation import _open_regular, fingerprint
@@ -27,47 +28,179 @@ class _Evidence:
     workbook: str
     report: str
     calculation: bytes | None
-    inputs: tuple[tuple[str, Path, str], ...]
 
 
-@dataclass
-class ExcelReview:
-    """One turn's reminder, including a possible checker awaiting its file arguments."""
-
-    key: bytes
-    helper: str = ""
-    missing: tuple[int, ...] = ()
+def _findings(report: dict) -> list[dict]:
+    # A malformed comparison does not prove that the workbook is wrong.
+    return [issue for issue in report.get("issues", ()) if issue.get("code") != "invalid_comparison"]
 
 
-def _next_step(report: dict) -> str:
-    if report["status"] != "valid":
-        if any(issue.get("code") == "saved_cache_mismatch" for issue in report["issues"]):
-            return ("原件已有的公式缓存与重算值或类型不一致。若重算正确，请在生成时移除错误缓存或写入正确数值，"
-                    "保留公式，勿用全表合计填充各组。复验修改后的文件。")
-        return ("本次未通过。先核对 issues 和 formula_check 中的首个差异，修正文件或参数后再用 "
-                "verify_excel 核对。仅传路径无法复核业务规则。")
-    if not isinstance(report.get("business"), dict):
-        return ("结构检查通过，未做业务逐行比对。若需核对原始数据，直接给 verify_excel 补 "
-                "source、sheet、key、rules，分组和图表可加 summary。无需另装计算器或写校验脚本。")
-    return ("所列规则已按源数据逐行独立核验。对照用户要求核对规则和说明文字，只补查缺项。"
-            "文件与输入未变时不要另写脚本。再次操作前明确哪项要求未满足、具体缺陷和证据。"
-            "若已满足，保留当前版本并交付，无需美化、额外预览或另做副本。")
+def _describe(issue: dict) -> str:
+    where = "!".join(str(issue[k]) for k in ("sheet", "cell") if issue.get(k))
+    return f"{issue['code']} {where}".strip()
+
+
+class WorkbookChecks:
+    """Per-turn evidence. Never infer delivery from a script or the presence of a file."""
+
+    def __init__(self, tool: VerifyExcelTool):
+        self.tool = tool
+        self.records: dict[str, dict[str, dict]] = {}
+        self.outputs: set[str] = set()
+
+    def snapshot(self) -> dict:
+        return {"records": deepcopy(self.records), "outputs": sorted(self.outputs)}
+
+    def observe(self, files: dict, digests: dict, options: dict, report: dict) -> None:
+        """A narrower check cannot clear a discrepancy or refresh a different field."""
+        path = str(files["path"])
+        records = self.records.setdefault(path, {})
+        summary = options.get("summary") or {}
+
+        def record(scope, issue=None, source=None):
+            key = json.dumps([scope, str(files[source]) if source else ""], ensure_ascii=False)
+            records[key] = {
+                "version": digests["path"], "issue": _describe(issue) if issue else "",
+                "inputs": {str(files[source]): digests[source]} if source else {},
+            }
+
+        # Scope follows the columns being checked, so a corrected rule can
+        # replace a mistaken rule without losing checks on other columns.
+        def rows(field=""):
+            return ("rows", options.get("sheet"), options.get("key"), field)
+
+        def group(kind, field):
+            return (kind, summary.get("sheet"), summary.get("by"), field)
+
+        if report["status"] == "valid":
+            record("workbook")
+            records.pop("unverified", None)
+            if "preserve" in files:
+                record("preserve", source="preserve")
+            if "text_sheet" in options:
+                record(("text", options["text_sheet"]))
+            if "source" in files and isinstance(report.get("business"), dict):
+                records.pop("comparison", None)
+                if summary:
+                    records.pop("summary", None)
+                record(rows(), source="source")
+                for field in options["rules"]:
+                    record(rows(field), source="source")
+                for field in summary.get("sum", ()):
+                    record(group("sum", field), source="source")
+                if summary.get("chart"):
+                    record(group("chart", summary["chart"]), source="source")
+            return
+        if report.get("business") == "incomplete":
+            records["summary" if summary else "comparison"] = {"unverified": "业务比对未完成，请核对字段和规则。"}
+        if report["status"] in {"error", "unverified"} or report.get("formula_check", {}).get("status") == "unverified":
+            records["unverified"] = {"unverified": "尚未读回或完成公式重算。"}
+        for issue in _findings(report):
+            code = issue["code"]
+            field = issue.get("field", "")
+            if code == "chart_mismatch" and "source" in files:
+                record(group("chart", summary.get("chart", field)), issue, "source")
+            elif code in {"input_mismatch", "cell_mismatch", "missing_formula"} and "source" in files:
+                if issue.get("sheet") == summary.get("sheet") and summary:
+                    record(group("sum", field), issue, "source")
+                else:
+                    record(rows("" if code == "input_mismatch" else field), issue, "source")
+            elif code in {"missing_sheet", "missing_merge", "changed_source_cell"} and "preserve" in files:
+                record("preserve", issue, "preserve")
+            elif code == "missing_text_sheet":
+                record(("text", issue["sheet"]), issue)
+            else:
+                record("workbook", issue)
+
+    async def check_invocation(self, name: str, arguments: dict) -> None:
+        # Capture delivery intent even when the receipt fails schema validation
+        # and the next response is ordinary text. Do not intercept any operation.
+        if name == "publish_artifact" and arguments.get("action", "publish") == "publish":
+            if isinstance(path := arguments.get("path"), str):
+                self.outputs.add(path)
+        if name == "report_execution_result" and arguments.get("outcome") == "completed":
+            changes = arguments.get("changes")
+            if isinstance(changes, list):
+                self.outputs.update(c["reference"] for c in changes
+                                    if isinstance(c, dict) and isinstance(c.get("reference"), str))
+
+    def execution_result_reported(self, outcome: str) -> None:
+        # An explicit partial/blocked result acknowledges limitations. Retain
+        # evidence in case the agent subsequently makes a new completion claim.
+        self.outputs.clear()
+
+    async def check_delivery(self, outputs: set[str]) -> CompletionIssue | None:
+        self.outputs = outputs.copy()
+        return await self.check()
+
+    async def check(self) -> CompletionIssue | None:
+        if not self.outputs or not self.records:
+            return None
+        return await asyncio.to_thread(self._check_versions, sorted(self.outputs))
+
+    def _check_versions(self, outputs: list[str]) -> CompletionIssue | None:
+        seen: dict[str, str | None] = {}
+
+        def current(name: str) -> str | None:
+            if name not in seen:
+                path = Path(name)
+                try:
+                    if path.resolve() != path or self.tool._validate_readable_file(path, name, text_only=False):
+                        return None
+                    seen[name] = fingerprint(path)[0]
+                except (OSError, RuntimeError, ValueError):
+                    seen[name] = None
+            return seen[name]
+
+        # A verified draft may have been copied over the deliverable. Reuse
+        # only the matching bytes, scope and original input, never its name.
+        verified = {
+            (item["version"], scope): item
+            for checks in self.records.values() for scope, item in checks.items()
+            if not item.get("issue") and "version" in item
+        }
+        uris = {Path(name).as_uri(): name for name in self.records}
+        for ref in outputs:
+            try:
+                name = uris.get(ref) or str(self.tool._resolve_file_path(ref).resolve())
+            except (ValueError, OSError, RuntimeError):
+                continue
+            records = self.records.get(name)
+            if not records:
+                continue
+            version = current(name)
+            for scope, record in sorted(records.items(), key=lambda pair: not pair[1].get("issue")):
+                if reason := record.get("unverified"):
+                    return CompletionIssue("WORKBOOK_UNVERIFIED", f"{ref}: {reason}", advisory=True)
+                if version != record["version"]:
+                    record = verified.get((version, scope), record)
+                for path, digest in {name: record["version"], **record["inputs"]}.items():
+                    if current(path) != digest:
+                        return CompletionIssue(
+                            "WORKBOOK_CHECK_STALE",
+                            f"{ref}: {Path(path).name} 已变更或无法确认版本，请复核受影响的项目或说明限制。",
+                            advisory=True,
+                        )
+                if problem := record["issue"]:
+                    return CompletionIssue(
+                        "WORKBOOK_CHECK_FAILED",
+                        f"{ref}: {problem}。请核对文件或规则后复验，仍有缺口请报告 partial。", advisory=True,
+                    )
+        return None
 
 
 def _acceptance(report: dict, context: ToolInvocationContext | None, source: Path | None, digest: str) -> dict:
     """Separate observed facts from judgments. Never cache the current run's plan."""
     verified, review = [], []
     result = {"verified": verified, "review": review}
-    if context and context.execution_review and context.execution_review.criteria:
-        result["criteria"] = {str(i): text for i, text in enumerate(context.execution_review.criteria)}
-    if report["status"] != "valid":
-        review.append("先处理 issues 或未核实的计算。")
-        for issue in report.get("issues", []):
-            if issue.get("code") == "saved_cache_mismatch":
-                result["defect"] = f"{issue['sheet']}!{issue['cell']} 原件缓存与重算值或类型不同"
-                break
-    else:
+    if report["status"] == "valid":
         verified.append("sheets")
+    else:
+        result["failed"] = [_describe(issue) for issue in _findings(report)[:8]]
+        if report.get("formula_check", {}).get("status") == "unverified":
+            review.append("公式未能重算。")
+        if report.get("business") == "incomplete":
+            review.append("业务比对未完成，检查字段和规则。")
     business = report.get("business")
     if report["status"] == "valid" and isinstance(business, dict):
         verified.extend(["headers", "source_rows", "rules"])
@@ -75,6 +208,8 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
             verified.append("groups")
         if business.get("chart"):
             verified.append("chart_links")
+    elif report["status"] == "valid":
+        review.append("未逐行核对业务数据。需要时提供 source、sheet、key、rules。")
     if source and context:
         for gate in context.capability_gates:
             if not isinstance(gate, TableCompletionGate):
@@ -87,9 +222,9 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
             elif status in {"changed", "invalid"}:
                 review.append("源表内容已变或校验有误，请核对源表报告。")
     if "text_review" in report:
-        review.append("直接对照 text_review 与规则。说明内容须自行判断，不能据数值通过判定说明正确。")
+        review.append("说明文字需对照规则判断。")
         if isinstance(business, dict) and business.get("boundary_examples"):
-            review.append("用 boundary_examples 检查多个边界同时成立时的说明。override 是假设输入，results 是规则演算，非原表结果。")
+            review.append("boundary_examples 为假设输入的规则演算。")
         if report["text_review"].get("truncated"):
             review.append("文字截断，只补读遗漏的说明。")
         if "text_formulas" in report:
@@ -111,6 +246,15 @@ class VerifyExcelTool(ReadTool):
         # Only the last completed check, owned by this workspace's tool instance.
         self._last: _Evidence | None = None
         self._skill_resource = skill_resource
+
+    async def create_completion_gate(self, context: CompletionContext) -> WorkbookChecks:
+        return WorkbookChecks(self)
+
+    async def restore_completion_gate(self, context: CompletionContext, state: dict) -> WorkbookChecks:
+        gate = WorkbookChecks(self)
+        gate.records = state["records"]
+        gate.outputs.update(state["outputs"])
+        return gate
 
     @property
     def name(self) -> str:
@@ -193,46 +337,6 @@ class VerifyExcelTool(ReadTool):
                 return script
         return bundled_resource_dir("skills") / "document-skills/xlsx/scripts/verify_excel.py"
 
-    def repeats_row_check(self, review: ExcelReview, name: str, args: dict) -> bool:
-        """Advisory only. Check a likely independent re-read against the exact verified files."""
-        last = self._last
-        if last is None or review.key != last.key or len(last.inputs) < 2:
-            return False
-        field = {"write_file": "content", "execute_code": "code", "bash": "command"}.get(name)
-        code = str(args.get(field) or "")
-        helper = Path(str(args.get("path") or "")).name if name == "write_file" else ""
-        if helper and helper == review.helper:
-            review.helper = ""
-        if not code or "--expect" in code:
-            return False
-
-        def mentions(ref: str) -> bool:
-            return bool(re.search(r"(?<![\w./\\-])" + re.escape(ref) + r"(?![\w./\\-])", code))
-
-        if name == "bash" and review.helper and mentions(review.helper):
-            # Never execute or read a helper to infer its intent.
-            for var in ["OLDPWD", "PWD", *re.findall(r'(\w+)="\$PWD"', code)]:
-                code = code.replace("$" + var + "/", "")
-            targets = review.missing
-        else:
-            reads_rows = ("load_workbook(" in code or "read_excel(" in code) and (
-                "csv.reader(" in code or "DictReader(" in code or "read_csv(" in code
-            )
-            if not reads_rows or not ("assert " in code or "raise " in code):
-                return False
-            targets = (0, 1)
-        missing = tuple(i for i in targets if not any(mentions(str(ref)) for ref in last.inputs[i][:2]))
-        if missing and helper.endswith(".py") and "sys.argv" in code:
-            review.helper, review.missing = helper, missing
-        if missing or ".save(" in code or ".to_excel(" in code:
-            return False
-        for raw, path, digest in last.inputs:
-            if self._resolve_file_path(raw).resolve() != path or self._validate_readable_file(path, raw, text_only=False):
-                return False
-            if fingerprint(path)[0] != digest:
-                return False
-        return self._last is last
-
     async def _run(self, directory: Path) -> dict:
         if not self.python:
             raise ValueError("Excel verification needs the managed Python runtime with openpyxl")
@@ -287,11 +391,14 @@ class VerifyExcelTool(ReadTool):
                     data = None
                     if calculated.is_file() and calculated.stat().st_size <= 4 * 1024 * 1024:
                         data = await asyncio.to_thread(calculated.read_bytes)
-                    inputs = tuple((path if k == "path" else checks[k], original, digests[k])
-                                   for k, original in files.items())
-                    self._last = _Evidence(key, digests["path"], json.dumps(report), data, inputs)
+                    self._last = _Evidence(key, digests["path"], json.dumps(report), data)
+            if context and isinstance(context.completion_gate, WorkbookChecks):
+                gate = context.completion_gate
+                gate.observe(files, digests, checks, report)
+                if context.was_generated and context.was_generated(str(files["path"])):
+                    gate.outputs.add(str(files["path"]))
             report["acceptance"] = _acceptance(report, context, files.get("source"), digests.get("source", ""))
-            report.update(file=path, reused=reused, next_step=_next_step(report))
+            report.update(file=path, reused=reused)
             valid = report["status"] == "valid"
             result = ToolResult(
                 success=valid, raw_output=report, content=json.dumps(report, ensure_ascii=False),
