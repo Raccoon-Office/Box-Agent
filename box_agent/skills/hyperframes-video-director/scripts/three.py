@@ -449,7 +449,9 @@ def main():
             ap.error(str(exc))
         if args.example=='motion':
             (project/'lib').mkdir(parents=True)
-            shutil.copyfile(example/'lib/design.js',project/'lib/design.js')
+            imported=all('model' in a for a in settings['actors'])
+            template='imported.js' if imported else 'design.js'
+            shutil.copyfile(example/'lib'/template,project/'lib/design.js')
         else:
             shutil.copytree(example,project,
                             ignore=shutil.ignore_patterns('__pycache__','*.pyc','.DS_Store'))
@@ -466,9 +468,14 @@ def main():
         print(config)
         if args.example=='motion':
             print('编辑 film.json 的 actors。path 控制平移，turn 控制角度，lift 控制离地或编排跳跃、落下和回弹。'
-                  'view 控制跟拍。自建主体放在 lib/design.js 的 build 中，布景放在 decorate 中。'
+                  'view 控制跟拍。布景放在 lib/design.js 的 decorate 中。'
                   '工程已包含接地和跟拍。不要新建 scene.js，它会替换内置场景。'
                   '直接 preview 或 render。见 references/actors.md。')
+            if imported:
+                print('所有主体均直接加载 model 文件。动作只写在 film.json 的 actors 中，'
+                      '不会调用 lib/design.js 里的 build 或 seek。')
+            else:
+                print('未填 model 的主体由 lib/design.js 的 build 返回造型。')
         if not args.draft:
             return
     if not (project/'film.json').is_file():

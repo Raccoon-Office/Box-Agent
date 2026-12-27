@@ -6,7 +6,7 @@
 
 新片默认 `detail`。用户要求电影级、广告大片、精密特写或最高画质时用 `cinema`，先按 [素材要求](art.md) 填写记录。已有工程沿用原档位。以下命令在任务目录执行，脚本用技能提供的完整路径，PowerShell 用 `& "$env:BOX_AGENT_PYTHON"`。
 
-- **单个 GLB**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --model "附件.glb" --draft` 看模型各面和原始尺寸。已运行过就打开 shot/film.json，保留 model，把示意转动改成指定动作并核对规格。其他贴图复制到 shot/media/ 后按下文绑定。
+- **单个 GLB**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --model "附件.glb" --draft` 看模型各面和原始尺寸。打开 shot/film.json，保留 model，改写主体动作和相机路径并核对规格。其他贴图复制到 shot/media/ 后按下文绑定。填了 model 就直接加载附件，不会调用 build。纯导入工程的 lib/design.js 只用 decorate 搭布景。
 - **多模型或现成计划**。在素材旁写 plan.json，按下例替换规格、动作和文件名。执行 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --plan plan.json --draft`。命令创建全新工程，复制指定的内嵌材质 GLB 和地面贴图到 media/，渲染 shot/draft/。路径可含子目录，用正斜线。如果计划在 output/、素材在任务根目录，从任务根目录运行 `init output/shot --plan output/plan.json --assets . --draft`。无需先建目录或写 JS。
 - **自己建模**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --example motion`，按需求修改 shot/film.json 和 shot/lib/design.js。将模型所用的其他素材复制到 shot/media/。替换示意物后执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/draft-01`。
 

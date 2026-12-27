@@ -47,9 +47,11 @@ export async function create(ctx) {
       throw Error(spec.id+': specify model or export build(ctx,spec) from lib/design.js');
     return design.build(ctx,spec);
   });
-  if (design.create && !design.decorate) {
-    const warning='lib/design.js: create(ctx) is unused. Put scenery in decorate(ctx,{sun,rim,ground}).';
-    return {...shot,motionWarnings:()=>[warning,...shot.motionWarnings()]};
-  }
-  return shot;
+  const unused=[];
+  if (design.create && !design.decorate)
+    unused.push('lib/design.js: create(ctx) is unused. Put scenery in decorate(ctx,{sun,rim,ground}).');
+  if (design.build && film.actors.every(item=>item.model!==undefined))
+    unused.push('lib/design.js: build() is unused because all actors load model files. '+
+                'Set path, lift and turn in film.json actors to move them.');
+  return unused.length ? {...shot,motionWarnings:()=>[...unused,...shot.motionWarnings()]} : shot;
 }

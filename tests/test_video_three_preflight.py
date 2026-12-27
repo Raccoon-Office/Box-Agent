@@ -323,6 +323,40 @@ def test_motion_inspection_starts_from_supplied_geometry_and_reports_its_size(tm
     assert 'custom entry' in failed_preview(root)
 
 
+def test_motion_distinguishes_file_imports_from_user_built_shapes(tmp_path):
+    model = offset_model(tmp_path)
+    root = tmp_path / 'imported'
+    plan = tmp_path / 'plan.json'
+    film = dict(width=160,height=90,fps=8,duration=1,samples=1,
+                view=[[0,-30,10,.7],[1,40,15,.85]],
+                actors=[dict(id='panel',model=model.name)])
+    plan.write_text(json.dumps(film))
+    subprocess.run([PYTHON, THREE, 'init', root, '--plan', plan], check=True, capture_output=True)
+    design = root / 'lib/design.js'
+    template = design.read_text()
+    assert 'decorate(' in template and 'function build(' not in template
+    report = run(root, 'still', action='preview')
+    assert not any('build' in f['reason'] for f in report['findings'])
+    # A model can re-export a separate animation program as the shape builder.
+    # It is never called for assets loaded directly from a file.
+    (root / 'lib/custom.js').write_text("""
+export function build({THREE:T},spec) {
+  if (spec.model) throw Error('do not run this on an imported model');
+  return new T.Mesh(new T.BoxGeometry(),new T.MeshNormalMaterial());
+}
+""")
+    design.write_text(template+"\nexport {build} from './custom.js';")
+    unused = run(root, 'unused', action='preview')
+    issue, = [f for f in unused['findings'] if 'build' in f['reason']]
+    assert issue['level']=='warning' and 'actors' in issue['reason'] and 'path' in issue['reason']
+    assert unused['subjectMotion']==report['subjectMotion']
+    film['actors'].append(dict(id='block',lift=[[0,0],[.5,1]]))
+    (root / 'film.json').write_text(json.dumps(film))
+    mixed = run(root, 'mixed', action='preview')
+    assert not any('build' in f['reason'] for f in mixed['findings'])
+    assert mixed['subjectMotion'][1]['clearance']==[0,1]
+
+
 def test_motion_plan_imports_an_offset_glb_and_samples_the_landing(tmp_path):
     model = offset_model(tmp_path)
     plan = tmp_path / 'plan.json'
