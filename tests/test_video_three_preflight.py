@@ -696,6 +696,17 @@ def test_motion_radial_gap_guides_local_repair_without_moving_other_parts(tmp_pa
     fixed = run(root, 'fixed')
     assert fixed['subjectMotion'] == report['subjectMotion']
     assert not any('radial gap' in x['reason'] for x in fixed['findings'])
+    # A separate failure has the opposite sign: the entire detail is buried.
+    ring['size'][0] = .2
+    (root / 'film.json').write_text(json.dumps(film))
+    buried = run(root, 'buried', action='preview')
+    note, = [x for x in buried['findings'] if 'radial occlusion' in x['reason']]
+    assert note['level'] == 'warning' and 'unit.parts[1].size[0]' in note['reason'] and '0.45' in note['reason']
+    # A partly inset ring is visible and can be intentional.
+    ring['size'][0] = .38
+    (root / 'film.json').write_text(json.dumps(film))
+    inset = run(root, 'inset', action='preview')
+    assert not any('radial' in x['reason'] for x in inset['findings'])
     # Do not prescribe a single shared radius for off-centre or partially supported copies.
     ring['size'][0] = .75
     for i, step in enumerate(([0, .12, 0], [.6, 0, 0])):

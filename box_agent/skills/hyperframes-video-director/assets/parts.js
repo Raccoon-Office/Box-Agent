@@ -110,7 +110,7 @@ function mount(p,boxes,geo,mat) {
 function radialGaps(id,rings,cores,notes) {
   for (const [index,copies] of rings) {
     const [major,tube]=copies[0].part.size;
-    let wall;
+    let wall, buried=true;
     for (const ring of copies) {
       let nearest;
       for (const core of cores) {
@@ -124,14 +124,20 @@ function radialGaps(id,rings,cores,notes) {
       }
       if (!nearest || (wall && wall.index!==nearest.index)) { wall=null; break; }
       wall=nearest;
+      // Stay inside the inscribed 64-sided wall and clear of the rounded end caps.
+      const [r,,height]=wall.part.size;
+      const y=ring.centre.clone().sub(wall.centre).dot(wall.axis);
+      if (major+tube>=r*Math.cos(Math.PI/64) || Math.abs(y)+tube>=height/2-(wall.part.radius??0))
+        buried=false;
     }
     if (!wall) continue;
     const radius=wall.part.size[0], gap=major-tube-radius;
-    if (gap<=major*.025) continue;
+    if (!buried && gap<=major*.025) continue;
     const fmt=n=>Number(n.toPrecision(8));
-    notes.push('radial gap: '+id+'.parts['+index+'] 与同轴 parts['+wall.index+'] 的径向间隙为 '+
-               fmt(gap)+'（局部尺寸）。若应贴合，只改 '+id+'.parts['+index+'].size[0] 为 '+
-               fmt(radius+tube)+'（柱半径 + 管半径）。有意留空或另有支撑时保留。');
+    const issue=buried ? 'radial occlusion: 圆环完全藏在同轴柱体内' :
+                         'radial gap: 圆环与同轴柱体的径向间隙为 '+fmt(gap)+'（局部尺寸）';
+    notes.push(issue+'。若应贴合 parts['+wall.index+'] 外壁，只改 '+id+'.parts['+index+
+               '].size[0] 为 '+fmt(radius+tube)+'（柱半径 + 管半径）。有意分离或隐藏时保留。');
   }
 }
 
