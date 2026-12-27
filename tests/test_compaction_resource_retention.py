@@ -287,6 +287,35 @@ def test_compaction_does_not_promote_selected_bodies_before_request_delivery(tmp
     assert 'ANALYSIS_BODY' in result[-1].content
 
 
+@pytest.mark.parametrize('logged', [False, True])
+def test_pending_skill_identity_survives_copies_without_masking_equal_history(tmp_path, logged):
+    from contextlib import closing
+    from box_agent.session_log import SessionLog
+
+    runtime, context, history = skill_context(tmp_path)
+    runtime.select(['analysis'])
+    (_, content), = runtime.materialize_selected_messages(history)
+    pending = Message(role='user', source='runtime', content=content)
+    earlier = pending.model_copy(deep=True)
+    if logged:
+        with closing(SessionLog.create(tmp_path / 'sessions', session_id='pending', cwd=tmp_path)) as log:
+            log.append_unlogged_messages([earlier, pending], turn=1, step=None)
+            log.flush()
+            replayed = log.replay().messages[-1]
+    runtime.defer_materialized_acknowledgement([pending])
+    copied = pending.model_copy(deep=True)
+    assert copied == earlier and copied.model_dump_json() == earlier.model_dump_json()
+    assert context.compact_history([*history, copied], history) == history
+    if logged:
+        context.observe_history([replayed])
+    assert not runtime.read_facts
+    context.observe_history([earlier])
+    assert runtime.state.reads['analysis'].delivered_complete
+    runtime.clear_references()
+    runtime.acknowledge_pending_materialized()
+    assert not runtime.read_facts
+
+
 @pytest.mark.parametrize('append_only', [False, True])
 def test_compaction_includes_updated_restored_reference_after_confirmed_delivery(tmp_path, append_only):
     runtime, context, history = skill_context(tmp_path)

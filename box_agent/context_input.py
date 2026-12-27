@@ -781,7 +781,10 @@ class DefaultContextEngine:
                 def commit_materialized() -> None:
                     if previous_on_committed is not None:
                         previous_on_committed()
-                    acknowledge()
+                    if "request_messages" in inspect.signature(acknowledge).parameters:
+                        acknowledge(request_messages=provider_messages)
+                    else:
+                        acknowledge()
 
                 on_committed = commit_materialized
         reference_tokens = self.token_calibration.provider_tokens(self.llm, self._request_reference_tokens)

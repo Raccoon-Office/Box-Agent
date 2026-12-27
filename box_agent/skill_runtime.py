@@ -9,12 +9,15 @@ from dataclasses import replace
 from typing import Any
 from hashlib import sha256
 from types import SimpleNamespace
+from uuid import uuid4
 
 from .skill_dependencies import SkillDependencyError, resolve_required_skills
 from .skill_state import SkillReferenceSnapshot, SkillRead, SkillSessionState
 from .skill_restore import invalid_restore, recover_available_records, validate_restore_records
 from .tools.base import ToolResult
-from .skill_context import compacted_skill_locators, has_compacted_skill_reference, read_reference, render_reference
+from .skill_context import (
+    compacted_skill_locators, has_compacted_skill_reference, materialized_skill_key, read_reference, render_reference,
+)
 
 from box_agent.tools.skill_loader import (
     SKILL_USAGE_GUIDANCE, SKILL_VALIDATION_TIMEOUT_SECONDS, SkillLoader, SkillValidation,
@@ -37,7 +40,7 @@ class SkillRuntime:
         self.state = SkillSessionState()
         self.turn_deliveries: dict[str, dict[str, Any]] = {}
         self._compaction_candidates: set[str] = set()
-        self._pending_materialized_messages: list[Any] = []
+        self._pending_materialized_messages: dict[int | str, Any] = {}
         self._restore_pending: tuple[str, ...] = ()
         self._restoring: tuple[str, ...] = ()
         self._explicit_restore_names: frozenset[str] = frozenset()
@@ -264,13 +267,34 @@ class SkillRuntime:
             self.turn_deliveries[name] = dict(metadata)
 
     def defer_materialized_acknowledgement(self, messages: list[Any]) -> None:
-        self._pending_materialized_messages = list(messages)
+        for message in messages:
+            key = materialized_skill_key(message)
+            if key is None:
+                key = message._materialized_skill_id = uuid4().hex
+            self._pending_materialized_messages[key] = message
 
-    def acknowledge_pending_materialized(self) -> None:
-        if self._pending_materialized_messages:
-            messages = self._pending_materialized_messages
-            self._pending_materialized_messages = []
-            self.acknowledge_materialized_messages(messages)
+    def acknowledge_pending_materialized(self, *, request_messages: list[Any] | None = None) -> None:
+        pending = self._pending_materialized_messages
+        if not pending:
+            return
+        self._pending_materialized_messages = {}
+        if request_messages is None:
+            self.acknowledge_materialized_messages(list(pending.values()))
+            return
+        # A compacted receipt still occupies the original position. Only the
+        # unchanged body counts here. Projected prefixes have their own budget.
+        delivered = []
+        for message in request_messages:
+            original = pending.get(materialized_skill_key(message))
+            if original is None:
+                continue
+            # Additional references/status can wrap the original in a text block.
+            content = message.content
+            if content == original.content or (isinstance(content, list) and any(
+                block.get("type") == "text" and block.get("text") == original.content for block in content
+            )):
+                delivered.append(original)
+        self.acknowledge_materialized_messages(delivered)
 
     def deactivate_reference(self, name: str) -> bool:
         """Withdraw an active or pending host reference without editing history."""
@@ -288,6 +312,7 @@ class SkillRuntime:
         return removed
 
     def clear_references(self) -> None:
+        self._pending_materialized_messages.clear()
         self.state = SkillSessionState()
         self._compaction_candidates.clear()
         self._restore_pending = self._restoring = ()

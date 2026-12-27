@@ -378,10 +378,12 @@ async def test_removing_large_round_reprices_only_eligible_tier_two_at_same_cut(
 
 
 def _skill_attachment(text, *, has_body=False):
+    prefix = _INVOKED_SKILLS_HEADER + "\n\n"
+    spans = [(0, 1, len(prefix), len(prefix) + len(text))] if has_body else []
     return Message(role="user", source="runtime", name="invoked_skills", compaction_node="appended",
-                   content=_INVOKED_SKILLS_HEADER + "\n\n" + text,
+                   content=prefix + text,
                    skill_compaction_ranges=({"name": "demo", "revision": "v1", "source": "caller",
-                                             "path": "", "has_body": has_body},))
+                                             "path": "", "has_body": has_body, "spans": spans},))
 
 
 @pytest.mark.asyncio
@@ -546,8 +548,42 @@ async def test_fallback_preserves_local_head_and_notices_around_skill_attachment
     {"spans": [(2, 1, 0, 1)]}, {"spans": [(0, 1, -1, 1)]}, {"spans": [(0, 1, 2, 1)]},
 ])
 def test_fallback_rejects_malformed_skill_range_fields(invalid):
+    attachment = _skill_attachment("body", has_body=True)
+    attachment.skill_compaction_ranges[0].update(invalid)
+    assert not context_engine._valid_fallback_attachment(attachment)
+
+
+def test_fallback_requires_explicit_body_status_even_for_locators():
+    attachment = _skill_attachment("locator")
+    del attachment.skill_compaction_ranges[0]["has_body"]
+    assert not context_engine._valid_fallback_attachment(attachment)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [
+    {"has_body": True, "spans": [(0, 0, 0, 0)]},
+    {"has_body": True, "spans": [(0, 0, 0, 1)]},
+    {"has_body": True, "spans": [(0, 1, 0, 0)]},
+    {"has_body": False, "spans": [(0, 1, 0, 1)]},
+    {"has_body": True, "spans": []},
+    {"tier": object()}, {"tier": True}, {"tier": 0}, {"tier": 4},
+    {"unknown": object()}, {"unknown": "serializable"},
+])
+async def test_invalid_skill_attachment_preserves_serializable_local_fallback(invalid):
+    original = [Message(role="system", content="BASE"), Message(role="user", content="start"),
+                Message(role="assistant", content="round"), Message(role="user", content="continue")]
+    kwargs = dict(llm=_SummaryProvider(), target=42000, budget_tools=None, calibration=None, session_log=None,
+                  log_hint="")
+    local = await context_engine._fit_fallback(original, **kwargs)
     attachment = _skill_attachment("locator")
     attachment.skill_compaction_ranges[0].update(invalid)
+
+    def project(history, *, target, fallback, max_skill_bodies):
+        return [*history, attachment]
+
+    result = await context_engine._fit_fallback(original, projector=project, **kwargs)
+    assert [m.model_dump_json() for m in result[0]] == [m.model_dump_json() for m in local[0]]
+    assert result == local
     assert not context_engine._valid_fallback_attachment(attachment)
 
 

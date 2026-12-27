@@ -553,3 +553,85 @@ async def test_reselect_after_deactivation_can_replace_old_locator_only_without_
         request = str(provider.requests[-1])
         assert request.count("METHOD_BODY") == int(policy == "same_revision")
         assert request.count("UPGRADED_BODY") == int(policy == "fresh")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_fallback_does_not_acknowledge_reselected_skill_before_delivery(tmp_path, cancel):
+    import asyncio
+    from dataclasses import replace
+
+    from box_agent.events import StopReason, SummarizationEvent
+    from box_agent.skill_context import SkillReferenceContext, compacted_skill_locators, read_reference
+    from tests.test_context_compaction_recovery import _Summary
+
+    class OfflineSummary(_Summary):
+        context_window = 64000
+
+        async def generate(self, *args, **kwargs):
+            pytest.fail("Expected streaming summary")
+
+    root = tmp_path / "skills"
+    loader = loader_at(root)
+    (root / "other").mkdir()
+    (root / "other" / "SKILL.md").write_text("---\nname: other\ndescription: other\n---\nOTHER_BODY\n")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader)
+    provider = CapturingProvider()
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), tool_interface_version=1, token_limit=4000,
+                  deferred_mcp_loading_enabled=False, max_steps=1)
+    runtime.select(["demo", "other"])
+    agent.add_user_message("first task")
+    _ = [event async for event in agent.run_events()]
+    assert len(provider.requests) == 1
+    provider.requests.clear()
+    old = runtime.state.reads["demo"]
+    agent.messages[:] = SkillReferenceContext(runtime).compact_history(
+        agent.messages, agent.messages[:2], max_skill_bodies=0,
+    )
+    assert compacted_skill_locators(agent.messages)["demo"]["revision"] == old.revision
+    agent.messages.append(Message(role="assistant", content="旧" * 16000))
+    path = root / "demo" / "SKILL.md"
+    extra = "" if cancel else "x" * 5200
+    path.write_text(path.read_text().replace("METHOD_BODY", "UPGRADED_BODY") + extra + "END_OF_METHOD\n")
+    loader.discover_skills()
+    assert agent.deactivate_skill_instructions("demo")
+    assert set(runtime.state.reads) == {"other"}
+    runtime.select(["demo"])
+    agent.add_user_message("continue with the selected method")
+    _, upgraded = read_reference(agent.messages[-1].content)
+    assert "UPGRADED_BODY" in upgraded
+
+    summary = OfflineSummary([ConnectionError("offline")])
+    options = replace(agent.default_run_options(), summary_llm=summary)
+    stop = asyncio.Event()
+    modes = []
+    async for event in agent.run_events(stop, options=options):
+        if isinstance(event, SummarizationEvent):
+            modes.append(event.mode)
+            assert not provider.requests
+            assert "demo" not in runtime.state.reads
+            if cancel:
+                stop.set()
+    assert summary.requests and modes == ["fallback"]
+    assert "demo" not in runtime.state.reads
+    if cancel:
+        assert event.stop_reason == StopReason.CANCELLED
+        assert not provider.requests
+        stop.clear()
+        events = [event async for event in agent.run_events(stop, options=options)]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert len(provider.requests) == 1
+        assert str(provider.requests[0]).count("UPGRADED_BODY") == 1
+        assert runtime.state.reads["demo"].delivered_complete
+        return
+
+    assert event.stop_reason == StopReason.END_TURN
+    assert len(provider.requests) == 1
+    block, = [block["text"] for message in provider.requests[0] if isinstance(message.content, list)
+              for block in message.content if "UPGRADED_BODY" in block.get("text", "")]
+    metadata, body = read_reference(block[block.index("[Skill reference]"):])
+    assert metadata["truncated"] and not metadata["complete"]
+    assert upgraded.startswith(body) and len(body) < len(upgraded)
+    assert "END_OF_METHOD" not in str(provider.requests[0])

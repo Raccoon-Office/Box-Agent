@@ -1988,9 +1988,10 @@ def _valid_fallback_attachment(message: Message) -> bool:
         content=message.content, skill_compaction_ranges=entries,
     ):
         return False
+    allowed_keys = {"name", "revision", "source", "path", "tier", "has_body", "spans"}
     names = set()
     for entry in entries:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not entry.keys() <= allowed_keys:
             return False
         name = entry.get("name")
         if not isinstance(name, str) or not name.strip() or name in names:
@@ -1998,17 +1999,17 @@ def _valid_fallback_attachment(message: Message) -> bool:
         names.add(name)
         if not all(isinstance(entry.get(key), str) for key in ("revision", "source", "path")):
             return False
-        if "has_body" in entry and not isinstance(entry["has_body"], bool):
+        if "tier" in entry and (type(entry["tier"]) is not int or entry["tier"] not in (1, 2, 3)):
             return False
         spans = entry.get("spans", ())
-        if not isinstance(spans, (tuple, list)):
+        if not isinstance(spans, (tuple, list)) or entry.get("has_body") is not bool(spans):
             return False
         for span in spans:
             if (not isinstance(span, (tuple, list)) or len(span) != 4
                     or not all(type(value) is int for value in span)):
                 return False
             start, end, text_start, text_end = span
-            if not (0 <= start <= end and 0 <= text_start <= text_end <= len(message.content)):
+            if not (0 <= start < end and 0 <= text_start < text_end <= len(message.content)):
                 return False
     return True
 

@@ -214,6 +214,11 @@ class Message(BaseModel):
         return None
 
     @cached_property
+    def _materialized_skill_id(self) -> str | None:
+        """Local identity for a Skill message without a Session Log sequence."""
+        return None
+
+    @cached_property
     def _image_ids(self) -> tuple[str, ...]:
         """Image occurrences owned by this message, preserved across copies."""
         return ()

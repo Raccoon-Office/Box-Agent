@@ -89,6 +89,11 @@ def read_reference(content: str) -> tuple[dict[str, Any], str] | None:
         return None
 
 
+def materialized_skill_key(message: Message) -> int | str | None:
+    """Identify a pending input across projection copies and live log replay."""
+    return message._surface_seq if message._surface_seq is not None else message._materialized_skill_id
+
+
 def _is_invoked_skills(message: Message) -> bool:
     return (message.role == "user" and message.source == "runtime" and message.name == _INVOKED_SKILLS
             and isinstance(message.content, str) and message.content.startswith(_INVOKED_SKILLS_HEADER))
@@ -310,9 +315,9 @@ class SkillReferenceContext:
         reconcile = getattr(self.runtime, "reconcile_restored_history", None)
         if callable(reconcile):
             reconcile(messages)
-        pending = {id(message) for message in getattr(self.runtime, "_pending_materialized_messages", ())}
+        pending = getattr(self.runtime, "_pending_materialized_messages", {})
         for message in messages:
-            if id(message) in pending:
+            if pending and materialized_skill_key(message) in pending:
                 continue
             if _is_invoked_skills(message):
                 # The attachment itself is ordered most recent first.
@@ -376,10 +381,10 @@ class SkillReferenceContext:
     ) -> list[Message]:
         """Restore only verified pages, newest invocation first, in one runtime message."""
         self.observe_history(original)
-        pending = {id(message) for message in getattr(self.runtime, "_pending_materialized_messages", ())}
+        pending = getattr(self.runtime, "_pending_materialized_messages", {})
         candidates = {}
         for message in compacted + original:
-            if id(message) in pending:
+            if pending and materialized_skill_key(message) in pending:
                 continue
             parsed = self._compaction_reference(message)
             entries = (parsed[0],) if parsed is not None else _invoked_skill_entries(message)
