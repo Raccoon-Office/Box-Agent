@@ -11,7 +11,7 @@ def main():
         if (scripts / 'three.py').is_file():
             sys.path.insert(0, str(scripts))
             from three import main as direct
-            return direct(['make', *sys.argv[1:]])
+            return direct(default_make=True)
     raise SystemExit('找不到内置三维导演，请检查视频插件的安装。')
 
 

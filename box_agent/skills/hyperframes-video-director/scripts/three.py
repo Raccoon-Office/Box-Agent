@@ -491,9 +491,14 @@ def fresh_folder(target,suffix):
     return path
 
 
-def main(argv=None):
-    ap=argparse.ArgumentParser()
-    ap.add_argument('action',choices=['make','init','preview','render'])
+def main(argv=None,*,default_make=False):
+    # Keep the shortcut and the director on the same grammar, including
+    # explicit subcommands printed in --help and recovery instructions.
+    ap=argparse.ArgumentParser(description=(
+        '默认直接制作。PLAN.json --out NEW.mp4 --archive --check-plan。'
+        '仅抽帧预览用 init PROJECT --plan PLAN.json --draft。' if default_make else None))
+    options=dict(nargs='?',default='make') if default_make else {}
+    ap.add_argument('action',choices=['make','init','preview','render'],**options)
     ap.add_argument('project',type=Path,help='For make, supply a plan JSON or motion project. Otherwise a project folder.')
     ap.add_argument('--archive',action='store_true',help='make: also save the loaded project files as a ZIP')
     ap.add_argument('--check-plan',action='store_true',help='make PLAN.json: check layout, dimensions and contact times before rendering')
@@ -514,7 +519,8 @@ def main(argv=None):
     group.add_argument('--music',action='store_true',help='Add the original race score and retain the effects-only version')
     group.add_argument('--music-file',help='Music filename relative to project/media')
     with ExitStack() as staging:
-        execute(ap,ap.parse_args(argv),staging)
+        args=ap.parse_intermixed_args(argv) if default_make else ap.parse_args(argv)
+        execute(ap,args,staging)
 
 
 def execute(ap,args,staging):
@@ -528,9 +534,12 @@ def execute(ap,args,staging):
     if args.check_plan and (args.action!='make' or project.is_dir()):
         ap.error('--check-plan is for make PLAN.json')
     if args.action=='make':
+        if args.draft:
+            ap.error('制作 MP4 请去掉 --draft，成片自带检查拼图。'
+                     '只要预览时另用 init PROJECT --plan PLAN.json --draft。')
         if not args.out or args.out.suffix.lower()!='.mp4':
             ap.error('make PLAN.json --out NEW.mp4 [--archive]')
-        if args.model or args.plan or args.example or args.draft or args.review or args.quality:
+        if args.model or args.plan or args.example or args.review or args.quality:
             ap.error('make uses the supplied plan directly. For a preview use init PROJECT --plan PLAN.json --draft.')
         target=args.out.absolute()
         if args.archive:

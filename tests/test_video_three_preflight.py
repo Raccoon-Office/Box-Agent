@@ -151,6 +151,34 @@ def test_public_video_entry_calls_the_installed_director_for_a_plain_plan(tmp_pa
         assert set(z.namelist()) == {'film.json', 'lib/director.json'}
 
 
+def test_public_video_entry_accepts_its_own_preview_advice_and_explicit_make(tmp_path):
+    script = THREE.parents[2] / 'hyperframes-video/scripts/make3d.py'
+    plan = tmp_path / 'local plan.json'
+    plan.write_text(json.dumps(dict(width=160, height=90, duration=1, fps=8, samples=1,
+                                    actors=[dict(id='unit', parts=[dict(shape='box', size=[1, 1, 1])],
+                                                 path=[[0, -1, 0], [.75, 1, 0]])],
+                                    lockCamera=True)))
+    output = tmp_path / 'video.mp4'
+    wrong = subprocess.run([PYTHON, script, plan, '--out', output, '--archive', '--check-plan', '--draft'],
+                           capture_output=True, text=True)
+    assert wrong.returncode and not output.exists()
+    assert not (tmp_path / 'video-source.zip').exists()
+    # Follow the preview command from the diagnostic without changing executables.
+    folder = tmp_path / 'look'
+    draft = subprocess.run([PYTHON, script, 'init', folder, '--plan', plan, '--draft'],
+                           capture_output=True, text=True, timeout=60)
+    assert draft.returncode == 0, draft.stderr
+    review = json.loads((folder / 'draft/review.json').read_text())
+    assert review['entry'] == 'motion' and review['mode'] == 'draft'
+    assert not (folder / 'scene.js').exists()
+    assert '去掉 --draft' in wrong.stderr and 'init PROJECT --plan PLAN.json --draft' in wrong.stderr
+    subprocess.run([PYTHON, script, 'make', plan, '--out', output, '--archive', '--check-plan'],
+                   check=True, capture_output=True, text=True, timeout=60)
+    encoded = json.loads((tmp_path / 'video-check/review.json').read_text())
+    assert encoded['entry'] == 'motion' and encoded['framesChecked'] == 8
+    assert output.is_file() and (tmp_path / 'video-source.zip').is_file()
+
+
 def test_motion_collects_independent_part_errors_before_encoding(tmp_path):
     plan = tmp_path / 'plan.json'
     parts = [dict(shape='cone', size=[1, 1, 1]), dict(shape='box', size=[.5, 1, .04], radius=.1),
