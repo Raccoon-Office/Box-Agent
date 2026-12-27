@@ -5,7 +5,6 @@ Implements Progressive Disclosure (Level 2): Load full skill content when needed
 """
 
 from pathlib import Path
-from types import SimpleNamespace
 from contextlib import nullcontext
 import inspect
 from typing import Any, Callable, Dict, List, Mapping, MutableSet, Optional, Tuple
@@ -14,7 +13,7 @@ from ..session_log import run_session_write
 from ..execution_profile import is_skill_blocked
 from ..skill_dependencies import SkillDependencyError
 from .base import Tool, ToolResult, ToolInvocationContext
-from .skill_loader import SKILL_USAGE_GUIDANCE, SkillLoader, SkillSource, SkillValidation
+from .skill_loader import SKILL_USAGE_GUIDANCE, Skill, SkillLoader, SkillSource, SkillValidation
 
 
 class GetSkillTool(Tool):
@@ -108,6 +107,15 @@ class GetSkillTool(Tool):
             allow_setup=self.allow_component_setup, skip_video=self.skip_video_generation,
         )
 
+    def _filter_allows(self, skill: Skill) -> bool:
+        if self.skill_access_filter is None:
+            return True
+        try:
+            return self.skill_access_filter(skill)
+        except Exception:
+            # A failed host policy check withholds only this Skill.
+            return False
+
     def check_access(self, skill_name: str, *, catalog=None, refresh: bool = True,
                      caller: bool = False) -> ToolResult | None:
         """Check this reader's current scope without reading or recording a body."""
@@ -126,9 +134,8 @@ class GetSkillTool(Tool):
                 "Continue with bounded direct work and do not retry loading this Skill."))
         if caller and declared is None:
             # A host reference has no local graph, but still needs a session grant.
-            if self.skill_access_filter is not None and not self.skill_access_filter(
-                SimpleNamespace(name=name, source="caller", declared_skill=None, skill_path=None)
-            ):
+            skill = Skill(name=name, description="", content="", source="caller", skill_path=None)
+            if not self._filter_allows(skill):
                 return ToolResult(success=False, error=f"Skill '{name}' is not enabled for this conversation.")
             return None
         loader = catalog or self.skill_loader
@@ -147,7 +154,7 @@ class GetSkillTool(Tool):
                                     self.explicitly_allowed_skill_names):
                     return ToolResult(success=False, error=f"Required Skill '{skill.name}' is disabled by the active execution profile.")
                 # Session grants use the exact selector, even when two Skills share a declared name.
-                if self.skill_access_filter is not None and not self.skill_access_filter(skill):
+                if not self._filter_allows(skill):
                     return ToolResult(success=False, error=(
                         f"Skill '{skill.name}' is not enabled for this conversation. "
                         "Connector Skills can only be enabled through the conversation connector picker."

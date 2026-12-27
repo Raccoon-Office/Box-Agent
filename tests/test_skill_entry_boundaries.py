@@ -514,3 +514,42 @@ async def test_explicit_restore_without_reader_upgrades_compacted_skill_across_r
         else:
             assert "END_OF_METHOD" in request and notice in request
             assert runtime.state.reads["demo"].delivered_complete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("policy", ["fresh", "same_revision", "reader", "persistent"])
+async def test_reselect_after_deactivation_can_replace_old_locator_only_without_reader(tmp_path, version, policy):
+    from box_agent.skill_context import SkillReferenceContext, compacted_skill_locators
+
+    loader = loader_at(tmp_path / "skills")
+    runtime = SkillRuntime(loader)
+    provider = CapturingProvider()
+    tools = [GetSkillTool(loader)] if policy == "reader" else []
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=tools, skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), tool_interface_version=version,
+                  deferred_mcp_loading_enabled=False, max_steps=1)
+    runtime.select(["demo"])
+    agent.add_user_message("first task")
+    _ = [event async for event in agent.run_events()]
+    first = runtime.state.reads["demo"]
+    agent.messages[:] = SkillReferenceContext(runtime).compact_history(
+        agent.messages, agent.messages[:2], max_skill_bodies=0,
+    )
+    assert compacted_skill_locators(agent.messages)["demo"]["revision"] == first.revision
+    path = tmp_path / "skills" / "demo" / "SKILL.md"
+    if policy != "same_revision":
+        path.write_text(path.read_text().replace("METHOD_BODY", "UPGRADED_BODY"))
+        loader.discover_skills()
+    if policy != "persistent":
+        assert agent.deactivate_skill_instructions("demo")
+        assert "demo" not in runtime.state.reads
+    runtime.select(["demo"])
+    for turn in range(2):
+        agent.add_user_message("continue with the selected method")
+        events = [event async for event in agent.run_events()]
+        assert not any(isinstance(event, ErrorEvent) for event in events)
+        assert len(provider.requests) == turn + 2
+        request = str(provider.requests[-1])
+        assert request.count("METHOD_BODY") == int(policy == "same_revision")
+        assert request.count("UPGRADED_BODY") == int(policy == "fresh")

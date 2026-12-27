@@ -329,8 +329,10 @@ Compaction does not promote discoveries into the system prompt or top-level tool
 
 Compaction keeps verified Skill pages in a separate attachment. The attachment
 uses at most 25,000 tokens or 30% of the target input budget, whichever is smaller.
-Each Skill retains its delivered lines in source order or a locator for rereading.
-Partial reads remain partial. The Session Log records the committed result.
+The engine keeps each Skill’s delivered lines in source order or a locator for
+rereading. If even the locator exceeds the remaining attachment budget, the
+engine skips that entry. Partial reads remain partial. The Session Log records
+the committed result.
 
 Explicit selections, pending restores, reads and reuse in this turn, and their
 required dependencies take priority. An explicit selection leaves other methods
@@ -343,12 +345,17 @@ earlier user excerpts and runtime state. After removing a large round, the
 engine checks whether any displaced historical methods now fit. A local
 fallback keeps retained memory snapshots in their original positions.
 
-A locator provides a path. The next request can restore a priority method only
-after a complete previous delivery, a matching revision and source, and a
-successful access check. The request must leave room for more work. Temporarily
-hiding the reader does not change its session access policy. The same policy
-applies to host references. Reloading a session preserves locator status until
-a new selection, read or required dependency makes the method active again.
+Optional replay from a locator requires a complete previous delivery, a matching
+revision, source and path, a successful access check, and enough headroom for
+further work. Reloading a session preserves locator status until a new selection,
+read or required dependency activates the method.
+
+A host without a reader can explicitly restore a Skill or select it for the
+first time, including after withdrawing it. These inputs can use the current
+valid version even after an upgrade. The engine fits the body to the Skill
+input budget without applying the optional replay headroom threshold.
+Temporarily hiding a session reader keeps its access policy in force,
+including for host references.
 
 Missing Skill text no longer blocks execution or completion. Read a missing
 method before resuming its work. Start with `skill_name` and follow

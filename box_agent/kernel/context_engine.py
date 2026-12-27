@@ -1951,8 +1951,6 @@ def _valid_fallback_candidate(
     history: list[Message], original: list[Message], cut: int, candidate: list[Message],
 ) -> bool:
     """Allow only Skill receipts in the suffix and fresh Skill attachments around local notices."""
-    from ..skill_context import _is_invoked_skills
-
     def unchanged(before: Message, after: Message) -> bool:
         return _same_message_identity(before, after) and before == after
 
@@ -1964,12 +1962,55 @@ def _valid_fallback_candidate(
         return False
     # Skill attachments may precede the local omission notice.
     index = tail_end
+    added_skill = False
     for message in candidate[tail_end:]:
         if index < len(history) and unchanged(history[index], message):
             index += 1
-        elif message._surface_seq is not None or not _is_invoked_skills(message):
+        elif added_skill or not _valid_fallback_attachment(message):
             return False
+        else:
+            added_skill = True
     return index == len(history)
+
+
+def _valid_fallback_attachment(message: Message) -> bool:
+    from ..skill_context import _is_invoked_skills
+
+    if (not _is_invoked_skills(message) or message._surface_seq is not None or message._image_ids
+            or message._compacted_tail_length is not None or message._legacy_compaction_append):
+        return False
+    entries = message.skill_compaction_ranges
+    if not isinstance(entries, (tuple, list)) or not entries:
+        return False
+    # Compare all other fields to their defaults without coercing projector data.
+    if message != Message.model_construct(
+        role="user", source="runtime", name="invoked_skills", compaction_node="appended",
+        content=message.content, skill_compaction_ranges=entries,
+    ):
+        return False
+    names = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip() or name in names:
+            return False
+        names.add(name)
+        if not all(isinstance(entry.get(key), str) for key in ("revision", "source", "path")):
+            return False
+        if "has_body" in entry and not isinstance(entry["has_body"], bool):
+            return False
+        spans = entry.get("spans", ())
+        if not isinstance(spans, (tuple, list)):
+            return False
+        for span in spans:
+            if (not isinstance(span, (tuple, list)) or len(span) != 4
+                    or not all(type(value) is int for value in span)):
+                return False
+            start, end, text_start, text_end = span
+            if not (0 <= start <= end and 0 <= text_start <= text_end <= len(message.content)):
+                return False
+    return True
 
 
 def _valid_fallback_message(before: Message, after: Message) -> bool:

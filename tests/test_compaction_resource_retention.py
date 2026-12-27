@@ -837,7 +837,7 @@ async def test_reloading_a_demoted_locator_does_not_create_a_pending_delivery(tm
     assert any(reloaded.state.reads["xlsx"].prompt in m.content for m in projection.materialized_messages)
 
 
-@pytest.mark.parametrize("policy", ["hidden", "blocked", "scope", "grant", "no_reader"])
+@pytest.mark.parametrize("policy", ["hidden", "blocked", "scope", "grant", "prepared", "no_reader"])
 @pytest.mark.parametrize("explicit", [False, True])
 def test_upgraded_locator_respects_session_reader_on_restore(tmp_path, policy, explicit):
     from box_agent.context_input import DefaultContextEngine
@@ -859,8 +859,10 @@ def test_upgraded_locator_respects_session_reader_on_restore(tmp_path, policy, e
                           skill_access_filter=lambda skill: policy != "grant")
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
-    engine.bind_skill_reader({} if policy == "no_reader" else {reader.name: reader})
-    request = engine.prepare_request(compacted, prepared_tools=prepare_tools([]), token_limit=42000)
+    if policy != "prepared":
+        engine.bind_skill_reader({} if policy == "no_reader" else {reader.name: reader})
+    offered = prepare_tools([reader] if policy == "prepared" else [])
+    request = engine.prepare_request(compacted, prepared_tools=offered, token_limit=42000)
     assert runtime.restoring_names == ("analysis",)
     assert not request.blocked_reason
     assert ("UPGRADED_BODY" in str(request.messages)) == (policy == "no_reader")
@@ -898,3 +900,85 @@ def test_reloading_only_demotes_complete_reads_with_matching_locator(tmp_path, d
     assert runtime.restoring_names == ("analysis",)
     runtime.begin_turn()
     assert runtime.restoring_names == ("analysis",)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_direct_engine_uses_prepared_reader_for_locator_and_compaction(tmp_path, blocked):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    runtime.select(["analysis"])
+    compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    reader = GetSkillTool(runtime.loader, blocked_skill_names={"analysis"} if blocked else set())
+    request = engine.prepare_request(compacted, prepared_tools=prepare_tools([reader]), token_limit=42000)
+    assert not request.blocked_reason
+    assert ("ANALYSIS_BODY" in str(request.messages)) == (not blocked)
+    assert ("ANALYSIS_BODY" in str(engine.compact_history(history, history[:2]))) == (not blocked)
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_required_restore_is_not_replayed_when_watermark_allows_it(tmp_path, version):
+    from box_agent.agent import Agent
+    from tests.test_skill_entry_boundaries import CapturingProvider
+
+    runtime, context, history = skill_context(tmp_path)
+    agent = Agent(llm_client=CapturingProvider(), system_prompt="BASE", tools=[], skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), tool_interface_version=version, deferred_mcp_loading_enabled=False)
+    assert runtime.append_only_context == agent.stable_prefix
+    read(context, history, "analysis")
+    compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    runtime.restore_records(runtime.log_records(), explicit=True)
+    runtime.begin_turn()
+    projection = context.prepare_request([*compacted, Message(role="user", content="continue")],
+                                         budget_chars=50000, has_reader=False, replay_fits=lambda *_: True)
+    assert str(projection.messages).count("ANALYSIS_BODY") == 1
+    if version >= 2:
+        assert len(projection.materialized_messages) == 1 and not projection.references
+    else:
+        assert len(projection.references) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_caller_filter_receives_skill_and_isolates_failure(tmp_path, version, fails):
+    from box_agent.agent import Agent
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.skill_loader import Skill
+    from box_agent.tools.skill_tool import GetSkillTool
+    from tests.test_skill_entry_boundaries import CapturingProvider
+
+    runtime, context, history = skill_context(tmp_path)
+    seen = []
+
+    def access(skill):
+        seen.append(skill)
+        if fails and skill.name == "custom":
+            raise RuntimeError("private filter detail")
+        return skill.owner_id is None
+
+    reader = GetSkillTool(runtime.loader, skill_access_filter=access)
+    provider = CapturingProvider()
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[reader], skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), tool_interface_version=version,
+                  deferred_mcp_loading_enabled=False, max_steps=1)
+    agent.activate_skill_instructions("custom", "CALLER_METHOD")
+    runtime.select(["custom", "analysis"])
+    context.prepare_request(history, budget_chars=50000, can_replay=lambda _: False)
+    result = await reader.invoke({"skill_name": "custom"}, context=ToolInvocationContext(skill_reader=context.read))
+    assert result.success == (not fails)
+    caller = next(skill for skill in seen if skill.name == "custom")
+    assert isinstance(caller, Skill) and caller.source == "caller"
+    assert caller.skill_path is None and not caller.disabled and caller.required_skills is None
+    if fails:
+        assert "not enabled" in result.error and "private filter detail" not in result.error
+    agent.add_user_message("use the available methods")
+    _ = [event async for event in agent.run_events()]
+    request, = provider.requests
+    assert ("CALLER_METHOD" in str(request)) == (not fails)
+    assert "ANALYSIS_BODY" in str(request)

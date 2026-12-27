@@ -1202,7 +1202,9 @@ async def _run_agent_loop_impl(
                 kwargs["max_skill_bodies"] = max_skill_bodies
             if "defer_skill_budget" in parameters:
                 kwargs["defer_skill_budget"] = True
-            projected = project(messages, history, **kwargs)
+            # Fallback validates a separate draft. Isolate its source as well on every retry.
+            original = [message.model_copy(deep=True) for message in messages] if fallback else messages
+            projected = project(original, history, **kwargs)
             return await projected if inspect.isawaitable(projected) else projected
 
         if main_projection is None:

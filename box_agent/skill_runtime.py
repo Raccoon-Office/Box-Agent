@@ -182,11 +182,12 @@ class SkillRuntime:
         # restored references retain their existing deferred-delivery path,
         # even if a later host activate/select also names them this turn.
         pending_restore = set(self._restore_pending) | set(self._restoring)
-        # A changed locator must wait for a deliberate read, even if the
-        # selection persists across a subsequent user-message boundary.
+        # A fresh host selection without a reader is new input. Persistent
+        # selections and sessions with a reader still honor the old locator.
         locators = compacted_skill_locators(messages, pending_inputs=self.read_facts)
         for name in self.state.selected:
-            if name in pending_restore or name in locators:
+            first_input = reader is None and name not in self.state.reads
+            if name in pending_restore or (name in locators and not first_input):
                 continue
             try:
                 skill = self.resolve_reference(name)
@@ -215,7 +216,7 @@ class SkillRuntime:
             prompt = skill.prompt
             revision = skill.revision
             if ((name, revision, skill.source, skill.path) in existing
-                    or has_compacted_skill_reference(messages, skill)):
+                    or (name not in locators and has_compacted_skill_reference(messages, skill))):
                 continue
             lines = prompt.splitlines(keepends=True)
             metadata = skill.reference_metadata(offset=0, reason="explicit")

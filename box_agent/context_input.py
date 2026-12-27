@@ -384,15 +384,24 @@ class DefaultContextEngine:
 
         self._skill_reader = next((tool for tool in tools.values() if isinstance(tool, GetSkillTool)), None)
 
+    def _effective_skill_reader(self):
+        if self._skill_reader is not None or self.prepared_tools is None:
+            return self._skill_reader
+        # Direct engine users may only supply the request's prepared tools.
+        from .tools.skill_tool import GetSkillTool
+
+        return next((tool for tool in self.prepared_tools.targets.values() if isinstance(tool, GetSkillTool)), None)
+
     def _can_replay_skill(self, record: Any) -> bool:
         allows = getattr(self.references.runtime, "allows_reference", None)
-        return callable(allows) and allows(self._skill_reader, record.name)
+        return callable(allows) and allows(self._effective_skill_reader(), record.name)
 
     def _can_project_skill(self, record: Any) -> bool:
         # Legacy ports own their explicit inputs. Preserve their normal delivery
         # path while respecting an installed reader's scope.
         if not callable(getattr(self.references.runtime, "allows_reference", None)):
-            return self._skill_reader is None or self._skill_reader.check_access(
+            reader = self._effective_skill_reader()
+            return reader is None or reader.check_access(
                 record.name, caller=record.source == "caller",
             ) is None
         return self._can_replay_skill(record)
@@ -727,7 +736,7 @@ class DefaultContextEngine:
 
             projection = self.references.prepare_request(
                 context_messages,
-                has_reader=self._skill_reader is not None,
+                has_reader=self._effective_skill_reader() is not None,
                 can_page=self._can_page,
                 can_replay=self._can_project_skill, replay_fits=replay_fits,
                 defer_delivery=True,

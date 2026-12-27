@@ -810,9 +810,12 @@ class SkillReferenceContext:
                     continue
                 in_system = _skill_in_effective_system(projected, current, suffixes)
                 restoring_without_reader = not has_reader and name in self.runtime.restoring_names
+                first_input = not has_reader and name in self.runtime.selected_names and name not in read_names
+                if not in_system and first_input and name in locators:
+                    # A withdrawn selection leaves a locator but no read fact, even at the same revision.
+                    pending.append(name)
+                    continue
                 if not (in_system or has_compacted_skill_reference(messages, current)):
-                    # Only a restoring host without a reader needs an upgrade
-                    # delivered here. Otherwise the old locator requires a read.
                     if name not in locators or restoring_without_reader:
                         pending.append(name)
                     continue
@@ -1018,6 +1021,7 @@ class SkillReferenceContext:
                 name = record.name
                 entry = locators.get(name)
                 if (not entry or name not in active or not record.delivered_complete
+                        or self._host_visible.get(name) == record.revision
                         or any(entry.get(key) != getattr(record, key) for key in ("revision", "source", "path"))
                         or (can_replay is not None and not can_replay(record))):
                     continue

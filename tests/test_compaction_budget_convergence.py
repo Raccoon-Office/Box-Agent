@@ -380,7 +380,8 @@ async def test_removing_large_round_reprices_only_eligible_tier_two_at_same_cut(
 def _skill_attachment(text, *, has_body=False):
     return Message(role="user", source="runtime", name="invoked_skills", compaction_node="appended",
                    content=_INVOKED_SKILLS_HEADER + "\n\n" + text,
-                   skill_compaction_ranges=({"has_body": has_body},))
+                   skill_compaction_ranges=({"name": "demo", "revision": "v1", "source": "caller",
+                                             "path": "", "has_body": has_body},))
 
 
 @pytest.mark.asyncio
@@ -473,6 +474,7 @@ async def test_fallback_validates_logged_suffix_before_persisting_rewrites(tmp_p
 @pytest.mark.parametrize("projection", [
     "system", "head", "archive", "head_seq", "delete_notice", "edit_notice", "notice_seq",
     "runtime", "user", "fake_skill", "logged_skill", "valid", "valid_without_notice",
+    "duplicate", "forged_archive", "summary_node", "empty_ranges", "duplicate_name", "bad_span",
 ])
 async def test_fallback_preserves_local_head_and_notices_around_skill_attachments(tmp_path, projection):
     case = _CompactionCase(tmp_path)
@@ -509,6 +511,18 @@ async def test_fallback_preserves_local_head_and_notices_around_skill_attachment
             candidate.append(Message(role="user", source="runtime", name="invoked_skills", content="injected"))
         elif projection == "logged_skill":
             candidate[-2]._surface_seq = 99
+        elif projection == "duplicate":
+            candidate.append(candidate[-2].model_copy(deep=True))
+        elif projection == "forged_archive":
+            candidate[-2].earlier_user_messages = ["injected"]
+        elif projection == "summary_node":
+            candidate[-2].compaction_node = "summary_head"
+        elif projection == "empty_ranges":
+            candidate[-2].skill_compaction_ranges = ()
+        elif projection == "duplicate_name":
+            candidate[-2].skill_compaction_ranges *= 2
+        elif projection == "bad_span":
+            candidate[-2].skill_compaction_ranges[0]["spans"] = [(0, 1, 0, len(candidate[-2].content) + 1)]
         return candidate
 
     result = await context_engine._fit_fallback(original, projector=project, **kwargs)
@@ -524,3 +538,64 @@ async def test_fallback_preserves_local_head_and_notices_around_skill_attachment
         assert result == local
         assert not plan.rewrites and plan.appends == local[0][-1:]
         assert persisted == local[0]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"name": ""}, {"name": 1}, {"revision": None}, {"source": 1}, {"path": None}, {"has_body": 1},
+    {"spans": None}, {"spans": [(0, 1, 0)]}, {"spans": [(0, 1, False, 1)]},
+    {"spans": [(2, 1, 0, 1)]}, {"spans": [(0, 1, -1, 1)]}, {"spans": [(0, 1, 2, 1)]},
+])
+def test_fallback_rejects_malformed_skill_range_fields(invalid):
+    attachment = _skill_attachment("locator")
+    attachment.skill_compaction_ranges[0].update(invalid)
+    assert not context_engine._valid_fallback_attachment(attachment)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_fallback_projector_cannot_mutate_original_history_or_replay(tmp_path, raises):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+    from tests.test_context_compaction_recovery import _Summary
+
+    class MutatingEngine(DefaultContextEngine):
+        calls = 0
+
+        async def acompact_history(self, original, compacted, *, skills_only=False):
+            if skills_only:
+                self.calls += 1
+                original[-1].content = "tampered"
+                original[-3].tool_calls[0].function.arguments["path"] = "tampered"
+                if raises:
+                    compacted[-1].content = "tampered"
+                    raise RuntimeError("optional projection failed")
+            return compacted
+
+    case = _CompactionCase(tmp_path)
+    latest_round = _tool_round(9)
+    history = [*case.history[:2], Message(role="assistant", content="旧" * 16000), case.latest, *latest_round]
+    expected = [message.model_copy(deep=True) for message in latest_round]
+    engine = MutatingEngine()
+    main = _Summary([("OK", "stop")])
+
+    class Offline(_Summary):
+        context_window = 64000
+
+        async def generate(self, *args, **kwargs):
+            pytest.fail("Expected streaming summary")
+
+    summary = Offline([ConnectionError("offline")])
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="isolation", cwd=tmp_path)) as log:
+        events = [event async for event in run_agent_loop(
+            llm=main, summary_llm=summary, messages=history, tools={}, token_limit=4000,
+            context_engine=engine, skill_engine=case.references.runtime, session_log=log, session_turn=1, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert [e.mode for e in events if isinstance(e, SummarizationEvent)] == ["fallback"]
+        assert engine.calls
+        assert latest_round == expected
+        for view in (history, main.requests[-1], log.replay().messages):
+            assert "tampered" not in str(view)
+            assert _tool_ids(view) == _tool_ids(expected)
+            assert [m.content for m in view if m.role == "tool"] == [m.content for m in expected[1:]]
+            assert next(m for m in view if m.tool_calls).tool_calls == expected[0].tool_calls

@@ -349,3 +349,21 @@ def test_paging_requires_reader_access_to_selected_skills(runtime):
     assert not permitted.blocked_reason
     assert "get_skill" in str(permitted.messages)
     assert runtime.read_facts == ()
+
+
+@pytest.mark.parametrize("policy", ["prepared", "hidden", "replaced"])
+def test_reader_policy_applies_to_direct_and_hidden_reader_requests(runtime, policy):
+    runtime.select(["demo"])
+    blocked = GetSkillTool(runtime.loader, blocked_skill_names={"demo"})
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    offered = [blocked]
+    if policy != "prepared":
+        engine.bind_skill_reader({blocked.name: blocked})
+        offered = [] if policy == "hidden" else [GetSkillTool(runtime.loader)]
+    messages = [Message(role="user", content="use the selected method")]
+    request = engine.prepare_request(messages, prepared_tools=prepare_tools(offered), token_limit=42000)
+    assert not request.blocked_reason
+    assert "METHOD_BODY" not in str(request.messages)
+    assert "unavailable in the current scope" in str(request.messages)
+    assert runtime.read_facts == ()
