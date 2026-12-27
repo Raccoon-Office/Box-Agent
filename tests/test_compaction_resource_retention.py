@@ -1003,20 +1003,55 @@ def test_upgraded_locator_does_not_clear_required_restore(tmp_path, policy):
     assert str(request.messages).count("UPGRADED_BODY") == 1
 
 
-def test_paging_is_unavailable_when_access_filter_raises(tmp_path):
+@pytest.mark.parametrize("locator", [False, True])
+@pytest.mark.parametrize("broken_reader", [False, True])
+def test_restored_skill_projection_on_reader_policy_failure(tmp_path, monkeypatch, locator, broken_reader):
     from box_agent.context_input import DefaultContextEngine
     from box_agent.tools.engine.preparation import prepare_tools
     from box_agent.tools.skill_tool import GetSkillTool
 
-    runtime, _, _ = skill_context(tmp_path)
+    runtime, context, history = skill_context(tmp_path)
+    if locator:
+        read(context, history, "analysis")
+        history = context.compact_history(history, history[:2], max_skill_bodies=0)
+        entry, = history[-1].skill_compaction_ranges
+        assert entry["tier"] == 1 and not entry["has_body"]
+    else:
+        path = tmp_path / "skills/analysis/SKILL.md"
+        path.write_text(path.read_text() + "x" * 110_000 + "END_OF_METHOD")
+        runtime.loader.discover_skills()
+        context.prepare_request(history, budget_chars=500_000)
+        assert context.read("analysis").raw_output["skill_reference"]["complete"]
+    runtime.restore_records(runtime.log_records())
+    runtime.begin_turn()
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
 
     def broken_filter(skill):
         raise RuntimeError("filter unavailable")
 
-    engine = DefaultContextEngine()
-    engine.configure_run(skill_engine=runtime)
-    engine.prepared_tools = prepare_tools([GetSkillTool(runtime.loader, skill_access_filter=broken_filter)])
-    assert not engine._can_page(("analysis",))
+    if broken_reader:
+        tools = prepare_tools([GetSkillTool(runtime.loader, skill_access_filter=broken_filter)])
+        monkeypatch.setattr(engine.references, "_truncate_selected_reference",
+                            lambda *a, **kw: pytest.fail("policy failure must not enable truncation"))
+        if not locator:
+            with pytest.raises(RuntimeError, match="filter unavailable"):
+                engine.prepare_request(history, prepared_tools=tools, token_limit=42000)
+            assert "ANALYSIS_BODY" not in str(history)
+            assert not runtime.turn_deliveries
+            return
+    else:
+        tools = prepare_tools([])
+    request = engine.prepare_request(history, prepared_tools=tools, token_limit=42000)
+    assert not request.blocked_reason
+    text = str(request.messages)
+    assert text.count("ANALYSIS_BODY") == int(not broken_reader)
+    if not broken_reader:
+        meta, body = next(read_reference(m.content) for m in request.messages if "ANALYSIS_BODY" in m.content)
+        assert meta["complete"] == locator
+        assert runtime.state.reads["analysis"].prompt.startswith(body)
+        if not locator:
+            assert meta["truncated"] and "END_OF_METHOD" not in text
 
 
 @pytest.mark.parametrize("policy", ["prepared", "hidden"])
@@ -1038,11 +1073,13 @@ def test_oversized_upgraded_locator_only_offers_available_reader(tmp_path, polic
     assert not runtime.state.reads["analysis"].delivered_complete
 
 
+@pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("tier,append_only,blocked", [
     (1, False, False), (1, True, False), (1, True, True),
-    (2, True, False), (3, True, False), (True, True, False), (None, True, False), ("missing", True, False),
+    (2, True, False), (3, True, False), (True, True, False), (2.0, True, False),
+    (4, True, False), (None, True, False), ("missing", True, False),
 ])
-def test_session_reopens_committed_locator_before_response(tmp_path, tier, append_only, blocked):
+def test_session_reopens_committed_locator_before_response(tmp_path, tier, append_only, blocked, partial):
     from contextlib import closing
     from box_agent.context_input import DefaultContextEngine
     from box_agent.kernel.context_engine import _compaction_plan
@@ -1054,12 +1091,27 @@ def test_session_reopens_committed_locator_before_response(tmp_path, tier, appen
     root = tmp_path / "sessions"
     with closing(SessionLog.create(root, session_id="locator", cwd=tmp_path)) as log:
         runtime.session_log = log
-        runtime.select(["analysis"])
-        original = context.prepare_request(history, budget_chars=50000).messages
+        if partial:
+            from box_agent.schema import FunctionCall, ToolCall
+
+            context.prepare_request(history, budget_chars=50000)
+            first = context.read("analysis", limit=1)
+            assert first.success and "ANALYSIS_BODY" not in first.model_context
+            assert not runtime.state.reads["analysis"].delivered_complete
+            call = ToolCall(id="page", type="function",
+                            function=FunctionCall(name="get_skill", arguments={"skill_name": "analysis", "limit": 1}))
+            original = [*history, Message(role="assistant", content="", tool_calls=[call]),
+                        Message(role="tool", name="get_skill", tool_call_id=call.id, content=first.model_context)]
+        else:
+            runtime.select(["analysis"])
+            original = context.prepare_request(history, budget_chars=50000).messages
         body = runtime.state.reads["analysis"].prompt
         runtime.begin_turn()
-        if tier in (2, 3):
+        known_tier = type(tier) is int and tier in (1, 2, 3)
+        if known_tier and tier in (2, 3):
             runtime.select([] if tier == 2 else ["slides"])
+        else:
+            runtime.select(["analysis"])
         original.append(Message(role="user", content="Continue"))
         log.append_unlogged_messages(original[1:], turn=1, step=1)
         head = Message(role="user", source="runtime", content="Summary", compaction_node="summary_head")
@@ -1068,7 +1120,7 @@ def test_session_reopens_committed_locator_before_response(tmp_path, tier, appen
         assert not entry["has_body"]
         if tier == "missing":
             del entry["tier"]
-        elif tier is True or tier is None:
+        elif not known_tier:
             entry["tier"] = tier
         else:
             assert entry["tier"] == tier
@@ -1089,7 +1141,8 @@ def test_session_reopens_committed_locator_before_response(tmp_path, tier, appen
         request = engine.prepare_request([history[0], *saved.messages], prepared_tools=prepare_tools([]),
                                          token_limit=42000)
         assert not request.blocked_reason
-        pending = ("analysis",) if type(tier) is int and tier == 1 else ()
+        expect_restore = tier == 1 if known_tier else partial
+        pending = ("analysis",) if expect_restore else ()
         assert restored._restore_pending == restored.restoring_names == pending
         text = "".join(m.content if isinstance(m.content, str) else "".join(b["text"] for b in m.content)
                        for m in request.messages)
@@ -1100,22 +1153,42 @@ def test_session_reopens_committed_locator_before_response(tmp_path, tier, appen
         request.on_response()
         restored.begin_turn()
         assert restored._restore_pending == restored.restoring_names == (pending if blocked else ())
+        if partial and not expect_restore:
+            assert not restored.state.reads["analysis"].delivered_complete
+            locator, = [entry for m in request.messages for entry in m.skill_compaction_ranges or ()]
+            assert locator["tier"] == tier and not locator["has_body"]
+            restored.select(["analysis"])
+            selected = engine.prepare_request([history[0], *saved.messages], prepared_tools=prepare_tools([]),
+                                              token_limit=42000)
+            assert not selected.blocked_reason
+            assert any(body in m.content for m in selected.messages)
 
 
-@pytest.mark.parametrize("difference", ["revision", "source", "path", "partial"])
-def test_reloading_only_demotes_complete_reads_with_matching_locator(tmp_path, difference):
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("difference", ["revision", "source", "path"])
+def test_reloading_does_not_demote_mismatched_locators(tmp_path, difference, partial):
     runtime, context, history = skill_context(tmp_path)
-    read(context, history, "analysis", limit=1 if difference == "partial" else None)
+    read(context, history, "analysis", limit=1 if partial else None)
     compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
-    compacted[-1].skill_compaction_ranges[0]["tier"] = 3
-    if difference != "partial":
-        compacted[-1].skill_compaction_ranges[0][difference] = "previous"
-    runtime.restore_records(runtime.log_records())
+    entry, = compacted[-1].skill_compaction_ranges
+    entry["tier"] = 3
+    current = entry[difference]
+    entry[difference] = "previous"
+    records = runtime.log_records()
+    runtime.restore_records(records)
     runtime.begin_turn()
     runtime.reconcile_restored_history(compacted)
-    assert runtime.restoring_names == ("analysis",)
+    assert runtime._restore_pending == runtime.restoring_names == ("analysis",)
+    # Only a new restore may reconsider the locator, even across turns.
+    entry[difference] = current
     runtime.begin_turn()
-    assert runtime.restoring_names == ("analysis",)
+    runtime.reconcile_restored_history(compacted)
+    assert runtime._restore_pending == runtime.restoring_names == ("analysis",)
+    runtime.restore_records(records)
+    runtime.begin_turn()
+    runtime.reconcile_restored_history([])
+    runtime.reconcile_restored_history(compacted)
+    assert runtime._restore_pending == runtime.restoring_names == ()
 
 
 @pytest.mark.parametrize("blocked", [False, True])

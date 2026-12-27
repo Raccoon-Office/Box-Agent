@@ -45,7 +45,7 @@ class SkillRuntime:
         self._legacy_system_suffix = ""
         self._legacy_system_suffixes: tuple[str, ...] = ()
         self._restore_generation = 0
-        self._restore_history_pending = False
+        self._reconciled_generation = 0
         self._deferred_restore_records: list[dict[str, Any]] = []
         self._reference_validation: SkillValidation | None = None
         self.validation_timeout_seconds = SKILL_VALIDATION_TIMEOUT_SECONDS
@@ -82,14 +82,17 @@ class SkillRuntime:
 
     def reconcile_restored_history(self, messages: list[Any]) -> None:
         """Keep Tier 1 deliveries pending when compaction omitted their bodies."""
-        if not self._restore_history_pending or not messages:
+        # Later compactions must not cancel a pending retry from the same restore.
+        if not messages or self._reconciled_generation == self._restore_generation:
             return
-        self._restore_history_pending = False
+        self._reconciled_generation = self._restore_generation
         locators = compacted_skill_locators(messages)
+        # Only an explicit Tier 2/3 locator can demote a partial read.
         demoted = {
             name for name, entry in locators.items()
-            if (record := self.state.reads.get(name)) is not None and record.delivered_complete
-            and not (type(entry.get("tier")) is int and entry.get("tier") == 1)
+            if (record := self.state.reads.get(name)) is not None
+            and not (type(tier := entry.get("tier")) is int and tier == 1)
+            and (record.delivered_complete or (type(tier) is int and tier in (2, 3)))
             and all(entry.get(key) == getattr(record, key) for key in ("revision", "source", "path"))
         }
         self._restore_pending = tuple(name for name in self._restore_pending if name not in demoted)
@@ -437,7 +440,6 @@ class SkillRuntime:
                                        sequence=max((item.order for item in restored.values()), default=0))
         self._restore_diagnostics = diagnostics
         self._restore_pending = tuple(restored)
-        self._restore_history_pending = bool(restored)
         self._restoring = ()
         self._restore_generation += 1
         self._deferred_restore_records = []

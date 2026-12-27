@@ -839,8 +839,8 @@ class SkillReferenceContext:
                         metadata = current.reference_metadata(offset=0, reason="restored")
                         metadata.update(end_offset=len(lines), complete=True, reused=True)
                         stage_delivery(current, metadata, reason="restored")
-                elif not visible and supports_replay and (can_page is None or not can_page((name,))) and (
-                    can_replay is None or can_replay(current)
+                elif not visible and supports_replay and (can_replay is None or can_replay(current)) and (
+                    can_page is None or not can_page((name,))
                 ):
                     pending.append(name)
             selected = tuple(pending)

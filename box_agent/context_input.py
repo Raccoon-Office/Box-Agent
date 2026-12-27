@@ -510,12 +510,9 @@ class DefaultContextEngine:
             if not isinstance(target, GetSkillTool) or self.prepared_tools.validate_call(name) is not None:
                 continue
             validation = getattr(self.references.runtime, "_reference_validation", None) if self.references else None
-            try:
-                if all(target.check_access(skill_name, catalog=validation.catalog if validation else None,
-                                           refresh=validation is None) is None for skill_name in names):
-                    return True
-            except Exception:
-                continue
+            if all(target.check_access(skill_name, catalog=validation.catalog if validation else None,
+                                       refresh=validation is None) is None for skill_name in names):
+                return True
         return False
 
     def _read_reference(self, name: str, **arguments: Any) -> ToolResult:
