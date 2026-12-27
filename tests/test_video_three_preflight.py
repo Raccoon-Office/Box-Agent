@@ -633,6 +633,31 @@ export function decorate({THREE:T,scene}) {
     assert 'nearRank' not in actor and 'leftRank' not in actor
 
 
+def test_motion_flags_extra_turn_only_during_grounded_rolling(tmp_path):
+    root = init_motion(tmp_path)
+    # Spin in flight, keep rolling after contact, then turn in place.
+    path = [[0, -1, 0], [.75, 1, 0], [1, 1, 0]]
+    lift = [[0, .5], [.25, 0]]
+    turn = [[0, 0, 0, 0], [1, 180, 0, 0]]
+    roller = dict(id='roller', rollAxis='x', path=path, turn=turn, lift=lift)
+    film = dict(width=160, height=90, fps=12, duration=1, samples=1, actors=[roller])
+    (root / 'film.json').write_text(json.dumps(film))
+    report = run(root, 'movie')
+    issue, = [f for f in report['findings'] if 'turn' in f['reason'] and 'roller' in f['reason']]
+    assert issue['level'] == 'warning' and issue['spans'] == [[4, 9]]
+    assert report['subjectMotion'][0]['travel'] == 2
+
+    roller.pop('rollAxis')
+    roller['rollRadius'] = .5
+    (root / 'film.json').write_text(json.dumps(film))
+    preview = run(root, 'look', action='preview')
+    assert any('turn' in f['reason'] and 'roller' in f['reason'] for f in preview['findings'])
+    roller['turn'] = [[0, 0, 0, 0], [.25, 45, 0, 0], [.75, 45, 0, 0], [1, 90, 0, 0]]
+    (root / 'film.json').write_text(json.dumps(film))
+    fixed = run(root, 'air')
+    assert not any('turn' in f['reason'] for f in fixed['findings'])
+
+
 def test_motion_overlap_and_radius_disagreements_are_reviewable_not_blocking(tmp_path):
     root = init_motion(tmp_path)
     film = dict(width=160, height=90, fps=12, duration=1, samples=1,

@@ -46,7 +46,8 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 ```
 
 3. 跳起用 `"lift":{"type":"jump","start":1,"end":3,"height":0.6}`。落下用 drop，回弹次数填 rebounds。下倾用 `"turn":{"lower":"-X","keys":[[0,0],[1,25],[2,0]]}`，按原模型朝向替换要压低的那一端。固定轴滚动用 rollAxis 配直线路径，任意方向滚动填 rollRadius。用 view 运镜，surface 绑定地面贴图。无需另写求解器、相机或场景入口。
-4. 执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/look-01`。核对 subjectMotion 的路程、转角和落地次数，多物体还要看从左、从近数的名次。要倾斜时看 peakTilt 帧，核对提示里实际压低的一侧与目标部件。展示某一面时查 endAzimuth 和尾帧。方向或先后有误就改动作表重新预览。用 lighting 打光，额外布景放在 lib/design.js 的 decorate 中。确认台面高度与 groundY 一致，再完整预览并导出。
+4. 执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/look-01`。核对 subjectMotion 的路程、转角和落地次数，多物体还要看从左、从近数的名次。要倾斜时看 peakTilt 帧，核对提示里实际压低的一侧与目标部件。展示某一面时查 endAzimuth 和尾帧。方向或先后有误就改动作表重新预览。用 lighting 打光，额外布景放在 lib/design.js 的 decorate 中。确认台面高度与 groundY 一致。
+5. 草稿里主体、材质、动作和镜头都符合要求，就去掉 `--draft` 完整预览，核对后执行 `render`，复看成片并交付。调整细节前保留最近能运行的 film.json 和 lib。新改动让画面变差或脚本跑不通时，回到可用版本，只修仍未满足的要求。
 
 ## 独立绘制
 

@@ -77,7 +77,7 @@ function vertices(root, visit) {
   });
 }
 
-function actor({scene,watch}, root, spec, floor) {
+function actor({scene,watch,film}, root, spec, floor) {
   const {id,size=1,rollAxis}=spec;
   let {rollRadius}=spec;
   if (!root?.isObject3D || root.parent) throw Error(id+': return one unattached Object3D from build');
@@ -147,7 +147,20 @@ function actor({scene,watch}, root, spec, floor) {
     if (distance) body.quaternion.premultiply(
       spin.setFromAxisAngle(axis.set(dz,0,-dx).normalize(),distance/rollRadius));
   }
+  // Compare consecutive timeline frames, not consecutive preview seeks. A
+  // separate turn during rolling can be intentional, so only flag the overlap.
+  let at=0;
+  function turnsWhileRolling() {
+    if (!rollRadius || !spec.turn || !at) return false;
+    const prev=Math.max(0,at-1/film.fps);
+    if (lift(prev)[0]>size*1e-5 || lift(at)[0]>size*1e-5) return false;
+    const [x,z]=path(prev);
+    if (Math.hypot(body.position.x-x,body.position.z-z)<=size*1e-7) return false;
+    const previous=turn(prev);
+    return turn(at).some((angle,i)=>Math.abs(angle-previous[i])>1e-5);
+  }
   function pose(t) {
+    at=t;
     body.quaternion.setFromEuler(angles.set(...turn(t).map(radians))).premultiply(alignment);
     const [x,z]=path(t,rollRadius ? roll : undefined);
     body.position.set(x,0,z);
@@ -213,7 +226,7 @@ function actor({scene,watch}, root, spec, floor) {
     }
     return result;
   }
-  return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,dimensions};
+  return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,dimensions,turnsWhileRolling};
 }
 
 // World-aligned boxes can overlap even when surfaces do not. Flag the time
@@ -224,6 +237,8 @@ function motionWarnings(cast,scenery) {
   down.ray.direction.set(0,-1,0);
   for (let i=0;i<cast.length;i++) {
     const {id,bounds,center,rollRadius,radius}=cast[i];
+    if (cast[i].turnsWhileRolling())
+      notes.push(id+': turn 与自动滚动叠加。若不需要打滑，贴地滚动期间保持 turn 不变，靠 path 控制滚动。');
     if (rollRadius && Math.abs(center.y-bounds.min.y-rollRadius)>.1*rollRadius)
       notes.push('check rollAxis and rollRadius: '+id+' support height differs by over 10%');
     // A custom surface can protrude above the declared floor. Sample the
