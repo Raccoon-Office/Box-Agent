@@ -40,6 +40,7 @@ class SessionProjection:
     _skills: tuple[dict[str, Any], ...]
     _images: tuple[dict[str, Any], ...]
     _model_round: int
+    delivered_skill_revisions: frozenset[tuple[str, str]]
 
     def __init__(
         self,
@@ -50,6 +51,7 @@ class SessionProjection:
         skills: Sequence[dict[str, Any]],
         images: Sequence[dict[str, Any]] = (),
         model_round: int = 0,
+        delivered_skill_revisions: Iterable[tuple[str, str]] = (),
     ) -> None:
         object.__setattr__(self, "_messages", deepcopy(tuple(messages)))
         object.__setattr__(self, "_goal", deepcopy(goal))
@@ -58,6 +60,7 @@ class SessionProjection:
         object.__setattr__(self, "_skills", deepcopy(tuple(skills)))
         object.__setattr__(self, "_images", deepcopy(tuple(images)))
         object.__setattr__(self, "_model_round", model_round)
+        object.__setattr__(self, "delivered_skill_revisions", frozenset(delivered_skill_revisions))
 
     @property
     def has_messages(self) -> bool:

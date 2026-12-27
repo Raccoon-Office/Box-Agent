@@ -558,24 +558,20 @@ class SkillReferenceContext:
     def _project_unconfirmed_inputs(
         self, messages: list[Message], can_replay: Callable[[Any], bool] | None,
     ) -> list[Message]:
-        """A logged host input alone is not proof of a committed request."""
-        if can_replay is None:
-            return messages
+        """Recheck only v1 inputs still waiting for their first committed request."""
         pending = getattr(self.runtime, "_pending_materialized_messages", {})
-        delivered = {r.name: r for r in self.runtime.read_facts if r.delivered_complete or r.delivered_ranges}
+        if not pending or can_replay is None or getattr(self.runtime, "append_only_context", False):
+            return messages
         projected = []
         for message in messages:
-            if message.role == "user" and (parsed := self._compaction_reference(message)) is not None:
-                meta, body = parsed
-                record = delivered.get(meta["name"])
-                if (materialized_skill_key(message) in pending or record is None
-                        or any(meta.get(k) != getattr(record, k) for k in ("revision", "source", "path"))):
-                    message = self._project_pending_input(message, meta, body, can_replay)
+            if (message.role == "user" and materialized_skill_key(message) in pending
+                    and (parsed := self._compaction_reference(message)) is not None):
+                message = self._project_pending_input(message, parsed[0], can_replay)
             projected.append(message)
         return projected
 
     def _project_pending_input(
-        self, message: Message, meta: dict[str, Any], body: str, can_replay: Callable[[Any], bool],
+        self, message: Message, meta: dict[str, Any], can_replay: Callable[[Any], bool],
     ) -> Message:
         try:
             current = self.runtime.resolve_reference(meta["name"])
@@ -584,14 +580,6 @@ class SkillReferenceContext:
         if (not can_replay(current)
                 or any(meta.get(k) != getattr(current, k) for k in ("revision", "source", "path"))):
             return self.compact_reference_message(message)
-        # Rebuild the v1 delivery guard after log replay. An authorized preview
-        # may still be discarded before the request commits.
-        defer = getattr(self.runtime, "defer_materialized_acknowledgement", None)
-        if (message._surface_seq is not None and not getattr(self.runtime, "append_only_context", False)
-                and message._surface_seq not in getattr(self.runtime, "_pending_materialized_messages", {})
-                and callable(defer) and body == current.prompt
-                and meta.get("offset") == 0 and meta.get("end_offset") == len(body.splitlines())):
-            defer([message])
         return message
 
     @classmethod

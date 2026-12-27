@@ -794,10 +794,19 @@ class Agent:
         if callable(bind_interface):
             bind_interface(self.tool_interface_version)
 
+    def _restore_session_messages(self, projection: SessionProjection) -> None:
+        self.messages[:] = [self.messages[0], *projection.messages]
+        if not self.stable_prefix:
+            restore_inputs = getattr(self.skill_runtime, "restore_materialized_inputs", None)
+            if callable(restore_inputs):
+                restore_inputs(
+                    self.messages, getattr(projection, "delivered_skill_revisions", frozenset()),
+                )
+
     def restore_session_projection(self, projection: SessionProjection) -> None:
         """Restore durable session facts without writing new history."""
         self._pending_skill_restore = []
-        self.messages[:] = [self.messages[0], *projection.messages]
+        self._restore_session_messages(projection)
         self._memory_browser_target = None
         self._pending_tool_restore_notice = self.mcp_tool_exposure is not None and any(
             (message.name == "tool_descriptions" and not is_tool_catalog(message.content)) or
@@ -987,7 +996,14 @@ class Agent:
         return removed
 
     def clear_active_skill_instructions(self) -> None:
-        self.skill_runtime.clear_references()
+        # Clearing active Skills leaves prewritten v1 inputs in history.
+        import inspect
+
+        clear_refs = self.skill_runtime.clear_references
+        if "preserve_pending_inputs" in inspect.signature(clear_refs).parameters:
+            clear_refs(preserve_pending_inputs=True)
+        else:
+            clear_refs()
         self._pending_skill_restore = []
         self._persist_active_skills()
 
@@ -1035,7 +1051,7 @@ class Agent:
                 projection = replay() if callable(replay) else None
                 if projection is None:
                     raise RuntimeError("session log is not configured")
-                self.messages[:] = [self.messages[0], *projection.messages]
+                self._restore_session_messages(projection)
                 self._session_surface_replay_failed = False
             except Exception as exc:
                 raise SessionLogReplayError(
@@ -1167,29 +1183,27 @@ class Agent:
                                                eligible=image_context_eligible)
             input_facts["images"] = refs
             user_message.input_facts = deepcopy(input_facts)
-        original_messages = list(self.messages)
-        self.messages.append(user_message)
+        self._append_input_messages([user_message])
+        if materialized:
+            skill_messages = [Message(role="user", source="runtime", content=text) for _, text in materialized]
+            self._append_input_messages(skill_messages)
+            defer_ack = getattr(self.skill_runtime, "defer_materialized_acknowledgement", None)
+            if callable(defer_ack):
+                defer_ack(skill_messages)
+
+    def _append_input_messages(self, messages: list[Message]) -> None:
+        original_length = len(self.messages)
+        self.messages.extend(messages)
         if self.session_log is not None:
             try:
                 self._persist_unlogged_messages(turn=self._next_session_turn(), step=None)
                 self.session_log.flush()
             except BaseException:
-                self.messages[:] = original_messages
+                # A partial append may already be replayable. Recover both the
+                # surface and its pending Skill inputs before the next request.
+                del self.messages[original_length:]
                 self._session_surface_replay_failed = True
                 raise
-        if materialized:
-            skill_messages = []
-            for _name, skill_content in materialized:
-                skill_messages.append(Message(role="user", source="runtime", content=skill_content))
-            self.messages.extend(skill_messages)
-            if self.session_log is not None:
-                self._persist_unlogged_messages(
-                    turn=self._next_session_turn(), step=None,
-                )
-                self.session_log.flush()
-            defer_ack = getattr(self.skill_runtime, "defer_materialized_acknowledgement", None)
-            if callable(defer_ack):
-                defer_ack(skill_messages)
 
     def seed_continuation_messages(
         self, messages: tuple[ContinuationMessage, ...], *, model_round: int = 0,

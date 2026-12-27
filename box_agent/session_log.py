@@ -27,6 +27,7 @@ from .browser_target import UserBrowserTarget
 from .schema import Message
 from .schema.schema import RequestUsageSnapshot
 from .session_projection import SessionProjection, mark_submitted_tool_results
+from .skill_restore import delivered_revisions
 from .tool_interface import DEFAULT_TOOL_INTERFACE, RETIRED_DIRECT_INTERFACE, SUPPORTED_TOOL_INTERFACES
 from .windows_session_lock import WINDOWS_LOCK_CONTENTION, WindowsSessionLock
 
@@ -1630,6 +1631,7 @@ class SessionLog:
         plan: dict[str, Any] | None = None
         todos: list[dict[str, Any]] = []
         skills: list[dict[str, Any]] = []
+        delivered_skill_revisions: set[tuple[str, str]] = set()
         images: dict[str, dict[str, Any]] = {}
         model_round = 0
         latest_image_request: tuple[int, list[str], list[str]] | None = None
@@ -1751,6 +1753,7 @@ class SessionLog:
             if event_type == "skill/change":
                 value = data.get("skills")
                 skills = deepcopy(value) if isinstance(value, list) else []
+                delivered_skill_revisions.update(delivered_revisions(skills))
                 continue
             if event_type in _SURFACE_MESSAGE_TYPES:
                 message = _apply_surface_message(surface, event, compaction_format=compaction_format)
@@ -1770,6 +1773,7 @@ class SessionLog:
             plan=plan,
             todos=todos,
             skills=skills,
+            delivered_skill_revisions=delivered_skill_revisions,
             images=list(images.values()),
             model_round=model_round,
         )

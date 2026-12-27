@@ -267,6 +267,23 @@ class SkillRuntime:
             self.record_observation(snapshot, metadata)
             self.turn_deliveries[name] = dict(metadata)
 
+    def restore_materialized_inputs(
+        self, messages: list[Any], delivered: frozenset[tuple[str, str]],
+    ) -> None:
+        """Rebuild v1 delivery guards from the same log prefix as the messages."""
+        self._pending_materialized_messages.clear()
+        for message in messages:
+            if message.role != "user" or message.source != "runtime" or not isinstance(message.content, str):
+                continue
+            parsed = read_reference(message.content)
+            if parsed is None:
+                continue
+            meta, _ = parsed
+            name = meta.get("name")
+            if (meta.get("kind") == "runtime_skill_instructions" and isinstance(name, str)
+                    and (name, meta["revision"]) not in delivered):
+                self.defer_materialized_acknowledgement([message])
+
     def defer_materialized_acknowledgement(self, messages: list[Any]) -> None:
         for message in messages:
             key = materialized_skill_key(message)
@@ -324,8 +341,9 @@ class SkillRuntime:
         self.turn_deliveries.pop(name, None)
         return removed
 
-    def clear_references(self) -> None:
-        self._pending_materialized_messages.clear()
+    def clear_references(self, *, preserve_pending_inputs: bool = False) -> None:
+        if not preserve_pending_inputs:
+            self._pending_materialized_messages.clear()
         self.state = SkillSessionState()
         self._compaction_candidates.clear()
         self._restore_pending = self._restoring = ()

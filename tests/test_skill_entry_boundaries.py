@@ -768,6 +768,9 @@ async def test_denied_materialized_skill_stays_unread_across_requests_and_reload
         await run(agent, visible=False)
         agent.add_user_message("continue")
         await run(agent, visible=False)
+        agent.clear_active_skill_instructions()
+        agent.add_user_message("continue after clear")
+        await run(agent, visible=False)
         assert len(agent.skill_runtime._pending_materialized_messages) == 1
 
     with closing(SessionLog.open(root, session_id="pending", cwd=tmp_path)) as log:
@@ -789,6 +792,80 @@ async def test_denied_materialized_skill_stays_unread_across_requests_and_reload
         deny(True)
         agent.add_user_message("retain previously delivered history")
         await run(agent, visible=True)
+
+
+@pytest.mark.asyncio
+async def test_v1_retry_after_skill_input_flush_failure_rechecks_permission(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    provider = CapturingProvider()
+    reader = GetSkillTool(loader_at(tmp_path / "skills"))
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="retry", cwd=tmp_path)) as log:
+        agent = Agent(llm_client=provider, system_prompt="BASE", tools=[reader], session_log=log,
+                      workspace_dir=str(tmp_path), tool_interface_version=1,
+                      deferred_mcp_loading_enabled=False, max_steps=1)
+        agent.skill_runtime.select(["demo"])
+        flush = log.flush
+
+        def fail_after_skill_append():
+            if "METHOD_BODY" in str(log.replay().messages):
+                raise OSError("interrupted Skill flush")
+            flush()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(log, "flush", fail_after_skill_append)
+            with pytest.raises(OSError, match="interrupted Skill flush"):
+                agent.add_user_message("use the selected method")
+        reader.blocked_skill_names = {"demo"}
+        _ = [event async for event in agent.run_events()]
+        request, = provider.requests
+        assert "was omitted" in str(request) and "METHOD_BODY" not in str(request)
+        assert not agent.skill_runtime.state.reads and not log.replay().skills
+
+
+@pytest.mark.asyncio
+async def test_v1_reload_after_clear_keeps_only_delivered_revision_visible(tmp_path):
+    from contextlib import closing
+
+    loader = loader_at(tmp_path / "skills")
+    provider = CapturingProvider()
+    reader = GetSkillTool(loader)
+
+    def host(log):
+        return Agent(llm_client=provider, system_prompt="BASE", tools=[reader], session_log=log,
+                     workspace_dir=str(tmp_path), tool_interface_version=1,
+                     deferred_mcp_loading_enabled=False, max_steps=1)
+
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="revisions", cwd=tmp_path)) as log:
+        agent = host(log)
+        agent.skill_runtime.select(["demo"])
+        agent.add_user_message("use the original method")
+        _ = [event async for event in agent.run_events()]
+        assert "METHOD_BODY" in str(provider.requests.pop())
+        assert log.replay().skills[0]["deliveredComplete"]
+
+        path = tmp_path / "skills" / "demo" / "SKILL.md"
+        path.write_text(path.read_text().replace("METHOD_BODY", "DENIED_REVISION"))
+        loader.discover_skills()
+        agent.skill_runtime.select(["demo"])
+        agent.add_user_message("use the updated method")
+        reader.blocked_skill_names = {"demo"}
+        _ = [event async for event in agent.run_events()]
+        assert "DENIED_REVISION" not in str(provider.requests.pop())
+        agent.clear_active_skill_instructions()
+        assert not log.replay().skills
+
+    with closing(SessionLog.open(root, session_id="revisions", cwd=tmp_path)) as log:
+        agent = host(log)
+        assert "DENIED_REVISION" in str(agent.messages)
+        agent.add_user_message("continue after reload")
+        _ = [event async for event in agent.run_events()]
+        request, = provider.requests
+        assert str(request).count("METHOD_BODY") == 1
+        assert "DENIED_REVISION" not in str(request)
+        assert "was omitted" in str(request)
+        assert not agent.skill_runtime.state.reads and not log.replay().skills
 
 
 @pytest.mark.asyncio

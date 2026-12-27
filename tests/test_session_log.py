@@ -1414,6 +1414,29 @@ def test_replay_restores_latest_box_agent_domain_state(tmp_path):
     restored.close()
 
 
+def test_replay_tracks_delivered_skill_revisions_within_the_active_prefix(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="skill-revisions", cwd=tmp_path)
+    try:
+        first = log.append("skill/change", {"skills": [
+            {"name": "demo", "sha256": "legacy", "loadOrder": 1},
+            {"name": "other", "sha256": "queued", "loadOrder": 2,
+             "deliveredComplete": False, "deliveredRanges": []},
+        ]})
+        log.append("skill/change", {"skills": [
+            {"name": "demo", "sha256": "paged", "loadOrder": 1,
+             "deliveredComplete": False, "deliveredRanges": [[0, 1]]},
+            None, {"name": [], "sha256": "invalid"},
+            {"name": "other", "sha256": "malformed", "loadOrder": 2,
+             "deliveredComplete": False, "deliveredRanges": [[1, 0]]},
+        ]})
+        log.append("skill/change", {"skills": []})
+        log.flush()
+        assert log.replay(through_seq=first["seq"]).delivered_skill_revisions == {("demo", "legacy")}
+        assert log.replay().delivered_skill_revisions == {("demo", "legacy"), ("demo", "paged")}
+    finally:
+        log.close()
+
+
 def test_open_or_create_releases_writer_lock_when_resume_repair_fails(tmp_path, monkeypatch):
     log = SessionLog.create(tmp_path / "sessions", session_id="failed-resume", cwd=tmp_path)
     path = log.path

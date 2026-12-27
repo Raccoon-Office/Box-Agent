@@ -276,6 +276,7 @@ def test_skills_compaction_keeps_whole_bodies_and_leaves_older_locators(tmp_path
 
 def test_compaction_does_not_promote_selected_bodies_before_request_delivery(tmp_path):
     runtime, context, history = skill_context(tmp_path)
+    runtime.append_only_context = False
     runtime.select(['analysis'])
     (_, content), = runtime.materialize_selected_messages(history)
     pending = Message(role='user', source='runtime', content=content)
@@ -1079,9 +1080,11 @@ async def test_summary_rejects_extra_blocks_or_prose_after_metadata(suffix):
 
 def test_compaction_rechecks_unconfirmed_runtime_input_before_observation(tmp_path):
     runtime, context, history = skill_context(tmp_path)
+    runtime.append_only_context = False
     runtime.select(["analysis"])
     (_, content), = runtime.materialize_selected_messages(history)
     history.append(Message(role="user", source="runtime", content=content))
+    runtime.defer_materialized_acknowledgement([history[-1]])
     result = context.compact_history(history, history, can_replay=lambda record: False)
     assert "was omitted" in str(result) and "ANALYSIS_BODY" not in str(result)
     assert not runtime.state.reads

@@ -141,6 +141,7 @@ async def revise_agent_history(
             restored = SessionProjection(
                 repaired, projection.goal, projection.plan, projection.todos,
                 projection.skills, projection.images, projection.model_round,
+                delivered_skill_revisions=projection.delivered_skill_revisions,
             )
         agent.skill_runtime.clear_references()
         agent.restore_session_projection(restored)
