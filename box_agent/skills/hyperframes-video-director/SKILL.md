@@ -1,12 +1,14 @@
 ---
 name: hyperframes-video-director
-description: 制作或剪辑视频、动画、短片和宣传片。内置离线 3D 渲染，支持 GLB 模型、贴图、物体动作与镜头编排。可配音、加字幕、检查 MP4 成片。不使用生视频模型。
+description: 视频剪辑、配音、字幕、二维动画、独立关节或变形、电影级制作及 MP4 专项检查。一般 3D 物件、GLB 运动和写实贴图短片直接使用视频制作入口即可。
 keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation, mp4, gif, clip, clips, motion-graphics, explainer, vlog]
 ---
 
 # 视频制作
 
 遵循指定素材、风格、声音和规格。保留原件和必要标识，区分实录与模拟。**禁止生视频模型**，含图生视频、生成式补帧和委托调用，不连续生图拼帧。新任务不读无关旧工程、会话或外部验收脚本。
+
+普通三维新片直接按下方「三维动作」制作。写实、贴图、高清、检查成片和交付可编辑工程都用精细版 detail。第一步看素材，第二步写计划，直接运行制作命令。本页示例已足够时无需再查其他资料。只在用户明确指定电影级或最高档时才用电影流程。
 
 ## 按镜头选方法
 
@@ -51,7 +53,7 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 - 部件用 `"maps":{"color":"颜色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg"}`。地面在顶层 surface 填相同贴图字段和 `"repeat":[32,32]`，纯色用 groundColor。颜色贴图想保留纹理、去掉偏色，在 surface 或 maps 加 `"saturation":0`，部分保留填 0 到 1。素材路径相对计划。box 和等径 cylinder 加较小的 radius 倒圆角。金属用 metalness、roughness，光亮涂层加 `"clearcoat":1,"clearcoatRoughness":0.12`。复用材质写在顶层 materials，部件填 material 名称。顶层 lighting 支持 ambient、exposure、sun、rim、background 和雾浓度 fog。
 - 动作用 path [秒,X,Z]、turn [秒,X角,Y角,Z角]、lift [秒,离地高度]。跳起用 `"lift":{"type":"jump","start":1,"end":3,"height":0.6}`，落下用 drop，回弹次数填 rebounds。转动用度，最后一帧略早于片长。直线滚动只填原模型轴向 rollAxis（x、y 或 z）和 path，末行加 `"out"` 减速，自动对齐、测半径和旋转，无需叠加 turn。自由滚动用 rollRadius。view [秒,方位角,仰角,占比] 自动跟拍，固定镜头用一行 view 加顶层 `"lockCamera":true`。
 - make 已预检、渲染、逐帧解码和回读工程包。一次 inspect_images 看全部成片拼图，结合命令输出的 subjectMotion 检查。用户要求停稳时确认静止帧段。达标即交付 MP4 和所需的 -source.zip。ZIP 里的 film.json 和实际素材就是可编辑工程，解压后用同一插件 make 工程目录。无需补脚本、解包、重打包或重复验证。
-- 只对明确缺陷做修订。局部细节没出现，先查部件的大小、方向和遮挡，用简单形体验证。仍以原 plan.json 为准，改对应字段，换新 --out 再 make。无需另起工程。修改已有工程时保留 actors、入口和插件代码。有缺少的字段再查 `references/actors.md`。
+- 只对明确缺陷做修订。part gap 表示同一个物体的部件有明显空隙，核对是否悬空或重复偏移。局部细节没出现，先查部件的大小、方向和遮挡，用简单形体验证。仍以原 plan.json 为准，改对应字段，换新 --out 再 make。无需另起工程。修改已有工程时保留 actors、入口和插件代码。有缺少的字段再查 `references/actors.md`。
 - 需要先判断模型朝向时用 `init shot --model "附件.glb" --draft` 看各面，再用原始附件和计划 make。要预览复杂编排用 `init shot --plan plan.json --draft`。只有现有部件、回转轮廓和外部模型都无法表达的几何细节才写造型函数，原命令加 `--design design.js`，无需先 init。函数和贴图见 `references/actors.md`。只有明确需要空工程时才用 `init shot --example motion`，保留内置编排。电影版按 `references/three.md` 完整预览、看图记录后再 render。
 
 ## 独立绘制

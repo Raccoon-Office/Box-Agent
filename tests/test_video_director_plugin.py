@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_loader import SkillLoader, SkillSelector
 from box_agent.tools.skill_preload import build_auto_loaded_skills_prompt
 from box_agent.tools.skill_tool import GetSkillTool
@@ -137,6 +138,12 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     selected = build_auto_loaded_skills_prompt(plugin, "base", [ENTRY])
     assert selected.loaded_names == (ENTRY,)
     assert str(public) in selected.system_prompt and "plan.json" in selected.system_prompt
+    runtime = SkillRuntime(plugin)
+    runtime.select((ENTRY,))
+    ((selected_name, instructions),) = runtime.materialize_selected_messages([])
+    assert selected_name == ENTRY and str(public) in instructions
+    assert "detail" in instructions and "detail" in director.content
+    assert "make3d.py" in entry.content and "写实" in plugin.get_skill(ENTRY).description
     assert entry.content.index("make3d.py") < entry.content.index('get_skill("hyperframes-video-director")')
     first_plan = json.loads(entry.content.split("```json")[1].split("```")[0])
     assert first_plan['actors'][0]['parts'] and first_plan['view']

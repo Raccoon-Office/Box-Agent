@@ -1,6 +1,6 @@
 ---
 name: hyperframes-video
-description: HyperFrames 动画编排与页面录制，支持离线 3D 动画、GLB 模型、材质贴图与自动跟拍，HTML 动画和 GSAP 动效可渲染为 MP4 视频或 GIF 动图。
+description: HyperFrames 视频制作。写实 3D 动画、GLB、材质贴图与自动跟拍在此直接编排，生成 MP4 和可编辑工程。支持 HTML 动画、页面录制和 GIF。
 keywords: [video, videos, animation, mp4, gif, hyperframes, gsap, motion-graphics, explainer-clip, 视频, 动画, 短片, 动图, 成片, 宣传片, 动效, 剪辑, clip, clips]
 related_skills: [html-templates, hyperframes-video-director]
 ---
@@ -11,11 +11,11 @@ related_skills: [html-templates, hyperframes-video-director]
 
 ## 三维物体直接制作
 
-写实三维物件、产品、GLB、贴图、运动演示都从这里开始。内置编排负责运动、接地、相机、灯光和检查。默认精细画质。多个物体有各自的动作也适用。写实、高清、可编辑都可以用这个流程。
+用户需要三维物件、产品、GLB 或运动演示时，本节已包含从制作到验收的完整方法。直接按本节执行，无需再调用 get_skill。内置编排负责多个主体的动作、接地、相机和检查。写实、贴图、高清、离线、看过效果、可编辑工程都用精细版 detail。只有用户明确指定电影级或最高画质才进入电影版。
 
-1. 看附件，在素材旁写一份 plan.json。按下面的样式换成所需主体、规格和时间。普通镜头到这里直接制作，无需先读其他指南、建工程目录或编写脚本。
+1. 看附件，在素材旁写一份 plan.json。普通新片保持 JSON 计划，主体形状、材质、贴图、灯光、动作和机位集中写在这里。按下面的样式换成所需主体、规格和时间。普通镜头到这里直接制作，无需先读其他指南、建工程目录或编写脚本。
 2. 运行 `"$BOX_AGENT_PYTHON" "scripts/make3d.py" plan.json --out output/name.mp4 --archive`。使用用户指定文件名。此入口调用导演的 three.py make。素材在其他目录时加 --assets 目录。无需工程包可省略 --archive。
-3. 一次 inspect_images 看全部成片拼图，对照 subjectMotion 核对主体动作与静止时段。命令已逐帧预检、编码、解码并回读工程包。达标后交付 MP4 和所需的 -source.zip。解压即为可编辑工程。发现明确问题时集中改原计划，换新输出名再运行一次。
+3. 一次 inspect_images 看全部成片拼图，对照 subjectMotion 核对主体动作与静止时段。出现 part gap 时核对部件是否悬空。命令已逐帧预检、编码、解码并回读工程包。达标后交付 MP4 和所需的 -source.zip。解压即为可编辑工程。发现明确问题时集中改原计划，换新输出名再运行一次。无需再拆包、重复渲染、测试复现或为已达标的成片增写脚本。
 
 ```json
 {"width":1280,"height":720,"fps":24,"duration":4,

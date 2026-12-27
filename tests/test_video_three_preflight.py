@@ -1031,6 +1031,35 @@ def test_motion_flags_extra_turn_only_during_grounded_rolling(tmp_path):
     assert not any('turn' in f['reason'] for f in fixed['findings'])
 
 
+def test_motion_warns_when_a_repeated_detail_is_detached_but_leaves_intentional_spacing(tmp_path):
+    root = init_motion(tmp_path)
+    config = dict(width=160, height=90, duration=1, fps=8, samples=1,
+                  actors=[dict(id='unit', turn=[[0, 0, 0, 0], [.75, 0, 45, 0]])])
+    (root / 'film.json').write_text(json.dumps(config))
+    (root / 'lib/design.js').write_text("""
+export function build({THREE:T},spec) {
+  const root = new T.Group(), panel = new T.Group();
+  root.add(new T.Mesh(new T.BoxGeometry(1,1,1), new T.MeshStandardMaterial()), panel);
+  panel.position.z = .5;
+  for (let x of [-.15,.15]) {
+    const stud = new T.Mesh(new T.BoxGeometry(.2,.2,.1), new T.MeshStandardMaterial());
+    stud.position.set(x,0,spec.offset ?? .5);
+    panel.add(stud);
+  }
+  return root;
+}
+""")
+    report = run(root, 'check')
+    gap, = [x for x in report['findings'] if 'part gap' in x['reason']]
+    assert gap['level'] == 'warning' and 'unit' in gap['reason'] and 'Z' in gap['reason']
+    assert report['subjectSizes'][0]['original'] == pytest.approx([1, 1, 1.55])
+    for offset in [.05, .052]:
+        config['actors'][0]['offset'] = offset
+        (root / 'film.json').write_text(json.dumps(config))
+        close = run(root, f'close-{offset}', action='preview')
+        assert not any('part gap' in x['reason'] for x in close['findings'])
+
+
 def test_motion_overlap_and_radius_disagreements_are_reviewable_not_blocking(tmp_path):
     root = init_motion(tmp_path)
     film = dict(width=160, height=90, fps=12, duration=1, samples=1,

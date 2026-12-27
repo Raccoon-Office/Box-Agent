@@ -77,6 +77,24 @@ function vertices(root, visit) {
   });
 }
 
+// A slab containing no visible vertices or triangles separates pieces even
+// when their parent moves as one. Check once in the assembled rest pose.
+function partGap(boxes,extent) {
+  let largest=0,axis;
+  for (const k of ['x','y','z']) {
+    boxes.sort((a,b)=>a.min[k]-b.min[k]);
+    let end=boxes[0].max[k];
+    for (const box of boxes) {
+      const gap=box.min[k]-end;
+      if (gap>largest) { largest=gap; axis=k; }
+      end=Math.max(end,box.max[k]);
+    }
+  }
+  // Small seams are normal. Intentional gaps remain renderable.
+  if (largest>extent*.025)
+    return axis.toUpperCase()+' 轴方向的部件间隙约为整体最长边的 '+Math.round(100*largest/extent)+'%';
+}
+
 function actor({scene,watch,film}, root, spec, floor) {
   const {id,size=1,rollAxis}=spec;
   let {rollRadius}=spec;
@@ -95,15 +113,17 @@ function actor({scene,watch,film}, root, spec, floor) {
       throw Error(id+': '+mesh.geometry.type+' has a material array without groups. '+
                   'Use a single material or geometry.addGroup(start,count,materialIndex).');
   });
-  const bounds=new T.Box3();
+  const bounds=new T.Box3(), pieces=[];
   vertices(root,(p,mesh,index)=>{
     if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z))
       throw Error(id+': '+(mesh.name||mesh.geometry.type)+' vertex '+index+
                   ' is not finite. Check geometry and transforms in build() or the source model.');
+    if (index===0) pieces.push(new T.Box3());
+    pieces[pieces.length-1].expandByPoint(p);
     bounds.expandByPoint(p);
   });
   const original=bounds.getSize(new T.Vector3()).toArray();
-  const scale=size/Math.max(...original);
+  const extent=Math.max(...original), scale=size/extent;
   if (!Number.isFinite(scale) || scale<=0) throw Error(id+': no measurable mesh');
   const body=new T.Group(), offset=new T.Group();
   body.name=id;
@@ -182,6 +202,7 @@ function actor({scene,watch,film}, root, spec, floor) {
     return errors;
   }
   const dimensions={id,original,scaled:original.map(x=>x*scale)};
+  const gap=pieces.length>1 ? partGap(pieces,extent) : undefined;
   // Observe actual frame poses, not camera motion, shutter samples or preflight
   // seeks. A move that returns to its starting pose must still be measurable.
   const last=new T.Vector3(), rotation=new T.Quaternion(), landings=[];
@@ -227,7 +248,7 @@ function actor({scene,watch,film}, root, spec, floor) {
     }
     return result;
   }
-  return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,dimensions,turnsWhileRolling};
+  return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,dimensions,turnsWhileRolling,gap};
 }
 
 // World-aligned boxes can overlap even when surfaces do not. Flag the time
@@ -238,6 +259,8 @@ function motionWarnings(cast,scenery) {
   down.ray.direction.set(0,-1,0);
   for (let i=0;i<cast.length;i++) {
     const {id,bounds,center,rollRadius,radius}=cast[i];
+    if (cast[i].gap)
+      notes.push('part gap: '+id+' '+cast[i].gap+'。放大核对细节是否悬空，检查局部偏移或重复的父级变换。有意分离可保留。');
     if (cast[i].turnsWhileRolling())
       notes.push(id+': turn 与自动滚动叠加。若不需要打滑，贴地滚动期间保持 turn 不变，靠 path 控制滚动。');
     if (rollRadius && Math.abs(center.y-bounds.min.y-rollRadius)>.1*rollRadius)
