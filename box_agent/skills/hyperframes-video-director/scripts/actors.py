@@ -109,7 +109,7 @@ def prepare_actions(film):
                     raise ValueError(f'actors[{i}].{field}: {exc}') from exc
 
 
-def motion_sources(settings,root):
+def motion_sources(settings,root,*,design=False):
     """Collect explicitly referenced models and texture maps."""
     actors=settings.get('actors') if isinstance(settings,dict) else None
     if not isinstance(actors,list) or not actors or not all(isinstance(a,dict) for a in actors):
@@ -153,6 +153,15 @@ def motion_sources(settings,root):
                 part=materials[name]
                 field='materials.'+name
             textures(field+'.maps',part.get('maps',{}))
+    if design:
+        # A shape can reference a named material without any primitive parts.
+        materials=settings.get('materials',{})
+        if not isinstance(materials,dict):
+            raise ValueError('materials expects an object of named materials')
+        for name,item in materials.items():
+            if not isinstance(item,dict):
+                raise ValueError(f'materials.{name} expects an object')
+            textures(f'materials.{name}.maps',item.get('maps',{}))
     maps,_=surface_inputs(settings.get('surface',{}))
     textures('surface',maps)
     if 'audio' in settings or 'references' in settings:

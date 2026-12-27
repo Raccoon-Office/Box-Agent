@@ -26,6 +26,8 @@ return {seek(t){ move(t); }};
 
 ## 让贴图随实体运动
 
+颜色贴图可以在 surface、部件 maps 或 studio.maps 参数中加 `"saturation":0` 来保留明暗纹理、去掉偏色。0 到 1 之间逐渐恢复原色，默认 1。原文件、法线、金属度和粗糙度通道不变。
+
 ```js
 const maps = await studio.maps({
   color:'地面/颜色.jpg', normal:'地面/法线.png',

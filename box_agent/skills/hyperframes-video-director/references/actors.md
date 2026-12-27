@@ -77,7 +77,9 @@
 
 - 优先改 film.json 的 lighting。需要额外布景时，在 `lib/design.js` 的 `export async function decorate(ctx,{sun,rim,ground})` 里往 ctx.scene 添加背景和参照物。已有地面 ground，勿在同一高度叠面。保留灯光和地面的引用。
 - 自建支撑物时把顶面放到 groundY 高度。若希望看到下方结构，在 decorate 里把默认地面挪低或隐藏。见 check groundY 提示时，检查布景是否穿进主体。这个提示只沿主体中心向下取样，空心部件可能正常套合，需看图判断。
-- 自建主体先用 parts。已有部件难以表达的细节可在 lib/design.js 中单独扩展，无需修改 motion.js 或添加 scene.js。`export async function build(ctx,spec)` 按 spec.id 返回新建的 Mesh 或 Group，不加入场景。`const T=ctx.THREE`，贴图用 `await ctx.studio.maps({color:"颜色.jpg",normal:"法线.jpg",roughness:"粗糙度.jpg"})`，文件相对 media/，见 [材质](materials.md)。模型条目直接加载 GLB，不调用 build。其他条目先调用已有的 build，返回网格或组即采用该造型，不影响动作、镜头和接地。不想改的条目直接 return，按原 parts 搭建。
+- 自建主体先用 parts。已有部件难以表达的细节写在一个本地 design.js，和计划一起执行 `three.py make plan.json --design design.js --out output/name.mp4 --archive`。不自动读取同名文件。仅显式传入可信的自写模块，工程内保存为 lib/design.js，无需修改 motion.js 或添加 scene.js。`export async function build(ctx,spec)` 按 spec.id 返回新建的 Mesh 或 Group，不加入场景。`const T=ctx.THREE`，贴图用 `await ctx.studio.maps({color:"颜色.jpg",normal:"法线.jpg",roughness:"粗糙度.jpg"})`，文件相对 media/，见 [材质](materials.md)。模型条目直接加载 GLB，不调用 build。其他条目先调用已有的 build，返回网格或组即采用该造型，不影响动作、镜头和接地。不想改的条目直接 return，按原 parts 搭建。
 - 同一物体有多种材质，优先分成几个 Mesh。若给一个 Mesh 传材质数组，几何体必须有对应的面分组 groups。没有分组时该网格不会显示。
+- 只有自写曲线才能表达形状时，先核对采样点的范围和相邻间距。周期曲线的每个周期都要有足够多的采样，相位相同的点无法画出弧度。看不到细节时优先核对网格的实际宽高和遮挡，再调材质。
+- 造型函数专用的贴图先在计划中声明，如 `"materials":{"finish":{"maps":{"color":"漆面.jpg","roughness":"粗糙度.jpg"}}}`。传入 --design 时一起复制。函数里用 `await ctx.studio.maps(ctx.film.materials.finish.maps)`。素材在其他目录时加 --assets 目录。所有路径相对素材根目录，不递归搜索。
 - 手写造型的精细版仍能直接 `make shot --out output/name.mp4 --archive`。电影版用 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --out shot/look-01` 完整预览，按 [验收说明](review.md) 检查报告和图片。修正后换新编号重试。电影版看全图、填 visual.json，并在下面的 render 追加 `--review shot/look-01`。
 - `"$BOX_AGENT_PYTHON" scripts/three.py render shot --out shot/movie-01`。长任务放后台，检查退出状态、review.json 和全部解码拼图。render 已经检查视频规格和逐帧解码，图中没有疑点就直接交付 shot/movie-01/video.mp4 和所需工程。用户指定文件名时复制成片到指定路径。保留本次渲染的文件，按 projectFiles [归档](package.md)。声音、切镜和其他档位见 [三维视频](three.md)。

@@ -1,4 +1,4 @@
-"""Plugin usage: three.py make PLAN.json --out OUTPUT.mp4 [--archive] for a detail motion plan.
+"""Plugin usage: three.py make PLAN.json --out OUTPUT.mp4 [--archive] [--design FILE.js] for a detail motion plan.
 Or: three.py init PROJECT [--example NAME | --model PART.glb | --plan PLAN.json] [--draft]
 Use preview PROJECT --out NEW_DIRECTORY before render PROJECT --out NEW_DIRECTORY.
 Cinema render also requires --review REVIEWED_PREVIEW. See references/three.md.
@@ -477,6 +477,7 @@ def main():
     inputs.add_argument('--plan',type=Path,
                         help='Init a motion project from film JSON, copying its local GLBs and surface maps')
     inputs.add_argument('--model',type=Path,help='Init an editable motion project to inspect a local GLB')
+    ap.add_argument('--design',type=Path,help='Explicit local build/decorate module for a motion plan, saved as lib/design.js')
     ap.add_argument('--assets',type=Path,help='Base directory for --plan inputs (default: beside the JSON)')
     ap.add_argument('--quality',choices=PROFILES,help='Set on init (default: detail), override for one preview/render')
     ap.add_argument('--out',type=Path)
@@ -536,6 +537,8 @@ def execute(ap,args,staging):
         if args.action!='init' or args.example not in (None,'motion'):
             ap.error('--plan and --model are for motion init only')
         args.example='motion'
+    if args.design and (not args.plan or args.design.suffix.lower()!='.js' or not args.design.is_file()):
+        ap.error('Use --design FILE.js with make PLAN.json or init PROJECT --plan PLAN.json')
     if args.assets and not args.plan:
         ap.error('Use --assets with --plan')
     if args.action!='render' and (args.music or args.music_file is not None):
@@ -546,7 +549,8 @@ def execute(ap,args,staging):
         ap.error('Use --out with preview or render')
     if args.action=='init':
         if project.exists():
-            ap.error('Use a new project directory. Existing projects will not be replaced.')
+            ap.error('Use a new project directory. Existing projects will not be replaced. '
+                     '已有动作工程用 make 工程目录。只有造型文件时用 make 计划.json --design 造型.js --out 新文件.mp4。')
         if args.out and args.out.exists():
             ap.error('Output directory already exists. Specify a new --out directory.')
         args.example=args.example or 'motion'
@@ -565,14 +569,16 @@ def execute(ap,args,staging):
                 settings['review']=[]
                 sources=motion_sources(settings,args.model.parent.resolve())
             elif args.plan:
-                sources=motion_sources(settings,(args.assets or args.plan.parent).resolve())
+                sources=motion_sources(settings,(args.assets or args.plan.parent).resolve(),
+                                       design=bool(args.design))
                 if target:
                     if settings.get('quality','detail')!='detail':
                         raise ValueError('make handles detail. For cinema use init PROJECT --plan PLAN.json, '
                                          'full preview and render --review REVIEWED_DIRECTORY.')
-                    if not all('model' in item or 'parts' in item for item in settings['actors']):
+                    if not args.design and not all('model' in a or a.get('parts') for a in settings['actors']):
                         raise ValueError('make: each actor needs a model or parts. 地面使用顶层 surface。'
-                                         '有附件用 model，搭造型用 parts。已有动作工程可直接 make 工程目录。')
+                                         '有附件用 model，搭造型用 parts。已有造型函数加 --design 造型.js，'
+                                         '所需贴图放计划的 materials 中。已有动作工程可直接 make 工程目录。')
         except (OSError,ValueError) as exc:
             ap.error(str(exc))
         if args.example=='motion':
@@ -580,7 +586,9 @@ def execute(ap,args,staging):
             (project/'lib/director.json').write_text('{"entry":"motion"}\n',encoding='utf-8')
             imported=all('model' in a for a in settings['actors'])
             ready=all('model' in a or 'parts' in a for a in settings['actors'])
-            if not target:
+            if args.design:
+                shutil.copyfile(args.design,project/'lib/design.js')
+            elif not target:
                 template='imported.js' if ready else 'design.js'
                 shutil.copyfile(example/'lib'/template,project/'lib/design.js')
         else:
@@ -606,6 +614,8 @@ def execute(ap,args,staging):
             if imported:
                 print('所有主体均直接加载 model 文件。动作只写在 film.json 的 actors 中，'
                       '不会调用 lib/design.js 里的 build 或 seek。')
+            elif args.design:
+                print('造型已保存到 lib/design.js。后续修改此文件或重新用原计划和 --design 导出。')
             elif not ready:
                 print('已有示意物。改 film.json 中的 actors，每个主体选择 parts 或 model，'
                       '地面用 surface。只有两者都不能表达的独立造型才用 lib/design.js 的 build。')

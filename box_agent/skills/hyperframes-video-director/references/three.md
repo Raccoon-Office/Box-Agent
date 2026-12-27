@@ -3,7 +3,7 @@
 
 精细版整体运动直接按 [动作表](actors.md) 制作。已有工程才需要先读 film.json，在副本上修改。
 
-普通新片用 `three.py make plan.json --out output/name.mp4 --archive`，在素材旁写计划，自动复制模型和贴图，预检后输出成片、拼图和工程包。一次看图核对动作与质感。已有精细版动作工程用 `three.py make 工程目录 --out output/revised.mp4 --archive`。这两种情况都可以直接交付，无需下方分步命令。
+普通新片用 `three.py make plan.json --out output/name.mp4 --archive`，在素材旁写计划，自动复制模型和贴图，预检后输出成片、拼图和工程包。一次看图核对动作与质感。已有精细版动作工程用 `three.py make 工程目录 --out output/revised.mp4 --archive`。这两种情况都可以直接交付，无需下方分步命令。 造型函数已经单独写好时用 `make plan.json --design design.js --out output/name.mp4 --archive`。附加贴图在计划的 materials 中声明。
 
 ## 先选运动方式
 
@@ -64,5 +64,5 @@ Windows PowerShell
 - init 把档位写入 film.json。preview 和 render 直接继承。临时传 --quality 只影响这一条命令，保持预览和导出一致。用户未要求时不擅自降档。抽帧预览没有音轨，也不作为成片交付。
 - 赛车自带引擎、换挡、风雨声。用户要原创配乐时给赛车 render 追加 `--music`。使用已有音乐时将文件放入工程 media/，追加 `--music-file "配乐.wav"`。都会保留无配乐副本。注明音源，勿把合成音乐当作电影原声。
 - 脚本自选 Chromium，无需启动服务器或安装全局依赖。用文件工具分段改文件，避免把长补丁塞入 shell。临时文件只用宿主提供的 BOX_AGENT_SCRATCH_DIR 或任务工作目录，勿猜主目录路径。保留退出状态。
-- 长渲染优先用 `bash(run_in_background=true)` 启动，保留 bash_id。先做能独立推进的工作，再用 `bash_output` 查看进度。仍需等待且支持 `wait_seconds` 时，用 `bash_output(wait_for="completion", wait_seconds=60)` 等待结束，不并发重复渲染。
+- 长渲染优先用 `bash(run_in_background=true)` 启动，保留 bash_id。先做能独立推进的工作，再用 `bash_output` 查看进度。仍需等待且支持 `wait_seconds` 时，单独调用 `bash_output` 等新输出或结束，不用固定 sleep，不并发重复渲染。
 - 交付 video.mp4。需要换乐时附 effects.mp4 或 silent.mp4。用户要复用时给含本地素材的工程和从同一目录执行的命令。说明使用的画质、真实素材来源、参考对照后做的关键修改及尚存限制。

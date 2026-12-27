@@ -132,8 +132,11 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     assert "watchJoint" in three and "check(t)" in three and "编码前" in three
     assert "three.py make" in entry.content and "make plan.json --out" in body
     assert '--archive' in body and 'lib/director.json' in three
+    assert '--design design.js' in body and '--design design.js' in three
+    assert '"saturation":0' in body
     example = json.loads(body.split("```json")[1].split("```")[0])
     assert example["view"] and example["actors"][0]["parts"]
+    assert any(part.get("count", 1) > 1 and "step" in part for part in example["actors"][0]["parts"])
     assert (root / "assets/parts.js").is_file()
     assert "--example motion" in body and "--example motion" in three
     assert "rollRadius" in three and "direct(ctx,build)" in three

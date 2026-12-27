@@ -168,6 +168,80 @@ def test_motion_make_validates_decoded_frames_and_reopens_from_archive(tmp_path)
     assert replay['entry'] == 'motion' and replay['subjectMotion'] == report['subjectMotion']
 
 
+def test_motion_plan_with_explicit_shape_keeps_director_and_reopens(tmp_path):
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    Image.new('RGB', (4, 4), '#903039').save(inputs / 'paint.png')
+    design = tmp_path / 'already here' / 'lib' / 'detail.js'
+    design.parent.mkdir(parents=True)
+    design.write_text("""
+export async function build({THREE:T,studio,film}) {
+  const maps = await studio.maps(film.materials.paint.maps);
+  return new T.Mesh(new T.BoxGeometry(1,2,1), new T.MeshStandardMaterial(maps));
+}
+export async function create() { throw Error('wrong entry'); }
+""")
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps(dict(width=160, height=90, fps=8, duration=1, samples=1,
+                                    materials=dict(paint=dict(maps=dict(color='paint.png'))),
+                                    actors=[dict(id='part', path=[[0, 0, 0], [.75, 1, 0]])])))
+    (tmp_path / 'design.js').write_text("throw Error('must not auto-load a sibling script');")
+    cmd = [PYTHON, THREE, 'make', plan, '--assets', inputs, '--out', tmp_path / 'item.mp4', '--archive']
+    missing = subprocess.run(cmd, capture_output=True, text=True)
+    assert missing.returncode != 0 and '--design' in missing.stderr
+    for invalid in [inputs / 'paint.png', tmp_path / 'absent.js']:
+        assert subprocess.run([*cmd, '--design', invalid], capture_output=True).returncode != 0
+    saved = design.read_bytes()
+    proc = subprocess.run([*cmd, '--design', design], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads((tmp_path / 'item-check/review.json').read_text())
+    assert report['entry'] == 'motion' and report['subjectMotion'][0]['travel'] == 1
+    assert report['subjectSizes'][0]['original'] == [1, 2, 1]
+    root = tmp_path / 'copy'
+    with ZipFile(tmp_path / 'item-source.zip') as z:
+        assert set(z.namelist()) == {'film.json', 'lib/director.json', 'lib/design.js', 'media/paint.png'}
+        assert z.read('lib/design.js') == saved == design.read_bytes()
+        z.extractall(root)
+    assert run(root, 'again')['subjectMotion'] == report['subjectMotion']
+    existing = subprocess.run([PYTHON, THREE, 'init', design.parents[1], '--plan', plan],
+                              capture_output=True, text=True)
+    assert existing.returncode != 0 and '--design' in existing.stderr and saved == design.read_bytes()
+
+
+def test_motion_color_map_saturation_preserves_other_channels_and_source(tmp_path):
+    plan = tmp_path / 'plan.json'
+    Image.new('RGB', (4, 4), '#eb5030').save(tmp_path / 'paint.png')
+    Image.new('RGB', (4, 4), '#837cfa').save(tmp_path / 'detail.png')
+    plan.write_text(json.dumps(dict(width=160, height=90, fps=8, duration=1, samples=1,
+                                    surface=dict(color='paint.png', normal='detail.png', saturation=0, repeat=[4, 3]),
+                                    lockCamera=True, actors=[dict(id='part', parts=[dict(shape='sphere', size=[.5])],
+                                                                  path=[[0, -.5, 0], [.75, .5, 0]])])))
+    root = tmp_path / 'shot'
+    subprocess.run([PYTHON, THREE, 'init', root, '--plan', plan], check=True)
+    (root / 'lib/design.js').write_text("""
+export async function decorate({studio}, {ground}) {
+  const {map,normalMap} = ground.material;
+  const pixel = texture => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(texture.image,0,0);
+    return ctx.getImageData(1,1,1,1).data;
+  };
+  const [r,g,b] = pixel(map);
+  const orig = await studio.maps({color:'paint.png'});
+  if (Math.max(r,g,b)-Math.min(r,g,b)>1 || r<10 || r>220 || pixel(orig.map)[0]!==235 ||
+      pixel(normalMap)[2]!==250 || map.repeat.x!==4 || map.repeat.y!==3) throw Error('wrong texture');
+  for (const bad of [{color:'paint.png', saturation:2}, {normal:'detail.png', saturation:0}]) {
+    let ok=false;
+    try { await studio.maps(bad); } catch(e) { ok=e.message.includes('saturation'); }
+    if (!ok) throw Error('missing validation');
+  }
+}
+""")
+    report = run(root, 'final')
+    assert report['entry'] == 'motion'
+    assert (root / 'media/paint.png').read_bytes() == (tmp_path / 'paint.png').read_bytes()
+
+
 def test_motion_parts_use_consistent_axis_finish_and_surface_inputs(tmp_path):
     plan = tmp_path / 'plan.json'
     Image.new('RGB', (4, 4), '#8080ff').save(tmp_path / 'n.png')
