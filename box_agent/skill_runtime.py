@@ -13,7 +13,9 @@ from uuid import uuid4
 
 from .skill_dependencies import SkillDependencyError, resolve_required_skills
 from .skill_state import SkillReferenceSnapshot, SkillRead, SkillSessionState
-from .skill_restore import invalid_restore, recover_available_records, validate_restore_records
+from .skill_restore import (
+    DeliveredSkillRevision, invalid_restore, recover_available_records, validate_restore_records,
+)
 from .tools.base import ToolResult
 from .skill_context import (
     SkillReferenceContext, compacted_skill_locators, has_compacted_skill_reference,
@@ -268,7 +270,7 @@ class SkillRuntime:
             self.turn_deliveries[name] = dict(metadata)
 
     def restore_materialized_inputs(
-        self, messages: list[Any], delivered: frozenset[tuple[str, str]],
+        self, messages: list[Any], delivered: frozenset[DeliveredSkillRevision],
     ) -> None:
         """Rebuild v1 delivery guards from the same log prefix as the messages."""
         self._pending_materialized_messages.clear()
@@ -280,9 +282,16 @@ class SkillRuntime:
                 continue
             meta, _ = parsed
             name = meta.get("name")
-            if (meta.get("kind") == "runtime_skill_instructions" and isinstance(name, str)
-                    and (name, meta["revision"]) not in delivered):
-                self.defer_materialized_acknowledgement([message])
+            if meta.get("kind") != "runtime_skill_instructions" or not isinstance(name, str):
+                continue
+            # Legacy facts may omit either field. Match every field they did supply.
+            source, path = meta.get("source"), meta.get("path")
+            if all(key not in meta or isinstance(meta[key], str) for key in ("source", "path")) and any(
+                (name, meta["revision"], origin, location) in delivered
+                for origin in (source, None) for location in (path, None)
+            ):
+                continue
+            self.defer_materialized_acknowledgement([message])
 
     def defer_materialized_acknowledgement(self, messages: list[Any]) -> None:
         for message in messages:

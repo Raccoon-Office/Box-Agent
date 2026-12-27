@@ -27,7 +27,7 @@ from .browser_target import UserBrowserTarget
 from .schema import Message
 from .schema.schema import RequestUsageSnapshot
 from .session_projection import SessionProjection, mark_submitted_tool_results
-from .skill_restore import delivered_revisions
+from .skill_restore import DeliveredSkillRevision, delivered_revisions
 from .tool_interface import DEFAULT_TOOL_INTERFACE, RETIRED_DIRECT_INTERFACE, SUPPORTED_TOOL_INTERFACES
 from .windows_session_lock import WINDOWS_LOCK_CONTENTION, WindowsSessionLock
 
@@ -1631,7 +1631,7 @@ class SessionLog:
         plan: dict[str, Any] | None = None
         todos: list[dict[str, Any]] = []
         skills: list[dict[str, Any]] = []
-        delivered_skill_revisions: set[tuple[str, str]] = set()
+        delivered_skill_revisions: set[DeliveredSkillRevision] = set()
         images: dict[str, dict[str, Any]] = {}
         model_round = 0
         latest_image_request: tuple[int, list[str], list[str]] | None = None

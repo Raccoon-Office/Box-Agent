@@ -1425,14 +1425,18 @@ def test_replay_tracks_delivered_skill_revisions_within_the_active_prefix(tmp_pa
         log.append("skill/change", {"skills": [
             {"name": "demo", "sha256": "paged", "loadOrder": 1,
              "deliveredComplete": False, "deliveredRanges": [[0, 1]]},
+            {"name": "full", "sha256": "verified", "loadOrder": 3, "source": "user",
+             "path": "/demo", "deliveredComplete": True},
+            {"name": "bad", "sha256": "invalid", "source": None, "path": []},
             None, {"name": [], "sha256": "invalid"},
             {"name": "other", "sha256": "malformed", "loadOrder": 2,
              "deliveredComplete": False, "deliveredRanges": [[1, 0]]},
         ]})
         log.append("skill/change", {"skills": []})
         log.flush()
-        assert log.replay(through_seq=first["seq"]).delivered_skill_revisions == {("demo", "legacy")}
-        assert log.replay().delivered_skill_revisions == {("demo", "legacy"), ("demo", "paged")}
+        legacy = ("demo", "legacy", None, None)
+        assert log.replay(through_seq=first["seq"]).delivered_skill_revisions == {legacy}
+        assert log.replay().delivered_skill_revisions == {legacy, ("full", "verified", "user", "/demo")}
     finally:
         log.close()
 

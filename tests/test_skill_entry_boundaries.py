@@ -824,6 +824,61 @@ async def test_v1_retry_after_skill_input_flush_failure_rechecks_permission(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("evidence,visible", [
+    ("partial", False), ("source", False), ("path", False), ("complete", True),
+    ("legacy", True), ("source_only", True), ("wrong_source_only", False),
+])
+async def test_v1_reload_requires_full_delivery_of_same_skill_after_denial(tmp_path, evidence, visible):
+    from contextlib import closing
+
+    loader = loader_at(tmp_path / "skills")
+    reader = GetSkillTool(loader)
+    provider = CapturingProvider()
+
+    def host(log):
+        return Agent(llm_client=provider, system_prompt="BASE", tools=[reader], session_log=log,
+                     workspace_dir=str(tmp_path), tool_interface_version=1,
+                     deferred_mcp_loading_enabled=False, max_steps=1)
+
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="proof", cwd=tmp_path)) as log:
+        agent = host(log)
+        prior = SkillRuntime(loader)
+        assert prior.read("demo", limit=1 if evidence == "partial" else None).success
+        record, = prior.log_records()
+        if evidence == "partial":
+            assert not record["deliveredComplete"] and record["deliveredRanges"] == [[0, 1]]
+        elif evidence in {"source", "path"}:
+            record[evidence] = "elsewhere"
+        elif evidence == "legacy":
+            record = {key: record[key] for key in ("name", "sha256", "loadOrder")}
+        elif evidence in {"source_only", "wrong_source_only"}:
+            del record["path"]
+            if evidence == "wrong_source_only":
+                record["source"] = "elsewhere"
+        log.append("skill/change", {"skills": [record]})
+        agent.skill_runtime.select(["demo"])
+        agent.add_user_message("use the selected method")
+        assert "METHOD_BODY" in str(log.replay().messages)
+        assert not provider.requests
+
+    reader.blocked_skill_names = {"demo"}
+    with closing(SessionLog.open(root, session_id="proof", cwd=tmp_path)) as log:
+        agent = host(log)
+        before = log.replay().delivered_skill_revisions
+        if evidence == "complete":
+            agent.clear_active_skill_instructions()
+            assert not log.replay().skills
+        _ = [event async for event in agent.run_events()]
+        request, = provider.requests
+        assert ("METHOD_BODY" in str(request)) == visible
+        assert ("was omitted" in str(request)) == (not visible)
+        if not visible:
+            assert not agent.skill_runtime.state.reads["demo"].delivered_complete
+            assert log.replay().delivered_skill_revisions == before
+
+
+@pytest.mark.asyncio
 async def test_v1_reload_after_clear_keeps_only_delivered_revision_visible(tmp_path):
     from contextlib import closing
 

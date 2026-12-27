@@ -331,9 +331,11 @@ def test_compaction_includes_updated_restored_reference_after_confirmed_delivery
     assert 'ANALYSIS_BODY' not in str(history) and 'no longer current' in history[-1].content
 
     request = context.prepare_request(history, budget_chars=50000, defer_delivery=True)
-    assert 'ANALYSIS_BODY' not in str(request.messages)
-    # Only an explicit read can adopt the replacement revision.
-    assert context.read('analysis').success
+    assert str(request.messages).count('ANALYSIS_BODY') == 1
+    request.on_committed()
+    assert not runtime.state.reads['analysis'].delivered_complete
+    request.on_response()
+    assert runtime.state.reads['analysis'].delivered_complete
     result = context.compact_history(history, history[:2])
     assert 'ANALYSIS_BODY' in result[-1].content
 
@@ -659,6 +661,9 @@ async def test_summary_prompt_only_nominates_tier_two(tmp_path, earlier):
     ("", True), ("<active_skills></active_skills>", True), ("<active_skills>slides", True),
     ("<active_skill>docx</active_skill>", True), ("<active_skill>slides", True),
     ("<active_skills>none</active_skill>", True), ("<active_skill", True),
+    ("<active_skills><skill>docx</skill></active_skills>", True),
+    ("<active_skills><skill>slides</skill></active_skills>\n<active_skill>none</active_skill>", True),
+    ("```xml\n<active_skills><skill>slides</skill></active_skills>\n```", True),
     ("<active_skills>slides, unknown</active_skills>", False),
     ("<active_skills>unknown</active_skills>", True),
     ("~~~xml\n<active_skills>none</active_skills>\n~~~", True),
@@ -913,9 +918,7 @@ async def test_reloading_a_demoted_locator_does_not_create_a_pending_delivery(tm
     assert any(reloaded.state.reads["xlsx"].prompt in m.content for m in projection.materialized_messages)
 
 
-@pytest.mark.parametrize("policy", ["hidden", "blocked", "scope", "grant", "prepared", "no_reader"])
-@pytest.mark.parametrize("explicit", [False, True])
-def test_upgraded_locator_respects_session_reader_on_restore(tmp_path, policy, explicit):
+def upgraded_locator_request(tmp_path, policy, *, explicit=False, extra=""):
     from box_agent.context_input import DefaultContextEngine
     from box_agent.tools.engine.preparation import prepare_tools
     from box_agent.tools.skill_tool import GetSkillTool
@@ -925,7 +928,7 @@ def test_upgraded_locator_respects_session_reader_on_restore(tmp_path, policy, e
     records = runtime.log_records()
     compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
     path = tmp_path / "skills" / "analysis" / "SKILL.md"
-    path.write_text(path.read_text().replace("ANALYSIS_BODY", "UPGRADED_BODY"))
+    path.write_text(path.read_text().replace("ANALYSIS_BODY", "UPGRADED_BODY" + extra))
     runtime.loader.discover_skills()
     runtime.restore_records(records, explicit=explicit)
     runtime.begin_turn()
@@ -941,8 +944,34 @@ def test_upgraded_locator_respects_session_reader_on_restore(tmp_path, policy, e
     request = engine.prepare_request(compacted, prepared_tools=offered, token_limit=42000)
     assert runtime.restoring_names == ("analysis",)
     assert not request.blocked_reason
-    assert ("UPGRADED_BODY" in str(request.messages)) == (policy == "no_reader")
     assert "ANALYSIS_BODY" not in str(request.messages)
+    return runtime, request
+
+
+@pytest.mark.parametrize("policy", ["hidden", "blocked", "scope", "grant", "prepared", "no_reader"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_upgraded_locator_respects_session_reader_on_restore(tmp_path, policy, explicit):
+    _, request = upgraded_locator_request(tmp_path, policy, explicit=explicit)
+    assert ("UPGRADED_BODY" in str(request.messages)) == (policy in {"hidden", "prepared", "no_reader"})
+
+
+@pytest.mark.parametrize("policy", ["prepared", "hidden"])
+def test_oversized_upgraded_locator_only_offers_available_reader(tmp_path, policy):
+    runtime, request = upgraded_locator_request(tmp_path, policy, extra="x" * 110_000 + "END_OF_METHOD")
+    text = str(request.messages)
+    assert ("Call get_skill by name" in text) == (policy == "prepared")
+    assert ("UPGRADED_BODY" in text) == (policy == "hidden")
+    assert "END_OF_METHOD" not in text
+    if policy == "hidden":
+        meta, body = next(read_reference(m.content) for m in request.messages if "UPGRADED_BODY" in m.content)
+        assert meta["truncated"] and not meta["complete"]
+        assert runtime.state.reads["analysis"].prompt.startswith(body)
+    if request.on_committed:
+        request.on_committed()
+    request.on_response()
+    runtime.begin_turn()
+    assert runtime.restoring_names == ("analysis",)
+    assert not runtime.state.reads["analysis"].delivered_complete
 
 
 def test_explicit_same_version_locator_retries_until_confirmed_without_reader(tmp_path):
@@ -1064,6 +1093,11 @@ async def test_caller_filter_receives_skill_and_isolates_failure(tmp_path, versi
 @pytest.mark.parametrize("suffix", [
     "<summary>Another block</summary>", "Here is some extra prose",
     "Here is some extra prose about active_skills", "<active_skill>none</active_skill>\nMore prose",
+    "<active_skills><skill>docx</skill></active_skills>\nMore prose",
+    "<active_skills><skill>docx</skill></active_skills>\nMore prose<active_skills>none</active_skills>",
+    "<active_skills><skill>docx</skill></active_skills>\n<summary>Another block</summary>",
+    "More prose\n<active_skills><skill>docx</skill></active_skills>",
+    "```xml\n<active_skills><skill>docx</skill></active_skills>\n```\nMore prose",
 ])
 async def test_summary_rejects_extra_blocks_or_prose_after_metadata(suffix):
     from box_agent.kernel.context_engine import _create_summary, _SummaryOutputInvalid
@@ -1088,6 +1122,21 @@ def test_compaction_rechecks_unconfirmed_runtime_input_before_observation(tmp_pa
     result = context.compact_history(history, history, can_replay=lambda record: False)
     assert "was omitted" in str(result) and "ANALYSIS_BODY" not in str(result)
     assert not runtime.state.reads
+
+
+def test_malformed_materialized_origin_cannot_match_legacy_delivery(tmp_path):
+    from box_agent.skill_context import render_reference
+
+    runtime, context, history = skill_context(tmp_path)
+    runtime.append_only_context = False
+    runtime.select(["analysis"])
+    (_, content), = runtime.materialize_selected_messages(history)
+    meta, body = read_reference(content)
+    meta["path"] = []
+    history.append(Message(role="user", source="runtime", content=render_reference(meta, body)))
+    runtime.restore_materialized_inputs(history, frozenset({("analysis", meta["revision"], None, None)}))
+    request = context.prepare_request(history, budget_chars=50000, can_replay=lambda record: False)
+    assert "was omitted" in str(request.messages) and "ANALYSIS_BODY" not in str(request.messages)
 
 
 def test_mixed_materialized_batch_only_acknowledges_sent_bodies(tmp_path):

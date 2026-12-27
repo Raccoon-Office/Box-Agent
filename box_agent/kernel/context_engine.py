@@ -376,17 +376,23 @@ def _extract_active_skills(text: str, candidates: tuple[str, ...]) -> tuple[str,
     body, end, suffix = text.partition("</summary>")
     if not end or "<summary>" in suffix or "</summary>" in suffix:
         return text, None
-    # Only the trailing line is metadata. Literal tags in the summary are
-    # ordinary quoted content. Discard malformed metadata without retrying.
+    # Only the suffix is metadata. Literal tags in the summary are ordinary text.
     tail = suffix.strip()
-    if tail.startswith(("```", "~~~")):
-        fence = tail[:3]
-        tail = tail.partition("\n")[2].removesuffix(fence).strip()
-    # A misspelled or unfinished tag is still optional. Prose mentioning
-    # the field, or following a closed tag, is outside the envelope.
-    if not re.fullmatch(r"(?:</?active_skills?\b[^<]*)+", tail, re.IGNORECASE):
+    fenced = re.fullmatch(r"(```|~~~)[\w-]*[ \t]*\r?\n(.*?)\1", tail, re.DOTALL)
+    if fenced:
+        tail = fenced[2].strip()
+    if not tail:
         return text, None
-    if re.search(r"</active_skills?>\s*[^<\s]", tail, re.IGNORECASE):
+    # Consume one complete block at a time, stopping at its first closing
+    # tag so a later block cannot hide intervening prose.
+    block = re.compile(r"<active_skills?\b[^<>]*>.*?</active_skills?>\s*", re.IGNORECASE | re.DOTALL)
+    pos = 0
+    while match := block.match(tail, pos):
+        pos = match.end()
+    # Preserve tolerance for misspelled or unfinished tags.
+    remainder = tail[pos:]
+    if remainder and (not re.fullmatch(r"(?:</?active_skills?\b[^<]*)+", remainder, re.IGNORECASE)
+                      or re.search(r"</active_skills?>\s*[^<\s]", remainder, re.IGNORECASE)):
         return text, None
     cleaned = body + end
     match = re.fullmatch(r"[ \t]*\r?\n[ \t]*<active_skills>([^<>\r\n]*)</active_skills>\s*", suffix)

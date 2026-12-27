@@ -77,7 +77,11 @@ def _validate_delivery(record: dict[str, Any]) -> None:
             raise invalid_restore("deliveredRanges must contain valid integer [start, end] pairs")
 
 
-def delivered_revisions(records: list[dict[str, Any]]) -> set[tuple[str, str]]:
+# Only missing legacy fields are wildcards. An empty path is a concrete value.
+DeliveredSkillRevision = tuple[str, str, str | None, str | None]
+
+
+def delivered_revisions(records: list[dict[str, Any]]) -> set[DeliveredSkillRevision]:
     """Collect historical delivery evidence even if the active list is later cleared."""
     delivered = set()
     for record in records:
@@ -86,13 +90,15 @@ def delivered_revisions(records: list[dict[str, Any]]) -> set[tuple[str, str]]:
         name, revision = record.get("name"), record.get("sha256")
         if not isinstance(name, str) or not isinstance(revision, str):
             continue
+        if any(key in record and not isinstance(record[key], str) for key in ("source", "path")):
+            continue
         try:
             _validate_delivery(record)
         except SkillDependencyError:
             continue
         # As in SkillRuntime.restore_records, legacy records imply a full read.
-        if record.get("deliveredComplete", True) or record.get("deliveredRanges"):
-            delivered.add((name, revision))
+        if record.get("deliveredComplete", True) is True:
+            delivered.add((name, revision, record.get("source"), record.get("path")))
     return delivered
 
 

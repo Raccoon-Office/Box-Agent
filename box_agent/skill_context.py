@@ -799,7 +799,8 @@ class SkillReferenceContext:
             parsed = self._compaction_reference(message)
             if parsed is not None:
                 meta, _ = parsed
-                pending_inputs.add((meta["name"], meta["revision"], meta.get("source"), meta.get("path")))
+                if isinstance(meta.get("source"), str) and isinstance(meta.get("path"), str):
+                    pending_inputs.add((meta["name"], meta["revision"], meta["source"], meta["path"]))
         original_messages = messages
         if append_only:
             # The caller must persist this tail at a legal request boundary.
@@ -903,7 +904,7 @@ class SkillReferenceContext:
                     (name, current.revision, current.source, current.path) in pending_inputs
                 )
                 if not (awaiting or in_system or has_compacted_skill_reference(messages, current)):
-                    if name not in locators or restoring_without_reader:
+                    if name not in locators or name in self.runtime.restoring_names:
                         pending.append(name)
                     continue
                 lines = current.prompt.splitlines(keepends=True)
