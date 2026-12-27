@@ -18,10 +18,15 @@ remains responsible for requirements outside the declared comparisons.
 
 The report lists the checked rules. Optional `text_sheet` returns up to
 120 static text cells and 3,000 characters for the Agent to review. It
-does not establish that the explanations are correct. A successful row
-check can prompt a reminder when another script appears to repeat it.
-The reminder rechecks access and file contents, and never prevents a
-tool from running or decides when to finish the task.
+does not establish that the explanations are correct. The tool records
+findings for each checked scope and file version. A structural check alone
+cannot clear a failed or unfinished business comparison. A verified copy
+can replace the deliverable when its content, input and checks match.
+
+The completion report and the final reply use the same findings. A
+`completed` report can be retried after correcting the output or the rule.
+For unresolved issues, the Agent can describe the limitations and report a
+partial result. The tool no longer guesses which checks a script repeats.
 
 The tool checks read permissions on every call and uses the managed Python
 runtime with openpyxl. Recalculation requires LibreOffice. An unavailable
