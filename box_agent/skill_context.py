@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from collections.abc import Iterable
@@ -284,6 +285,21 @@ class SkillReferenceContext:
         self._host_visible: dict[str, str] = {}
         self.reference_overhead_chars = 0
         self._count_text_tokens: Callable[[str], int] | None = None
+        self._legacy_options: dict[str, Any] | None = None
+
+    def _call_projection(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Carry policy through legacy overrides that forward only the old arguments."""
+        if type(self) is SkillReferenceContext:
+            return method(*args, **kwargs)
+        parameters = inspect.signature(method).parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return method(*args, **kwargs)
+        previous = self._legacy_options
+        self._legacy_options = {k: kwargs.pop(k) for k in kwargs.keys() - parameters.keys()}
+        try:
+            return method(*args, **kwargs)
+        finally:
+            self._legacy_options = previous
 
     def _store_reference(self, text: str) -> dict[str, Any]:
         if self.session_store is None:
@@ -312,6 +328,8 @@ class SkillReferenceContext:
 
     def observe_history(self, messages: list[Message], *, include_materialized: bool = True) -> None:
         """Recover read facts from source-verified text already in history."""
+        if self._legacy_options:
+            include_materialized = self._legacy_options.get("include_materialized", include_materialized)
         reconcile = getattr(self.runtime, "reconcile_restored_history", None)
         if callable(reconcile):
             reconcile(messages)
@@ -346,7 +364,7 @@ class SkillReferenceContext:
         self._messages = messages
         # Binding precedes request policy. A logged host input may never have
         # reached the provider, so observe it only after the access check.
-        self.observe_history(messages, include_materialized=False)
+        self._call_projection(self.observe_history, messages, include_materialized=False)
 
     @staticmethod
     def _skill_locator(name: str, path: str, *, stale: bool) -> str:
@@ -396,8 +414,13 @@ class SkillReferenceContext:
         fallback: bool = False,
     ) -> list[Message]:
         """Restore only verified pages, newest invocation first, in one runtime message."""
-        original = self._project_unconfirmed_inputs(original, can_replay)
-        compacted = self._project_unconfirmed_inputs(compacted, can_replay)
+        if self._legacy_options:
+            target = self._legacy_options.get("target", target)
+            active_skills = self._legacy_options.get("active_skills", active_skills)
+            can_replay = self._legacy_options.get("can_replay", can_replay)
+            fallback = self._legacy_options.get("fallback", fallback)
+        original = self.project_unconfirmed_inputs(original, can_replay)
+        compacted = self.project_unconfirmed_inputs(compacted, can_replay)
         self.observe_history(original)
         pending = getattr(self.runtime, "_pending_materialized_messages", {})
         candidates = {}
@@ -555,7 +578,7 @@ class SkillReferenceContext:
             return None
         return parsed
 
-    def _project_unconfirmed_inputs(
+    def project_unconfirmed_inputs(
         self, messages: list[Message], can_replay: Callable[[Any], bool] | None,
     ) -> list[Message]:
         """Recheck only v1 inputs still waiting for their first committed request."""
@@ -790,9 +813,15 @@ class SkillReferenceContext:
                         replay_fits: Callable[[list[Message], int], bool] | None = None,
                         defer_delivery: bool = False,
                         count_text_tokens: Callable[[str], int] | None = None,
-                        project_system: bool = True) -> ReferenceProjection:
+                        project_system: bool = True, inputs_projected: bool = False) -> ReferenceProjection:
         append_only = bool(getattr(self.runtime, "append_only_context", False))
-        messages = self._project_unconfirmed_inputs(messages, can_replay)
+        if self._legacy_options:
+            has_reader = self._legacy_options.get("has_reader", has_reader)
+            can_replay = self._legacy_options.get("can_replay", can_replay)
+            replay_fits = self._legacy_options.get("replay_fits", replay_fits)
+            inputs_projected = self._legacy_options.get("inputs_projected", inputs_projected)
+        if not inputs_projected:
+            messages = self.project_unconfirmed_inputs(messages, can_replay)
         pending_messages = getattr(self.runtime, "_pending_materialized_messages", {})
         pending_inputs = set()
         for message in pending_messages.values():

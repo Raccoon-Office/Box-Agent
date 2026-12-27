@@ -52,6 +52,121 @@ def loader_at(path):
     return loader
 
 
+class LegacyReader(GetSkillTool):
+    deny_demo = False
+
+    def check_access(self, skill_name, *, catalog=None, refresh=True):
+        denied = super().check_access(skill_name, catalog=catalog, refresh=refresh)
+        if self.deny_demo and skill_name == "demo":
+            return ToolResult(success=False, error="Host denied demo")
+        return denied
+
+
+class LegacyRuntime(SkillRuntime):
+    def restore_records(self, records):
+        return super().restore_records(records)
+
+
+@pytest.mark.asyncio
+async def test_legacy_reader_keeps_host_policy_for_directory_and_caller(tmp_path):
+    reader = LegacyReader(loader_at(tmp_path / "skills"))
+    assert "METHOD_BODY" in (await reader.execute("demo")).model_context
+    reader.deny_demo = True
+    assert (await reader.execute("demo")).error == "Host denied demo"
+    provider = CapturingProvider()
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[reader], workspace_dir=str(tmp_path),
+                  tool_interface_version=1, deferred_mcp_loading_enabled=False, max_steps=1)
+    runtime = agent.skill_runtime
+    runtime.select(["demo"])
+    agent.add_user_message("selected directory method")
+    assert "METHOD_BODY" not in str(agent.messages)
+    runtime.register_reference("demo", "DENIED_CALLER_BODY")
+    runtime.register_reference("memory", "MEMORY_ONLY_BODY")
+    agent.add_user_message("use caller methods")
+    events = [event async for event in agent.run_events()]
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    request, = provider.requests
+    assert "METHOD_BODY" not in str(request) and "DENIED_CALLER_BODY" not in str(request)
+    assert "MEMORY_ONLY_BODY" in str(request)
+    assert not runtime.state.reads["demo"].delivered_complete
+    assert (await reader._aread("demo", reader=runtime.read)).error == "Host denied demo"
+
+
+@pytest.mark.parametrize("policy", ["blocked", "allowed", "filter"])
+@pytest.mark.asyncio
+async def test_legacy_reader_checks_memory_only_caller_scope(tmp_path, policy):
+    loader = loader_at(tmp_path / "skills")
+    reader = LegacyReader(loader)
+    runtime = SkillRuntime(loader)
+    runtime.register_reference("memory", "MEMORY_ONLY_BODY")
+    reader.allowed_skill_names = frozenset({"memory"})
+    reader.skill_access_filter = lambda skill: skill.source == "caller"
+    assert runtime.allows_reference(reader, "memory")
+    assert "MEMORY_ONLY_BODY" in (await reader._aread("memory", reader=runtime.read)).model_context
+    if policy == "blocked":
+        reader.blocked_skill_names = {"memory"}
+    elif policy == "allowed":
+        reader.allowed_skill_names = frozenset()
+    else:
+        reader.skill_access_filter = lambda skill: False
+    assert not runtime.allows_reference(reader, "memory")
+    assert not (await reader._aread("memory", reader=runtime.read)).success
+
+
+def test_legacy_reader_guards_projection_and_paging_without_runtime_policy(tmp_path):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+
+    reader = LegacyReader(loader_at(tmp_path / "skills"))
+    reader.deny_demo = True
+    runtime = SkillRuntime(reader.skill_loader)
+    runtime.allows_reference = None
+    runtime.register_reference("demo", "DENIED_CALLER_BODY")
+    runtime.register_reference("memory", "MEMORY_ONLY_BODY")
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    request = engine.prepare_request([Message(role="user", content="task")],
+                                     prepared_tools=prepare_tools([reader]), token_limit=20000)
+    assert "DENIED_CALLER_BODY" not in str(request.messages)
+    assert "MEMORY_ONLY_BODY" in str(request.messages)
+    assert not engine._can_page(("demo",))
+    assert engine._can_page(("memory",))
+    reader.blocked_skill_names = {"memory"}
+    assert not engine._can_page(("memory",))
+
+
+def test_caller_keyword_is_only_sent_for_caller_references(tmp_path):
+    class KeywordReader(GetSkillTool):
+        def check_access(self, skill_name, **kwargs):
+            self.options = kwargs
+            return super().check_access(skill_name, **kwargs)
+
+    reader = KeywordReader(loader_at(tmp_path / "skills"))
+    runtime = SkillRuntime(reader.skill_loader)
+    assert runtime.allows_reference(reader, "demo")
+    assert "caller" not in reader.options
+    runtime.register_reference("memory", "MEMORY_ONLY_BODY")
+    assert runtime.allows_reference(reader, "memory")
+    assert reader.options["caller"] is True
+
+
+def test_legacy_runtime_retries_explicit_restore_after_timeout(tmp_path):
+    from box_agent.tools.skill_loader import SkillValidation
+
+    runtime = LegacyRuntime(loader_at(tmp_path / "skills"))
+    agent = Agent(llm_client=CapturingProvider(), system_prompt="BASE", tools=[], skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=False)
+    timeout = SkillDependencyError("SKILL_VALIDATION_TIMEOUT", "retry")
+    with runtime.reference_scope(SkillValidation({"demo": timeout}, None, timed_out=True)):
+        agent.restore_active_skill_instructions([("demo", "old", sha256(b"old").hexdigest(), 1)])
+        runtime.restore_deferred_records()
+    assert not runtime.read_facts
+    with runtime.reference_scope(runtime.validate_references(("demo",))):
+        runtime.restore_deferred_records()
+    assert runtime.explicit_restore_names == {"demo"}
+    assert "METHOD_BODY" in runtime.state.reads["demo"].prompt
+
+
 class OtherTool(Tool):
     def __init__(self, loader):
         self.skill_loader = loader
@@ -472,11 +587,12 @@ async def test_explicit_host_revision_replaces_old_locator_only_when_allowed(tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", [1, 2])
-async def test_explicit_restore_without_reader_upgrades_compacted_skill_across_runs(tmp_path, version):
+@pytest.mark.parametrize("runtime_cls", [SkillRuntime, LegacyRuntime])
+async def test_explicit_restore_without_reader_upgrades_compacted_skill_across_runs(tmp_path, version, runtime_cls):
     from box_agent.skill_context import SkillReferenceContext, compacted_skill_locators
 
     loader = loader_at(tmp_path / "skills")
-    runtime = SkillRuntime(loader)
+    runtime = runtime_cls(loader)
     provider = CapturingProvider()
     agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], skill_runtime=runtime,
                   workspace_dir=str(tmp_path), tool_interface_version=version,
@@ -719,6 +835,35 @@ async def test_fallback_does_not_acknowledge_reselected_skill_before_delivery(tm
     assert metadata["truncated"] and not metadata["complete"]
     assert upgraded.startswith(body) and len(body) < len(upgraded)
     assert "END_OF_METHOD" not in str(provider.requests[0])
+
+
+@pytest.mark.asyncio
+async def test_v1_denied_pending_body_is_omitted_before_request_budgeting(tmp_path):
+    from dataclasses import replace
+    from box_agent.events import StopReason, SummarizationEvent
+
+    loader = loader_at(tmp_path / "skills")
+    path = tmp_path / "skills" / "demo" / "SKILL.md"
+    path.write_text(path.read_text() + "x" * 60000)
+    loader.discover_skills()
+    reader = GetSkillTool(loader)
+    provider, summary = CapturingProvider(), offline_summary()
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[reader], workspace_dir=str(tmp_path),
+                  tool_interface_version=1, token_limit=4000, deferred_mcp_loading_enabled=False, max_steps=1)
+    agent.skill_runtime.select(["demo"])
+    agent.add_user_message("use the selected method")
+    body, = [m.content for m in agent.messages if "METHOD_BODY" in str(m.content)]
+    assert provider.estimate_text_tokens(body) >= 20000
+    reader.blocked_skill_names = {"demo"}
+    options = replace(agent.default_run_options(), summary_llm=summary)
+    events = [event async for event in agent.run_events(options=options)]
+    assert not summary.requests
+    assert not any(isinstance(event, (SummarizationEvent, ErrorEvent)) for event in events)
+    assert events[-1].stop_reason == StopReason.END_TURN
+    request, = provider.requests
+    assert "was omitted" in str(request) and "METHOD_BODY" not in str(request)
+    assert any(m.content == body for m in agent.messages)
+    assert not agent.skill_runtime.read_facts
 
 
 @pytest.mark.asyncio

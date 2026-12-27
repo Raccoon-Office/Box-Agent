@@ -28,6 +28,7 @@ from .skill_context import (
     SkillReferenceContext, effective_system_prompt, project_legacy_system, verified_system_suffixes,
 )
 from .tools.base import ToolResult
+from .tools.skill_tool import check_skill_reader_access
 from .tools.engine.contracts import PreparedTools
 from .tool_interface import without_native_descriptions
 
@@ -401,8 +402,8 @@ class DefaultContextEngine:
         # path while respecting an installed reader's scope.
         if not callable(getattr(self.references.runtime, "allows_reference", None)):
             reader = self._effective_skill_reader()
-            return reader is None or reader.check_access(
-                record.name, caller=record.source == "caller",
+            return reader is None or check_skill_reader_access(
+                reader, record.name, caller=record.source == "caller",
             ) is None
         return self._can_replay_skill(record)
 
@@ -429,8 +430,8 @@ class DefaultContextEngine:
                 ) // 4
 
             kwargs = {} if defer_skill_budget else {"budget_tokens": budget}
-            compacted = self.references.compact_history(
-                original, compacted, count_text_tokens=context_text_counter(self.llm),
+            compacted = self.references._call_projection(
+                self.references.compact_history, original, compacted, count_text_tokens=context_text_counter(self.llm),
                 max_skill_bodies=max_skill_bodies, target=limit, active_skills=active_skills,
                 can_replay=self._can_replay_skill, fallback=skills_only, **kwargs,
             )
@@ -505,7 +506,8 @@ class DefaultContextEngine:
                     return True
             else:
                 callers = {record.name for record in self.references.runtime.read_facts if record.source == "caller"}
-                if all(target.check_access(skill_name, caller=skill_name in callers) is None for skill_name in names):
+                if all(check_skill_reader_access(target, skill_name, caller=skill_name in callers) is None
+                       for skill_name in names):
                     return True
         return False
 
@@ -665,10 +667,17 @@ class DefaultContextEngine:
                            and m.input_facts.get("images") and m.input_facts["id"] not in self._input_settled
                            and "local_reply" not in m.input_facts.get("policy", {})]
         request_tail = (transient_message,) if transient_message is not None else ()
+        # Only the request copy can omit unconfirmed v1 bodies. Price this same
+        # view for corrections, input guards, Skill replay and the final request.
+        context_messages = [*history, *memory_updates, *extra_messages]
+        if self.references is not None:
+            context_messages = self.references.project_unconfirmed_inputs(
+                context_messages, can_replay=self._can_project_skill,
+            )
         from .correction import prepare_correction_context
         available = skill_reference_budget_chars(
             self._drop_stale_memory(project_ordered_history(
-                [*history, *memory_updates, *extra_messages, *request_tail], self.project_history)),
+                [*context_messages, *request_tail], self.project_history)),
             prepared_tools.definitions, max(0, token_limit - max(0, transient_tokens)), output_tokens, llm=self.llm,
             calibration=self.token_calibration,
         )
@@ -680,6 +689,7 @@ class DefaultContextEngine:
             budget_chars=min(1800, max(0, available)),
         )
         if correction_context is not None:
+            context_messages.append(correction_context)
             extra_messages = (*extra_messages, correction_context)
         self._extra_messages = (*extra_messages, *request_tail)
         self._token_limit, self._output_tokens = token_limit, output_tokens
@@ -691,7 +701,7 @@ class DefaultContextEngine:
             0, self._transient_tokens - transient_input_tokens,
         ) if transient_message is not None else 0)
         context_messages = self._drop_stale_memory(
-            project_ordered_history([*history, *memory_updates, *extra_messages], self.project_history))
+            project_ordered_history(context_messages, self.project_history))
         if self._input_guard is not None:
             context_messages = self._input_guard.project_messages(
                 context_messages, tools=prepared_tools, token_limit=token_limit,
@@ -734,14 +744,14 @@ class DefaultContextEngine:
                 charged = base_input_tokens + self.token_calibration.provider_tokens(self.llm, charged_tokens)
                 return max(estimated, charged) < token_limit - headroom
 
-            projection = self.references.prepare_request(
-                context_messages,
+            projection = self.references._call_projection(
+                self.references.prepare_request, context_messages,
                 has_reader=self._effective_skill_reader() is not None,
                 can_page=self._can_page,
                 can_replay=self._can_project_skill, replay_fits=replay_fits,
                 defer_delivery=True,
                 count_text_tokens=context_text_counter(self.llm),
-                project_system=False,
+                project_system=False, inputs_projected=True,
                 budget_chars=skill_reference_budget_chars(
                     full_request, prepared_tools.definitions,
                     token_limit - self._transient_reserve_tokens, output_tokens, llm=self.llm,

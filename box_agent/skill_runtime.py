@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, MutableMapping, MutableSequence
+from collections.abc import Callable, Iterable, MutableMapping, MutableSequence
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
@@ -17,6 +17,7 @@ from .skill_restore import (
     DeliveredSkillRevision, invalid_restore, recover_available_records, validate_restore_records,
 )
 from .tools.base import ToolResult
+from .tools.skill_tool import check_skill_reader_access
 from .skill_context import (
     SkillReferenceContext, compacted_skill_locators, has_compacted_skill_reference,
     materialized_skill_key, read_reference, render_reference,
@@ -155,8 +156,8 @@ class SkillRuntime:
             )
         if timed_out and not first_input:
             return False
-        return reader.check_access(
-            name, caller=caller, catalog=validation.catalog if validation else None, refresh=validation is None,
+        return check_skill_reader_access(
+            reader, name, caller=caller, catalog=validation.catalog if validation else None, refresh=validation is None,
         ) is None
 
     def materialize_selected_messages(self, messages: list[Any], *, reader: Any = None) -> tuple[tuple[str, str], ...]:
@@ -421,6 +422,13 @@ class SkillRuntime:
             self.session_log.append("skill/change", {"skills": self.log_records()})
             self.session_log.flush()
 
+    def mark_explicit_restore(self, names: Iterable[str]) -> None:
+        """Mark host-requested restores without changing the legacy restore hook."""
+        if self._deferred_restore_records:
+            self._deferred_restore_explicit = True
+        else:
+            self._explicit_restore_names = frozenset(names).intersection(self.state.reads)
+
     def restore_records(self, records: list[dict[str, Any]], *, explicit: bool = False) -> None:
         """Resolve current valid references atomically, without rewriting history.
 
@@ -531,7 +539,10 @@ class SkillRuntime:
             pending = self._restore_pending
             diagnostics = self._restore_diagnostics
             explicit_names = self._explicit_restore_names
-            self.restore_records(self._deferred_restore_records, explicit=self._deferred_restore_explicit)
+            explicit = self._deferred_restore_explicit
+            self.restore_records(self._deferred_restore_records)
+            if explicit:
+                self.mark_explicit_restore(names)
             if not self._deferred_restore_records:
                 # Recovery must not roll back references selected/read while
                 # source validation was unavailable, including caller text.

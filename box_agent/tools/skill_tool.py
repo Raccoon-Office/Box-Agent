@@ -174,7 +174,7 @@ class GetSkillTool(Tool):
         name = skill_name.strip()
         runtime = self._reader_runtime(reader)
         caller = any(record.name == name and record.source == "caller" for record in getattr(runtime, "read_facts", ()))
-        denied = self.check_access(name, caller=caller)
+        denied = check_skill_reader_access(self, name, caller=caller)
         if denied is not None:
             return denied
         # Legacy preload hashes are not evidence that text survives in this
@@ -201,7 +201,9 @@ class GetSkillTool(Tool):
                 return ToolResult(success=False, error="Skill scope validation did not finish; retry later.",
                                   raw_output={"code": "SKILL_VALIDATION_TIMEOUT"})
             validation = SkillValidation(callers, validation.catalog, validation.timed_out)
-        denied = self.check_access(name, catalog=validation.catalog, refresh=False, caller=bool(callers))
+        denied = check_skill_reader_access(
+            self, name, catalog=validation.catalog, refresh=False, caller=bool(callers),
+        )
         if denied is not None:
             return denied
         try:
@@ -220,6 +222,27 @@ class GetSkillTool(Tool):
     async def _invoke_validated(self, arguments: dict[str, Any], *,
                                 context: ToolInvocationContext | None) -> ToolResult:
         return await self._aread(**arguments, reader=context.skill_reader if context is not None else None)
+
+
+def check_skill_reader_access(
+    reader: GetSkillTool, skill_name: str, *, caller: bool = False, catalog=None, refresh: bool = True,
+) -> ToolResult | None:
+    """Keep directory reads on the original host policy hook."""
+    check = reader.check_access
+    if caller:
+        try:
+            inspect.signature(check).bind_partial(caller=True)
+        except (TypeError, ValueError):
+            # Legacy overrides only know catalog Skills. A memory-only reference
+            # still needs the reader's scope, execution profile and host filter.
+            if refresh:
+                reader.skill_loader.maybe_reload()
+            declared = (catalog or reader.skill_loader).get_skill(skill_name.strip(), include_disabled=True)
+            if declared is None:
+                return GetSkillTool.check_access(reader, skill_name, catalog=catalog, refresh=False, caller=True)
+        else:
+            return check(skill_name, catalog=catalog, refresh=refresh, caller=True)
+    return check(skill_name, catalog=catalog, refresh=refresh)
 
 
 def create_skill_tools(

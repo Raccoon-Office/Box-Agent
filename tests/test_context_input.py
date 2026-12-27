@@ -367,3 +367,42 @@ def test_reader_policy_applies_to_direct_and_hidden_reader_requests(runtime, pol
     assert "METHOD_BODY" not in str(request.messages)
     assert "unavailable in the current scope" in str(request.messages)
     assert runtime.read_facts == ()
+
+
+def test_legacy_reference_overrides_keep_request_and_compaction_policy(runtime):
+    from box_agent.llm.token_estimator import estimate_text_tokens
+
+    class LegacyContext(SkillReferenceContext):
+        def observe_history(self, messages):
+            return super().observe_history(messages)
+
+        def prepare_request(self, messages, *, budget_chars, can_page=None, defer_delivery=False,
+                            count_text_tokens=None, project_system=True):
+            return super().prepare_request(
+                messages, budget_chars=budget_chars, can_page=can_page, defer_delivery=defer_delivery,
+                count_text_tokens=count_text_tokens, project_system=project_system,
+            )
+
+        def compact_history(self, original, compacted, *, budget_tokens=25000,
+                            count_text_tokens=estimate_text_tokens, max_skill_bodies=None):
+            return super().compact_history(
+                original, compacted, budget_tokens=budget_tokens, count_text_tokens=count_text_tokens,
+                max_skill_bodies=max_skill_bodies,
+            )
+
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    engine.references = LegacyContext(runtime)
+    reader = GetSkillTool(runtime.loader)
+    messages = [Message(role="user", content="task")]
+    runtime.select(["demo"])
+    prepared = prepare_tools([reader])
+    allowed = engine.prepare_request(messages, prepared_tools=prepared, token_limit=20000)
+    assert "METHOD_BODY" in str(allowed.messages)
+    allowed.on_committed()
+    reader.blocked_skill_names = {"demo"}
+    denied = engine.prepare_request(messages, prepared_tools=prepared, token_limit=20000)
+    assert "METHOD_BODY" not in str(denied.messages)
+    compacted = engine.compact_history(messages, messages, active_skills=frozenset({"demo"}))
+    assert "METHOD_BODY" not in str(compacted)
+    assert "Skill: demo" in str(compacted)

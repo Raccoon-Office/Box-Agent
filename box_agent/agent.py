@@ -1028,7 +1028,10 @@ class Agent:
         self.skill_runtime.restore_records([
             {"name": name, "prompt": prompt, "sha256": historical_hash, "loadOrder": order}
             for name, prompt, historical_hash, order in skills
-        ], explicit=True)
+        ])
+        mark_explicit = getattr(self.skill_runtime, "mark_explicit_restore", None)
+        if callable(mark_explicit):
+            mark_explicit(name for name, *_ in skills)
         self._pending_skill_restore = []
         self._sync_child_system_prompt()
 
