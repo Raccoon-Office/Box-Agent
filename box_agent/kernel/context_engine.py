@@ -379,6 +379,9 @@ def _extract_active_skills(text: str, candidates: tuple[str, ...]) -> tuple[str,
     # Only the suffix is metadata. Literal tags in the summary are ordinary text.
     tail = suffix.strip()
     fenced = re.fullmatch(r"(```|~~~)[\w-]*[ \t]*\r?\n(.*?)\1", tail, re.DOTALL)
+    if not fenced:
+        # A missing closing fence is harmless only if no fence separates later prose.
+        fenced = re.fullmatch(r"(```|~~~)[\w-]*[ \t]*\r?\n((?:(?!\1).)*)", tail, re.DOTALL)
     if fenced:
         tail = fenced[2].strip()
     if not tail:

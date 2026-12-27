@@ -787,6 +787,9 @@ async def test_summary_prompt_only_nominates_tier_two(tmp_path, earlier):
     ("<active_skills>slides, unknown</active_skills>", False),
     ("<active_skills>unknown</active_skills>", True),
     ("~~~xml\n<active_skills>none</active_skills>\n~~~", True),
+    ("```xml\n<active_skills>docx</active_skills>", True),
+    ("```\n<active_skills>docx", True),
+    ("~~~\n<active_skills>none</active_skills>", True),
     ("<active_skills>\nnone\n</active_skills>", True),
     ("<active_skills>\nnone\nextra", True),
     ("<active_skills>none</active_skills>\n<active_skills>slides</active_skills>", True),
@@ -1587,6 +1590,9 @@ def test_caller_replay_filter_receives_skill_and_isolates_failure(tmp_path, fail
     "<active_skills><skill>docx</skill></active_skills>\n<summary>Another block</summary>",
     "More prose\n<active_skills><skill>docx</skill></active_skills>",
     "```xml\n<active_skills><skill>docx</skill></active_skills>\n```\nMore prose",
+    "```xml\n<active_skills>docx</active_skills>\nMore prose", "```xml\nMore prose",
+    "```xml\n<active_skills>docx</active_skills>\n<summary>Another block</summary>",
+    "```xml\n<active_skills>docx\n```\nMore prose", "```xml\n```", "```xml\n",
 ])
 async def test_summary_rejects_extra_blocks_or_prose_after_metadata(suffix):
     from box_agent.kernel.context_engine import _create_summary, _SummaryOutputInvalid

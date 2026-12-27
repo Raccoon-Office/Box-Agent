@@ -3877,6 +3877,62 @@ async def test_acp_skill_selection_is_ordinary_reference_not_automatic_system_bo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replay", ["explicit", "restored", "no_budget"])
+async def test_acp_skill_usage_after_locator_only_compaction(tmp_path, monkeypatch, replay):
+    from box_agent.skill_context import SkillReferenceContext
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    folder = tmp_path / "skills" / "slides"
+    folder.mkdir(parents=True)
+    folder.joinpath("SKILL.md").write_text("---\nname: slides\ndescription: Method\n---\nSLIDES_BODY\n")
+    loader = SkillLoader(folder.parent)
+    loader.discover_skills()
+    llm, conn = CaptureMessagesLLM(), DummyConn()
+    adapter = BoxACPAgent(conn, Config(llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(max_steps=2, workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), llm,
+        [GetSkillTool(loader)], f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
+    agent = adapter._sessions[session.sessionId].agent
+    runtime = agent.skill_runtime
+    assert "get_skill" in agent.tools
+
+    async def turn(selected, expected_reason):
+        conn.updates.clear()
+        llm.calls.clear()
+        await adapter.prompt(**acp_params(SimpleNamespace(
+            sessionId=session.sessionId, prompt=[{"text": "Continue"}],
+            field_meta={"selected_skill_names": ["slides"]} if selected else {},
+        )))
+        request, = llm.calls
+        assert sum(str(content).count("SLIDES_BODY") for _, content in request) == int(expected_reason is not None)
+        payloads = [u.update.rawOutput for u in conn.updates if isinstance(getattr(u.update, "rawOutput", None), dict)]
+        usages = [p for p in payloads if p.get("type") == "turn_usage"]
+        explicit = expected_reason == "explicit"
+        assert [(i["skillName"], i["activationSource"]) for i in usages[-1]["skillInvocations"]] == (
+            [("slides", "preloaded")] if explicit else []
+        )
+        assert [p for p in payloads if p.get("type") == "skills_usage"] == ([{
+            "type": "skills_usage", "skills": ["slides"], "current": "slides", "activationSource": "explicit",
+        }] if explicit else [])
+        assert runtime.turn_deliveries.get("slides", {}).get("reason") == expected_reason
+
+    await turn(True, "explicit")
+    agent.messages[:] = SkillReferenceContext(runtime).compact_history(
+        agent.messages, agent.messages[:1], max_skill_bodies=0,
+    )
+    agent.session_log.replace_surface(agent.messages[1:], turn=1, step=1)
+    locator, = agent.messages[-1].skill_compaction_ranges
+    assert locator["name"] == "slides" and not locator["has_body"] and not locator.get("omitted")
+    assert "SLIDES_BODY" not in str(agent.messages)
+    if replay == "restored":
+        runtime.restore_records(runtime.log_records())
+    elif replay == "no_budget":
+        monkeypatch.setattr("box_agent.kernel.context_engine.SKILL_REFERENCE_BUDGET_CHARS", 0)
+    await turn(replay != "restored", None if replay == "no_budget" else replay)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("profile", "query", "selected", "expected"), [
     ("standard", "research", False, 48),
     ("deep", "hello", False, None),

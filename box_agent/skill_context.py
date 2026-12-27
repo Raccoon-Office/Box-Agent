@@ -1069,7 +1069,8 @@ class SkillReferenceContext:
                 if visible_ranges(projected, name=name, revision=current.revision, lines=lines,
                                   source=current.source, path=current.path):
                     continue
-                metadata = current.reference_metadata(offset=0, reason="restored")
+                reason = "explicit" if name in self.runtime.selected_names else "restored"
+                metadata = current.reference_metadata(offset=0, reason=reason)
                 metadata.update(kind="runtime_skill_instructions", end_offset=len(lines), complete=True,
                                 has_more=False, next_offset=None)
                 text = render_reference(metadata, current.prompt)
@@ -1096,7 +1097,7 @@ class SkillReferenceContext:
                 self._remaining -= cost
                 self.reference_overhead_chars = charge
                 self._host_visible[name] = current.revision
-                stage_delivery(current, metadata, reason="restored")
+                stage_delivery(current, metadata, reason=reason)
 
         confirm_factory = getattr(self.runtime, "prepare_request_confirmation", None)
         confirm = (confirm_factory(tuple(snapshot for snapshot, metadata, _ in staged_deliveries
