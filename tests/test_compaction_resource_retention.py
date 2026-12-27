@@ -1185,6 +1185,134 @@ def _commit_locator(log, original, compacted):
     log.append("compaction/end", {"format": 2, "turn": 1, "step": 1, "mode": "summary"})
 
 
+@pytest.mark.parametrize("tier,policy", [
+    (3, "allowed"), (3, "blocked"), (3, "filter"), (3, "no_reader"), (2, "no_reader"),
+])
+def test_session_keeps_over_budget_locators_demoted(tmp_path, tier, policy):
+    from contextlib import closing
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.session_log import SessionLog
+    from box_agent.skill_context import compacted_skill_locators
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    names = [f"historical-method-v1-for-v2-task-in-v3-project-{i:02}" for i in range(20)]
+    for name in names:
+        path = tmp_path / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: {name}\ndescription: Previous method\n---\n"
+                        f"HISTORY_BODY_{name}\n" + "method " * 290, encoding="utf-8")
+    runtime, context, history = skill_context(tmp_path)
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="overflow", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        runtime.select(names)
+        original = context.prepare_request(history, budget_chars=100_000).messages
+        assert len(runtime.read_facts) == len(names) and all(r.delivered_complete for r in runtime.read_facts)
+        original.append(Message(role="user", content="Continue"))
+        log.append_unlogged_messages(original[1:], turn=1, step=1)
+        runtime.begin_turn()
+        runtime.select([])
+        head = Message(role="user", source="runtime", content="Summary", compaction_node="summary_head")
+        compacted = context.compact_history(original, [original[0], head, original[-1]], target=8000,
+                                            active_skills=frozenset() if tier == 3 else None, max_skill_bodies=0)
+        attachment = compacted[-1]
+        assert estimate_text_tokens(attachment.content) <= 2400
+        visible = {name for name in names if name in attachment.content}
+        omitted = set(names) - visible
+        assert visible and len(omitted) >= 2
+        orphan_context = SkillReferenceContext(SkillRuntime(runtime.loader))
+        assert set(orphan_context.source_names(compacted)) == visible
+        summary = orphan_context.compaction_source(compacted)[-1].content
+        assert {name for name in names if name in summary} == visible
+        _commit_locator(log, original, compacted)
+
+    reader = GetSkillTool(runtime.loader, blocked_skill_names=omitted if policy == "blocked" else set(),
+                          skill_access_filter=(lambda skill: skill.name not in omitted) if policy == "filter" else None)
+    tools = prepare_tools([] if policy == "no_reader" else [reader])
+    limit = 8000 if policy == "allowed" else 128_000
+    for round_index in range(2):
+        with closing(SessionLog.open(root, session_id="overflow", cwd=tmp_path)) as log:
+            saved = log.replay()
+            messages = [history[0], *saved.messages]
+            restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=True)
+            restored.restore_records(saved.skills)
+            restored.begin_turn()
+            assert set(restored.restoring_names) == set(names)
+            engine = DefaultContextEngine()
+            engine.configure_run(skill_engine=restored, session_store=log)
+            request = engine.prepare_request(messages, prepared_tools=tools, token_limit=limit)
+            assert not request.blocked_reason
+            text = "".join(m.content for m in request.messages)
+            assert "Selected Skills need paged reading" not in text
+            assert "HISTORY_BODY_" not in text
+            assert restored._restore_pending == restored.restoring_names == ()
+            locators = compacted_skill_locators(messages, include_omitted=True)
+            assert set(locators) == set(names)
+            assert set(compacted_skill_locators(messages)) == visible
+            for name in omitted:
+                entry = locators[name]
+                assert entry["tier"] == (tier if round_index == 0 else 3)
+                assert entry["omitted"] and not entry["has_body"] and not entry["spans"]
+            if round_index == 0:
+                messages.append(Message(role="user", content="Continue again"))
+                log.append_unlogged_messages(messages[1:], turn=2, step=1)
+                head = Message(role="user", source="runtime", content="New summary", compaction_node="summary_head")
+                compacted = engine.references.compact_history(messages, [messages[0], head, messages[-1]], target=8000)
+                _commit_locator(log, messages, compacted)
+            elif policy in {"allowed", "no_reader"}:
+                name = min(omitted)
+                restored.select([name])
+                body = restored.state.reads[name].prompt
+                materialized, = restored.materialize_selected_messages(messages)
+                assert read_reference(materialized[1])[1] == body
+                selected = engine.prepare_request(messages, prepared_tools=tools, token_limit=limit)
+                assert not selected.blocked_reason
+                assert "".join(m.content for m in selected.messages).count(body) == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_session_keeps_required_restore_when_every_locator_is_omitted(tmp_path, legacy):
+    from contextlib import closing
+    from box_agent.session_log import SessionLog
+    from box_agent.skill_context import compacted_skill_locators
+
+    runtime, context, history = skill_context(tmp_path)
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="omitted", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        runtime.select(["analysis", "slides"])
+        original = context.prepare_request(history, budget_chars=50000).messages
+        original.append(Message(role="user", content="Continue"))
+        log.append_unlogged_messages(original[1:], turn=1, step=1)
+        runtime.begin_turn()
+        runtime.select([] if legacy else ["analysis"])
+        head = Message(role="user", source="runtime", content="Summary", compaction_node="summary_head")
+        base = [original[0], head, original[-1]]
+        compacted = context.compact_history(original, base, target=100, active_skills=frozenset())
+        assert [m.content for m in compacted] == [m.content for m in base]
+        assert not compacted_skill_locators(compacted)
+        locators = compacted_skill_locators(compacted, include_omitted=True)
+        assert locators["slides"]["tier"] == 3
+        if legacy:
+            del locators["analysis"]["tier"]
+        else:
+            assert locators["analysis"]["tier"] == 1
+        _commit_locator(log, original, compacted)
+
+    with closing(SessionLog.open(root, session_id="omitted", cwd=tmp_path)) as log:
+        saved = log.replay()
+        restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=True)
+        restored.restore_records(saved.skills)
+        restored.begin_turn()
+        request = SkillReferenceContext(restored).prepare_request(
+            [history[0], *saved.messages], budget_chars=50000, can_page=lambda _: True, defer_delivery=True,
+        )
+        assert restored._restore_pending == restored.restoring_names == ("analysis",)
+        text = "".join(m.content for m in request.messages)
+        assert restored.state.reads["analysis"].prompt in text and "SLIDES_BODY" not in text
+
+
 @pytest.mark.parametrize("failure", ["exception", "denied"])
 @pytest.mark.parametrize("reopen", ["reader", "no_reader", "still_blocked"])
 def test_session_retries_restore_after_compaction_policy_failure(tmp_path, failure, reopen):

@@ -109,7 +109,7 @@ class SkillRuntime:
         if not messages or self._reconciled_generation == self._restore_generation:
             return
         self._reconciled_generation = self._restore_generation
-        locators = compacted_skill_locators(messages)
+        locators = compacted_skill_locators(messages, include_omitted=True)
         # Legacy locators without an explicit tier do not establish demotion.
         tiers = {
             name: entry["tier"] for name, entry in locators.items()

@@ -95,18 +95,26 @@ def _is_invoked_skills(message: Message) -> bool:
 
 
 def _invoked_skill_entries(message: Message) -> tuple[dict[str, Any], ...]:
-    return (message.skill_compaction_ranges or ()) if _is_invoked_skills(message) else ()
+    entries = message.skill_compaction_ranges or ()
+    if (message.role == "user" and message.source == "runtime"
+            and message.compaction_node in ("summary_head", "fallback_head")):
+        return tuple(entry for entry in entries if entry.get("omitted"))
+    return entries if _is_invoked_skills(message) else ()
 
 
-def compacted_skill_locators(messages: Iterable[Message]) -> dict[str, dict[str, Any]]:
+def compacted_skill_locators(
+    messages: Iterable[Message], *, include_omitted: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Only restore reconciliation needs locators omitted from the model input."""
     return {entry["name"]: entry for message in messages for entry in _invoked_skill_entries(message)
-            if not entry.get("has_body", entry.get("spans")) and isinstance(entry.get("name"), str)}
+            if (include_omitted or not entry.get("omitted"))
+            and not entry.get("has_body", entry.get("spans")) and isinstance(entry.get("name"), str)}
 
 
 def has_compacted_skill_reference(messages: Iterable[Message], snapshot: Any) -> bool:
-    """An attachment already accounts for this exact version, including locator-only entries."""
+    """The model can see this exact version in a body or locator."""
     return any(
-        entry.get("name") == snapshot.name and entry.get("revision") == snapshot.revision
+        not entry.get("omitted") and entry.get("name") == snapshot.name and entry.get("revision") == snapshot.revision
         and entry.get("source") == snapshot.source and entry.get("path") == snapshot.path
         for message in messages for entry in _invoked_skill_entries(message)
     )
@@ -288,7 +296,7 @@ class SkillReferenceContext:
                      if isinstance(row.get("name"), str))
         for message in messages:
             names.extend(entry["name"] for entry in _invoked_skill_entries(message)
-                         if isinstance(entry.get("name"), str))
+                         if not entry.get("omitted") and isinstance(entry.get("name"), str))
             parsed = self._compaction_reference(message)
             if parsed is not None:
                 names.append(parsed[0]["name"].strip())
@@ -305,7 +313,7 @@ class SkillReferenceContext:
                 continue
             if _is_invoked_skills(message):
                 # The attachment itself is ordered most recent first.
-                entries = reversed(_invoked_skill_entries(message))
+                entries = (entry for entry in reversed(_invoked_skill_entries(message)) if not entry.get("omitted"))
             else:
                 parsed = self._compaction_reference(message)
                 entries = (parsed[0],) if parsed is not None else ()
@@ -470,6 +478,7 @@ class SkillReferenceContext:
         # instructions still remain available if the input budget is exhausted.
         used_tokens = count_text_tokens(chunks[0])
         locator_sections = []
+        omitted_entries = []
         attachment_limit = _COMPACTED_SKILLS_TOKEN_LIMIT
         if target is not None:
             attachment_limit = min(attachment_limit, int(target * 0.30))
@@ -477,6 +486,8 @@ class SkillReferenceContext:
             # Separate rounded section counts can each undercount by a token.
             locator_cost = count_text_tokens("\n\n" + locator) + 1
             if used_tokens + locator_cost > attachment_limit:
+                # Preserve demotion across reopens without spending model tokens on the locator.
+                omitted_entries.append({**identity, "tier": tier, "has_body": False, "omitted": True, "spans": ()})
                 continue
             used_tokens += locator_cost
             locator_sections.append((tier, allow_body, identity, locator, record, locator_cost))
@@ -503,7 +514,12 @@ class SkillReferenceContext:
                 (start, end, offset + text_start, offset + text_end)
                 for start, end, text_start, text_end in spans
             )})
-        if entries:
+        entries.extend(omitted_entries)
+        if (entries and not locator_sections and len(rebuilt) > 1
+                and rebuilt[1].compaction_node in ("summary_head", "fallback_head")):
+            # With no visible sections, even the attachment header would cost extra tokens.
+            rebuilt[1] = rebuilt[1].model_copy(update={"skill_compaction_ranges": tuple(entries)})
+        elif entries:
             invoked = Message(role="user", source="runtime", name=_INVOKED_SKILLS,
                               compaction_node="appended", content="".join(chunks), skill_compaction_ranges=tuple(entries))
             insert_at = next((index for index, message in enumerate(rebuilt)
@@ -549,7 +565,7 @@ class SkillReferenceContext:
                 message = message.model_copy(update={"content": self._compaction_receipt(parsed[0])})
             elif _is_invoked_skills(message):
                 names = ", ".join(entry["name"] for entry in _invoked_skill_entries(message)
-                                  if isinstance(entry.get("name"), str))
+                                  if not entry.get("omitted") and isinstance(entry.get("name"), str))
                 message = message.model_copy(update={
                     "content": f"Previously invoked Skills: {names}. Their method bodies are managed separately.",
                     "skill_compaction_ranges": None,
