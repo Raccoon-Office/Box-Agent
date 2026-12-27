@@ -58,6 +58,14 @@ def project_entry(project):
     return 'motion'
 
 
+def scene_route(project):
+    assets='media' if (project/'media').is_dir() else '.'
+    return ('当前入口为独立 scene.js。仅在 film.json 写 actors 不会自动启用内置编排。'
+            '自定义或电影版工程继续用 preview 和 render。若为精细版整体运动且每个主体已填 model 或 parts，'
+            '可在工程目录另行运行 three.py make film.json --assets '+assets+
+            ' --out output/automatic.mp4 --archive --check-plan。仅制作精细版动作计划，不执行原场景脚本。')
+
+
 def read_film(project,quality=None):
     f=read_settings(project/'film.json')
     mode=quality or f.get('quality','detail')
@@ -302,7 +310,7 @@ def shoot(project,film,review,software,record,*,preflight=False):
                 print('主体尺寸 [X, Y, Z]，原始与缩放后',json.dumps(meta['subjectSizes'],ensure_ascii=False),flush=True)
                 if any(isinstance(item, dict) and 'defaultPath' in item for item in meta['subjectSizes']):
                     print('所有主体都未填位置，已按中间机位从左到右分开。需要前后层次时，将上面的 defaultPath'
-                          ' 分别写进每个主体的 path，调整 X 和 Z。',flush=True)
+                          ' 分别写进每个主体的 path，调整 X 和 Z。需上下叠放时给上层主体填 on 指向下层 id。',flush=True)
             fail_fast(0)
             if preflight:
                 return check_states(page,review,load_scene)
@@ -488,6 +496,7 @@ def main(argv=None):
     ap.add_argument('action',choices=['make','init','preview','render'])
     ap.add_argument('project',type=Path,help='For make, supply a plan JSON or motion project. Otherwise a project folder.')
     ap.add_argument('--archive',action='store_true',help='make: also save the loaded project files as a ZIP')
+    ap.add_argument('--check-plan',action='store_true',help='make PLAN.json: check layout, dimensions and contact times before rendering')
     ap.add_argument('--example',choices=['starter','orrery','race','product','motion'])
     inputs=ap.add_mutually_exclusive_group()
     inputs.add_argument('--plan',type=Path,
@@ -516,6 +525,8 @@ def execute(ap,args,staging):
         os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH',str(agent/'browsers'))
     project=args.project.resolve()
     target=archive=None
+    if args.check_plan and (args.action!='make' or project.is_dir()):
+        ap.error('--check-plan is for make PLAN.json')
     if args.action=='make':
         if not args.out or args.out.suffix.lower()!='.mp4':
             ap.error('make PLAN.json --out NEW.mp4 [--archive]')
@@ -528,8 +539,10 @@ def execute(ap,args,staging):
             if path and (path.exists() or path.is_symlink()):
                 ap.error(f'{path} already exists. Choose a new --out path.')
         if project.is_dir():
-            if not (project/'film.json').is_file() or project_entry(project)!='motion':
-                ap.error('make expects a motion plan JSON or a motion project. Use render for a custom scene.')
+            if not (project/'film.json').is_file():
+                ap.error('make expects a motion plan JSON or a motion project with film.json.')
+            if project_entry(project)!='motion':
+                ap.error(scene_route(project))
             args.action='render'
             args.out=fresh_folder(target,'-check')
         else:
@@ -575,7 +588,7 @@ def execute(ap,args,staging):
             settings=read_settings(args.plan or example/'film.json')
             sources={}
             if args.model or args.plan:
-                from actors import motion_sources
+                from actors import check_plan,motion_sources
             if args.model:
                 # Only the camera moves for inspection. Keep the original
                 # model axes visible so authors can choose a side or tilt.
@@ -587,6 +600,8 @@ def execute(ap,args,staging):
             elif args.plan:
                 sources=motion_sources(settings,(args.assets or args.plan.parent).resolve(),
                                        design=bool(args.design))
+                if args.check_plan:
+                    check_plan(settings)
                 if target:
                     if settings.get('quality','detail')!='detail':
                         raise ValueError('make handles detail. For cinema use init PROJECT --plan PLAN.json, '
@@ -652,6 +667,8 @@ def execute(ap,args,staging):
         ap.error(str(exc))
     import cinema
     cinematic=film['quality']=='cinema'
+    if not cinematic and film.get('actors') and project_entry(project)=='scene':
+        print(scene_route(project),flush=True)
     if cinematic:
         if target:
             ap.error('Cinema requires full preview and render --review REVIEWED_DIRECTORY.')

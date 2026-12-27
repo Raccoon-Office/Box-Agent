@@ -37,7 +37,9 @@ function track(name, keys, initial, valid=()=>true, join) {
     const label=name+'['+i+']';
     if (!Array.isArray(row) || ![n+1,n+2].includes(row.length) ||
         !row.slice(0,n+1).every(Number.isFinite) || !valid(row))
-      throw Error(label+': expected [seconds, '+n+' values, optional easing]');
+      throw Error(label+': expected [seconds, '+n+' values, optional easing]。'+
+                  '缓动放在对应时间行的末尾。位置 [秒,X,Z]，机位 [秒,方位角,仰角,占比]，升降 [秒,高度]。'+
+                  (name.endsWith('.lift')?'回弹用 lift 对象填 type、start、end、height、rebounds，可按帧自动安排接地。':''));
     if (row[0]<0 || (i && row[0]<=keys[i-1][0])) throw Error(label+': times must increase');
     const ease=row.length===n+1?'linear':row[n+1];
     if (typeof ease!=='string' || !Object.hasOwn(curves,ease))
@@ -323,13 +325,13 @@ function measureCast(cast,camera,index) {
 
 // Fit every subject's enclosing sphere against all four perspective planes.
 // A fixed radius avoids zooming in and out as a rigid body turns.
-function frame(camera, actors, home, [yaw,pitch,fill]) {
+function frame(camera, actors, home, [yaw,pitch,fill], aim=actors) {
   const a=radians(yaw), b=radians(pitch);
   const back=new T.Vector3(Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b));
   const right=new T.Vector3(Math.cos(a),0,-Math.sin(a));
   const up=new T.Vector3().crossVectors(back,right);
   const box=new T.Box3(), sphere=new T.Sphere();
-  for (const {center,radius} of actors)
+  for (const {center,radius} of aim)
     box.union(sphere.set(center,radius).getBoundingBox(new T.Box3()));
   const focus=box.getCenter(new T.Vector3()), delta=new T.Vector3();
   // Track part of the travel in the frame as well as in the background.
@@ -386,6 +388,9 @@ export async function direct(ctx,build) {
     });
   }
   const home=new T.Vector3();
+  const {focusAt}=film;
+  if (focusAt!==undefined && (!film.lockCamera || !Number.isFinite(focusAt) || focusAt<0 || focusAt>film.duration))
+    throw Error('focusAt needs lockCamera and a time in seconds within the film');
   if (film.lockCamera) {
     // Fit the full move once, including the expanded peaks and contacts.
     // The usual per-frame mesh checks still apply between authored poses.
@@ -401,7 +406,12 @@ export async function direct(ctx,build) {
         coverage.push({center:item.center.clone(),radius:item.radius});
       }
     }
-    frame(camera,coverage,null,view(0));
+    // Aim at the chosen pose, but retain every other pose when fitting the lens.
+    if (focusAt!==undefined) {
+      for (const item of cast) item.pose(focusAt);
+      coverage.push(...cast);
+    }
+    frame(camera,coverage,null,view(0),focusAt===undefined?coverage:cast);
   } else {
     for (const item of cast) {
       item.pose(0);

@@ -143,6 +143,8 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     ((selected_name, instructions),) = runtime.materialize_selected_messages([])
     assert selected_name == ENTRY and str(public) in instructions
     assert "detail" in instructions and "detail" in director.content
+    for keyword in ('--check-plan', '"on"', '"layout":"row"', 'focusAt', 'rebounds'):
+        assert keyword in instructions and keyword in director.content
     assert "make3d.py" in entry.content and "写实" in plugin.get_skill(ENTRY).description
     assert entry.content.index("make3d.py") < entry.content.index('get_skill("hyperframes-video-director")')
     first_plan = json.loads(entry.content.split("```json")[1].split("```")[0])

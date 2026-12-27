@@ -506,6 +506,106 @@ export function decorate({THREE:T,scene}) {
     assert 'parts[1]' in errors and 'parts[2]' in errors and 'mount' in errors
 
 
+def test_motion_new_plan_can_check_arrangement_before_spending_a_render(tmp_path):
+    plan = tmp_path / 'plan.json'
+    actors = [dict(id='stand', parts=[dict(shape='box', size=[1, .35, 1])]),
+              dict(id='piece', size=.5, parts=[dict(shape='lathe', size=[1, 1],
+                    profile=[[0, 0], [.4, 0], [.35, .6], [0, .6]])], lift=[[0, 0], [.5, .3], [1, 0]])]
+    film = dict(width=160, height=112, duration=1, fps=8, samples=1, actors=actors)
+    plan.write_text(json.dumps(film))
+    item = tmp_path / 'set.mp4'
+    cmd = [PYTHON, THREE, 'make', plan, '--out', item, '--archive']
+    result = subprocess.run([*cmd, '--check-plan'], capture_output=True, text=True, timeout=30)
+    assert result.returncode and not (tmp_path / 'set-check').exists() and not item.exists()
+    assert all(x in result.stderr for x in ('"on":"stand"', '"layout":"row"', 'piece.parts[0]', 'profile'))
+    assert json.loads(plan.read_text()) == film
+    # Existing commands keep implicit side-by-side layout and the original profile.
+    subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+    old = json.loads((tmp_path / 'set-check/review.json').read_text())
+    assert [s['leftRank'] for s in old['subjectMotion']] == [[1, 1], [2, 2]]
+    del actors[1]['parts'][0]['size']
+    for mode in ('row', 'stack'):
+        if mode == 'row':
+            film['layout'] = 'row'
+        else:
+            del film['layout']
+            actors[1]['on'] = 'stand'
+        plan.write_text(json.dumps(film))
+        subprocess.run([PYTHON, THREE, 'make', plan, '--check-plan', '--archive', '--out', tmp_path / f'{mode}.mp4'],
+                       capture_output=True, check=True, timeout=60)
+        report = json.loads((tmp_path / f'{mode}-check/review.json').read_text())
+        if mode == 'row':
+            assert report['subjectMotion'] == old['subjectMotion']
+        else:
+            assert report['subjectMotion'][1]['on'] == 'stand'
+
+
+def test_fixed_camera_can_centre_a_chosen_pose_while_fitting_the_full_path(tmp_path):
+    root = init_motion(tmp_path)
+    film = dict(width=224, height=120, duration=1, fps=12, samples=1, lockCamera=True,
+                focusAt=.75, view=[[0, 32, 12, .81]], actors=[
+                    dict(id='slider', path=[[0, -3.1, 1], [.75, 0, 0], [1, 0, 0]],
+                         parts=[dict(shape='box', size=[1, 1, 1])])])
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'lib/design.js').write_text("""
+export function decorate({scene,camera}) {
+  let matrix;
+  scene.onBeforeRender=()=>{
+    const state=camera.matrixWorld.elements.toString();
+    if (matrix && matrix!==state) throw Error('camera moved');
+    matrix=state;
+    const centre=scene.getObjectByName('slider').position.clone();
+    if (centre.x===0 && Math.abs(centre.project(camera).x)>1e-6)
+      throw Error('selected pose is off centre');
+  };
+}
+""")
+    assert run(root, 'centred')['framesChecked'] == 12
+    film['focusAt'] = 3
+    (root / 'film.json').write_text(json.dumps(film))
+    assert 'focusAt' in failed_preview(root)
+
+
+def test_motion_plan_check_reports_between_frame_contacts_together(tmp_path):
+    plan = tmp_path / 'plan.json'
+    keys = [[0, 1], [.26, 0, 'in'], [.42, .3, 'out'], [.61, 0], [.73, .1], [.9, 0], [1, 0]]
+    prop = dict(id='part', parts=[dict(shape='sphere', size=[.3])], lift=keys)
+    film = dict(width=160, height=120, fps=10, duration=1, samples=1, actors=[prop])
+    plan.write_text(json.dumps(film))
+    cmd = [PYTHON, THREE, 'make', plan, '--check-plan', '--archive', '--out', tmp_path / 'shot.mp4']
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert result.returncode and not (tmp_path / 'shot-check').exists()
+    assert all(k in result.stderr for k in ('part.lift', '0.26', '0.61', 'rebounds'))
+    assert json.loads(plan.read_text()) == film
+    # A hold contains a real contact frame. Don't reject it for starting between frames.
+    prop['lift'] = [[0, 1], [.26, 0, 'in'], [.38, 0], [.5, .3, 'out'], [.8, 0, 'in']]
+    plan.write_text(json.dumps(film))
+    subprocess.run(cmd, capture_output=True, check=True, timeout=60)
+    report = json.loads((tmp_path / 'shot-check/review.json').read_text())
+    assert report['subjectMotion'][0]['landings'] == [3, 8]
+
+
+def test_manual_scene_with_actors_points_back_to_builtin_without_touching_the_scene(tmp_path):
+    root = tmp_path / 'old scene'
+    (root / 'media').mkdir(parents=True)
+    project(root, duration=1, fps=8, actors=[dict(id='piece', model=offset_model(root / 'media').name,
+                                                   path=[[0, -1, 0], [.75, 1, 0]])])
+    saved = {p:p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    before = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True,
+                            check=True, timeout=60)
+    assert 'scene.js' in before.stdout and 'make film.json --assets media' in before.stdout
+    assert json.loads((root / 'preview/review.json').read_text())['entry'] == 'scene'
+    movie = tmp_path / 'recovered.mp4'
+    refused = subprocess.run([PYTHON, THREE, 'make', root, '--out', movie], capture_output=True, text=True)
+    assert refused.returncode and 'make film.json --assets media' in refused.stderr
+    subprocess.run([PYTHON, THREE, 'make', 'film.json', '--assets', 'media', '--out', movie,
+                    '--archive', '--check-plan'], cwd=root, capture_output=True, check=True, timeout=60)
+    restored = json.loads((tmp_path / 'recovered-check/review.json').read_text())
+    assert restored['entry'] == 'motion' and restored['subjectMotion'][0]['travel'] == 2
+    assert 'scene.js' not in restored['projectFiles']
+    assert all(p.read_bytes() == contents for p,contents in saved.items())
+
+
 def test_motion_locked_camera_keeps_projected_background_still_over_a_jump(tmp_path):
     root = init_motion(tmp_path)
     settings = dict(width=160, height=90, duration=2, fps=12, samples=1, lockCamera=True,

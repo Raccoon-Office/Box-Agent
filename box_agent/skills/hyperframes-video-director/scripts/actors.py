@@ -1,4 +1,5 @@
 """Local inputs and authored rigid-body actions for the Three.js director."""
+import json
 import math
 import re
 from pathlib import Path
@@ -123,6 +124,40 @@ def prepare_actions(film):
                                   else tilt_keys(spec))
                 except ValueError as exc:
                     raise ValueError(f'actors[{i}].{field}: {exc}') from exc
+
+
+def check_plan(settings):
+    """Opt-in authoring hints for ambiguous or silently ignored instructions."""
+    actors=settings['actors']
+    bases=[a for a in actors if 'on' not in a]
+    errors=[]
+    if len(bases)>1 and not any('path' in a for a in bases) and settings.get('layout')!='row':
+        parent=json.dumps(bases[0].get('id'),ensure_ascii=False)
+        errors.append('多个独立主体未指定位置，默认将分开放在地面。请按画面要求选一种写法。'
+                      f'上下叠放时给上层主体加 "on":{parent}，lift 从下层顶面算起。'
+                      '分开摆放时在顶层写 "layout":"row" 自动并排，或分别填 path。')
+    fps=settings.get('fps',24)
+    for i,actor in enumerate(actors):
+        name=actor.get('id') or f'actors[{i}]'
+        lift=actor.get('lift')
+        if (type(fps)==int and 1<=fps<=120 and isinstance(lift,list) and
+                all(isinstance(row,list) and len(row)>=2 and
+                    all(type(v) in (int,float) and math.isfinite(v) for v in row[:2]) for row in lift)):
+            # Only isolated minima need an exact sample. A held pose may
+            # begin between frames while still showing the contact.
+            missed=[t for before,(t,h,*_),after in zip(lift,lift[1:],lift[2:])
+                    if before[1]>0 and h==0 and after[1]>0 and math.isfinite(t*fps)
+                    and abs(t*fps-round(t*fps))>1e-5]
+            if missed:
+                errors.append(f'{name}.lift: {missed} 秒的瞬间接触落在两帧之间。'
+                              f'改用 lift 对象填 type、start、end、height、rebounds 自动安排接地，'
+                              f'或把接触时刻写成整数帧号除以 {fps} 的秒数。')
+        for j,part in enumerate(actor.get('parts',[])):
+            if part.get('shape')=='lathe' and 'size' in part:
+                errors.append(f'{name}.parts[{j}]: lathe 只用 profile 定义尺寸。去掉此部件的 size。'
+                              '每个点是 [半径,高度]，at 会额外平移整个轮廓，避免重复加高度。')
+    if errors:
+        raise ValueError('计划尚未渲染，请一次修正以下项目后重试原命令。\n'+'\n'.join(errors))
 
 
 def motion_sources(settings,root,*,design=False):

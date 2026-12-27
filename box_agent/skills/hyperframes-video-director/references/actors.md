@@ -4,13 +4,15 @@
 
 ## 普通新片
 
+新计划用 `make plan.json --out output/name.mp4 --archive --check-plan`，在渲染前一次提示位置不明确、lathe 多写 size、接触时刻落在两帧之间等问题。多个物体用 on 指定上下关系、path 指定位置或顶层 `"layout":"row"` 明确自动并排。修正后重试同一命令。已有工程目录继续用 make 工程目录，省略 --check-plan。未启用该选项时，未写位置的独立主体仍自动并排。
+
 用一份 plan.json 定义所有主体、镜头和素材。在计划旁运行 `"$BOX_AGENT_PYTHON" scripts/three.py make plan.json --out output/name.mp4 --archive`，换成指定文件名。输出目录不存在时自动创建。需要归档才传 --archive。该命令按精细版逐帧预检、渲染、解码复查，输出 MP4 和可编辑工程。加 --archive 时工程是同名 -source.zip，解压即可编辑，检查材料放在 -check 目录。不加时保留 -project 工程目录。一次 inspect_images 复看命令列出的成片拼图和主体动作。达标就交付。确有问题时，修复计划再导出到新文件名。已经有精细版动作工程时用 `three.py make 工程目录 --out output/revised.mp4 --archive`，直接用目录下的 film.json、lib 和 media。电影版、需要手写造型或独立音轨时按下节分步制作。
 
 - `model` 直接载入附件 GLB。无附件的实体用 `parts` 组合。每个部件给 shape、size，选填局部中心 at 和 rotate 三轴角度，Y 向上，原点以造型方便为准。自动按整体包围盒居中、缩放和接地。多个部件组成一个运动整体。重复排列用 count 和 step，例如 `"count":4,"step":[0,0.1,0]`。
 - box 填 [宽,高,深]，可加圆角 radius。sphere 填 [半径]。cylinder 填 [顶半径,底半径,高]，cone 填 [底半径,高]。torus 填 [环半径,管半径]，默认轴向和圆柱一致，平放在 XZ 面，竖立用 `"rotate":[90,0,0]`。等径圆柱可用 radius 倒圆角，须小于半径和一半高度。回转体用 lathe 和 profile，由底向顶写 [半径,Y] 点列，端点半径 0 可封底封顶。
 - 在 box 的平面加凸起部件，直接给新部件加 `"mount":{"part":0,"face":"+Z","points":[[-0.24,0.1],[0.24,0.1]]}`。part 指向同一 parts 中前面一个单独的 box，下标从 0 开始，默认 0。face 是相对于 box 自身的 +X、-X、+Y、-Y、+Z 或 -Z。正对该面，points 填相对面中心的 [向右,向上] 距离，默认居中。顶面向上为 -Z，底面向上为 +Z。部件自身 +Y 向外，底部自动接触表面，随 box 一起运动。避免越过圆角。此时不用 at、rotate、step 或 count。
 - 单个部件可写 color、metalness、roughness、clearcoat（透明亮漆强度）、clearcoatRoughness（亮漆粗糙度）及 maps，数值范围 0 到 1，或用 `"material":"名称"` 引用顶层 materials 中同名的整组参数。例如 `"materials":{"oak":{"maps":{"color":"纹理.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[2,1]}}}`。只复制使用的材质贴图。贴图为相对计划的文件路径，或用 --assets 指定共同目录。地面贴图放顶层 surface。groundColor 为地面底色，无纹理时也可直接调色。灯光用 lighting，fog 为非负雾密度，0 关闭。
-- `"lockCamera":true` 配一行 view 固定机位，按各主体轨迹和起落时间一次取景。不要再添加运镜行。缺省会随物体位置调整构图。
+- `"lockCamera":true` 配一行 view 固定机位，按各主体轨迹和起落时间一次取景。默认对准整段运动范围的中心，要让指定时刻的主体居中可加顶层 `"focusAt":2.5`，填秒数。镜头仍会为全程留出空间。不要再添加运镜行。缺省会随物体位置调整构图。
 
 ## 需要先看角度或分步制作时
 
