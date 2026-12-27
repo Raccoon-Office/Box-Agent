@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -338,6 +338,7 @@ async def run_agent_loop(
     run_control: Any | None = None,
     completion_checks_enabled: bool = True,
     stop_after_step: Callable[[int], str | None] | None = None,
+    park_job_kinds: Collection[str] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Delegate one run while honoring monkeypatched core timing defaults."""
     run_arguments = dict(locals())

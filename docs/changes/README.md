@@ -6,6 +6,18 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## Orchestrator background job waits
+
+The [dispatch policy](../design/orchestrator-background-jobs-cn.md) narrows the
+turn-open rule from `c9014b4b` for Worker and Specialist runs. After `5c4f49ee`,
+a live Bash service could block its own turn-end cleanup indefinitely. Only
+`specialist` jobs now hold these replies open. Collect required output with
+`job_output(wait=True)` before finishing. Classic keeps the default wait for
+all turn jobs. No schema or log migration is needed. Reverting the dispatch
+override and role guidance restores the earlier wait, including the service
+stall. Verify with `tests/test_orchestrator_session.py` and
+`tests/test_async_background_jobs.py`.
+
 ## 2026-12-25 — Concurrent tool groups
 
 The [tool workflow](../design/tool-skill-workflows.md#同一条回复中的工具调度)
@@ -736,6 +748,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Background jobs | `park_job_kinds`, `orchestration_run.py` | Only specialists hold a dispatch open. | Narrows the unified job wait for Orchestrator children. | [Dispatch policy](#orchestrator-background-job-waits) |
 | Tool concurrency | `is_concurrency_safe`, `tools/engine/` | Group compatible neighbors and commit in order. | Separates read concurrency from plugin offers. | [Concurrent tool groups](#2026-12-25--concurrent-tool-groups) |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |

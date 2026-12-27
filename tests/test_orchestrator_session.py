@@ -11,6 +11,7 @@ from box_agent.schema import ToolCall, FunctionCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.delegation_store import DelegationStore
 from box_agent.tools.base import Tool, ToolResult
+from box_agent.tools.jobs import JobOutputTool
 from tests.test_async_background_jobs import _ScriptedLLM, _reply
 
 
@@ -20,6 +21,12 @@ def call(name, tag="c1", **kw):
 
 def action(name, **kw):
     return _reply(tool_calls=[call(name, **kw)])
+
+
+def wait_for_job(messages):
+    receipt = next(m.content for m in messages if m.role == "tool")
+    job_id = receipt.split("Background job started with ID: ", 1)[1].split()[0]
+    return action("job_output", job_id=job_id, wait=True)
 
 
 class Gate(Tool):
@@ -289,6 +296,8 @@ async def test_real_worker_python_deduplication(tmp_path, monkeypatch, backgroun
     def worker(step, messages, tools):
         if step == 1:
             return action("execute_code", code=code, run_in_background=background)
+        if background and step == 2:
+            return wait_for_job(messages)
         return _reply(str(messages[-1].content))
 
     sandbox = JupyterSandboxTool(
@@ -298,15 +307,17 @@ async def test_real_worker_python_deduplication(tmp_path, monkeypatch, backgroun
     )
     async with make(tmp_path, Gate(), child=worker) as session:
         session.catalog["execute_code"] = sandbox
+        session.catalog["job_output"] = JobOutputTool()
         await session.submit("dedup", "python")
         await asyncio.wait_for(session.wait_idle(), 40)
         result = await reply_for(session, "python")
         assert "COUNT 846" in result.text, result.text
         assert (tmp_path / "dedup.txt").read_text() == "846"
         assert not sandbox.has_live_kernel
-        assert session.store.records["D1"].execution["tools"] == [
-            dict(name="execute_code", ok=1, failed=0, rejected=0),
-        ]
+        expected = [dict(name="execute_code", ok=1, failed=0, rejected=0)]
+        if background:
+            expected.append(dict(name="job_output", ok=1, failed=0, rejected=0))
+        assert session.store.records["D1"].execution["tools"] == expected
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -392,7 +403,9 @@ async def test_background_ledger_tracks_settlement_not_start(tmp_path, outcome):
             args = dict(tag="job", run_in_background=True, delay=60 if outcome == "cancelled" else .05)
             return _reply(tool_calls=[ToolCall(id="bg", type="function",
                                                function=FunctionCall(name="read_file", arguments=args))])
-        return _reply("done")
+        if step == 2:
+            return wait_for_job(messages)
+        return _reply(str(messages[-1].content))
 
     started = asyncio.Event()
 
@@ -401,16 +414,28 @@ async def test_background_ledger_tracks_settlement_not_start(tmp_path, outcome):
             started.set()
 
     async with asyncio.timeout(6), make(tmp_path, tool, child=worker, on_state=observe) as session:
+        session.catalog["job_output"] = JobOutputTool()
         await session.submit("job")
         await started.wait()
         row = session.store.records["D1"]
         assert row.execution["total_calls"] == row.execution["rejected_calls"] == 0
         if outcome == "cancelled":
+            job = session.branches["D1"].scope.registry.list_jobs()[0]
+            while not job._waiters:
+                await asyncio.sleep(.01)
             session.stop("D1")
         await session.wait_idle()
         ok = int(outcome == "completed")
-        assert row.execution == dict(total_calls=1, ok_calls=ok, failed_calls=1-ok, rejected_calls=0,
-                                     tools=[dict(name="read_file", ok=ok, failed=1-ok, rejected=0)])
+        read_ok = int(outcome != "cancelled")
+        assert row.execution == dict(
+            total_calls=2, ok_calls=ok + read_ok, failed_calls=2 - ok - read_ok, rejected_calls=0,
+            tools=[dict(name="read_file", ok=ok, failed=1-ok, rejected=0),
+                   dict(name="job_output", ok=read_ok, failed=1-read_ok, rejected=0)],
+        )
+        if outcome == "cancelled":
+            assert row.status == job.status == "cancelled"
+        else:
+            assert f"status: {outcome}" in row.text
         assert tool.completed_runs == ([] if outcome == "cancelled" else ["job"])
 
 
@@ -481,6 +506,62 @@ async def test_background_rejected_before_invocation(tmp_path, reason, monkeypat
             total_calls=0, ok_calls=0, failed_calls=0, rejected_calls=1,
             tools=[dict(name="read_file", ok=0, failed=0, rejected=1)],
         )
+
+
+@pytest.mark.parametrize("via_specialist", [False, True])
+async def test_worker_final_reply_stops_live_background_bash(tmp_path, via_specialist):
+    import shlex
+    import sys
+
+    import psutil
+
+    from box_agent.tools.bash_tool import BashTool
+
+    pid_file = tmp_path / "ready.pid"
+    (tmp_path / "server.py").write_text(
+        "import os, pathlib, time\n"
+        "pathlib.Path('ready.pid').write_text(str(os.getpid()))\n"
+        "time.sleep(300)\n"
+    )
+    command = "python server.py" if sys.platform == "win32" else f"{shlex.quote(sys.executable)} server.py"
+    process = None
+
+    async def worker(step, messages, tools):
+        nonlocal process
+        has_result = any(m.role == "tool" for m in messages)
+        if via_specialist and current(messages).content == "preview":
+            if not has_result:
+                return action("dispatch_worker", task="check server")
+            return _reply("preview checked" if "preview checked" in str(messages) else "missing result")
+        if not has_result:
+            return action("bash", command=command, run_in_background=True)
+        while not pid_file.exists() or not pid_file.stat().st_size:
+            await asyncio.sleep(.01)
+        process = psutil.Process(int(pid_file.read_text()))
+        assert process.is_running()
+        return _reply("preview checked")
+
+    async with make(tmp_path, Gate(), child=worker) as session:
+        session.catalog["bash"] = BashTool(workspace_dir=str(tmp_path))
+        async with asyncio.timeout(5):
+            await session.submit("preview", "server")
+            result = await reply_for(session, "server")
+            assert "preview checked" in result.text
+            assert session.store.records["D1"].status == "completed"
+            expected = dict(
+                total_calls=1, ok_calls=0, failed_calls=0, rejected_calls=0, stopped_on_exit_calls=1,
+                tools=[dict(name="bash", ok=0, failed=0, rejected=0, stopped_on_exit=1)],
+            )
+            if via_specialist:
+                assert session.store.records["D2"].status == "completed"
+                assert session.store.records["D2"].execution == expected
+                expected["subtasks"] = [dict(
+                    dispatch_id="D2", status="completed", ok_calls=0, failed_calls=0,
+                    rejected_calls=0, stopped_on_exit_calls=1,
+                )]
+            assert session.store.records["D1"].execution == expected
+            assert json.loads(result.text.split("\n", 1)[1])[0]["execution"] == expected
+            assert process is not None and not process.is_running()
 
 
 async def test_bash_background_capacity_rejected_before_launch(tmp_path, monkeypatch):

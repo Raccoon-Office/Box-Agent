@@ -130,6 +130,9 @@ class Conversation:
             if job.is_active or job.status == "lost":
                 self.row.record_incomplete(name)
                 continue
+            if job.executed and job.status == "cancelled" and job.cause == "session_end":
+                self.row.record_stopped_on_exit(name)
+                continue
             self.row.record_result(name, executed=job.executed, success=job.status == "completed")
 
     def _record(self, messages: list[Message], event: Any = None) -> None:
@@ -314,6 +317,7 @@ class Conversation:
 
             events = run_agent_loop(
                 stop_after_step=dispatch_ack if auto_ack else None,
+                park_job_kinds=frozenset({"specialist"}) if self.row is not None else None,
                 _tool_run_context_sink=self._bind_tools if self.row else None,
                 llm=llm, messages=messages, tools=tools, workspace_dir=str(session.workspace),
                 hooks=session.hooks, plugins=session.plugins,

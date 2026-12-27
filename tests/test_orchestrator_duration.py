@@ -10,6 +10,7 @@ import pytest
 
 from box_agent.session_log import SessionLog
 from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.jobs import JobOutputTool
 from tests.test_orchestrator_session import Gate, action, current, make, reply_for, _reply
 
 
@@ -39,7 +40,12 @@ async def workload(root: Path, seconds: int):
             return action("bash", command=f"python3 aggregate.py {seconds}")
         if expected in str(messages):
             return _reply("verified " + expected)
-        return _reply("waiting")
+        # Long probes cross the foreground timeout. Keep collecting the same job.
+        receipt = next(m.content for m in messages if m.role == "tool")
+        if "[bash_id]:\n" in receipt:
+            job_id = receipt.split("[bash_id]:\n", 1)[1].splitlines()[0]
+            return action("job_output", job_id=job_id, wait=True, timeout_ms=300_000)
+        return _reply("missing total")
     log = SessionLog.create(root / "history", session_id="wall", cwd=root)
     started = time.monotonic()
     timings = []
@@ -47,6 +53,7 @@ async def workload(root: Path, seconds: int):
         async with asyncio.timeout(seconds + 30), make(root, gate, log=log, child=worker) as session:
             session.catalog["bash"] = BashTool(workspace_dir=str(root), non_interactive=True,
                                                allow_full_access=False, default_timeout_seconds=25)
+            session.catalog["job_output"] = JobOutputTool()
             first = await session.submit("slow", "original")
             assert "D1" in first.text
             async with asyncio.timeout(8):

@@ -280,13 +280,18 @@ async def test_third_level_live_progress_and_control(tmp_path, bg, interrupt):
     gate = Gate()
     events = []
     observed = {}
+    waiting = asyncio.Event()
+
     def worker(step, messages, tools):
         who = current(messages).content
         observed[who] = {tool.name for tool in tools}
         if who == "branch":
             if not any(m.role == "tool" for m in messages):
                 return action("dispatch_worker", task="leaf", run_in_background=bg)
-            return _reply("leaf returned" if "verified leaf" in str(messages) else "waiting")
+            if "verified leaf" in str(messages):
+                return _reply("leaf returned")
+            waiting.set()
+            return _reply("waiting")
         if who == "leaf":
             if messages[-1].role == "tool":
                 return _reply("verified leaf")
@@ -299,6 +304,9 @@ async def test_third_level_live_progress_and_control(tmp_path, bg, interrupt):
         assert gate.started.is_set(), (events, session.store.records, observed)
         assert any(d.get("activity")=="Executing read_file" and d["dispatch_id"]=="D2"
                    for k,d in events)
+        if bg:
+            await until(waiting.is_set)
+            assert session.store.records["D1"].status == "running"
         status = await command(session, "/status")
         assert "D1 → [D2" in status and "elapsed" in status and "idle" in status
         assert "dispatch_worker" in observed["branch"]
@@ -316,8 +324,9 @@ async def test_third_level_live_progress_and_control(tmp_path, bg, interrupt):
         if interrupt:
             assert rows["D1"].status == rows["D2"].status == "cancelled"
         else:
+            assert rows["D1"].status == rows["D2"].status == "completed"
             assert "leaf returned" in rows["D1"].text
-            assert rows["D2"].status == "completed"
+            assert "leaf returned" in (await reply_for(session, "one")).text
 
 
 

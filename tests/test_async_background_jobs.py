@@ -395,6 +395,44 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
     assert inject_queue.terminal_receipts() == []
 
 
+@pytest.mark.parametrize("kinds", [set(), {"specialist"}])
+async def test_park_job_kinds_filters_wait_and_activity_but_not_cleanup(kinds):
+    from box_agent.kernel.loop import _LoopRuntimeDefaults
+
+    registry = BackgroundJobRegistry()
+    tools = {"job_list": JobListTool(job_registry=registry)}
+    jobs = {}
+
+    def respond(step, messages, _tools):
+        if step == 1:
+            for kind in ("bash", "specialist"):
+                jobs[kind] = registry.register_job(kind=kind, label=kind)
+            return _reply("waiting")
+        assert step == 2 and "specialist" in str(messages[-1].content)
+        return _reply("collected")
+
+    loop = AgentLoopKernel(
+        _services=_services_for(_ScriptedLLM(respond), tools),
+        _runtime_defaults=_LoopRuntimeDefaults(tool_activity_interval_seconds=.5),
+        messages=[Message(role="user", content="Go")],
+        park_job_kinds=kinds, completion_checks_enabled=False,
+    )
+    waiting = []
+    done = None
+    async with asyncio.timeout(3):
+        async for event in loop.run():
+            if isinstance(event, LLMActivityEvent) and event.payload.get("phase") == "waiting_on_background_jobs":
+                waiting.append([job["kind"] for job in event.payload["active_jobs"]])
+                registry.settle(jobs["specialist"].job_id, status="completed", cause="producer")
+            if isinstance(event, DoneEvent):
+                done = event
+    assert done is not None and done.stop_reason == StopReason.END_TURN
+    assert done.final_content == ("collected" if kinds else "waiting")
+    assert waiting == ([["specialist"]] if kinds else [])
+    assert jobs["bash"].cause == "session_end"
+    assert jobs["specialist"].cause == ("producer" if kinds else "session_end")
+
+
 @pytest.mark.parametrize("mode", ["bash", "promoted", "python", "python-preview", "spilled"])
 @pytest.mark.parametrize("wait", [False, True])
 async def test_background_script_reports_artifact_and_observes_result_once(tmp_path, monkeypatch, mode, wait):

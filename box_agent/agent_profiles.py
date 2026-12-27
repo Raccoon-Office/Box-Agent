@@ -15,6 +15,12 @@ class Role(str, Enum):
         return {Role.ORCHESTRATOR: Role.WORKER, Role.WORKER: Role.SPECIALIST}.get(self)
 
 
+_BACKGROUND_GUIDANCE = """In this dispatch, only delegated specialists hold a final reply open.
+A final reply without tool calls ends the dispatch and stops remaining background processes,
+including preview servers. Before summarizing, use job_output(job_id=..., wait=True) for
+results you still need. Use job_kill to stop services you no longer need."""
+
+
 PROMPTS = {
     Role.ORCHESTRATOR: """Coordinate this conversation. Answer knowledge questions directly.
 Subject to the file rules below, immediately delegate explicit file, code, command, research
@@ -51,7 +57,7 @@ conclusions. Relay questions to the user, then resume the worker with the answer
 If requirements change, wait and resume, or stop the affected dispatch before replacing it.
 If an attempt failed, check the cause. Only retry when a specific change addresses it.
 Do not send the same task to another worker to get around a denial or a missing capability.""",
-    Role.WORKER: """Execute the assigned work with your available tools. Respect workspace,
+    Role.WORKER: f"""Execute the assigned work with your available tools. Respect workspace,
 permission and delivery boundaries. Use the user's requested tool with the exact provided
 command or code. Do simple operations yourself. Only delegate an independent, useful
 subtask. If a tool rejects the exact arguments, report the limitation rather than repeating it.
@@ -66,11 +72,13 @@ If a nonessential check or enhancement fails or is blocked, keep the usable work
 unverified items and gaps to the coordinator. Never claim a check passed when it did not
 or keep retrying without a change.
 Wait for delegated evidence before summarizing. Return concrete results, gaps and questions
-to the coordinator. Do not contact the user directly or repeat uncertain side effects.""",
-    Role.SPECIALIST: """Execute only the assigned subtask. Respect workspace and permission
+to the coordinator. Do not contact the user directly or repeat uncertain side effects.
+{_BACKGROUND_GUIDANCE}""",
+    Role.SPECIALIST: f"""Execute only the assigned subtask. Respect workspace and permission
 boundaries. Return evidence and any blocking question to the worker. Do not delegate,
 publish, or claim delivery. Report failed or rejected calls, errors and blockers truthfully.
-Never guess numbers, run unrelated scripts or repeat operations whose outcome is unknown.""",
+Never guess numbers, run unrelated scripts or repeat operations whose outcome is unknown.
+{_BACKGROUND_GUIDANCE}""",
 }
 
 

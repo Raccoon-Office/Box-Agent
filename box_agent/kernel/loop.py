@@ -16,7 +16,7 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Collection
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from itertools import count as step_counter
@@ -614,6 +614,7 @@ async def _run_agent_loop_impl(
     initial_context_transition: InitialContextTransition | None = None,
     completion_checks_enabled: bool = True,
     stop_after_step: Callable[[int], str | None] | None = None,
+    park_job_kinds: Collection[str] | None = None,
     tool_run_context_sink: Callable[[ToolRunContext], None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Execute the agent loop, yielding structured events.
@@ -625,6 +626,8 @@ async def _run_agent_loop_impl(
     Args:
         _services: Immutable resolved capability implementations.
         messages: Message history (mutated in-place).
+        park_job_kinds: Turn job kinds that hold a final reply open. None waits
+            for all kinds, an empty collection waits for none. Cleanup is unchanged.
         max_steps: Optional work limit, followed by at most one wrap-up
             summary request if exhausted. The stop reason remains MAX_STEPS.
         tool_limits: Typed limits for search, wrap-up, and delegated runs.
@@ -1061,7 +1064,7 @@ async def _run_agent_loop_impl(
             skill_subjects=tuple(s for s in subjects if s.kind == "skill"), workspace=workspace_dir or "",
         )
 
-    from ..tools.jobs import BackgroundJobRegistry
+    from ..tools.jobs import BackgroundJob, BackgroundJobRegistry
 
     nested = call_kind == "subagent_step"
     job_registry = BackgroundJobRegistry.for_run(tools, nested=nested)
@@ -1458,12 +1461,18 @@ async def _run_agent_loop_impl(
     def _has_queued_injections() -> bool:
         return inject_queue is not None and not inject_queue.empty()
 
+    parking_kinds = None if park_job_kinds is None else frozenset(park_job_kinds)
+
+    def _active_parking_jobs() -> list[BackgroundJob]:
+        if job_registry is None:
+            return []
+        active = job_registry.active_turn_jobs()
+        if parking_kinds is None:
+            return active
+        return [job for job in active if job.kind in parking_kinds]
+
     def _has_pending_turn_jobs() -> bool:
-        return (
-            job_registry is not None
-            and not step_budget_exhausted
-            and job_registry.has_active_turn_jobs()
-        )
+        return not step_budget_exhausted and bool(_active_parking_jobs())
 
     async def _park_for_background_jobs(park_step: int) -> AsyncIterator[AgentEvent]:
         """Keep the turn open while turn-scoped background jobs run."""
@@ -1472,9 +1481,9 @@ async def _run_agent_loop_impl(
         coalesce_seconds = 0.1
         last_activity = perf_counter()
         has_wait_cancel = run_control is not None and hasattr(run_control, "wait_cancelled")
-        while not cancelled() and job_registry.has_active_turn_jobs() and not _has_queued_injections():
+        while not cancelled() and _active_parking_jobs() and not _has_queued_injections():
             job_registry.change_event.clear()
-            if cancelled() or not job_registry.has_active_turn_jobs() or _has_queued_injections():
+            if cancelled() or not _active_parking_jobs() or _has_queued_injections():
                 break
             waitables: list[Any] = [job_registry.change_event.wait()]
             if isinstance(inject_queue, InjectionManager):
@@ -1494,7 +1503,7 @@ async def _run_agent_loop_impl(
                     isinstance(inject_queue, InjectionManager)
                     and inject_queue.user_steer_event.is_set()
                 )
-                if not is_user_steer and job_registry.has_active_turn_jobs():
+                if not is_user_steer and _active_parking_jobs():
                     steer_waitables: list[Any] = []
                     if isinstance(inject_queue, InjectionManager):
                         steer_waitables.append(inject_queue.user_steer_event.wait())
@@ -1504,7 +1513,7 @@ async def _run_agent_loop_impl(
                 break
             now = perf_counter()
             if now - last_activity >= activity_interval:
-                active = job_registry.active_turn_jobs()
+                active = _active_parking_jobs()
                 yield LLMActivityEvent(
                     step=park_step,
                     payload={
@@ -3544,6 +3553,7 @@ class AgentLoopKernel:
         *,
         _services: KernelServices,
         _runtime_defaults: _LoopRuntimeDefaults = _DEFAULT_LOOP_RUNTIME_DEFAULTS,
+        park_job_kinds: Collection[str] | None = None,
         **run_arguments: Any,
     ) -> None:
         service_arguments = _SERVICE_OWNED_RUN_ARGUMENTS.intersection(run_arguments)
@@ -3554,7 +3564,7 @@ class AgentLoopKernel:
                 f"_services; received: {names}"
             )
         self._runtime_defaults = _runtime_defaults
-        self._run_arguments = dict(run_arguments)
+        self._run_arguments = dict(run_arguments, park_job_kinds=park_job_kinds)
         if _services.tool_engine is None:
             # Legacy callers may still construct the original service bundle.
             # Resolve the default once at the run boundary, never per step.
@@ -3687,6 +3697,7 @@ async def run_agent_loop(
     session_turn: int | None = None,
     completion_checks_enabled: bool = True,
     stop_after_step: Callable[[int], str | None] | None = None,
+    park_job_kinds: Collection[str] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Run with capabilities resolved by the outer composition layer."""
     run_arguments = dict(locals())

@@ -73,6 +73,15 @@ class Dispatch:
         counts = self.tool_counts(name)
         counts["incomplete"] = counts.get("incomplete", 0) + 1
 
+    def record_stopped_on_exit(self, name: str) -> None:
+        if name in DELEGATION_TOOL_NAMES:
+            return
+        assert self.execution is not None
+        self.execution["total_calls"] += 1
+        self.execution["stopped_on_exit_calls"] = self.execution.get("stopped_on_exit_calls", 0) + 1
+        counts = self.tool_counts(name)
+        counts["stopped_on_exit"] = counts.get("stopped_on_exit", 0) + 1
+
     def include_subtask(self, child: Dispatch) -> None:
         assert self.execution is not None
         ledger = child.execution
@@ -82,13 +91,13 @@ class Dispatch:
             summary["execution"] = None
             return
         self.execution["total_calls"] += ledger["total_calls"]
-        for key in ("ok_calls", "failed_calls", "rejected_calls", "incomplete_calls"):
+        for key in ("ok_calls", "failed_calls", "rejected_calls", "incomplete_calls", "stopped_on_exit_calls"):
             if key in ledger:
                 summary[key] = ledger[key]
                 self.execution[key] = self.execution.get(key, 0) + ledger[key]
         for tool in ledger["tools"]:
             counts = self.tool_counts(tool["name"])
-            for key in ("ok", "failed", "rejected", "incomplete"):
+            for key in ("ok", "failed", "rejected", "incomplete", "stopped_on_exit"):
                 if key in tool:
                     counts[key] = counts.get(key, 0) + tool[key]
 
