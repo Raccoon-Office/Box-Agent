@@ -415,6 +415,15 @@ class DefaultContextEngine:
         if self.references is None:
             return ()
         runtime = self.references.runtime
+        if type(self.references) is SkillReferenceContext:
+            direct_tier1 = set(runtime.selected_names).union(
+                runtime.restoring_names, getattr(runtime, "turn_deliveries", ()),
+            )
+            if runtime.selected_names or not any(
+                record.name not in direct_tier1 and (record.delivered_complete or record.delivered_ranges)
+                for record in runtime.read_facts
+            ):
+                return ()
         validate = getattr(runtime, "avalidate_references", None)
         validation = await validate(self.references.source_names(messages)) if callable(validate) else None
         with runtime.reference_scope(validation) if validation is not None else nullcontext():

@@ -578,7 +578,9 @@ def test_host_dependency_retention_without_an_offered_reader(tmp_path, policy):
         entry, = compacted[-1].skill_compaction_ranges
         allowed = policy == "selected"
         assert entry["name"] == "computer-use"
-        assert (entry["tier"], entry["has_body"]) == ((1, True) if allowed else (3, False))
+        assert entry["tier"] == (3 if policy in {"unrelated", "invalid"} else 1)
+        assert entry["has_body"] is allowed
+        assert sum(m.content.count(body) for m in compacted) == int(allowed)
         request = engine.prepare_request(compacted, prepared_tools=engine.prepared_tools, token_limit=42000)
         assert not request.blocked_reason
         assert sum(m.content.count(body) for m in request.messages) == int(allowed)
@@ -634,6 +636,30 @@ def summary_history(tmp_path, names):
         history.append(Message(role="assistant", content="", tool_calls=[call]))
         read(context, history, name)
     return runtime, context, history
+
+
+@pytest.mark.asyncio
+async def test_summary_validates_only_when_tier_two_is_possible(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, _, history = summary_history(tmp_path, ("analysis",))
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    engine.bind_skill_reader({"get_skill": GetSkillTool(runtime.loader)})
+    validate = AsyncMock(wraps=runtime.avalidate_references)
+    monkeypatch.setattr(runtime, "avalidate_references", validate)
+
+    assert await engine.asummary_skill_names(history) == ()
+    runtime.begin_turn()
+    runtime.select(["slides"])
+    assert await engine.asummary_skill_names(history) == ()
+    validate.assert_not_called()
+
+    runtime.select([])
+    assert await engine.asummary_skill_names(history) == ("analysis",)
+    validate.assert_awaited_once_with(("analysis",))
 
 
 @pytest.mark.asyncio
@@ -1073,6 +1099,76 @@ def test_oversized_upgraded_locator_only_offers_available_reader(tmp_path, polic
     assert not runtime.state.reads["analysis"].delivered_complete
 
 
+def _commit_locator(log, original, compacted):
+    from box_agent.kernel.context_engine import _compaction_plan
+
+    plan, _ = _compaction_plan(original, None, len(original) - 1, compacted)
+    log.append("compaction/start", {"format": 2, "turn": 1, "step": 1})
+    log.commit_compaction(plan, turn=1, step=1)
+    log.append("compaction/end", {"format": 2, "turn": 1, "step": 1, "mode": "summary"})
+
+
+@pytest.mark.parametrize("failure", ["exception", "denied"])
+@pytest.mark.parametrize("reopen", ["reader", "no_reader", "still_blocked"])
+def test_session_retries_restore_after_compaction_policy_failure(tmp_path, failure, reopen):
+    from contextlib import closing
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    def unavailable(skill):
+        if failure == "exception":
+            raise RuntimeError("filter unavailable")
+        return False
+
+    runtime, context, history = skill_context(tmp_path)
+    root = tmp_path / "sessions"
+    denied = GetSkillTool(runtime.loader, skill_access_filter=unavailable)
+    with closing(SessionLog.create(root, session_id="retry", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        runtime.select(["analysis"])
+        original = context.prepare_request(history, budget_chars=50000).messages
+        body = runtime.state.reads["analysis"].prompt
+        original.append(Message(role="user", content="Continue"))
+        log.append_unlogged_messages(original[1:], turn=1, step=1)
+        runtime.restore_records(log.replay().skills)
+        runtime.begin_turn()
+        assert runtime._restore_pending == runtime.restoring_names == ("analysis",)
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=runtime, session_store=log)
+        engine.bind_skill_reader({denied.name: denied})
+        head = Message(role="user", source="runtime", content="Summary", compaction_node="summary_head")
+        compacted = engine.compact_history(original, [original[0], head, original[-1]], token_limit=42000)
+        assert "ANALYSIS_BODY" not in str(compacted)
+        _commit_locator(log, original, compacted)
+
+    with closing(SessionLog.open(root, session_id="retry", cwd=tmp_path)) as log:
+        saved = log.replay()
+        entry, = [e for m in saved.messages for e in m.skill_compaction_ranges or ()]
+        assert entry["tier"] == 1 and entry["has_body"] is False
+        assert "ANALYSIS_BODY" not in str(saved.messages)
+        restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=True)
+        restored.restore_records(saved.skills)
+        restored.begin_turn()
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=restored, session_store=log)
+        reader = denied if reopen == "still_blocked" else GetSkillTool(runtime.loader)
+        tools = prepare_tools([] if reopen == "no_reader" else [reader])
+        request = engine.prepare_request([history[0], *saved.messages], prepared_tools=tools, token_limit=42000)
+        assert not request.blocked_reason
+        text = "".join(m.content for m in request.messages)
+        assert text.count(body) == text.count("ANALYSIS_BODY") == int(reopen != "still_blocked")
+        assert restored._restore_pending == restored.restoring_names == ("analysis",)
+        request.on_committed()
+        assert restored._restore_pending == restored.restoring_names == ("analysis",)
+        request.on_response()
+        expected = ("analysis",) if reopen == "still_blocked" else ()
+        assert restored._restore_pending == expected
+        restored.begin_turn()
+        assert restored.restoring_names == expected
+
+
 @pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("tier,append_only,blocked", [
     (1, False, False), (1, True, False), (1, True, True),
@@ -1082,7 +1178,6 @@ def test_oversized_upgraded_locator_only_offers_available_reader(tmp_path, polic
 def test_session_reopens_committed_locator_before_response(tmp_path, tier, append_only, blocked, partial):
     from contextlib import closing
     from box_agent.context_input import DefaultContextEngine
-    from box_agent.kernel.context_engine import _compaction_plan
     from box_agent.session_log import SessionLog
     from box_agent.tools.engine.preparation import prepare_tools
     from box_agent.tools.skill_tool import GetSkillTool
@@ -1124,10 +1219,7 @@ def test_session_reopens_committed_locator_before_response(tmp_path, tier, appen
             entry["tier"] = tier
         else:
             assert entry["tier"] == tier
-        plan, _ = _compaction_plan(original, None, len(original) - 1, compacted)
-        log.append("compaction/start", {"format": 2, "turn": 1, "step": 1})
-        log.commit_compaction(plan, turn=1, step=1)
-        log.append("compaction/end", {"format": 2, "turn": 1, "step": 1, "mode": "summary"})
+        _commit_locator(log, original, compacted)
 
     with closing(SessionLog.open(root, session_id="locator", cwd=tmp_path)) as log:
         saved = log.replay()
@@ -1141,7 +1233,7 @@ def test_session_reopens_committed_locator_before_response(tmp_path, tier, appen
         request = engine.prepare_request([history[0], *saved.messages], prepared_tools=prepare_tools([]),
                                          token_limit=42000)
         assert not request.blocked_reason
-        expect_restore = tier == 1 if known_tier else partial
+        expect_restore = not (known_tier and tier in (2, 3))
         pending = ("analysis",) if expect_restore else ()
         assert restored._restore_pending == restored.restoring_names == pending
         text = "".join(m.content if isinstance(m.content, str) else "".join(b["text"] for b in m.content)

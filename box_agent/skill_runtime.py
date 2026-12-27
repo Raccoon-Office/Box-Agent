@@ -87,12 +87,11 @@ class SkillRuntime:
             return
         self._reconciled_generation = self._restore_generation
         locators = compacted_skill_locators(messages)
-        # Only an explicit Tier 2/3 locator can demote a partial read.
+        # Legacy locators without an explicit tier do not establish demotion.
         demoted = {
             name for name, entry in locators.items()
             if (record := self.state.reads.get(name)) is not None
-            and not (type(tier := entry.get("tier")) is int and tier == 1)
-            and (record.delivered_complete or (type(tier) is int and tier in (2, 3)))
+            and type(entry.get("tier")) is int and entry.get("tier") in (2, 3)
             and all(entry.get(key) == getattr(record, key) for key in ("revision", "source", "path"))
         }
         self._restore_pending = tuple(name for name in self._restore_pending if name not in demoted)

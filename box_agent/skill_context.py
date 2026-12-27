@@ -446,13 +446,13 @@ class SkillReferenceContext:
                     identity["revision"] = ""
             locator = self._skill_locator(record.name, identity["path"], stale=stale)
             tier = 1 if record.name in active else 2 if record.name in continuing else 3
-            if stale or not delivered or (tier == 1 and can_replay is not None and not can_replay(record)):
-                tier = 3
-            sections.append((tier, identity, locator, record))
+            # A temporary replay denial must not persist as a demotion on reopen.
+            allow_body = tier < 3 and not stale and delivered and (can_replay is None or can_replay(record))
+            sections.append((tier, allow_body, identity, locator, record))
 
         for name, entry in reversed(candidates.items()):
             identity = {key: entry.get(key, "") for key in ("name", "revision", "source", "path")}
-            sections.append((3, identity, self._skill_locator(name, identity["path"], stale=True), None))
+            sections.append((3, False, identity, self._skill_locator(name, identity["path"], stale=True), None))
 
         rebuilt = []
         for message in compacted:
@@ -473,19 +473,19 @@ class SkillReferenceContext:
         attachment_limit = _COMPACTED_SKILLS_TOKEN_LIMIT
         if target is not None:
             attachment_limit = min(attachment_limit, int(target * 0.30))
-        for tier, identity, locator, record in sorted(sections, key=lambda row: row[0]):
+        for tier, allow_body, identity, locator, record in sorted(sections, key=lambda row: (row[0], not row[1])):
             # Separate rounded section counts can each undercount by a token.
             locator_cost = count_text_tokens("\n\n" + locator) + 1
             if used_tokens + locator_cost > attachment_limit:
                 continue
             used_tokens += locator_cost
-            locator_sections.append((tier, identity, locator, record, locator_cost))
+            locator_sections.append((tier, allow_body, identity, locator, record, locator_cost))
         available = budget_tokens(rebuilt) if callable(budget_tokens) else budget_tokens
         body_limit = min(available, attachment_limit)
         body_count = 0
-        for tier, identity, locator, record, locator_cost in locator_sections:
+        for tier, allow_body, identity, locator, record, locator_cost in locator_sections:
             section, spans = "", []
-            if (tier < 3 and used_tokens - locator_cost < body_limit
+            if (allow_body and used_tokens - locator_cost < body_limit
                     and (max_skill_bodies is None or body_count < max_skill_bodies)):
                 header = f"### Skill: {record.name}\nPath: {record.path or '(caller reference)'}\n\n"
                 section, spans = _compacted_skill_body(record, header)
