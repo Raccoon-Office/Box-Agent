@@ -2157,6 +2157,10 @@ The current session's kernel is reused by default. Variables,
 imports, and functions persist while the kernel is alive.
 Save important intermediate results to files for recovery.
 
+Use run_in_background=true for a long computation when you can
+do independent work, e.g. read a separate document while it runs.
+Wait for completion before using its output or this kernel again.
+
 Process large datasets in Python. Return concise findings,
 statistics, validation results, and bounded samples. Avoid
 printing large datasets, binary content, or base64 data.

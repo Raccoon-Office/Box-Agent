@@ -40,7 +40,7 @@ def test_todo_contract_has_no_policy_switch(tools):
     assert "user-visible task list" in description
     assert "Use 'create' to append tasks and 'update' to modify existing tasks by ID" in description
     assert "in_progress before starting it and completed once verified" in description
-    assert "Keep at most one task in_progress" in description
+    assert "Tasks running concurrently can all be in_progress" in description
     assert "Provide a reason for blocked or cancelled tasks" in description
     assert "Only call this tool when the list changes" in description
     assert "recover task details or IDs" in tools.read.description
@@ -66,18 +66,26 @@ async def test_first_zero_and_zero_during_handoff(tools):
     assert reminder not in final.model_context
 
 
-async def test_conflict_is_atomic_and_followup_still_works(tools):
-    invalid = await create(tools, "in_progress", "in_progress", "in_progress")
-    assert not invalid.success and "MULTIPLE_IN_PROGRESS" in invalid.error
-    assert "#1, #2, #3 would be in_progress" in invalid.model_context
-    assert "Retry create" in invalid.model_context and "todo_read" not in invalid.error
+async def test_parallel_tasks_can_start_together_and_finish_independently(tools):
+    result = await create(tools, "in_progress", "in_progress", "in_progress")
+    assert result.success and result.raw_output["summary"]["in_progress"] == 3
+    done = await update(tools, {"id": "2", "status": "completed"})
+    assert done.success and done.raw_output["summary"]["in_progress"] == 2
+    active = await tools.read.invoke({"status": "in_progress"})
+    assert active.success and "#1 " in active.content and "#3 " in active.content
+    assert "#2 " not in active.content
+
+
+async def test_invalid_batch_is_atomic_and_followup_still_works(tools):
+    invalid = await create(tools, "in_progress", "in_progress", "blocked")
+    assert not invalid.success and "reason" in invalid.error
     assert tools.store.list() == []
     assert (await create(tools, "in_progress", "pending")).success
     before = tools.store.list()
-    bad = await update(tools, {"id": "1", "task": "New name"}, {"id": "2", "status": "in_progress"})
+    bad = await update(tools, {"id": "1", "task": "New name"}, {"id": "2", "status": "blocked"})
     assert not bad.success and tools.store.list() == before
-    ok = await update(tools, {"id": "2", "status": "in_progress"}, {"id": "1", "status": "pending"})
-    assert ok.success and ok.raw_output["items"][0]["status"] == "pending"
+    ok = await update(tools, {"id": "2", "status": "in_progress"}, {"id": "1", "task": "New name"})
+    assert ok.success and ok.raw_output["summary"]["in_progress"] == 2
     more = await tools.write.invoke({"action": "create", "todos": [{"task": "More", "status": "pending"}]})
     assert more.success and more.raw_output["items"][-1]["id"] == "3"
 
@@ -145,9 +153,8 @@ async def test_log_roundtrip_and_no_spurious_writes(tools, tmp_path):
         tools.write.configure_session_persistence(log, [])
         assert (await create(tools, "in_progress", "pending")).success
         assert (await update(tools, {"id": "1", "status": "in_progress"})).success
-        assert not (await update(tools, {"id": "2", "status": "in_progress"})).success
-        patch = [{"id": "1", "status": "blocked", "reason": "Need input"}]
-        assert (await update(tools, *patch)).success
+        assert not (await update(tools, {"id": "2", "status": "blocked"})).success
+        assert (await update(tools, {"id": "2", "status": "in_progress"})).success
         assert log.path.read_text().count('"todo/write"') == 2
     finally:
         log.close()
@@ -155,6 +162,7 @@ async def test_log_roundtrip_and_no_spurious_writes(tools, tmp_path):
     try:
         restored = TodoStore()
         TodoWriteTool(restored).configure_session_persistence(reopened, reopened.replay().todos)
+        assert len(restored.list("in_progress")) == 2
         assert restored.list() == tools.store.list()
     finally:
         reopened.close()
@@ -188,7 +196,7 @@ async def test_rewind_to_unreadable_snapshot_does_not_revive_discarded_tasks(too
         log.close()
 
 
-async def test_concurrent_starts_commit_only_one_active_item(tools, tmp_path):
+async def test_concurrent_starts_commit_both_active_items(tools, tmp_path):
     log = SessionLog.create(tmp_path, session_id="concurrent", cwd=tmp_path)
     try:
         tools.write.configure_session_persistence(log, [])
@@ -197,12 +205,10 @@ async def test_concurrent_starts_commit_only_one_active_item(tools, tmp_path):
             update(tools, {"id": "1", "status": "in_progress"}),
             update(tools, {"id": "2", "status": "in_progress"}),
         )
-        assert sum(result.success for result in results) == 1
-        rejected = next(result for result in results if not result.success)
-        assert "MULTIPLE_IN_PROGRESS" in rejected.error
-        assert len(tools.store.list("in_progress")) == len(tools.store.list("pending")) == 1
+        assert all(result.success for result in results)
+        assert [row["id"] for row in tools.store.list("in_progress")] == ["1", "2"]
         assert log.replay().todos == tools.store.list()
-        assert [event["type"] for event in log.events].count("todo/write") == 2
+        assert [event["type"] for event in log.events].count("todo/write") == 3
     finally:
         log.close()
 
@@ -330,18 +336,8 @@ def test_persistence_load_does_not_rewrite_valid_file(tmp_path):
     assert path.read_text(encoding="utf-8") == original
 
 
-@pytest.mark.parametrize(
-    "statuses, expected_statuses",
-    [
-        (["pending", "pending"], ["pending", "pending"]),
-        (["in_progress", "in_progress"], ["in_progress", "pending"]),
-    ],
-)
-def test_persistence_migrates_legacy_active_item_count(
-    tmp_path,
-    statuses,
-    expected_statuses,
-):
+@pytest.mark.parametrize("statuses", [["pending", "pending"], ["in_progress", "in_progress"]])
+def test_persistence_preserves_active_items(tmp_path, statuses):
     path = tmp_path / "todos.json"
     items = [
         _persisted_item(str(index), status=status)
@@ -351,7 +347,7 @@ def test_persistence_migrates_legacy_active_item_count(
 
     store = TodoStore(persist_path=path)
 
-    assert [item["status"] for item in store.list()] == expected_statuses
+    assert store.list() == items
     persisted = json.loads(path.read_text(encoding="utf-8"))
     assert persisted == items
     recovered = TodoStore()

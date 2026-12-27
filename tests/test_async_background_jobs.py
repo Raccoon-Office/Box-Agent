@@ -186,6 +186,17 @@ def test_legacy_bash_output_and_bash_kill_are_removed():
     assert "run_in_background" in JupyterSandboxTool.parameters.fget(object.__new__(JupyterSandboxTool))["properties"]
 
 
+def test_background_examples_keep_foreground_defaults_and_kernel_order():
+    bash = BashTool()
+    python = object.__new__(JupyterSandboxTool)
+    for tool in (bash, python):
+        assert "run_in_background=true" in tool.description
+        assert tool.parameters["properties"]["run_in_background"]["default"] is False
+        assert not tool.is_concurrency_safe({})
+    assert "separate calls" in bash.description
+    assert "Wait for completion before using its output or this kernel again" in python.description
+
+
 def test_registry_from_tool_catalog_reuses_session_and_isolates_children():
     registry = BackgroundJobRegistry(owner_id="session")
     tools = {"job_output": JobOutputTool(), "job_list": JobListTool(job_registry=registry)}

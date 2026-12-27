@@ -14,7 +14,7 @@ metadata:
 ## 生成
 
 - 先看源表头、样本和数据范围。用 `validate_table` 按实际字段规则检查 CSV/TSV 原件，预览不能替代扫描。保留原始值、文本编号和时间偏移。未获授权时只标出疑点。
-- **Excel** 用 openpyxl 在一次 `execute_code` 中完成小表。编辑时保留未要求修改的内容、格式和原有打印设置。仅交付工作簿时，不另设打印区域或安排 PDF 预览。只有用户要求预览或排版需看图时，按 `references/preview.md` 用 `scripts/preview_excel.py`，不自写渲染脚本。新建时按顺序写表头，从实际表头建列名映射，从实际写入行确定首尾。需要联动的值用公式。分组从源数据取完整且唯一的标签，每个标签一行，按标签汇总同一段明细。记录汇总区首尾行，图表的标签和指标共用这对行号，排除表头和总计。复杂公式、模板和多表导出见 `references/excel.md`。
+- **Excel** 用 openpyxl 在一次 `execute_code` 中完成小表。编辑时保留未要求修改的内容、格式和原有打印设置。仅交付工作簿时，不另设打印区域或安排 PDF 预览。只有用户要求预览或排版需看图时，按 `references/preview.md` 用 `scripts/preview_excel.py`，不自写渲染脚本。确需看多张表时按该指引分开调用，独立预览可放后台。新建时按顺序写表头，从实际表头建列名映射，从实际写入行确定首尾。需要联动的值用公式。分组从源数据取完整且唯一的标签，每个标签一行，按标签汇总同一段明细。记录汇总区首尾行，图表的标签和指标共用这对行号，排除表头和总计。复杂公式、模板和多表导出见 `references/excel.md`。
 - **分析** 先确定去重顺序、分母、分组、时区和边界。表格和说明从同一份结果生成，按编号取整条记录插入文字，最后换算单位、舍入。对账、排名和时间窗口见 `references/analysis.md`。完整观察窗口要求起点加时长不晚于截止时刻，按参考文档里的命令运行 `scripts/check_windows.py` 核对导出结果。同一事件表用 `--log`，已分成两表才用 `--events`。
 - **跨文件提取** 按来源逐份覆盖相关页、表和记录，保留出处供复核。统一字段与单位后合并。按需读 `references/pdf-analysis.md`、`references/word-analysis.md`、`references/ppt-analysis.md` 或 `references/image-data-extraction.md`。图片用 `inspect_images`，不猜数值。
 - 复杂表头与日期见 `references/excel-patterns.md` 和 `scripts/inspect_dates.py`。十万行起读 `references/large-excel.md` 并分块处理。只有另需制作文档、演示或看板时再用 `docx`、`pdf`、`pptx` 或 `data-dashboard`。

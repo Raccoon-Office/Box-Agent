@@ -195,6 +195,14 @@ def test_data_analysis_workflow_references_exist_and_are_not_skill_mds():
     assert not list(refs_dir.rglob("SKILL.md"))
 
 
+def test_multi_sheet_preview_after_verification_uses_isolated_outputs():
+    guide = (SKILL_DIR / "references/preview.md").read_text(encoding="utf-8")
+    assert "普通 Excel 交付不需要截图" in guide
+    assert "等 `verify_excel` 返回" in guide
+    assert "独立的临时输出目录" in guide
+    assert "run_in_background=true" in guide
+
+
 def test_data_analysis_workflow_hygiene_and_routing_boundaries():
     _, skill = _load_skill()
     for target in ("xlsx", "docx", "pdf", "pptx", "data-dashboard"):

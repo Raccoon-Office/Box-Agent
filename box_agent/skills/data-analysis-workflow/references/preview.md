@@ -4,6 +4,8 @@
 
 用技能自带的脚本预览指定的可见工作表。把示例中的路径和表名替换成实际值。图片写到临时目录，随后用 `inspect_images` 查看返回的 `images` 中需要的图片。
 
+确实需要看多张表时，等 `verify_excel` 返回且工作簿不再改写，再按表分别调用 `bash`，每张表用独立的临时输出目录。前一张设置 `run_in_background=true`，同时启动下一张，避免用 `&&` 串起来。收到各自结果后再看图。只看一张表时直接在前台执行。
+
 ```bash
 "$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/preview_excel.py" "output/report.xlsx" --sheet "汇总" --output-dir "$BOX_AGENT_SCRATCH_DIR"
 ```
