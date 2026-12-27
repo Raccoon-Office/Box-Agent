@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import wave
 from zipfile import ZipFile
 
 from PIL import Image
@@ -236,6 +237,82 @@ def test_motion_make_validates_decoded_frames_and_reopens_from_archive(tmp_path)
         z.extractall(unpacked)
     replay = run(unpacked, 'movie')
     assert replay['entry'] == 'motion' and replay['subjectMotion'] == report['subjectMotion']
+
+
+def test_motion_make_archives_the_inputs_used_for_render(tmp_path):
+    root = init_motion(tmp_path)
+    (root / 'lib/design.js').write_text("import './extra.js'; export function decorate() {}")
+    with wave.open(str(root / 'media/test track.wav'), 'wb') as audio:
+        audio.setparams((1, 2, 48000, 0, 'NONE', ''))
+        # One impulse in a one-second diagnostic track.
+        audio.writeframes(bytes(48000) + struct.pack('<h', 16000) + bytes(47998))
+    (root / 'media/unused.wav').write_bytes(b'unrelated')
+    (root / 'lib/extra.js').write_text('// original')
+    Image.new('RGB', (8, 8), '#997755').save(root / 'media/wood.png')
+    plan = dict(width=160, height=90, fps=8, duration=1, samples=1,
+                surface={'color': 'wood.png'}, audio=[{'file': 'test track.wav'}],
+                references=[{'file': 'wood.png', 'time': 0}],
+                actors=[dict(id='box', parts=[dict(shape='box', size=[1, .4, 1])],
+                             path=[[0, -.6, 0], [.75, .6, 0]])])
+    (root / 'film.json').write_text(json.dumps(plan))
+    names = ['film.json', 'lib/director.json', 'lib/design.js', 'lib/extra.js',
+             'media/wood.png', 'media/test track.wav']
+    original = {name: (root / name).read_bytes() for name in names}
+    # Edit the authoring directory between real browser preflight and encoding.
+    edit = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import three
+shoot = three.shoot
+def edit_after_preflight(*args, **kwargs):
+    result = shoot(*args, **kwargs)
+    if kwargs.get('preflight'):
+        root = Path(sys.argv[2])
+        for name in ('film.json', 'lib/extra.js', 'media/wood.png', 'media/test track.wav'):
+            (root / name).write_bytes(b'edited')
+    return result
+three.shoot = edit_after_preflight
+three.main()
+"""
+    result = subprocess.run([PYTHON, '-B', '-c', edit, THREE.parent, 'make', root, '--archive',
+                             '--out', tmp_path / 'item.mp4'],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / 'film.json').read_bytes() == b'edited'
+    with ZipFile(tmp_path / 'item-source.zip') as z:
+        assert {name: z.read(name) for name in z.namelist()} == original
+        z.extractall(tmp_path / 'unpacked')
+    report = json.loads((tmp_path / 'item-check/review.json').read_text())
+    replay = run(tmp_path / 'unpacked', 'movie')
+    assert replay['audio'] == report['audio'] == 'aac'
+    assert replay['framesChecked'] == report['framesChecked'] == 8
+    assert replay['subjectMotion'] == report['subjectMotion']
+
+
+def test_motion_make_rejects_transient_mix_options_before_changing_action(tmp_path):
+    root = init_motion(tmp_path)
+    for option in (['--music-file', 'track.wav'], ['--music']):
+        result = subprocess.run([PYTHON, THREE, 'make', root, '--archive', *option,
+                                 '--out', tmp_path / 'item.mp4'], capture_output=True, text=True, timeout=30)
+        assert result.returncode and 'film.json' in result.stderr and 'audio' in result.stderr
+        assert not list(tmp_path.glob('item*'))
+
+
+def test_motion_make_archive_rejects_linked_inputs(tmp_path):
+    root = init_motion(tmp_path)
+    outside = tmp_path / 'outside.wav'
+    outside.write_bytes(b'unrelated')
+    try:
+        (root / 'media/link.wav').symlink_to(outside)
+    except OSError:
+        pytest.skip('file symlinks unavailable')
+    film = json.loads((root / 'film.json').read_text())
+    (root / 'film.json').write_text(json.dumps(dict(film, audio=[{'file': 'link.wav'}])))
+    result = subprocess.run([PYTHON, THREE, 'make', root, '--archive',
+                             '--out', tmp_path / 'item.mp4'], capture_output=True, text=True, timeout=30)
+    assert result.returncode and '不允许链接' in result.stderr
+    assert not (tmp_path / 'item.mp4').exists() and not (tmp_path / 'item-source.zip').exists()
 
 
 def test_motion_plan_with_explicit_shape_keeps_director_and_reopens(tmp_path):

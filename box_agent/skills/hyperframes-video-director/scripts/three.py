@@ -115,7 +115,38 @@ def tool(name):
         raise ValueError('Missing '+name+' in Raccoon video runtime')
     return path
 
-def resolve_route(url,project,entry=None):
+def stage_file(source,project,name):
+    """Freeze each project input on first use, with the same path rules as the ZIP."""
+    from package import collect
+    dest=project/name
+    if dest.is_file() and dest.resolve().is_relative_to(project):
+        return
+    files=collect(source,[name],exact=True)
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(files[Path(name).as_posix()],dest)
+
+
+def stage_motion(source,project):
+    # Python reads these outside the browser. Imported modules, textures and
+    # models are staged by the route handler, without scanning user directories.
+    stage_file(source,project,'film.json')
+    for name in ('lib/director.json','lib/design.js'):
+        if (source/name).exists() or (source/name).is_symlink():
+            stage_file(source,project,name)
+    film=read_settings(project/'film.json')
+    for key in ('audio','references'):
+        items=film.get(key,[])
+        if not isinstance(items,list):
+            raise ValueError(key+' must be a list')
+        for item in items:
+            if isinstance(item,dict) and isinstance(item.get('file'),str):
+                path=Path(item['file'])
+                if path.is_absolute() or '..' in path.parts:
+                    raise ValueError(f'Expected a relative file under media/: {path}')
+                stage_file(source,project,'media/'+path.as_posix())
+
+
+def resolve_route(url,project,entry=None,source=None):
     u=urlparse(url)
     if u.scheme!='https' or u.netloc!='studio.invalid':
         raise ValueError('External request blocked')
@@ -141,6 +172,8 @@ def resolve_route(url,project,entry=None):
                          f'从 scene.js 引用时用 {target!r}。')
     else:
         raise ValueError(f'项目资源 {name!r} 无法加载。请把素材放在 media/ 下并更新引用路径。')
+    if source and root==project and Path(name).suffix[1:].lower() in MIME:
+        stage_file(source,project,name)
     src=(root/name).resolve()
     if not src.is_relative_to(root) or not src.is_file() or src.suffix[1:].lower() not in MIME:
         if name.startswith('media/media/'):
@@ -239,7 +272,7 @@ def check_states(page,review,setup):
         raise SystemExit(f'Preflight failed before encoding. Inspect {path} and frame-*.jpg.')
     return checked
 
-def shoot(project,film,review,software,record,*,preflight=False):
+def shoot(project,film,review,software,record,*,preflight=False,source=None):
     from playwright.sync_api import sync_playwright
     from PIL import Image
     problems=[]
@@ -249,7 +282,7 @@ def shoot(project,film,review,software,record,*,preflight=False):
     if (project/'lib/director.json').is_file():
         sources.add('lib/director.json')
     if not preflight and entry=='motion':
-        unused=[name for name in ('scene.js','lib/motion.js') if (project/name).is_file()]
+        unused=[name for name in ('scene.js','lib/motion.js') if ((source or project)/name).is_file()]
         if unused:
             review.issue('内置编排已生效，未执行 '+', '.join(unused)+
                          '。动作和镜头请改 film.json，造型和布景用 lib/design.js。',0,'warning')
@@ -259,7 +292,7 @@ def shoot(project,film,review,software,record,*,preflight=False):
             route.fulfill(content_type='text/html',body=HTML)
             return
         try:
-            file=resolve_route(url,project,entry)
+            file=resolve_route(url,project,entry,source)
             route.fulfill(content_type=MIME[file.suffix[1:].lower()],path=str(file))
             if file.is_relative_to(project/'media'):
                 loaded.add(file.relative_to(project/'media').as_posix())
@@ -370,13 +403,13 @@ def shoot(project,film,review,software,record,*,preflight=False):
         finally:
             browser.close()
 
-def encode(project,film,review,software,temp,music):
+def encode(project,film,review,software,temp,music,*,source=None):
     from review import Review, verify
     from soundtrack import assemble
     ff=tool('ffmpeg')
     probe=tool('ffprobe')
     # Keep seeks, loaded assets and tentative findings out of the actual capture.
-    checked=shoot(project,film,Review(film,review.out),software,None,preflight=True)
+    checked=shoot(project,film,Review(film,review.out),software,None,preflight=True,source=source)
     generated=None
     if film.get('soundtrack')=='race':
         generated=temp/'tracks'
@@ -401,7 +434,7 @@ def encode(project,film,review,software,temp,music):
           '-color_trc','bt709','-movflags','+faststart',str(stage)]
     with sp.Popen(cmd,stdin=sp.PIPE) as enc:
         try:
-            meta=shoot(project,film,review,software,enc.stdin)
+            meta=shoot(project,film,review,software,enc.stdin,source=source)
         finally:
             enc.stdin.close()
         if enc.wait():
@@ -540,7 +573,9 @@ def execute(ap,args,staging):
     if Path(sys.executable).is_relative_to(agent) and (agent/'browsers').is_dir():
         os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH',str(agent/'browsers'))
     project=args.project.resolve()
-    target=archive=None
+    target=archive=original=None
+    if args.action!='render' and (args.music or args.music_file is not None):
+        ap.error('Use music options with render. 用 make 时请在 film.json 的 audio 中声明音轨，解压后即可直接重建。')
     if args.check_plan and (args.action!='make' or project.is_dir()):
         ap.error('--check-plan is for make PLAN.json')
     if args.action=='make':
@@ -562,6 +597,14 @@ def execute(ap,args,staging):
                 ap.error('make expects a motion plan JSON or a motion project with film.json.')
             if project_entry(project)!='motion':
                 ap.error(scene_route(project))
+            if archive:
+                original=project
+                work=staging.enter_context(tempfile.TemporaryDirectory(prefix='motion-project-'))
+                project=Path(work).resolve()
+                try:
+                    stage_motion(original,project)
+                except ValueError as exc:
+                    ap.error(str(exc))
             args.action='render'
             args.out=fresh_folder(target,'-check')
         else:
@@ -589,8 +632,6 @@ def execute(ap,args,staging):
         ap.error('Use --design FILE.js with make PLAN.json or init PROJECT --plan PLAN.json')
     if args.assets and not args.plan:
         ap.error('Use --assets with --plan')
-    if args.action!='render' and (args.music or args.music_file is not None):
-        ap.error('Use music options with render')
     if args.draft and args.action=='render':
         ap.error('Drafts are for init and preview only')
     if args.action=='init' and args.out and not args.draft:
@@ -741,7 +782,7 @@ def execute(ap,args,staging):
                 cinema.prepare(out,film)
         else:
             with tempfile.TemporaryDirectory(dir=out) as tmp:
-                meta=encode(project,film,review,args.software,Path(tmp),music)
+                meta=encode(project,film,review,args.software,Path(tmp),music,source=original)
             if target:
                 deliver(project,out,target,archive,meta)
             else:
