@@ -1,14 +1,17 @@
 """The packaged HTML workflow works with the actual catalog, including descriptive palettes."""
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
+from box_agent.llm.token_estimator import estimate_text_tokens
 from box_agent.tools.skill_loader import SkillLoader
 
 SKILLS = Path(__file__).parents[1] / "box_agent" / "skills"
 HTML = SKILLS / "html-templates"
+CATALOG = HTML / "scripts" / "template_catalog.py"
 CHECK = HTML / "scripts" / "check_html.py"
 
 
@@ -16,14 +19,43 @@ def test_html_template_examples_match_the_bundled_profiles():
     loader = SkillLoader(SKILLS)
     loader.discover_skills()
     content = loader.get_skill("html-templates").content
+    assert str(CATALOG) in content and str(CHECK) in content
+    assert "visual_dna.json" not in content
+
+
+def test_catalog_compact_index_and_single_template_round_trip(tmp_path):
     dna = HTML / "references" / "visual_dna.json"
-    assert str(dna) in content and str(CHECK) in content
     templates = json.loads(dna.read_text(encoding="utf-8"))["templates"]
     assert len({t["template_id"] for t in templates}) == len(templates) == 32
-    for template in templates:
+    cmd = [sys.executable, str(CATALOG)]
+    index = subprocess.check_output(cmd, cwd=tmp_path, text=True, timeout=10)
+    header, *rows = index.splitlines()
+    assert header == "template_id|industry_fit|mood_tone|visual_density|bg_main|accent"
+    for row, template in zip(rows, templates, strict=True):
+        template_id, industries, mood, density, background, accents = row.split("|")
+        assert template_id == template["template_id"]
+        profile = template["profile"]
+        assert industries == "、".join(profile["industry_fit"])
+        assert mood == profile["mood_tone"]
+        assert density == profile["visual_density"].split("（")[0]
+        for field, sample in (("bg_main", background), ("accent", accents)):
+            description = template["color_palette"][field]
+            colors = re.findall(r"#[0-9a-fA-F]{6}", description)
+            assert sample == (",".join(colors) or description)
+
+        detail = subprocess.check_output([*cmd, template_id], cwd=tmp_path, text=True, timeout=10)
+        assert json.loads(detail) == template
+        # Bound the two tool outputs together, independent of the model provider.
+        assert estimate_text_tokens(index + detail) < 4000
         assert isinstance(template["typography"], str) and "font" not in template
         assert isinstance(template["decoration_tokens"], dict)
         assert all(isinstance(value, str) for value in template["color_palette"].values())
+
+
+def test_unknown_template_returns_ids_without_dumping_profiles():
+    bad = subprocess.run([sys.executable, str(CATALOG), "missing"], capture_output=True, text=True, timeout=10)
+    assert bad.returncode == 2 and not bad.stdout
+    assert "soft-editorial" in bad.stderr and "style_rules_text" not in bad.stderr
 
 
 def test_copy_limit_excludes_css_markup_metadata_and_utf8_overhead(tmp_path):
