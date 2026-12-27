@@ -555,6 +555,92 @@ async def test_reselect_after_deactivation_can_replace_old_locator_only_without_
         assert request.count("UPGRADED_BODY") == int(policy == "fresh")
 
 
+def offline_summary():
+    from tests.test_context_compaction_recovery import _Summary
+
+    class OfflineSummary(_Summary):
+        context_window = 64000
+
+        async def generate(self, *args, **kwargs):
+            pytest.fail("Expected streaming summary")
+
+    return OfflineSummary([ConnectionError("offline")])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["retained", "cut", "truncated", "paged", "blocked"])
+async def test_fallback_delivers_pending_revision_despite_old_locator(tmp_path, case):
+    from dataclasses import replace
+
+    from box_agent.events import StopReason, SummarizationEvent
+    from box_agent.skill_context import compacted_skill_locators, read_reference
+
+    root = tmp_path / "skills"
+    loader = loader_at(root)
+    runtime = SkillRuntime(loader)
+    provider = CapturingProvider()
+    tools = [GetSkillTool(loader)] if case in {"blocked", "paged"} else []
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=tools, skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), tool_interface_version=1, token_limit=5000,
+                  deferred_mcp_loading_enabled=False, max_steps=1)
+    runtime.select(["demo"])
+    agent.add_user_message("first task")
+    _ = [event async for event in agent.run_events()]
+    assert "METHOD_BODY" in str(provider.requests.pop())
+    old = runtime.state.reads["demo"]
+    assert old.delivered_complete
+
+    path = root / "demo" / "SKILL.md"
+    extra = "x" * 10000 if case in {"truncated", "paged"} else ""
+    path.write_text(path.read_text().replace("METHOD_BODY", "UPGRADED_BODY") + extra + "END_OF_METHOD\n")
+    loader.discover_skills()
+    # A large model round after the selection moves the fallback cut past it.
+    large_round = Message(role="assistant", content="旧" * 16000)
+    retained = case in {"retained", "blocked"}
+    if retained:
+        agent.messages.append(large_round)
+    runtime.select(["demo"])
+    agent.add_user_message("continue with the selected method")
+    pending, = runtime._pending_materialized_messages.values()
+    metadata, upgraded = read_reference(pending.content)
+    revision = metadata["revision"]
+    assert revision != old.revision and "UPGRADED_BODY" in upgraded
+    if not retained:
+        agent.messages.append(large_round)
+    if case == "blocked":
+        agent.tools["get_skill"].blocked_skill_names = {"demo"}
+
+    summary = offline_summary()
+    options = replace(agent.default_run_options(), summary_llm=summary)
+    modes = []
+    async for event in agent.run_events(options=options):
+        if isinstance(event, SummarizationEvent):
+            modes.append(event.mode)
+            assert not provider.requests
+            assert runtime.state.reads["demo"].revision == old.revision
+            assert compacted_skill_locators(agent.messages)["demo"]["revision"] == old.revision
+            assert (pending in agent.messages) == (case == "retained")
+    assert summary.requests and modes == ["fallback"] and event.stop_reason == StopReason.END_TURN
+    request, = provider.requests
+    text = "\n".join(content if isinstance(content, str) else "\n".join(b.get("text", "") for b in content)
+                     for content in (message.model_content() for message in request))
+    assert f"revision {revision} was read" not in text
+    assert not runtime._pending_materialized_messages
+    assert text.count("UPGRADED_BODY") == int(case not in {"blocked", "paged"})
+    if case in {"blocked", "paged", "truncated"}:
+        assert runtime.state.reads["demo"].revision == old.revision
+        assert "demo" not in runtime.turn_deliveries
+        if case == "paged":
+            assert "Selected Skills need paged reading" in text
+        if case == "truncated":
+            assert '"truncated": true' in text and "END_OF_METHOD" not in text
+    else:
+        assert upgraded in text
+        assert runtime.state.reads["demo"].revision == revision
+        assert runtime.state.reads["demo"].delivered_complete
+        assert runtime.turn_deliveries["demo"]["revision"] == revision
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [True, False])
 async def test_fallback_does_not_acknowledge_reselected_skill_before_delivery(tmp_path, cancel):
@@ -563,13 +649,6 @@ async def test_fallback_does_not_acknowledge_reselected_skill_before_delivery(tm
 
     from box_agent.events import StopReason, SummarizationEvent
     from box_agent.skill_context import SkillReferenceContext, compacted_skill_locators, read_reference
-    from tests.test_context_compaction_recovery import _Summary
-
-    class OfflineSummary(_Summary):
-        context_window = 64000
-
-        async def generate(self, *args, **kwargs):
-            pytest.fail("Expected streaming summary")
 
     root = tmp_path / "skills"
     loader = loader_at(root)
@@ -591,7 +670,9 @@ async def test_fallback_does_not_acknowledge_reselected_skill_before_delivery(tm
         agent.messages, agent.messages[:2], max_skill_bodies=0,
     )
     assert compacted_skill_locators(agent.messages)["demo"]["revision"] == old.revision
-    agent.messages.append(Message(role="assistant", content="旧" * 16000))
+    large_round = Message(role="assistant", content="旧" * 16000)
+    if cancel:
+        agent.messages.append(large_round)
     path = root / "demo" / "SKILL.md"
     extra = "" if cancel else "x" * 5200
     path.write_text(path.read_text().replace("METHOD_BODY", "UPGRADED_BODY") + extra + "END_OF_METHOD\n")
@@ -602,8 +683,11 @@ async def test_fallback_does_not_acknowledge_reselected_skill_before_delivery(tm
     agent.add_user_message("continue with the selected method")
     _, upgraded = read_reference(agent.messages[-1].content)
     assert "UPGRADED_BODY" in upgraded
+    if not cancel:
+        # Force a cut past the pending input to exercise bounded re-projection.
+        agent.messages.append(large_round)
 
-    summary = OfflineSummary([ConnectionError("offline")])
+    summary = offline_summary()
     options = replace(agent.default_run_options(), summary_llm=summary)
     stop = asyncio.Event()
     modes = []

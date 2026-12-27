@@ -281,6 +281,10 @@ def test_compaction_does_not_promote_selected_bodies_before_request_delivery(tmp
     pending = Message(role='user', source='runtime', content=content)
     runtime.defer_materialized_acknowledgement([pending])
     assert context.compact_history([*history, pending], history) == history
+    retained = [*history, pending]
+    assert context.compact_history(retained, retained)[-1] is pending
+    denied = context.prepare_request(retained, budget_chars=50000, can_replay=lambda skill: False)
+    assert "ANALYSIS_BODY" not in str(denied.messages) and not runtime.read_facts
 
     runtime.acknowledge_pending_materialized()
     result = context.compact_history([*history, pending], history)
@@ -606,6 +610,49 @@ def test_active_skills_intersects_candidates_without_clearing_on_no_match(value,
     assert _extract_active_skills(reply, ("xlsx",)) == (summary, expected)
 
 
+def summary_history(tmp_path, names):
+    from box_agent.schema import FunctionCall, ToolCall
+
+    runtime, context, history = skill_context(tmp_path)
+    for name in names:
+        runtime.begin_turn()
+        call = ToolCall(id=f"read-{len(history)+1}", type="function",
+                        function=FunctionCall(name="get_skill", arguments={"skill_name": name}))
+        history.append(Message(role="assistant", content="", tool_calls=[call]))
+        read(context, history, name)
+    return runtime, context, history
+
+
+def test_summary_candidates_for_port_without_tier1_names(tmp_path):
+    from types import SimpleNamespace
+
+    runtime, _, history = summary_history(tmp_path, ("analysis", "slides"))
+    port = SimpleNamespace(read_facts=runtime.read_facts, selected_names=(), restoring_names=(),
+                           turn_deliveries=runtime.turn_deliveries)
+    assert SkillReferenceContext(port).summary_skill_names(history) == ("analysis",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", [False, True])
+async def test_summary_prompt_only_nominates_tier_two(tmp_path, earlier):
+    from tests.test_context_compaction_recovery import _Summary
+
+    names = ("analysis", "slides") if earlier else ("slides",)
+    _, context, history = summary_history(tmp_path, names)
+    assert context.summary_skill_names(history) == (("analysis",) if earlier else ())
+    provider = _Summary()
+    result = await DefaultCompactEngine().compact_if_needed(CompactionInput(
+        history=tuple(history), force=True, token_limit=42000, llm=provider,
+        summary_skill_names=context.summary_skill_names,
+    ))
+    assert result.mode == "summary"
+    request, = provider.requests
+    prompt = request[-1].content
+    assert ("<active_skills>" in prompt) == earlier
+    if earlier:
+        assert prompt.endswith('Choose from ["analysis"]')
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tag,keep_history", [
     ("", True), ("<active_skills></active_skills>", True), ("<active_skills>slides", True),
@@ -619,15 +666,10 @@ def test_active_skills_intersects_candidates_without_clearing_on_no_match(value,
     ("<active_skills>slides</active_skills>", False), ("<active_skills>none</active_skills>", False),
 ])
 async def test_summary_hint_only_filters_visible_tier_two_without_retry(tmp_path, tag, keep_history):
-    from box_agent.schema import StreamEvent, FunctionCall, ToolCall
+    from box_agent.schema import StreamEvent
 
-    runtime, context, history = skill_context(tmp_path)
-    for name in ("analysis", "slides"):
-        runtime.begin_turn()
-        call = ToolCall(id=f"read-{len(history)+1}", type="function",
-                        function=FunctionCall(name="get_skill", arguments={"skill_name": name}))
-        history.append(Message(role="assistant", content="", tool_calls=[call]))
-        read(context, history, name)
+    runtime, context, history = summary_history(tmp_path, ("analysis", "slides"))
+    runtime.begin_turn()
     history.append(Message(role="user", content="continue"))
 
     class Provider(_SummaryProvider):
@@ -647,7 +689,9 @@ async def test_summary_hint_only_filters_visible_tier_two_without_retry(tmp_path
     ))
     assert result.summary_calls == 1 and not result.summary_retries and result.mode == "summary"
     assert result.messages[1].summary_body == "Continue." and "active_skills" not in str(result.messages)
-    assert "SLIDES_BODY" in str(result.messages)
+    assert ("SLIDES_BODY" in str(result.messages)) == (tag not in {
+        "<active_skills>analysis</active_skills>", "<active_skills>none</active_skills>",
+    })
     assert ("ANALYSIS_BODY" in str(result.messages)) == keep_history
 
 

@@ -349,12 +349,23 @@ class SkillReferenceContext:
         status = "The revision previously read is no longer current. " if stale else ""
         return f"### Skill: {name}\nPath: {path or '(caller reference)'}\n\n{status}Use get_skill to read it when needed."
 
+    def _tier1_names(self) -> set[str] | frozenset[str]:
+        active = getattr(self.runtime, "tier1_names", None)
+        if active is not None:
+            return active
+        return set(self.runtime.selected_names).union(
+            self.runtime.restoring_names, getattr(self.runtime, "turn_deliveries", ()),
+        )
+
     def summary_skill_names(self, messages: list[Message]) -> tuple[str, ...]:
-        """Only visible methods can be nominated for continuation."""
+        """Only visible Tier 2 methods can be nominated for continuation."""
+        return self._tier2_names(messages, self._tier1_names())
+
+    def _tier2_names(self, messages: list[Message], active: set[str] | frozenset[str]) -> tuple[str, ...]:
         if self.runtime.selected_names:
             return ()
         loaded = {record.name: record for record in self.runtime.read_facts
-                  if record.delivered_complete or record.delivered_ranges}
+                  if record.name not in active and (record.delivered_complete or record.delivered_ranges)}
         if not loaded:
             return ()
         names = {}
@@ -395,12 +406,8 @@ class SkillReferenceContext:
         suffixes = verified_system_suffixes(self.runtime)
         restore_diagnostics = self.runtime.restore_diagnostics
         sections = []
-        active = getattr(self.runtime, "tier1_names", None)
-        if active is None:
-            active = set(self.runtime.selected_names).union(
-                self.runtime.restoring_names, getattr(self.runtime, "turn_deliveries", ()),
-            )
-        continuing = set(self.summary_skill_names(original))
+        active = self._tier1_names()
+        continuing = set(self._tier2_names(original, active))
         if active_skills is not None:
             continuing.intersection_update(active_skills)
         for record in sorted(self.runtime.read_facts, key=lambda item: item.order, reverse=True):
@@ -441,7 +448,10 @@ class SkillReferenceContext:
         rebuilt = []
         for message in compacted:
             assert not _is_invoked_skills(message), "compaction cut must follow the previous Invoked Skills"
-            rebuilt.append(self.compact_reference_message(message))
+            if pending and materialized_skill_key(message) in pending:
+                rebuilt.append(self._project_pending_input(message, can_replay))
+            else:
+                rebuilt.append(self.compact_reference_message(message))
 
         chunks = [_INVOKED_SKILLS_HEADER]
         entries = []
@@ -511,6 +521,16 @@ class SkillReferenceContext:
             return None
         return parsed
 
+    def _project_pending_input(self, message: Message, can_replay: Callable[[Any], bool] | None) -> Message:
+        """Preserve uncommitted input unless the current reader denies it."""
+        if can_replay is None or (parsed := self._compaction_reference(message)) is None:
+            return message
+        try:
+            current = self.runtime.resolve_reference(parsed[0]["name"])
+        except SkillDependencyError:
+            return self.compact_reference_message(message)
+        return message if can_replay(current) else self.compact_reference_message(message)
+
     @classmethod
     def compact_reference_message(cls, message: Message) -> Message:
         """The only allowed in-place rewrite of a retained Skill reference."""
@@ -521,7 +541,9 @@ class SkillReferenceContext:
 
     @staticmethod
     def _compaction_receipt(metadata: dict[str, Any]) -> str:
-        return (f"Skill '{metadata['name']}' revision {metadata['revision']} was read. "
+        # A runtime reference may still be awaiting its first main request.
+        status = "was omitted" if metadata.get("kind") == "runtime_skill_instructions" else "was read"
+        return (f"Skill '{metadata['name']}' revision {metadata['revision']} {status}. "
                 "Its method body is managed separately from the conversation summary. "
                 "Do not reconstruct instructions from this receipt. Use get_skill if they are needed again.")
 
@@ -719,6 +741,20 @@ class SkillReferenceContext:
                         count_text_tokens: Callable[[str], int] | None = None,
                         project_system: bool = True) -> ReferenceProjection:
         append_only = bool(getattr(self.runtime, "append_only_context", False))
+        pending_messages = getattr(self.runtime, "_pending_materialized_messages", {})
+        pending_inputs = set()
+        for message in pending_messages.values():
+            parsed = self._compaction_reference(message)
+            if parsed is not None:
+                meta, _ = parsed
+                pending_inputs.add((meta["name"], meta["revision"], meta.get("source"), meta.get("path")))
+        if pending_inputs and can_replay is not None:
+            # A local fallback can retain its unprojected suffix. Check access
+            # again before the main request, even if compaction was skipped.
+            messages = [
+                self._project_pending_input(m, can_replay) if materialized_skill_key(m) in pending_messages else m
+                for m in messages
+            ]
         original_messages = messages
         if append_only:
             # The caller must persist this tail at a legal request boundary.
@@ -816,11 +852,12 @@ class SkillReferenceContext:
                 in_system = _skill_in_effective_system(projected, current, suffixes)
                 restoring_without_reader = not has_reader and name in self.runtime.restoring_names
                 first_input = not has_reader and name in self.runtime.selected_names and name not in read_names
-                if not in_system and first_input and name in locators:
-                    # A withdrawn selection leaves a locator but no read fact, even at the same revision.
-                    pending.append(name)
-                    continue
-                if not (in_system or has_compacted_skill_reference(messages, current)):
+                # A locator cannot satisfy an uncommitted selection, including a
+                # withdrawn and reselected Skill with no remaining read fact.
+                awaiting = (first_input and name in locators) or (
+                    (name, current.revision, current.source, current.path) in pending_inputs
+                )
+                if not (awaiting or in_system or has_compacted_skill_reference(messages, current)):
                     if name not in locators or restoring_without_reader:
                         pending.append(name)
                     continue
@@ -835,7 +872,8 @@ class SkillReferenceContext:
                         metadata = current.reference_metadata(offset=0, reason="restored")
                         metadata.update(end_offset=len(lines), complete=True, reused=True)
                         stage_delivery(current, metadata, reason="restored")
-                elif restoring_without_reader and name in getattr(self.runtime, "explicit_restore_names", ()):
+                elif awaiting or (restoring_without_reader
+                                  and name in getattr(self.runtime, "explicit_restore_names", ())):
                     pending.append(name)
             selected = tuple(pending)
             prefix = ("Host-provided Skill reference for this turn. "
