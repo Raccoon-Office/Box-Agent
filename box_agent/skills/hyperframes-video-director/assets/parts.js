@@ -105,17 +105,52 @@ function mount(p,boxes,geo,mat) {
   }
 }
 
-export function builder({film,studio}) {
+// The bounding boxes of a ring and its core overlap even across empty space.
+// Only suggest a shared edit if every copy surrounds the same straight wall.
+function radialGaps(id,rings,cores,notes) {
+  for (const [index,copies] of rings) {
+    const [major,tube]=copies[0].part.size;
+    let wall;
+    for (const ring of copies) {
+      let nearest;
+      for (const core of cores) {
+        const [r,bottom,h]=core.part.size;
+        if (r!==bottom || Math.abs(core.axis.dot(ring.axis))<1-1e-9) continue;
+        const delta=ring.centre.clone().sub(core.centre);
+        const y=delta.dot(core.axis);
+        if (Math.abs(y)>h/2-(core.part.radius??0) ||
+            delta.addScaledVector(core.axis,-y).length()>r*1e-6) continue;
+        if (!nearest || r>nearest.part.size[0]) nearest=core;
+      }
+      if (!nearest || (wall && wall.index!==nearest.index)) { wall=null; break; }
+      wall=nearest;
+    }
+    if (!wall) continue;
+    const radius=wall.part.size[0], gap=major-tube-radius;
+    if (gap<=major*.025) continue;
+    const fmt=n=>Number(n.toPrecision(8));
+    notes.push('radial gap: '+id+'.parts['+index+'] 与同轴 parts['+wall.index+'] 的径向间隙为 '+
+               fmt(gap)+'（局部尺寸）。若应贴合，只改 '+id+'.parts['+index+'].size[0] 为 '+
+               fmt(radius+tube)+'（柱半径 + 管半径）。有意留空或另有支撑时保留。');
+  }
+}
+
+export function builder({film,studio},notes=[]) {
   const cache=new Map();
-  return async ({id,parts})=>{
+  return async ({id,parts,stack})=>{
+    if (stack!==undefined && !['x','y','z'].includes(stack))
+      throw Error(id+'.stack: use x, y or z');
+    let edge=0;
     if (!Array.isArray(parts) || !parts.length) throw Error(id+': expected non-empty parts');
-    const group=new T.Group(), errors=[], boxes=new Map();
+    const group=new T.Group(), errors=[], boxes=new Map(), rings=new Map(), cores=[];
     for (const [index,p] of parts.entries()) {
       try {
         const {at=[0,0,0],rotate=[0,0,0],count=1,step,material:name}=p;
         if (!Number.isInteger(count) || count<1 || count>256) throw Error('count must be 1 to 256');
+        if (stack && ['at','step','mount'].some(key=>p[key]!==undefined))
+          throw Error('stack automatically aligns all parts; omit at, step and mount or remove stack');
         const origin=new T.Vector3(...vector('at',at,3));
-        const spacing=new T.Vector3(...vector('step',count>1?step:[0,0,0],3));
+        const spacing=new T.Vector3(...vector('step',count>1 && !stack?step:[0,0,0],3));
         const rotation=vector('rotate',rotate,3).map(T.MathUtils.degToRad);
         const geo=geometry(p);
         if (name!==undefined) {
@@ -130,16 +165,32 @@ export function builder({film,studio}) {
         }
         for (let j=0;j<count;j++) {
           const mesh=new T.Mesh(geo,mat);
-          mesh.position.copy(origin).addScaledVector(spacing,j);
           mesh.rotation.set(...rotation);
+          if (stack) {
+            // Each rotated mesh has its own local origin, including asymmetric profiles.
+            const bounds=new T.Box3().setFromObject(mesh,true);
+            bounds.getCenter(mesh.position).negate();
+            mesh.position[stack]=edge-bounds.min[stack];
+            edge+=bounds.max[stack]-bounds.min[stack];
+          } else mesh.position.copy(origin).addScaledVector(spacing,j);
           group.add(mesh);
           if (p.shape==='box' && count===1) boxes.set(index,{part:p,mesh});
+          if (p.shape==='torus' || p.shape==='cylinder') {
+            const axis=new T.Vector3(0,1,0).applyQuaternion(mesh.quaternion);
+            const piece={index,part:p,centre:mesh.position,axis};
+            if (p.shape==='cylinder') cores.push(piece);
+            else {
+              if (!rings.has(index)) rings.set(index,[]);
+              rings.get(index).push(piece);
+            }
+          }
         }
       } catch (e) {
         errors.push(id+'.parts['+index+']: '+e.message);
       }
     }
     if (errors.length) throw Error(errors.join('\n'));
+    radialGaps(id,rings,cores,notes);
     return group;
   };
 }

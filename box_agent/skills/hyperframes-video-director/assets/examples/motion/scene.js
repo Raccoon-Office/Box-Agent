@@ -48,7 +48,8 @@ export async function create(ctx) {
   scene.add(ground);
 
   await design.decorate?.(ctx,{sun,rim,ground});
-  const buildParts=builder(ctx);
+  const notes=[];
+  const buildParts=builder(ctx,notes);
   const shot=await direct(ctx,async spec=>{
     // GLBs are handled by direct(). An artist may refine just one shape
     // without losing its plan, the other parts or the shared motion solver.
@@ -57,11 +58,10 @@ export async function create(ctx) {
     if (spec.parts!==undefined) return buildParts(spec);
     throw Error(spec.id+': specify model, parts or return a shape from lib/design.js build(ctx,spec)');
   });
-  const unused=[];
   if (design.create && !design.decorate)
-    unused.push('lib/design.js: create(ctx) is unused. Put scenery in decorate(ctx,{sun,rim,ground}).');
+    notes.push('lib/design.js: create(ctx) is unused. Put scenery in decorate(ctx,{sun,rim,ground}).');
   if (design.build && film.actors.every(item=>item.model!==undefined))
-    unused.push('lib/design.js: build() is unused because all actors load model files. '+
+    notes.push('lib/design.js: build() is unused because all actors load model files. '+
                 'Set path, lift and turn in film.json actors to move them.');
-  return unused.length ? {...shot,motionWarnings:()=>[...unused,...shot.motionWarnings()]} : shot;
+  return notes.length ? {...shot,motionWarnings:()=>[...notes,...shot.motionWarnings()]} : shot;
 }

@@ -147,6 +147,9 @@ def test_public_video_entry_calls_the_installed_director_for_a_plain_plan(tmp_pa
     report = json.loads((tmp_path / 'video-check/review.json').read_text())
     assert report['entry'] == 'motion' and report['framesChecked'] == 8
     assert report['subjectMotion'][0]['clearance'][1] == pytest.approx(.5)
+    assert '160×90' in result.stdout and '8 fps' in result.stdout and '8 帧' in result.stdout
+    assert '静音' in result.stdout and 'airborneStarts' in result.stdout
+    assert 'film.json' in result.stdout and 'lib/director.json' in result.stdout
     with ZipFile(tmp_path / 'video-source.zip') as z:
         assert set(z.namelist()) == {'film.json', 'lib/director.json'}
 
@@ -612,6 +615,96 @@ export function decorate({scene,camera}) {
     assert 'focusAt' in failed_preview(root)
 
 
+def test_motion_plan_check_collects_camera_surface_and_shape_errors_before_render(tmp_path):
+    plan = tmp_path / 'plan.json'
+    prop = dict(id='case', parts=[dict(shape='cylinder', size=[.25, .5]),
+                                  dict(shape='box', size=[1, 0, 1]),
+                                  dict(shape='cylinder', size=[.5, .4, .2], radius=.02)])
+    film = dict(width=160, height=120, fps=10, duration=1, samples=1, actors=[prop],
+                view=[[0, 0, 10, .7], [1, 60, 20, .7]], lockCamera=True,
+                lighting=dict(sun=2.5, rim=.8), surface=dict(color='#152739', size=[4, 4], maps=dict(scale=2)))
+    plan.write_text(json.dumps(film))
+    cmd = [PYTHON, THREE, 'make', plan, '--check-plan', '--archive', '--out', tmp_path / 'shot.mp4']
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert result.returncode and not (tmp_path / 'shot-check').exists()
+    assert all(k in result.stderr for k in ('lockCamera', 'surface.size', 'surface.maps.scale',
+                                            'case.parts[0].size', '顶半径', 'case.parts[1].size',
+                                            'case.parts[2].radius'))
+    assert 'lighting.sun' in result.stderr and 'lighting.rim' in result.stderr and '"intensity":2.5' in result.stderr
+    film['lighting'] = dict(sun=dict(intensity=2.5), rim=dict(intensity=.8))
+    film['surface'] = dict(color='#152739')
+    film['lockCamera'] = False
+    film['focusAt'] = .5
+    prop['parts'][0]['size'] = [.25, .25, .5]
+    prop['parts'][1]['size'] = [1, .25, 1]
+    del prop['parts'][2]['radius']
+    plan.write_text(json.dumps(film))
+    retry = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert retry.returncode and 'focusAt' in retry.stderr and not (tmp_path / 'shot-check').exists()
+    del film['focusAt']
+    plan.write_text(json.dumps(film))
+    subprocess.run(cmd, capture_output=True, check=True, timeout=60)
+    assert (tmp_path / 'shot.mp4').is_file() and json.loads(plan.read_text()) == film
+
+
+def test_motion_part_stack_uses_rotated_bounds_and_handles_repeated_layers(tmp_path):
+    root = init_motion(tmp_path)
+    base = dict(shape='box', size=[.8, .25, .6])
+    plate = dict(shape='cylinder', size=[.32, .32, .125], count=4, radius=.02)
+    tip = dict(shape='box', size=[.25, .4, .5], rotate=[0, 0, 90])
+    prop = dict(id='assembly', stack='y', parts=[base, plate, tip], yaw=[[0, 0], [.7, 45]])
+    film = dict(width=160, height=120, fps=10, duration=1, samples=1, actors=[prop])
+    (root / 'film.json').write_text(json.dumps(film))
+    vertical = run(root, 'vertical')
+    assert vertical['subjectSizes'][0]['original'] == pytest.approx([.8, 1, .64])
+    assert not any('part gap' in x['reason'] for x in vertical['findings'])
+    prop['stack'] = 'x'
+    (root / 'film.json').write_text(json.dumps(film))
+    side = run(root, 'side', action='preview')
+    assert side['subjectSizes'][0]['original'] == pytest.approx([.8 + 4*.64 + .4, .25, .64])
+    assert not any('part gap' in x['reason'] for x in side['findings'])
+    # Explicit offsets must never be silently replaced by automatic placement.
+    plate['step'] = [0, .14, 0]
+    (root / 'film.json').write_text(json.dumps(film))
+    error = subprocess.run([PYTHON, THREE, 'preview', root, '--out', root / 'invalid'],
+                           capture_output=True, text=True, timeout=60)
+    assert error.returncode and 'stack' in error.stderr and 'step' in error.stderr
+    prop.pop('stack')
+    prop['parts'] = [plate]
+    prop['lift'] = [[0, 0], [.5, .5], [.9, 0]]
+    (root / 'film.json').write_text(json.dumps(film))
+    gaps = run(root, 'gaps', action='preview')
+    assert any('part gap' in x['reason'] and 'stack' in x['reason'] for x in gaps['findings'])
+
+
+def test_motion_radial_gap_guides_local_repair_without_moving_other_parts(tmp_path):
+    root = init_motion(tmp_path)
+    ring = dict(shape='torus', size=[.75, .05], count=3, step=[.12, 0, 0],
+                rotate=[0, 0, 90], at=[-.12, .1, 0])
+    body = dict(shape='cylinder', size=[.4, .4, .8], rotate=[0, 0, 90], at=[0, .1, 0])
+    hub = dict(shape='cylinder', size=[.1, .1, 1], rotate=[0, 0, 90], at=[0, .1, 0])
+    prop = dict(id='unit', parts=[hub, ring, body], yaw=[[0, 0], [.7, 90]])
+    film = dict(width=160, height=120, fps=10, duration=1, samples=1, actors=[prop])
+    (root / 'film.json').write_text(json.dumps(film))
+    report = run(root, 'original')
+    gap, = [x for x in report['findings'] if 'radial gap' in x['reason']]
+    assert gap['level'] == 'warning'
+    assert all(t in gap['reason'] for t in ('unit.parts[1].size[0]', 'parts[2]', '0.3', '0.45'))
+    assert json.loads((root / 'film.json').read_text()) == film
+    ring['size'][0] = .45
+    (root / 'film.json').write_text(json.dumps(film))
+    fixed = run(root, 'fixed')
+    assert fixed['subjectMotion'] == report['subjectMotion']
+    assert not any('radial gap' in x['reason'] for x in fixed['findings'])
+    # Do not prescribe a single shared radius for off-centre or partially supported copies.
+    ring['size'][0] = .75
+    for i, step in enumerate(([0, .12, 0], [.6, 0, 0])):
+        ring['step'] = step
+        (root / 'film.json').write_text(json.dumps(film))
+        report = run(root, f'separate-{i}', action='preview')
+        assert not any('radial gap' in x['reason'] for x in report['findings'])
+
+
 def test_motion_plan_check_reports_between_frame_contacts_together(tmp_path):
     plan = tmp_path / 'plan.json'
     keys = [[0, 1], [.26, 0, 'in'], [.42, .3, 'out'], [.61, 0], [.73, .1], [.9, 0], [1, 0]]
@@ -629,6 +722,7 @@ def test_motion_plan_check_reports_between_frame_contacts_together(tmp_path):
     subprocess.run(cmd, capture_output=True, check=True, timeout=60)
     report = json.loads((tmp_path / 'shot-check/review.json').read_text())
     assert report['subjectMotion'][0]['landings'] == [3, 8]
+    assert report['subjectMotion'][0]['airborneStarts'] == [0, 4]
 
 
 def test_manual_preview_without_actors_reports_the_active_route(tmp_path):

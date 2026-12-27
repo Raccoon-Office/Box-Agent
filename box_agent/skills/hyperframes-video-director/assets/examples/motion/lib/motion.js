@@ -81,20 +81,28 @@ function vertices(root, visit) {
 
 // A slab containing no visible vertices or triangles separates pieces even
 // when their parent moves as one. Check once in the assembled rest pose.
-function partGap(boxes,extent) {
-  let largest=0,axis;
+function partGap(boxes,extent,parts) {
+  let largest=0,axis,seams=0;
   for (const k of ['x','y','z']) {
     boxes.sort((a,b)=>a.min[k]-b.min[k]);
-    let end=boxes[0].max[k];
+    let end=boxes[0].max[k], sum=0, count=0;
     for (const box of boxes) {
       const gap=box.min[k]-end;
-      if (gap>largest) { largest=gap; axis=k; }
+      if (gap>extent*1e-6) {
+        sum=parts ? sum+gap : Math.max(sum,gap);
+        count++;
+      }
       end=Math.max(end,box.max[k]);
     }
+    if (sum>largest) { largest=sum; axis=k; seams=count; }
   }
   // Small seams are normal. Intentional gaps remain renderable.
-  if (largest>extent*.025)
-    return axis.toUpperCase()+' 轴方向的部件间隙约为整体最长边的 '+Math.round(100*largest/extent)+'%';
+  if (largest>extent*.025) {
+    const label=parts ? seams+' 处部件间隙合计' : '最大部件间隙';
+    const hint=parts ? '。同心逐层排列时可按顺序写 parts，给主体加 "stack":"'+
+                       axis+'"，去掉各层的 at、step 和 mount' : '';
+    return axis.toUpperCase()+' 轴方向的'+label+'约为整体最长边的 '+Math.round(100*largest/extent)+'%'+hint;
+  }
 }
 
 function actor({scene,watch,film}, root, spec, groundY, support) {
@@ -216,10 +224,10 @@ function actor({scene,watch,film}, root, spec, groundY, support) {
     return errors;
   }
   const dimensions={id,original,scaled:original.map(x=>x*scale)};
-  const gap=pieces.length>1 ? partGap(pieces,extent) : undefined;
+  const gap=pieces.length>1 ? partGap(pieces,extent,spec.parts) : undefined;
   // Observe actual frame poses, not camera motion, shutter samples or preflight
   // seeks. A move that returns to its starting pose must still be measurable.
-  const last=new T.Vector3(), rotation=new T.Quaternion(), landings=[];
+  const last=new T.Vector3(), rotation=new T.Quaternion(), airborneStarts=[], landings=[];
   let travel=0, degrees=0, low=Infinity, high=-Infinity, airborne=false;
   const round=x=>Math.round(x*1e5)/1e5;
   let peakTilt, startAzimuth, lastMoveFrame=null;
@@ -234,12 +242,14 @@ function actor({scene,watch,film}, root, spec, groundY, support) {
     low=Math.min(low,gap);
     high=Math.max(high,gap);
     const clear=gap>size*1e-5;
+    if (clear && !airborne) airborneStarts.push(index);
     if (airborne && !clear) landings.push(index);
     airborne=clear;
     last.copy(body.position);
     rotation.copy(body.quaternion);
     const result={id,travel:round(travel),rotationDeg:round(degrees),
                   clearance:[round(low),round(high)],landings,lastMoveFrame};
+    if (airborneStarts.length) result.airborneStarts=airborneStarts;
     if (support) result.on=support.id;
     if (!rollRadius) {
       // Compare authored axes with gravity and the actual view, including

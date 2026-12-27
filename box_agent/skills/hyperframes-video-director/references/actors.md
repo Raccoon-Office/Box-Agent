@@ -10,6 +10,8 @@
 
 - `model` 直接载入附件 GLB。无附件的实体用 `parts` 组合。每个部件给 shape、size，选填局部中心 at 和 rotate 三轴角度，Y 向上，原点以造型方便为准。自动按整体包围盒居中、缩放和接地。多个部件组成一个运动整体。重复排列用 count 和 step，例如 `"count":4,"step":[0,0.1,0]`。
 - box 填 [宽,高,深]，可加圆角 radius。sphere 填 [半径]。cylinder 填 [顶半径,底半径,高]，cone 填 [底半径,高]。torus 填 [环半径,管半径]，默认轴向和圆柱一致，平放在 XZ 面，竖立用 `"rotate":[90,0,0]`。等径圆柱可用 radius 倒圆角，须小于半径和一半高度。回转体用 lathe 和 profile，由底向顶写 [半径,Y] 点列，端点半径 0 可封底封顶。
+- 多层部件组成单个整体时，给 actor 加 `"stack":"y"`，由下至上写 parts，按局部轴正向依次对齐旋转后的外框，横向或纵深排列改用 x 或 z。各层可用 count 重复，全体省略 at、step、mount。适合端面平整的部件，弯曲或中空形状仍须看图确认实际接触。需要分别运动时仍用多个 actor 和 on。
+- 圆环内半径是环中心线半径减去管半径。若要贴合等径圆柱的直壁，按 radial gap 给出的 parts 下标和 size[0] 修改，保留管半径、运动和材质。它只提示所有副本都围绕同一部件时的明显径向空隙，不检查完整的网格接触。有意留空或另有支撑可保留。
 - 在 box 的平面加凸起部件，直接给新部件加 `"mount":{"part":0,"face":"+Z","points":[[-0.24,0.1],[0.24,0.1]]}`。part 指向同一 parts 中前面一个单独的 box，下标从 0 开始，默认 0。face 是相对于 box 自身的 +X、-X、+Y、-Y、+Z 或 -Z。正对该面，points 填相对面中心的 [向右,向上] 距离，默认居中。顶面向上为 -Z，底面向上为 +Z。部件自身 +Y 向外，底部自动接触表面，随 box 一起运动。避免越过圆角。此时不用 at、rotate、step 或 count。
 - 单个部件可写 color、metalness、roughness、clearcoat（透明亮漆强度）、clearcoatRoughness（亮漆粗糙度）及 maps，数值范围 0 到 1，或用 `"material":"名称"` 引用顶层 materials 中同名的整组参数。例如 `"materials":{"oak":{"maps":{"color":"纹理.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[2,1]}}}`。只复制使用的材质贴图。贴图为相对计划的文件路径，或用 --assets 指定共同目录。地面贴图放顶层 surface。groundColor 为地面底色，无纹理时也可直接调色。灯光用 lighting，fog 为非负雾密度，0 关闭。
 - `"lockCamera":true` 配一行 view 固定机位，按各主体轨迹和起落时间一次取景。默认对准整段运动范围的中心，要让指定时刻的主体居中可加顶层 `"focusAt":2.5`，填秒数。镜头仍会为全程留出空间。不要再添加运镜行。缺省会随物体位置调整构图。

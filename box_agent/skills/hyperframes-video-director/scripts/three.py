@@ -462,19 +462,29 @@ def deliver(project,out,target,archive,meta):
             raise
     print('成片',display(target))
     print('可编辑工程',display(archive or project))
-    print('已完成逐帧预检、编码和解码校验。用 inspect_images 一次查看以下成片拼图。')
+    report=read_settings(out/'review.json')
+    width,height=report['size']
+    print(f"逐帧预检和解码通过。H.264，{width}×{height}，{report['fps']} fps，"
+          f"{report['framesChecked']} 帧，{report['seconds']:g} 秒，{report['audio'] or '静音'}。")
+    if archive:
+        print('ZIP 已回读，文件清单和完整性校验通过。解压后可用同一插件 make 工程目录 --out 新文件.mp4。')
+        print('projectFiles',json.dumps(meta['projectFiles'],ensure_ascii=False))
+    print('用 inspect_images 一次查看以下成片拼图。')
     print(*(display(p) for p in sorted([*out.glob('review-*.jpg'),*out.glob('compare-*.jpg')])),sep='\n')
-    holds=[x.get('sample',{}) for x in read_settings(out/'review.json')['findings']
+    if any(m.get('airborneStarts') for m in report.get('subjectMotion',[])):
+        print(f"帧号从 0 开始，每秒 {report['fps']} 帧。airborneStarts 是每次离开支撑面的首帧，"
+              'landings 是重新接触的首帧，末次未落地则少一项。按这两列核对先后与重叠。')
+    holds=[x.get('sample',{}) for x in report['findings']
            if x['reason'].startswith('possible freeze')]
     if holds:
         print('possible freeze 表示画面变化小。poseChanges 是这段内主体位姿发生变化的帧数。'
               '对照拼图确认停顿、停稳或微动符合要求，检查运动中途是否意外静止。')
         if all(x.get('poseChanges')==0 for x in holds):
             print('这些区间的主体实测静止。若符合要求的停留时间，确认画面后即可交付，保留停顿。')
-    print('结合 subjectMotion 和拼图核对需求。达标后直接交付上述文件，无需重复验证、打包或改写脚本。')
-    if archive:
-        print('解压后可用同一插件 make 工程目录 --out 新文件.mp4。'
-              '如有明确缺陷，优先改原计划中对应的造型、灯光或动作，再用新文件名导出。')
+    print('用 subjectMotion 的逐帧位姿核对动作，lastMoveFrame 是最后一次变化的帧号。'
+          '用拼图看外形、材质和构图。压缩像素的轻微波动不能判定物体移动。'
+          '达标后直接交付上述文件，无需重复验证、打包或改写脚本。')
+    print('上述数据可直接作为验收依据。有明确缺陷才重做，保留可用版本，优先只改提示的计划字段，用新文件名导出。')
     if 'lib/design.js' in meta['projectFiles']:
         print('造型函数返回的网格会取代该主体的 parts。若自写脚本造成遮挡、悬空或光照问题，'
               '可以用完整的 parts 或 model 搭配 surface，去掉 --design 再出片。')
@@ -610,7 +620,7 @@ def execute(ap,args,staging):
                 sources=motion_sources(settings,(args.assets or args.plan.parent).resolve(),
                                        design=bool(args.design))
                 if args.check_plan:
-                    check_plan(settings)
+                    check_plan(settings,design=bool(args.design))
                 if target:
                     if settings.get('quality','detail')!='detail':
                         raise ValueError('make handles detail. For cinema use init PROJECT --plan PLAN.json, '

@@ -126,11 +126,36 @@ def prepare_actions(film):
                     raise ValueError(f'actors[{i}].{field}: {exc}') from exc
 
 
-def check_plan(settings):
+# Same texture roles as studio.maps. Scalar material fields are removed by surface_inputs.
+TEXTURES=('color','normal','roughness','metalness','ao','emissive')
+DIMENSIONS={'box':'长,高,深','cylinder':'顶半径,底半径,高','cone':'底半径,高',
+            'sphere':'半径','torus':'环中心线半径,管半径'}
+
+
+def check_plan(settings,*,design=False):
     """Opt-in authoring hints for ambiguous or silently ignored instructions."""
     actors=settings['actors']
     bases=[a for a in actors if 'on' not in a]
     errors=[]
+    if settings.get('lockCamera'):
+        view=settings.get('view')
+        if isinstance(view,list) and len(view)>1:
+            errors.append('lockCamera 与多行 view 冲突。固定机位只保留一行 view；'
+                          '需要运镜则去掉 lockCamera 和 focusAt。')
+    elif 'focusAt' in settings:
+        errors.append('focusAt 只用于固定机位。运镜请删掉 focusAt，固定机位请加 lockCamera 并只保留一行 view。')
+    lighting=settings.get('lighting')
+    if isinstance(lighting,dict):
+        for lamp in ('sun','rim'):
+            value=lighting.get(lamp)
+            if type(value) in (int,float):
+                errors.append(f'lighting.{lamp}: 单个数字不会改变灯光强度，写成 {{"intensity":{value}}}。')
+    surface=settings.get('surface',{})
+    maps,_=surface_inputs(surface)
+    for key in maps:
+        if key not in (*TEXTURES,'repeat','flipY','saturation'):
+            field='surface.maps.' if key in surface.get('maps',{}) else 'surface.'
+            errors.append(f'{field}{key}: 地面自动铺设，删掉此字段。调整纹理密度用 surface.repeat [横向次数,纵向次数]。')
     if len(bases)>1 and not any('path' in a for a in bases) and settings.get('layout')!='row':
         parent=json.dumps(bases[0].get('id'),ensure_ascii=False)
         errors.append('多个独立主体未指定位置，默认将分开放在地面。请按画面要求选一种写法。'
@@ -153,7 +178,17 @@ def check_plan(settings):
                               f'改用 lift 对象填 type、start、end、height、rebounds 自动安排接地，'
                               f'或把接触时刻写成整数帧号除以 {fps} 的秒数。')
         for j,part in enumerate(actor.get('parts',[])):
-            if part.get('shape')=='lathe' and 'size' in part:
+            # A custom build() can interpret parts as its own shape data.
+            shape=part.get('shape')
+            if not design and isinstance(shape,str) and shape in DIMENSIONS:
+                size=part.get('size')
+                labels=DIMENSIONS[shape]
+                if (not isinstance(size,list) or len(size)!=labels.count(',')+1 or
+                        not all(type(x) in (float,int) and math.isfinite(x) and x>0 for x in size)):
+                    errors.append(f'{name}.parts[{j}].size: {shape} 用正数数组 [{labels}]。')
+                elif shape=='cylinder' and size[0]!=size[1] and part.get('radius'):
+                    errors.append(f'{name}.parts[{j}].radius: 上下半径不等时去掉圆角 radius，保留 size。')
+            if shape=='lathe' and 'size' in part:
                 errors.append(f'{name}.parts[{j}]: lathe 只用 profile 定义尺寸。去掉此部件的 size。'
                               '每个点是 [半径,高度]，at 会额外平移整个轮廓，避免重复加高度。')
     if errors:
@@ -183,7 +218,7 @@ def motion_sources(settings,root,*,design=False):
     def textures(field,maps):
         if not isinstance(maps,dict):
             raise ValueError(field+' expects a texture map')
-        for role in ('color','normal','roughness','metalness','ao','emissive'):
+        for role in TEXTURES:
             if role in maps:
                 add(field+'.'+role,maps[role],{'.jpg','.jpeg','.png','.webp'})
 
