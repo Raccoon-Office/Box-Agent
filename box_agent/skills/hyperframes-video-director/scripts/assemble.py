@@ -61,8 +61,17 @@ def source(root,item,cache):
         info=json.loads(raw)
         streams={k:next((s for s in info['streams'] if s['codec_type']==k),None)
                  for k in ('video','audio')}
-        cache[path]=dict(options=opt,ext=ext,length=info['format'].get('duration'),**streams)
+        cache[path]=dict(path=path,options=opt,ext=ext,length=info['format'].get('duration'),
+                         origin=float(info['format'].get('start_time',0)),**streams)
     return cache[path]
+
+
+def stream_delay(src,kind):
+    # FFmpeg seeks relative to the container, not the first packet of each stream.
+    stream=src[kind]
+    if src['ext'] not in VIDEO or not stream or 'start_time' not in stream:
+        return 0
+    return max(0,float(stream['start_time'])-src['origin'])
 
 
 def available(src,kind,offset):
@@ -70,6 +79,8 @@ def available(src,kind,offset):
     if value in (None,'N/A'):
         return None
     seconds=float(value)-offset
+    if src[kind].get('duration'):
+        seconds+=stream_delay(src,kind)
     if seconds<=0:
         raise ValueError('素材起点 in 应小于源片长')
     return seconds
@@ -181,7 +192,7 @@ def render_shot(path,shot,overlays,w,h,fps):
     elif still:
         vf+=f'tpad=stop_mode=clone:stop={n},'
     else:
-        vf+=f'fps={fps},tpad=stop_mode=clone:stop={fps},'
+        vf+=f'fps={fps}:start_time=0,tpad=stop_mode=clone:stop={fps},'
     graph=[vf+f'trim=end_frame={n},setpts=N/({fps}*TB),format=yuv420p[v0]']
     index=0
     for image,at,until,fade_in,fade_out in overlays:
@@ -230,9 +241,19 @@ def mix(path,listing,audio,length):
     samples=round(length*RATE)
     graph=[f'anullsrc=r={RATE}:cl=stereo,atrim=end_sample={samples}[a0]']
     for i,(src,item,start,offset,duration,role) in enumerate(audio,1):
-        args+=['-ss',str(offset),'-t',str(duration),*src['options']]
-        af=(f'[{i}:a:0]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,'
-            f'asetpts=PTS-STARTPTS,atrim=end_sample={round(duration*RATE)},volume={item.get("db",0)}dB,')
+        # Seeking before the first video keyframe can discard leading audio.
+        # In that interval decode from the start, then trim on the shared clock.
+        prefix=0
+        if offset<stream_delay(src,'video'):
+            prefix=offset
+        elif offset:
+            args+=['-ss',str(offset)]
+        args+=['-t',str(duration+prefix),*src['options']]
+        clock=':first_pts=0' if src['ext'] in VIDEO else ''
+        first=round(prefix*RATE)
+        af=(f'[{i}:a:0]aresample={RATE}{clock},aformat=sample_fmts=fltp:channel_layouts=stereo,'
+            f'atrim=start_sample={first}:end_sample={first+round(duration*RATE)},'
+            f'asetpts=PTS-STARTPTS,volume={item.get("db",0)}dB,')
         fade_in,fade_out=fades(item,duration)
         if fade_in:
             af+=f'afade=t=in:d={fade_in},'
@@ -249,6 +270,45 @@ def mix(path,listing,audio,length):
     args+=['-filter_complex',';'.join(graph),'-map','0:v:0','-map','[mix]','-c:v','copy',
            '-c:a','aac','-b:a','224k','-ar',str(RATE),'-ac','2','-movflags','+faststart',str(path)]
     subprocess.run(args,check=True)
+
+
+def overlay_edges(path):
+    # Inspect the actual transparent layer, not the footage underneath it.
+    from PIL import Image, ImageChops
+    edges=[]
+    try:
+        with Image.open(path,formats=['PNG']) as im:
+            w,h=im.size
+            if w*h>8192**2:
+                return []
+            boxes={'上':(0,0,w,1),'下':(0,h-1,w,h),'左':(0,0,1,h),'右':(w-1,0,w,h)}
+            for side,box in boxes.items():
+                # Premultiply alpha so hidden colors don't count. A solid band
+                # crossing the edge has at most two transitions, unlike strokes.
+                line=im.crop(box).convert('RGBA').convert('RGBa')
+                shifted=ImageChops.offset(line,1,1)
+                diff=ImageChops.difference(line,shifted)
+                if any(sum(c.histogram()[48:])>=6 for c in diff.split()):
+                    edges.append(side)
+    except (OSError,ValueError,Image.DecompressionBombError):
+        # A format understood by FFmpeg may be unreadable in Pillow.
+        return []
+    return edges
+
+
+def overlay_warnings(overlays):
+    seen={}
+    sides={}
+    for i,(src,*_) in enumerate(overlays,1):
+        path=src['path']
+        if path not in seen:
+            seen[path]=overlay_edges(path)
+        for side in seen[path]:
+            sides.setdefault(side,[]).append(str(i))
+    for side,ids in sides.items():
+        numbers='、'.join(ids[:12])+(' 等' if len(ids)>12 else '')
+        yield (f'第 {numbers} 个叠加层的{side}边缘有密集笔画或纹理，请确认字幕或标记是否被裁切。'
+               '若有裁切，请将文字框移入画面或重绘叠加层')
 
 
 def assemble(project,out,timeline=None,checks=()):
@@ -287,6 +347,8 @@ def assemble(project,out,timeline=None,checks=()):
         (root/'video.mp4').rename(out/'video.mp4')
     try:
         verify=[sys.executable,'-B',str(Path(__file__).with_name('verify.py'))]
+        for note in overlay_warnings(overlays):
+            verify+=['--overlay-warning',note]
         subprocess.run([*verify,str(out/'video.mp4'),'--timeline',str(timeline)],check=True)
         if (out/'effects.mp4').is_file():
             subprocess.run([*verify,str(out/'effects.mp4'),'--timeline',str(timeline),

@@ -1,6 +1,10 @@
 # 在三维场景里使用模型和贴图
 
-把有权使用的素材放入工程的 `media/`。下列方法在 `create(ctx)` 中调用，路径相对于该目录，子目录用 `/` 分隔。先确认素材的视角、单位、朝向和可动部件。模型决定轮廓与关节，贴图补充表面细节，概念图只用于对照。
+普通三维片直接在 [动作表](actors.md) 写附件路径，`three.py make plan.json --out output/name.mp4 --archive` 会收集素材。主体模型用 model，几何部件用 parts 和 maps，地面用 surface，均无需写 JS。
+
+以下接口只用于现有工程或额外造型。把有权使用的素材放入工程的 `media/`。路径相对于该目录，子目录用 `/` 分隔。先确认素材的视角、单位、朝向和可动部件。模型决定轮廓与关节，贴图补充表面细节，概念图只用于对照。
+
+[动作表](actors.md) 中用 model 绑定 GLB、surface 绑定地面贴图，插件会自动加载。只有需要手写的造型和布景才在 `lib/design.js` 的 build 或 decorate 函数里使用以下接口。自定义场景在 `create(ctx)` 中使用。
 
 ## 保留模型结构和动画
 
@@ -21,6 +25,8 @@ return {seek(t){ move(t); }};
 - 没有动画时按实际枢轴驱动部件。先保存原始四元数，每次 seek 以它为基准计算角度，不累计增量。动画已驱动的关节避免重复赋值。需要多段混合时用 Three.js 的 AnimationMixer。
 
 ## 让贴图随实体运动
+
+颜色贴图可以在 surface、部件 maps 或 studio.maps 参数中加 `"saturation":0` 来保留明暗纹理、去掉偏色。0 到 1 之间逐渐恢复原色，默认 1。原文件、法线、金属度和粗糙度通道不变。
 
 ```js
 const maps = await studio.maps({
