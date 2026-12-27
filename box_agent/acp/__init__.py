@@ -86,7 +86,7 @@ from box_agent.acp.session_deletion import (
 )
 from box_agent.acp.session_query import (
     _DEVICE_INPUT_KINDS, _DEVICE_RUNTIME_INPUT_KINDS, _encoded_handle, _handle,
-    history_page, history_updates, list_saved, replay_anchors,
+    history_page, history_updates, list_saved, replay_anchors, replay_skill_usage,
 )
 from box_agent.acp.session_protocol import (
     TitleAgentCapabilities, TitleInitializeResponse, TitleSessionCapabilities, register_session_routes,
@@ -4211,7 +4211,7 @@ class BoxACPAgent:
             session_log = state.agent.session_log
             events = session_log._active_events(checkpoint=checkpoint)
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
-            replay_status, anchors, hidden_inputs, skill_usage = replay_anchors(
+            replay_status, anchors, hidden_inputs, receipts = replay_anchors(
                 session_id, events, history, replay_device_inputs, checkpoint,
             )
             if replay_from_turn_id is not None:
@@ -4222,6 +4222,7 @@ class BoxACPAgent:
                         "code": "REPLAY_CURSOR_NOT_FOUND", "turnId": replay_from_turn_id,
                     })
                 history = [item for item in history if item[0] >= starts[0]]
+            skill_usage = replay_skill_usage(session_id, receipts, anchors, hidden_inputs, checkpoint)
             return history, replay_status, sorted(anchors.items()), skill_usage
 
         try:
@@ -7682,7 +7683,14 @@ class BoxACPAgent:
                 }, ignorable=True)
                 store.flush()
 
-            await run_session_write(store, commit)
+            # A missing optional receipt must not skip the enclosing event
+            # (especially plan approval and final usage on DoneEvent).
+            # SessionLog still fences the writer on actual I/O failures.
+            try:
+                await run_session_write(store, commit)
+            except Exception as exc:
+                log.warn("skills/receipt_write_failed", session_id=session_id,
+                         turn_id=turn_id, error_type=type(exc).__name__)
 
         async def _record_skill_invocation(
             skill_name: str,
