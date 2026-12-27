@@ -6,6 +6,7 @@ Use only for a Three.js project. Canvas drawing selects the host browser interna
 """
 import argparse
 import base64
+from contextlib import ExitStack
 import io
 import json
 import math
@@ -117,6 +118,13 @@ def resolve_route(url,project,entry=None):
         # Motion plans use the plugin's director. A custom scene still owns
         # its entire module tree, including its own lib/motion.js.
         root=ASSETS/'examples/motion'
+    elif (name=='lib/design.js' and (entry or project_entry(project))=='motion'
+          and (project/'lib/director.json').is_file()
+          and not (project/name).exists() and not (project/name).is_symlink()):
+        # Declarative plans do not need a project script. A real design.js,
+        # when supplied, still participates in dependency collection.
+        root=ASSETS/'examples/motion'
+        name='lib/imported.js'
     elif name=='scene.js' or name.startswith(('media/','lib/')):
         root=project
     elif name.lower().endswith(('.js','.mjs')):
@@ -127,6 +135,8 @@ def resolve_route(url,project,entry=None):
         raise ValueError(f'项目资源 {name!r} 无法加载。请把素材放在 media/ 下并更新引用路径。')
     src=(root/name).resolve()
     if not src.is_relative_to(root) or not src.is_file() or src.suffix[1:].lower() not in MIME:
+        if name.startswith('media/media/'):
+            raise ValueError('Missing project file: '+name+'。素材路径已相对 media/，请检查是否重复写了目录。')
         raise ValueError('Missing/unsupported project file: '+name)
     return src
 
@@ -421,7 +431,7 @@ def display(path):
 
 
 def deliver(project,out,target,archive,meta):
-    """Only publish checked frames. Retain the project and readable review on failure."""
+    """Publish only checked frames. The input and inspection remain available on failure."""
     if archive:
         from package import package
         package(project,meta['projectFiles'],display(archive),exact=True)
@@ -441,6 +451,9 @@ def deliver(project,out,target,archive,meta):
         print('possible freeze 表示画面变化小。poseChanges 是这段内主体位姿发生变化的帧数。'
               '对照拼图确认停顿、停稳或微动符合要求，检查运动中途是否意外静止。')
     print('结合 subjectMotion 和拼图核对需求。达标后直接交付上述文件，无需重复验证、打包或改写脚本。')
+    if archive:
+        print('解压后可用同一插件 make 工程目录 --out 新文件.mp4。'
+              '如有明确缺陷，优先改原计划中对应的造型、灯光或动作，再用新文件名导出。')
 
 
 def fresh_folder(target,suffix):
@@ -474,7 +487,11 @@ def main():
     group=ap.add_mutually_exclusive_group()
     group.add_argument('--music',action='store_true',help='Add the original race score and retain the effects-only version')
     group.add_argument('--music-file',help='Music filename relative to project/media')
-    args=ap.parse_args()
+    with ExitStack() as staging:
+        execute(ap,ap.parse_args(),staging)
+
+
+def execute(ap,args,staging):
     # The desktop sets explicit browser paths. A terminal invoking its bundled
     # Python can instead ask Playwright to choose the matching installed build.
     agent=Path.home()/'.box-agent'
@@ -502,7 +519,13 @@ def main():
             args.plan=project
             args.action='init'
             args.out=None
-            project=fresh_folder(target,'-project')
+            if archive:
+                # Keep one authoring source, the plan, and one portable copy,
+                # the checked ZIP. Checks survive even when rendering fails.
+                work=staging.enter_context(tempfile.TemporaryDirectory(prefix='motion-plan-'))
+                project=Path(work).resolve()/'project'
+            else:
+                project=fresh_folder(target,'-project')
     elif args.archive:
         ap.error('--archive is for make only')
     if args.review and args.action!='render':
@@ -557,8 +580,9 @@ def main():
             (project/'lib/director.json').write_text('{"entry":"motion"}\n',encoding='utf-8')
             imported=all('model' in a for a in settings['actors'])
             ready=all('model' in a or 'parts' in a for a in settings['actors'])
-            template='imported.js' if ready else 'design.js'
-            shutil.copyfile(example/'lib'/template,project/'lib/design.js')
+            if not target:
+                template='imported.js' if ready else 'design.js'
+                shutil.copyfile(example/'lib'/template,project/'lib/design.js')
         else:
             shutil.copytree(example,project,
                             ignore=shutil.ignore_patterns('__pycache__','*.pyc','.DS_Store'))
@@ -589,6 +613,8 @@ def main():
                 print('普通镜头填好后运行 three.py make',display(project),'--out output/name.mp4 --archive。')
         if target:
             args.action='render'
+            if archive:
+                args.out=fresh_folder(target,'-check')
         elif not args.draft:
             return
     if not (project/'film.json').is_file():

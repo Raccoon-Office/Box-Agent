@@ -14,7 +14,7 @@
 - `cuts` 写硬切时刻。运行时另给出 `film.cutFrames` 和 `film.frames`。建议把切点对齐整数帧，镜头用 `t < film.cuts[0]` 等明确判断。review 列出额外验收时间。标记 review 为 true 的事件会额外抽取相邻帧。
 - `quality` 只取 `detail` 或 `cinema`，省略为 detail。精细版默认每帧采样 4 次，H.264 质量参数为 16。电影版默认采样 6 次，质量参数为 14。电影版在输出长边不超过 2560 像素时把内部宽高各放大 1.5 倍，合成时缩回目标尺寸。较大画幅沿用输出尺寸。预览和成片使用同一内部渲染尺寸与快门，两档默认都用无损 PNG 传递中间帧。
 - `samples` 是每帧时间采样数，允许 1 至 16。shutter 是一帧内的曝光比例，0 至 1。跨镜头不会混样。声明 `"sharp":[[2.1,3.4]]` 后，这段时间只取中心帧，适合仪表、文字和指示灯。已有工程显式设置的 samples 和 losslessCapture 优先，想交由档位决定时省略这两个字段。终片均为 H.264。
-- 动作表工程只在 lib/design.js 导出造型函数 build(ctx,spec) 和布景函数 decorate(ctx,{sun,rim,ground})，可按需省略。自定义场景的 scene.js 才导出异步 create(ctx)，一次完成场景搭建，等待模型和纹理就绪。
+- 动作表工程只在 lib/design.js 导出造型函数 build(ctx,spec) 和布景函数 decorate(ctx,{sun,rim,ground})，可按需省略。build 为指定主体返回独立网格或组，其他主体不返回值即可保留 parts。GLB 直接加载。自定义场景的 scene.js 才导出异步 create(ctx)，一次完成场景搭建，等待模型和纹理就绪。
 - ctx 提供 THREE、scene、camera、renderer、width、height、film、studio、event(id)、watch、watchJoint、random()、clamp(x)、ease(a,b,t)。width 和 height 是实际预览或渲染尺寸。场景默认使用透视相机、sRGB 输出、ACES 色调映射和可用的阴影贴图。需要在灯与具体物体上打开投射和接收阴影。
 - create 返回 `{seek,check,render}`。仅 seek 必需。同步执行 seek(t,frameTime)，t 是子帧时间，frameTime 是主帧时间。位置和角度直接写成时间函数，不在前一帧基础上累加，不用系统时间或 requestAnimationFrame。用 random() 在初始化时产生固定数据。可在检查时跳帧、倒序取样。动画混合器用 mixer.setTime(t)。默认执行 renderer.render(scene,camera)。自定义 render(t) 时应把最终结果画到同一个 WebGL canvas，例如 composer.render(0)。普通 DOM 标签不会录入画面，文字可放在 CanvasTexture 或独立正交场景中。
 - 用 watch('主体名', object, 0.04, t=>t<3, [pillar,frame]) 检查前 3 秒。边距按每边占画幅的比例计，默认 0.02。对象的原点应位于要看清的部位，也可以给头、手或模型极点添加空物体。最后两项可省略。只有传入潜在遮挡物时才会从透视相机发射中心射线，避免传入主体本身、透明装饰和不可见父组。用 check(t) 同步返回错误字符串数组，正常返回空数组。用世界坐标或预计算状态核对距离、接触、读数和关节范围。

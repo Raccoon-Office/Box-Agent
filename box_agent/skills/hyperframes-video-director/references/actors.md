@@ -4,7 +4,7 @@
 
 ## 普通新片
 
-用一份 plan.json 定义所有主体、镜头和素材。在计划旁运行 `"$BOX_AGENT_PYTHON" scripts/three.py make plan.json --out output/name.mp4 --archive`，换成指定文件名。输出目录不存在时自动创建。需要归档才传 --archive。该命令按精细版逐帧预检、渲染、解码复查，输出 MP4、同名 -project 工程目录和可选的 -source.zip。一次 inspect_images 复看命令列出的成片拼图和主体动作。达标就交付。确有问题时，修复计划再导出到新文件名。已经有精细版动作工程时用 `three.py make 工程目录 --out output/revised.mp4 --archive`，直接用目录下的 film.json、lib 和 media。电影版、需要手写造型或独立音轨时按下节分步制作。
+用一份 plan.json 定义所有主体、镜头和素材。在计划旁运行 `"$BOX_AGENT_PYTHON" scripts/three.py make plan.json --out output/name.mp4 --archive`，换成指定文件名。输出目录不存在时自动创建。需要归档才传 --archive。该命令按精细版逐帧预检、渲染、解码复查，输出 MP4 和可编辑工程。加 --archive 时工程是同名 -source.zip，解压即可编辑，检查材料放在 -check 目录。不加时保留 -project 工程目录。一次 inspect_images 复看命令列出的成片拼图和主体动作。达标就交付。确有问题时，修复计划再导出到新文件名。已经有精细版动作工程时用 `three.py make 工程目录 --out output/revised.mp4 --archive`，直接用目录下的 film.json、lib 和 media。电影版、需要手写造型或独立音轨时按下节分步制作。
 
 - `model` 直接载入附件 GLB。无附件的实体用 `parts` 组合。每个部件给 shape、size，选填局部中心 at 和 rotate 三轴角度，Y 向上，原点以造型方便为准。自动按整体包围盒居中、缩放和接地。多个部件组成一个运动整体。重复排列用 count 和 step，例如 `"count":4,"step":[0,0.1,0]`。
 - box 填 [宽,高,深]，可加圆角 radius。sphere 填 [半径]。cylinder 填 [顶半径,底半径,高]，cone 填 [底半径,高]。torus 填 [环半径,管半径]，默认轴向和圆柱一致，平放在 XZ 面，竖立用 `"rotate":[90,0,0]`。等径圆柱可用 radius 倒圆角，须小于半径和一半高度。回转体用 lathe 和 profile，由底向顶写 [半径,Y] 点列，端点半径 0 可封底封顶。
@@ -77,7 +77,7 @@
 
 - 优先改 film.json 的 lighting。需要额外布景时，在 `lib/design.js` 的 `export async function decorate(ctx,{sun,rim,ground})` 里往 ctx.scene 添加背景和参照物。已有地面 ground，勿在同一高度叠面。保留灯光和地面的引用。
 - 自建支撑物时把顶面放到 groundY 高度。若希望看到下方结构，在 decorate 里把默认地面挪低或隐藏。见 check groundY 提示时，检查布景是否穿进主体。这个提示只沿主体中心向下取样，空心部件可能正常套合，需看图判断。
-- 自建主体先用 parts。仅当某项缺少 model 和 parts 时才调用下列造型接口。`export async function build(ctx,spec)` 按 spec.id 返回新建的 Mesh 或 Group，不加入场景。`const T=ctx.THREE`，贴图用 `await ctx.studio.maps({color:"颜色.jpg",normal:"法线.jpg",roughness:"粗糙度.jpg"})`，文件相对 media/，见 [材质](materials.md)。有 model 的条目直接加载，不调用 build。
+- 自建主体先用 parts。已有部件难以表达的细节可在 lib/design.js 中单独扩展，无需修改 motion.js 或添加 scene.js。`export async function build(ctx,spec)` 按 spec.id 返回新建的 Mesh 或 Group，不加入场景。`const T=ctx.THREE`，贴图用 `await ctx.studio.maps({color:"颜色.jpg",normal:"法线.jpg",roughness:"粗糙度.jpg"})`，文件相对 media/，见 [材质](materials.md)。模型条目直接加载 GLB，不调用 build。其他条目先调用已有的 build，返回网格或组即采用该造型，不影响动作、镜头和接地。不想改的条目直接 return，按原 parts 搭建。
 - 同一物体有多种材质，优先分成几个 Mesh。若给一个 Mesh 传材质数组，几何体必须有对应的面分组 groups。没有分组时该网格不会显示。
 - 手写造型的精细版仍能直接 `make shot --out output/name.mp4 --archive`。电影版用 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --out shot/look-01` 完整预览，按 [验收说明](review.md) 检查报告和图片。修正后换新编号重试。电影版看全图、填 visual.json，并在下面的 render 追加 `--review shot/look-01`。
 - `"$BOX_AGENT_PYTHON" scripts/three.py render shot --out shot/movie-01`。长任务放后台，检查退出状态、review.json 和全部解码拼图。render 已经检查视频规格和逐帧解码，图中没有疑点就直接交付 shot/movie-01/video.mp4 和所需工程。用户指定文件名时复制成片到指定路径。保留本次渲染的文件，按 projectFiles [归档](package.md)。声音、切镜和其他档位见 [三维视频](three.md)。

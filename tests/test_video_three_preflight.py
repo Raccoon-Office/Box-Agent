@@ -145,7 +145,11 @@ def test_motion_make_validates_decoded_frames_and_reopens_from_archive(tmp_path)
     cmd = [PYTHON, THREE, 'make', plan, '--assets', inputs, '--out', output, '--archive']
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    review = output.parent / 'show-project' / 'render'
+    # The original plan is the editable input. Do not leave a competing
+    # working copy of the plan and its assets next to an archived delivery.
+    assert not (output.parent / 'show-project').exists()
+    assert json.loads(plan.read_text()) == conf
+    review = output.parent / 'show-check'
     report = json.loads((review / 'review.json').read_text())
     assert output.stat().st_size and (review / 'review-01.jpg').is_file()
     assert report['mode'] == 'encoded' and report['status'] == 'inspect-images'
@@ -158,6 +162,7 @@ def test_motion_make_validates_decoded_frames_and_reopens_from_archive(tmp_path)
     with ZipFile(output.with_name('show-source.zip')) as z:
         assert set(z.namelist()) == set(report['projectFiles'])
         assert 'media/unrelated.txt' not in z.namelist()
+        assert not any(name.endswith('.js') for name in z.namelist())
         z.extractall(unpacked)
     replay = run(unpacked, 'movie')
     assert replay['entry'] == 'motion' and replay['subjectMotion'] == report['subjectMotion']
@@ -179,12 +184,15 @@ def test_motion_parts_use_consistent_axis_finish_and_surface_inputs(tmp_path):
     result = subprocess.run([PYTHON, THREE, 'make', plan, '--out', movie, '--archive'],
                             cwd=tmp_path, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
-    root = tmp_path / 'item-project'
-    report = json.loads((root / 'render/review.json').read_text())
+    root = tmp_path / 'editable'
+    with ZipFile(tmp_path / 'item-source.zip') as z:
+        z.extractall(root)
+    report = json.loads((tmp_path / 'item-check/review.json').read_text())
     assert report['subjectSizes'][0]['original'] == pytest.approx([1, .365, 1], abs=1e-5)
     assert set(report['loadedMedia']) == {'n.png', 'r.png'}
     assert 'package.py' not in result.stdout and '成片 item.mp4' in result.stdout
-    assert 'item-project/render/review-01.jpg' in result.stdout and 'item-source.zip' in result.stdout
+    assert 'item-check/review-01.jpg' in result.stdout and 'item-source.zip' in result.stdout
+    assert not (root / 'lib/design.js').exists()
     (root / 'lib/design.js').write_text("""
 export function decorate({scene},{ground}) {
   if (ground.material.roughness!==.6 || ground.material.color.getHex()!==0x908080 ||
@@ -206,7 +214,7 @@ export function decorate({scene},{ground}) {
     assert updated.stat().st_size and movie.is_file()
     with ZipFile(tmp_path / 'updated-source.zip') as z:
         assert z.read('lib/design.js') == (root / 'lib/design.js').read_bytes()
-        assert set(z.namelist()) == set(report['projectFiles'])
+        assert set(z.namelist()) == set(report['projectFiles']) | {'lib/design.js'}
 
 
 def test_motion_surface_accepts_untextured_material_and_rejects_unsafe_files(tmp_path):
@@ -225,6 +233,32 @@ def test_motion_surface_accepts_untextured_material_and_rejects_unsafe_files(tmp
     result = subprocess.run([PYTHON, THREE, 'make', plan, '--out', movie],
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0 and movie.is_file(), result.stdout + result.stderr
+    root = tmp_path / 'solid-project'
+    assert (root / 'film.json').exists() and not (root / 'lib/design.js').exists()
+    assert run(root, 'again', action='preview')['entry'] == 'motion'
+
+
+def test_motion_shape_hook_can_refine_one_part_based_actor_without_replacing_director(tmp_path):
+    root = init_motion(tmp_path)
+    actors = [dict(id=name, parts=[dict(shape='box', size=[1, .5, 1])],
+                   path=[[0, x, 0], [.75, x, 1]]) for name, x in [('first', -1), ('second', 1)]]
+    (root / 'film.json').write_text(json.dumps(dict(width=180, height=116, fps=8, duration=1,
+                                                    samples=1, actors=actors)))
+    # The unmodified example must not mask parts supplied in a plan.
+    first = run(root, 'plain', action='preview')
+    assert [a['original'] for a in first['subjectSizes']] == [[1, .5, 1], [1, .5, 1]]
+    (root / 'lib/design.js').write_text("""
+export async function build({THREE:T}, spec) {
+  if (spec.id==='second') return new T.Mesh(new T.BoxGeometry(1,2,1), new T.MeshStandardMaterial());
+}
+""")
+    (root / 'scene.js').write_text("throw Error('must not replace the director')")
+    (root / 'lib/motion.js').write_text("throw Error('must not use a local solver')")
+    refined = run(root, 'refined')
+    assert refined['entry'] == 'motion'
+    assert [a['original'] for a in refined['subjectSizes']] == [[1, .5, 1], [1, 2, 1]]
+    assert [x['travel'] for x in refined['subjectMotion']] == [1, 1]
+    assert set(refined['projectFiles']) == {'film.json', 'lib/director.json', 'lib/design.js'}
 
 
 def test_motion_locked_camera_keeps_projected_background_still_over_a_jump(tmp_path):

@@ -49,11 +49,13 @@ export async function create(ctx) {
 
   await design.decorate?.(ctx,{sun,rim,ground});
   const buildParts=builder(ctx);
-  const shot=await direct(ctx,spec=>{
+  const shot=await direct(ctx,async spec=>{
+    // GLBs are handled by direct(). An artist may refine just one shape
+    // without losing its plan, the other parts or the shared motion solver.
+    const shape=await design.build?.(ctx,spec);
+    if (shape!=null) return shape;
     if (spec.parts!==undefined) return buildParts(spec);
-    if (typeof design.build!=='function')
-      throw Error(spec.id+': specify model or export build(ctx,spec) from lib/design.js');
-    return design.build(ctx,spec);
+    throw Error(spec.id+': specify model, parts or return a shape from lib/design.js build(ctx,spec)');
   });
   const unused=[];
   if (design.create && !design.decorate)

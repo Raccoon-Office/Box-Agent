@@ -16,7 +16,7 @@
 "$BOX_AGENT_PYTHON" scripts/package.py film --out film-source.zip
 ```
 
-普通三维新片直接用 `"$BOX_AGENT_PYTHON" scripts/three.py make plan.json --out output/name.mp4 --archive`。交付命令列出的 MP4 和已回读校验的 name-source.zip，解压后用同一插件 preview 或 render。精细版动作工程有修改时，直接用 `three.py make 工程目录 --out output/revised.mp4 --archive` 重新交付，无需自行重组 ZIP。分步制作的三维片用成片 review.json 中的 projectFiles 核对工程内容。下面以只有一个附件的动作表工程为例，把 --include 后的路径替换为实际清单，路径有空格时逐个加引号。确认工程目录没有混放无关的 timeline.json。需要时另附重建命令、电影版预览记录和有权分发的辅助资料。
+普通三维新片直接用 `"$BOX_AGENT_PYTHON" scripts/three.py make plan.json --out output/name.mp4 --archive`。交付命令列出的 MP4 和已回读校验的 name-source.zip，解压后用同一插件 preview 或 render。用计划直接制作时，包内是 film.json、动作工程标记和已用素材，无需附加 JS 或再次打包。精细版动作工程有修改时，直接用 `three.py make 工程目录 --out output/revised.mp4 --archive` 重新交付，无需自行重组 ZIP。分步制作的三维片用成片 review.json 中的 projectFiles 核对工程内容。下面以只有一个附件的动作表工程为例，把 --include 后的路径替换为实际清单，路径有空格时逐个加引号。确认工程目录没有混放无关的 timeline.json。需要时另附重建命令、电影版预览记录和有权分发的辅助资料。
 
 ```sh
 "$BOX_AGENT_PYTHON" scripts/package.py shot --include film.json lib/director.json lib/design.js "media/部件.glb" --out shot-source.zip
