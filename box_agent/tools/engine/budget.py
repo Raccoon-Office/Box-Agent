@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -44,6 +45,7 @@ from .convergence import (
 )
 
 _REPEATED_FAILURE_LIMIT = 3
+_REPAIR_EDIT = b"edit"
 _RECEIPT_ATTEMPTS = 2  # Initial submission and one correction.
 _MAX_TRACKED_FAILURES = 64
 
@@ -52,6 +54,13 @@ def _operation_key(call: ToolCallRecord) -> bytes:
     """Compare resolved calls without keeping argument payloads in the retry history."""
     identity = (call.name, call.server_name, call.tool_id, id(call.target), call.arguments, call.requested_filename)
     return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()).digest()
+
+
+def _failure_identity(name: str, message: str) -> str:
+    # IPython assigns a new execution number on every run, including exact retries.
+    if name == "execute_code" and "Traceback (most recent call last)" in message:
+        return re.sub(r"(?m)^Cell In\[\d+\](?=, line \d+\b)", "Cell In[]", message)
+    return message
 
 
 _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
@@ -112,6 +121,9 @@ class ToolBudgetState:
     script_revisions: dict[str, int] = field(default_factory=dict)
     last_previews: frozenset[str | bytes] = frozenset()
     preview_rounds: int = 0
+    _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
+    _failure_cooldown: int = 0
+    _failure_delay: int = 16
     _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
@@ -165,8 +177,12 @@ class ToolBudgetState:
         """Consume files corroborated by this call's output and a workspace change."""
         for path, signature in changed_files.items():
             target = resolve_deliverable_path(str(path), workspace_dir)
-            if target is not None and is_visual_deliverable_path(target):
+            if target is None:
+                continue
+            if is_visual_deliverable_path(target):
                 self._record_deliverable_write(target, workspace_dir, signature)
+            else:
+                self.record_generated_path(target)
 
     def observe_deliverable_revisions(
         self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]] | None,
@@ -196,10 +212,10 @@ class ToolBudgetState:
             self._record_deliverable_write(target, workspace_dir, signature)
             count = self.script_revisions.get(target, 0) + 1
             self.script_revisions[target] = count
-            if (count >= DELIVERABLE_REPAIR_ROUND_LIMIT
-                    and self.deliverable_repair_rounds[target] < DELIVERABLE_REPAIR_ROUND_LIMIT
-                    and target not in self.deliverable_convergence_notified):
-                self.deliverable_convergence_notified.add(target)
+            # Unverified revisions and verified repair rounds are different events.
+            # The monotonic revision count already makes this reminder one-shot.
+            if (count == DELIVERABLE_REPAIR_ROUND_LIMIT
+                    and self.deliverable_repair_rounds[target] < DELIVERABLE_REPAIR_ROUND_LIMIT):
                 self.pending_deliverable_guidance.append(
                     f"文件 `{deliverable_display_name(target, workspace_dir)}` 已多次改写。"
                     "上次检查不能证明修改后的文件符合要求。请针对最终版本复验，只修正已确认的问题，"
@@ -252,6 +268,7 @@ class ToolBudgetState:
             return
         if any(
             getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
+            and getattr(msg, "is_user_request", True)
             for msg in unseen
         ):
             self._failed_operations.clear()
@@ -259,6 +276,9 @@ class ToolBudgetState:
             self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
+            self._recent_checks.clear()
+            self._failure_cooldown = 0
+            self._failure_delay = 16
             self.last_previews = frozenset()
             self.preview_rounds = 0
         for norm_path in extract_user_referenced_image_paths(
@@ -344,7 +364,8 @@ class ToolBudgetState:
                 self._reset_receipts()
             return result
         key = _operation_key(call)
-        error = sha256((result.error or result.content).encode("utf-8", "surrogatepass")).digest()
+        message = _failure_identity(call.name, result.error or result.content)
+        error = sha256(message.encode("utf-8", "surrogatepass")).digest()
         previous, count = self._failed_operations.pop(key, (None, 0))
         self._failed_operations[key] = (error, count + 1 if previous == error else 1)
         if len(self._failed_operations) > _MAX_TRACKED_FAILURES:
@@ -463,6 +484,8 @@ class ToolBudgetState:
                 allow_fallback=allow_fallback,
             )
         for path in matched:
+            if not is_visual_deliverable_path(path):
+                continue
             self.deliverable_verified_since_write[path] = True
             rounds = self.deliverable_repair_rounds.get(path, 0)
             if (
@@ -495,6 +518,44 @@ class ToolBudgetState:
                 "读到材料不代表验收通过。"
             )
 
+    def _observe_script_failures(
+        self, name: str, args: Mapping[str, Any], result: ToolResult,
+    ) -> None:
+        """Observe terminal script results, including background completions from the engine."""
+        key = None
+        if name in {"bash", "execute_code"} and (command := args.get("command") or args.get("code")):
+            probe = sha256(f"{name}\0{command}".encode("utf-8", errors="replace")).digest()
+            if result.success:
+                # A successful rerun resolves only this command's failures.
+                for old in tuple(self._recent_checks):
+                    if old and old.startswith(probe):
+                        self._recent_checks.remove(old)
+            else:
+                detail = _failure_identity(name, result.error or "")
+                text = _failure_identity(name, (result.content or "").strip())
+                key = probe + sha256((detail + "\0" + text).encode("utf-8", errors="replace")).digest()
+        edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
+        self._recent_checks.append(_REPAIR_EDIT if edited else key)
+        if self._failure_cooldown:
+            self._failure_cooldown -= 1
+            return
+        if key is None:
+            return
+        repeated = self._recent_checks.count(key) >= _REPEATED_FAILURE_LIMIT
+        if not repeated:
+            # Repairs can change the traceback on every run of the same failing script.
+            if _REPAIR_EDIT not in self._recent_checks or sum(
+                1 for old in self._recent_checks if old and old.startswith(probe)
+            ) < 4:
+                return
+        # The old observations expire within the first 16-call cooldown.
+        self._failure_cooldown = self._failure_delay
+        self._failure_delay = min(self._failure_delay * 2, 128)
+        reason = "同一命令近期三次失败，错误相同。" if repeated else "同一命令近期已四次失败，报错内容有变化。"
+        self.pending_deliverable_guidance.append(
+            reason + "先区分产物缺陷和检查本身出错，再针对首个差异调整。"
+        )
+
     def observe_completed_call(
         self,
         tool_name: str,
@@ -506,6 +567,7 @@ class ToolBudgetState:
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
+        self._observe_script_failures(tool_name, arguments, result)
         self.publication_drafts.observe(tool_name, arguments, result)
         self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         keys = getattr(result, "_inspection_keys", ())
@@ -576,7 +638,8 @@ class ToolBudgetState:
                     for path in match_verified_deliverables(
                         self.deliverable_verified_since_write, hints, allow_fallback=False,
                     ):
-                        self.deliverable_verified_since_write[path] = False
+                        if is_visual_deliverable_path(path):
+                            self.deliverable_verified_since_write[path] = False
                 elif allow_render_check:
                     self._mark_deliverables_verified(
                         tool_name, arguments, workspace_dir=workspace_dir, allow_fallback=False,

@@ -60,10 +60,10 @@ def resolve_explicit_skill_invocation(
         ),
         None,
     )
-    if canonical is None:
-        return None
-    skill = skill_loader.get_skill(canonical)
+    skill = skill_loader.get_skill(canonical or requested.casefold())
     if skill is None or skill.broken:
+        return None
+    if canonical is None and (skill.source != "builtin" or skill.declared_skill is None):
         return None
     return skill
 

@@ -255,6 +255,13 @@ Keep the ID of each task as its identity. The model omits IDs on `create` and
 provides them on `update`. Each write can change several items. The final
 list may have zero or one active task. No automatic activation occurs.
 
+Todo items track progress only. The original request and subsequent user
+corrections remain authoritative. Older calls with top-level `criteria` or
+per-item `source` remain valid. These fields are ignored. They do not define
+or renumber acceptance criteria in the host's execution report.
+The host always uses the numeric ID. A unique symbolic ID supplied on
+creation is saved as an alias for subsequent reads and updates.
+
 A blocked or cancelled item carries a `reason`. Historical tasks can also have a
 `priority`. Filtered and single-item reads return the full snapshot in
 `rawOutput` and may omit `action`.

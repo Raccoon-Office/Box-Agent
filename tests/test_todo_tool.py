@@ -33,6 +33,7 @@ def test_todo_contract_has_no_policy_switch(tools):
     params = tools.write.to_schema()["input_schema"]
     assert params == tools.write.to_openai_schema()["function"]["parameters"]
     assert set(params["properties"]) == {"action", "todos"}
+    assert params["required"] == ["action", "todos"]
     assert "Omit on create" in params["properties"]["todos"]["items"]["properties"]["id"]["description"]
     description = tools.write.description
     assert "plan_write" not in description
@@ -51,14 +52,14 @@ def test_todo_contract_has_no_policy_switch(tools):
 async def test_first_zero_and_zero_during_handoff(tools):
     reminder = "No task is in_progress. Mark the next task in_progress when you start it."
     initial = await create(tools, "pending", "pending")
-    assert initial.success and reminder in initial.model_context
+    assert initial.success and reminder not in initial.model_context
     assert initial.raw_output["summary"]["in_progress"] == 0
     assert (await update(tools, {"id": "1", "status": "in_progress"})).success
     complete = {"id": "1", "status": "completed"}
     activate = {"id": "2", "status": "in_progress"}
     result = await update(tools, complete)
     assert result.success and tools.store.get("2")["status"] == "pending"
-    assert reminder in result.model_context
+    assert reminder not in result.model_context
     assert (await update(tools, activate)).success
     final = await update(tools, {"id": "2", "status": "completed"})
     assert final.success and final.raw_output["summary"]["completed"] == 2
@@ -118,6 +119,23 @@ async def test_bad_batch_does_not_mutate(tools, action, changes):
     before = tools.store.list()
     result = await tools.write.invoke({"action": action, "todos": changes})
     assert not result.success and tools.store.list() == before
+
+
+async def test_legacy_planning_labels_do_not_change_todo_identity_or_requirements(tools):
+    params = tools.write.parameters["properties"]["todos"]["items"]["properties"]
+    assert "source" not in params
+    old = {"id": "chart", "task": "Chart", "status": "pending", "source": "optional"}
+    result = await tools.write.invoke({"action": "create", "todos": [old]})
+    assert result.success and "source" not in result.raw_output["items"][0]
+    assert "optional" not in result.model_context
+    assert old["source"] == "optional"
+    result = await update(tools, {"id": "chart", "source": "user", "status": "in_progress"})
+    assert result.success and tools.store.get("#1")["status"] == "in_progress"
+    assert "source" not in tools.store.get("chart")
+    restored = TodoStore()
+    restored.restore([{**tools.store.get("1"), "source": "optional"}])
+    assert restored.get("chart")["id"] == "1"
+    assert "optional" not in TodoReadTool(restored).compaction_state()[1]
 
 
 async def test_log_roundtrip_and_no_spurious_writes(tools, tmp_path):
@@ -212,7 +230,7 @@ async def test_no_active_when_last_available_task_blocks(tools):
     result = await update(tools, block, {"id": "2", "status": "blocked", "reason": "Dependency"})
     assert result.success and result.raw_output["summary"]["blocked"] == 2
     assert result.raw_output["summary"]["in_progress"] == 0
-    assert "Only blocked work remains" in result.model_context
+    assert "Missing input" in result.model_context and "Dependency" in result.model_context
     assert "Mark the next task" not in result.model_context
 
 
@@ -275,6 +293,15 @@ async def test_write_context_bounded_and_active_item_visible(tools):
     assert result.success and len(result.model_context) <= 12000
     assert '"id": "100"' in result.model_context and "todo_read" in result.model_context
     assert len(result.raw_output["items"]) == 100
+
+
+def test_unknown_source_in_snapshot_does_not_discard_tasks_or_promote_them(tools):
+    legacy = _persisted_item("1", status="in_progress")
+    optional = {**_persisted_item("2", status="pending"), "source": "optional"}
+    items = [{**legacy, "source": "future"}, optional]
+    tools.store.restore(items)
+    assert tools.store.list() == [legacy, optional]
+    assert items[0]["source"] == "future"
 
 
 def test_file_persistence_and_id_allocation(tmp_path):
@@ -429,3 +456,39 @@ async def test_retired_actions_rejected_and_next_batch_can_continue(tools):
         assert not result.success and tools.store.list() == before
     assert (await update(tools, {"id": "1", "status": "completed"})).success
     assert tools.store.get("2")["status"] == "pending"
+
+
+async def test_create_and_round_trip_model_ids_without_changing_numeric_ids(tools):
+    created = await tools.write.invoke({"action": "create", "todos": [
+        {"id": "inspect", "task": "Read", "status": "in_progress"},
+        {"id": "2", "task": "Build", "status": "pending"},
+        {"id": "check-output", "task": "Check", "status": "pending"},
+    ]})
+    assert created.success
+    assert [row["id"] for row in created.raw_output["items"]] == ["1", "2", "3"]
+    restored = TodoStore()
+    restored.restore(json.loads(json.dumps(created.raw_output["items"])))
+    assert restored.get("inspect") == restored.get("#1") == restored.get("1")
+    assert restored.get("check-output")["id"] == "3"
+    assert (await tools.read.invoke({"todo_id": "#1"})).success
+    assert (await update(tools, {"id": "inspect", "status": "completed"},
+                         {"id": "#2", "status": "in_progress"})).success
+    assert tools.store.get("1")["status"] == "completed"
+    assert tools.store.get("2")["status"] == "in_progress"
+
+
+async def test_todo_aliases_do_not_guess_or_mutate_on_conflict(tools):
+    row = {"id": "build", "task": "Build", "status": "pending"}
+    assert (await tools.write.invoke({"action": "create", "todos": [row]})).success
+    before = tools.store.list()
+    for key in ("1", "#1", "build", "", "02", "##2"):
+        assert not (await tools.write.invoke({"action": "create", "todos": [
+            {**row, "task": "Other", "id": key},
+        ]})).success
+    for key in ("#1", "build"):
+        assert not (await update(tools, {"id": "1", "task": "Renamed"},
+                                 {"id": key, "status": "completed"})).success
+    assert not (await update(tools, {"task": "Build", "status": "completed"})).success
+    assert tools.store.list() == before
+    assert (await update(tools, {"id": "#1", "status": "completed"})).success
+    assert not (await update(tools, {"id": "build", "status": "pending"})).success

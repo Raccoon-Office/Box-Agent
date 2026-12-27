@@ -3469,6 +3469,7 @@ class BoxACPAgent:
                         state.device_delegations, action, on_demand=self._config.tools.on_demand_tool_exposure,
                     )
                     agent.tools[tool.name] = tool
+            from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
             from box_agent.tools.jupyter_tool import JupyterSandboxTool
 
             tools = list(agent.tools.values())
@@ -3477,7 +3478,7 @@ class BoxACPAgent:
                 def _apply_runtime_environment(values: dict[str, str]) -> dict[str, str] | None:
                     shell = None
                     for runtime_tool in agent.tools.values():
-                        if isinstance(runtime_tool, (BashTool, JupyterSandboxTool)):
+                        if isinstance(runtime_tool, (BashTool, JupyterSandboxTool, VerifyExcelTool)):
                             runtime_tool.update_runtime_env(values)
                         if isinstance(runtime_tool, BashTool):
                             shell = {

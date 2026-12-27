@@ -690,6 +690,32 @@ async def test_acp_model_request_describes_the_actual_windows_shell_and_python(
 
 
 @pytest.mark.asyncio
+async def test_acp_existing_excel_verifier_uses_newly_prepared_python(tmp_path):
+    from openpyxl import Workbook
+
+    class RuntimeConn(DummyConn):
+        async def ext_method(self, method, payload):
+            assert method == "session/runtime_environment" and payload["capability"] == "python"
+            return {"status": "ready", "env": {"BOX_AGENT_SANDBOX_PYTHON": sys.executable}}
+
+    config = Config(llm=LLMConfig(api_key="test-key"), agent=AgentConfig(workspace_dir=str(tmp_path)),
+                    tools=ToolsConfig(enable_sub_agent=False, enable_file_tools=True))
+    host = BoxACPAgent(RuntimeConn(), config, DummyLLM(), [], "system")
+    session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
+        "host_capabilities": {"runtime_environment": 1},
+    })))
+    tools = host._sessions[session.sessionId].agent.tools
+    verifier = tools["verify_excel"]
+    verifier.python = None  # Frozen host started before the managed interpreter was ready.
+    Workbook().save(tmp_path / "ready.xlsx")
+    args = {"path": "ready.xlsx"}
+    first = await verifier.invoke(args)
+    assert not first.success and "managed Python" in first.error
+    assert (await tools["local_environment"].execute("python")).success
+    assert (await verifier.invoke(args)).success
+
+
+@pytest.mark.asyncio
 async def test_acp_runtime_environment_is_opt_in_and_binds_python_preparation(tmp_path, monkeypatch):
     import box_agent.tools.bash_tool as bash_module
     monkeypatch.setattr(bash_module.platform, "system", lambda: "Windows")

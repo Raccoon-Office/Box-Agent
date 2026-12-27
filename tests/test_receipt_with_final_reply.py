@@ -304,3 +304,33 @@ async def test_on_demand_receipt_shares_retry_limit_and_recovers_next_turn(tmp_p
     assert json.loads((await search.execute(tool_names=[receipt.name])).content)["activated"]
     events = await turn(routed(COMPLETED, "e"))
     assert next(e for e in events if isinstance(e, ToolCallResult)).success
+
+
+@pytest.mark.asyncio
+async def test_unresolved_required_check_survives_text_fallback_until_acknowledged(tmp_path):
+    failed = {**COMPLETED, "checks": [{"name": "boundary tests", "status": "failed"}]}
+    llm = ScriptedLLM([
+        reply_with_receipt("", failed),
+        LLMResponse(content="Done.", finish_reason="stop"),
+        reply_with_receipt("A draft only.", PARTIAL, "r2"),
+    ])
+    events = await run(llm, tmp_path)
+    assert llm.calls == 3
+    assert [e.success for e in events if isinstance(e, ToolCallResult)] == [False, True]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert events[-1].final_content == "A draft only."
+
+
+@pytest.mark.asyncio
+async def test_chat_does_not_require_a_plan_or_delivery_receipt(tmp_path):
+    from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+
+    receipt = ReportExecutionResultTool()
+    workbook = VerifyExcelTool(str(tmp_path))
+    llm = ScriptedLLM([LLMResponse(content="42", finish_reason="stop")])
+    events = [event async for event in run_agent_loop(
+        llm=llm, messages=[Message(role="user", content="What is six times seven?")],
+        tools={receipt.name: receipt, workbook.name: workbook}, workspace_dir=str(tmp_path), max_steps=3,
+    )]
+    assert llm.calls == 1 and events[-1].final_content == "42"
+    assert not any(isinstance(e, ToolCallResult) for e in events)

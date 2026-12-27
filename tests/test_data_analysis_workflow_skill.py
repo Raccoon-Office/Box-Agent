@@ -13,11 +13,15 @@ import openpyxl
 import pandas as pd
 import pytest
 
+from box_agent.schema import Message
+from box_agent.skill_context import SkillReferenceContext, read_reference
+from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_loader import SkillLoader, _bounded_metadata_record
+from box_agent.tools.skill_preload import resolve_explicit_skill_invocation
 
 SKILLS_DIR = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 SKILL_DIR = SKILLS_DIR / "data-analysis-workflow"
-DATES_SCRIPT = SKILLS_DIR / "document-skills" / "xlsx" / "scripts" / "inspect_dates.py"
+DATES_SCRIPT = SKILL_DIR / "scripts" / "inspect_dates.py"
 
 
 def _load_skill():
@@ -26,6 +30,12 @@ def _load_skill():
     skill = loader.get_skill("data-analysis-workflow")
     assert skill is not None
     return loader, skill
+
+
+def _analysis_reference(skill):
+    path = SKILL_DIR / "references/analysis.md"
+    assert str(path) in skill.content
+    return path.read_text(encoding="utf-8")
 
 
 def test_data_analysis_workflow_description_fits_prompt_budget_without_truncation():
@@ -50,7 +60,7 @@ def test_reconciliation_exposes_a_rank_check_against_the_chosen_comparison_set()
     loader, skill = _load_skill()
     assert "对账" in skill.description and "排名" in skill.description
     assert loader.filter_by_query("请跨表对账并核实分组排名")[0].name == skill.name
-    example = re.search(r"```python\n(def checked_rank\(.*?\n)```", skill.content, re.S)
+    example = re.search(r"```python\n(def checked_rank\(.*?\n)```", _analysis_reference(skill), re.S)
     assert example
     namespace = {}
     exec(example[1], namespace)
@@ -141,8 +151,8 @@ def test_data_analysis_workflow_matches_relevant_queries(query: str):
 @pytest.mark.parametrize(
     ("query", "expected_top"),
     [
-        ("帮我新建一个带 SUM 和增长率公式的财务模型 Excel 表格", "xlsx"),
-        ("修改 budget.xlsx 里的预算数字并重新计算公式", "xlsx"),
+        ("帮我新建一个带 SUM 和增长率公式的财务模型 Excel 表格", "data-analysis-workflow"),
+        ("修改 budget.xlsx 里的预算数字并重新计算公式", "data-analysis-workflow"),
         ("帮我起草一份 800 字的项目周报并保存为 Word 文档", "docx"),
         ("把这三个 PDF 文件合并成一个并旋转第 2 页", "pdf"),
         ("帮我做一份关于 AI Agent 架构的 10 页 PPT 演示文稿", "pptx"),
@@ -167,6 +177,10 @@ def test_data_analysis_workflow_references_exist_and_are_not_skill_mds():
 
     referenced = set(re.findall(r"references/[a-zA-Z0-9._-]+\.md", skill.content))
     assert referenced == {
+        "references/analysis.md",
+        "references/excel.md",
+        "references/verification.md",
+        "references/preview.md",
         "references/large-excel.md",
         "references/excel-patterns.md",
         "references/pdf-analysis.md",
@@ -407,7 +421,7 @@ def test_mixed_event_log_checks_the_saved_counts_without_intermediate_files(tmp_
 
 def test_duplicate_claims_separate_in_scope_rows_keys_and_changed_membership():
     _, skill = _load_skill()
-    example = re.search(r"```python\n(def duplicate_scope\(.*?\n)```", skill.content, re.S)
+    example = re.search(r"```python\n(def duplicate_scope\(.*?\n)```", _analysis_reference(skill), re.S)
     assert example
     scope = {}
     exec(example[1], scope)
@@ -454,7 +468,7 @@ def test_unmapped_groups_show_window_totals_without_passing_the_export(tmp_path)
 def test_saved_brief_checks_the_claimed_amount_against_the_matching_export_row():
     _, skill = _load_skill()
     assert "简报" in skill.description
-    example = re.search(r"```python\n(def check_displayed\(.*?\n)```", skill.content, re.S)
+    example = re.search(r"```python\n(def check_displayed\(.*?\n)```", _analysis_reference(skill), re.S)
     assert example
     scope = {}
     exec(example[1], scope)
@@ -465,3 +479,124 @@ def test_saved_brief_checks_the_claimed_amount_against_the_matching_export_row()
         check("12,345.65", "1234565", factor="0.001", places=2)
     with pytest.raises(ValueError):
         check("1,23.45", 12345, factor="0.01", places=2)
+
+
+def test_spreadsheet_rename_has_one_catalog_entry_and_keeps_legacy_requests():
+    loader, current = _load_skill()
+    pair = {"xlsx", current.name}
+    assert set(loader.list_skills()) & pair == {current.name}
+    assert {row["name"] for row in loader.list_skills_metadata()} & pair == {current.name}
+    assert [s.name for s in loader.filter_by_query("xlsx") if s.name in pair] == [current.name]
+    old = resolve_explicit_skill_invocation(loader, "/XLSX 调整预算")
+    assert old and old.name == "xlsx" and old.declared_skill is current
+    assert old.skill_path == current.skill_path and old.content == current.content
+    assert "verify_excel" in current.content and "validate_table" in current.content
+    for ref in ("analysis", "excel", "verification"):
+        path = SKILL_DIR / f"references/{ref}.md"
+        assert str(path) in current.content
+        assert path.read_text(encoding="utf-8") not in current.content
+    assert loader.get_trusted_skill_resource("xlsx", "scripts/verify_excel.py") == (
+        SKILL_DIR / "scripts/verify_excel.py"
+    )
+    runtime = SkillRuntime(loader)
+    runtime.select(["xlsx", current.name])
+    assert runtime.selected_names == (current.name,)
+    assert len(runtime.materialize_selected_messages([])) == 1
+    runtime.select(["xlsx"])
+    ((name, body),) = runtime.materialize_selected_messages([])
+    assert name == "xlsx" and current.content in body
+
+
+def test_restoring_an_old_workbook_read_loads_the_merged_instructions():
+    loader, current = _load_skill()
+    runtime = SkillRuntime(loader)
+    validation = loader.validate_references(("xlsx",))
+    assert validation.resolve("xlsx").path == str(current.skill_path)
+    record = {"name": "xlsx", "sha256": "0" * 64, "loadOrder": 1,
+              "source": "builtin", "path": "/previous/xlsx/SKILL.md", "deliveredComplete": True}
+    with runtime.reference_scope(validation):
+        runtime.restore_records([record])
+    runtime.begin_turn()
+    assert runtime.restoring_names == ("xlsx",)
+    restored = runtime.state.reads["xlsx"]
+    assert restored.path == str(current.skill_path)
+    assert current.content in restored.prompt and not restored.delivered_complete
+
+
+@pytest.mark.parametrize("disabled", ["xlsx", "data-analysis-workflow"])
+def test_legacy_request_respects_disablement(disabled, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"disabledSkillNames": [disabled]}))
+    loader = SkillLoader(SKILLS_DIR, skill_settings_path=path)
+    loader.discover_skills()
+    assert loader.get_skill("xlsx") is None
+    assert resolve_explicit_skill_invocation(loader, "/xlsx") is None
+    assert bool(loader.get_skill("data-analysis-workflow")) == (disabled == "xlsx")
+
+
+@pytest.mark.parametrize("name", ["xlsx", "data-analysis-workflow"])
+def test_legacy_name_cannot_replace_or_redirect_to_an_external_skill(tmp_path, name):
+    root = tmp_path / name
+    root.mkdir()
+    (root / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Custom\nmetadata:\n  legacy_names: [other]\n---\nUser method"
+    )
+    loader = SkillLoader(sources=[(tmp_path, "user"), (SKILLS_DIR, "builtin")])
+    loader.discover_skills()
+    assert loader.get_skill(name).source == "user"
+    assert loader.get_skill("other") is None
+    if name != "xlsx":
+        assert loader.get_skill("xlsx") is None
+
+
+@pytest.mark.parametrize("names", [("xlsx", "data-analysis-workflow"), ("data-analysis-workflow", "xlsx")])
+def test_restoring_both_previous_entries_preserves_history_and_sends_one_body(names):
+    loader, current = _load_skill()
+    runtime = SkillRuntime(loader, append_only_context=True)
+    records = [{"name": name, "source": "builtin", "sha256": "0" * 64, "loadOrder": i}
+               for i, name in enumerate(names, 1)]
+    with runtime.reference_scope(loader.validate_references(names)):
+        runtime.restore_records(records)
+    runtime.begin_turn()
+    assert tuple(item.name for item in runtime.read_facts) == names
+    assert runtime.restoring_names == (current.name,)
+    messages = [Message(role="user", content="继续")]
+    batch = SkillReferenceContext(runtime).prepare_request(messages, budget_chars=50_000, defer_delivery=True)
+    references = [r for m in batch.materialized_messages if (r := read_reference(m.content))]
+    (metadata, body), = references
+    assert metadata["name"] == current.name and current.content in body
+    assert set(runtime.restore_diagnostics) == set(names)
+    batch.on_committed()
+    runtime.begin_turn()
+    assert runtime.restoring_names == (current.name,)
+    batch.on_response()
+    runtime.begin_turn()
+    assert not runtime.restoring_names
+
+
+def test_window_facts_distinguish_observed_starts_and_exclusive_endpoints():
+    audit = runpy.run_path(str(SKILL_DIR / "scripts/check_windows.py"))["audit_event_counts"]
+    inputs = [{"id": "x", "timestamp": "2026-01-02T02:00:00Z"},
+              {"id": "y", "timestamp": "2026-01-02T09:00:00Z"},
+              {"id": "z", "timestamp": "2026-01-02T04:00:00Z"}]
+    events = [{"id": "x", "timestamp": "2026-01-02T03:00:00Z"},
+              {"id": "x", "timestamp": "2026-01-02T08:00:00Z"},
+              {"id": "x", "timestamp": "2026-01-02T08:00:00Z"},
+              {"id": "z", "timestamp": "2026-01-02T10:00:00Z"},
+              {"id": "y", "timestamp": "2026-01-02T15:00:00Z"}]
+    report = audit(inputs, [{"group": "2026-01-02", "eligible": "2", "matched": "1"}], events,
+                   cutoff="2026-01-02T12:00:00Z", hours=6, zone="Asia/Shanghai")
+    assert report["ok"] and report["boundary_local"] == "2026-01-02T14:00:00+08:00"
+    assert report["latest_eligible_start_local"] == "2026-01-02T12:00:00+08:00"
+    assert report["earliest_excluded_start_local"] == "2026-01-02T17:00:00+08:00"
+    assert report["eligible_with_event_at_end"] == 2
+    assert report["additional_matches_if_end_included"] == 1
+
+
+def test_workbook_instructions_keep_print_layout_separate_from_chart_data():
+    _, current = _load_skill()
+    generation = current.content.split("## 核对并交付")[0]
+    assert "仅交付工作簿时" in generation and "打印区域" in generation
+    assert "原有打印设置" in generation
+    chart = (SKILL_DIR / "references/excel.md").read_text(encoding="utf-8")
+    assert "print_area" in chart and "chart references" in chart
