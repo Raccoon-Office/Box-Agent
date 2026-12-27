@@ -152,12 +152,12 @@ async def test_ready_video_plugin_remains_callable_when_only_connector_setup_was
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ready,skip_video,can_delegate", [
+@pytest.mark.parametrize("ready,skip_video,can_read", [
     ("0", False, False),
     ("1", True, False),
     ("1", False, True),
 ])
-async def test_delegated_video_skill_honors_continuation(host, tmp_path, monkeypatch, ready, skip_video, can_delegate):
+async def test_delegated_video_skill_honors_continuation(host, tmp_path, monkeypatch, ready, skip_video, can_read):
     from box_agent.tools.base import ToolResult
     from box_agent.tools.sub_agent_tool import SubAgentTool
     from tests.test_acp import DoneLLM
@@ -171,30 +171,22 @@ async def test_delegated_video_skill_honors_continuation(host, tmp_path, monkeyp
     reader.allow_component_setup = False
     reader.skip_video_generation = skip_video
     delegate = SubAgentTool(llm=DoneLLM(), parent_tools={"get_skill": reader}, workspace_dir=str(tmp_path))
-    delegate.set_skill_provider(lambda: loader)
     child_results = []
 
     async def run_child(**kwargs):
-        # The runtime may become unavailable between admission and a child reread.
-        monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "0")
         child_reader = kwargs["child_tools"]["get_skill"]
+        assert child_reader is reader
+        assert (await child_reader.execute("hyperframes-video")).success is can_read
+        monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "0")
         child_results.append(await child_reader.execute("hyperframes-video"))
         return ToolResult(success=True, content="Continued with ready tools.")
 
     monkeypatch.setattr(delegate, "_run_general_loop", run_child)
-    result = await delegate.execute(
-        task="Use the local video method.", skills=["hyperframes-video"], required_tools=["get_skill"],
-    )
-
-    if can_delegate:
-        assert result.success
-        reread, = child_results
-        assert not reread.success and reread.raw_output is None
-        assert "unavailable for this continuation" in reread.error
-    else:
-        assert not child_results
-        assert not result.success and result.raw_output["code"] == "SKILL_RUNTIME_UNAVAILABLE"
-        assert result.raw_output["skill"] == "hyperframes-video"
+    result = await delegate.execute(task="Use the local video method.")
+    assert result.success
+    reread, = child_results
+    assert not reread.success and reread.raw_output is None
+    assert "unavailable for this continuation" in reread.error
 
 
 @pytest.mark.asyncio

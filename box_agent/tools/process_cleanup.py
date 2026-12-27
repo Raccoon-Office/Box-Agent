@@ -15,6 +15,10 @@ _cleanup_tasks: set[asyncio.Task[Any]] = set()
 _CURRENT_RUN = object()
 
 
+class CleanupPending(TimeoutError):
+    """The caller stopped waiting, but the retained cleanup is still running."""
+
+
 def start_cleanup(
     operation: Coroutine[Any, Any, Any], *, name: str, owner: Hashable, control: Any = _CURRENT_RUN,
 ) -> asyncio.Task:
@@ -59,5 +63,5 @@ async def await_cleanup(task: asyncio.Task, *, timeout: float) -> None:
     if cancellation is not None:
         raise cancellation
     if not task.done():
-        raise TimeoutError("Tool resource cleanup is still pending")
+        raise CleanupPending("Tool resource cleanup is still pending")
     task.result()

@@ -18,7 +18,9 @@ from ...context_resources import (
 )
 from ...session_log import run_session_io
 from ..base import Tool, ToolResult
-from ..file_tools import _binary_file_error, _decode_text, _encoding_parameter, _resolve_from_active_root
+from ..file_tools import (
+    _binary_file_error, _decode_text, _encoding_parameter, _file_stamp, _resolve_from_active_root, child_file_versions,
+)
 from ..safety import validate_path_in_workspace
 
 if TYPE_CHECKING:
@@ -460,10 +462,14 @@ class ReadTool(Tool):
                 versions = getattr(self._perm, "attachment_versions", None)
             # Publish the observation only when the worker has returned to a live caller.
             observed: dict[str, tuple[int, int, str]] = {}
+            versions_read = {}
             result = await run_session_io(
                 self._read_page, file_path, path, offset, limit, default_page, byte_offset, encoding,
-                versions, observed,
+                versions, observed, versions_read,
             )
+            child = child_file_versions.get()
+            if result.success and child is not None:
+                child.update(versions_read)
             if result.success and versions:
                 for key, version in observed.items():
                     if key in versions.selected:
@@ -476,13 +482,15 @@ class ReadTool(Tool):
         self, file_path: Path, path: str, offset: int, limit: int, default_page: bool,
         byte_offset: int | None, encoding: str,
         versions: AttachmentVersions | None, observed: dict[str, tuple[int, int, str]],
+        versions_read: dict[Path, tuple[int, ...]],
     ) -> ToolResult:
         key = versions.key(str(file_path.resolve())) if versions else None
         track = key is not None
         start = offset - 1
         with open(file_path, "rb") as stream:
-            if track:
+            if track or child_file_versions.get() is not None:
                 identity = os.fstat(stream.fileno())
+                versions_read[file_path.resolve()] = _file_stamp(identity)
             if encoding == "gbk":
                 if stream.read(3) == codecs.BOM_UTF8:
                     encoding = "utf-8"

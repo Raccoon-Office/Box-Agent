@@ -16,7 +16,6 @@ def _state(**overrides: object) -> ToolBudgetState:
     options: dict[str, object] = {
         "tool_call_limits": {"web_search": 2},
         "max_tool_calls": 5,
-        "max_delegated_tool_calls": 4,
         "search_files_empty_result_limit": 3,
     }
     options.update(overrides)
@@ -70,30 +69,6 @@ def test_rejected_reservation_preserves_direct_counters(
     assert state.reserve(tool_name) == (False, expected_error)
     assert state.tool_call_total == 1
     assert state.tool_call_counts == ({"web_search": 1} if tool_name == "web_search" else {})
-
-
-def test_record_delegated_budget_counts_only_positive_non_bool_integers() -> None:
-    state = _state()
-
-    state.record_delegated_tool_budget(
-        "sub_agent",
-        {"type": "sub_agent_delegation", "tool_calls": 3},
-    )
-    for invalid_count in (True, False, 0, -1, 1.5, "2", None):
-        state.record_delegated_tool_budget(
-            "sub_agent",
-            {"type": "sub_agent_delegation", "tool_calls": invalid_count},
-        )
-    state.record_delegated_tool_budget(
-        "read_file",
-        {"type": "sub_agent_delegation", "tool_calls": 9},
-    )
-    state.record_delegated_tool_budget(
-        "sub_agent",
-        {"type": "another_result", "tool_calls": 9},
-    )
-
-    assert state.delegated_tool_call_total == 3
 
 
 class _DelegatingTool(Tool):

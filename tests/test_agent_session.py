@@ -23,7 +23,7 @@ class ToolThenAnswerLLM:
     def __init__(self):
         self.calls = 0
 
-    async def generate_stream(self, **kwargs):
+    async def generate_stream(self, messages, tools=None, **kwargs):
         self.calls += 1
         if self.calls == 1:
             yield StreamEvent(
@@ -52,6 +52,29 @@ def session_config(tmp_path, *, max_steps=2):
             enable_sub_agent=False,
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["python", "cli"])
+async def test_session_close_stops_jobs_and_releases_unread_spools(tmp_path, profile):
+    from box_agent.agent_session import AgentSession
+    from box_agent.session_context import HostBindings, SessionOptions
+
+    config = session_config(tmp_path)
+    config.tools.enable_bash = True
+    session = await AgentSession.open(
+        config=config, host=HostBindings(llm_client=ToolThenAnswerLLM(), system_prompt="system"),
+        options=SessionOptions(profile=profile, workspace_dir=tmp_path, sandbox_mode=False),
+    )
+    registry = session.agent.tools["job_list"].job_registry
+    job = registry.register_job(kind="bash", label="unread", output_max_memory_bytes=1)
+    job.append_output(b"unread")
+    registry.settle(job.job_id, status="completed", cause="producer")
+    stream = job.output._stream
+    active = registry.start_coroutine_job(kind="test", label="live", coro_factory=asyncio.Event().wait)
+    await session.aclose()
+    assert active.status == "cancelled" and active.cause == "session_end"
+    assert stream.closed and not registry.list_jobs()
 
 
 @pytest.mark.asyncio
@@ -440,6 +463,50 @@ async def test_pending_smaller_model_can_be_replaced_before_the_next_prompt(tmp_
         assert state.pending_llm_binding is None
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.parametrize("restore", ["sdk", "resume_session", "load_session"])
+async def test_restored_child_cannot_delegate_but_can_continue(tmp_path, restore):
+    import base64
+    from contextlib import aclosing, closing
+
+    from box_agent.acp import BoxACPAgent
+    from box_agent.agent_session import AgentSession
+    from box_agent.events import ToolCallResult
+    from box_agent.session_context import HostBindings, SessionOptions
+    from box_agent.session_log import SessionLog
+    from box_agent.user_paths import state_path
+    from tests.test_acp import DummyConn
+
+    config = session_config(tmp_path)
+    config.tools.enable_sub_agent = True
+    child_id = "subagent-restored"
+    root = state_path("sessions")
+    SessionLog.create(root, session_id=child_id, cwd=tmp_path, parent_session="parent",
+                      origin="subagent", delegation_depth=1).close()
+    llm = ToolThenAnswerLLM()
+    if restore == "sdk":
+        with closing(SessionLog.open(root, session_id=child_id, cwd=tmp_path)) as log:
+            session = await AgentSession.open(
+                config=config, host=HostBindings(llm_client=llm, system_prompt="system", session_log=log),
+                options=SessionOptions(workspace_dir=tmp_path, resume_session_log=True, sandbox_mode=False),
+            )
+            async with aclosing(session):
+                assert {"sub_agent", "plugin_delegate"}.isdisjoint(session.agent.tools)
+                session.agent.restore_goal({"objective": "child objective", "status": "active"})
+                session.agent.add_user_message("Read the current goal.")
+                events = [event async for event in session.run_events(options=session.build_run_options(logger=None))]
+                goal = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_name == "goal_read")
+                assert goal.success and "child objective" in goal.content, goal.error
+                assert events[-1].final_content == "The task is complete."
+    else:
+        handle = "acp-v1-" + base64.urlsafe_b64encode(child_id.encode()).decode().rstrip("=")
+        async with aclosing(BoxACPAgent(DummyConn(), config, llm, [], "system")) as adapter:
+            await getattr(adapter, restore)(str(tmp_path), handle, sessionMode="general")
+            assert {"sub_agent", "plugin_delegate"}.isdisjoint(adapter._sessions[handle].agent.tools)
+            result = await adapter.prompt(handle, [{"type": "text", "text": "Read the current goal."}])
+            assert result.stopReason == "end_turn"
+    assert llm.calls == 2
 
 
 @pytest.mark.asyncio

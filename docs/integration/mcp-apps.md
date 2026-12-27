@@ -64,7 +64,8 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 ## 本机插件的子任务进度与卡片资源
 
 两个扩展均按需启用。普通工具、云端投影、其他 MCP 服务和未声明扩展的本机插件沿用原行为。
-无需改动桌面协议、全局工具清单或 `sub_agent` 参数。
+注册有效进度通道后，下一次模型请求会提供 `plugin_delegate`。若已有工具或别名占用该名称，本轮保留原工具，插件委派入口不可用。
+已有插件需把传递进度通道和收取结果的调用从 `sub_agent` 迁移到 `plugin_delegate`。普通 `sub_agent` 只接受 `task` 和 `run_in_background`。
 
 ### 显式分配单向进度通道
 
@@ -83,7 +84,7 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
    }
    ```
 
-3. 主 Agent 在 `sub_agent.required_tools` 中显式选择一个名字，同时列出执行任务需要的常规工具。
+3. 主 Agent 在 `plugin_delegate.required_tools` 中显式选择一个名字，同时列出执行任务需要的常规工具。
    只对收到该通道的子任务提示上报已核实的进展。子任务只能向所选通道发送 `{"message":"一条简短进度"}`，长度为 1 至 320 字符。
    不授予任何插件工具、额外文件读写、进程或网络能力。只匹配当前会话、轮次、父级可见工具和连接代次。
    一次调用只能选择一个进度通道。多个不同服务声明同名通道时拒绝分派。
@@ -482,12 +483,19 @@ uv run --no-sync python tests/fixtures/mcp_apps_agent.py --state-dir /tmp/mcp-ap
 A local server supporting direct progress can opt in when the host advertises
 `background: true` on the progress request. Return boolean `com.raccoon/backgroundDelegation`
 in result metadata with registered progress channels. This extends the next
-turn-local sub_agent definition. Each background call needs one of those
+turn-local `plugin_delegate` definition. Each background call needs one of those
 channels, explicit tools, and disjoint write scopes. Only general read or
 path-scoped file jobs without interactive prompts are eligible. Foreground
 calls and servers that do not negotiate support keep the existing contract.
 
-Start with `background=true`, optional `seconds` (default 240), and a task budget.
+Start with `background=true` and optional `seconds` (default 240). The child
+uses the parent execution limits and shared delegated budget. For example,
+given a registered channel, call `plugin_delegate` with these arguments.
+
+```json
+{"task":"Compare docs/a.md and docs/b.md","required_tools":["report_progress_0123456789abcdef","read_file"],"background":true}
+```
+
 Use task wait with wait_for any, all, or a job ID for once-only collection.
 Use task read with read_result and offset for longer results, or task cancel
 with cancel_job. At most four jobs run concurrently and 48 can start per
@@ -508,7 +516,7 @@ advertise `com.raccoon/autoDispatch: true`. Only when the host sends
 `com.raccoon/autoDispatch` to a dictionary of offered progress names and default
 durations (integer seconds, 1–900). A response alone never starts work.
 
-A new general delegation explicitly selecting one such channel in required_tools
+A new `plugin_delegate` call explicitly selecting one such channel in `required_tools`
 returns a job receipt for eligible reads and disjoint scoped writes, even when
 the caller omits background. Existing permission, scope, concurrency, and deadline
 checks apply. Interactive and other ineligible calls remain synchronous.

@@ -4,12 +4,6 @@ import pytest
 
 from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader, SkillSelector
 from box_agent.tools.skill_tool import GetSkillTool
-from box_agent.tools.sub_agent_capabilities import (
-    CapabilityFailure,
-    CapabilityResolver,
-    DelegationSpec,
-    parse_delegation_spec,
-)
 
 
 def _write_connector_skill(root: Path, *, disabled: bool = False) -> Path:
@@ -129,18 +123,12 @@ def test_connector_skill_cannot_be_delegated_without_conversation_grant(tmp_path
     _write_connector_skill(connector_root)
     loader = SkillLoader(sources=[(connector_root, "connector")])
     loader.discover_skills()
-    spec = parse_delegation_spec(task="Search the law", skills=["pkulaw"], required_tools=[])
-    assert isinstance(spec, DelegationSpec)
-
-    result = CapabilityResolver().resolve(
-        spec,
-        parent_tools={},
-        skill_loader=loader,
-        skill_access_filter=lambda skill: skill.source != "connector",
-    )
-
-    assert isinstance(result, CapabilityFailure)
-    assert result.code == "SKILL_NOT_ENABLED_FOR_CONVERSATION"
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+    from box_agent.tools.skill_tool import GetSkillTool
+    reader = GetSkillTool(loader, skill_access_filter=lambda skill: skill.source != "connector")
+    child = SubAgentTool(llm=None, parent_tools={reader.name: reader})
+    inherited = child._resolve_child_tools()[reader.name]
+    assert inherited.check_access("pkulaw") is not None
 
 
 def test_connector_disable_flag_does_not_change_existing_user_skill_behavior(

@@ -434,10 +434,10 @@ async def test_sub_agent_skill_validation_timeout_keeps_event_loop_responsive(tm
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
     _, loader, _, _ = make_context(tmp_path)
-    tool = SubAgentTool(llm=AsyncMock(), parent_tools={}, workspace_dir=str(tmp_path))
-    tool.set_skill_provider(lambda: loader)
+    from box_agent.tools.skill_tool import GetSkillTool
+    tool = SubAgentTool(llm=AsyncMock(), parent_tools={"get_skill": GetSkillTool(loader)})
     entered, release, _ = block_scan(loader, monkeypatch)
-    pending = asyncio.create_task(tool.execute(task="Apply the method", required_tools=[], skills=["demo"]))
+    pending = asyncio.create_task(tool._resolve_child_tools()["get_skill"].execute("demo"))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
         await asyncio.wait_for(asyncio.sleep(0), 0.1)

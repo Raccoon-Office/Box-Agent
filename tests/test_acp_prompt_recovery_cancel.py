@@ -66,6 +66,7 @@ async def test_cancel_during_runtime_recovery_returns_without_waiting_or_sending
         assert (await prompt(host, b, "peer while A restores", "peer-turn")).stop_reason == "end_turn"
 
         close_release.set()
+        cleanup_release.set()
         await asyncio.wait_for(asyncio.gather(*tuple(host._session_creation_tasks)), 5)
         assert a.session_id not in host._waking_prompts
         assert host._sessions[a.session_id] is not old
@@ -104,6 +105,7 @@ async def test_stopped_dormant_prompt_owns_background_restore_and_allows_later_r
         host._start_cancelled_retirement(a.session_id, old)
         await host._wait_for_retirement(a.session_id)
         assert a.session_id in host._dormant
+        cleanup_release.set()
         original = host._new_session_with_binding
         restoring = []
 

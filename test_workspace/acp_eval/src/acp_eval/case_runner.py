@@ -353,14 +353,13 @@ def _response_status(response: Mapping[str, Any]) -> str:
         return "error"
     stop_reason = result.get("stopReason")
     metadata = result.get("_meta", result.get("meta", {}))
-    if isinstance(metadata, Mapping):
-        if metadata.get("ok") is False or metadata.get("runStatus") == "error":
-            return "error"
-        if metadata.get("completed") is False:
-            return "incomplete"
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    if metadata.get("ok") is False or metadata.get("runStatus") == "error":
+        return "error"
     if stop_reason == "cancelled":
         return "cancelled"
-    if stop_reason in {"max_tokens", "max_turn_requests"}:
+    if metadata.get("completed") is False or stop_reason in {"max_tokens", "max_turn_requests"}:
         return "incomplete"
     return "completed"
 
@@ -678,12 +677,7 @@ async def _run_process(
                     )
                 )
             process_recorder.write("process.stop_requested", initiator="capture")
-            state.process_exit_code = await stop_process(
-                process,
-                process_recorder,
-                natural_exit_seconds=0.5,
-                term_seconds=1.0,
-            )
+            state.process_exit_code = await stop_process(process, process_recorder, term_seconds=1.0)
     except Exception as error:
         state.acp_status = "error"
         state.error = f"{type(error).__name__}: {error}"

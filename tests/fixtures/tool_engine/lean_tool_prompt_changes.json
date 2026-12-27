@@ -39,45 +39,6 @@
       "after": "Python code to execute. Keep this under 8,000 characters. For large generated static content such as HTML/CSS/JS, shared styles, JSON manifests, templates, base64, or file bodies, do not inline the body in execute_code; use ordered write_file chunks using chunk_index/final unless Python processing is actually required. Use %pip install <pkg> to install packages."
     }
   ],
-  "bash": [
-    {
-      "path": [
-        "description"
-      ],
-      "before": "Execute bash commands for builds, tests, git, scripts and processes. Foreground timeout (default: 300, max: 1200) in seconds. Background starts return a bash_id for bash_output and bash_kill.\nCall directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.\nUse only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action=\"ensure\"); join an active installation. Do not use or install alternate runtimes. Example: \"$BOX_AGENT_PYTHON\" -u -m http.server 0 --bind 127.0.0.1.\nIf the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.\nRead text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with find . -mindepth 1 -maxdepth 1 -print.\nDo not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request.\nOutside scratch, declare temporary_files before creation. Only unchanged, unpublished files qualify for cleanup by exact path without command confirmation.\nUse && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures.",
-      "after": "Execute bash commands. Foreground seconds (default: 300, max: 1200). Background returns bash_id for bash_output and bash_kill.\nCall directly for clear commands and targets, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.\nUse only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or use local_environment(action=\"ensure\"). Join active installs. Do not use or install alternate runtimes. Example: \"$BOX_AGENT_PYTHON\" -u -m http.server 0 --bind 127.0.0.1.\nIf the user forbids installation, avoid provisioning including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed.\nRead via read_file. For searches use glob/grep when available or search_files. Use bash rg only for specialized operations like counts. List with find . -mindepth 1 -maxdepth 1 -print.\nDo not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request.\nOutside scratch, declare temporary_files before creation. Only unchanged, unpublished files qualify for cleanup by exact path without command confirmation.\nUse && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."
-    },
-    {
-      "path": [
-        "input_schema",
-        "properties",
-        "timeout",
-        "description"
-      ],
-      "before": "Optional: Timeout in seconds (default: 300, max: 1200). Only applies to foreground commands.",
-      "after": "Foreground timeout in seconds."
-    },
-    {
-      "path": [
-        "input_schema",
-        "properties",
-        "run_in_background",
-        "description"
-      ],
-      "before": "Optional: Set to true to run the command in the background. Use this for long-running commands like servers. You can monitor output using bash_output tool.",
-      "after": "Run in background, e.g. servers."
-    },
-    {
-      "path": [
-        "input_schema",
-        "properties",
-        "lifetime",
-        "description"
-      ],
-      "before": "Optional background-process lifetime. 'turn' (default) is for the agent's own checks, such as previewing a page it built: bash_kill it as soon as the check is done; anything left is reclaimed when the turn ends. Use 'runtime' only when the user explicitly wants to use the service or command after the final response (e.g. 'start it so I can look'): after validating, close only the automation browser and keep the shell running; the final response gives the URL and bash_id and says it runs until bash_kill, a Box-Agent restart or client exit. Fully consumed, completed shell history is limited to the most recent 128 records per runtime.",
-      "after": "For checks use turn and bash_kill promptly. Remaining turn jobs stop at turn end. Use runtime only for explicit post-reply use. Validate, close only the automation browser, leave the service running and report URL, bash_id and lifetime (until bash_kill, Box-Agent restart or client exit). Only the last 128 fully consumed completed records are retained per runtime."
-    }
-  ],
   "read_file": [
     {
       "path": [

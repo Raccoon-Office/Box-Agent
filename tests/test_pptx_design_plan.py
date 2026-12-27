@@ -172,8 +172,9 @@ def test_explicit_portfolio_style_sends_relevant_design_candidates(design_case, 
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     handoff = json.loads(prepared.stdout)
     task = handoff["designer_task"]
-    assert task["required_tools"] == ["read_file", "search_files"]
-    assert task["budget"] == {"max_steps": 24, "max_tool_calls": 48}
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+    assert set(task) == {"task"}
+    assert SubAgentTool(llm=None, parent_tools={}).prepare_arguments(task)[1] is None
     assert handoff["designer_brief"] in task["task"]
     assert str(SKILL / "references/design-role.md") in task["task"]
     assert "Do not return image_plan" in task["task"]
@@ -502,16 +503,10 @@ def test_complete_theme_presets_preserve_non_default_composition_choices(design_
     assert deck["design"] == {"version": 2, "family": "analytical-exhibit", "variant": "decision-board"}
 
 
-def test_designer_handoff_uses_a_tool_capable_loop_for_catalog_reads():
-    import re
-    from box_agent.tools.sub_agent_capabilities import parse_delegation_spec, DelegationSpec
-
+def test_designer_handoff_uses_the_current_tool_schema():
     instructions = (SKILL / "SKILL.md").read_text()
-    tools = json.loads(re.search(r'required_tools: (\[[^\]]+\])', instructions)[1])
-    parsed = parse_delegation_spec(task="Read the role and designer input; produce a design plan", required_tools=tools)
-    assert isinstance(parsed, DelegationSpec)
-    assert parsed.strategy == "general_loop"
-    assert "read_file" in parsed.required_tools
+    assert "required_tools" not in instructions
+    assert "max_tool_calls" not in instructions
 
 
 def test_designer_input_catalog_records_are_readable_with_file_pagination(design_case):
