@@ -30,7 +30,7 @@
     "aliases": [],
     "schema": {
       "name": "todo_write",
-      "description": "Track multi-step work in a user-visible task list.\n\nUse 'create' to append tasks and 'update' to modify existing tasks by ID. On create, supply task and status but omit id. Mark a task in_progress before starting it and completed once verified. Tasks running concurrently can all be in_progress. Update related tasks together. Provide a reason for blocked or cancelled tasks. Only call this tool when the list changes.",
+      "description": "Create and update a user-visible task list for multi-step work.\n\nUse 'create' to append tasks and 'update' to modify existing tasks by ID. Mark a task in_progress before starting it and completed once verified. Tasks running concurrently can all be in_progress. Update related tasks together. Provide a reason for blocked or cancelled tasks. Only call this tool when the list changes.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,

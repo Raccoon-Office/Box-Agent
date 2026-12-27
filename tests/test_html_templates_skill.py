@@ -108,3 +108,17 @@ def test_phone_preview_exposes_default_layout_without_viewport_meta(tmp_path: Pa
     assert desktop["layoutWidth"] == desktop["width"]
     assert phone["layoutWidth"] > phone["width"]
     assert not phone["overflow"]
+
+
+@pytest.mark.parametrize("profile", [[], ["soft-editorial"]])
+def test_standalone_check_accepts_citations_but_rejects_remote_assets(tmp_path, profile):
+    page = tmp_path / "page.html"
+    command = [sys.executable, str(WEB / "scripts/check_html.py"), str(page), *profile,
+               "--standalone", "--require", "资料来源"]
+    body = '<a href="https://example.org/report">资料来源</a>'
+    page.write_text(body, encoding="utf-8")
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert ("Matched palette" in result.stdout) == bool(profile)
+    page.write_text(body + '<img src="https://example.org/chart.png">', encoding="utf-8")
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 1 and "Inline linked resources" in result.stderr
