@@ -13,7 +13,7 @@ from ..session_log import run_session_write
 from ..execution_profile import is_skill_blocked
 from ..skill_dependencies import SkillDependencyError
 from .base import Tool, ToolResult, ToolInvocationContext
-from .skill_loader import SKILL_USAGE_GUIDANCE, Skill, SkillLoader, SkillSource, SkillValidation
+from .skill_loader import SKILL_USAGE_GUIDANCE, SkillLoader, SkillSource, SkillValidation
 
 
 class GetSkillTool(Tool):
@@ -107,17 +107,7 @@ class GetSkillTool(Tool):
             allow_setup=self.allow_component_setup, skip_video=self.skip_video_generation,
         )
 
-    def _filter_allows(self, skill: Skill) -> bool:
-        if self.skill_access_filter is None:
-            return True
-        try:
-            return self.skill_access_filter(skill)
-        except Exception:
-            # A failed host policy check withholds only this Skill.
-            return False
-
-    def check_access(self, skill_name: str, *, catalog=None, refresh: bool = True,
-                     caller: bool = False) -> ToolResult | None:
+    def check_access(self, skill_name: str, *, catalog=None, refresh: bool = True) -> ToolResult | None:
         """Check this reader's current scope without reading or recording a body."""
         from ..skill_dependencies import resolve_required_skills, SkillDependencyError
 
@@ -132,12 +122,6 @@ class GetSkillTool(Tool):
             return ToolResult(success=False, error=(
                 f"Skill '{name}' is disabled by the active execution profile unless the user explicitly requests it. "
                 "Continue with bounded direct work and do not retry loading this Skill."))
-        if caller and declared is None:
-            # A host reference has no local graph, but still needs a session grant.
-            skill = Skill(name=name, description="", content="", source="caller", skill_path=None)
-            if not self._filter_allows(skill):
-                return ToolResult(success=False, error=f"Skill '{name}' is not enabled for this conversation.")
-            return None
         loader = catalog or self.skill_loader
         requirement = self.component_requirement(name, catalog=loader)
         if requirement is not None:
@@ -154,32 +138,23 @@ class GetSkillTool(Tool):
                                     self.explicitly_allowed_skill_names):
                     return ToolResult(success=False, error=f"Required Skill '{skill.name}' is disabled by the active execution profile.")
                 # Session grants use the exact selector, even when two Skills share a declared name.
-                if not self._filter_allows(skill):
+                if self.skill_access_filter is not None and not self.skill_access_filter(skill):
                     return ToolResult(success=False, error=(
                         f"Skill '{skill.name}' is not enabled for this conversation. "
                         "Connector Skills can only be enabled through the conversation connector picker."
                     ))
         return None
 
-    def _reader_runtime(self, reader):
+    def _read(self, skill_name: str, *, reader=None, **kwargs: Any) -> ToolResult:
         from ..skill_runtime import SkillRuntime
 
-        owner = getattr(reader, "__self__", None)
-        references = getattr(owner, "references", None)
-        return (getattr(references, "runtime", None) or getattr(owner, "runtime", None)
-                or (owner if isinstance(owner, SkillRuntime) else None)
-                or SkillRuntime(self.skill_loader))
-
-    def _read(self, skill_name: str, *, reader=None, **kwargs: Any) -> ToolResult:
-        name = skill_name.strip()
-        runtime = self._reader_runtime(reader)
-        caller = any(record.name == name and record.source == "caller" for record in getattr(runtime, "read_facts", ()))
-        denied = check_skill_reader_access(self, name, caller=caller)
+        denied = self.check_access(skill_name)
         if denied is not None:
             return denied
+        name = skill_name.strip()
         # Legacy preload hashes are not evidence that text survives in this
         # request. Only the session reader can issue a verified reuse receipt.
-        read = reader or runtime.read
+        read = reader or SkillRuntime(self.skill_loader).read
         return read(name, **kwargs)
 
     async def execute(self, skill_name: str, offset: int = 0, limit: int | None = None,
@@ -190,7 +165,11 @@ class GetSkillTool(Tool):
         from ..skill_runtime import SkillRuntime
 
         name = skill_name.strip()
-        runtime = self._reader_runtime(reader)
+        owner = getattr(reader, "__self__", None)
+        references = getattr(owner, "references", None)
+        runtime = (getattr(references, "runtime", None) or getattr(owner, "runtime", None)
+                   or (owner if isinstance(owner, SkillRuntime) else None)
+                   or SkillRuntime(self.skill_loader))
         callers = runtime._caller_references((name,)) if isinstance(runtime, SkillRuntime) else {}
         validation = await self.skill_loader.avalidate_references(() if callers else (name,), allow_stale=False)
         if validation.timed_out and self.skill_loader.defer_external and not callers:
@@ -201,9 +180,7 @@ class GetSkillTool(Tool):
                 return ToolResult(success=False, error="Skill scope validation did not finish; retry later.",
                                   raw_output={"code": "SKILL_VALIDATION_TIMEOUT"})
             validation = SkillValidation(callers, validation.catalog, validation.timed_out)
-        denied = check_skill_reader_access(
-            self, name, catalog=validation.catalog, refresh=False, caller=bool(callers),
-        )
+        denied = self.check_access(name, catalog=validation.catalog, refresh=False)
         if denied is not None:
             return denied
         try:
@@ -222,27 +199,6 @@ class GetSkillTool(Tool):
     async def _invoke_validated(self, arguments: dict[str, Any], *,
                                 context: ToolInvocationContext | None) -> ToolResult:
         return await self._aread(**arguments, reader=context.skill_reader if context is not None else None)
-
-
-def check_skill_reader_access(
-    reader: GetSkillTool, skill_name: str, *, caller: bool = False, catalog=None, refresh: bool = True,
-) -> ToolResult | None:
-    """Keep directory reads on the original host policy hook."""
-    check = reader.check_access
-    if caller:
-        try:
-            inspect.signature(check).bind_partial(caller=True)
-        except (TypeError, ValueError):
-            # Legacy overrides only know catalog Skills. A memory-only reference
-            # still needs the reader's scope, execution profile and host filter.
-            if refresh:
-                reader.skill_loader.maybe_reload()
-            declared = (catalog or reader.skill_loader).get_skill(skill_name.strip(), include_disabled=True)
-            if declared is None:
-                return GetSkillTool.check_access(reader, skill_name, catalog=catalog, refresh=False, caller=True)
-        else:
-            return check(skill_name, catalog=catalog, refresh=refresh, caller=True)
-    return check(skill_name, catalog=catalog, refresh=refresh)
 
 
 def create_skill_tools(

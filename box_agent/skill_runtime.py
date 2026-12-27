@@ -3,28 +3,22 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, MutableMapping, MutableSequence
+from collections.abc import Callable, MutableMapping, MutableSequence
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 from hashlib import sha256
 from types import SimpleNamespace
-from uuid import uuid4
 
+from .execution_profile import is_skill_blocked
 from .skill_dependencies import SkillDependencyError, resolve_required_skills
 from .skill_state import SkillReferenceSnapshot, SkillRead, SkillSessionState
-from .skill_restore import (
-    DeliveredSkillRevision, invalid_restore, recover_available_records, validate_restore_records,
-)
+from .skill_restore import invalid_restore, recover_available_records, validate_restore_records
 from .tools.base import ToolResult
-from .tools.skill_tool import check_skill_reader_access
-from .skill_context import (
-    SkillReferenceContext, compacted_skill_locators, has_compacted_skill_reference,
-    materialized_skill_key, read_reference, render_reference,
-)
+from .skill_context import compacted_skill_locators, has_compacted_skill_reference, read_reference, render_reference
 
 from box_agent.tools.skill_loader import (
-    SKILL_USAGE_GUIDANCE, SKILL_VALIDATION_TIMEOUT_SECONDS, SkillLoader, SkillValidation,
+    SKILL_USAGE_GUIDANCE, SKILL_VALIDATION_TIMEOUT_SECONDS, Skill, SkillLoader, SkillValidation,
 )
 from box_agent.tools.skill_preload import (
     AutoLoadedSkillsPrompt,
@@ -44,11 +38,9 @@ class SkillRuntime:
         self.state = SkillSessionState()
         self.turn_deliveries: dict[str, dict[str, Any]] = {}
         self._compaction_candidates: set[str] = set()
-        self._pending_materialized_messages: dict[int | str, Any] = {}
+        self._pending_materialized_messages: list[Any] = []
         self._restore_pending: tuple[str, ...] = ()
         self._restoring: tuple[str, ...] = ()
-        self._explicit_restore_names: frozenset[str] = frozenset()
-        self._deferred_restore_explicit = False
         self._restore_diagnostics: dict[str, str] = {}
         self._legacy_system_suffix = ""
         self._legacy_system_suffixes: tuple[str, ...] = ()
@@ -96,8 +88,7 @@ class SkillRuntime:
         locators = compacted_skill_locators(messages)
         demoted = {
             name for name, entry in locators.items()
-            if name not in self._explicit_restore_names
-            and (record := self.state.reads.get(name)) is not None and record.delivered_complete
+            if (record := self.state.reads.get(name)) is not None and record.delivered_complete
             and all(entry.get(key) == getattr(record, key) for key in ("revision", "source", "path"))
         }
         self._restore_pending = tuple(name for name in self._restore_pending if name not in demoted)
@@ -141,26 +132,36 @@ class SkillRuntime:
     def select(self, names: list[str] | tuple[str, ...]) -> None:
         self.state.selected = tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
 
-    def allows_reference(self, reader: Any, name: str) -> bool:
+    def allows_replay(self, reader: Any, name: str) -> bool:
+        """Authorize retained bodies and optional replay without changing explicit delivery."""
+        from .tools.skill_tool import GetSkillTool
+
         record = self.state.reads.get(name)
         caller = record is not None and record.source == "caller"
         validation = self._reference_validation
         timed_out = validation is not None and validation.timed_out
-        selected = name in self.selected_names
-        first_input = selected and record is None
         if reader is None:
-            # Hosts may supply input without exposing get_skill. A loader alone
-            # does not authorize replay of an earlier tool read.
-            return caller or first_input or (
-                self.loader is not None and not timed_out and (selected or name in self.restoring_names)
-            )
-        if timed_out and not first_input:
+            return caller or (self.loader is not None and not timed_out
+                              and (name in self.selected_names or name in self.restoring_names))
+        if not caller and timed_out:
             return False
-        return check_skill_reader_access(
-            reader, name, caller=caller, catalog=validation.catalog if validation else None, refresh=validation is None,
-        ) is None
+        try:
+            if caller and type(reader).check_access is GetSkillTool.check_access:
+                if is_skill_blocked(name, reader.blocked_skill_names, reader.explicitly_allowed_skill_names):
+                    return False
+                if reader.allowed_skill_names is not None and name not in reader.allowed_skill_names:
+                    return False
+                return reader.skill_access_filter is None or reader.skill_access_filter(Skill(
+                    name=name, description="", content="", source="caller", skill_path=None,
+                ))
+            return reader.check_access(
+                name, catalog=validation.catalog if validation else None, refresh=validation is None,
+            ) is None
+        except Exception:
+            # A host policy failure denies this body without interrupting the request.
+            return False
 
-    def materialize_selected_messages(self, messages: list[Any], *, reader: Any = None) -> tuple[tuple[str, str], ...]:
+    def materialize_selected_messages(self, messages: list[Any]) -> tuple[tuple[str, str], ...]:
         """Return durable runtime messages for explicitly selected Skills.
 
         Selection is resolved at the user-message boundary so the request
@@ -189,12 +190,8 @@ class SkillRuntime:
         # restored references retain their existing deferred-delivery path,
         # even if a later host activate/select also names them this turn.
         pending_restore = set(self._restore_pending) | set(self._restoring)
-        # A fresh host selection without a reader is new input. Persistent
-        # selections and sessions with a reader still honor the old locator.
-        locators = compacted_skill_locators(messages, pending_inputs=self.read_facts)
         for name in self.state.selected:
-            first_input = reader is None and name not in self.state.reads
-            if name in pending_restore or (name in locators and not first_input):
+            if name in pending_restore:
                 continue
             try:
                 skill = self.resolve_reference(name)
@@ -218,12 +215,10 @@ class SkillRuntime:
                 }
                 materialized.append((name, render_reference(diagnostic, message)))
                 continue
-            if not self.allows_reference(reader, name):
-                continue
             prompt = skill.prompt
             revision = skill.revision
             if ((name, revision, skill.source, skill.path) in existing
-                    or (name not in locators and has_compacted_skill_reference(messages, skill))):
+                    or has_compacted_skill_reference(messages, skill)):
                 continue
             lines = prompt.splitlines(keepends=True)
             metadata = skill.reference_metadata(offset=0, reason="explicit")
@@ -270,71 +265,14 @@ class SkillRuntime:
             self.record_observation(snapshot, metadata)
             self.turn_deliveries[name] = dict(metadata)
 
-    def restore_materialized_inputs(
-        self, messages: list[Any], delivered: frozenset[DeliveredSkillRevision],
-    ) -> None:
-        """Rebuild v1 delivery guards from the same log prefix as the messages."""
-        self._pending_materialized_messages.clear()
-        for message in messages:
-            if message.role != "user" or message.source != "runtime" or not isinstance(message.content, str):
-                continue
-            parsed = read_reference(message.content)
-            if parsed is None:
-                continue
-            meta, _ = parsed
-            name = meta.get("name")
-            if meta.get("kind") != "runtime_skill_instructions" or not isinstance(name, str):
-                continue
-            # Legacy facts may omit either field. Match every field they did supply.
-            source, path = meta.get("source"), meta.get("path")
-            if all(key not in meta or isinstance(meta[key], str) for key in ("source", "path")) and any(
-                (name, meta["revision"], origin, location) in delivered
-                for origin in (source, None) for location in (path, None)
-            ):
-                continue
-            self.defer_materialized_acknowledgement([message])
-
     def defer_materialized_acknowledgement(self, messages: list[Any]) -> None:
-        for message in messages:
-            key = materialized_skill_key(message)
-            if key is None:
-                key = message._materialized_skill_id = uuid4().hex
-            self._pending_materialized_messages[key] = message
+        self._pending_materialized_messages = list(messages)
 
-    def acknowledge_pending_materialized(
-        self, *, request_messages: list[Any] | None = None, history_messages: list[Any] | None = None,
-    ) -> None:
-        pending = self._pending_materialized_messages
-        if not pending:
-            return
-        if request_messages is None:
-            self.acknowledge_materialized_messages(list(pending.values()))
-            pending.clear()
-            return
-        # A compacted receipt still occupies the original position. Only the
-        # unchanged body counts here. Projected prefixes have their own budget.
-        delivered = []
-        for message in request_messages:
-            original = pending.get(materialized_skill_key(message))
-            if original is None:
-                continue
-            # Additional references/status can wrap the original in a text block.
-            content = message.content
-            if content == original.content or (isinstance(content, list) and any(
-                block.get("type") == "text" and block.get("text") == original.content for block in content
-            )):
-                delivered.append(original)
-        self.acknowledge_materialized_messages(delivered)
-        for message in delivered:
-            pending.pop(materialized_skill_key(message), None)
-        if pending and history_messages is not None:
-            # Compaction may have cut the input or committed an omission receipt.
-            # A receipt in the provider copy alone must never retire protection.
-            retained = {materialized_skill_key(m): m for m in history_messages
-                        if materialized_skill_key(m) in pending}
-            for key, original in list(pending.items()):
-                if key not in retained or retained[key] == SkillReferenceContext.compact_reference_message(original):
-                    del pending[key]
+    def acknowledge_pending_materialized(self) -> None:
+        if self._pending_materialized_messages:
+            messages = self._pending_materialized_messages
+            self._pending_materialized_messages = []
+            self.acknowledge_materialized_messages(messages)
 
     def deactivate_reference(self, name: str) -> bool:
         """Withdraw an active or pending host reference without editing history."""
@@ -345,19 +283,15 @@ class SkillRuntime:
         self.select([item for item in self.state.selected if item != name])
         self._restore_pending = tuple(item for item in self._restore_pending if item != name)
         self._restoring = tuple(item for item in self._restoring if item != name)
-        self._explicit_restore_names -= {name}
         self._restore_diagnostics.pop(name, None)
         self._deferred_restore_records = [row for row in self._deferred_restore_records if row.get("name") != name]
         self.turn_deliveries.pop(name, None)
         return removed
 
-    def clear_references(self, *, preserve_pending_inputs: bool = False) -> None:
-        if not preserve_pending_inputs:
-            self._pending_materialized_messages.clear()
+    def clear_references(self) -> None:
         self.state = SkillSessionState()
         self._compaction_candidates.clear()
         self._restore_pending = self._restoring = ()
-        self._explicit_restore_names = frozenset()
         self._restore_diagnostics.clear()
         self._deferred_restore_records = []
         self.turn_deliveries.clear()
@@ -422,14 +356,7 @@ class SkillRuntime:
             self.session_log.append("skill/change", {"skills": self.log_records()})
             self.session_log.flush()
 
-    def mark_explicit_restore(self, names: Iterable[str]) -> None:
-        """Mark host-requested restores without changing the legacy restore hook."""
-        if self._deferred_restore_records:
-            self._deferred_restore_explicit = True
-        else:
-            self._explicit_restore_names = frozenset(names).intersection(self.state.reads)
-
-    def restore_records(self, records: list[dict[str, Any]], *, explicit: bool = False) -> None:
+    def restore_records(self, records: list[dict[str, Any]]) -> None:
         """Resolve current valid references atomically, without rewriting history.
 
         Historical hashes describe the original read. An upgrade may change
@@ -446,7 +373,6 @@ class SkillRuntime:
         ):
             # Temporary I/O unavailability is not evidence that restoration
             # records are invalid. Retry against the next request's batch.
-            self._deferred_restore_explicit = explicit
             self._deferred_restore_records = [dict(row) for row in records
                                              if isinstance(row, dict) and isinstance(row.get("name"), str)]
             return
@@ -504,7 +430,6 @@ class SkillRuntime:
                                        sequence=max((item.order for item in restored.values()), default=0))
         self._restore_diagnostics = diagnostics
         self._restore_pending = tuple(restored)
-        self._explicit_restore_names = frozenset(restored) if explicit else frozenset()
         self._restore_history_pending = bool(restored)
         self._restoring = ()
         self._restore_generation += 1
@@ -538,11 +463,7 @@ class SkillRuntime:
             current = self.state
             pending = self._restore_pending
             diagnostics = self._restore_diagnostics
-            explicit_names = self._explicit_restore_names
-            explicit = self._deferred_restore_explicit
             self.restore_records(self._deferred_restore_records)
-            if explicit:
-                self.mark_explicit_restore(names)
             if not self._deferred_restore_records:
                 # Recovery must not roll back references selected/read while
                 # source validation was unavailable, including caller text.
@@ -559,7 +480,6 @@ class SkillRuntime:
                 self._restore_pending = tuple(dict.fromkeys((
                     *(name for name in pending if name not in names), *self._restore_pending,
                 )))
-                self._explicit_restore_names |= explicit_names - names
                 self._restore_diagnostics = {**{name: notice for name, notice in diagnostics.items() if name not in names},
                                              **self._restore_diagnostics}
                 self._restoring = self._restore_pending
@@ -605,10 +525,6 @@ class SkillRuntime:
     @property
     def restoring_names(self) -> tuple[str, ...]:
         return self._restoring
-
-    @property
-    def explicit_restore_names(self) -> frozenset[str]:
-        return self._explicit_restore_names
 
     @property
     def restore_diagnostics(self) -> dict[str, str]:
@@ -691,19 +607,16 @@ class SkillRuntime:
         self.turn_deliveries[snapshot.name] = dict(metadata)
         if metadata.get("complete"):
             self._restore_pending = tuple(name for name in self._restore_pending if name != snapshot.name)
-            self._explicit_restore_names -= {snapshot.name}
 
     def record_request_delivery(self, snapshot: SkillReferenceSnapshot, metadata: dict[str, Any], *, reason: str) -> None:
         """Record a logged request while retaining retryable restoration work."""
         pending = self._restore_pending
-        explicit_names = self._explicit_restore_names
         try:
             self.record_delivery(snapshot, metadata, reason=reason)
         finally:
             # A partial batch or failed provider call must not consume a
             # subset of the methods needed by the next retry.
             self._restore_pending = pending
-            self._explicit_restore_names = explicit_names
 
     def prepare_request_confirmation(self, snapshots: tuple[SkillReferenceSnapshot, ...]) -> Callable[[], None]:
         """Confirm only the restored revisions actually used by this response."""
@@ -720,7 +633,6 @@ class SkillRuntime:
                     confirmed.add(snapshot.name)
                     self.record_observation(snapshot, {"offset": 0, "end_offset": len(snapshot.prompt.splitlines())})
             self._restore_pending = tuple(name for name in self._restore_pending if name not in confirmed)
-            self._explicit_restore_names -= confirmed
 
         return confirm
 
@@ -745,6 +657,8 @@ class SkillRuntime:
 
     def read(self, name: str, **kwargs: Any) -> ToolResult:
         """Standalone compatibility read; request state belongs to its Context."""
+        from .skill_context import SkillReferenceContext
+
         return SkillReferenceContext(self).read(name, **kwargs)
 
     def _metadata(self, skill: Any, prompt: str, *, offset: int, reason: str) -> dict[str, Any]:

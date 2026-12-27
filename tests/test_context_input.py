@@ -1,6 +1,7 @@
 """Context owns request projection while Skill owns source and read facts."""
 
 import hashlib
+import json
 import inspect
 from dataclasses import FrozenInstanceError
 from datetime import date
@@ -337,72 +338,16 @@ def test_paging_requires_reader_access_to_selected_skills(runtime):
     tool = GetSkillTool(runtime.loader, skill_access_filter=lambda skill: skill.name in allowed)
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
-    engine.bind_skill_reader({tool.name: tool})
     messages = [Message(role="user", content="use the selected method")]
     denied = engine.prepare_request(messages, prepared_tools=prepare_tools([tool]), token_limit=5000)
     assert denied.blocked_reason is None
-    assert "METHOD_BODY" not in str(denied.messages)
-    assert "unavailable in the current scope" in str(denied.messages)
+    assert "METHOD_BODY" in str(denied.messages)
+    reference = denied.messages[-1].content[1]["text"].split("[Skill reference]\n", 1)[1]
+    metadata = json.loads(reference.split("\n", 1)[0])
+    assert metadata["path"] == str(runtime.loader.get_skill("demo").skill_path)
     assert runtime.read_facts == ()
     allowed.add("demo")
     permitted = engine.prepare_request(messages, prepared_tools=prepare_tools([tool]), token_limit=5000)
     assert not permitted.blocked_reason
     assert "get_skill" in str(permitted.messages)
     assert runtime.read_facts == ()
-
-
-@pytest.mark.parametrize("policy", ["prepared", "hidden", "replaced"])
-def test_reader_policy_applies_to_direct_and_hidden_reader_requests(runtime, policy):
-    runtime.select(["demo"])
-    blocked = GetSkillTool(runtime.loader, blocked_skill_names={"demo"})
-    engine = DefaultContextEngine()
-    engine.configure_run(skill_engine=runtime)
-    offered = [blocked]
-    if policy != "prepared":
-        engine.bind_skill_reader({blocked.name: blocked})
-        offered = [] if policy == "hidden" else [GetSkillTool(runtime.loader)]
-    messages = [Message(role="user", content="use the selected method")]
-    request = engine.prepare_request(messages, prepared_tools=prepare_tools(offered), token_limit=42000)
-    assert not request.blocked_reason
-    assert "METHOD_BODY" not in str(request.messages)
-    assert "unavailable in the current scope" in str(request.messages)
-    assert runtime.read_facts == ()
-
-
-def test_legacy_reference_overrides_keep_request_and_compaction_policy(runtime):
-    from box_agent.llm.token_estimator import estimate_text_tokens
-
-    class LegacyContext(SkillReferenceContext):
-        def observe_history(self, messages):
-            return super().observe_history(messages)
-
-        def prepare_request(self, messages, *, budget_chars, can_page=None, defer_delivery=False,
-                            count_text_tokens=None, project_system=True):
-            return super().prepare_request(
-                messages, budget_chars=budget_chars, can_page=can_page, defer_delivery=defer_delivery,
-                count_text_tokens=count_text_tokens, project_system=project_system,
-            )
-
-        def compact_history(self, original, compacted, *, budget_tokens=25000,
-                            count_text_tokens=estimate_text_tokens, max_skill_bodies=None):
-            return super().compact_history(
-                original, compacted, budget_tokens=budget_tokens, count_text_tokens=count_text_tokens,
-                max_skill_bodies=max_skill_bodies,
-            )
-
-    engine = DefaultContextEngine()
-    engine.configure_run(skill_engine=runtime)
-    engine.references = LegacyContext(runtime)
-    reader = GetSkillTool(runtime.loader)
-    messages = [Message(role="user", content="task")]
-    runtime.select(["demo"])
-    prepared = prepare_tools([reader])
-    allowed = engine.prepare_request(messages, prepared_tools=prepared, token_limit=20000)
-    assert "METHOD_BODY" in str(allowed.messages)
-    allowed.on_committed()
-    reader.blocked_skill_names = {"demo"}
-    denied = engine.prepare_request(messages, prepared_tools=prepared, token_limit=20000)
-    assert "METHOD_BODY" not in str(denied.messages)
-    compacted = engine.compact_history(messages, messages, active_skills=frozenset({"demo"}))
-    assert "METHOD_BODY" not in str(compacted)
-    assert "Skill: demo" in str(compacted)

@@ -472,7 +472,6 @@ async def test_restore_timeout_preserves_records_for_next_request(tmp_path, monk
         await finish_worker(loader, release)
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
-    engine.bind_skill_reader({"get_skill": GetSkillTool(loader)})
     result = await prepare(engine)
     assert "OLD_METHOD" in json.dumps([message.model_dump() for message in result.messages])
     assert runtime.log_records()[0]["name"] == "demo"

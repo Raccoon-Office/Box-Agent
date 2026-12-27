@@ -25,6 +25,7 @@ from .events import (
     DoneEvent,
     ErrorEvent,
     InjectedMessageEvent,
+    LLMOutputEvent,
     LogFileEvent,
     MemoryProposalEvent,
     PermissionRequestEvent,
@@ -794,19 +795,10 @@ class Agent:
         if callable(bind_interface):
             bind_interface(self.tool_interface_version)
 
-    def _restore_session_messages(self, projection: SessionProjection) -> None:
-        self.messages[:] = [self.messages[0], *projection.messages]
-        if not self.stable_prefix:
-            restore_inputs = getattr(self.skill_runtime, "restore_materialized_inputs", None)
-            if callable(restore_inputs):
-                restore_inputs(
-                    self.messages, getattr(projection, "delivered_skill_revisions", frozenset()),
-                )
-
     def restore_session_projection(self, projection: SessionProjection) -> None:
         """Restore durable session facts without writing new history."""
         self._pending_skill_restore = []
-        self._restore_session_messages(projection)
+        self.messages[:] = [self.messages[0], *projection.messages]
         self._memory_browser_target = None
         self._pending_tool_restore_notice = self.mcp_tool_exposure is not None and any(
             (message.name == "tool_descriptions" and not is_tool_catalog(message.content)) or
@@ -996,14 +988,7 @@ class Agent:
         return removed
 
     def clear_active_skill_instructions(self) -> None:
-        # Clearing active Skills leaves prewritten v1 inputs in history.
-        import inspect
-
-        clear_refs = self.skill_runtime.clear_references
-        if "preserve_pending_inputs" in inspect.signature(clear_refs).parameters:
-            clear_refs(preserve_pending_inputs=True)
-        else:
-            clear_refs()
+        self.skill_runtime.clear_references()
         self._pending_skill_restore = []
         self._persist_active_skills()
 
@@ -1029,9 +1014,6 @@ class Agent:
             {"name": name, "prompt": prompt, "sha256": historical_hash, "loadOrder": order}
             for name, prompt, historical_hash, order in skills
         ])
-        mark_explicit = getattr(self.skill_runtime, "mark_explicit_restore", None)
-        if callable(mark_explicit):
-            mark_explicit(name for name, *_ in skills)
         self._pending_skill_restore = []
         self._sync_child_system_prompt()
 
@@ -1054,7 +1036,7 @@ class Agent:
                 projection = replay() if callable(replay) else None
                 if projection is None:
                     raise RuntimeError("session log is not configured")
-                self._restore_session_messages(projection)
+                self.messages[:] = [self.messages[0], *projection.messages]
                 self._session_surface_replay_failed = False
             except Exception as exc:
                 raise SessionLogReplayError(
@@ -1169,16 +1151,7 @@ class Agent:
         # The resulting runtime message becomes ordinary durable history, so
         # ContextEngine does not need to rediscover Skill bodies per request.
         materialize = getattr(self.skill_runtime, "materialize_selected_messages", None)
-        materialized = ()
-        if callable(materialize) and not self.stable_prefix:
-            import inspect
-            from .tools.skill_tool import GetSkillTool
-
-            if "reader" in inspect.signature(materialize).parameters:
-                reader = next((tool for tool in self.tools.values() if isinstance(tool, GetSkillTool)), None)
-                materialized = materialize(self.messages, reader=reader)
-            else:
-                materialized = materialize(self.messages)
+        materialized = materialize(self.messages) if callable(materialize) and not self.stable_prefix else ()
         user_message = Message(role="user", source=input_source, content=content, host_connector_status=host_connector_status,
                                input_facts=input_facts)
         if image_content:
@@ -1186,27 +1159,29 @@ class Agent:
                                                eligible=image_context_eligible)
             input_facts["images"] = refs
             user_message.input_facts = deepcopy(input_facts)
-        self._append_input_messages([user_message])
-        if materialized:
-            skill_messages = [Message(role="user", source="runtime", content=text) for _, text in materialized]
-            self._append_input_messages(skill_messages)
-            defer_ack = getattr(self.skill_runtime, "defer_materialized_acknowledgement", None)
-            if callable(defer_ack):
-                defer_ack(skill_messages)
-
-    def _append_input_messages(self, messages: list[Message]) -> None:
-        original_length = len(self.messages)
-        self.messages.extend(messages)
+        original_messages = list(self.messages)
+        self.messages.append(user_message)
         if self.session_log is not None:
             try:
                 self._persist_unlogged_messages(turn=self._next_session_turn(), step=None)
                 self.session_log.flush()
             except BaseException:
-                # A partial append may already be replayable. Recover both the
-                # surface and its pending Skill inputs before the next request.
-                del self.messages[original_length:]
+                self.messages[:] = original_messages
                 self._session_surface_replay_failed = True
                 raise
+        if materialized:
+            skill_messages = []
+            for _name, skill_content in materialized:
+                skill_messages.append(Message(role="user", source="runtime", content=skill_content))
+            self.messages.extend(skill_messages)
+            if self.session_log is not None:
+                self._persist_unlogged_messages(
+                    turn=self._next_session_turn(), step=None,
+                )
+                self.session_log.flush()
+            defer_ack = getattr(self.skill_runtime, "defer_materialized_acknowledgement", None)
+            if callable(defer_ack):
+                defer_ack(skill_messages)
 
     def seed_continuation_messages(
         self, messages: tuple[ContinuationMessage, ...], *, model_round: int = 0,
@@ -1678,8 +1653,15 @@ class Agent:
                     session_step_open = False
             elif isinstance(event, DoneEvent):
                 if event.stop_reason is StopReason.END_TURN:
-                    # Only the request commit sees which materialized bodies were sent.
-                    self._persist_active_skills()
+                    acknowledge = getattr(
+                        self.skill_runtime,
+                        "acknowledge_pending_materialized",
+                        None,
+                    )
+                    if callable(acknowledge):
+                        acknowledge()
+                    if self.session_log is not None:
+                        self._persist_active_skills()
                 self._persist_unlogged_messages(
                     turn=session_turn,
                     step=session_step,
@@ -1719,6 +1701,20 @@ class Agent:
 
                 await run_session_write(self.session_log, start_turn)
             async for event in events:
+                # LLMOutputEvent is emitted only after the kernel has flushed
+                # request/context and invoked the projection commit callback.
+                # Acknowledge materialized Skill messages at this boundary so
+                # ACP can attribute preloaded usage before it handles the
+                # response, while cancelled or blocked requests remain
+                # unacknowledged.
+                if isinstance(event, LLMOutputEvent):
+                    acknowledge = getattr(
+                        self.skill_runtime,
+                        "acknowledge_pending_materialized",
+                        None,
+                    )
+                    if callable(acknowledge):
+                        await run_session_write(self.session_log, acknowledge)
                 if (isinstance(event, DoneEvent) and event.stop_reason is StopReason.CANCELLED
                         and effective_options.user_stop_requested is not None
                         and effective_options.user_stop_requested()):

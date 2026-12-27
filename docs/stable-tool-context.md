@@ -327,35 +327,34 @@ diagnostic result and explicitly requested file outputs remain available.
 
 Compaction does not promote discoveries into the system prompt or top-level tool definitions. It restores complete, acknowledged tool descriptions (including schemas and existing refs) at the message tail when missing. Current definition, visibility, permission and connection-generation checks still apply; stale or unacknowledged discoveries are not restored. Required/always-load descriptions also retain their existing recovery path. Compaction alone does not disconnect MCP or issue new references.
 
-Compaction keeps verified Skill pages in a separate attachment. The attachment
-uses at most 25,000 tokens or 30% of the target input budget, whichever is smaller.
-The engine keeps each Skill’s delivered lines in source order or a locator for
-rereading. If even the locator exceeds the remaining attachment budget, the
-engine skips that entry. Partial reads remain partial. The Session Log records
-the committed result.
+Only summary mode restores Skill bodies and Todo, Plan and Goal. Local fallback
+keeps the selected history intact. The Session Log records the committed result.
+In summary mode the Skill attachment uses at most 25,000 local tokens or 30% of
+the target input budget, whichever is smaller. The engine reserves space for
+locators first and skips entries whose locator cannot fit. It keeps all delivered
+lines of each admitted body in source order. Partial reads remain partial.
 
-Explicit selections, pending restores, reads and reuse in this turn, and their
-required dependencies take priority. An explicit selection leaves other methods
-as locators. Otherwise the existing summary request may identify which visible
-methods unfinished work still needs. The optional `<active_skills>` line stays
-out of the stored summary. Without a valid answer, visible methods remain
-eligible in recency order. If the result exceeds the target, the engine drops
-older historical methods first, then older rounds, then priority methods, then
-earlier user excerpts and runtime state. After removing a large round, the
-engine checks whether any displaced historical methods now fit. A local
-fallback keeps retained memory snapshots in their original positions.
+Tier 1 covers explicit selections, pending restores, Skills read or reused this
+turn and their required dependencies. Tier 2 covers other visible methods that
+unfinished work may need, unless a selection is explicit. Tier 3 keeps only
+locators, including for changed or inaccessible methods. Only Tier 2 candidates
+trigger the optional `<active_skills>` hint in the existing summary request.
+Matching names narrow that set and `none` clears it. Missing or malformed hints
+leave it unchanged, add no retry and stay out of the stored summary.
 
-Optional replay from a locator requires a complete previous delivery, a matching
-revision, source and path, a successful access check, and enough headroom for
-further work. Reloading a session preserves locator status until a new selection,
-read or required dependency activates the method.
+When the result exceeds the target, the engine removes the oldest Tier 2 bodies
+first, then the oldest complete assistant rounds. Once the request fits, it tries
+to restore displaced Tier 2 bodies in priority order. If dropping rounds still
+leaves too little space, it removes the oldest Tier 1 bodies, earlier ordinary
+user excerpts, then Todo, Plan and Goal.
 
-A host without a reader can explicitly restore a Skill or select it for the
-first time, including after withdrawing it. These inputs can use the current
-valid version even after an upgrade. The engine fits the body to the Skill
-input budget without applying the optional replay headroom threshold.
-Temporarily hiding a session reader keeps its access policy in force,
-including for host references.
+A later request can replay a missing Tier 1 body from a locator after a complete
+previous delivery. The revision, source and path must match, and the current
+access policy must allow replay even when the reader is temporarily hidden.
+The body must fit the remaining reference budget and leave more than
+`min(token_limit // 3, max(8_000, int(token_limit * 0.15)))` input tokens free
+for further work. This reserve applies only to optional replay. Reloading a
+matching locator alone does not reactivate a previously delivered method.
 
 Missing Skill text no longer blocks execution or completion. Read a missing
 method before resuming its work. Start with `skill_name` and follow

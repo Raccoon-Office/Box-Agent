@@ -1581,6 +1581,9 @@ def test_skill_port_without_reader_policy_preserves_input_but_does_not_replay_lo
     port.tier1_names = {"demo"}
     request = engine.prepare_request(locators, prepared_tools=tools, token_limit=42000)
     assert "HOST_METHOD" not in str(request.messages)
+    port.allows_replay = lambda reader, name: True
+    request = engine.prepare_request(locators, prepared_tools=tools, token_limit=42000)
+    assert "HOST_METHOD" not in str(request.messages)
 
 
 @pytest.mark.asyncio

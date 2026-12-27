@@ -61,45 +61,16 @@ def validate_restore_records(records: list[dict[str, Any]]) -> None:
         for field in ("source", "path", "reason", "prompt"):
             if field in record and not isinstance(record[field], str):
                 raise invalid_restore(f"{field} must be a string")
-        _validate_delivery(record)
-
-
-def _validate_delivery(record: dict[str, Any]) -> None:
-    if "deliveredComplete" in record and type(record["deliveredComplete"]) is not bool:
-        raise invalid_restore("deliveredComplete must be boolean")
-    ranges = record.get("deliveredRanges", ())
-    if not isinstance(ranges, (list, tuple)):
-        raise invalid_restore("deliveredRanges must be a sequence")
-    for pair in ranges:
-        if (not isinstance(pair, (list, tuple)) or len(pair) != 2
-                or any(type(value) is not int for value in pair)
-                or not 0 <= pair[0] < pair[1]):
-            raise invalid_restore("deliveredRanges must contain valid integer [start, end] pairs")
-
-
-# Only missing legacy fields are wildcards. An empty path is a concrete value.
-DeliveredSkillRevision = tuple[str, str, str | None, str | None]
-
-
-def delivered_revisions(records: list[dict[str, Any]]) -> set[DeliveredSkillRevision]:
-    """Collect historical delivery evidence even if the active list is later cleared."""
-    delivered = set()
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        name, revision = record.get("name"), record.get("sha256")
-        if not isinstance(name, str) or not isinstance(revision, str):
-            continue
-        if any(key in record and not isinstance(record[key], str) for key in ("source", "path")):
-            continue
-        try:
-            _validate_delivery(record)
-        except SkillDependencyError:
-            continue
-        # As in SkillRuntime.restore_records, legacy records imply a full read.
-        if record.get("deliveredComplete", True) is True:
-            delivered.add((name, revision, record.get("source"), record.get("path")))
-    return delivered
+        if "deliveredComplete" in record and type(record["deliveredComplete"]) is not bool:
+            raise invalid_restore("deliveredComplete must be boolean")
+        ranges = record.get("deliveredRanges", ())
+        if not isinstance(ranges, (list, tuple)):
+            raise invalid_restore("deliveredRanges must be a sequence")
+        for pair in ranges:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or any(type(value) is not int for value in pair)
+                    or not 0 <= pair[0] < pair[1]):
+                raise invalid_restore("deliveredRanges must contain valid integer [start, end] pairs")
 
 
 def recover_available_records(records: Any, loader: Any, *, refresh: bool = True) -> list[dict[str, Any]]:

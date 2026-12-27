@@ -1175,14 +1175,11 @@ async def _run_agent_loop_impl(
             summary_projector = getattr(context_engine, "preview_summary", summary_projector)
 
         async def project_compacted_history(history, *, max_skill_bodies=None, target=None,
-                                            active_skills=None, fallback=False):
-            if fallback and not getattr(_services.skill_engine, "read_facts", ()):
-                return history
-            if not fallback:
-                if stable_tool_context and not named_tool_context:
-                    history = tool_exposure_manager.restore_compacted_descriptions(history)
-                if not named_tool_context or not prepared_tools.routed_definitions:
-                    append_tool_descriptions(history, compaction=True)
+                                            active_skills=None):
+            if stable_tool_context and not named_tool_context:
+                history = tool_exposure_manager.restore_compacted_descriptions(history)
+            if not named_tool_context or not prepared_tools.routed_definitions:
+                append_tool_descriptions(history, compaction=True)
             project = getattr(context_engine, "acompact_history", None)
             if not callable(project):
                 project = getattr(context_engine, "compact_history", None)
@@ -1190,10 +1187,6 @@ async def _run_agent_loop_impl(
                 return history
             parameters = inspect.signature(project).parameters
             kwargs = {}
-            if fallback:
-                if "skills_only" not in parameters:
-                    return history
-                kwargs["skills_only"] = True
             if "token_limit" in parameters:
                 kwargs["token_limit"] = target if target is not None else history_token_limit
             if "active_skills" in parameters:
@@ -1202,9 +1195,7 @@ async def _run_agent_loop_impl(
                 kwargs["max_skill_bodies"] = max_skill_bodies
             if "defer_skill_budget" in parameters:
                 kwargs["defer_skill_budget"] = True
-            # Fallback validates a separate draft. Isolate its source as well on every retry.
-            original = [message.model_copy(deep=True) for message in messages] if fallback else messages
-            projected = project(original, history, **kwargs)
+            projected = project(messages, history, **kwargs)
             return await projected if inspect.isawaitable(projected) else projected
 
         if main_projection is None:
@@ -1233,7 +1224,8 @@ async def _run_agent_loop_impl(
             request_headroom_tokens=request_headroom_tokens,
             compacted_history_projector=project_compacted_history,
             compaction_source_projector=getattr(context_engine, "compaction_source", None),
-            summary_skill_names=getattr(context_engine, "summary_skill_names", None),
+            summary_skill_names=(getattr(context_engine, "asummary_skill_names", None)
+                                 or getattr(context_engine, "summary_skill_names", None)),
             calibration=calibration,
             summary_tools=tuple(tool_list),
             main_request_history=main_request, summary_request_history=main_request if share_prefix else None,

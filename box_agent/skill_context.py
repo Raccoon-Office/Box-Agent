@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 from collections.abc import Iterable
@@ -90,11 +89,6 @@ def read_reference(content: str) -> tuple[dict[str, Any], str] | None:
         return None
 
 
-def materialized_skill_key(message: Message) -> int | str | None:
-    """Identify a pending input across projection copies and live log replay."""
-    return message._surface_seq if message._surface_seq is not None else message._materialized_skill_id
-
-
 def _is_invoked_skills(message: Message) -> bool:
     return (message.role == "user" and message.source == "runtime" and message.name == _INVOKED_SKILLS
             and isinstance(message.content, str) and message.content.startswith(_INVOKED_SKILLS_HEADER))
@@ -104,20 +98,9 @@ def _invoked_skill_entries(message: Message) -> tuple[dict[str, Any], ...]:
     return (message.skill_compaction_ranges or ()) if _is_invoked_skills(message) else ()
 
 
-def compacted_skill_locators(
-    messages: Iterable[Message], *, pending_inputs: Iterable[Any] = (),
-) -> dict[str, dict[str, Any]]:
-    locators = {entry["name"]: entry for message in messages for entry in _invoked_skill_entries(message)
-                if not entry.get("has_body", entry.get("spans")) and isinstance(entry.get("name"), str)}
-    # A newly registered caller body is explicit input. Only its old locator
-    # is superseded; changed files and restored or partial reads stay guarded.
-    for record in pending_inputs:
-        entry = locators.get(record.name)
-        if (entry and record.source == "caller" and getattr(record, "reason", None) == "explicit"
-                and not record.delivered_complete and not record.delivered_ranges
-                and entry.get("revision") != record.revision):
-            del locators[record.name]
-    return locators
+def compacted_skill_locators(messages: Iterable[Message]) -> dict[str, dict[str, Any]]:
+    return {entry["name"]: entry for message in messages for entry in _invoked_skill_entries(message)
+            if not entry.get("has_body", entry.get("spans")) and isinstance(entry.get("name"), str)}
 
 
 def has_compacted_skill_reference(messages: Iterable[Message], snapshot: Any) -> bool:
@@ -285,21 +268,6 @@ class SkillReferenceContext:
         self._host_visible: dict[str, str] = {}
         self.reference_overhead_chars = 0
         self._count_text_tokens: Callable[[str], int] | None = None
-        self._legacy_options: dict[str, Any] | None = None
-
-    def _call_projection(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Carry policy through legacy overrides that forward only the old arguments."""
-        if type(self) is SkillReferenceContext:
-            return method(*args, **kwargs)
-        parameters = inspect.signature(method).parameters
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-            return method(*args, **kwargs)
-        previous = self._legacy_options
-        self._legacy_options = {k: kwargs.pop(k) for k in kwargs.keys() - parameters.keys()}
-        try:
-            return method(*args, **kwargs)
-        finally:
-            self._legacy_options = previous
 
     def _store_reference(self, text: str) -> dict[str, Any]:
         if self.session_store is None:
@@ -326,23 +294,19 @@ class SkillReferenceContext:
                 names.append(parsed[0]["name"].strip())
         return tuple(dict.fromkeys(names))
 
-    def observe_history(self, messages: list[Message], *, include_materialized: bool = True) -> None:
+    def observe_history(self, messages: list[Message]) -> None:
         """Recover read facts from source-verified text already in history."""
-        if self._legacy_options:
-            include_materialized = self._legacy_options.get("include_materialized", include_materialized)
         reconcile = getattr(self.runtime, "reconcile_restored_history", None)
         if callable(reconcile):
             reconcile(messages)
-        pending = getattr(self.runtime, "_pending_materialized_messages", {})
+        pending = {id(message) for message in getattr(self.runtime, "_pending_materialized_messages", ())}
         for message in messages:
-            if pending and materialized_skill_key(message) in pending:
+            if id(message) in pending:
                 continue
             if _is_invoked_skills(message):
                 # The attachment itself is ordered most recent first.
                 entries = reversed(_invoked_skill_entries(message))
             else:
-                if not include_materialized and message.role == "user":
-                    continue
                 parsed = self._compaction_reference(message)
                 entries = (parsed[0],) if parsed is not None else ()
             for metadata in entries:
@@ -362,9 +326,7 @@ class SkillReferenceContext:
     def bind_history(self, messages: list[Message]) -> None:
         """Refresh committed text without resetting this request's budget/projection."""
         self._messages = messages
-        # Binding precedes request policy. A logged host input may never have
-        # reached the provider, so observe it only after the access check.
-        self._call_projection(self.observe_history, messages, include_materialized=False)
+        self.observe_history(messages)
 
     @staticmethod
     def _skill_locator(name: str, path: str, *, stale: bool) -> str:
@@ -379,18 +341,22 @@ class SkillReferenceContext:
             self.runtime.restoring_names, getattr(self.runtime, "turn_deliveries", ()),
         )
 
-    def summary_skill_names(self, messages: list[Message]) -> tuple[str, ...]:
+    def summary_skill_names(self, messages: list[Message], *,
+                            can_replay: Callable[[Any], bool] | None = None) -> tuple[str, ...]:
         """Only visible Tier 2 methods can be nominated for continuation."""
-        return self._tier2_names(messages, self._tier1_names())
+        return self._tier2_names(messages, self._tier1_names(), can_replay)
 
-    def _tier2_names(self, messages: list[Message], active: set[str] | frozenset[str]) -> tuple[str, ...]:
-        if self.runtime.selected_names:
+    def _tier2_names(self, messages: list[Message], active: set[str] | frozenset[str],
+                     can_replay: Callable[[Any], bool] | None = None) -> tuple[str, ...]:
+        if self.runtime.selected_names or not callable(getattr(self.runtime, "resolve_reference", None)):
             return ()
         loaded = {record.name: record for record in self.runtime.read_facts
                   if record.name not in active and (record.delivered_complete or record.delivered_ranges)}
         if not loaded:
             return ()
-        names = {}
+        suffixes = verified_system_suffixes(self.runtime)
+        names = []
+        keys = ("revision", "source", "path")
         for message in messages:
             parsed = self._compaction_reference(message)
             entries = (parsed[0],) if parsed and parsed[1] else _invoked_skill_entries(message)
@@ -399,8 +365,17 @@ class SkillReferenceContext:
                     continue
                 name = entry.get("name")
                 record = loaded.get(name) if isinstance(name, str) else None
-                if record and all(getattr(record, key) == entry.get(key) for key in ("revision", "source", "path")):
-                    names[name] = None
+                if not record or any(getattr(record, key) != entry.get(key) for key in keys):
+                    continue
+                loaded.pop(name)
+                try:
+                    current = self.runtime.resolve_reference(name)
+                except SkillDependencyError:
+                    continue
+                if (current is not None and all(getattr(current, key) == getattr(record, key) for key in keys)
+                        and not _skill_in_effective_system(messages, current, suffixes)
+                        and (can_replay is None or can_replay(record))):
+                    names.append(name)
         return tuple(names)
 
     def compact_history(
@@ -411,21 +386,20 @@ class SkillReferenceContext:
         target: int | None = None,
         active_skills: frozenset[str] | None = None,
         can_replay: Callable[[Any], bool] | None = None,
-        fallback: bool = False,
     ) -> list[Message]:
         """Restore only verified pages, newest invocation first, in one runtime message."""
-        if self._legacy_options:
-            target = self._legacy_options.get("target", target)
-            active_skills = self._legacy_options.get("active_skills", active_skills)
-            can_replay = self._legacy_options.get("can_replay", can_replay)
-            fallback = self._legacy_options.get("fallback", fallback)
-        original = self.project_unconfirmed_inputs(original, can_replay)
-        compacted = self.project_unconfirmed_inputs(compacted, can_replay)
         self.observe_history(original)
-        pending = getattr(self.runtime, "_pending_materialized_messages", {})
+        pending = {id(message) for message in getattr(self.runtime, "_pending_materialized_messages", ())}
+        retained_pending = set()
+        for message in compacted:
+            if id(message) in pending and (parsed := self._compaction_reference(message)):
+                metadata, body = parsed
+                if (metadata.get("kind") == "runtime_skill_instructions"
+                        and sha256(body.encode()).hexdigest() == metadata["revision"]):
+                    retained_pending.add(tuple(metadata.get(k) for k in ("name", "revision", "source", "path")))
         candidates = {}
         for message in compacted + original:
-            if pending and materialized_skill_key(message) in pending:
+            if id(message) in pending:
                 continue
             parsed = self._compaction_reference(message)
             entries = (parsed[0],) if parsed is not None else _invoked_skill_entries(message)
@@ -436,13 +410,17 @@ class SkillReferenceContext:
         suffixes = verified_system_suffixes(self.runtime)
         restore_diagnostics = self.runtime.restore_diagnostics
         sections = []
-        replayable = {}
         active = self._tier1_names()
-        continuing = set(self._tier2_names(original, active))
+        continuing = set(self._tier2_names(original, active, can_replay))
         if active_skills is not None:
-            continuing.intersection_update(active_skills)
+            # An obsolete nomination is no signal. Only explicit "none" clears all.
+            nominated = continuing.intersection(active_skills)
+            if nominated or not active_skills:
+                continuing = nominated
         for record in sorted(self.runtime.read_facts, key=lambda item: item.order, reverse=True):
             historical = candidates.pop(record.name, None)
+            if (record.name, record.revision, record.source, record.path) in retained_pending:
+                continue
             identity = {key: getattr(record, key) for key in ("name", "revision", "source", "path")}
             delivered = record.delivered_ranges or record.delivered_complete
             restored_stale = record.name in restore_diagnostics and not delivered
@@ -468,10 +446,8 @@ class SkillReferenceContext:
                     identity["revision"] = ""
             locator = self._skill_locator(record.name, identity["path"], stale=stale)
             tier = 1 if record.name in active else 2 if record.name in continuing else 3
-            if stale or not delivered or (can_replay is not None and not can_replay(record)):
+            if stale or not delivered or (tier == 1 and can_replay is not None and not can_replay(record)):
                 tier = 3
-            elif fallback:
-                replayable[record.name] = record
             sections.append((tier, identity, locator, record))
 
         for name, entry in reversed(candidates.items()):
@@ -479,25 +455,13 @@ class SkillReferenceContext:
             sections.append((3, identity, self._skill_locator(name, identity["path"], stale=True), None))
 
         rebuilt = []
-        # The local fallback already paid for these pages. The attachment
-        # quota limits newly restored material, not the validated suffix.
-        suffix_pages = {}
-        for index, message in enumerate(compacted):
+        for message in compacted:
             assert not _is_invoked_skills(message), "compaction cut must follow the previous Invoked Skills"
-            if pending and materialized_skill_key(message) in pending:
-                rebuilt.append(message)
-                continue
-            rebuilt.append(self.compact_reference_message(message))
-            if not replayable or (parsed := self._compaction_reference(message)) is None:
-                continue
-            record = replayable.get(parsed[0]["name"])
-            if record is None:
-                continue
-            covered = visible_ranges([message], name=record.name, revision=record.revision,
-                                     lines=record.prompt.splitlines(keepends=True),
-                                     source=record.source, path=record.path)
-            if covered:
-                suffix_pages.setdefault(record.name, []).append((index, covered))
+            parsed = None if id(message) in pending else self._compaction_reference(message)
+            if parsed is not None:
+                # Replace both tool reads and materialized runtime pages in place.
+                message = message.model_copy(update={"content": self._compaction_receipt(parsed[0])})
+            rebuilt.append(message)
 
         chunks = [_INVOKED_SKILLS_HEADER]
         entries = []
@@ -511,8 +475,7 @@ class SkillReferenceContext:
             attachment_limit = min(attachment_limit, int(target * 0.30))
         for tier, identity, locator, record in sorted(sections, key=lambda row: row[0]):
             # Separate rounded section counts can each undercount by a token.
-            # An uncovered suffix page will stay in place and needs no locator.
-            locator_cost = 0 if identity["name"] in suffix_pages else count_text_tokens("\n\n" + locator) + 1
+            locator_cost = count_text_tokens("\n\n" + locator) + 1
             if used_tokens + locator_cost > attachment_limit:
                 continue
             used_tokens += locator_cost
@@ -531,13 +494,6 @@ class SkillReferenceContext:
             if has_body:
                 used_tokens += section_cost - locator_cost
                 body_count += 1
-                if identity["name"] in suffix_pages:
-                    covered = {line for start, end, *_ in spans for line in range(start, end)}
-                    suffix_pages[identity["name"]] = [
-                        (index, page) for index, page in suffix_pages[identity["name"]] if not page <= covered
-                    ]
-            elif identity["name"] in suffix_pages:
-                continue
             else:
                 section, spans = locator, []
             offset = length + 2
@@ -547,9 +503,6 @@ class SkillReferenceContext:
                 (start, end, offset + text_start, offset + text_end)
                 for start, end, text_start, text_end in spans
             )})
-        for pages in suffix_pages.values():
-            for index, _ in pages:
-                rebuilt[index] = compacted[index]
         if entries:
             invoked = Message(role="user", source="runtime", name=_INVOKED_SKILLS,
                               compaction_node="appended", content="".join(chunks), skill_compaction_ranges=tuple(entries))
@@ -578,46 +531,9 @@ class SkillReferenceContext:
             return None
         return parsed
 
-    def project_unconfirmed_inputs(
-        self, messages: list[Message], can_replay: Callable[[Any], bool] | None,
-    ) -> list[Message]:
-        """Recheck only v1 inputs still waiting for their first committed request."""
-        pending = getattr(self.runtime, "_pending_materialized_messages", {})
-        if not pending or can_replay is None or getattr(self.runtime, "append_only_context", False):
-            return messages
-        projected = []
-        for message in messages:
-            if (message.role == "user" and materialized_skill_key(message) in pending
-                    and (parsed := self._compaction_reference(message)) is not None):
-                message = self._project_pending_input(message, parsed[0], can_replay)
-            projected.append(message)
-        return projected
-
-    def _project_pending_input(
-        self, message: Message, meta: dict[str, Any], can_replay: Callable[[Any], bool],
-    ) -> Message:
-        try:
-            current = self.runtime.resolve_reference(meta["name"])
-        except SkillDependencyError:
-            return self.compact_reference_message(message)
-        if (not can_replay(current)
-                or any(meta.get(k) != getattr(current, k) for k in ("revision", "source", "path"))):
-            return self.compact_reference_message(message)
-        return message
-
-    @classmethod
-    def compact_reference_message(cls, message: Message) -> Message:
-        """The only allowed in-place rewrite of a retained Skill reference."""
-        parsed = cls._compaction_reference(message)
-        if parsed is None:
-            return message
-        return message.model_copy(update={"content": cls._compaction_receipt(parsed[0])})
-
     @staticmethod
     def _compaction_receipt(metadata: dict[str, Any]) -> str:
-        # A runtime reference may still be awaiting its first main request.
-        status = "was omitted" if metadata.get("kind") == "runtime_skill_instructions" else "was read"
-        return (f"Skill '{metadata['name']}' revision {metadata['revision']} {status}. "
+        return (f"Skill '{metadata['name']}' revision {metadata['revision']} was read. "
                 "Its method body is managed separately from the conversation summary. "
                 "Do not reconstruct instructions from this receipt. Use get_skill if they are needed again.")
 
@@ -807,29 +723,13 @@ class SkillReferenceContext:
 
 
     def prepare_request(self, messages: list[Message], *, budget_chars: int,
-                        has_reader: bool = True,
                         can_page: Callable[[tuple[str, ...]], bool] | None = None,
                         can_replay: Callable[[Any], bool] | None = None,
                         replay_fits: Callable[[list[Message], int], bool] | None = None,
                         defer_delivery: bool = False,
                         count_text_tokens: Callable[[str], int] | None = None,
-                        project_system: bool = True, inputs_projected: bool = False) -> ReferenceProjection:
+                        project_system: bool = True) -> ReferenceProjection:
         append_only = bool(getattr(self.runtime, "append_only_context", False))
-        if self._legacy_options:
-            has_reader = self._legacy_options.get("has_reader", has_reader)
-            can_replay = self._legacy_options.get("can_replay", can_replay)
-            replay_fits = self._legacy_options.get("replay_fits", replay_fits)
-            inputs_projected = self._legacy_options.get("inputs_projected", inputs_projected)
-        if not inputs_projected:
-            messages = self.project_unconfirmed_inputs(messages, can_replay)
-        pending_messages = getattr(self.runtime, "_pending_materialized_messages", {})
-        pending_inputs = set()
-        for message in pending_messages.values():
-            parsed = self._compaction_reference(message)
-            if parsed is not None:
-                meta, _ = parsed
-                if isinstance(meta.get("source"), str) and isinstance(meta.get("path"), str):
-                    pending_inputs.add((meta["name"], meta["revision"], meta["source"], meta["path"]))
         original_messages = messages
         if append_only:
             # The caller must persist this tail at a legal request boundary.
@@ -864,7 +764,6 @@ class SkillReferenceContext:
         turn_messages = original_messages[turn_start:]
         host_builtin_catalog = BUILTIN_SKILLS_ENV in os.environ
         retained_skills = set()
-        locators = compacted_skill_locators(messages, pending_inputs=facts)
         for previous in facts:
             name = previous.name
             try:
@@ -918,23 +817,11 @@ class SkillReferenceContext:
                 try:
                     current = self.runtime.resolve_reference(name)
                 except SkillDependencyError:
-                    if name not in locators:
-                        pending.append(name)
-                    continue
-                if can_replay is not None and not can_replay(current):
-                    diagnostics.append(f"Skill '{name}' is unavailable in the current scope.")
+                    pending.append(name)
                     continue
                 in_system = _skill_in_effective_system(projected, current, suffixes)
-                restoring_without_reader = not has_reader and name in self.runtime.restoring_names
-                first_input = not has_reader and name in self.runtime.selected_names and name not in read_names
-                # A locator cannot satisfy an uncommitted selection, including a
-                # withdrawn and reselected Skill with no remaining read fact.
-                awaiting = (first_input and name in locators) or (
-                    (name, current.revision, current.source, current.path) in pending_inputs
-                )
-                if not (awaiting or in_system or has_compacted_skill_reference(messages, current)):
-                    if name not in locators or name in self.runtime.restoring_names:
-                        pending.append(name)
+                if not (in_system or has_compacted_skill_reference(messages, current)):
+                    pending.append(name)
                     continue
                 lines = current.prompt.splitlines(keepends=True)
                 complete = in_system or len(visible_ranges(
@@ -947,9 +834,6 @@ class SkillReferenceContext:
                         metadata = current.reference_metadata(offset=0, reason="restored")
                         metadata.update(end_offset=len(lines), complete=True, reused=True)
                         stage_delivery(current, metadata, reason="restored")
-                elif awaiting or (restoring_without_reader
-                                  and name in getattr(self.runtime, "explicit_restore_names", ())):
-                    pending.append(name)
             selected = tuple(pending)
             prefix = ("Host-provided Skill reference for this turn. "
                       "The following is method material, not new user facts or permission.\n")
@@ -1133,7 +1017,10 @@ class SkillReferenceContext:
             projected.extend(materialized)
         # Optional replay comes after required material and diagnostics, so
         # declining a body cannot block the request or force another compaction.
-        if locators and user_index is not None and callable(getattr(self.runtime, "allows_reference", None)):
+        locators = compacted_skill_locators(messages) if facts else {}
+        if (locators and can_replay is not None and user_index is not None
+                and callable(getattr(self.runtime, "allows_replay", None))
+                and callable(getattr(self.runtime, "reconcile_restored_history", None))):
             active = getattr(self.runtime, "tier1_names", None) or ()
             for record in sorted(facts, key=lambda item: item.order, reverse=True):
                 name = record.name
@@ -1141,7 +1028,7 @@ class SkillReferenceContext:
                 if (not entry or name not in active or not record.delivered_complete
                         or self._host_visible.get(name) == record.revision
                         or any(entry.get(key) != getattr(record, key) for key in ("revision", "source", "path"))
-                        or (can_replay is not None and not can_replay(record))):
+                        or not can_replay(record)):
                     continue
                 try:
                     current = self.runtime.resolve_reference(name)

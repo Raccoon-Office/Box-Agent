@@ -29,7 +29,7 @@ from ..session_log import SessionLog, run_session_write
 from ..tools.base import Tool, ToolResult
 from ..tools.engine.contracts import ToolDefinitionView
 from .context_types import (
-    CompactedHistoryProjector, CompactionInput, CompactionOutcome, CompactionPlan, RequestInputMeasurement,
+    CompactedHistoryProjector, CompactionInput, CompactionOutcome, CompactionPlan, RequestInputMeasurement, SummarySkillNames,
 )
 from .tool_messages import InvalidToolHistory, tool_message_groups
 
@@ -385,14 +385,18 @@ def _extract_active_skills(text: str, candidates: tuple[str, ...]) -> tuple[str,
         return text, None
     # Consume one complete block at a time, stopping at its first closing
     # tag so a later block cannot hide intervening prose.
-    block = re.compile(r"<active_skills?\b[^<>]*>.*?</active_skills?>\s*", re.IGNORECASE | re.DOTALL)
+    tag = r"active[_-]?skil+s?"
+    if re.search(rf"(?:/>|</{tag}\s*>)\s*[^<\s]", tail, re.IGNORECASE):
+        return text, None
+    block = re.compile(rf"<{tag}\b[^<>]*>.*?</{tag}>\s*", re.IGNORECASE | re.DOTALL)
     pos = 0
     while match := block.match(tail, pos):
         pos = match.end()
-    # Preserve tolerance for misspelled or unfinished tags.
+    # An unfinished metadata block can contain nested tags. Never swallow
+    # independent text following a closed block.
     remainder = tail[pos:]
-    if remainder and (not re.fullmatch(r"(?:</?active_skills?\b[^<]*)+", remainder, re.IGNORECASE)
-                      or re.search(r"</active_skills?>\s*[^<\s]", remainder, re.IGNORECASE)):
+    if remainder and (not re.match(rf"</?{tag}\b", remainder, re.IGNORECASE)
+                      or re.search(rf"</{tag}>\s*\S", remainder, re.IGNORECASE)):
         return text, None
     cleaned = body + end
     match = re.fullmatch(r"[ \t]*\r?\n[ \t]*<active_skills>([^<>\r\n]*)</active_skills>\s*", suffix)
@@ -401,7 +405,10 @@ def _extract_active_skills(text: str, candidates: tuple[str, ...]) -> tuple[str,
     value = match[1].strip()
     if value == "none":
         return cleaned, frozenset()
-    names = frozenset(candidates).intersection(part.strip() for part in value.split(","))
+    parts = [part.strip() for part in value.split(",")]
+    if not all(parts):
+        return cleaned, None
+    names = frozenset(candidates).intersection(parts)
     # Only explicit "none" clears history. An unmatched list gives no signal.
     return cleaned, names or None
 
@@ -1436,7 +1443,6 @@ def _fallback_head(
 async def _fit_fallback(
     original: list[Message], *, llm: Any, target: int, budget_tools: dict[str, Any] | None,
     calibration: ContextTokenCalibration | None, session_log: SessionLog | None, log_hint: str,
-    projector: CompactedHistoryProjector | None = None,
 ) -> tuple[list[Message], int, CompactionDegradation | None, int]:
     groups = list(tool_message_groups(original, 1))
     anchors = [group.start for group in groups if _is_anchor(original[group.start])]
@@ -1553,40 +1559,9 @@ async def _fit_fallback(
                     break
                 allowance //= 2
 
-    # The local cut remains usable even when optional source validation fails.
-    # Only opt-in projectors may add resources to a deterministic fallback.
-    initial_bodies = 0
-    if projector is not None and tokens <= target:
-        try:
-            if "fallback" in inspect.signature(projector).parameters:
-                limit = None
-                while True:
-                    # Keep in-place projector edits out of the local cut and its validation baseline.
-                    draft = [message.model_copy(deep=True) for message in history]
-                    candidate = projector(draft, target=target, fallback=True, max_skill_bodies=limit)
-                    candidate = await candidate if inspect.isawaitable(candidate) else candidate
-                    # Keep the validated local cut on any projector contract violation.
-                    if not _valid_fallback_candidate(history, original, cut, candidate):
-                        break
-                    if limit is None:
-                        initial_bodies = _skill_body_count(candidate)
-                    cost = _calibrated_context_estimate(candidate, budget_tools, llm=llm, calibration=calibration)
-                    if cost <= target:
-                        history, tokens = candidate, cost
-                        break
-                    if limit is None:
-                        limit = initial_bodies
-                    if not limit:
-                        break
-                    limit -= 1
-        except Exception as exc:
-            _log.warning("local resource retention unavailable: %s", type(exc).__name__)
-
-    degradation: CompactionDegradation = {
-        "droppedRounds": dropped_rounds, "droppedEarlierUsers": dropped_users,
-        "droppedSkillBodies": max(0, initial_bodies - _skill_body_count(history)), "droppedRuntimeState": [],
-    }
-    return history, tokens, degradation if any(degradation.values()) else None, cut
+    degradation = ({"droppedRounds": dropped_rounds, "droppedEarlierUsers": dropped_users,
+                    "droppedSkillBodies": 0, "droppedRuntimeState": []} if dropped_rounds or dropped_users else None)
+    return history, tokens, degradation, cut
 
 
 async def recover_compaction(inputs: CompactionInput, failed: CompactionOutcome) -> CompactionOutcome:
@@ -1601,7 +1576,6 @@ async def recover_compaction(inputs: CompactionInput, failed: CompactionOutcome)
         history, tokens, degradation, cut = await _fit_fallback(
             messages, llm=inputs.llm, target=target, budget_tools=budget_tools,
             calibration=inputs.calibration, session_log=inputs.session_log, log_hint=hint,
-            projector=inputs.compacted_history_projector,
         )
     except InvalidToolHistory:
         return failed
@@ -1677,7 +1651,7 @@ async def _maybe_summarize(
     request_headroom_tokens: int | None = None,
     compacted_history_projector: CompactedHistoryProjector | None = None,
     compaction_source_projector: Callable[[list[Message]], list[Message]] | None = None,
-    summary_skill_names: Callable[[list[Message]], tuple[str, ...]] | None = None,
+    summary_skill_names: SummarySkillNames | None = None,
     calibration: ContextTokenCalibration | None = None,
     summary_tools: tuple[ToolDefinitionView, ...] | None = None,
     summary_request_history: tuple[Message, ...] | None = None,
@@ -1764,7 +1738,8 @@ async def _maybe_summarize(
         attempt_source = list(summary_request_history)
         # Reuse the main projection only when the summary has the same image policy.
         summary_projector = None
-    skill_names = summary_skill_names(messages) if summary_skill_names is not None else ()
+    candidates = summary_skill_names(messages) if summary_skill_names is not None else ()
+    skill_names = await candidates if inspect.isawaitable(candidates) else candidates
     active_skills = None
 
     def record_active_skills(names: frozenset[str] | None) -> None:
@@ -1897,7 +1872,7 @@ async def _maybe_summarize(
     if mode == "fallback":
         new_messages, estimated_after, degradation, cut = await _fit_fallback(
             messages, llm=llm, target=target, budget_tools=budget_tools, calibration=calibration, session_log=session_log,
-            log_hint=_session_log_hint(session_log, tools), projector=compacted_history_projector,
+            log_hint=_session_log_hint(session_log, tools),
         )
     else:
         if head_truncated:
@@ -1961,90 +1936,6 @@ def _sequence_ranges(seqs: set[int]) -> list[tuple[int, int]]:
     return ranges
 
 
-def _valid_fallback_candidate(
-    history: list[Message], original: list[Message], cut: int, candidate: list[Message],
-) -> bool:
-    """Allow only Skill receipts in the suffix and fresh Skill attachments around local notices."""
-    def unchanged(before: Message, after: Message) -> bool:
-        return _same_message_identity(before, after) and before == after
-
-    if len(candidate) < len(history) or any(not unchanged(history[i], candidate[i]) for i in (0, 1)):
-        return False
-    tail_end = 2 + len(original) - cut
-    if any(not _valid_fallback_message(before, after)
-           for before, after in zip(original[cut:], candidate[2:tail_end], strict=True)):
-        return False
-    # Skill attachments may precede the local omission notice.
-    index = tail_end
-    added_skill = False
-    for message in candidate[tail_end:]:
-        if index < len(history) and unchanged(history[index], message):
-            index += 1
-        elif added_skill or not _valid_fallback_attachment(message):
-            return False
-        else:
-            added_skill = True
-    return index == len(history)
-
-
-def _valid_fallback_attachment(message: Message) -> bool:
-    from ..skill_context import _is_invoked_skills
-
-    if (not _is_invoked_skills(message) or message._surface_seq is not None or message._image_ids
-            or message._compacted_tail_length is not None or message._legacy_compaction_append):
-        return False
-    entries = message.skill_compaction_ranges
-    if not isinstance(entries, (tuple, list)) or not entries:
-        return False
-    # Compare all other fields to their defaults without coercing projector data.
-    if message != Message.model_construct(
-        role="user", source="runtime", name="invoked_skills", compaction_node="appended",
-        content=message.content, skill_compaction_ranges=entries,
-    ):
-        return False
-    allowed_keys = {"name", "revision", "source", "path", "tier", "has_body", "spans"}
-    names = set()
-    for entry in entries:
-        if not isinstance(entry, dict) or not entry.keys() <= allowed_keys:
-            return False
-        name = entry.get("name")
-        if not isinstance(name, str) or not name.strip() or name in names:
-            return False
-        names.add(name)
-        if not all(isinstance(entry.get(key), str) for key in ("revision", "source", "path")):
-            return False
-        if "tier" in entry and (type(entry["tier"]) is not int or entry["tier"] not in (1, 2, 3)):
-            return False
-        spans = entry.get("spans", ())
-        if not isinstance(spans, (tuple, list)) or entry.get("has_body") is not bool(spans):
-            return False
-        for span in spans:
-            if (not isinstance(span, (tuple, list)) or len(span) != 4
-                    or not all(type(value) is int for value in span)):
-                return False
-            start, end, text_start, text_end = span
-            if not (0 <= start < end and 0 <= text_start < text_end <= len(message.content)):
-                return False
-    return True
-
-
-def _valid_fallback_message(before: Message, after: Message) -> bool:
-    if not _same_message_identity(before, after):
-        return False
-    if before == after:
-        return True
-    # A durable sequence identifies the position, not the permitted rewrite.
-    from ..skill_context import SkillReferenceContext
-
-    return after == SkillReferenceContext.compact_reference_message(before)
-
-
-def _same_message_identity(before: Message, after: Message) -> bool:
-    return (after.role, after.tool_call_id, after.name, after._surface_seq) == (
-        before.role, before.tool_call_id, before.name, before._surface_seq,
-    )
-
-
 def _compaction_plan(
     effective: list[Message], durable: tuple[Message, ...] | None, cut: int, projected: list[Message],
 ) -> tuple[CompactionPlan, list[Message]]:
@@ -2059,7 +1950,9 @@ def _compaction_plan(
     for raw, before, after in zip(original[cut:], effective[cut:], projected[2:tail_end], strict=True):
         message = raw
         if before is not after:
-            if not _same_message_identity(before, after):
+            if (after.role, after.tool_call_id, after.name, after._surface_seq) != (
+                before.role, before.tool_call_id, before.name, before._surface_seq,
+            ):
                 raise ValueError("compaction projector changed retained message identity")
             # A projector can return copies of its input. Persist only fields it
             # actually changed at this position, excluding request-only overlays.

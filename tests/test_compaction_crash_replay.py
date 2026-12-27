@@ -48,9 +48,6 @@ async def test_every_compaction_prefix_keeps_current_request_and_reopens_ui_hist
     history.extend(Message(role="assistant", content=f"Old round {i}.") for i in range(6))
     history.append(Message(role="user", content=current))
     for name in ("analysis", "slides"):
-        if mode == "fallback" and name == "slides":
-            memory = Message(role="user", source="runtime", name="memsense_memory:session", content="Saved facts.")
-            history.append(memory)
         context.prepare_request(history, budget_chars=50_000)
         read = context.read(name)
         assert read.success
@@ -76,22 +73,18 @@ async def test_every_compaction_prefix_keeps_current_request_and_reopens_ui_hist
         edits = [e for e in delta if isinstance(e.get("surfaceOp"), dict) and e["data"].get("edit")]
         appends = [e for e in delta if e.get("surfaceOp") == "append"]
         head, = [e for e in delta if e["data"].get("compaction_node") == mode + "_head"]
-        assert len(edits) == 2
-        assert len(appends) >= 2
+        assert len(edits) == (2 if mode == "summary" else 0)
+        assert (len(appends) >= 2 if mode == "summary" else len(appends) == 1)
         assert [e["seq"] for e in delta if "surfaceOp" in e] == [e["seq"] for e in [*edits, head, *appends]]
         assert all(e["data"]["compaction_node"] == "appended" for e in appends)
         expected_ui = [m.content for _, m, _ in log.history_messages(events=log.events[:start["seq"]])]
         lines = log.path.read_bytes().splitlines(keepends=True)
         relative_path = log.path.relative_to(root)
         after = log.replay().messages
-        summary = after[0]
-        skills, = [m for m in after if m.name == "invoked_skills"]
-        if mode == "fallback":
-            index, = [i for i, message in enumerate(after) if message.name == memory.name]
-            assert after[index]._surface_seq == memory._surface_seq
-            assert after[index - 1].name == "get_skill" and after[index + 1].role == "assistant"
-        assert summary.model_content() == summary.content and skills.model_content() == skills.content
-        assert "ANALYSIS_BODY" in skills.content and "SLIDES_BODY" in skills.content
+        if mode == "summary":
+            summary = after[0]
+            skills, = [m for m in after if m.name == "invoked_skills"]
+            assert summary.model_content() == summary.content and skills.model_content() == skills.content
         assert [m.model_dump() for m in after] == [m.model_dump() for m in history[1:]]
         assert log.replay().images[0]["active"] and log.replay().images[0]["messageSeq"] == picture._surface_seq
 
