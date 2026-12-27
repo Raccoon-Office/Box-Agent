@@ -5122,18 +5122,23 @@ async def test_acp_prompt_waits_for_background_bash_at_turn_end(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_background_result_blocks_only_same_session(tmp_path, policy_connection, monkeypatch):
+@pytest.mark.parametrize("stop", ["cancel", "model_error"])
+async def test_stop_during_background_result_blocks_only_same_session(tmp_path, policy_connection, monkeypatch, stop):
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.jobs import registry as jobs
 
     host, llm, client = policy_connection
     monkeypatch.setattr(jobs, "_CANCEL_GRACE_SECONDS", 0.02)
     running, writing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fail = asyncio.Event()
     generate = llm.generate_stream
 
     async def hold_first_prompt(*args, **kwargs):
         if not running.is_set():
             running.set()
+            if stop == "model_error":
+                await fail.wait()
+                raise RuntimeError("injected model failure")
             await release.wait()
         async for event in generate(*args, **kwargs):
             yield event
@@ -5168,9 +5173,15 @@ async def test_cancel_during_background_result_blocks_only_same_session(tmp_path
             invocation_context=ToolInvocationContext(background_result_hook=prepare),
         )
         await asyncio.wait_for(writing.wait(), 3)
-        await client.send_notification("session/cancel", {"sessionId": handle})
+        if stop == "model_error":
+            fail.set()
+        else:
+            await client.send_notification("session/cancel", {"sessionId": handle})
         response = await asyncio.wait_for(pending, 3)
-        assert response["stopReason"] == "cancelled"
+        if stop == "model_error":
+            assert response["_meta"]["runStatus"] == "error"
+        else:
+            assert response["stopReason"] == "cancelled"
         assert response["_meta"]["cleanup_pending"] is True
         followup = asyncio.create_task(prompt(handle))
         assert (await asyncio.wait_for(prompt(peer), 3))["stopReason"] == "end_turn"
@@ -5179,6 +5190,7 @@ async def test_cancel_during_background_result_blocks_only_same_session(tmp_path
         assert (await asyncio.wait_for(followup, 4))["stopReason"] == "end_turn"
         assert job.status == "completed"
     finally:
+        fail.set()
         release.set()
         await asyncio.gather(*(t for t in (pending, followup) if t is not None), return_exceptions=True)
 

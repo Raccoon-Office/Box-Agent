@@ -393,6 +393,11 @@ class BackgroundJobRegistry:
         return self._binding is not None
 
     @property
+    def cleanup_control(self) -> Any:
+        # Engine shutdown may run outside the individual tool invocation.
+        return current_tool_run_control() or (self._binding.run_control if self._binding else None)
+
+    @property
     def bound_session_log(self) -> Any:
         return self._session_log
 
@@ -972,7 +977,7 @@ class BackgroundJobRegistry:
 
         if job._cancel_fn is None and job.task is not None and was_active:
             task = job.task
-            control = current_tool_run_control() or (self._binding.run_control if self._binding else None)
+            control = self.cleanup_control
             if first_stop and control is not None:
                 # The producer can hand off to a result writer even after cancellation.
                 # Only settlement covers both tasks, including the gap between them.

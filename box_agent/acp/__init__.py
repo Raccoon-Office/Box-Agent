@@ -1239,6 +1239,14 @@ class SessionState(AgentSession):
     follow_up_suggestions_task: asyncio.Task[None] | None = None
     mcp_runtime_updates_requested: bool = False
 
+    @property
+    def needs_retirement(self) -> bool:
+        # A failed model request can leave the same outstanding writers as a user stop.
+        control = self.run_handle._control
+        return self._retired_after_cancel or (
+            not self._prompt_in_progress and control is not None and control.needs_runtime_replacement
+        )
+
     def remember_binding_change(self, **values: Any) -> None:
         # Later prompts may revoke a connector or switch models after the initial
         # bind. A cold handle must not silently regain its original authority.
@@ -2318,12 +2326,7 @@ class BoxACPAgent:
     async def _bound_session(self, handle: str, *, device_event: bool = False) -> SessionState | None:
         await self._wait_for_retirement(handle)
         state = self._sessions.get(handle)
-        control = state.run_handle._control if state is not None else None
-        if state is not None and (state._retired_after_cancel or (
-                state.cancelled and not state._prompt_in_progress
-                and control is not None and control.needs_runtime_replacement)):
-            # A cancelled invocation can still own mutable tool instances. Load
-            # the saved history into a new runtime instead of reusing those tools.
+        if state is not None and state.needs_retirement:
             self._start_cancelled_retirement(handle, state)
             await self._wait_for_retirement(handle)
         await self._wait_for_cancelled_cleanup(handle)
@@ -2670,9 +2673,7 @@ class BoxACPAgent:
         try:
             for handle in existing:
                 state = self._sessions[handle]
-                control = state.run_handle._control
-                if state._retired_after_cancel or (state.cancelled and not state._prompt_in_progress
-                        and control is not None and control.needs_runtime_replacement):
+                if state.needs_retirement:
                     self._start_cancelled_retirement(handle, state)
                     await self._wait_for_retirement(handle)
                     continue
@@ -4300,7 +4301,7 @@ class BoxACPAgent:
         # AgentService only guards the inner run; preparation and finalization
         # also own history, grants, cancellation and the injection queue.
         # There is no await between checking and claiming this event-loop flag.
-        if state._prompt_in_progress or state.run_handle.is_active:
+        if state._prompt_in_progress or state.run_handle.is_active or state.needs_retirement:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
         state._prompt_turn_id = requested_turn_id
@@ -4321,9 +4322,9 @@ class BoxACPAgent:
 
         def response_with_cleanup(response: PromptResponse) -> PromptResponse:
             response.field_meta = {**(response.field_meta or {}), "turnId": state._last_prompt_turn_id}
+            if control.needs_runtime_replacement:
+                response.field_meta["cleanup_pending"] = True
             if response.stop_reason == "cancelled":
-                if control.needs_runtime_replacement:
-                    self._start_cancelled_retirement(session_id, state)
                 # Cancellation can also win after the inner turn produced a reply.
                 response.field_meta.update(
                     lastStopReason="cancelled", runStatus="cancelled", completed=False,
@@ -4476,6 +4477,8 @@ class BoxACPAgent:
                 reset_change_checkpoint(checkpoint_token)
             if trace_token is not None:
                 reset_session_trace_writer(trace_token)
+            if control.needs_runtime_replacement and not state._retired_after_cancel:
+                self._start_cancelled_retirement(session_id, state)
             state._prompt_in_progress = False
             state._prompt_turn_id = ""
             self._mcp_apps.observations.end_turn(session_id)

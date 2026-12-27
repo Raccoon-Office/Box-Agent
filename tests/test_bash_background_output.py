@@ -409,6 +409,45 @@ async def test_read_failure_is_reported_once_without_retrying_or_losing_prior_ou
 
 
 @pytest.mark.asyncio
+async def test_stop_keeps_slow_attachment_finalization_owned_until_all_writes_finish(registry, monkeypatch):
+    from box_agent.run_control import RunControl
+
+    monkeypatch.setattr(bash.BashTool, "_kill_process_tree", AsyncMock())
+    monkeypatch.setattr(bash, "_MONITOR_DRAIN_SECONDS", 0.01)
+    monkeypatch.setattr(bash, "_PROCESS_CLEANUP_TIMEOUT", 0.05)
+    control = RunControl()
+    registry.bind_run(run_control=control)
+    job = make_job(registry, returncode=0)
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    writes = []
+
+    def record_write():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(8)
+        writes.append("version")
+
+    async def on_exit(code):
+        assert code == 0
+        await asyncio.to_thread(record_write)
+        writes.append("grant")
+
+    monitor = bash.start_process_monitor(registry, job, on_exit=on_exit)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(registry.kill(job.job_id, preserve_output=False), 4)
+        registry.unbind_run()
+        assert not control.cleanup_confirmed
+        assert job.status == "stopping"
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(monitor, return_exceptions=True), 2)
+    assert await control.wait_cleanup(2)
+    assert control.cleanup_confirmed and job.status == "cancelled"
+    assert writes == ["version", "grant"]
+
+
+@pytest.mark.asyncio
 async def test_monitor_reports_write_finalization_separately_from_read_failures(registry):
     job = make_job(registry, returncode=0)
     on_exit = AsyncMock(side_effect=OSError("bookkeeping"))

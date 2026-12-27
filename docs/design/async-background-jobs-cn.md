@@ -68,7 +68,7 @@ Bash 已收集的输出随本次回执返回，之后只收集新增内容。沿
 
 用户明确需要在回复后继续访问预览时，在主会话调用 `bash`，传入 `run_in_background=true` 和 `lifetime="runtime"`。用当前 shell 的托管 Python 启动服务，例如在 Bash 中执行 `"$BOX_AGENT_PYTHON" -u -m http.server 0 --bind 127.0.0.1 --directory preview`，在 PowerShell 中将命令开头换成 `& "$env:BOX_AGENT_PYTHON"`。只提供预览目录，从 `job_output` 读取实际端口，验证页面后告知用户地址和 `job_id`。
 
-服务由运行时管理，无需 tmux，不阻塞本轮结束。同一会话后续可用 `job_list` 查询、`job_kill` 停止，运行时退出会清理服务。默认 `lifetime="turn"`，不允许前台命令或仅供子任务使用的临时任务列表持有跨轮服务。
+服务由运行时管理，无需 tmux，不阻塞本轮结束。同一会话后续可用 `job_list` 查询、`job_kill` 停止，运行时退出会清理服务。服务如果在两轮之间结束，下一轮不会补发完成通知，需要用 `job_output` 主动查询结果。默认 `lifetime="turn"`，不允许前台命令或仅供子任务使用的临时任务列表持有跨轮服务。
 
 ### 主动读取和完成通知如何配合
 

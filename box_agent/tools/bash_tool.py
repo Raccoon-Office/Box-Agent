@@ -101,6 +101,7 @@ _PIPE_DRAIN_SECONDS = 0.5
 _FOREGROUND_PROCESS_TREE_MEMORY_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
 _FOREGROUND_RESOURCE_POLL_SECONDS = 0.5
 _PROCESS_CLEANUP_TIMEOUT = 5.0
+_MONITOR_DRAIN_SECONDS = 2.0
 
 _BASH_TRUNCATION_TIP = (
     "Tip: use narrower search patterns, `rg -m N`, or restrict the "
@@ -648,14 +649,15 @@ async def _settle_process_monitor(job: BackgroundJob) -> None:
     task = job.task
     if task is None:
         return
-    try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=2)
-    except asyncio.TimeoutError:
+    # Bound pipe drainage only. The caller bounds its own wait and retains
+    # this cleanup until the attachment writes and result hooks actually finish.
+    _, pending = await asyncio.wait((task,), timeout=_MONITOR_DRAIN_SECONDS)
+    if pending and not job._preparing_result:
         job.output_error = "Timed out draining background output after termination"
-    finally:
-        if not task.done():
-            task.cancel()
+        task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+    else:
+        await asyncio.shield(task)
 
 
 def start_process_monitor(
@@ -690,6 +692,7 @@ def start_process_monitor(
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)
 
+        job._preparing_result = True
         if on_exit is not None:
             try:
                 await on_exit(returncode)
@@ -769,7 +772,7 @@ def attach_process_job(
     async def _cancel_process(_reason: str | None, preserve_output: bool) -> None:
         job = job_holder[0]
         if not cleanup_state["has_control"]:
-            cleanup_state["control"] = current_tool_run_control()
+            cleanup_state["control"] = registry.cleanup_control
             cleanup_state["has_control"] = True
         task = cleanup_state["task"]
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
@@ -1790,12 +1793,16 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             async def finish_writes(exit_code: int) -> None:
                 if exit_code != 0:
                     return
+                from ..session_log import run_session_io
                 from .attachment_versions import record_unrestricted_write
 
-                for target in attachment_write_paths:
-                    await asyncio.to_thread(record_unrestricted_write, self, target)
-                    if self._perm:
-                        await asyncio.to_thread(self._perm.record_attachment_write, target)
+                def record_writes() -> None:
+                    for target in attachment_write_paths:
+                        record_unrestricted_write(self, target)
+                        if self._perm:
+                            self._perm.record_attachment_write(target)
+
+                await run_session_io(record_writes)
 
             finalize = finish_writes if attachment_write_paths else None
             if run_in_background:
