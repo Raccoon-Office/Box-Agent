@@ -61,6 +61,15 @@
                   "type": "string",
                   "description": "Required for create."
                 },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "required",
+                    "optional"
+                  ],
+                  "description": "Optional planning label only."
+                },
                 "status": {
                   "type": "string",
                   "enum": [

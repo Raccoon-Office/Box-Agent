@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -44,6 +45,7 @@ from .convergence import (
 )
 
 _REPEATED_FAILURE_LIMIT = 3
+_REPAIR_EDIT = b"edit"
 _RECEIPT_ATTEMPTS = 2  # Initial submission and one correction.
 _MAX_TRACKED_FAILURES = 64
 
@@ -52,6 +54,13 @@ def _operation_key(call: ToolCallRecord) -> bytes:
     """Compare resolved calls without keeping argument payloads in the retry history."""
     identity = (call.name, call.server_name, call.tool_id, id(call.target), call.arguments, call.requested_filename)
     return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()).digest()
+
+
+def _failure_identity(name: str, message: str) -> str:
+    # IPython assigns a new execution number on every run, including exact retries.
+    if name == "execute_code" and "Traceback (most recent call last)" in message:
+        return re.sub(r"(?m)^Cell In\[\d+\](?=, line \d+\b)", "Cell In[]", message)
+    return message
 
 
 _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
@@ -112,6 +121,13 @@ class ToolBudgetState:
     script_revisions: dict[str, int] = field(default_factory=dict)
     last_previews: frozenset[str | bytes] = frozenset()
     preview_rounds: int = 0
+    _background_probes: dict[str, bytes] = field(default_factory=dict)
+    _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
+    _checked_files: tuple[Path, dict[Path, tuple[int, int]]] | None = None
+    _followup_calls: int = 0
+    _check_step: int = 0
+    _failure_cooldown: int = 0
+    _failure_delay: int = 16
     _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
@@ -165,8 +181,12 @@ class ToolBudgetState:
         """Consume files corroborated by this call's output and a workspace change."""
         for path, signature in changed_files.items():
             target = resolve_deliverable_path(str(path), workspace_dir)
-            if target is not None and is_visual_deliverable_path(target):
+            if target is None:
+                continue
+            if is_visual_deliverable_path(target):
                 self._record_deliverable_write(target, workspace_dir, signature)
+            else:
+                self.record_generated_path(target)
 
     def observe_deliverable_revisions(
         self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]] | None,
@@ -196,10 +216,10 @@ class ToolBudgetState:
             self._record_deliverable_write(target, workspace_dir, signature)
             count = self.script_revisions.get(target, 0) + 1
             self.script_revisions[target] = count
-            if (count >= DELIVERABLE_REPAIR_ROUND_LIMIT
-                    and self.deliverable_repair_rounds[target] < DELIVERABLE_REPAIR_ROUND_LIMIT
-                    and target not in self.deliverable_convergence_notified):
-                self.deliverable_convergence_notified.add(target)
+            # Unverified revisions and verified repair rounds are different events.
+            # The monotonic revision count already makes this reminder one-shot.
+            if (count == DELIVERABLE_REPAIR_ROUND_LIMIT
+                    and self.deliverable_repair_rounds[target] < DELIVERABLE_REPAIR_ROUND_LIMIT):
                 self.pending_deliverable_guidance.append(
                     f"文件 `{deliverable_display_name(target, workspace_dir)}` 已多次改写。"
                     "上次检查不能证明修改后的文件符合要求。请针对最终版本复验，只修正已确认的问题，"
@@ -250,15 +270,21 @@ class ToolBudgetState:
                 unseen.append(msg)
         if not unseen:
             return
-        if any(
-            getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
-            for msg in unseen
-        ):
+        latest = next((msg for msg in reversed(unseen)
+                       if getattr(msg, "role", None) == "user" and getattr(msg, "source", "user") == "user"
+                       and getattr(msg, "is_user_request", True)), None)
+        if latest is not None:
             self._failed_operations.clear()
             self._stalled_skill_steps = 0
             self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
+            self._checked_files = None
+            self._background_probes.clear()
+            self._recent_checks.clear()
+            self._check_step = 0
+            self._failure_cooldown = 0
+            self._failure_delay = 16
             self.last_previews = frozenset()
             self.preview_rounds = 0
         for norm_path in extract_user_referenced_image_paths(
@@ -344,7 +370,8 @@ class ToolBudgetState:
                 self._reset_receipts()
             return result
         key = _operation_key(call)
-        error = sha256((result.error or result.content).encode("utf-8", "surrogatepass")).digest()
+        message = _failure_identity(call.name, result.error or result.content)
+        error = sha256(message.encode("utf-8", "surrogatepass")).digest()
         previous, count = self._failed_operations.pop(key, (None, 0))
         self._failed_operations[key] = (error, count + 1 if previous == error else 1)
         if len(self._failed_operations) > _MAX_TRACKED_FAILURES:
@@ -463,20 +490,21 @@ class ToolBudgetState:
                 allow_fallback=allow_fallback,
             )
         for path in matched:
-            self.deliverable_verified_since_write[path] = True
-            rounds = self.deliverable_repair_rounds.get(path, 0)
-            if (
-                rounds >= DELIVERABLE_REPAIR_ROUND_LIMIT
-                and path not in self.deliverable_convergence_notified
-            ):
-                self.deliverable_convergence_notified.add(path)
-                self.pending_deliverable_guidance.append(
-                    deliverable_repair_convergence_guidance(
-                        deliverable_display_name(path, workspace_dir),
-                        rounds,
-                        has_publish_artifact=self.has_publish_artifact,
-                    )
-                )
+            if is_visual_deliverable_path(path):
+                self._record_successful_check(path, workspace_dir)
+
+    def _record_successful_check(self, path: str, workspace_dir: str | None) -> None:
+        self.deliverable_verified_since_write[path] = True
+        rounds = self.deliverable_repair_rounds.get(path, 0)
+        if rounds < DELIVERABLE_REPAIR_ROUND_LIMIT or path in self.deliverable_convergence_notified:
+            return
+        self.deliverable_convergence_notified.add(path)
+        self.pending_deliverable_guidance.append(
+            deliverable_repair_convergence_guidance(
+                deliverable_display_name(path, workspace_dir), rounds,
+                has_publish_artifact=self.has_publish_artifact,
+            )
+        )
 
     def _observe_inspection(self, tool: str, keys: tuple[bytes, ...]) -> None:
         """One reminder per identical observation, even across intervening work.
@@ -495,6 +523,97 @@ class ToolBudgetState:
                 "读到材料不代表验收通过。"
             )
 
+    def _observe_followup(self, name: str, args: Mapping[str, Any], result: ToolResult) -> None:
+        """Group changing probes by the checked file version, not by script text."""
+        checked = getattr(result, "_checked_files", None)
+        if checked or name == "verify_excel":
+            if checked != self._checked_files:
+                self._checked_files = checked
+                self._followup_calls = 0
+            return
+        if not self._checked_files or name not in {"execute_code", "bash"}:
+            return
+        target, versions = self._checked_files
+        command = str(args.get("code") or args.get("command") or "")
+        if target.name not in command:
+            return
+        if any(file_signature(path) != version for path, version in versions.items()):
+            self._checked_files = None
+            return
+        self._followup_calls += 1
+        # A failed probe need not be a defect. Successful probes can also
+        # repeat work. Give one factual reminder per version and keep going.
+        if not result.success or self._followup_calls == 3:
+            reason = "刚才的命令失败，先核对检查方法。" if not result.success else "已多次运行涉及该文件的命令。"
+            self.pending_deliverable_guidance.append(
+                f"`{target.name}` 和核验输入自上次检查后未见变化。{reason}"
+                "对照原题和已有结果，只处理未覆盖的要求或有具体证据的差异。"
+                "自选检查出错本身不能证明文件有错。"
+            )
+            self._checked_files = None
+
+    def _observe_script_failures(
+        self, name: str, args: Mapping[str, Any], result: ToolResult,
+    ) -> None:
+        """Count failed commands across intervening edits, including terminal background results."""
+        # Starting a job and reading its output can both succeed even if the command fails.
+        # Keep only the command digest until the first terminal receipt in this turn.
+        probe = None
+        success = result.success
+        text = ""
+        job = getattr(result, "bash_id", None)
+        if name in {"execute_code", "bash"}:
+            command = str(args.get("code") or args.get("command") or "")
+            if command:
+                probe = sha256((name + "\0" + command).encode("utf-8", errors="replace")).digest()
+            if name == "bash" and job and success and probe:
+                if len(self._background_probes) >= _MAX_TRACKED_FAILURES:
+                    self._background_probes.pop(next(iter(self._background_probes)))
+                self._background_probes[job] = probe
+                return
+            if not success:
+                text = (getattr(result, "content", "") or "").strip()
+        elif name == "bash_output" and job:
+            status = getattr(result, "status", None)
+            if status in {"failed", "completed", "terminated", "error"}:
+                probe = self._background_probes.pop(job, None)
+                if not success or status not in {"failed", "completed"}:
+                    return
+                success = status == "completed"
+                text = (getattr(result, "stdout", "") or "").strip()
+        key = None
+        if probe is not None:
+            if success:
+                # A successful rerun resolves this probe, not failures of unrelated commands.
+                for old in tuple(self._recent_checks):
+                    if old and old.startswith(probe):
+                        self._recent_checks.remove(old)
+            else:
+                detail = _failure_identity(name, getattr(result, "error", "") or "")
+                text = _failure_identity(name, text)
+                key = probe + sha256((detail + "\0" + text).encode("utf-8", errors="replace")).digest()
+        edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
+        self._recent_checks.append(_REPAIR_EDIT if edited else key)
+        self._check_step += 1
+        if key is None:
+            return
+        if self._check_step <= self._failure_cooldown:
+            return
+        repeated = self._recent_checks.count(key) >= 3
+        if not repeated:
+            # Repairs can change the traceback on every run of the same failing script.
+            if _REPAIR_EDIT not in self._recent_checks or sum(
+                1 for old in self._recent_checks if old and old.startswith(probe)
+            ) < 4:
+                return
+        # The old observations expire within the first 16-call cooldown.
+        self._failure_cooldown = self._check_step + self._failure_delay
+        self._failure_delay = min(self._failure_delay * 2, 128)
+        reason = "同一命令近期三次失败，错误相同。" if repeated else "同一命令经修改后仍有四次失败。"
+        self.pending_deliverable_guidance.append(
+            reason + "先区分产物缺陷和检查本身出错，再针对首个差异调整。"
+        )
+
     def observe_completed_call(
         self,
         tool_name: str,
@@ -506,6 +625,8 @@ class ToolBudgetState:
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
+        self._observe_followup(tool_name, arguments, result)
+        self._observe_script_failures(tool_name, arguments, result)
         self.publication_drafts.observe(tool_name, arguments, result)
         self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         keys = getattr(result, "_inspection_keys", ())
@@ -576,7 +697,8 @@ class ToolBudgetState:
                     for path in match_verified_deliverables(
                         self.deliverable_verified_since_write, hints, allow_fallback=False,
                     ):
-                        self.deliverable_verified_since_write[path] = False
+                        if is_visual_deliverable_path(path):
+                            self.deliverable_verified_since_write[path] = False
                 elif allow_render_check:
                     self._mark_deliverables_verified(
                         tool_name, arguments, workspace_dir=workspace_dir, allow_fallback=False,

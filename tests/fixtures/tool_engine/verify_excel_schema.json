@@ -1,0 +1,95 @@
+{
+  "verify_excel": {
+    "schema": {
+      "name": "verify_excel",
+      "description": "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. For editable CSV/TSV models supply source, sheet, key and rules together to check ALL inputs and formula cells by ID. Derive rules from the request, not the saved formulas. This is the independent readback for the checked rules. Reuse it instead of writing a checker.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Original UTF-8 CSV/TSV path."
+          },
+          "sheet": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Detail sheet with headers in row 1."
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique source ID column."
+          },
+          "rules": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 64,
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "description": "Formula column -> expression using source/derived names, + - * /, ceil floor round abs min max."
+          },
+          "summary": {
+            "type": "object",
+            "properties": {
+              "sheet": {
+                "type": "string",
+                "minLength": 1
+              },
+              "by": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sum": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "chart": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Summed field that a native chart must plot by group."
+              }
+            },
+            "required": [
+              "sheet",
+              "by",
+              "sum"
+            ],
+            "additionalProperties": false
+          },
+          "preserve": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Original .xlsx for append-only edits. Checks existing cells and styles, reads back added formulas."
+          },
+          "text_sheet": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional explanation sheet. Review saved examples against source IDs and rules (up to 120 cells, 3000 characters)."
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "Force fresh recalculation, e.g. for volatile data."
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "aliases": []
+  }
+}

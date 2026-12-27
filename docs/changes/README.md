@@ -6,6 +6,54 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-27 — One spreadsheet and analysis Skill
+
+`data-analysis-workflow` now handles both Excel workbooks and data analysis.
+The catalog lists one entry. The entry links to separate guides for building
+workbooks, checking results, analysis and document extraction.
+
+Previous `xlsx` selections, slash commands and session references resolve
+to the same builtin instructions. An installed method with the old name
+keeps its identity. A disabled entry or a user override of the new name
+cannot redirect a legacy request to a different method. The Excel tool
+also supports desktop manifests that still ship the two Skills separately.
+
+## 2026-12-26 — Saved Excel verification
+
+[PR #572](https://github.com/Raccoon-Office/Box-Agent/pull/572) adds
+`verify_excel` to the file tools. Activating the [spreadsheet and analysis Skill](../../box_agent/skills/data-analysis-workflow/SKILL.md)
+supplies its schema. A path alone checks the saved structure and recalculates
+formulas on a copy. CSV/TSV row checks also require the original source,
+the sheet, a unique key and numeric rules. Optional grouped sums and chart
+references use those same source records. The Agent chooses the rules and
+remains responsible for requirements outside the declared comparisons.
+
+The report lists the checked rules. Optional `text_sheet` returns up to
+120 static text cells and 3,000 characters for the Agent to review. It
+does not establish that the explanations are correct. The tool records
+findings for each checked scope and file version. A structural check alone
+cannot clear a failed or unfinished business comparison. A verified copy
+can replace the deliverable when its content, input and checks match.
+
+The completion report and the final reply use the same findings. A
+`completed` report can be retried after correcting the output or the rule.
+For unresolved issues, the Agent can describe the limitations and report a
+partial result. The tool no longer guesses which checks a script repeats.
+
+The tool checks read permissions on every call and uses the managed Python
+runtime with openpyxl. Recalculation requires LibreOffice. An unavailable
+calculator leaves formulas unverified and the Agent can continue. The last
+successful report and up to 4 MiB of recalculated workbook data stay in
+memory per tool instance. Identical inputs and checks can reuse the report.
+A change to the workbook or `refresh: true` requires a new calculation.
+Use fresh calculations for volatile inputs. The command-line validator
+remains available for explicit scenarios.
+
+See [regressions](../../tests/test_verify_excel_tool.py) and
+[tool contracts](../../tests/test_tool_engine_compatibility.py).
+Ship or revert tool registration, worker scripts and Skill instructions together.
+No ACP or session migration is required.
+
 ## 2026-12-25 — Concurrent tool groups
 
 The [tool workflow](../design/tool-skill-workflows.md#同一条回复中的工具调度)

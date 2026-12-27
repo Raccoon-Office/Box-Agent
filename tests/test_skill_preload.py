@@ -21,7 +21,7 @@ from box_agent.tools.skill_preload import (
 @pytest.mark.parametrize(("query", "name"), [
     ("做一份 12 页新员工入职培训 PPT", "pptx"),
     ("帮我修改 Word 文档", "docx"),
-    ("新建一个 Excel 表格", "xlsx"),
+    ("新建一个 Excel 表格", "data-analysis-workflow"),
     ("请分析这个 PDF", "pdf"),
     ("用浏览器打开网页", "browser-use"),
     ("生成未来三个月路线图，按团队分泳道", "roadmap"),

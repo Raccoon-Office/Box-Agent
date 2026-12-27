@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from box_agent.tools.file_tools import MAX_FILE_TOOL_CONTENT_CHARS
+from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS, JupyterSandboxTool
 
 
@@ -13,7 +13,11 @@ def test_execute_code_advertises_code_timeout_and_background():
     expected = {
         "type": "object",
         "properties": {
-            "code": {"type": "string", "maxLength": 8000, "description": "Python code to execute."},
+            "code": {
+                "type": "string", "maxLength": 24000,
+                "description": "Python code, up to 24000 characters. For longer scripts, "
+                               "use write_file and run the saved script.",
+            },
             "run_in_background": {
                 "type": "boolean", "default": False,
                 "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Wait for completion before reusing this kernel.",
@@ -29,8 +33,8 @@ def test_execute_code_advertises_code_timeout_and_background():
     assert tool.to_openai_schema()["function"]["parameters"] == expected
 
 
-def test_execute_code_limit_is_not_looser_than_file_chunk_limit():
-    assert MAX_EXECUTE_CODE_CHARS <= MAX_FILE_TOOL_CONTENT_CHARS
+def test_execute_code_fits_recommended_write_file_chunk():
+    assert MAX_EXECUTE_CODE_CHARS <= RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 
 
 @pytest.mark.asyncio
@@ -68,3 +72,28 @@ async def test_execute_code_rejects_oversized_code_before_kernel_start(monkeypat
     assert "Split the work into multiple execute_code calls" in result.error
     assert "ordered write_file chunks" in result.error
     assert "chunk_index/final" in result.error
+
+
+@pytest.mark.asyncio
+async def test_long_script_fits_stream_and_schema_but_limit_is_enforced(monkeypatch):
+    import json
+
+    from box_agent.tools.argument_limits import streamed_argument_limit
+    from box_agent.tools.base import ToolResult
+
+    calls = []
+
+    async def record(self, code, **kwargs):
+        calls.append(code)
+        return ToolResult(success=True)
+
+    monkeypatch.setattr(JupyterSandboxTool, "execute", record)
+    tool = JupyterSandboxTool()
+    for length in (8392, 10149, 15102, 24000):
+        code = ("print('ok')\n" * (length // 12)) + "#" * (length % 12)
+        assert len(code) == length
+        assert len(json.dumps({"code": code})) < streamed_argument_limit("execute_code")
+        assert (await tool.invoke({"code": code})).success
+        assert calls[-1] == code
+    assert not (await tool.invoke({"code": code + " "})).success
+    assert len(calls) == 4

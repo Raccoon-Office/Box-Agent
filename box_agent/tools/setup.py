@@ -41,6 +41,7 @@ from box_agent.tools.file import JsonlQueryTool, ReadTool
 from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
 from box_agent.tools.file.email_tool import ExtractEmailAttachmentTool, ReadEmailTool
 from box_agent.tools.file.validate_table_tool import ValidateTableTool
+from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
 from box_agent.tools.file_tools import (
     AppendTool,
     EditTool,
@@ -815,6 +816,15 @@ def _workspace_tool_registrations(
             allow_full_access=allow_full_access,
             permission_engine=permission_engine,
             relative_root_dir=str(relative_root),
+        )
+        yield "verify_excel", lambda: VerifyExcelTool(
+            workspace_dir=str(workspace_dir),
+            allow_full_access=allow_full_access,
+            permission_engine=permission_engine,
+            relative_root_dir=str(relative_root),
+            builtin_skills_dir=builtin_skills_dir,
+            python=(runtime_env or {}).get("BOX_AGENT_SANDBOX_PYTHON") or (runtime_env or {}).get("BOX_AGENT_PYTHON"),
+            skill_resource=getattr(skill_loader, "get_trusted_skill_resource", None),
         )
         yield "search_files", lambda: SearchFilesTool(
             workspace_dir=str(workspace_dir),

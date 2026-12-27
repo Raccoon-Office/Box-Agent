@@ -797,7 +797,7 @@ def deliverable_repair_convergence_guidance(
     *,
     has_publish_artifact: bool = True,
 ) -> str:
-    """One-shot nudge when one deliverable enters its 3rd+ QA-repair cycle."""
+    """Advise on repeated repairs without attesting to unchecked requirements."""
     closeout_action = (
         "执行必要的导出或 `publish_artifact` 后直接完成交付。"
         if has_publish_artifact

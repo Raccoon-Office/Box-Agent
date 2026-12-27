@@ -156,7 +156,7 @@ class SkillRecoveryGate:
                                                           "skills": sorted(self._pending())})
         return issue
 
-    def execution_result_reported(self) -> None:
+    def execution_result_reported(self, outcome: str) -> None:
         """The methods were readable when the accepted report was made.
 
         Compaction before the final text alone does not reopen that work. This is

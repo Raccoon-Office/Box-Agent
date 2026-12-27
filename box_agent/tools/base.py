@@ -44,6 +44,8 @@ class ToolResult(BaseModel):
     _model_context_stream: Callable[[], Iterator[str]] | None = PrivateAttr(default=None)
     # Tool-owned fingerprints of the inspected inputs AND check scope. Never a pass verdict.
     _inspection_keys: tuple[bytes, ...] = PrivateAttr(default=())
+    # Output and input versions for advisory follow-up only. Never a completion decision.
+    _checked_files: tuple[Path, dict[Path, tuple[int, int]]] | None = PrivateAttr(default=None)
 
     success: bool
     # By default the model sees both the acquired output (even if partial)
@@ -225,6 +227,7 @@ class ToolInvocationContext:
     managed_browser_click_requested: bool = False
     browser_qa_budget: ToolBudgetState | None = None
     execution_review: ExecutionReview | None = None
+    was_generated: Callable[[str], bool] | None = None
     interruption_receipt: ToolInterruptionReceipt | None = None
     # Shared only by calls issued together, before the model can observe results.
     batch_token: object | None = None

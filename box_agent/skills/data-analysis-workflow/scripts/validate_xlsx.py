@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +49,7 @@ def ranges_overlap(left: str, right: str) -> bool:
     )
 
 
-def _recalculate(path: Path, stack: ExitStack):
+def _recalculate(path: Path, stack: ExitStack, *, output_dir: Path | None = None):
     executable = (
         shutil.which(os.environ.get("BOX_AGENT_SOFFICE", ""))
         or shutil.which("soffice")
@@ -57,7 +58,8 @@ def _recalculate(path: Path, stack: ExitStack):
     if path.suffix.lower() != ".xlsx" or not executable:
         raise ValueError("formula verification requires .xlsx and LibreOffice")
     temp = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-    target = temp / f"{path.stem}.xlsx"
+    destination = output_dir or temp
+    target = destination / f"{path.stem}.xlsx"
     # Calc otherwise trusts stale OOXML caches. Force recalculation only in this profile.
     profile = temp / "profile"
     (profile / "user").mkdir(parents=True)
@@ -72,7 +74,7 @@ def _recalculate(path: Path, stack: ExitStack):
         [
             executable, f"-env:UserInstallation={profile.as_uri()}",
             "--headless", "--norestore", "--convert-to", "xlsx",
-            "--outdir", str(temp), str(path.resolve()),
+            "--outdir", str(destination), str(path.resolve()),
         ],
         check=True, timeout=60, capture_output=True,
     )
@@ -81,50 +83,71 @@ def _recalculate(path: Path, stack: ExitStack):
     return calculated
 
 
-def _scenario_total(path: Path, inputs: list, ranges: list) -> float | None:
-    """Change only numeric inputs in a disposable copy, then read formula outputs."""
+def _scenario_book(path: Path, inputs: list, stack: ExitStack):
+    """Apply edits to a fresh workbook, never to the baseline or a previous scenario."""
     if path.suffix.lower() != ".xlsx" or not isinstance(inputs, list) or not inputs:
         raise ValueError("set_inputs needs an .xlsx file and non-empty [sheet, cell, number] entries")
+    book = load_workbook(path)
+    stack.callback(book.close)
+    changed = set()
+    for entry in inputs:
+        if not isinstance(entry, list) or len(entry) != 3:
+            raise ValueError("expected a [sheet, cell, number] input")
+        title, address, value = entry
+        if not isinstance(title, str) or not isinstance(address, str) or ":" in address:
+            raise ValueError("expected a sheet name and a single cell address")
+        left, top, _, _ = _bounds(address)
+        sheet = book[title]
+        cell = sheet._cells.get((top, left))
+        if cell is None or not (type(cell.value) in (int, float) or _number_as_text(cell)):
+            raise ValueError(f"{title}!{address}: expected an existing numeric input")
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError("expected a finite numeric input")
+        if (title, cell.coordinate) in changed:
+            raise ValueError(f"{title}!{address}: duplicate scenario input")
+        changed.add((title, cell.coordinate))
+        cell.value = value
+    return book
+
+
+def _recalculate_scenario(book, stack: ExitStack):
+    copy = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "scenario.xlsx"
+    book.save(copy)
+    return _recalculate(copy, stack)
+
+
+def _scenario_total(path: Path, inputs: list, ranges: list) -> float | None:
     with ExitStack() as stack:
-        book = load_workbook(path)
-        stack.callback(book.close)
-        changed = set()
-        for entry in inputs:
-            if not isinstance(entry, list) or len(entry) != 3:
-                raise ValueError("expected a [sheet, cell, number] input")
-            title, address, value = entry
-            if not isinstance(title, str) or not isinstance(address, str) or ":" in address:
-                raise ValueError("expected a sheet name and a single cell address")
-            left, top, _, _ = _bounds(address)
-            sheet = book[title]
-            cell = sheet._cells.get((top, left))
-            if cell is None or not (type(cell.value) in (int, float) or _number_as_text(cell)):
-                raise ValueError(f"{title}!{address}: expected an existing numeric input")
-            if type(value) not in (int, float) or not math.isfinite(value):
-                raise ValueError("expected a finite numeric input")
-            if (title, cell.coordinate) in changed:
-                raise ValueError(f"{title}!{address}: duplicate scenario input")
-            changed.add((title, cell.coordinate))
-            cell.value = value
-        copy = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "scenario.xlsx"
-        book.save(copy)
-        return _detail_total(book, _recalculate(copy, stack), ranges, formulas=True)
+        book = _scenario_book(path, inputs, stack)
+        checked = _detail_ranges(book, ranges)
+        return _detail_total(_recalculate_scenario(book, stack), checked, formulas=True)
 
 
-def _detail_total(workbook, calculated, ranges: list, *, formulas: bool = False) -> float | None:
+def _detail_ranges(workbook, ranges: list) -> list:
+    """Validate check definitions before launching a spreadsheet process."""
     if not isinstance(ranges, list) or not ranges:
         raise ValueError("expected a non-empty list of [sheet, range] pairs")
-    totals = []
+    checked = []
     seen: dict[str, list[str]] = {}
     for pair in ranges:
         if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
             raise ValueError("each range must be a [sheet, range] pair")
         title, reference = pair
         sheet = workbook[title]
-        left, top, right, bottom = _bounds(reference)
+        if "!" in reference:
+            raise ValueError(f"{reference}: give the sheet separately and use only A1 addresses in the range")
+        bounds = _bounds(reference)
         if any(ranges_overlap(reference, other) for other in seen.setdefault(title, [])):
             raise ValueError(f"{title}!{reference}: overlapping detail ranges")
         seen[title].append(reference)
+        checked.append((sheet, reference, bounds))
+    return checked
+
+
+def _detail_total(calculated, checked: list, *, formulas: bool = False) -> float | None:
+    totals = []
+    for sheet, reference, (left, top, right, bottom) in checked:
+        title = sheet.title
         values = []
         formula_count = 0
         # Only visit stored cells. iter_rows on large sparse ranges creates blanks.
@@ -149,6 +172,50 @@ def _detail_total(workbook, calculated, ranges: list, *, formulas: bool = False)
     return math.fsum(totals)
 
 
+def _check_cells(workbook, calculated, check: dict) -> dict | None:
+    """Compare a rectangular control from the source with one saved or recalculated range."""
+    if set(check) - {"cells", "expected", "formulas", "set_inputs"} or not isinstance(check.get("formulas", False), bool):
+        raise ValueError("use cells with a 2D expected array, or ranges with a single expected sum")
+    require_formulas = "set_inputs" in check or check.get("formulas")
+    sheet, reference, (left, top, right, bottom) = _detail_ranges(workbook, [check["cells"]])[0]
+    expected = check["expected"]
+    if (not isinstance(expected, list) or not expected or len(expected) != bottom - top + 1
+            or any(not isinstance(row, list) or not row or len(row) != right - left + 1 for row in expected)):
+        raise ValueError(f"{sheet.title}!{reference}: expected a matching two-dimensional array")
+    mismatch = None
+    for r, row in enumerate(expected, top):
+        for c, target in enumerate(row, left):
+            numeric = type(target) in (int, float)
+            if not (isinstance(target, str) or (numeric and math.isfinite(target))):
+                raise ValueError("cells expects strings or finite numbers")
+            cell = sheet.cell(r, c)
+            if cell.data_type == "f":
+                if calculated is None:
+                    continue  # The workbook already reports unverified calculations.
+                cell = calculated[sheet.title][cell.coordinate]
+            elif require_formulas:
+                raise ValueError(f"{sheet.title}!{cell.coordinate}: expected a formula")
+            actual = cell.value
+            if numeric:
+                matches = type(actual) in (int, float) and math.isclose(actual, target, rel_tol=0, abs_tol=1e-7)
+            else:
+                matches = cell.data_type != "e" and actual == target
+            if not matches:
+                if mismatch is None:
+                    mismatch = {
+                        "code": "cell_mismatch", "sheet": sheet.title, "cell": cell.coordinate,
+                        "expected": target[:100] if isinstance(target, str) else target,
+                        "actual": actual if type(actual) in (int, float) else str(actual)[:100],
+                        "count": 0,
+                    }
+                    if calculated is not None:
+                        sample = _formula_sample(workbook, [(sheet.title, cell.coordinate)], calculated)
+                        if sample:
+                            mismatch["formula_sample"] = sample
+                mismatch["count"] += 1
+    return mismatch
+
+
 def _saved_headers(workbook, check: dict) -> list[str | None]:
     """Read the declared row in order, including blank cells in the requested span."""
     pair, expected = check["header"], check["expected"]
@@ -168,11 +235,11 @@ def _saved_headers(workbook, check: dict) -> list[str | None]:
     return values
 
 
-def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
+def _formula_sample(workbook, ranges: list, calculated=None) -> dict[str, Any] | None:
     """Show direct inputs of one example, without asserting which row is wrong."""
     for title, reference in ranges[:3]:
         left, top, _, _ = _bounds(reference)
-        if top < 2:
+        if top < 2 and calculated is None:
             continue
         sheet = workbook[title]
         cell = sheet._cells.get((top, left))
@@ -185,6 +252,7 @@ def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
         except (TokenizerError, IndexError, ValueError):
             continue
         labels = {}
+        values = {}
         for token in tokens:
             if token.type != "OPERAND" or token.subtype != "RANGE":
                 continue
@@ -192,13 +260,23 @@ def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
             match = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", address)
             if not match or int(match[2]) != top:
                 continue  # Only simple same-row references on this sheet.
-            label = sheet._cells.get((1, column_index_from_string(match[1])))
-            if label and label.data_type == "s" and isinstance(label.value, str):
+            column = column_index_from_string(match[1])
+            if column > 16384:
+                continue
+            label = sheet._cells.get((1, column))
+            if top > 1 and label and label.data_type == "s" and isinstance(label.value, str):
                 labels[address] = label.value[:64]
-            if len(labels) == 8:
+            if calculated is not None:
+                source = calculated[title]._cells.get((top, column))
+                value = source.value if source else None
+                values[address] = value if value is None or type(value) in (int, float, bool) else str(value)[:64]
+            if max(len(labels), len(values)) == 8:
                 break
-        if labels:
-            return {"sheet": title, "cell": cell.coordinate, "row_1_by_reference": labels}
+        if labels or calculated is not None:
+            sample = {"sheet": title, "cell": cell.coordinate, "row_1_by_reference": labels}
+            if calculated is not None:
+                sample.update(formula=cell.value[:256], value_by_reference=values)
+            return sample
     return None
 
 
@@ -212,7 +290,8 @@ def _cell_content(cell):
 
 
 def _preservation_issues(source, workbook):
-    """For append-only jobs, compare original values/formulas and merged ranges in place."""
+    """For append-only jobs compare original cells, including styled blanks."""
+    compared = {}
     for sheet in source.worksheets:
         title = sheet.title
         if title not in workbook.sheetnames:
@@ -222,16 +301,66 @@ def _preservation_issues(source, workbook):
         if not sheet.merged_cells.ranges <= output.merged_cells.ranges:
             yield {"code": "missing_merge", "sheet": title}
         for cell in sheet._cells.values():
-            if cell.value is None:
+            if cell.value is None and not cell.has_style:
                 continue
             saved = output[cell.coordinate]
-            if _cell_content(cell) != _cell_content(saved):
+            if cell.value is not None and _cell_content(cell) != _cell_content(saved):
                 yield {"code": "changed_source_cell", "sheet": title, "cell": cell.coordinate}
+                break
+            # Style indices are local to each workbook. Compare resolved values once per pair.
+            pair = (tuple(cell._style or ()), tuple(saved._style or ()))
+            if pair not in compared:
+                fields = ("number_format", "alignment", "font", "fill", "border", "protection")
+                compared[pair] = next((k for k in fields if getattr(cell, k) != copy(getattr(saved, k))), None)
+            if field := compared[pair]:
+                yield {"code": "changed_source_format", "sheet": title, "cell": cell.coordinate, "field": field}
                 break
 
 
+def _added_formulas(source, workbook, calculated):
+    """Show small append-only edits in the readback without inferring the requested arithmetic."""
+    examples = []
+    count = 0
+    for sheet in workbook.worksheets:
+        original = source[sheet.title]._cells if sheet.title in source.sheetnames else {}
+        for pos, cell in sheet._cells.items():
+            if cell.data_type != "f" or (pos in original and original[pos].value is not None):
+                continue
+            count += 1
+            if count > 12:
+                continue
+            formula = cell.value if isinstance(cell.value, str) else getattr(cell.value, "text", None)
+            sample = {"sheet": sheet.title, "cell": cell.coordinate,
+                      "formula": (formula or type(cell.value).__name__)[:180], "format": cell.number_format[:80]}
+            if calculated is not None and sheet.title in calculated.sheetnames:
+                value = calculated[sheet.title][cell.coordinate].value
+                sample["result"] = value if type(value) in (int, float, bool, type(None)) else str(value)[:80]
+            examples.append(sample)
+    return {"count": count, "examples": examples}
+
+
+def _chart_reference_issues(sheet):
+    """Check saved data links, not the chart cache or the renderer's output."""
+    for index, chart in enumerate(sheet._charts, 1):
+        for series in chart.series:
+            for field in ("cat", "val", "xVal", "yVal"):
+                source = getattr(series, field, None)
+                for kind in ("numRef", "strRef", "multiLvlStrRef"):
+                    ref = getattr(getattr(source, kind, None), "f", None)
+                    if not isinstance(ref, str):
+                        continue
+                    # A quoted sheet name can itself contain punctuation or braces.
+                    address = re.sub(r"'(?:[^']|'')*'!", "", ref)
+                    if "#REF!" in address or re.search(r"\$\{[^{}]+\}", address):
+                        yield {
+                            "code": "invalid_chart_reference", "sheet": sheet.title,
+                            "chart": index, "field": field, "reference": ref,
+                        }
+
+
 def validate_workbook(
-    filename: str | Path, expected: dict | None = None, preserve: str | Path | None = None
+    filename: str | Path, expected: dict | None = None, preserve: str | Path | None = None,
+    *, inspect=None, recalculate=None,
 ) -> dict[str, Any]:
     """Compare detail ranges to source totals independently of in-file summaries."""
     path = Path(filename)
@@ -266,6 +395,7 @@ def validate_workbook(
         stack.callback(workbook.close)
         formulas = []
         for worksheet in workbook.worksheets:
+            issues.extend(_chart_reference_issues(worksheet))
             for cell in worksheet._cells.values():
                 if cell.data_type == "f":
                     formulas.append((worksheet.title, cell.coordinate))
@@ -321,7 +451,7 @@ def validate_workbook(
         formula_check = {"status": "not_applicable", "count": len(formulas), "errors": 0}
         if formulas:
             try:
-                calculated = _recalculate(path, stack)
+                calculated = (recalculate or _recalculate)(path, stack)
                 formula_check["status"] = "calculated"
                 for title, coordinate in formulas:
                     result = calculated[title][coordinate]
@@ -337,9 +467,41 @@ def validate_workbook(
             except Exception as exc:
                 formula_check.update(status="unverified", reason=str(exc))
 
+        # A caller can compare the very same in-memory calculation with original rows.
+        details = inspect(workbook, calculated, issues) if inspect else {}
+        if inspect and preserve is not None:
+            details["added_formulas"] = _added_formulas(source, workbook, calculated)
+
+        # Retain at most one edited calculation per invocation for adjacent output blocks.
+        scenario = stack.enter_context(ExitStack())
+        last_inputs = None
+        edited = None
         for name, check in (expected or {}).items():
             try:
                 target = check["expected"]
+                if "cells" in check:
+                    values = calculated
+                    if "set_inputs" in check:
+                        # Check the shape and formula targets before starting another calculator.
+                        _check_cells(workbook, None, check)
+                        if calculated is None:
+                            continue
+                        inputs = check["set_inputs"]
+                        key = json.dumps(inputs, allow_nan=False)
+                        if key != last_inputs:
+                            last_inputs = edited = None
+                            scenario.close()
+                            book = _scenario_book(path, inputs, scenario)
+                            try:
+                                edited = _recalculate_scenario(book, scenario)
+                            except Exception as exc:
+                                formula_check.update(status="unverified", reason=f"{name}: {exc}")
+                                continue
+                            last_inputs = key
+                        values = edited
+                    if mismatch := _check_cells(workbook, values, check):
+                        issues.append({"name": name, **mismatch})
+                    continue
                 if "header" in check:
                     headers = _saved_headers(workbook, check)
                     if headers != target:
@@ -366,7 +528,7 @@ def validate_workbook(
                         continue
                 else:
                     actual = _detail_total(
-                        workbook, calculated, check["ranges"], formulas=check.get("formulas", False)
+                        calculated, _detail_ranges(workbook, check["ranges"]), formulas=check.get("formulas", False)
                     )
                 totals[name] = actual
                 if actual is not None and not math.isclose(actual, target, rel_tol=0, abs_tol=1e-7):
@@ -400,13 +562,14 @@ def validate_workbook(
         }] if numeric_text else [],
         "formula_check": formula_check,
         "totals": totals,
+        **details,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("excel_file", type=Path)
-    parser.add_argument("--expect", type=Path, help="JSON with named header and detail total checks")
+    parser.add_argument("--expect", type=Path, help="JSON with named header, cell and detail total checks")
     parser.add_argument("--preserve", type=Path, help="Original workbook for append-only jobs")
     args = parser.parse_args(argv)
     expected = None

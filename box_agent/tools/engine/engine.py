@@ -49,7 +49,7 @@ from ..jobs import (
     format_promoted_notice,
 )
 from ..process_cleanup import await_cleanup, start_cleanup
-from ..execution_result_tool import ReportExecutionResultTool
+from ..execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ExecutionReview, ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..local_tool_exposure import PLANNING_TOOL_NAMES
@@ -197,6 +197,9 @@ class DefaultToolEngine:
             search_files_empty_result_limit=options.search_files_empty_result_limit,
             has_publish_artifact="publish_artifact" in self._tools,
         )
+        review = context.completion_gates.get(EXECUTION_RESULT_TOOL_NAME)
+        if isinstance(review, ExecutionReview):
+            self._budget.execution_review = review
         self._budget.sync_user_messages(
             context.messages, workspace_dir=context.workspace_dir
         )
@@ -717,6 +720,7 @@ class DefaultToolEngine:
             deletion_denials=self._deletion_denials,
             completion_gate=self._context.completion_gates.get(call.name),
             execution_review=self._budget.execution_review,
+            was_generated=self._budget.generated_paths.__contains__,
             capability_gates=tuple(self._context.completion_gates.values()),
             managed_browser_click_requested=self._context.managed_browser_click_requested,
             browser_qa_budget=self._budget if call.name == "browser_repl_js" else None,

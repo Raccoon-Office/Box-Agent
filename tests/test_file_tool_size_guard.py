@@ -733,3 +733,14 @@ async def test_edit_file_rejects_oversized_replacement(tmp_path):
     assert result.error is not None
     assert result.error.startswith("FILE_TOOL_ARGUMENT_TOO_LARGE")
     assert target.read_text(encoding="utf-8") == "old"
+
+
+@pytest.mark.asyncio
+async def test_pending_script_receipt_explains_how_to_finish_before_running(tmp_path):
+    tool = WriteTool(workspace_dir=str(tmp_path))
+    first = await tool.execute(path="build.py", content="print(1)", final=False)
+    assert first.success and not (tmp_path / "build.py").exists()
+    assert "not committed" in first.content
+    assert "chunk_index=1" in first.content and "final=true" in first.content
+    done = await tool.execute(path="build.py", chunk_index=1, content="", final=True)
+    assert done.success and (tmp_path / "build.py").read_text() == "print(1)"

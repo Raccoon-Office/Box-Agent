@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
+from .argument_limits import MAX_EXECUTE_CODE_CHARS
 from .base import (
     CancelScope,
     JobAwareTool,
@@ -134,9 +135,6 @@ SANDBOX_DEFAULT_PACKAGES = [
 
 SANDBOX_BASE_DIR = state_path('sandbox')
 
-# Keep generated tool-call JSON below provider completion caps. Match the file
-# chunk size so large static bodies do not migrate into Python string literals.
-MAX_EXECUTE_CODE_CHARS = 8_000
 DEFAULT_EXECUTE_CODE_TIMEOUT = 300
 MAX_EXECUTE_CODE_TIMEOUT = 600
 
@@ -228,7 +226,11 @@ async def _start_sandbox_kernel(
 ) -> None:
     """Start a Jupyter kernel without blocking the host event loop forever."""
     async_start = getattr(kernel_manager, "_async_start_kernel", None)
-    start_kwargs: dict[str, Any] = {"env": dict(env)} if env is not None else {}
+    # ipykernel forwards child output over IOPub and mirrors it to its inherited
+    # stdout. Never let the mirror (or native writes) reach the host ACP pipe.
+    start_kwargs: dict[str, Any] = {"stdout": subprocess.DEVNULL}
+    if env is not None:
+        start_kwargs["env"] = dict(env)
     if sys.platform == "win32":
         # Give the kernel its own hidden console so its console control events
         # never reach ACP. Jupyter interrupts through its own Win32 event.
@@ -2176,7 +2178,10 @@ necessary inputs from files. Code is never automatically replayed."""
                 "code": {
                     "type": "string",
                     "maxLength": MAX_EXECUTE_CODE_CHARS,
-                    "description": "Python code to execute.",
+                    "description": (
+                        f"Python code, up to {MAX_EXECUTE_CODE_CHARS} characters. For longer scripts, "
+                        "use write_file and run the saved script."
+                    ),
                 },
                 "timeout": {
                     "type": "integer",

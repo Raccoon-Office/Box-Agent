@@ -187,7 +187,9 @@ async def test_windows_kernel_launch_isolates_console_and_keeps_parent_lifetime(
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(jupyter_tool.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     await _start_sandbox_kernel(manager, env={"BOX_AGENT_TEST": "1"})
-    start.assert_called_once_with(env={"BOX_AGENT_TEST": "1"}, creationflags=0x08000000)
+    start.assert_called_once_with(
+        env={"BOX_AGENT_TEST": "1"}, stdout=jupyter_tool.subprocess.DEVNULL, creationflags=0x08000000,
+    )
 
 
 @pytest.mark.asyncio
@@ -737,3 +739,32 @@ async def test_cold_execution_does_not_provision_a_missing_standalone_sandbox(tm
     assert not result.success and "RUNTIME_NOT_READY" in result.error
     assert not tool.has_live_kernel
     provision.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="ipykernel FD capture on POSIX")
+async def test_kernel_child_output_reaches_tool_but_not_protocol_stdout(tmp_path, capfd):
+    from jupyter_client import AsyncKernelManager
+
+    env = {**os.environ, "IPYTHONDIR": str(tmp_path / "ipython")}
+    env.pop("PYTEST_CURRENT_TEST", None)  # Enable ipykernel's normal descriptor forwarding.
+    manager = AsyncKernelManager(connection_file=str(tmp_path / "kernel.json"))
+    await _start_sandbox_kernel(manager, env=env)
+    client = manager.client()
+    messages = []
+    try:
+        client.start_channels()
+        await client.wait_for_ready(timeout=15)
+        reply = await client.execute_interactive(
+            "import subprocess, sys, time\n"
+            "subprocess.run([sys.executable, '-c', \"print('child-debug')\"], check=True)\n"
+            "time.sleep(0.25)\nprint('cell-finished')",
+            timeout=10, output_hook=messages.append,
+        )
+        assert reply["content"]["status"] == "ok"
+        output = "".join(m["content"].get("text", "") for m in messages)
+        assert "child-debug" in output and "cell-finished" in output
+        assert "child-debug" not in capfd.readouterr().out
+    finally:
+        client.stop_channels()
+        await manager.shutdown_kernel(now=True)
