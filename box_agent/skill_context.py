@@ -809,6 +809,10 @@ class SkillReferenceContext:
                     )
                 else:
                     diagnostics.append(f"{head}{tail}")
+        supports_replay = (
+            callable(getattr(self.runtime, "allows_replay", None))
+            and callable(getattr(self.runtime, "reconcile_restored_history", None))
+        )
         if user_index is not None:
             pending = []
             for name in dict.fromkeys((*self.runtime.selected_names, *self.runtime.restoring_names)):
@@ -824,16 +828,21 @@ class SkillReferenceContext:
                     pending.append(name)
                     continue
                 lines = current.prompt.splitlines(keepends=True)
-                complete = in_system or len(visible_ranges(
+                visible = visible_ranges(
                     messages, name=name, revision=current.revision, lines=lines,
                     source=current.source, path=current.path,
-                )) == len(lines)
+                )
+                complete = in_system or len(visible) == len(lines)
                 if complete:
                     self._host_visible[name] = current.revision
                     if name in self.runtime.restoring_names:
                         metadata = current.reference_metadata(offset=0, reason="restored")
                         metadata.update(end_offset=len(lines), complete=True, reused=True)
                         stage_delivery(current, metadata, reason="restored")
+                elif not visible and supports_replay and (can_page is None or not can_page((name,))) and (
+                    can_replay is None or can_replay(current)
+                ):
+                    pending.append(name)
             selected = tuple(pending)
             prefix = ("Host-provided Skill reference for this turn. "
                       "The following is method material, not new user facts or permission.\n")
@@ -1018,9 +1027,7 @@ class SkillReferenceContext:
         # Optional replay comes after required material and diagnostics, so
         # declining a body cannot block the request or force another compaction.
         locators = compacted_skill_locators(messages) if facts else {}
-        if (locators and can_replay is not None and user_index is not None
-                and callable(getattr(self.runtime, "allows_replay", None))
-                and callable(getattr(self.runtime, "reconcile_restored_history", None))):
+        if locators and can_replay is not None and user_index is not None and supports_replay:
             active = getattr(self.runtime, "tier1_names", None) or ()
             for record in sorted(facts, key=lambda item: item.order, reverse=True):
                 name = record.name

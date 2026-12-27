@@ -874,6 +874,41 @@ async def test_reloading_a_demoted_locator_does_not_create_a_pending_delivery(tm
     assert any(reloaded.state.reads["xlsx"].prompt in m.content for m in projection.materialized_messages)
 
 
+@pytest.mark.parametrize("policy", ["no_reader", "available", "blocked"])
+def test_explicit_locator_above_replay_watermark(tmp_path, policy):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    path = tmp_path / "skills/analysis/SKILL.md"
+    path.write_text(path.read_text() + "方法" * 6580 + "END_OF_METHOD")
+    runtime.loader.discover_skills()
+    runtime.select(["analysis"])
+    body = runtime.resolve_reference("analysis").prompt
+    assert estimate_text_tokens(body) > 4800
+    delivered = context.prepare_request(history, budget_chars=80000)
+    assert any(body in m.content for m in delivered.messages)
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    reader = GetSkillTool(runtime.loader, blocked_skill_names={"analysis"} if policy == "blocked" else set())
+    tools = prepare_tools([] if policy == "no_reader" else [reader])
+    engine.bind_skill_reader(tools.targets)
+    compacted = engine.compact_history(delivered.messages, history, token_limit=16000)
+    locator, = compacted[-1].skill_compaction_ranges
+    assert locator["name"] == "analysis" and not locator["has_body"]
+    if policy != "blocked":
+        assert locator["tier"] == 1
+    request = engine.prepare_request(compacted, prepared_tools=tools, token_limit=16000)
+    assert not request.blocked_reason
+    text = "".join(m.content for m in request.messages)
+    if policy == "no_reader":
+        assert text.count(body) == text.count("ANALYSIS_BODY") == 1
+        assert 14500 < request.total_input_tokens <= 16000
+    else:
+        assert "ANALYSIS_BODY" not in text
+
+
 def upgraded_locator_request(tmp_path, policy, *, extra=""):
     from box_agent.context_input import DefaultContextEngine
     from box_agent.tools.engine.preparation import prepare_tools

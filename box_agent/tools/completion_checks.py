@@ -111,7 +111,7 @@ class CompletionChecks:
             checks.failures.extend(CompletionIssue(**issue) for issue in pending.get("failures", []))
             for name, state in pending.get("checks", {}).items():
                 try:
-                    if name in _RETIRED_CHECKS:
+                    if name not in restorers and name in _RETIRED_CHECKS:
                         _RETIRED_CHECKS[name](state)
                         continue
                     tool = restorers[name]

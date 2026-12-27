@@ -63,6 +63,32 @@ async def test_missing_skill_never_blocks_execution_or_completion(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_custom_get_skill_checkpoint_survives_repeated_suspension(tmp_path):
+    class Gate:
+        def __init__(self, resumes):
+            self.resumes = resumes
+
+        def snapshot(self):
+            return {"resumes": self.resumes}
+
+    class CustomReader(GetSkillTool):
+        async def create_completion_gate(self, context):
+            return Gate(0)
+
+        async def restore_completion_gate(self, context, state):
+            return Gate(state["resumes"] + 1)
+
+    runtime, references, history = skill_context(tmp_path)
+    tools = {"get_skill": CustomReader(runtime.loader)}
+    checks = await CompletionChecks.create(tools, checkpoint(history, references))
+    for resumes in (1, 2):
+        checks.suspend()
+        checks = await CompletionChecks.create(tools, checkpoint(history, references))
+        assert not checks.failures
+        assert checks.gates["get_skill"].resumes == resumes
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["get_skill", "skill_recovery"])
 @pytest.mark.parametrize("with_reader", [True, False])
 async def test_retired_checkpoint_is_validated_even_without_reader(tmp_path, name, with_reader):
