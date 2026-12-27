@@ -35,6 +35,141 @@ async def page(host, cwd, sid, **fields):
 
 
 @pytest.mark.asyncio
+async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path, monkeypatch):
+    from box_agent.acp import BoxACPAgent
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from box_agent.input_preparation import prepare_user_input
+    from box_agent.schema import FunctionCall, StreamEvent, ToolCall
+    from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+    from tests.test_acp_history_edit import Connection as Sink
+
+    for name, extra in [("parent", "required_skills: [support]"), ("support", 'metadata: {version: "1.2.3"}')]:
+        folder = tmp_path / "skills" / name
+        folder.mkdir(parents=True)
+        folder.joinpath("SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Method reference\n{extra}\n---\nBODY_{name}\n"
+        )
+    loader = SkillLoader(tmp_path / "skills")
+    loader.discover_skills()
+
+    class ReadTwice(CaptureLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if len(self.requests) < 2:
+                self.requests.append(messages)
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
+                    id=f"read-{len(self.requests)}", type="function",
+                    function=FunctionCall(name="get_skill", arguments={"skill_name": "support"}),
+                )])
+                return
+            async for item in super().generate_stream(messages, tools, **kwargs):
+                yield item
+
+    lost = []
+
+    async def drop_progress(session_id, update, **meta):
+        raw = getattr(update, "raw_output", None)
+        if isinstance(raw, dict) and raw.get("type") in {"skills_usage", "turn_usage"}:
+            lost.append(raw["type"])
+            raise OSError("unavailable progress channel")
+
+    host = BoxACPAgent(Sink(), Config(llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(max_steps=4, workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), ReadTwice(),
+        [GetSkillTool(loader)], f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        host._conn.session_update = drop_progress
+        result = await host.prompt(sid, [{"type": "text", "text": "first"}], turnId="T1", selectedSkillNames=["parent"])
+        assert result.stop_reason == "end_turn" and "turn_usage" in lost
+        log = host._sessions[sid].agent.session_log
+        saved = [e["data"] for e in log.events_of_type("turn/skill_usage")]
+        receipts = [row for event in saved for row in event["skillInvocations"]]
+        assert [(r["skillName"], r["activationSource"], r["usageRole"], r.get("dependencyOf")) for r in receipts] == [
+            ("parent", "preloaded", "primary", None), ("support", "get_skill", "dependency", "parent"),
+        ]
+        assert len({r["invocationId"] for r in receipts}) == 2
+        assert receipts[1]["skillVersion"] == "1.2.3"
+        # An older writer or duplicate delivery must not duplicate the display fact.
+        log.append("turn/skill_usage", saved[-1], ignorable=True)
+        supplement, _ = prepare_user_input("extra", tmp_path)
+        supplement.update(id="S1", kind="user_supplement")
+        await host._sessions[sid].agent.aadd_user_message("extra", input_facts=supplement)
+        await host.prompt(sid, [{"type": "text", "text": "second"}], turnId="T2")
+    finally:
+        await host.aclose()
+
+    llm = CaptureLLM()
+    reader = adapter(tmp_path, llm)
+    try:
+        original = log.path.read_bytes()
+        info, latest = await page(reader, tmp_path, sid, count=1)
+        assert info["count"] == 1 and info["nextCursor"] == "T2"
+        previous, older = await page(reader, tmp_path, sid, count=1, cursor=info["nextCursor"])
+        assert previous["count"] == 1 and not previous["hasMore"]
+        assert any(u["_meta"].get("inputId") == "S1" and u["_meta"]["turnId"] == "T1" for u in older)
+        assert not reader._sessions and log.path.read_bytes() == original
+        combined = older + latest
+        assert len({u["_meta"]["eventId"] for u in combined}) == len(combined)
+        usage = [u for u in combined if "rawOutput" in u]
+        assert [u["rawOutput"]["skillInvocations"] for u in usage] == [receipts, []]
+        for u, tid in zip(usage, ("T1", "T2")):
+            raw = u["rawOutput"]
+            assert u["sessionUpdate"] == "tool_call_update" and raw["type"] == "turn_usage"
+            assert raw["version"] == 3 and raw["acpSessionId"] == sid
+            assert raw["turnId"] == u["_meta"]["turnId"] == tid
+            assert "tokenUsage" not in raw and "current" not in raw
+            u["_meta"]["replayRequestId"] = "load"
+        loaded = []
+
+        async def collect(session_id, update, **meta):
+            if getattr(update, "raw_output", None) is not None:
+                loaded.append(update.model_dump(mode="json", by_alias=True, exclude_none=True))
+
+        reader._conn.session_update = collect
+        await reader.load_session(str(tmp_path), sid, replayRequestId="load")
+        assert loaded == usage and not llm.requests
+        assert len(list(reader._sessions[sid].agent.session_log.events_of_type("turn/skill_usage"))) == len(saved) + 2
+    finally:
+        await reader.aclose()
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "other"))
+    other = adapter(tmp_path / "other" / "workspace", CaptureLLM())
+    try:
+        with pytest.raises(RequestError, match="UNKNOWN_SESSION_ID"):
+            await page(other, tmp_path, sid)
+        with pytest.raises(RequestError, match="UNKNOWN_SESSION_ID"):
+            await other.load_session(str(tmp_path), sid)
+    finally:
+        await other.aclose()
+
+
+@pytest.mark.asyncio
+async def test_replay_rejects_unbound_skill_facts_and_drops_revised_turns(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        session = await host.new_session(str(tmp_path))
+        sid = session.sessionId
+        log = host._sessions[sid].agent.session_log
+        row = {"invocationId": "once", "skillName": "example", "status": "succeeded", "private": "hidden"}
+        await host.prompt(**acp_params(request(session, "keep", "T1")))
+        log.append("turn/skill_usage", {"turnId": "T2", "skillInvocations": [row]}, ignorable=True)
+        await host.prompt(**acp_params(request(session, "discard", "T2")))
+        log.append("turn/skill_usage", {"turnId": "T1", "skillInvocations": [row]}, ignorable=True)
+        log.append("turn/skill_usage", {"turnId": "T2", "skillInvocations": [row]}, ignorable=True)
+        log.flush()
+        _, updates = await page(host, tmp_path, sid)
+        assert [u["rawOutput"]["skills"] for u in updates if "rawOutput" in u] == [[], ["example"]]
+        assert "hidden" not in json.dumps(updates)
+        await host.prompt(**acp_params(request(session, "replace", "T3", edit("T2"))))
+        _, updates = await page(host, tmp_path, sid)
+        assert [u["_meta"]["turnId"] for u in updates if "rawOutput" in u] == ["T1", "T3"]
+        assert "example" not in json.dumps(updates)
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_page_replays_public_app_markers_after_mcp_shutdown(tmp_path, monkeypatch):
     from tests.test_acp_mcp_apps import environment
     from box_agent.tools.mcp_loader import MCPServerConnection
@@ -146,9 +281,12 @@ async def test_pages_survive_restart_and_do_not_repair_partial_tail(tmp_path, mo
             info, updates = await page(host, tmp_path, session.sessionId, **fields)
             assert (info, updates) == await page(host, tmp_path, session.sessionId, **fields)
             assert info["count"] == last - first + 1 and info["hasMore"] == (first > 1)
-            assert [(u["_meta"]["turnId"], u["content"]["text"]) for u in updates] == [
+            assert [(u["_meta"]["turnId"], u["content"]["text"]) for u in updates if "content" in u] == [
                 (f"T{i}", text) for i in range(first, last + 1) for text in (f"question {i}", "generated-answer")
             ]
+            assert [(u["_meta"]["turnId"], u["rawOutput"]["skillInvocations"])
+                    for u in updates if "rawOutput" in u] == [(f"T{i}", []) for i in range(first, last + 1)]
+            assert len({u["_meta"]["eventId"] for u in updates}) == len(updates)
             assert all(u["_meta"]["turnStatus"] == "complete" for u in updates)
             if first > 1:
                 assert info["nextCursor"] == f"T{first}"
@@ -873,7 +1011,8 @@ async def test_page_tracks_prompt_crossing_snapshot_boundary(tmp_path, monkeypat
         resume_read.set()
         await asyncio.wait_for(query, 5)
         assert host._sessions[sid] is state and set(host._sessions) == {sid}
-        assert statuses == [("live", expected)] * (2 if expected == "complete" else 1)
+        # Only a terminal snapshot confirms the empty skill list alongside the reply.
+        assert statuses == [("live", expected)] * (3 if expected == "complete" else 1)
         finish.set()
         assert (await asyncio.wait_for(prompt, 5)).stop_reason == "end_turn"
         monkeypatch.setattr(acp, "run_session_io", original_io)

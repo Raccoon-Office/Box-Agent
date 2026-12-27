@@ -26,10 +26,36 @@ RootResolver = Callable[[str], Path]
 
 _DEVICE_RUNTIME_INPUT_KINDS = {"device_delegation"}
 _DEVICE_INPUT_KINDS = _DEVICE_RUNTIME_INPUT_KINDS | {"device_delegation_continuation"}
+_INVOCATION_FIELDS = (
+    "invocationId", "skillName", "status", "activationSource", "usageRole", "dependencyOf",
+    "skillVersion", "skillSource", "instructionDigest", "contextExpertId", "contextTeamId",
+)
+
+
+def _merge_skill_usage(
+    usage: dict[str, tuple[str | None, dict[str, dict[str, str]]]], data: dict[str, Any],
+) -> None:
+    """Retain only confirmed public receipts. Missing or malformed is not an empty array."""
+    turn_id = data.get("turnId")
+    rows = data.get("skillInvocations")
+    if not isinstance(turn_id, str) or not turn_id or not isinstance(rows, list):
+        return
+    task_id = data.get("taskId") if isinstance(data.get("taskId"), str) else None
+    if not rows:
+        usage.setdefault(turn_id, (task_id, {}))
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") != "succeeded":
+            continue
+        if not all(isinstance(row.get(k), str) and row[k] for k in ("invocationId", "skillName")):
+            continue
+        _, seen = usage.setdefault(turn_id, (task_id, {}))
+        if row["invocationId"] not in seen:
+            seen[row["invocationId"]] = {k: row[k] for k in _INVOCATION_FIELDS if isinstance(row.get(k), str)}
 
 
 def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint=None):
     replay_status = {}
+    usage = {}
     anchors = {}
     seen_wakes = set()
     bound_turn = None
@@ -42,6 +68,7 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
             anchors.clear()
             seen_wakes.clear()
             replay_status.clear()
+            usage.clear()
         elif (wake_id := device_wake_turn_id(kind, data)) is not None:
             # Legacy compaction copies may repeat the original input facts.
             if wake_id not in seen_wakes:
@@ -50,6 +77,8 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
                 anchors[event["seq"]] = wake_id
         elif kind == "turn/binding":
             bound_turn = data.get("turn_id")
+        elif kind == "turn/skill_usage" and bound_turn and data.get("turnId") == bound_turn:
+            _merge_skill_usage(usage, data)
         elif kind == "turn/end" and bound_turn:
             replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
                                          "error": "error"}.get(data.get("reason", {}).get("kind"), "interrupted")
@@ -71,11 +100,27 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
     if history and (not anchors or history[0][0] < min(anchors)):
         seq = history[0][0]
         anchors[seq] = str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
-    return replay_status, anchors, hidden_inputs
+    # Attach to a retained business input only. Supplements and tool messages
+    # do not introduce page boundaries or receive additional usage updates.
+    skill_usage = {}
+    for seq, turn_id in anchors.items():
+        if checkpoint is not None:
+            checkpoint()
+        if turn_id in usage and seq not in hidden_inputs:
+            task_id, rows = usage.pop(turn_id)
+            payload = {
+                "type": "turn_usage", "version": 3, "acpSessionId": session_id,
+                "turnId": turn_id, "skillInvocations": list(rows.values()),
+                "skills": [row["skillName"] for row in rows.values()],
+            }
+            if task_id is not None:
+                payload["taskId"] = task_id
+            skill_usage[seq] = payload
+    return replay_status, anchors, hidden_inputs, skill_usage
 
 
 def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status,
-                    request_id=None, image_store=None, *, checkpoint=None):
+                    request_id=None, image_store=None, *, checkpoint=None, skill_usage=None):
     updates = []
     record = message.input_facts or {}
     origin_kind = record.get("kind") if replay_device_inputs else None
@@ -120,6 +165,8 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
         failed = bool(saved_data.get("error")) or saved_data.get("result", {}).get("success") is False
         updates.append(update_tool_call(message.tool_call_id, status="failed" if failed else "completed",
                                         content=[tool_content(text_block(str(message.content)))]))
+    if skill_usage is not None:
+        updates.append(update_tool_call(f"turn-usage-replay-{seq}", raw_output=skill_usage))
     for index, update in enumerate(updates):
         if checkpoint is not None:
             checkpoint()
@@ -288,7 +335,7 @@ def history_page(
             "code": "HISTORY_REVISION_CONFLICT", "historyRevisionId": revision,
         })
     history = display_history(active, checkpoint=checkpoint)
-    statuses, anchors, _ = replay_anchors(handle, active, history, False, checkpoint)
+    statuses, anchors, _, skill_usage = replay_anchors(handle, active, history, False, checkpoint)
     starts = []
     cursor = source.get("cursor")
     cursor_index = None
@@ -324,6 +371,7 @@ def history_page(
             boundary = next(boundaries, None)
         for update in history_updates(
             seq, message, data, False, replay_id, statuses, request_id, image_store=images, checkpoint=checkpoint,
+            skill_usage=skill_usage.get(seq),
         ):
             # Only pagination defers the missing-end fallback until after I/O.
             # A persisted turn/end (including an explicit interruption) wins.
@@ -331,7 +379,7 @@ def history_page(
                 del update.field_meta["turnStatus"]
             update.field_meta["turnId"] = replay_id
             call_id = getattr(update, "tool_call_id", None)
-            if isinstance(call_id, str):
+            if isinstance(call_id, str) and getattr(update, "raw_output", None) is None:
                 if app_markers is None:
                     # An off-page call with the same ID also makes ownership ambiguous.
                     from box_agent.acp.mcp_apps import history_app_markers
