@@ -639,6 +639,45 @@ def summary_history(tmp_path, names):
 
 
 @pytest.mark.asyncio
+async def test_tier_two_refill_skips_oversized_newer_body_after_one_round():
+    from box_agent.kernel.context_engine import _fit_compacted_history
+
+    runtime = SkillRuntime(None, append_only_context=True)
+    context = SkillReferenceContext(runtime)
+    original = [Message(role="system", content="BASE"), Message(role="user", content="task")]
+    runtime.register_reference("short", "SHORT_BODY" * 20)
+    runtime.register_reference("long", "LONG_BODY" * 450)
+    original.extend(context.prepare_request(original, budget_chars=50000).materialized_messages)
+    runtime.select([])
+    runtime.begin_turn()
+    cut = len(original)
+    original.extend([
+        Message(role="assistant", content="drop" * 1000),
+        Message(role="assistant", content="keep"),
+        Message(role="user", content="continue " + "x" * 16500),
+    ])
+    target = 20000
+    llm = _SummaryProvider()
+    llm.estimate_text_tokens = len
+
+    def project(messages, *, max_skill_bodies, active_skills, target):
+        return context.compact_history(original, messages, count_text_tokens=len, target=target,
+                                       max_skill_bodies=max_skill_bodies, active_skills=active_skills)
+
+    history, tokens, degradation, final_cut = await _fit_compacted_history(
+        original, cut, "Continue.", [], llm=llm, target=target, budget_tools=None,
+        calibration=None, session_log=None, log_hint="", projector=project,
+    )
+    assert final_cut == cut + 1 and original[cut + 1] in history
+    assert tokens <= target and degradation["droppedRounds"] == 1
+    assert degradation["droppedSkillBodies"] == 1
+    invoked = history[-1]
+    assert {e["name"]: e["has_body"] for e in invoked.skill_compaction_ranges} == {"long": False, "short": True}
+    assert "### Skill: long" in invoked.content and "LONG_BODY" not in invoked.content
+    assert "SHORT_BODY" * 20 in invoked.content
+
+
+@pytest.mark.asyncio
 async def test_summary_validates_only_when_tier_two_is_possible(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
     from box_agent.context_input import DefaultContextEngine

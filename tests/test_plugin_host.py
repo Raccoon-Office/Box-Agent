@@ -1561,6 +1561,8 @@ def test_skill_port_without_reader_policy_preserves_input_but_does_not_replay_lo
     from box_agent.skill_context import SkillReferenceContext
     from box_agent.skill_runtime import SkillRuntime
     from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
 
     runtime = SkillRuntime(None, append_only_context=True)
     runtime.register_reference("demo", "HOST_METHOD")
@@ -1577,7 +1579,35 @@ def test_skill_port_without_reader_policy_preserves_input_but_does_not_replay_lo
     tools = prepare_tools([])
     explicit = engine.prepare_request(history[:2], prepared_tools=tools, token_limit=42000)
     assert "HOST_METHOD" in str(explicit.messages)
+    compacted = engine.compact_history(history, history[:2])
+    assert "HOST_METHOD" in compacted[-1].content
+    request = engine.prepare_request(compacted, prepared_tools=tools, token_limit=42000)
+    assert "HOST_METHOD" in str(request.messages)
+
+    port.selected_names = ()
+    assert engine.summary_skill_names(history) == ("demo",)
+
+    class FailingReader(GetSkillTool):
+        def check_access(self, skill_name, **kwargs):
+            raise RuntimeError("host policy failed")
+
+    loader = SkillLoader(sources=[])
+    for reader in (GetSkillTool(loader, blocked_skill_names={"demo"}), FailingReader(loader)):
+        engine.bind_skill_reader({reader.name: reader})
+        assert engine.summary_skill_names(history) == ()
+        port.selected_names = ("demo",)
+        assert "HOST_METHOD" not in str(engine.compact_history(history, history[:2]))
+        port.selected_names = ()
+
+    engine.bind_skill_reader({"get_skill": GetSkillTool(loader)})
+    assert engine.summary_skill_names(history) == ("demo",)
+    offered = prepare_tools([GetSkillTool(loader, allowed_skill_names=frozenset())])
+    engine.prepare_request(history, prepared_tools=offered, token_limit=42000)
+    assert engine.summary_skill_names(history) == ()
+    port.selected_names = ("demo",)
     assert "HOST_METHOD" not in str(engine.compact_history(history, history[:2]))
+
+    engine.bind_skill_reader({})
     port.tier1_names = {"demo"}
     request = engine.prepare_request(locators, prepared_tools=tools, token_limit=42000)
     assert "HOST_METHOD" not in str(request.messages)

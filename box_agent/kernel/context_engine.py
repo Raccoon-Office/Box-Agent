@@ -1300,7 +1300,9 @@ async def _fit_compacted_history(
         parameters = {}
     can_limit_skills = "max_skill_bodies" in parameters
 
-    async def rebuild() -> tuple[list[Message], int]:
+    async def rebuild(
+        *, override_active_skills: frozenset[str] | None = active_skills,
+    ) -> tuple[list[Message], int]:
         record = _summary_with_users(summary, earlier_users, earlier_entries, protected, log_hint)
         history = [original[0], record, *original[cut:]]
         state = _runtime_state_message(runtime_sections)
@@ -1311,7 +1313,7 @@ async def _fit_compacted_history(
             if "target" in parameters:
                 kwargs["target"] = target
             if "active_skills" in parameters:
-                kwargs["active_skills"] = active_skills
+                kwargs["active_skills"] = override_active_skills
             projected = projector(history, **kwargs)
             history = await projected if inspect.isawaitable(projected) else projected
         return history, _calibrated_context_estimate(history, budget_tools, llm=llm, calibration=calibration)
@@ -1345,11 +1347,24 @@ async def _fit_compacted_history(
     # Removing an indivisible round can free substantially more than needed.
     # Re-price each formerly admitted Tier 2 body at the same cut and policy.
     if degradation["droppedRounds"] and tokens <= target and max_skill_bodies is not None:
-        for max_skill_bodies in range(max_skill_bodies + 1, len(bodies) + 1):
-            candidate, cost = await rebuild()
-            if cost > target:
-                break
-            history, tokens = candidate, cost
+        if "active_skills" in parameters:
+            tier2_names = [entry["name"] for entry in bodies
+                           if entry.get("tier") == 2 and isinstance(entry.get("name"), str)]
+            kept = max(0, max_skill_bodies - tier1_count)
+            selected_tier2 = tier2_names[:kept]
+            for name in tier2_names[kept:]:
+                max_skill_bodies = tier1_count + len(selected_tier2) + 1
+                candidate, cost = await rebuild(override_active_skills=frozenset((*selected_tier2, name)))
+                if cost <= target:
+                    selected_tier2.append(name)
+                    history, tokens = candidate, cost
+        else:
+            # Count-only projectors can restore only a contiguous prefix.
+            for max_skill_bodies in range(max_skill_bodies + 1, len(bodies) + 1):
+                candidate, cost = await rebuild()
+                if cost > target:
+                    break
+                history, tokens = candidate, cost
 
     if tokens > target and can_limit_skills:
         body_count = _skill_body_count(history)

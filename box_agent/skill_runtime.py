@@ -26,6 +26,29 @@ from box_agent.tools.skill_preload import (
 )
 
 
+def _reader_allows_skill(reader: Any, name: str, *, caller: bool, validation: Any) -> bool:
+    """Apply a reader's policy to a verified Skill without recording a new read."""
+    from .tools.skill_tool import GetSkillTool
+
+    try:
+        if not caller and validation is not None and validation.timed_out:
+            return False
+        if caller and type(reader).check_access is GetSkillTool.check_access:
+            if is_skill_blocked(name, reader.blocked_skill_names, reader.explicitly_allowed_skill_names):
+                return False
+            if reader.allowed_skill_names is not None and name not in reader.allowed_skill_names:
+                return False
+            return reader.skill_access_filter is None or reader.skill_access_filter(Skill(
+                name=name, description="", content="", source="caller", skill_path=None,
+            ))
+        return reader.check_access(
+            name, catalog=validation.catalog if validation else None, refresh=validation is None,
+        ) is None
+    except Exception:
+        # A host policy failure denies this body without interrupting the request.
+        return False
+
+
 class SkillRuntime:
     """Borrow the loader; own source validity, selection and delivery facts."""
 
@@ -142,33 +165,15 @@ class SkillRuntime:
 
     def allows_replay(self, reader: Any, name: str) -> bool:
         """Authorize retained bodies and optional replay without changing explicit delivery."""
-        from .tools.skill_tool import GetSkillTool
-
         record = self.state.reads.get(name)
         caller = record is not None and record.source == "caller"
         validation = self._reference_validation
-        timed_out = validation is not None and validation.timed_out
         if reader is None:
+            timed_out = validation is not None and validation.timed_out
             host_roots = (*self.selected_names, *self.restoring_names)
             return caller or (self.loader is not None and not timed_out
                               and (name in host_roots or name in self._required_dependencies(host_roots)))
-        if not caller and timed_out:
-            return False
-        try:
-            if caller and type(reader).check_access is GetSkillTool.check_access:
-                if is_skill_blocked(name, reader.blocked_skill_names, reader.explicitly_allowed_skill_names):
-                    return False
-                if reader.allowed_skill_names is not None and name not in reader.allowed_skill_names:
-                    return False
-                return reader.skill_access_filter is None or reader.skill_access_filter(Skill(
-                    name=name, description="", content="", source="caller", skill_path=None,
-                ))
-            return reader.check_access(
-                name, catalog=validation.catalog if validation else None, refresh=validation is None,
-            ) is None
-        except Exception:
-            # A host policy failure denies this body without interrupting the request.
-            return False
+        return _reader_allows_skill(reader, name, caller=caller, validation=validation)
 
     def materialize_selected_messages(self, messages: list[Any]) -> tuple[tuple[str, str], ...]:
         """Return durable runtime messages for explicitly selected Skills.

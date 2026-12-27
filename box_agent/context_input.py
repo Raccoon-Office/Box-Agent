@@ -390,17 +390,37 @@ class DefaultContextEngine:
             self.bind_skill_reader(self.prepared_tools.targets)
         return self._skill_reader
 
-    def _can_replay_skill(self, record: Any) -> bool:
+    def _skill_readers(self) -> tuple[Any, ...]:
         from .tools.skill_tool import GetSkillTool
 
+        bound = self._effective_skill_reader()
+        offered = self.prepared_tools.targets.values() if self.prepared_tools is not None else ()
+        # Distinct policies can compare equal, and aliases can share one instance.
+        readers = {id(tool): tool for tool in (bound, *offered) if isinstance(tool, GetSkillTool)}
+        return tuple(readers.values())
+
+    def _can_replay_skill(self, record: Any) -> bool:
         allows = getattr(self.references.runtime, "allows_replay", None)
-        reader = self._effective_skill_reader()
-        if not callable(allows) or not allows(reader, record.name):
+        if not callable(allows):
             return False
-        return self.prepared_tools is None or all(
-            allows(tool, record.name) for tool in self.prepared_tools.targets.values()
-            if isinstance(tool, GetSkillTool) and tool is not reader
-        )
+        readers = self._skill_readers()
+        return all(allows(reader, record.name) for reader in readers) if readers else allows(None, record.name)
+
+    def _can_retain_skill(self, record: Any) -> bool:
+        """Legacy ports may keep verified deliveries, subject to every available reader."""
+        runtime = self.references.runtime
+        if callable(getattr(runtime, "allows_replay", None)):
+            return self._can_replay_skill(record)
+        readers = self._skill_readers()
+        if not readers:
+            return True
+
+        from .skill_runtime import _reader_allows_skill
+
+        caller = getattr(record, "source", None) == "caller"
+        validation = getattr(runtime, "_reference_validation", None)
+        return all(_reader_allows_skill(reader, record.name, caller=caller, validation=validation)
+                   for reader in readers)
 
     def _call_reference(self, method, *args, **kwargs):
         # Older host overrides may accept only the original keyword arguments.
@@ -432,7 +452,7 @@ class DefaultContextEngine:
     def summary_skill_names(self, messages: list[Message]) -> tuple[str, ...]:
         if self.references is None:
             return ()
-        return self._call_reference(self.references.summary_skill_names, messages, can_replay=self._can_replay_skill)
+        return self._call_reference(self.references.summary_skill_names, messages, can_replay=self._can_retain_skill)
 
     def compact_history(
         self, original: list[Message], compacted: list[Message], *, token_limit: int | None = None,
@@ -457,7 +477,7 @@ class DefaultContextEngine:
                 self.references.compact_history,
                 original, compacted, count_text_tokens=context_text_counter(self.llm),
                 max_skill_bodies=max_skill_bodies, target=limit, active_skills=active_skills,
-                can_replay=self._can_replay_skill, **kwargs,
+                can_replay=self._can_retain_skill, **kwargs,
             )
         latest_date = _latest_current_date(original)
         retained_date = _latest_current_date(compacted)
