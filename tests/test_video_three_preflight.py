@@ -374,6 +374,138 @@ export async function build({THREE:T}, spec) {
     assert set(refined['projectFiles']) == {'film.json', 'lib/director.json', 'lib/design.js'}
 
 
+def test_motion_follows_measured_support_and_releases_relative_to_it(tmp_path):
+    root = init_motion(tmp_path)
+    settings = dict(width=160, height=136, duration=1, fps=12, samples=2, lockCamera=True,
+                    groundY=.35, view=[[0, 10, 14, .92]], actors=[
+                        dict(id='carrier', size=2, parts=[dict(shape='box', size=[4, 1, 3], at=[7, -6, 8])],
+                             path=[[0, -1, 0], [1, 1, 0]], lift=[[0, 0], [.25, 2.5], [.5, 0]]),
+                        dict(id='plate', on='carrier', size=1.6, parts=[dict(shape='box', size=[2, .5, 1])]),
+                        dict(id='top', on='plate', size=.6, parts=[dict(shape='cylinder', size=[1, 1, 1])],
+                             lift=[[0, 0], [.5, .6], [.75, 0]], turn=[[0, 0, 0, 0], [1, 0, 90, 0]])])
+    (root / 'film.json').write_text(json.dumps(settings))
+    # Measure the meshes independently of reported clearances, including shutter samples.
+    (root / 'lib/design.js').write_text("""
+export function decorate({THREE:T,scene}) {
+  scene.onBeforeRender=()=>{
+    const [base,plate,top]=['carrier','plate','top'].map(name=>
+      new T.Box3().setFromObject(scene.getObjectByName(name),true));
+    const x=base.getCenter(new T.Vector3()).x, t=(x+1)/2;
+    const gap=Math.max(0,Math.min(1.2*t,1.8-2.4*t));
+    for (const part of [plate,top])
+      if (Math.abs(part.getCenter(new T.Vector3()).x-x)>1e-6) throw Error('missed horizontal motion');
+    if (Math.abs(plate.min.y-base.max.y)>1e-6 || Math.abs(top.min.y-plate.max.y-gap)>1e-6)
+      throw Error('misplaced stack');
+  };
+}
+""")
+    report = run(root, 'move')
+    base, plate, top = report['subjectMotion']
+    assert base['clearance'] == [0, 2.5]
+    assert plate['on'] == 'carrier' and plate['clearance'] == [0, 0]
+    assert top['on'] == 'plate' and top['clearance'] == [0, .6] and top['landings'] == [9]
+    assert not any('bounds overlap' in f['reason'] for f in report['findings'])
+
+
+def test_motion_keeps_a_supported_pair_together_in_default_lineup(tmp_path):
+    root = init_motion(tmp_path)
+    props = [dict(id=name, size=size) for name, size in [('left', 1), ('upper', .3), ('right', 1)]]
+    props[1].update(on='left', lift=[[0, 0], [.5, .4], [1, 0]])
+    settings = dict(width=192, height=104, duration=1, fps=10, samples=1, actors=props, view=[[0, 0, 0, .8]])
+    (root / 'film.json').write_text(json.dumps(settings))
+    report = run(root, 'lineup', action='preview')
+    left, upper, right = report['subjectMotion']
+    assert left['leftRank'] == upper['leftRank'] == [1, 1]
+    assert right['leftRank'] == [3, 3]
+    assert not any('bounds overlap' in f['reason'] for f in report['findings'])
+    props[0]['on'] = 'upper'
+    (root / 'film.json').write_text(json.dumps(settings))
+    assert 'left.on' in failed_preview(root)
+
+
+def test_motion_yaw_stays_upright_and_measures_both_viewpoints(tmp_path):
+    root = init_motion(tmp_path)
+    prop = dict(id='device', size=1, parts=[dict(shape='box', size=[1, .6, .5])],
+                yaw=[[0, -70], [.75, 20, 'smooth']])
+    film = dict(width=180, height=120, duration=1, fps=8, samples=1,
+                actors=[prop], lockCamera=True, view=[[0, 20, 12, .85]])
+    (root / 'film.json').write_text(json.dumps(film))
+    report = run(root, 'turn')
+    item, = report['subjectMotion']
+    assert [item['startAzimuth'], item['endAzimuth']] == pytest.approx([90, 0])
+    assert item['rotationDeg'] == 90 and 'peakTilt' not in item
+    assert json.loads((root / 'film.json').read_text()) == film
+    prop['turn'] = [[0, 90, 0, 0]]
+    (root / 'film.json').write_text(json.dumps(film))
+    bad = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True, timeout=30)
+    assert bad.returncode and 'yaw' in bad.stderr and 'turn' in bad.stderr
+
+
+def test_motion_surface_accepts_same_maps_as_parts_without_losing_inputs(tmp_path):
+    plan = tmp_path / 'plan.json'
+    Image.new('RGB', (4, 4), '#8a725f').save(tmp_path / 'tile.jpg')
+    Image.new('RGB', (4, 4), '#333333').save(tmp_path / 'rough.png')
+    material = dict(maps={'color': 'tile.jpg', 'roughness': 'rough.png'}, roughness=.9, repeat=[8, 8])
+    film = dict(width=160, height=100, fps=8, duration=1, samples=1, surface=material,
+                actors=[dict(id='cube', parts=[dict(shape='box', size=[1, 1, 1])], path=[[0, 0, 0], [1, .8, 0]])])
+    plan.write_text(json.dumps(film))
+    root = tmp_path / 'shot'
+    cmd = [PYTHON, THREE, 'init', root, '--plan', plan]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=True)
+    assert {x.name for x in (root / 'media').iterdir()} == {'tile.jpg', 'rough.png'}
+    report = run(root, 'with-maps', action='preview')
+    assert set(report['loadedMedia']) == {'tile.jpg', 'rough.png'}
+    assert json.loads((root / 'film.json').read_text())['surface'] == material
+    material['color'] = 'different.jpg'
+    plan.write_text(json.dumps(film))
+    bad = subprocess.run([PYTHON, THREE, 'init', tmp_path / 'ambiguous', '--plan', plan],
+                         capture_output=True, text=True, timeout=30)
+    assert bad.returncode and 'surface.maps.color' in bad.stderr
+
+
+def test_motion_mount_places_repeated_details_on_the_actual_faces(tmp_path):
+    root = init_motion(tmp_path)
+    parts = [dict(shape='box', size=[2, 1, 1.5], at=[-3, 2, 1], rotate=[0, 35, 0], radius=.08)]
+    for side in ('+X', '-X', '+Y', '-Y', '+Z', '-Z'):
+        parts.append(dict(shape='cylinder', size=[.06, .06, .04],
+                          mount={'part': 0, 'face': side, 'points': [[-.16, .1], [.16, .1]]}))
+    film = dict(width=192, height=120, fps=8, duration=1, samples=1,
+                actors=[dict(id='panel', parts=parts, yaw=[[0, 0], [.8, 50]])])
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'lib/design.js').write_text("""
+export function decorate({THREE:T,scene}) {
+  scene.onBeforeRender=()=>{
+    let panel, count=0;
+    scene.getObjectByName('panel').traverse(obj=>{
+      if (!obj.isMesh) return;
+      if (!panel) { panel=obj; return; }
+      const box=new T.Box3(), v=new T.Vector3();
+      for (let i=0;i<obj.geometry.attributes.position.count;i++) {
+        obj.getVertexPosition(i,v);
+        box.expandByPoint(panel.worldToLocal(obj.localToWorld(v)));
+      }
+      const half=[1,.5,.75][Math.floor(count/4)];
+      const axis='xyz'[Math.floor(count/4)], positive=count%4<2;
+      const gap=positive ? box.min[axis]-half : -box.max[axis]-half;
+      const centre=box.getCenter(v);
+      if (Math.abs(gap)>1e-6 || Math.abs(Math.abs(centre[axis])-half-.02)>1e-6)
+        throw Error('misplaced edge');
+      if (count<4 && Math.abs(centre.y-.1)>1e-6) throw Error('wrong up direction');
+      count++;
+    });
+    if (count!==12) throw Error('expected all mounted details');
+  };
+}
+""")
+    report = run(root, 'details')
+    assert not any('part gap' in f['reason'] for f in report['findings'])
+    parts[1]['mount']['points'] = [[.1, 4]]
+    parts[2]['mount']['part'] = 2
+    (root / 'film.json').write_text(json.dumps(film))
+    errors = failed_preview(root)
+    assert 'parts[1]' in errors and 'parts[2]' in errors and 'mount' in errors
+
+
 def test_motion_locked_camera_keeps_projected_background_still_over_a_jump(tmp_path):
     root = init_motion(tmp_path)
     settings = dict(width=160, height=90, duration=2, fps=12, samples=1, lockCamera=True,

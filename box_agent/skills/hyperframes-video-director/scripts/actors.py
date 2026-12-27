@@ -78,6 +78,13 @@ def surface_inputs(value):
             if type(v) not in (float,int) or not 0<=v<=1:
                 raise ValueError(f'surface.{key}: specify 0 to 1 or an image path')
             params[name]=v
+    nested=maps.pop('maps',{})
+    if not isinstance(nested,dict):
+        raise ValueError('surface.maps expects an object of texture paths')
+    for key,value in nested.items():
+        if key in maps:
+            raise ValueError(f'surface.maps.{key}: specify this input only once')
+        maps[key]=value
     return maps,params
 
 
@@ -86,9 +93,10 @@ def prepare_actions(film):
     film.pop('surfaceValues',None)
     if film.get('surface') is not None:
         maps,params=surface_inputs(film['surface'])
-        if params:
+        if params or 'maps' in film['surface']:
             film['surface']=maps if maps.keys()-{'repeat','flipY'} else None
-            film['surfaceValues']=params
+            if params:
+                film['surfaceValues']=params
     actors=film.get('actors')
     if not isinstance(actors,list) or not actors:
         raise ValueError('Keep a non-empty actors list in film.json. 动作工程用 model 或 parts 描述主体，'
@@ -99,6 +107,14 @@ def prepare_actions(film):
             raise ValueError(f'actors[{i}]: expected an object')
         if 'parts' in actor and 'model' in actor:
             raise ValueError(f'actors[{i}]: choose parts or model, not both')
+        if 'yaw' in actor:
+            if 'turn' in actor:
+                raise ValueError(f'actors[{i}]: specify yaw or turn, not both')
+            rows=actor.pop('yaw')
+            if not isinstance(rows,list) or not rows or any(
+                    not isinstance(row,list) or len(row) not in (2,3) for row in rows):
+                raise ValueError(f'actors[{i}].yaw: use [[seconds, degrees, optional easing], ...]')
+            actor['turn']=[[t,0,degrees,0,*ease] for t,degrees,*ease in rows]
         for field in ('lift','turn'):
             spec=actor.get(field)
             if isinstance(spec,dict):

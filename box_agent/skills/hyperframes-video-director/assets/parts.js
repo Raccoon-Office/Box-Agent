@@ -71,11 +71,45 @@ async function material(studio,{color='#ffffff',metalness,roughness,clearcoat,cl
   return new Material({color,roughness:options.roughnessMap?1:.4,...options});
 }
 
+// Work in the parent box's local frame. Cloning the face basis onto each
+// detail avoids applying the rotated parent's transform or offset twice.
+function mount(p,boxes,geo,mat) {
+  if (['at','rotate','count','step'].some(k=>p[k]!==undefined))
+    throw Error('mount uses points instead of at, rotate, count or step');
+  const {part=0,face,points=[[0,0]]}=p.mount??{};
+  const box=boxes.get(part);
+  if (!box) throw Error('mount.part needs a previous single box index, starting at 0');
+  if (typeof face!=='string' || !/^[+-][XYZ]$/.test(face))
+    throw Error('mount.face needs +X, -X, +Y, -Y, +Z or -Z');
+  if (!Array.isArray(points) || !points.length || points.length>256)
+    throw Error('mount.points needs 1 to 256 [right, up] pairs');
+  const axis=face[1].toLowerCase(), sign=face[0]==='+'?1:-1;
+  const normal=new T.Vector3();
+  normal[axis]=sign;
+  const up=axis==='y' ? new T.Vector3(0,0,-sign) : new T.Vector3(0,1,0);
+  const right=new T.Vector3().crossVectors(up,normal);
+  const basis=new T.Matrix4().makeBasis(right,normal,up.clone().negate());
+  const half=new T.Vector3(...box.part.size).multiplyScalar(.5);
+  const limit=v=>Math.abs(half.dot(v))-(box.part.radius??0);
+  geo.computeBoundingBox();
+  for (const point of points) {
+    const [x,y]=vector('mount point',point,2);
+    if (Math.abs(x)>limit(right) || Math.abs(y)>limit(up))
+      throw Error('mount point outside flat face: use offsets from its centre within ±'+
+                  limit(right).toPrecision(4)+', ±'+limit(up).toPrecision(4));
+    const mesh=new T.Mesh(geo,mat);
+    mesh.setRotationFromMatrix(basis);
+    mesh.position.copy(normal).multiplyScalar(half[axis]-geo.boundingBox.min.y)
+        .addScaledVector(right,x).addScaledVector(up,y);
+    box.mesh.add(mesh);
+  }
+}
+
 export function builder({film,studio}) {
   const cache=new Map();
   return async ({id,parts})=>{
     if (!Array.isArray(parts) || !parts.length) throw Error(id+': expected non-empty parts');
-    const group=new T.Group(), errors=[];
+    const group=new T.Group(), errors=[], boxes=new Map();
     for (const [index,p] of parts.entries()) {
       try {
         const {at=[0,0,0],rotate=[0,0,0],count=1,step,material:name}=p;
@@ -90,11 +124,16 @@ export function builder({film,studio}) {
           if (!cache.has(name)) cache.set(name,await material(studio,film.materials[name]));
         }
         const mat=name===undefined ? await material(studio,p) : cache.get(name);
+        if (p.mount!==undefined) {
+          mount(p,boxes,geo,mat);
+          continue;
+        }
         for (let j=0;j<count;j++) {
           const mesh=new T.Mesh(geo,mat);
           mesh.position.copy(origin).addScaledVector(spacing,j);
           mesh.rotation.set(...rotation);
           group.add(mesh);
+          if (p.shape==='box' && count===1) boxes.set(index,{part:p,mesh});
         }
       } catch (e) {
         errors.push(id+'.parts['+index+']: '+e.message);

@@ -95,7 +95,7 @@ function partGap(boxes,extent) {
     return axis.toUpperCase()+' 轴方向的部件间隙约为整体最长边的 '+Math.round(100*largest/extent)+'%';
 }
 
-function actor({scene,watch,film}, root, spec, floor) {
+function actor({scene,watch,film}, root, spec, groundY, support) {
   const {id,size=1,rollAxis}=spec;
   let {rollRadius}=spec;
   if (!root?.isObject3D || root.parent) throw Error(id+': return one unattached Object3D from build');
@@ -169,13 +169,14 @@ function actor({scene,watch,film}, root, spec, floor) {
   }
   // Compare consecutive timeline frames, not consecutive preview seeks. A
   // separate turn during rolling can be intentional, so only flag the overlap.
-  let at=0;
+  let at, floor=groundY, top;
   function turnsWhileRolling() {
     if (!rollRadius || !spec.turn || !at) return false;
     const prev=Math.max(0,at-1/film.fps);
     if (lift(prev)[0]>size*1e-5 || lift(at)[0]>size*1e-5) return false;
     const [x,z]=path(prev);
-    if (Math.hypot(body.position.x-x,body.position.z-z)<=size*1e-7) return false;
+    const [nextX,nextZ]=path(at);
+    if (Math.hypot(nextX-x,nextZ-z)<=size*1e-7) return false;
     const previous=turn(prev);
     return turn(at).some((angle,i)=>Math.abs(angle-previous[i])>1e-5);
   }
@@ -183,10 +184,19 @@ function actor({scene,watch,film}, root, spec, floor) {
     at=t;
     body.quaternion.setFromEuler(angles.set(...turn(t).map(radians))).premultiply(alignment);
     const [x,z]=path(t,rollRadius ? roll : undefined);
-    body.position.set(x,0,z);
-    let low=Infinity;
-    vertices(body,p=>{ low=Math.min(low,p.y); });
+    // A supported actor follows the horizontal centre and the actual top
+    // plane. Its own path and lift are offsets, not absolute world positions.
+    if (support) floor=support.topAt(t);
+    body.position.set(x+(support?.center.x??0),0,z+(support?.center.z??0));
+    let low=Infinity, high=-Infinity;
+    vertices(body,p=>{ low=Math.min(low,p.y); high=Math.max(high,p.y); });
     body.position.y=floor+lift(t)[0]-low;
+    top=body.position.y+high;
+  }
+  function topAt(t) {
+    // Camera fitting also samples individual actors outside the normal seek.
+    if (at!==t) pose(t);
+    return top;
   }
   function check(t,camera) {
     let outside=false;
@@ -208,7 +218,7 @@ function actor({scene,watch,film}, root, spec, floor) {
   const last=new T.Vector3(), rotation=new T.Quaternion(), landings=[];
   let travel=0, degrees=0, low=Infinity, high=-Infinity, airborne=false;
   const round=x=>Math.round(x*1e5)/1e5;
-  let peakTilt, lastMoveFrame=null;
+  let peakTilt, startAzimuth, lastMoveFrame=null;
   function measure(index,camera) {
     const gap=bounds.min.y-floor;
     if (low!==Infinity) {
@@ -226,12 +236,15 @@ function actor({scene,watch,film}, root, spec, floor) {
     rotation.copy(body.quaternion);
     const result={id,travel:round(travel),rotationDeg:round(degrees),
                   clearance:[round(low),round(high)],landings,lastMoveFrame};
+    if (support) result.on=support.id;
     if (!rollRadius) {
       // Compare authored axes with gravity and the actual view, including
       // camera orbits. Euler signs alone do not say which side went down.
       const inverse=rotation.clone().invert();
       const eye=camera.position.clone().sub(body.position).applyQuaternion(inverse);
       result.endAzimuth=round(T.MathUtils.radToDeg(Math.atan2(eye.x,eye.z)));
+      startAzimuth ??= result.endAzimuth;
+      result.startAzimuth=startAzimuth;
       const up=new T.Vector3(0,1,0).applyQuaternion(inverse);
       const key=Math.abs(up.x)>Math.abs(up.z)?'x':'z';
       const angle=round(T.MathUtils.radToDeg(Math.asin(Math.min(1,Math.abs(up[key])))));
@@ -248,7 +261,8 @@ function actor({scene,watch,film}, root, spec, floor) {
     }
     return result;
   }
-  return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,dimensions,turnsWhileRolling,gap};
+  return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,
+          dimensions,turnsWhileRolling,gap,support,topAt};
 }
 
 // World-aligned boxes can overlap even when surfaces do not. Flag the time
@@ -260,7 +274,8 @@ function motionWarnings(cast,scenery) {
   for (let i=0;i<cast.length;i++) {
     const {id,bounds,center,rollRadius,radius}=cast[i];
     if (cast[i].gap)
-      notes.push('part gap: '+id+' '+cast[i].gap+'。放大核对细节是否悬空，检查局部偏移或重复的父级变换。有意分离可保留。');
+      notes.push('part gap: '+id+' '+cast[i].gap+'。放大核对细节是否悬空，检查局部偏移或重复的父级变换。'+
+                 '贴合 box 表面可用 parts 的 mount 指定 face 和 points。有意分离可保留。');
     if (cast[i].turnsWhileRolling())
       notes.push(id+': turn 与自动滚动叠加。若不需要打滑，贴地滚动期间保持 turn 不变，靠 path 控制滚动。');
     if (rollRadius && Math.abs(center.y-bounds.min.y-rollRadius)>.1*rollRadius)
@@ -275,9 +290,11 @@ function motionWarnings(cast,scenery) {
       notes.push('check groundY: scenery inside the vertical range of '+id+' at its centre');
     for (let j=0;j<i;j++) {
       const other=cast[j];
+      if (cast[i].support===other) continue; // Contact is checked against this exact top plane.
       if (['x','y','z'].every(k=>Math.min(bounds.max[k],other.bounds.max[k]) >
                                  Math.max(bounds.min[k],other.bounds.min[k])))
-        notes.push('bounds overlap: '+other.id+' / '+id+' (check paths and timing)');
+        notes.push('bounds overlap: '+other.id+' / '+id+' (check paths and timing)。'
+          +'独立主体默认都落到地面。若需上下叠放，先写支撑物，再在上方主体中设 on 为支撑物 id，lift 从顶面算起。');
     }
   }
   return notes;
@@ -337,7 +354,7 @@ export async function direct(ctx,build) {
   if (!Array.isArray(actors) || !actors.length) throw Error('film.actors needs at least one subject');
   if (!Number.isFinite(groundY)) throw Error('groundY must be finite');
   const view=track('view',film.view,[20,15,.78],k=>Math.abs(k[2])<90 && k[3]>0 && k[3]<=.96);
-  const cast=[], names=new Set();
+  const cast=[], names=new Map();
   const scenery=[];
   ctx.scene.traverseVisible(node=>{
     if (node.isMesh && node.material.visible!==false && node.material.opacity!==0) scenery.push(node);
@@ -345,17 +362,22 @@ export async function direct(ctx,build) {
   for (const spec of actors) {
     if (typeof spec?.id!=='string' || !spec.id.trim() || names.has(spec.id))
       throw Error('actors need unique non-empty ids');
-    names.add(spec.id);
+    const support=names.get(spec.on);
+    if (spec.on!==undefined && !support)
+      throw Error(spec.id+'.on: use the id of an earlier actor with a flat top. 先写支撑物，再写上方主体。');
     const model=spec.model===undefined ? await build(spec) : (await studio.model(spec.model)).root;
-    cast.push(actor(ctx,model,spec,groundY));
+    const item=actor(ctx,model,spec,groundY,support);
+    names.set(spec.id,item);
+    cast.push(item);
   }
   // All paths omitted: show the cast side by side, left to right at the
   // middle view. A single authored path opts out so stacking remains possible.
-  if (cast.length>1 && actors.every(a=>a.path===undefined)) {
+  const bases=cast.filter(item=>!item.support);
+  if (bases.length>1 && actors.every(a=>a.on!==undefined || a.path===undefined)) {
     const angle=radians(view(film.duration/2)[0]);
-    const halfWidths=cast.map(item=>item.radius*1.05);
+    const halfWidths=bases.map(item=>item.radius*1.05);
     let cursor=-halfWidths.reduce((sum,w)=>sum+w,0);
-    cast.forEach((item,i)=>{
+    bases.forEach((item,i)=>{
       cursor+=halfWidths[i];
       item.rest[0]=cursor*Math.cos(angle);
       item.rest[1]=-cursor*Math.sin(angle);
@@ -368,10 +390,12 @@ export async function direct(ctx,build) {
     // Fit the full move once, including the expanded peaks and contacts.
     // The usual per-frame mesh checks still apply between authored poses.
     if (film.view?.length>1) throw Error('lockCamera needs a single view key');
-    const coverage=[];
+    const coverage=[], samples=new Map();
     for (const [i,item] of cast.entries()) {
       const {path=[],lift=[],turn=[]}=actors[i];
-      const times=new Set([0,film.duration,...[...path,...lift,...turn].map(key=>key[0])]);
+      const times=new Set(samples.get(item.support)??[0,film.duration]);
+      for (const key of [...path,...lift,...turn]) times.add(key[0]);
+      samples.set(item,times);
       for (const t of times) {
         item.pose(t);
         coverage.push({center:item.center.clone(),radius:item.radius});

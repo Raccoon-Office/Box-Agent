@@ -137,7 +137,10 @@ def resolve_route(url,project,entry=None):
     if not src.is_relative_to(root) or not src.is_file() or src.suffix[1:].lower() not in MIME:
         if name.startswith('media/media/'):
             raise ValueError('Missing project file: '+name+'。素材路径已相对 media/，请检查是否重复写了目录。')
-        raise ValueError('Missing/unsupported project file: '+name)
+        hint=('。造型脚本用的贴图要在计划 materials 中声明，例如 '
+              '{"materials":{"finish":{"maps":{"color":"图片.jpg"}}}}。文件名相对素材目录。'
+              if entry=='motion' and name.startswith('media/') else '')
+        raise ValueError('Missing/unsupported project file: '+name+hint)
     return src
 
 def browser_candidates():
@@ -336,8 +339,14 @@ def shoot(project,film,review,software,record,*,preflight=False):
                             side={'left':'画面左侧','right':'画面右侧','centre':'主体中线附近'}[tilt['side']]
                             print(f"{item.get('id')} 第 {tilt.get('frame')} 帧压低的是{side}的 {tilt.get('lower')} 端，"
                                   '相反一端正在抬高。请看这一帧确认方向。单轴倾斜反了就把角度取反，或改用 turn.lower。')
+                            if entry=='motion':
+                                print('这是倾斜。若想直立转向，改用 yaw 的 [秒,角度] 行代替 turn，保持 Y 轴向上。')
+                    if entry=='motion' and len(film.get('view',[]))>1:
+                        start,end=film['view'][0][1],film['view'][-1][1]
+                        print(f'计划机位方位角从 {start:g}° 到 {end:g}°，净变化 {end-start:g}°。'
+                              '若绕拍角度有误，改 view 的方位角，四分之一圈相差 90°，半圈相差 180°。')
                     if any('endAzimuth' in m for m in measurements):
-                        print('endAzimuth 是收尾时相机相对主体的水平角。0° 看向原模型 +Z 面，'
+                        print('startAzimuth 和 endAzimuth 是首尾相机相对主体的水平角。0° 看向原模型 +Z 面，'
                               '90° 看向 +X 面，−90° 看向 −X 面，±180° 看向 −Z 面。')
                     if any('nearRank' in m for m in measurements):
                         print('leftRank 和 nearRank 分别是从左、从近数的名次范围。[1,1] 表示始终第一。'
@@ -447,13 +456,20 @@ def deliver(project,out,target,archive,meta):
     print('可编辑工程',display(archive or project))
     print('已完成逐帧预检、编码和解码校验。用 inspect_images 一次查看以下成片拼图。')
     print(*(display(p) for p in sorted([*out.glob('review-*.jpg'),*out.glob('compare-*.jpg')])),sep='\n')
-    if any(x['reason'].startswith('possible freeze') for x in read_settings(out/'review.json')['findings']):
+    holds=[x.get('sample',{}) for x in read_settings(out/'review.json')['findings']
+           if x['reason'].startswith('possible freeze')]
+    if holds:
         print('possible freeze 表示画面变化小。poseChanges 是这段内主体位姿发生变化的帧数。'
               '对照拼图确认停顿、停稳或微动符合要求，检查运动中途是否意外静止。')
+        if all(x.get('poseChanges')==0 for x in holds):
+            print('这些区间的主体实测静止。若符合要求的停留时间，确认画面后即可交付，保留停顿。')
     print('结合 subjectMotion 和拼图核对需求。达标后直接交付上述文件，无需重复验证、打包或改写脚本。')
     if archive:
         print('解压后可用同一插件 make 工程目录 --out 新文件.mp4。'
               '如有明确缺陷，优先改原计划中对应的造型、灯光或动作，再用新文件名导出。')
+    if 'lib/design.js' in meta['projectFiles']:
+        print('造型函数返回的网格会取代该主体的 parts。若自写脚本造成遮挡、悬空或光照问题，'
+              '可以用完整的 parts 或 model 搭配 surface，去掉 --design 再出片。')
 
 
 def fresh_folder(target,suffix):
@@ -691,6 +707,9 @@ def execute(ap,args,staging):
                 render_summary(meta,out)
     except Exception as exc:
         (out/'error.txt').write_text(str(exc),encoding='utf-8')
+        if target and args.design and all('model' in a or a.get('parts') for a in film['actors']):
+            print('计划中的每个主体已有 model 或 parts。若错误来自自写脚本，可以先去掉 --design，'
+                  '直接用原计划的造型和内置布景。地面贴图放在 surface。',file=sys.stderr)
         raise
 
 if __name__=='__main__':

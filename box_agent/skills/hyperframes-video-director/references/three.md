@@ -7,7 +7,7 @@
 
 ## 先选运动方式
 
-能用关键姿态描述的整体运动用 [动作表](actors.md)。模型用 model，自建实体用 parts，一份计划可混用。只在需要判断朝向时用 `init shot --model "附件.glb" --draft`，复杂编排可用 `init shot --plan plan.json --draft`。可以组合平移、转向、自动起落和回弹、固定轮轴 rollAxis 或指定半径 rollRadius 的滚动和跟拍。插件在内部调用 `direct(ctx,build)`，工程中无需写 scene.js。
+能用关键姿态描述的整体运动用 [动作表](actors.md)。模型用 model，自建实体用 parts，一份计划可混用。水平转向用 yaw，移动机位用 view。面上细节用 mount，独立物体上下叠放用 on。只在需要判断朝向时用 `init shot --model "附件.glb" --draft`，复杂编排可用 `init shot --plan plan.json --draft`。可以组合平移、转向、自动起落和回弹、固定轮轴 rollAxis 或指定半径 rollRadius 的滚动和跟拍。插件在内部调用 `direct(ctx,build)`，工程中无需写 scene.js。
 
 新动作工程由 lib/director.json 标记，始终用内置运动和镜头。保持该文件和 actors，形体问题只改造型，取景问题只改 view。旧工程按原入口继续使用。独立关节、网格形变或自定义模拟超出动作表能力时，才单独按 [场景接口](scene.md) 建工程。
 

@@ -36,7 +36,7 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 
 ## 三维动作
 
-**普通新片的第一份制作文件是 plan.json。** 整体运动、固定机位、跟拍、自建外形、真实贴图和可编辑工程都用这个入口。看过素材就按下面的结构写计划，先用 model 或 parts 做出完整的主体和细节。重复造型用 count 和 step，连续的旋转体用 lathe，细微纹理用贴图。能这样完成就直接出片。用用户要求的输出名，要工程时加 --archive。默认精细版 detail。
+**普通新片的第一份制作文件是 plan.json。** 整体运动、固定机位、跟拍、自建外形、真实贴图和可编辑工程都用这个入口。看过素材就按下面的结构写计划，第一版只写 JSON。附件直接用 model，台面直接用 surface，默认已有影棚、反射和阴影。用 parts 搭出主体和细节。重复造型用 count 和 step，连续的旋转体用 lathe，细微纹理用贴图。能这样完成就直接出片。用用户要求的输出名，要工程时加 --archive。默认精细版 detail。
 
 `"$BOX_AGENT_PYTHON" "scripts/three.py" make plan.json --out output/name.mp4 --archive`
 
@@ -45,13 +45,14 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
  "actors":[{"id":"part","size":1,"parts":[
    {"shape":"box","size":[1,0.35,0.6],"radius":0.06,"color":"#335c6b","metalness":0.4},
    {"shape":"sphere","size":[0.12],"at":[-0.3,0.26,0],"count":3,"step":[0.3,0,0],"color":"#efd4ab"}],
-   "path":[[0,-1,0],[2,0,0,"out"]],"turn":[[0,0,0,0],[3,0,90,0,"smooth"]]}],
+   "path":[[0,-1,0],[2,0,0,"out"]],"yaw":[[0,0],[3,90,"smooth"]]}],
  "view":[[0,26,19,0.7],[3.6,5,12,0.9,"smooth"]]}
 ```
 
 - 地面由插件提供，不放进 actors。每个整体一个 actor。附件 GLB 用 `"model":"原始路径.glb"` 替换 parts。自己搭造型就组合 parts，局部位置 at，三轴角度 rotate。size 填 box 长高深、sphere 半径、cylinder 顶半径底半径高度、cone 底半径高度、torus 环半径管半径。默认都以 Y 向上，圆环平放，竖立加 `"rotate":[90,0,0]`。相同细节优先用 count 和 step 三维间距。检查局部尺寸，避免外表面被其他实体盖住。回转外形用 lathe 和 profile，按从底到顶的 [半径,Y] 点列写轮廓。actor.size 是整体最长边。
 - 部件用 `"maps":{"color":"颜色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg"}`。地面在顶层 surface 填相同贴图字段和 `"repeat":[32,32]`，纯色用 groundColor。颜色贴图想保留纹理、去掉偏色，在 surface 或 maps 加 `"saturation":0`，部分保留填 0 到 1。素材路径相对计划。box 和等径 cylinder 加较小的 radius 倒圆角。金属用 metalness、roughness，光亮涂层加 `"clearcoat":1,"clearcoatRoughness":0.12`。复用材质写在顶层 materials，部件填 material 名称。顶层 lighting 支持 ambient、exposure、sun、rim、background 和雾浓度 fog。
-- 动作用 path [秒,X,Z]、turn [秒,X角,Y角,Z角]、lift [秒,离地高度]。跳起用 `"lift":{"type":"jump","start":1,"end":3,"height":0.6}`，落下用 drop，回弹次数填 rebounds。转动用度，最后一帧略早于片长。直线滚动只填原模型轴向 rollAxis（x、y 或 z）和 path，末行加 `"out"` 减速，自动对齐、测半径和旋转，无需叠加 turn。自由滚动用 rollRadius。view [秒,方位角,仰角,占比] 自动跟拍，固定镜头用一行 view 加顶层 `"lockCamera":true`。
+- 上下叠放时，先写支撑物，在上层 actor 加 `"on":"下层id"`。自动对齐平顶，跟随平移，lift 改为相对顶面高度。固定在 box 表面的小部件用 `"mount":{"part":0,"face":"+Z","points":[[-0.1,0],[0.1,0]]}`，part 是前面 box 的下标。face 指定 ±X、±Y、±Z，points 写相对面中心的 [向右,向上] 坐标，不再写 at 或 rotate。
+- 水平转向用 yaw [秒,角度]，+Z 为正面，正面机位下 `"yaw":[[0,-90],[3,0,"smooth"]]` 表示由 +X 侧转到正面。倾斜或翻转才换用 turn [秒,X角,Y角,Z角]。绕拍只改 view，方位角差就是绕行角度。平移用 path [秒,X,Z]，抬升用 lift [秒,离地高度]。跳起用 `"lift":{"type":"jump","start":1,"end":3,"height":0.6}`，落下用 drop，回弹次数填 rebounds。转动用度，最后一帧略早于片长。直线滚动只填原模型轴向 rollAxis（x、y 或 z）和 path，末行加 `"out"` 减速，自动对齐、测半径和旋转，无需叠加 turn。自由滚动用 rollRadius。view [秒,方位角,仰角,占比] 自动跟拍，固定镜头用一行 view 加顶层 `"lockCamera":true`。
 - make 已预检、渲染、逐帧解码和回读工程包。一次 inspect_images 看全部成片拼图，结合命令输出的 subjectMotion 检查。用户要求停稳时确认静止帧段。达标即交付 MP4 和所需的 -source.zip。ZIP 里的 film.json 和实际素材就是可编辑工程，解压后用同一插件 make 工程目录。无需补脚本、解包、重打包或重复验证。
 - 只对明确缺陷做修订。part gap 表示同一个物体的部件有明显空隙，核对是否悬空或重复偏移。局部细节没出现，先查部件的大小、方向和遮挡，用简单形体验证。仍以原 plan.json 为准，改对应字段，换新 --out 再 make。无需另起工程。修改已有工程时保留 actors、入口和插件代码。有缺少的字段再查 `references/actors.md`。
 - 需要先判断模型朝向时用 `init shot --model "附件.glb" --draft` 看各面，再用原始附件和计划 make。要预览复杂编排用 `init shot --plan plan.json --draft`。只有现有部件、回转轮廓和外部模型都无法表达的几何细节才写造型函数，原命令加 `--design design.js`，无需先 init。函数和贴图见 `references/actors.md`。只有明确需要空工程时才用 `init shot --example motion`，保留内置编排。电影版按 `references/three.md` 完整预览、看图记录后再 render。
