@@ -669,7 +669,53 @@ async def test_unknown_calculation_or_incomplete_comparison_is_not_a_confirmed_d
         assert (await gate.check_delivery({"sales.xlsx"})).code == "WORKBOOK_UNVERIFIED"
     assert (await tool.invoke({"path": "sales.xlsx"}, context=context)).success
     assert (await gate.check()).code == "WORKBOOK_UNVERIFIED"
+    source = tmp_path / example["source"]
+    original = source.read_bytes()
+    source.write_bytes(original + b"\n")
+    assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+    source.write_bytes(original)
+    legacy = gate.snapshot()
+    records = legacy["records"][str(tmp_path / example["path"])]
+    records["summary"] = {"unverified": records["summary"]["unverified"]}
+    restored = await tool.restore_completion_gate(CompletionContext((), lambda: False), legacy)
+    assert (await restored.check()).code == "WORKBOOK_UNVERIFIED"
     assert (await tool.invoke(example, context=context)).success
+    assert not await gate.check()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("finding", "expected"), [
+    ({"code": "invalid_comparison"}, "WORKBOOK_UNVERIFIED"),
+    ({"code": "cell_mismatch", "sheet": "By team", "cell": "B3", "field": "amount"}, "WORKBOOK_CHECK_FAILED"),
+])
+async def test_current_comparison_precedes_an_older_formula_failure(tmp_path, example, monkeypatch, finding, expected):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+
+    tool = _tool(tmp_path)
+    context = CompletionContext((), lambda: False)
+    gate = await tool.create_completion_gate(context)
+    reports = iter([
+        {"status": "invalid", "business": "incomplete", "issues": [{"code": "formula_error", "cell": "F2"}]},
+        {"status": "invalid", "business": "incomplete", "issues": [finding]},
+        {"status": "valid", "business": {"rows": 2, "groups": 2}, "issues": []},
+    ])
+
+    async def run(directory):
+        return next(reports)
+
+    monkeypatch.setattr(tool, "_run", run)
+    path = tmp_path / example["path"]
+    assert not (await tool.invoke(example, context=ToolInvocationContext(completion_gate=gate))).success
+    assert (await gate.check_delivery({path.name})).code == "WORKBOOK_CHECK_FAILED"
+    book = load_workbook(path)
+    book.active["F2"] = "=SUM(C2,-E2)"
+    book.save(path)
+    assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+    assert not (await tool.invoke(example, context=ToolInvocationContext(completion_gate=gate))).success
+    gate = await tool.restore_completion_gate(context, json.loads(json.dumps(gate.snapshot())))
+    assert (await gate.check()).code == expected
+    assert (await tool.invoke(example, context=ToolInvocationContext(completion_gate=gate))).success
     assert not await gate.check()
 
 

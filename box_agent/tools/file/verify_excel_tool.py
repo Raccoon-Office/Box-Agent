@@ -92,9 +92,12 @@ class WorkbookChecks:
                     record(group("chart", summary["chart"]), source="source")
             return
         if report.get("business") == "incomplete":
-            records["summary" if summary else "comparison"] = {"unverified": "业务比对未完成，请核对字段和规则。"}
+            records["summary" if summary else "comparison"] = {
+                "version": digests["path"], "unverified": "业务比对未完成，请核对字段和规则。",
+                "inputs": {str(files["source"]): digests["source"]} if "source" in files else {},
+            }
         if report["status"] in {"error", "unverified"} or report.get("formula_check", {}).get("status") == "unverified":
-            records["unverified"] = {"unverified": "尚未读回或完成公式重算。"}
+            records["unverified"] = {"version": digests["path"], "unverified": "尚未读回或完成公式重算。"}
         for issue in _findings(report):
             code = issue["code"]
             field = issue.get("field", "")
@@ -157,9 +160,11 @@ class WorkbookChecks:
         verified = {
             (item["version"], scope): item
             for checks in self.records.values() for scope, item in checks.items()
-            if not item.get("issue") and "version" in item
+            if item.get("issue") == "" and "version" in item
         }
         uris = {Path(name).as_uri(): name for name in self.records}
+        # An obsolete result must not hide a current failure or incomplete check.
+        incomplete = stale = None
         for ref in outputs:
             try:
                 name = uris.get(ref) or str(self.tool._resolve_file_path(ref).resolve())
@@ -169,24 +174,26 @@ class WorkbookChecks:
             if not records:
                 continue
             version = current(name)
-            for scope, record in sorted(records.items(), key=lambda pair: not pair[1].get("issue")):
-                if reason := record.get("unverified"):
-                    return CompletionIssue("WORKBOOK_UNVERIFIED", f"{ref}: {reason}", advisory=True)
-                if version != record["version"]:
+            for scope, record in records.items():
+                # Older snapshots stored incomplete checks without a version.
+                if version != record.get("version", version):
                     record = verified.get((version, scope), record)
-                for path, digest in {name: record["version"], **record["inputs"]}.items():
-                    if current(path) != digest:
-                        return CompletionIssue(
-                            "WORKBOOK_CHECK_STALE",
-                            f"{ref}: {Path(path).name} 已变更或无法确认版本，请复核受影响的项目或说明限制。",
-                            advisory=True,
-                        )
-                if problem := record["issue"]:
+                files = {name: record.get("version", version), **record.get("inputs", {})}
+                changed = next((path for path, digest in files.items() if current(path) != digest), None)
+                if changed:
+                    stale = stale or CompletionIssue(
+                        "WORKBOOK_CHECK_STALE",
+                        f"{ref}: {Path(changed).name} 已变更或无法确认版本，请复核受影响的项目或说明限制。",
+                        advisory=True,
+                    )
+                elif reason := record.get("unverified"):
+                    incomplete = incomplete or CompletionIssue("WORKBOOK_UNVERIFIED", f"{ref}: {reason}", advisory=True)
+                elif problem := record["issue"]:
                     return CompletionIssue(
                         "WORKBOOK_CHECK_FAILED",
                         f"{ref}: {problem}。请核对文件或规则后复验，仍有缺口请报告 partial。", advisory=True,
                     )
-        return None
+        return incomplete or stale
 
 
 def _acceptance(report: dict, context: ToolInvocationContext | None, source: Path | None, digest: str) -> dict:
