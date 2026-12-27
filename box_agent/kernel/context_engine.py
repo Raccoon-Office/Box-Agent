@@ -1412,6 +1412,27 @@ def _omission_notice(ranges: list[tuple[int, int]], path: PurePath | None) -> Me
 _FALLBACK_HEAD_TEXT = "Earlier conversation context was omitted."
 
 
+def _carry_skill_demotions(messages: list[Message], cut: int, new_messages: list[Message]) -> None:
+    """Preserve prior demotions across a local cut without adding model-visible locators."""
+    demoted = {}
+    for message in messages[:cut]:
+        if not (message.role == "user" and message.source == "runtime" and (
+            message.compaction_node in ("summary_head", "fallback_head") or message.name == "invoked_skills"
+        )):
+            continue
+        for entry in message.skill_compaction_ranges or ():
+            name = entry.get("name")
+            if not isinstance(name, str):
+                continue
+            if (not entry.get("has_body", entry.get("spans"))
+                    and type(entry.get("tier")) is int and entry["tier"] in (2, 3)):
+                demoted[name] = {**entry, "has_body": False, "omitted": True, "spans": ()}
+            else:
+                demoted.pop(name, None)
+    if demoted and len(new_messages) > 1 and new_messages[1].compaction_node == "fallback_head":
+        new_messages[1] = new_messages[1].model_copy(update={"skill_compaction_ranges": tuple(demoted.values())})
+
+
 def _fallback_head(
     anchors: list[tuple[Message, int]], ranges: list[tuple[int, int]], *,
     llm: Any, session_log: SessionLog | None, log_hint: str,
@@ -1637,6 +1658,7 @@ async def recover_compaction(inputs: CompactionInput, failed: CompactionOutcome)
             limit = max(1, limit // 2)
         degradation = {"droppedRounds": sum(m.is_model_response for m in messages),
                        "droppedEarlierUsers": len(texts) - 1, "droppedSkillBodies": 0, "droppedRuntimeState": []}
+    _carry_skill_demotions(messages, cut, history)
     plan, history = _compaction_plan(messages, inputs.durable_history, cut, history)
     return replace(
         failed, messages=history, estimated_after=tokens, mode="fallback", still_over_limit=False,
@@ -1892,6 +1914,7 @@ async def _maybe_summarize(
             messages, llm=llm, target=target, budget_tools=budget_tools, calibration=calibration, session_log=session_log,
             log_hint=_session_log_hint(session_log, tools),
         )
+        _carry_skill_demotions(messages, cut, new_messages)
     else:
         if head_truncated:
             summary += f"\n\n{_SUMMARY_TRUNCATION_NOTE}"

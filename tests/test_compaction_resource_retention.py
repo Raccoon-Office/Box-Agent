@@ -1025,7 +1025,10 @@ async def test_reloading_renamed_skill_keeps_only_the_active_locator(tmp_path, s
     restored = SkillRuntime(loader, append_only_context=True)
     await restored.arestore_records(runtime.log_records())
     restored.begin_turn()
-    batch = SkillReferenceContext(restored).prepare_request(compacted, budget_chars=50000, defer_delivery=True)
+    batch = SkillReferenceContext(restored).prepare_request(
+        compacted, budget_chars=50000, defer_delivery=True,
+        can_replay=lambda skill: restored.allows_replay(None, skill.name),
+    )
     expected = () if selected == "docx" else (selected,)
     assert restored.restoring_names == expected
     assert tuple(read_reference(m.content)[0]["name"] for m in batch.materialized_messages) == expected
@@ -1274,6 +1277,115 @@ def test_session_keeps_over_budget_locators_demoted(tmp_path, tier, policy):
                 assert "".join(m.content for m in selected.messages).count(body) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("omitted", [False, True])
+@pytest.mark.parametrize("provider_error", [False, True])
+async def test_session_keeps_demoted_skills_after_repeated_fallback(tmp_path, omitted, provider_error):
+    from contextlib import closing
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.kernel.context_engine import recover_compaction
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.engine.preparation import prepare_tools
+    from tests.test_context_compaction_recovery import _Summary, _fallback
+
+    runtime, context, history = skill_context(tmp_path)
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="fallback", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        runtime.select(["analysis", "slides"])
+        original = context.prepare_request(history, budget_chars=50000).messages
+        original.append(Message(role="user", content="Continue with slides"))
+        log.append_unlogged_messages(original[1:], turn=1, step=1)
+        runtime.begin_turn()
+        runtime.select(["slides"])
+        summary = await DefaultCompactEngine().compact_if_needed(CompactionInput(
+            history=tuple(original), token_limit=42000, force=True, llm=_SummaryProvider(), session_log=log,
+            compacted_history_projector=lambda messages: context.compact_history(
+                original, messages, target=100 if omitted else 42000,
+            ),
+        ))
+        assert summary.mode == "summary"
+        source, = [m for m in summary.messages if m.skill_compaction_ranges]
+        if omitted:
+            assert source.compaction_node == "summary_head"
+        else:
+            assert source.name == "invoked_skills"
+        entries = {e["name"]: e for e in source.skill_compaction_ranges}
+        assert entries["analysis"]["tier"] == 3 and not entries["analysis"]["has_body"]
+        assert entries["analysis"].get("omitted", False) is omitted
+        assert entries["slides"]["tier"] == 1 and entries["slides"]["has_body"] is not omitted
+        log.commit_compaction(summary.plan, turn=1, step=1)
+
+    for turn in (2, 3):
+        with closing(SessionLog.open(root, session_id="fallback", cwd=tmp_path)) as log:
+            messages = [history[0], *log.replay().messages, Message(role="user", content="Continue")]
+            log.append_unlogged_messages(messages[1:], turn=turn, step=1)
+            if not provider_error:
+                fallback = await _fallback(messages, log=log)
+            else:
+                # A provider error takes a different local recovery path from malformed summaries.
+                inputs = CompactionInput(history=tuple(messages), token_limit=42000, force=True,
+                                         llm=_Summary([RuntimeError("unavailable")]), session_log=log)
+                failed = await DefaultCompactEngine().compact_if_needed(inputs)
+                assert failed.mode == "error"
+                fallback = await recover_compaction(inputs, failed)
+            assert fallback.mode == "fallback" and fallback.summary_calls > 0
+            log.commit_compaction(fallback.plan, turn=turn, step=1)
+
+        with closing(SessionLog.open(root, session_id="fallback", cwd=tmp_path)) as log:
+            saved = log.replay()
+            messages = [history[0], *saved.messages]
+            restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=True)
+            restored.restore_records(saved.skills)
+            restored.begin_turn()
+            assert set(restored.restoring_names) == {"analysis", "slides"}
+            engine = DefaultContextEngine()
+            engine.configure_run(skill_engine=restored, session_store=log)
+            tools = prepare_tools([])
+            request = engine.prepare_request(messages, prepared_tools=tools, token_limit=42000)
+            assert not request.blocked_reason
+            assert restored._restore_pending == restored.restoring_names == ("slides",)
+            text = "".join(m.content for m in request.messages)
+            assert "ANALYSIS_BODY" not in text and text.count("SLIDES_BODY") == 1
+            head = saved.messages[0]
+            assert head.compaction_node == "fallback_head"
+            entry, = head.skill_compaction_ranges
+            assert entry == {**entries["analysis"], "omitted": True, "spans": []}
+            if turn == 3:
+                restored.select(["analysis"])
+                selected = engine.prepare_request(messages, prepared_tools=tools, token_limit=42000)
+                assert not selected.blocked_reason
+                assert "".join(m.content for m in selected.messages).count("ANALYSIS_BODY") == 1
+
+
+@pytest.mark.asyncio
+async def test_fallback_only_carries_latest_runtime_demotions_without_model_text():
+    from tests.test_context_compaction_recovery import _fallback
+
+    old = {"name": "analysis", "tier": 3, "has_body": False}
+    latest = {**old, "tier": 2, "revision": "current"}
+    history = [
+        Message(role="system", content="BASE"),
+        Message(role="user", source="runtime", content="Summary", compaction_node="summary_head",
+                skill_compaction_ranges=({**old, "omitted": True}, {**old, "name": "active", "omitted": True})),
+        Message(role="user", name="invoked_skills", content="User",
+                skill_compaction_ranges=({**old, "name": "user"},)),
+        Message(role="user", source="runtime", content="Other",
+                skill_compaction_ranges=({**old, "name": "other"},)),
+        Message(role="user", source="runtime", name="invoked_skills", content="Skills", compaction_node="appended",
+                skill_compaction_ranges=(latest, {**old, "name": "active", "tier": 1},
+                                         {**old, "name": "body", "has_body": True, "tier": 2},
+                                         {**old, "name": "invalid", "tier": 2.0})),
+        Message(role="user", content="Continue"),
+    ]
+    result = await _fallback(history)
+    baseline = await _fallback([m.model_copy(update={"skill_compaction_ranges": None}) for m in history])
+    assert result.mode == baseline.mode == "fallback"
+    assert result.plan.head.skill_compaction_ranges == ({**latest, "omitted": True, "spans": ()},)
+    assert [m.model_content() for m in result.messages] == [m.model_content() for m in baseline.messages]
+    assert result.estimated_after == baseline.estimated_after
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_session_keeps_required_restore_when_every_locator_is_omitted(tmp_path, legacy):
     from contextlib import closing
@@ -1310,6 +1422,7 @@ def test_session_keeps_required_restore_when_every_locator_is_omitted(tmp_path, 
         restored.begin_turn()
         request = SkillReferenceContext(restored).prepare_request(
             [history[0], *saved.messages], budget_chars=50000, can_page=lambda _: True, defer_delivery=True,
+            can_replay=lambda skill: restored.allows_replay(None, skill.name),
         )
         assert restored._restore_pending == restored.restoring_names == ("analysis",)
         text = "".join(m.content for m in request.messages)
@@ -1637,7 +1750,10 @@ def test_replay_requires_both_session_and_offered_readers(tmp_path, bound):
     assert "ANALYSIS_BODY" in str(request.messages)
 
 
-def test_original_reference_overrides_do_not_opt_in_to_locator_replay(tmp_path):
+@pytest.mark.parametrize("restoring", [False, True])
+@pytest.mark.parametrize("policy", ["allowed", "blocked", "filter"])
+@pytest.mark.parametrize("hidden", [False, True])
+def test_original_reference_overrides_do_not_opt_in_to_locator_replay(tmp_path, restoring, policy, hidden):
     from box_agent.context_input import DefaultContextEngine
     from box_agent.skill_context import _COMPACTED_SKILLS_TOKEN_LIMIT
     from box_agent.tools.engine.preparation import prepare_tools
@@ -1662,10 +1778,24 @@ def test_original_reference_overrides_do_not_opt_in_to_locator_replay(tmp_path):
     engine.configure_run(skill_engine=runtime)
     engine.references = LegacyReferences(runtime)
     locators = engine.compact_history(history, history[:2], max_skill_bodies=0, active_skills=frozenset())
-    assert locators[-1].skill_compaction_ranges[0]["has_body"] is False
-    tools = prepare_tools([GetSkillTool(runtime.loader)])
+    entry, = locators[-1].skill_compaction_ranges
+    assert entry["tier"] == 1 and not entry["has_body"]
+    if restoring:
+        runtime.select([])
+        runtime.restore_records(runtime.log_records())
+        runtime.begin_turn()
+        assert runtime.restoring_names == ("analysis",)
+    reader = GetSkillTool(runtime.loader, blocked_skill_names={"analysis"} if policy == "blocked" else set(),
+                          skill_access_filter=lambda skill: policy != "filter")
+    engine.bind_skill_reader({reader.name: reader})
+    tools = prepare_tools([] if hidden else [reader])
     request = engine.prepare_request(locators, prepared_tools=tools, token_limit=42000)
     assert not request.blocked_reason and "ANALYSIS_BODY" not in str(request.messages)
+    assert any("### Skill: analysis" in m.content for m in request.messages)
+    if restoring:
+        request.on_response()
+        runtime.begin_turn()
+        assert runtime.restoring_names == ("analysis",)
 
 
 @pytest.mark.parametrize("policy", ["blocked", "changed", "exception"])
