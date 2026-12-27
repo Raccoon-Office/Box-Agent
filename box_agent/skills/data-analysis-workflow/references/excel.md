@@ -1,0 +1,57 @@
+# Workbook construction and editing
+
+Paths are relative to the Skill root. Use the task's source headers and formulas. Keep the baseline inputs unchanged.
+
+## Build the requested table
+
+- For a new formula workbook, write it in one self-contained `execute_code` call with openpyxl. Use a saved script if the code exceeds 24,000 characters. Preserve IDs as text and numeric inputs as numbers. Use the first row for the ordered headings unless a template or the user specifies otherwise.
+- Give each requested sheet its own worksheet object. Keep a single data table in the checked columns. Put explanations in a separate notes sheet or outside those columns. Add a total or a second table only when requested.
+- Derive the first and last data rows from the rows actually written. Bind group criteria and sum ranges to those rows and the matching named columns. Use one stable label per source group. For interactive files use formulas that survive sorting and input edits.
+- For a native chart compute `first = header_row + 1` and `last = first + len(group_labels) - 1` on the summary sheet. Use these same bounds for both label and metric references. Keep detail bounds inside the aggregation formulas. Keep formula explanations as text, including lines starting with `=`. If a real example is requested, look up the record ID once and interpolate its inputs and outputs from that same row. Describe other boundary cases as rules.
+- Leave print settings unchanged for workbook-only edits. For new sheets, set `print_area` only when a print layout is requested. Only for a requested print or PDF output, compare print bounds with the chart position and size if clipping occurs. Preserve correct chart references.
+- Save the requested file. Use the shared verification procedure in the Skill entry. Only repair the cells or checks implicated by a discrepancy.
+
+### Bind formulas to headers
+
+Write the requested names in order. Build references from the real header row. For example
+
+```python
+letters = {c.value: c.column_letter for c in sheet[1] if c.value is not None}
+for row in range(2, sheet.max_row + 1):
+    sheet[f"{letters['Amount']}{row}"] = f"={letters['Quantity']}{row}*{letters['Price']}{row}"
+```
+
+Never set `worksheet.auto_filter.ref` over an Excel Table. Its built-in filter owns that range. XlsxWriter indices are zero-based and inclusive. With row-one headers use `sheet.add_table(0, 0, len(rows), len(headers) - 1, options)`.
+
+## Existing workbooks and analysis
+
+- Preserve the template, styles, formulas, merged cells and unrequested sheets. Work on a copy before replacing an existing file. Never save a workbook loaded with `data_only=True` because it discards formulas. `openpyxl.load_workbook()` alone does not evaluate them. Empty caches are normal.
+- For financial models store assumptions in referenced cells and document hardcoded sources. Unless the template differs, use blue inputs, black formulas, green cross-sheet references, red external links and yellow assumptions. Label units, show negatives in parentheses, zeros as dashes, percentages and multiples with one decimal and years without thousands separators.
+- Reconcile multi-sheet allocations against source quantities, including hidden sheets. Propagate merged headings only within their ranges. Preserve totals when weights are missing and disclose assumptions. For a date window use real source rows and the workbook epoch. Example with an exclusive end date
+
+```bash
+"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/inspect_dates.py" input.xlsx 2025-01-01 2025-04-01 'East!A2:A50' 'West!B3:B40' --year 2025 --out dates.json
+```
+
+Use a known reporting year for month/day text. Distinguish missing, invalid, outside-window and zero-weight records. Use the returned inside row IDs.
+
+#### Multiple-sheet export example
+
+Use keyword-only options after the writer in pandas `DataFrame.to_excel()` and `Series.to_excel()`. If closing a writer reports `At least one sheet must be visible`, fix the first write failure.
+
+```python
+import pandas as pd
+from openpyxl import load_workbook
+
+with pd.ExcelWriter("analysis.xlsx", engine="openpyxl") as writer:
+    df.to_excel(writer, sheet_name="成绩明细", index=False)
+    summary.to_excel(writer, sheet_name="关键结论", index=False)
+
+workbook = load_workbook("analysis.xlsx", read_only=True, data_only=True)
+try:
+    assert workbook.sheetnames == ["成绩明细", "关键结论"]
+    assert workbook["成绩明细"].max_row == len(df) + 1
+    assert workbook["关键结论"].max_row == len(summary) + 1
+finally:
+    workbook.close()
+```

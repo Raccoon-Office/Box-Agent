@@ -28,7 +28,6 @@ from box_agent.tools.argument_limits import (
     RECOMMENDED_WRITE_FILE_CHUNK_CHARS,
 )
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
-from box_agent.tools.bash_tool import BashOutputResult
 from box_agent.tools.jobs import BackgroundJobRegistry, JobOutputTool
 from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
@@ -1452,3 +1451,162 @@ def test_near_limit_reserves_verification_before_the_actual_tool_cutoff():
     exhausted = near_limit_wrapup_text(300, 300)
     assert "停止调用任何工具" in exhausted
     assert "旧版" in exhausted and "未验证" in exhausted
+
+
+def test_shared_preview_prefix_does_not_trigger_repair_guidance():
+    budget = ToolBudgetState({}, None, 3)
+    evidence = "Category totals and monthly figures\n" + "Sales   17.00\n" * 8
+    for index in range(3):
+        budget.observe_completed_call("bash", {"command": f"make preview-{index}"}, ToolResult(success=True))
+        budget.observe_completed_call(
+            "execute_code", {"code": f"fitz.open('preview-{index}.pdf')"},
+            ToolResult(success=True, content=evidence + f"\npage {index}"),
+        )
+    assert not budget.pending_deliverable_guidance
+    assert not budget.deliverable_verified_since_write
+
+
+def test_distinct_checks_and_short_success_messages_do_not_trigger_loop_feedback():
+    budget = ToolBudgetState({}, None, 3)
+    for index in range(40):
+        for text in ("OK", f"page {index}: " + "content" * 30):
+            budget.observe_completed_call("execute_code", {"code": "fitz.open('new.pdf')"},
+                                          ToolResult(success=True, content=text))
+    assert not budget.pending_deliverable_guidance
+
+
+def test_same_failing_probe_across_edits_warns_without_blocking_or_reusing_stale_failures():
+    budget = ToolBudgetState({}, None, 3)
+    probe = {"command": "python verify.py"}
+    failed = ToolResult(success=False, content="invalid range", error="exit 1")
+    success = ToolResult(success=True, content="ok")
+    for step in range(5):
+        budget.observe_completed_call("bash", probe, ToolResult(success=False, content=f"error {step}"))
+    assert not budget.pending_deliverable_guidance
+    for _ in range(2):
+        budget.observe_completed_call("bash", probe, failed)
+    budget.observe_completed_call("bash", probe, success)
+    for _ in range(2):
+        budget.observe_completed_call("bash", probe, failed)
+        budget.observe_completed_call("apply_patch", {}, success)
+    assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("bash", probe, failed)
+    assert "失败" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", probe) == (True, None)
+
+
+def test_changing_script_errors_across_repairs_prompt_one_strategy_review():
+    budget = ToolBudgetState({}, None, 3)
+    args = {"command": "python build.py"}
+    for attempt in range(4):
+        assert not budget.pending_deliverable_guidance
+        budget.observe_completed_call("apply_patch", {}, ToolResult(success=True))
+        budget.observe_completed_call("bash", args, ToolResult(success=False, content=f"line {attempt} failed"))
+    assert "四次" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", args) == (True, None)
+
+
+def test_success_or_different_commands_do_not_accumulate_repair_errors():
+    budget = ToolBudgetState({}, None, 3)
+    for attempt in range(6):
+        budget.observe_completed_call("apply_patch", {}, ToolResult(success=True))
+        budget.observe_completed_call("bash", {"command": f"run {attempt}"}, ToolResult(success=False, content="error"))
+        budget.observe_completed_call("bash", {"command": "run"}, ToolResult(success=attempt == 3, content=str(attempt)))
+    assert not budget.pending_deliverable_guidance
+
+
+def test_new_user_request_resets_script_failures_but_inspection_does_not():
+    budget = ToolBudgetState({}, None, 3)
+    args = {"command": "python build.py"}
+    failed = ToolResult(success=False, content="bad sheet")
+    for _ in range(2):
+        budget.observe_completed_call("bash", args, failed)
+    budget.sync_user_messages([Message(role="user", content="New task")])
+    for _ in range(2):
+        budget.observe_completed_call("bash", args, failed)
+    assert not budget.pending_deliverable_guidance
+    budget.sync_user_messages([Message(role="user", source="runtime", name="inspect_images", content="preview")])
+    budget.observe_completed_call("bash", args, failed)
+    assert "三次失败" in budget.pending_deliverable_guidance.pop()
+
+
+def test_repeated_numbers_do_not_imply_repeated_work():
+    budget = ToolBudgetState({}, None, 3)
+    for n in range(6):
+        budget.observe_completed_call(
+            "execute_code", {"code": f"check({n})"},
+            ToolResult(success=True, content=f"run {n}: [4, 12, 1, 5] changed [1, 2, {n}]"),
+        )
+    for n in range(3):
+        assert not budget.pending_deliverable_guidance
+        budget.observe_completed_call(
+            "execute_code", {"code": f"recheck({n})"},
+            ToolResult(success=True, content=f"variant {n} [4,12,1,5]\nother [4, 12, 1, 5]"),
+        )
+    assert not budget.pending_deliverable_guidance
+    assert not budget.deliverable_verified_since_write
+    assert budget.reserve("execute_code", {"code": "recheck(4)"}) == (True, None)
+
+
+def test_equal_json_from_distinct_scripts_does_not_imply_repeated_work():
+    budget = ToolBudgetState({}, None, 3)
+    for n in range(5):
+        if n == 2:
+            budget.sync_user_messages([Message(role="user", content="Check again")])
+        assert not budget.pending_deliverable_guidance
+        budget.observe_completed_call(
+            "execute_code", {"code": f"check({n})"},
+            ToolResult(success=True, content='{"expected": 30, "actual": 7}'),
+        )
+    assert not budget.pending_deliverable_guidance
+
+
+def test_generated_output_still_resolves_prior_failures_without_counting_as_a_check():
+    budget = ToolBudgetState({}, None, 3)
+    args = {"command": "python build.py"}
+    failed = ToolResult(success=False, error="broken")
+    generated = ToolResult(success=True, content='{"issues": []}')
+    for result in (failed, failed, generated, generated, generated, failed, failed):
+        budget.observe_completed_call("bash", args, result, allow_render_check=False)
+    assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("bash", args, failed, allow_render_check=False)
+    assert "三次失败" in budget.pending_deliverable_guidance.pop()
+
+
+@pytest.mark.parametrize("failure_first", [False, True])
+def test_repeated_check_output_neither_masks_nor_creates_failures(failure_first):
+    budget = ToolBudgetState({}, None, 3)
+    failed = ToolResult(success=False, content="bad sheet")
+    report = ToolResult(success=True, content='{"expected": 1, "actual": 0}')
+    first, second = (failed, report) if failure_first else (report, failed)
+    for result in (first, second, first, second, first, second, first, second):
+        command = "python build.py" if result is failed else "python check.py"
+        budget.observe_completed_call("bash", {"command": command}, result, allow_render_check=result.success)
+    notices = budget.pending_deliverable_guidance
+    assert len(notices) == 1 and "三次失败" in notices[0]
+    assert budget.reserve("bash", {"command": "python build.py"}) == (True, None)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_reminder_cooldown_mutes_messages_but_keeps_recent_observations(recovery):
+    budget = ToolBudgetState({}, None, 3)
+    args = {"command": "python verify.py"}
+    for _ in range(3):
+        budget.observe_completed_call("bash", args, ToolResult(success=False, content="first error"))
+    assert len(budget.pending_deliverable_guidance) == 1
+    budget.pending_deliverable_guidance.clear()
+    failed = ToolResult(success=False, content="another issue")
+    for _ in range(13):
+        budget.observe_completed_call("bash", args, failed)
+    budget.observe_completed_call("bash", args, ToolResult(success=True))
+    for _ in range(2):
+        budget.observe_completed_call("bash", args, failed)
+    assert not budget.pending_deliverable_guidance  # All 16 calls were muted.
+    if recovery:
+        budget.observe_completed_call("bash", args, ToolResult(success=True))
+        for _ in range(2):
+            budget.observe_completed_call("bash", args, failed)
+        assert not budget.pending_deliverable_guidance
+    budget.observe_completed_call("bash", args, failed)
+    assert "三次失败" in budget.pending_deliverable_guidance.pop()
+    assert budget.reserve("bash", args) == (True, None)

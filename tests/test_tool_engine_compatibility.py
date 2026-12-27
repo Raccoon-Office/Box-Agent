@@ -70,7 +70,7 @@ _ALWAYS_WORKSPACE = {
     "publish_artifact", "read_video",
 }
 _FILES = {
-    "read_file", "query_jsonl", "validate_table", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
+    "read_file", "query_jsonl", "validate_table", "verify_excel", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
     "read_email", "extract_email_attachment",
 }
 _JOB_CONTROLS = {"job_output", "job_list", "job_kill"}
@@ -221,7 +221,7 @@ _C5_DISCOVERABLE = {
     "todo_read", "todo_write", "goal_read", "goal_write",
     "memory_read", "memory_search", "memory_write", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction", "obsidian_create_note",
     "obsidian_update_note", "obsidian_daily_note", "search_skillhub", "install_skillhub_skill",
-    "validate_table",
+    "validate_table", "verify_excel",
 }
 
 
@@ -489,6 +489,9 @@ def _assert_schema_contract(tools, profile):
     expected.update(json.loads(
         (Path(__file__).parent / "fixtures/tool_engine/table_validation_schema.json").read_text(encoding="utf-8")
     ))
+    expected.update(json.loads(
+        (Path(__file__).parent / "fixtures/tool_engine/verify_excel_schema.json").read_text(encoding="utf-8")
+    ))
     expected["get_skill"]["schema"]["description"] = (
         "Read a Skill's method and resource paths. Follow next_offset with the returned revision "
         "when paged. Read required_skills before their steps; related_skills are optional. "
@@ -709,7 +712,12 @@ def _assert_schema_contract(tools, profile):
         if tool.name == "execute_code":
             properties = entry["schema"]["input_schema"]["properties"]
             del properties["session_id"]
-            properties["code"]["description"] = "Python code to execute."
+            assert properties["code"]["maxLength"] == 8000
+            properties["code"]["maxLength"] = 24000
+            properties["code"]["description"] = (
+                "Python code, up to 24000 characters. For longer scripts, "
+                "use write_file and run the saved script."
+            )
             properties["timeout"] = {
                 "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
                 "description": "Execution timeout in seconds.",

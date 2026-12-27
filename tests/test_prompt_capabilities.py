@@ -25,6 +25,7 @@ def test_todo_guidance_follows_tool_availability(plan):
     assert "开始一项工作前标记进行中，完成后立即更新，不要在最后集中补记" in prompt
     assert "最终回复前核对清单与实际进度是否一致" in prompt
     assert "Todo 只记录进度" in prompt
+    assert "criteria" not in prompt and "source" not in prompt
 
 
 @pytest.mark.parametrize("tools", [frozenset(), frozenset({"read_file"}),
@@ -247,3 +248,10 @@ async def test_restricted_host_prompt_does_not_claim_configured_image_service_is
         assert "调用 `publish_artifact`" not in prompt
     finally:
         await session.aclose()
+
+
+def test_excel_instructions_stay_in_the_tool_and_skill():
+    tools = {"execute_code", "validate_table"}
+    assert "verify_excel" not in resolve_capability_placeholders("{FILE_OPERATIONS}", tools)
+    text = resolve_capability_placeholders("{FILE_OPERATIONS}", tools | {"verify_excel"})
+    assert text == resolve_capability_placeholders("{FILE_OPERATIONS}", tools)

@@ -468,6 +468,37 @@ async def test_background_script_reports_artifact_and_observes_result_once(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_background_failures_count_once_per_finished_command_despite_polling(tmp_path):
+    registry = BackgroundJobRegistry()
+    tools = {"bash": BashTool(workspace_dir=str(tmp_path), job_registry=registry),
+             "job_output": JobOutputTool(job_registry=registry)}
+    notices = []
+
+    def respond(step, messages, _tools):
+        notices[:] = [m.content for m in messages if "同一命令近期三次失败" in str(m.content)]
+        if step > 9:
+            return _reply(content="Retry with different arguments.")
+        if (step - 1) % 3 == 0:
+            assert not notices
+            name = "bash"
+            args = {"command": "echo invalid; exit 1", "run_in_background": True}
+        else:
+            name = "job_output"
+            args = {"job_id": registry.list_jobs()[-1].job_id, "wait": True}
+        return _reply(tool_calls=[ToolCall(type="function", id=f"call-{step}",
+                                           function=FunctionCall(name=name, arguments=args))])
+
+    events = await _collect_events(run_agent_loop(
+        _services=_services_for(_ScriptedLLM(respond), tools), messages=[Message(role="user", content="Check")],
+        workspace_dir=str(tmp_path), max_steps=12, completion_checks_enabled=False,
+    ))
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert [job.status for job in registry.list_jobs()] == ["failed"] * 3
+    assert len(notices) == 1
+    registry.release_completed()
+
+
+@pytest.mark.asyncio
 async def test_nested_bash_cannot_leave_a_service_in_a_disposable_registry(tmp_path):
     tool = BashTool(workspace_dir=str(tmp_path), job_registry=BackgroundJobRegistry())
     nested = BackgroundJobRegistry()

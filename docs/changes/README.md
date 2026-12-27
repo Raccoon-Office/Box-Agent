@@ -6,6 +6,71 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-28 — Delivery checks and spreadsheet workflow
+
+This replaces the experiment in [PR #572](https://github.com/Raccoon-Office/Box-Agent/pull/572).
+[Todo snapshots](../integration/host-progress-events.md#todo-snapshots) track
+progress. User requests and corrections determine what to check. A recorded
+failure survives an edit to the plan or a retry of the completion report.
+The Agent can fix the problem, report a partial result or explain a limitation.
+Repeat-failure feedback observes terminal results, including background jobs.
+Polling a job or mentioning a file name in a command is not a verification.
+
+### Spreadsheet and analysis Skill
+
+`data-analysis-workflow` now handles both Excel workbooks and data analysis.
+The catalog lists one entry. The entry links to separate guides for building
+workbooks, checking results, analysis and document extraction.
+
+Previous `xlsx` selections, slash commands and session references resolve
+to the same builtin instructions. An installed method with the old name
+keeps its identity. A disabled entry or a user override of the new name
+cannot redirect a legacy request to a different method. The Excel tool
+also supports desktop manifests that still ship the two Skills separately.
+
+The optional [visual preview](../../box_agent/skills/data-analysis-workflow/references/preview.md)
+renders a visible sheet from a temporary copy, ignoring the print area. The
+preview cannot establish formula correctness or actual print pagination.
+It needs LibreOffice and PyMuPDF and adds no new tool to the runtime.
+
+### Saved Excel verification
+
+Activating the [spreadsheet and analysis Skill](../../box_agent/skills/data-analysis-workflow/SKILL.md)
+exposes the `verify_excel` file tool. A path alone checks the saved structure and recalculates
+formulas on a copy. CSV/TSV row checks also require the original source,
+the sheet, a unique key and numeric rules. Optional grouped sums and chart
+references use those same source records. The Agent chooses the rules and
+remains responsible for requirements outside the declared comparisons.
+
+The report lists the checked rules. Optional `text_sheet` returns up to
+120 static text cells and 3,000 characters for the Agent to review. It
+does not establish that the explanations are correct. The tool records
+findings for each checked scope and file version. A structural check alone
+cannot clear a failed or unfinished business comparison. A verified copy
+can replace the deliverable when its content, input and checks match.
+
+The completion report and the final reply use the same findings. A
+`completed` report can be retried after correcting the output or the rule.
+For unresolved issues, the Agent can describe the limitations and report a
+partial result. A command failure alone does not prove a workbook defect.
+
+The tool checks read permissions on every call and uses the managed Python
+runtime with openpyxl. A running ACP session picks up a prepared Python
+interpreter from the host. Recalculation requires LibreOffice. Both recalculation
+and preview skip files with detected active content or external data dependencies.
+These checks cover common workbook features and provide no OS isolation.
+Unavailable calculations leave formulas unverified and the Agent can continue.
+The last successful report and up to 4 MiB of recalculated workbook data stay in
+memory per tool instance. Identical inputs and checks can reuse the report.
+A change to the workbook or `refresh: true` requires a new calculation.
+Use fresh calculations for volatile inputs. The command-line validator
+remains available for explicit scenarios.
+
+See [regressions](../../tests/test_verify_excel_tool.py) and
+[tool contracts](../../tests/test_tool_engine_compatibility.py).
+Ship or revert tool registration, worker scripts and Skill instructions together.
+No ACP or session migration is required.
+
 ## 2026-12-25 — Concurrent tool groups
 
 The [tool workflow](../design/tool-skill-workflows.md#同一条回复中的工具调度)

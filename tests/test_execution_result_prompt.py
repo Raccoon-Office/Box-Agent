@@ -249,6 +249,7 @@ async def test_rejected_check_cannot_be_relabelled_or_removed_without_verificati
     results = [e for e in events if isinstance(e, ToolCallResult)]
     assert [e.success for e in results] == [True, False, False, False, True]
     assert "partial" in results[1].error and "readback" in results[2].error
+    assert "readback" in results[1].error and "known_limitations" in results[1].error
 
 
 @pytest.mark.asyncio

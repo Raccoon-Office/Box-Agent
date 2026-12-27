@@ -6,6 +6,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from ..input_images import inspection_content
 from .deferred_tools import deferred_tools_reminder
 
 
@@ -236,6 +237,8 @@ class Message(BaseModel):
                 block for block in self.content
                 if block.get("type") != "text" or block.get("text") != ""
             ]
+            if self.source == "runtime" and self.name == "inspect_images":
+                return inspection_content(blocks)
             return blocks or self.content
 
         # The date record already has a durable name in the Session Log.
