@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from box_agent.agent_profiles import PROMPTS, Role
 from box_agent.llm.worker_models import WorkerModels
 from box_agent.orchestration_session import OrchestrationSession
 from box_agent.schema import ToolCall, FunctionCall
@@ -220,6 +221,53 @@ async def test_execution_ledger_in_notification_and_replay(tmp_path, include_suc
     finally:
         log.close()
 
+
+
+def test_delivery_and_resume_guidance():
+    worker = " ".join(PROMPTS[Role.WORKER].split())
+    assert "Reuse valid evidence" in worker and "recheck only affected parts" in worker
+    assert "at most two rounds of fixes per artifact" in worker and "Stop polishing" in worker
+    assert "keep the usable work" in worker and "report unverified items and gaps" in worker
+    assert "Never claim a check passed when it did not" in worker
+    root = " ".join(PROMPTS[Role.ORCHESTRATOR].split())
+    assert "resume_worker only for new evidence, changed conditions or unmet core requirements" in root
+    assert "summarize the result and disclose the gaps" in root
+    assert "Do not keep resuming the same worker without new information" in root
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_resumed_sandbox_notice_is_request_only(tmp_path, sandbox, persistent):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    notice = (
+        "Resumed dispatch started a fresh Python sandbox (execute_code). "
+        "Prior in-memory variables and imports were cleared; workspace files on disk remain intact."
+    )
+
+    def worker(step, messages, tools):
+        if step == 2:
+            return action("read_file", path="check")
+        return _reply("done")
+
+    log = SessionLog.create(tmp_path, session_id="resume", cwd=tmp_path) if persistent else None
+    try:
+        async with make(tmp_path, Gate(), log=log, child=worker) as session:
+            if sandbox:
+                session.catalog["execute_code"] = JupyterSandboxTool(workspace_dir=str(tmp_path))
+            for task in ("start", "continue"):
+                await session.submit(task)
+                await session.wait_idle()
+            first, resumed, later = session.models.clients["fast"].calls
+            assert first[0] == resumed[0] == later[0]
+            assert resumed[:len(first)] == first
+            assert [str(messages).count(notice) for messages in (first, resumed, later)] == [0, int(sandbox), 0]
+            if sandbox:
+                assert any(m.source == "runtime" and notice in str(m.content) for m in resumed)
+            assert notice not in str(session.models.clients["primary"].calls)
+    finally:
+        if log:
+            log.close()
 
 
 @pytest.mark.asyncio

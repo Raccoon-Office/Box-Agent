@@ -370,27 +370,105 @@ async def test_observer_survives_failed_terminal_write(tmp_path, monkeypatch):
         log.close()
 
 
-async def test_cleanup_failures_are_independent_and_prevent_resume(tmp_path, monkeypatch):
+async def test_concurrent_workers_own_and_close_distinct_browser_sessions(tmp_path, monkeypatch):
+    from box_agent.tools import browser_runtime_scope as browser, mcp_loader
+    from box_agent.tools.playwright_session_pool import PlaywrightSessionPool
+    from tests.test_playwright_session_pool import FakeFactory
+
+    pool = PlaywrightSessionPool(FakeFactory(), idle_timeout=0)
+    monkeypatch.setattr(mcp_loader, "get_playwright_session_pool", lambda: pool)
+    keys, clients = {}, {}
+
+    class BrowserGate(Gate):
+        async def execute(self, path):
+            keys[path] = browser.current_browser_session_key()
+            async with pool.lease() as client:
+                clients[path] = client
+                result = await super().execute(path)
+                assert browser.current_browser_session_key() == keys[path]
+                return result
+
+    gate = BrowserGate()
+    token = browser.set_browser_session_key("parent")
+    try:
+        parent = await pool.resolve("parent")
+        async with asyncio.timeout(6), make(tmp_path, gate) as session:
+            await session.submit("slow", "a")
+            await gate.started.wait()
+            await session.submit("fast", "b")
+            assert "finished fast" in (await reply_for(session, "b")).text
+            assert keys["slow"].startswith("parent:D1:") and keys["fast"].startswith("parent:D2:")
+            assert clients["fast"].closed and not clients["slow"].closed
+            gate.release.set()
+            assert "finished slow" in (await reply_for(session, "a")).text
+            await session.wait_idle()
+            assert clients["slow"].closed and not parent.closed
+            assert browser.current_browser_session_key() == "parent"
+    finally:
+        browser.reset_browser_session_key(token)
+        await pool.close_all(final=True)
+
+
+@pytest.mark.parametrize("pooled", [True, False])
+async def test_browser_cleanup_failure_prevents_resume(tmp_path, monkeypatch, pooled):
+    from box_agent.tools import browser_runtime_scope as browser, mcp_loader
+
+    closed = []
+
+    async def fail(key):
+        closed.append((key, browser.current_browser_session_key()))
+        raise RuntimeError("browser cleanup failed")
+
+    class Pool:
+        def detach(self, key):
+            return lambda: fail(key)
+
+    monkeypatch.setattr(mcp_loader, "get_playwright_session_pool", lambda: Pool() if pooled else None)
+    monkeypatch.setattr(mcp_loader, "close_browser_session", fail)
+    async with make(tmp_path, Gate()) as session:
+        await session.submit("fast")
+        await asyncio.wait_for(session.wait_idle(), 3)
+        (key, restored), = closed
+        assert key.startswith("__default__:D1:") and restored is None
+        assert session.store.records["D1"].status == "unknown"
+        assert "OUTCOME_UNKNOWN" in (await session.submit("continue")).text
+        assert list(session.store.records) == ["D1"]
+
+
+@pytest.mark.parametrize("cancel_browser", [False, True])
+async def test_cleanup_failures_are_independent_and_prevent_resume(tmp_path, monkeypatch, cancel_browser):
+    from box_agent.tools import mcp_loader
     from box_agent.run_control import PermissionBroker
     from box_agent.tools.jupyter_tool import JupyterSandboxTool
 
     calls = []
+    if cancel_browser:
+        async def cancel(key):
+            calls.append("browser")
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(mcp_loader, "get_playwright_session_pool", lambda: None)
+        monkeypatch.setattr(mcp_loader, "close_browser_session", cancel)
+
     log = SessionLog.create(tmp_path, session_id="cleanup", cwd=tmp_path)
     original_close = SessionLog.close
 
     def retire(key):
         calls.append("retire")
-        raise RuntimeError("retire failed")
+        if not cancel_browser:
+            raise RuntimeError("retire failed")
 
     async def close_broker(self):
         calls.append("broker")
-        raise RuntimeError("broker failed")
+        if not cancel_browser:
+            raise RuntimeError("broker failed")
 
     def close_log(self):
         original_close(self)
         if self is not log:
             calls.append("log")
-            raise OSError("close failed")
+            if not cancel_browser:
+                raise OSError("close failed")
 
     async def shutdown(self):
         calls.append("sandbox")
@@ -404,7 +482,7 @@ async def test_cleanup_failures_are_independent_and_prevent_resume(tmp_path, mon
             session.catalog["execute_code"] = JupyterSandboxTool(workspace_dir=str(tmp_path))
             await session.submit("fast")
             await asyncio.wait_for(session.wait_idle(), 3)
-            assert calls == ["retire", "broker", "log", "sandbox"]
+            assert calls == (["browser"] if cancel_browser else []) + ["retire", "broker", "log", "sandbox"]
             assert session.store.records["D1"].status == "unknown"
             assert "OUTCOME_UNKNOWN" in (await session.submit("continue")).text
     finally:

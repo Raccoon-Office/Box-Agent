@@ -3,14 +3,16 @@
 uv run python -m scripts.bench_complex --output /private/path/to/results
 Run standalone on an isolated host. Real tools can run model-written code and
 send requests to external services. Use a separate output directory per setup.
-Only workspace artifacts and scored records persist. Depth starts at zero for
-the root. Worker tokens include specialists, as in bench_orchestrator.
+Results include full session logs and traces. Keep them private. Only the two
+configured API keys are masked. Depth starts at zero for the root. Worker tokens
+include specialists, as in bench_orchestrator.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 from contextlib import AsyncExitStack, aclosing
+from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
 import json
@@ -23,6 +25,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest.mock import patch
+from urllib.parse import unquote
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -34,7 +37,7 @@ if __name__ == "__main__" and not __package__:
 
 from box_agent import LLMClient
 from box_agent.config import Config
-from box_agent.events import DoneEvent, StopReason, ToolCallResult
+from box_agent.events import DoneEvent, ErrorEvent, StepStart, StopReason, ToolCallResult, ToolCallStart
 from box_agent.llm.worker_models import WorkerModels
 from box_agent.orchestration_session import OrchestrationSession, orchestration_limits
 from box_agent.retry import RetryConfig
@@ -42,6 +45,8 @@ from box_agent.runtime import run_agent_loop
 from box_agent.schema import LLMProvider, Message
 from box_agent.session_assembly import build_session_prompt
 from box_agent.session_log import SessionLog
+from box_agent.tools import mcp_loader
+from box_agent.tools.browser_runtime_scope import reset_browser_session_key, set_browser_session_key
 from box_agent.tools.delegations import DELEGATION_TOOL_NAMES
 from box_agent.tools.jobs import BackgroundJobRegistry
 from box_agent.tools.mcp_loader import cleanup_mcp_connections
@@ -51,14 +56,14 @@ from box_agent.tools.skill_loader import SkillSelector, move_skill_slot_to_end
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.tools.skill_tool import create_skill_tools
 from scripts.bench_orchestrator import BenchTrace, Case, orchestrated
-from scripts.probe_orchestrator import Meter, recording
+from scripts.probe_orchestrator import CURRENT, Meter, recording
 
 CONFIG_DIR = Path("/Users/wangbo4/Library/Application Support/office-raccoon/agent/config")
 ATTACHMENTS = Path("/Users/wangbo4/.t3/userdata/attachments")
 EVAL35 = ATTACHMENTS / "ffe55d04-900e-4b6a-9a5d-73942f1bbafd-5b259e83-663d-4ac8-893d-0c9492276ddb-zip.zip"
 INPUTS = ATTACHMENTS / "ffe55d04-900e-4b6a-9a5d-73942f1bbafd-76923265-9039-4613-af99-5c365d2b00ad-zip.zip"
 GROUPS = ("classic_full", "orch_same_ack")
-SERVERS = ("mcp-server-askecho-search-infinity", "box-agent-web-extract")
+SERVERS = ("mcp-server-askecho-search-infinity", "box-agent-web-extract", "playwright")
 REQUIRED = {"web_search", "web_extract", "generate_image", "inspect_images", "execute_code",
             "bash", "read_file", "write_file", "sub_agent", "get_skill", "list_skills"}
 CROSS = "01_跨境支付行业全行业图谱与可行性分析报告.md"
@@ -313,7 +318,67 @@ def read_cross_border(call, inputs):
     return bool((CROSS in code and re.search(reads, code)) or (excerpt and excerpt in call.get("text", "")))
 
 
-def grade(folder, task_id, inputs, reply, operations):
+_INTERMEDIATE_DIRS = {
+    ".box-agent", ".build", "_qa", ".work", "verification", "qa", "tooling", "node_modules", "__pycache__",
+}
+_INTERMEDIATE_PREFIXES = tuple(prefix + sep for prefix in _INTERMEDIATE_DIRS for sep in ("-", "_"))
+
+
+def intermediate(name):
+    path = Path(name.lower())
+    dirs = path.parts[:-1]
+    for part in dirs:
+        if part in _INTERMEDIATE_DIRS or part.startswith(_INTERMEDIATE_PREFIXES):
+            return True
+    # Render directories can also contain final exports. Scope test names to them.
+    return "render" in dirs and bool(re.match(r"^(qa|probe|test)(?:[_-]|$)", path.stem))
+
+
+def delivery_candidates(folder, files, extensions, successful, reply, checks):
+    candidates, ignored = {}, []
+    for name, path in files.items():
+        if path.suffix.lower() in extensions:
+            if intermediate(name):
+                ignored.append(name)
+            else:
+                candidates[name] = path
+    checks["ignored_intermediate_artifacts"] = ignored
+    published = set()
+    for call in successful:
+        args = call["args"]
+        if call["name"] != "publish_artifact" or args.get("action", "publish") not in {"publish", "commit"}:
+            continue
+        # Transaction commits only carry a write_id. The receipt names the final file.
+        target = (call.get("raw_output") or {}).get("abs_path") or args.get("path")
+        if target:
+            path = Path(os.path.normpath(folder / target))
+            if path.is_relative_to(folder):
+                published.add(path.relative_to(folder).as_posix())
+    selected = {name: path for name, path in candidates.items() if name in published}
+    if selected:
+        return selected
+    # Keep URL-encoded spaces inside the path, even for an unknown URL whose
+    # last word happens to name a local file. NUL cannot occur in a filename.
+    reply = unquote(reply.replace("%20", "\0"))
+    decoded = reply.replace("\0", " ")
+    # Match whole paths once so "final qr.html" cannot also select "qr.html".
+    names = [name for name in (*candidates, *ignored) if name in decoded]
+    if not names:
+        return candidates
+
+    def path_pattern(path):
+        return re.escape(path).replace(r"\ ", r"[ \x00]")
+
+    alternatives = "|".join(map(path_pattern, sorted(names, key=len, reverse=True)))
+    # Chinese prose can touch either end of a path. Keep ASCII path boundaries
+    # and require absolute file URLs to point inside this trial's workspace.
+    prefix = rf"(?:file://)?(?:{path_pattern(str(folder))}/|\./)?"
+    pattern = rf"(?a)(?<![\w./\x00-]){prefix}({alternatives})(?![\w/\x00-]|\.\w)"
+    references = {name.replace("\0", " ") for name in re.findall(pattern, reply)}
+    return {name: path for name, path in candidates.items() if name in references} or candidates
+
+
+def grade(folder, task_id, inputs, reply, operations, pending_names=()):
     category = TASKS[task_id].category
     files = {p.relative_to(folder).as_posix(): p for p in sorted(folder.rglob("*"))
              if not p.is_symlink() and p.is_file() and p.relative_to(folder).as_posix() not in inputs}
@@ -322,6 +387,10 @@ def grade(folder, task_id, inputs, reply, operations):
     successful = [c for c in calls if c["success"]]
     checks = {"has_" + name: any(c["name"] == name for c in calls)
               for name in ("web_search", "web_extract", "generate_image", "inspect_images", "get_skill")}
+    checks["has_managed_browser"] = (
+        any(c["name"].startswith("managed_browser_") for c in calls)
+        or any(name.startswith("managed_browser_") for name in pending_names)
+    )
     checks["skills_loaded"] = sorted({str(c["args"]["skill_name"]) for c in successful
                                       if c["name"] == "get_skill" and c["args"].get("skill_name")})
     required = {}
@@ -331,9 +400,8 @@ def grade(folder, task_id, inputs, reply, operations):
         extensions = {"search": {".md", ".docx"}, "ppt": {".pptx"}, "image": {".png", ".jpg", ".jpeg", ".webp"},
                       "frontend": {".html"}, "code_data": {".png"}}[category]
         best = None
-        for name, path in files.items():
-            if path.suffix.lower() not in extensions:
-                continue
+        candidates = delivery_candidates(folder, files, extensions, successful, reply, checks)
+        for name, path in candidates.items():
             try:
                 stats, flags = inspect_file(path, task_id)
             except Exception:
@@ -366,11 +434,96 @@ def grade(folder, task_id, inputs, reply, operations):
 class ComplexTrace(BenchTrace):
     """Keep the existing call/usage accounting and also count orchestration tools."""
 
+    def __init__(self, case):
+        super().__init__(case)
+        self.steps = {}
+        self.child_step = ContextVar("classic_child_step", default=None)
+        self.started = {}
+        self.diagnostics = []
+
+    def add(self, kind, **fields):
+        super().add(kind, **fields)
+        if kind == "model_output":
+            event = self.events[-1]
+            event.update(call=fields["call"], elapsed_s=fields["elapsed"])
+            if event["role"] == "classic":
+                event["role"] = event["client_role"]
+                if event["role"] == "worker" and self.child_step.get():
+                    event["worker"], event["step"] = self.child_step.get()
+                else:
+                    event["step"] = self.steps.get(event["role"])
+            if event["role"] == "orchestrator":
+                event["role"] = "root"
+
     def observe(self, event, child=""):
+        scope = CURRENT.get()
+        owner = scope.owner if scope else child or "root"
+        if isinstance(event, StepStart):
+            self.steps[owner] = event.step
+        elif isinstance(event, ErrorEvent):
+            self.diagnostics.append(dict(owner=owner, step=self.steps.get(owner), error=event.message))
+        elif isinstance(event, ToolCallStart):
+            dispatch = scope.row.dispatch_id if scope and scope.row else None
+            self.started[owner, event.tool_call_id] = event.tool_name, monotonic(), dispatch
+        elif isinstance(event, ToolCallResult):
+            key = owner, event.tool_call_id
+            _, started, dispatch = self.started.pop(key, (None, None, None))
+            args = self.pending.get(key, {})
+            super().observe(event, child)
+            if event.tool_name in DELEGATION_TOOL_NAMES:
+                self.operations.append(dict(owner=owner, name=event.tool_name, args=args, executed=event.executed,
+                                            success=event.success, text=event.content, job=None))
+            self.operations[-1].update(
+                step=self.steps.get(owner), tool_call_id=event.tool_call_id, error=event.error,
+                dispatch_id=dispatch or (scope.row.dispatch_id if scope and scope.row else None),
+                elapsed_s=monotonic() - started if started is not None else None,
+                is_background=bool((event.raw_output or {}).get("job_id") or args.get("run_in_background")),
+                raw_output=event.raw_output,
+            )
+            return
         super().observe(event, child)
-        if isinstance(event, ToolCallResult) and event.tool_name in DELEGATION_TOOL_NAMES:
-            self.operations.append(dict(name=event.tool_name, args={}, executed=event.executed,
-                                        success=event.success, job=None))
+
+    def details(self, session, secrets):
+        tool_events = []
+        for operation in self.operations:
+            item = {k: v for k, v in operation.items() if k not in {"job", "name", "text"}}
+            job = operation["job"]
+            if job:
+                result = job.final_result
+                item["error"] = (result.error if result else None) or job.output_error or item["error"]
+                if job.finished_at is not None:
+                    item["elapsed_s"] = max(0, job.finished_at - job.started_at)
+            content = operation["text"] or ""
+            item.update(tool_name=operation["name"], content_preview=content)
+            # The shell event carries stderr in its formatted content, separate from error.
+            if not item["success"] or "[stderr]:" in content:
+                item["content"] = content
+            tool_events.append(item)
+        for (owner, call_id), args in self.pending.items():
+            name, started, dispatch = self.started[owner, call_id]
+            tool_events.append(dict(owner=owner, step=self.steps.get(owner), tool_call_id=call_id,
+                                    tool_name=name, dispatch_id=dispatch, args=args, executed=None, success=None,
+                                    error="No result received", content_preview="", elapsed_s=monotonic() - started,
+                                    is_background=None))
+        llm_calls = []
+        for event in sorted(self.events, key=lambda e: e["call"]):
+            usage = event["usage"] or {}
+            llm_calls.append(dict(call=event["call"], role=event["role"], owner=event["worker"] or event["role"],
+                                  step=event["step"], dispatch_id=event["dispatch"], error=event["error"],
+                                  model=event["model"], prompt_tokens=usage.get("prompt_tokens"),
+                                  completion_tokens=usage.get("completion_tokens"), total_tokens=usage.get("total_tokens"),
+                                  elapsed_s=event["elapsed_s"]))
+        records = session.store.records.values() if session else ()
+        dispatches = [dict(**r.short(), parent_id=r.parent_id, activity=r.activity, execution=r.execution,
+                           artifacts=r.artifacts, text=r.text) for r in records]
+        # Mask before slicing so a key crossing the preview boundary cannot leak a prefix.
+        details = clean(dict(tool_events=tool_events, llm_calls=llm_calls, dispatches=dispatches,
+                             errors=self.errors, diagnostics=self.diagnostics, answers=self.answers), secrets)
+        for tool in details["tool_events"]:
+            tool["content_preview"] = tool["content_preview"][:2000]
+        for dispatch in details["dispatches"]:
+            dispatch["text"] = dispatch["text"][:2000]
+        return details
 
     def counters(self, session):
         metrics = self.metrics()
@@ -400,7 +553,14 @@ async def setup_batch(args, stack):
     tmp = Path(stack.enter_context(TemporaryDirectory()))
     mcp = tmp / "mcp.json"
     servers = json.loads((args.config_dir / "mcp.system.json").read_text(encoding="utf-8"))["mcpServers"]
-    mcp.write_text(json.dumps({"mcpServers": {k: servers[k] for k in SERVERS}}), encoding="utf-8")
+    selected = {k: json.loads(json.dumps(servers[k])) for k in SERVERS if k in servers}
+    if "playwright" in selected and isinstance(selected["playwright"].get("env"), dict):
+        env = selected["playwright"]["env"]
+        key_file = env.get("RACCOON_BROWSER_VIEW_KEY_FILE")
+        if key_file and not Path(key_file).is_file():
+            for stale in ("RACCOON_BROWSER_VIEW_KEY_FILE", "RACCOON_BROWSER_HOST_FILE", "RACCOON_BROWSER_CLIENT_PID"):
+                env.pop(stale, None)
+    mcp.write_text(json.dumps({"mcpServers": selected}), encoding="utf-8")
     stack.enter_context(patch.dict(os.environ, {
         "BOX_AGENT_MCP_CONFIG_PATH": str(mcp), "BOX_AGENT_USER_MCP_CONFIG_PATH": "",
         "BOX_AGENT_SYSTEM_MCP_CONFIG_PATH": "", "BOX_AGENT_CONNECTOR_MCP_CONFIG_PATH": "",
@@ -411,6 +571,7 @@ async def setup_batch(args, stack):
     config.tools.enable_skills = False  # install the package-only loader per workspace below
     config.tools.enable_mcp = True
     config.tools.mcp_config_path = str(mcp)
+    config.tools.mcp.playwright_per_session_context = True
     config.plugins["cua"] = {"runtime": {"enabled": False}}
     config.agent.max_steps = None if args.max_steps == 0 else args.max_steps
     client = make_client(config.llm)
@@ -420,6 +581,12 @@ async def setup_batch(args, stack):
     merge_mcp_tools(tools, await await_mcp_tools(mcp_task))
     if not {"web_search", "web_extract"} <= {tool.name for tool in tools}:
         raise RuntimeError("Missing web_search or web_extract in the filtered MCP configuration")
+    if "playwright" in selected:
+        # Shared-context tools have the same names but cannot be delegated to workers.
+        isolated = {tool.name for tool in tools if getattr(tool, "supports_isolated_browser_context", False)}
+        missing = {"managed_browser_navigate", "managed_browser_take_screenshot"} - isolated
+        if missing:
+            raise RuntimeError("Missing isolated Playwright tools: " + ", ".join(sorted(missing)))
     return config, client, tools
 
 
@@ -461,6 +628,16 @@ async def catalog(folder, config, base_tools, child, log, stack, question):
 
 async def classic(question, folder, trace, tools, prompt, main, log, config):
     trace.registry = tools["bash"].job_registry
+    # Capture StepStart in the child task before its event is queued for the
+    # parent. Parallel children share a Meter but inherit separate contexts.
+    sub_agent = tools["sub_agent"]
+    forward = sub_agent._put_sub_event
+
+    def forward_child(queue, *, event, sub_agent_id, **kwargs):
+        if isinstance(event, StepStart):
+            trace.child_step.set((sub_agent_id, event.step))
+        forward(queue, event=event, sub_agent_id=sub_agent_id, **kwargs)
+
     messages = [Message(role="system", content=prompt), Message(role="user", content=question)]
     events = run_agent_loop(
         llm=main, messages=messages, tools=tools, workspace_dir=str(folder),
@@ -470,7 +647,9 @@ async def classic(question, folder, trace, tools, prompt, main, log, config):
         max_steps=config.agent.max_steps, tool_limits=config.tool_limits, token_limit=config.llm.context_token_limit,
         session_log=log, session_id=log.header["id"], session_turn=1, turn_id=uuid4().hex,
     )
-    async with aclosing(events):
+    async with AsyncExitStack() as stack:
+        stack.enter_context(patch.object(sub_agent, "_put_sub_event", forward_child))
+        await stack.enter_async_context(aclosing(events))
         async for event in events:
             trace.observe(event)
             if isinstance(event, DoneEvent):
@@ -479,11 +658,69 @@ async def classic(question, folder, trace, tools, prompt, main, log, config):
                     trace.errors.append(event.stop_reason.value)
 
 
+def clean(value, secrets):
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, "[REDACTED]")
+    elif isinstance(value, list):
+        return [clean(item, secrets) for item in value]
+    elif isinstance(value, dict):
+        return {clean(name, secrets): clean(item, secrets) for name, item in value.items()}
+    return value
+
+
+def clean_logs(history, secrets):
+    # Wait until all writers close. Keep the original JSONL records and any
+    # persisted tool output byte-for-byte except for echoed credentials.
+    if not secrets or history.is_symlink():
+        return
+    for path in history.rglob("*"):
+        if path.is_symlink() or not path.is_file() or path.suffix not in {".jsonl", ".json", ".txt", ".log"}:
+            continue
+        keys = [json.dumps(key, ensure_ascii=False)[1:-1].encode() if path.suffix == ".jsonl" else key.encode()
+                for key in secrets]
+        with path.open("rb") as stream:
+            if not any(any(key in line for key in keys) for line in stream):
+                continue
+            stream.seek(0)
+            temporary = path.with_name(path.name + "." + uuid4().hex)
+            with temporary.open("xb") as out:
+                for line in stream:
+                    for key in keys:
+                        line = line.replace(key, b"[REDACTED]")
+                    out.write(line)
+        temporary.replace(path)
+
+
+async def close_trial_browser(browser_key, trace):
+    try:
+        pool = mcp_loader.get_playwright_session_pool()
+        detach = getattr(pool, "detach", None)
+        if detach is None:
+            await mcp_loader.close_browser_session(browser_key)
+        else:
+            cleanup = detach(browser_key)
+            if cleanup is not None:
+                await cleanup()
+    except Exception as exc:
+        error = f"Browser cleanup failed: {type(exc).__name__}: {exc}"
+        trace.errors.append(error)
+        trace.diagnostics.append(dict(owner="root", step=trace.steps.get("root"), error=error))
+
+
 async def trial(args, group, task_id, folder, config, client, base_tools):
-    if folder.exists():
-        # A previous process stopped before writing its result. Keep the partial
-        # work separately so it cannot satisfy the next run's artifact checks.
-        folder.rename(folder.with_name("interrupted-" + uuid4().hex))
+    history = folder.parent / "session_logs"
+    trace_file = folder.parent / "trace.json"
+    secrets = sorted({config.llm.api_key, config.image_generation.api_key} - {""}, key=len, reverse=True)
+    stale = [path for path in (folder, history, trace_file) if path.exists()]
+    if stale:
+        # A previous process stopped before writing its result. Keep all of
+        # its evidence together and out of the new workspace and session log.
+        interrupted = folder.with_name("interrupted-" + uuid4().hex)
+        interrupted.mkdir()
+        for path in stale:
+            path.rename(interrupted / path.name)
+        await asyncio.to_thread(clean_logs, interrupted / history.name, secrets)
     question, inputs = prepare(folder, task_id, args.eval35_zip, args.inputs_zip)
     case = Case(question, {})
     trace = ComplexTrace(case)
@@ -491,52 +728,50 @@ async def trial(args, group, task_id, folder, config, client, base_tools):
     # with a single primary client. Classic sub_agent needs a separate meter.
     main, child = Meter(client, trace, "root"), Meter(client, trace, "worker")
     session = None
-    async with AsyncExitStack() as stack:
-        history = Path(stack.enter_context(TemporaryDirectory()))
-        log = SessionLog.create(history, session_id=uuid4().hex, cwd=folder)
-        stack.callback(log.close)
-        tools, prompt, runtime = await catalog(folder, config, base_tools, child, log, stack, question)
-        started = monotonic()
-        try:
-            async with asyncio.timeout(args.timeout):
-                if group == "classic_full":
-                    await classic(question, folder, trace, tools, prompt, main, log, config)
-                else:
-                    budget, batch_timeout = orchestration_limits(config)
-                    session = OrchestrationSession(
-                        models=WorkerModels(main), catalog=tools, workspace=folder, log=log,
-                        interactive=False, capacity=config.agent.max_parallel_tools, auto_ack_dispatches=True,
-                        max_steps=config.agent.max_steps, config=config, skill_runtime_context=runtime,
-                        budget=budget, batch_timeout=batch_timeout,
-                        tool_limits=config.tool_limits, token_limit=config.llm.context_token_limit,
-                    )
-                    await orchestrated(case, folder, 1, trace, session)
-        except Exception as exc:
-            trace.errors.append(type(exc).__name__)
-        elapsed = monotonic() - started
-    trace.settle()
+    try:
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(asyncio.to_thread, clean_logs, history, secrets)
+            browser_key = f"bench:{group}:{task_id}:{uuid4().hex}"
+            stack.push_async_callback(close_trial_browser, browser_key, trace)
+            stack.callback(reset_browser_session_key, set_browser_session_key(browser_key))
+            log = SessionLog.create(history, session_id=uuid4().hex, cwd=folder)
+            stack.callback(log.close)
+            tools, prompt, runtime = await catalog(folder, config, base_tools, child, log, stack, question)
+            started = monotonic()
+            try:
+                async with asyncio.timeout(args.timeout):
+                    if group == "classic_full":
+                        await classic(question, folder, trace, tools, prompt, main, log, config)
+                    else:
+                        budget, batch_timeout = orchestration_limits(config)
+                        session = OrchestrationSession(
+                            models=WorkerModels(main), catalog=tools, workspace=folder, log=log,
+                            interactive=False, capacity=config.agent.max_parallel_tools, auto_ack_dispatches=True,
+                            max_steps=config.agent.max_steps, config=config, skill_runtime_context=runtime,
+                            budget=budget, batch_timeout=batch_timeout,
+                            tool_limits=config.tool_limits, token_limit=config.llm.context_token_limit,
+                        )
+                        await orchestrated(case, folder, 1, trace, session)
+            except Exception as exc:
+                trace.errors.append(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+            elapsed = monotonic() - started
+    except BaseException as exc:
+        trace.errors.append(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+        raise
+    finally:
+        trace.settle()
+        await asyncio.to_thread(save, trace_file, trace.details(session, secrets))
     reply = trace.answers.get("main", [""])[-1] or ""
-    score = await asyncio.to_thread(grade, folder, task_id, inputs, reply, trace.operations)
+    pending_names = [name for name, _, _ in trace.started.values()]
+    score = await asyncio.to_thread(grade, folder, task_id, inputs, reply, trace.operations, pending_names)
     error = ", ".join(trace.errors) or None
     if error:
         score.update(ok=False, failure_reason=", ".join(filter(None, (error, score["failure_reason"]))))
     task = TASKS[task_id]
     row = dict(group=group, task_id=task_id, category=task.category, source=task.source,
-               total_s=elapsed, **trace.counters(session), **score, final_reply=reply, error=error)
-    # Omit raw exceptions, transcripts, tool arguments, and any echoed credentials.
-    secrets = [key for key in (config.llm.api_key, config.image_generation.api_key) if key]
-
-    def clean(value):
-        if isinstance(value, str):
-            for secret in secrets:
-                value = value.replace(secret, "[REDACTED]")
-        elif isinstance(value, list):
-            return [clean(item) for item in value]
-        elif isinstance(value, dict):
-            return {name: clean(item) for name, item in value.items()}
-        return value
-
-    row = clean(row)
+               total_s=elapsed, **trace.counters(session), **score, final_reply=reply, error=error,
+               trace_file=trace_file.name, session_logs_dir=history.name)
+    row = clean(row, secrets)
     row["final_reply"] = row["final_reply"][:4000]
     return row
 

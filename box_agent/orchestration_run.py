@@ -21,6 +21,9 @@ from .runtime import run_agent_loop
 from .schema import Message
 from .session_log import SessionLog, run_session_io, run_session_write
 from .tools.base import Tool, ToolResult
+from .tools.browser_runtime_scope import (
+    current_browser_session_key, reset_browser_session_key, set_browser_session_key,
+)
 from .tools.delegation_store import Dispatch
 from .tools.delegations import DELEGATION_TOOL_NAMES, delegation_tools
 from .tools.engine.execution import invocation_observer
@@ -83,12 +86,23 @@ class Conversation:
     background: dict[str, tuple[str, BackgroundJob]] = field(default_factory=dict)
     step: int = 0
     turn: int = 0
+    sandbox_reset_pending: bool = False
+    # Dispatch creates this conversation in the parent's context, then starts its job in an empty Context.
+    _parent_browser_key: str | None = field(default_factory=current_browser_session_key, init=False, repr=False)
 
     @property
     def owner(self) -> str:
         return self.row.worker_id if self.row else "root"
 
     def injections(self, history):
+        if self.sandbox_reset_pending:
+            self.sandbox_reset_pending = False
+            yield MessageInjection(
+                InjectionKind.RUNTIME_STATE,
+                "Resumed dispatch started a fresh Python sandbox (execute_code). "
+                "Prior in-memory variables and imports were cleared; workspace files on disk remain intact.",
+                user_visible=False,
+            )
         if self.role.child:
             recent = self.session.store.recent(self.owner, self.seen)
             if recent != "[]":
@@ -227,29 +241,39 @@ class Conversation:
         return tools
 
     @contextmanager
-    def _cleanup(self, operation: str):
+    def _cleanup(self, operation: str, deferred: list[BaseException] | None = None):
         try:
             yield
         except Exception:
             self.control.mark_cleanup_failed()
             _log.exception("Failed to %s for %s", operation, self.owner)
-        except BaseException:
+        except BaseException as exc:
             self.control.mark_cleanup_failed()
-            raise
+            if deferred is None:
+                raise
+            deferred.append(exc)
 
     async def run(self, value: Message, llm: Any) -> ToolResult:
         from .tools.jupyter_tool import JupyterSandboxTool, SandboxStatusTool
+        from .tools.mcp_loader import close_browser_session, get_playwright_session_pool
 
         session = self.session
         tools = self.tools()
         sandbox = None
         broker = None
+        browser_token = None
         run_id = uuid4().hex
         token = invocation_observer.set(self.invoked)
         try:
+            if self.row is not None:
+                # Dispatch IDs repeat across sessions. Each run owns only its own context.
+                parent_key = self._parent_browser_key or "__default__"
+                child_key = f"{parent_key}:{self.row.dispatch_id}:{run_id}"
+                browser_token = set_browser_session_key(child_key)
             if isinstance(tools.get("execute_code"), JupyterSandboxTool):
                 sandbox = tools["execute_code"].fork_for_child(run_id)
                 tools["execute_code"] = sandbox
+                self.sandbox_reset_pending = self.row is not None and session.store_prior(self.row)
                 if "sandbox_status" in tools:
                     tools["sandbox_status"] = SandboxStatusTool(sandbox)
             if self.row and session.interactive:
@@ -381,16 +405,28 @@ class Conversation:
                 session.histories[self.owner] = messages[1:]
             return result
         finally:
+            # Propagate cancellation only after every owned resource has had a close attempt.
+            deferred: list[BaseException] = []
             invocation_observer.reset(token)
+            if browser_token is not None:
+                reset_browser_session_key(browser_token)
+                with self._cleanup("close browser session", deferred):
+                    pool = get_playwright_session_pool()
+                    browser_cleanup = (pool.detach(child_key) if pool is not None
+                                       else lambda: close_browser_session(child_key))
+                    if browser_cleanup is not None:
+                        await browser_cleanup()
             if broker:
-                with self._cleanup("retire approvals"):
+                with self._cleanup("retire approvals", deferred):
                     session.retire_approvals(self.row.dispatch_id)
-                with self._cleanup("close permission broker"):
+                with self._cleanup("close permission broker", deferred):
                     await broker.aclose()
             if self.row and self.log:
-                with self._cleanup("close worker log"):
+                with self._cleanup("close worker log", deferred):
                     await run_session_write(self.log, self.log.close)
             if sandbox:
-                with self._cleanup("shut down sandbox"):
+                with self._cleanup("shut down sandbox", deferred):
                     await sandbox.shutdown_owned_sessions()
+            if deferred:
+                raise deferred[0]
 
