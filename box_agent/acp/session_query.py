@@ -55,7 +55,7 @@ def _merge_skill_usage(
 
 def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint=None):
     replay_status = {}
-    usage = {}
+    receipts = []
     anchors = {}
     seen_wakes = set()
     bound_turn = None
@@ -68,7 +68,7 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
             anchors.clear()
             seen_wakes.clear()
             replay_status.clear()
-            usage.clear()
+            receipts.clear()
         elif (wake_id := device_wake_turn_id(kind, data)) is not None:
             # Legacy compaction copies may repeat the original input facts.
             if wake_id not in seen_wakes:
@@ -77,8 +77,9 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
                 anchors[event["seq"]] = wake_id
         elif kind == "turn/binding":
             bound_turn = data.get("turn_id")
-        elif kind == "turn/skill_usage" and bound_turn and data.get("turnId") == bound_turn:
-            _merge_skill_usage(usage, data)
+        elif kind == "turn/skill_usage" and isinstance(bound_turn, str) and data.get("turnId") == bound_turn:
+            # Retain references only. Pagination hasn't selected the visible turns yet.
+            receipts.append(data)
         elif kind == "turn/end" and bound_turn:
             replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
                                          "error": "error"}.get(data.get("reason", {}).get("kind"), "interrupted")
@@ -100,14 +101,36 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
     if history and (not anchors or history[0][0] < min(anchors)):
         seq = history[0][0]
         anchors[seq] = str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
-    # Attach to a retained business input only. Supplements and tool messages
-    # do not introduce page boundaries or receive additional usage updates.
+    return replay_status, anchors, hidden_inputs, receipts
+
+
+def replay_skill_usage(session_id, receipts, anchors, hidden_inputs, checkpoint, *, page=None):
+    """Merge bound receipts only for visible inputs in the requested slice."""
+    if not receipts:
+        return {}
+    selected = None
+    if page is not None:
+        selected = {}
+        for seq, _, _ in page:
+            checkpoint()
+            if seq in anchors and seq not in hidden_inputs:
+                selected.setdefault(anchors[seq], seq)
+        if not selected:
+            return {}
+    usage = {}
+    for data in receipts:
+        checkpoint()
+        if selected is None or data["turnId"] in selected:
+            _merge_skill_usage(usage, data)
+    # As in full replay, only the first visible anchor owns a turn's receipt,
+    # even if a repeated anchor falls on a different page.
     skill_usage = {}
     for seq, turn_id in anchors.items():
-        if checkpoint is not None:
-            checkpoint()
+        checkpoint()
         if turn_id in usage and seq not in hidden_inputs:
             task_id, rows = usage.pop(turn_id)
+            if selected is not None and selected[turn_id] != seq:
+                continue
             payload = {
                 "type": "turn_usage", "version": 3, "acpSessionId": session_id,
                 "turnId": turn_id, "skillInvocations": list(rows.values()),
@@ -116,7 +139,7 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
             if task_id is not None:
                 payload["taskId"] = task_id
             skill_usage[seq] = payload
-    return replay_status, anchors, hidden_inputs, skill_usage
+    return skill_usage
 
 
 def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status,
@@ -335,7 +358,7 @@ def history_page(
             "code": "HISTORY_REVISION_CONFLICT", "historyRevisionId": revision,
         })
     history = display_history(active, checkpoint=checkpoint)
-    statuses, anchors, _, skill_usage = replay_anchors(handle, active, history, False, checkpoint)
+    statuses, anchors, hidden_inputs, receipts = replay_anchors(handle, active, history, False, checkpoint)
     starts = []
     cursor = source.get("cursor")
     cursor_index = None
@@ -363,7 +386,9 @@ def history_page(
     replay_id = None
     first = starts[start][0] if start < end else len(history)
     stop = starts[end][0] if end < len(starts) else len(history)
-    for seq, message, data in history[first:stop]:
+    page = history[first:stop]
+    skill_usage = replay_skill_usage(handle, receipts, anchors, hidden_inputs, checkpoint, page=page)
+    for seq, message, data in page:
         checkpoint()
         while boundary is not None and boundary[0] <= seq:
             checkpoint()

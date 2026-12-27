@@ -35,10 +35,56 @@ async def page(host, cwd, sid, **fields):
 
 
 @pytest.mark.asyncio
-async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["append", "fsync"])
+async def test_skill_receipt_failure_preserves_done_event(tmp_path, monkeypatch, failure):
+    from box_agent import session_log
+
+    host = adapter(tmp_path, CaptureLLM())
+    usage = []
+
+    async def collect(session_id, update, **meta):
+        raw = getattr(update, "raw_output", None)
+        if isinstance(raw, dict) and raw.get("type") == "turn_usage":
+            usage.append(raw)
+
+    try:
+        session = await host.new_session(str(tmp_path))
+        state = host._sessions[session.session_id]
+        store = state.agent.session_log
+        host._conn.session_update = collect
+        attempts = []
+        append = store.append
+
+        def append_receipt(kind, data, **kwargs):
+            if kind == "turn/skill_usage":
+                attempts.append(data["skillInvocations"])
+                if failure == "append":
+                    raise ValueError("invalid optional receipt")
+            return append(kind, data, **kwargs)
+
+        fsync = session_log._timed_fsync
+
+        def sync(fd):
+            if attempts and fd == store._handle.fileno():
+                raise OSError("receipt sync failed")
+            fsync(fd)
+
+        monkeypatch.setattr(store, "append", append_receipt)
+        if failure == "fsync":
+            monkeypatch.setattr(session_log, "_timed_fsync", sync)
+        result = await host.prompt(**acp_params(request(session, "先出一个计划", "T1")))
+        assert attempts == [[]]
+        assert result.stop_reason == "end_turn"
+        assert state.pending_plan_approval["request_id"] == "T1"
+        assert [(u["turnId"], u["skillInvocations"]) for u in usage] == [("T1", [])]
+        assert store.failed == (failure == "fsync")
+    finally:
+        await host.aclose()
+
+
+def _skill_host(tmp_path):
     from box_agent.acp import BoxACPAgent
     from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
-    from box_agent.input_preparation import prepare_user_input
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
     from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
     from box_agent.tools.skill_tool import GetSkillTool
@@ -65,6 +111,75 @@ async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path,
             async for item in super().generate_stream(messages, tools, **kwargs):
                 yield item
 
+    llm = ReadTwice()
+    host = BoxACPAgent(Sink(), Config(llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(max_steps=4, workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), llm,
+        [GetSkillTool(loader)], f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    return host, llm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_skill", ["parent", "support"])
+async def test_nonempty_skill_receipt_failure_preserves_live_turn(tmp_path, monkeypatch, failed_skill):
+    host, llm = _skill_host(tmp_path)
+    failed = []
+    updates = []
+
+    async def collect(session_id, update, **meta):
+        updates.append(update)
+
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        store = host._sessions[sid].agent.session_log
+        append = store.append
+
+        def append_receipt(kind, data, **kwargs):
+            if kind == "turn/skill_usage" and data["skillInvocations"]:
+                row = data["skillInvocations"][0]
+                if row["skillName"] == failed_skill:
+                    failed.append(row)
+                    raise ValueError("invalid optional skill receipt")
+            return append(kind, data, **kwargs)
+
+        monkeypatch.setattr(store, "append", append_receipt)
+        host._conn.session_update = collect
+        result = await host.prompt(
+            sid, [{"type": "text", "text": "first"}], turnId="T1", selectedSkillNames=["parent"],
+        )
+        assert len(failed) == 1 and not store.failed
+        assert len(llm.requests) == 3
+        assert any("BODY_support" in str(m.content) for m in llm.requests[1])
+        live = [u for u in updates if isinstance(getattr(u, "raw_output", None), dict)]
+        skills = [u for u in live if u.raw_output.get("type") == "skills_usage"]
+        assert skills[0].raw_output["current"] == "parent"
+        # The second get_skill must not mask a missed notification for the first.
+        assert skills[1].tool_call_id == "read-1" and skills[1].raw_output["current"] == "support"
+        usage = [u.raw_output for u in live if u.raw_output.get("type") == "turn_usage"][-1]
+        assert "current" not in usage and usage["turnId"] == "T1"
+        assert usage["skills"] == ["parent", "support"]
+        assert failed[0] in usage["skillInvocations"]
+        assert result.stop_reason == "end_turn"
+        chunks = [u.content.text for u in updates if u.session_update == "agent_message_chunk"]
+        assert "".join(chunks) == "generated-answer"
+
+        saved = [
+            row["skillName"] for event in store.events_of_type("turn/skill_usage")
+            for row in event["data"]["skillInvocations"]
+        ]
+        assert saved == [name for name in ("parent", "support") if name != failed_skill]
+
+        follow_up = await host.prompt(sid, [{"type": "text", "text": "continue"}], turnId="T2")
+        assert follow_up.stop_reason == "end_turn" and len(llm.requests) == 4
+        assert any(m.role == "assistant" and m.content == "generated-answer" for m in llm.requests[-1])
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path, monkeypatch):
+    from box_agent.input_preparation import prepare_user_input
+
     lost = []
 
     async def drop_progress(session_id, update, **meta):
@@ -73,10 +188,7 @@ async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path,
             lost.append(raw["type"])
             raise OSError("unavailable progress channel")
 
-    host = BoxACPAgent(Sink(), Config(llm=LLMConfig(api_key="test"),
-        agent=AgentConfig(max_steps=4, workspace_dir=str(tmp_path)),
-        tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), ReadTwice(),
-        [GetSkillTool(loader)], f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    host, _ = _skill_host(tmp_path)
     try:
         sid = (await host.new_session(str(tmp_path))).session_id
         host._conn.session_update = drop_progress
@@ -142,6 +254,61 @@ async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path,
             await other.load_session(str(tmp_path), sid)
     finally:
         await other.aclose()
+
+
+@pytest.mark.asyncio
+async def test_page_merges_only_selected_skill_receipts(tmp_path, monkeypatch):
+    from box_agent.acp import session_query
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        session = await host.new_session(str(tmp_path))
+        sid = session.session_id
+        store = host._sessions[sid].agent.session_log
+        for tid in ("T1", "T2", "T3"):
+            await host.prompt(**acp_params(request(session, tid, tid)))
+            if tid != "T3":
+                row = {"invocationId": tid, "skillName": "example", "status": "succeeded"}
+                store.append("turn/skill_usage", {"turnId": tid, "skillInvocations": [row]}, ignorable=True)
+        store.flush()
+
+        merged = []
+        original = session_query._merge_skill_usage
+
+        def track(usage, data):
+            merged.append(data["turnId"])
+            return original(usage, data)
+
+        monkeypatch.setattr(session_query, "_merge_skill_usage", track)
+        _, latest = await page(host, tmp_path, sid, count=1)
+        assert merged == ["T3"]
+        assert [u["rawOutput"]["skills"] for u in latest if "rawOutput" in u] == [[]]
+
+        merged.clear()
+        _, older = await page(host, tmp_path, sid, count=1, cursor="T3")
+        assert merged == ["T2", "T2"]  # Empty receipt plus a later successful invocation.
+        assert [u["rawOutput"]["skills"] for u in older if "rawOutput" in u] == [["example"]]
+
+        merged.clear()
+        _, empty = await page(host, tmp_path, sid, cursor="T1")
+        assert not empty and not merged
+        with pytest.raises(RequestError, match="HISTORY_CURSOR_NOT_FOUND"):
+            await page(host, tmp_path, sid, cursor="missing")
+        assert not merged
+
+        # Legacy resume includes the cursor and must match the same two pages.
+        replayed = []
+
+        async def collect(session_id, update, **meta):
+            replayed.append(update.model_dump(mode="json", by_alias=True, exclude_none=True))
+
+        host._conn.session_update = collect
+        await host.resume_session(str(tmp_path), sid, replayFromTurnId="T2")
+        for update in older + latest:
+            del update["_meta"]["replayRequestId"]
+        assert replayed == older + latest
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.asyncio
@@ -1050,7 +1217,7 @@ def test_cancel_page_skips_remaining_images_in_one_message():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["read", "project", "anchors", "paginate", "convert"])
+@pytest.mark.parametrize("stage", ["read", "project", "anchors", "paginate", "receipts", "convert"])
 async def test_cancel_page_stops_worker_before_next_record(tmp_path, monkeypatch, stage):
     from threading import Event
 
@@ -1078,6 +1245,7 @@ async def test_cancel_page_stops_worker_before_next_record(tmp_path, monkeypatch
             "project": (session_log, "_compaction_format"),
             "anchors": (session_query, "device_wake_turn_id"),
             "paginate": (session_query, "_is_prompt"),
+            "receipts": (session_query, "_merge_skill_usage"),
             "convert": (session_query, "history_updates"),
         }[stage]
         original = getattr(module, name)
