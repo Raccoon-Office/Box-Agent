@@ -111,14 +111,33 @@ class SkillRuntime:
         self._reconciled_generation = self._restore_generation
         locators = compacted_skill_locators(messages)
         # Legacy locators without an explicit tier do not establish demotion.
-        demoted = {
-            name for name, entry in locators.items()
+        tiers = {
+            name: entry["tier"] for name, entry in locators.items()
             if (record := self.state.reads.get(name)) is not None
-            and type(entry.get("tier")) is int and entry.get("tier") in (2, 3)
+            and type(entry.get("tier")) is int
             and all(entry.get(key) == getattr(record, key) for key in ("revision", "source", "path"))
         }
-        self._restore_pending = tuple(name for name in self._restore_pending if name not in demoted)
-        self._restoring = tuple(name for name in self._restoring if name not in demoted)
+        demoted = {name for name, tier in tiers.items() if tier in (2, 3)}
+        if not demoted:
+            return
+        # Restore deduplicates builtin aliases before history is available. If the
+        # declared name was demoted, keep the exact Tier 1 selector for access checks.
+        catalog = self._reference_validation.catalog if self._reference_validation else self.loader
+        replacements = {}
+        for name, tier in tiers.items():
+            if tier != 1 or catalog is None or name in self._restore_pending:
+                continue
+            skill = catalog.get_skill(name)
+            if (skill and skill.source == "builtin" and skill.declared_skill
+                    and skill.declared_skill.name in demoted):
+                replacements[skill.declared_skill.name] = name
+
+        def retained(names: tuple[str, ...]) -> tuple[str, ...]:
+            return tuple(replacements.get(name, name) for name in names
+                         if name not in demoted or name in replacements)
+
+        self._restore_pending = retained(self._restore_pending)
+        self._restoring = retained(self._restoring)
 
     def begin_turn(self) -> None:
         # Mark only: normal requests retain their exact historical prefix.

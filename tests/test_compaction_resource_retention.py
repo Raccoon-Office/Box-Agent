@@ -881,8 +881,14 @@ def test_real_analysis_to_docx_switch_with_and_without_hint(tmp_path):
     both = context.compact_history(history, history[:2])[-1]
     switched = context.compact_history(history, history[:2], active_skills=frozenset({"docx"}))[-1]
     assert all(record.prompt in both.content for record in runtime.read_facts)
-    assert [e["name"] for e in switched.skill_compaction_ranges if e["has_body"]] == ["docx"]
-    assert 5500 < estimate_text_tokens(both.content) - estimate_text_tokens(switched.content) < 6500
+    assert [(e["name"], e["has_body"]) for e in switched.skill_compaction_ranges] == [
+        ("docx", True), ("data-analysis-workflow", False),
+    ]
+    analysis = runtime.state.reads["data-analysis-workflow"].prompt
+    assert runtime.state.reads["docx"].prompt in switched.content and analysis not in switched.content
+    # Only a short reread instruction should offset the savings from dropping the current body.
+    saved = estimate_text_tokens(both.content) - estimate_text_tokens(switched.content)
+    assert estimate_text_tokens(analysis) - 64 <= saved <= estimate_text_tokens(analysis)
 
 
 @pytest.mark.asyncio
@@ -995,6 +1001,38 @@ async def test_reloading_a_demoted_locator_does_not_create_a_pending_delivery(tm
     reloaded.select(["xlsx"])
     projection = context.prepare_request(compacted, budget_chars=200000, can_replay=lambda _: True)
     assert any(reloaded.state.reads["xlsx"].prompt in m.content for m in projection.materialized_messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", ["xlsx", "data-analysis-workflow", "docx"])
+async def test_reloading_renamed_skill_keeps_only_the_active_locator(tmp_path, selected):
+    from pathlib import Path
+
+    loader = SkillLoader(Path(__file__).parents[1] / "box_agent/skills", skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader, append_only_context=True)
+    context = SkillReferenceContext(runtime)
+    history = [Message(role="user", content="check tables")]
+    for name in ("data-analysis-workflow", "xlsx"):
+        runtime.begin_turn()
+        read(context, history, name)
+    runtime.begin_turn()
+    runtime.select([selected])
+    compacted = context.compact_history(history, history[:1], max_skill_bodies=0)
+    restored = SkillRuntime(loader, append_only_context=True)
+    await restored.arestore_records(runtime.log_records())
+    restored.begin_turn()
+    batch = SkillReferenceContext(restored).prepare_request(compacted, budget_chars=50000, defer_delivery=True)
+    expected = () if selected == "docx" else (selected,)
+    assert restored.restoring_names == expected
+    assert tuple(read_reference(m.content)[0]["name"] for m in batch.materialized_messages) == expected
+    if expected:
+        batch.on_committed()
+        restored.begin_turn()
+        assert restored.restoring_names == expected
+        batch.on_response()
+        restored.begin_turn()
+        assert not restored.restoring_names
 
 
 @pytest.mark.parametrize("policy", ["no_reader", "available", "blocked"])
