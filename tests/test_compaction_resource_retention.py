@@ -526,6 +526,64 @@ def test_explicit_selection_isolates_unrelated_history_even_with_invalid_root(tm
     assert "ANALYSIS_BODY" not in str(context.prepare_request(again, budget_chars=50000, can_replay=lambda _: True).messages)
 
 
+def test_host_dependency_replay_requires_a_selected_or_restoring_loader_root(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    runtime.loader.get_skill("slides").required_skills = ["analysis"]
+    read(context, history, "slides")
+    assert runtime.required_dependency_names == {"analysis"}
+    assert not runtime.allows_replay(None, "analysis")
+    runtime.restore_records(runtime.log_records())
+    runtime.begin_turn()
+    assert runtime.restoring_names == ("slides",)
+    assert runtime.allows_replay(None, "analysis")
+    runtime.register_reference("slides", "CALLER_METHOD")
+    assert not runtime.allows_replay(None, "analysis")
+
+
+@pytest.mark.parametrize("policy", ["selected", "blocked", "unrelated", "timeout", "invalid"])
+def test_host_dependency_retention_without_an_offered_reader(tmp_path, policy):
+    from pathlib import Path
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.skill_dependencies import SkillDependencyError
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_loader import SkillValidation
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(Path(__file__).parents[1] / "box_agent/skills", skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader, append_only_context=True)
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    history = [Message(role="system", content="BASE"), Message(role="user", content="Inspect desktop")]
+    runtime.begin_turn()
+    runtime.select(["computer-use"])
+    delivered = engine.references.prepare_request(history, budget_chars=200000)
+    body = runtime.state.reads["computer-use"].prompt
+    assert any(body in m.content for m in delivered.messages)
+
+    runtime.begin_turn()
+    root = "docx" if policy == "unrelated" else "office-gui-basics"
+    runtime.select([root])
+    if policy == "blocked":
+        engine.bind_skill_reader({"get_skill": GetSkillTool(loader, blocked_skill_names={"computer-use"})})
+    engine.prepared_tools = prepare_tools([])
+    validation = runtime.validate_references((root, "computer-use"))
+    if policy == "invalid":
+        # The catalog still resolves this root, but its source validation failed.
+        validation.references[root] = SkillDependencyError("SKILL_SOURCE_UNAVAILABLE", "Unavailable")
+    if policy == "timeout":
+        validation = SkillValidation(validation.references, validation.catalog, timed_out=True)
+    with runtime.reference_scope(validation):
+        compacted = engine.compact_history(delivered.messages, history, token_limit=42000)
+        entry, = compacted[-1].skill_compaction_ranges
+        allowed = policy == "selected"
+        assert entry["name"] == "computer-use"
+        assert (entry["tier"], entry["has_body"]) == ((1, True) if allowed else (3, False))
+        request = engine.prepare_request(compacted, prepared_tools=engine.prepared_tools, token_limit=42000)
+        assert not request.blocked_reason
+        assert sum(m.content.count(body) for m in request.messages) == int(allowed)
+
+
 @pytest.mark.parametrize("policy", ["blocked_dependency", "scope", "grant", "missing_reader", "allowed"])
 def test_hidden_reader_does_not_change_replay_authorization(tmp_path, policy):
     from box_agent.context_input import DefaultContextEngine
@@ -980,11 +1038,76 @@ def test_oversized_upgraded_locator_only_offers_available_reader(tmp_path, polic
     assert not runtime.state.reads["analysis"].delivered_complete
 
 
+@pytest.mark.parametrize("tier,append_only,blocked", [
+    (1, False, False), (1, True, False), (1, True, True),
+    (2, True, False), (3, True, False), (True, True, False), (None, True, False), ("missing", True, False),
+])
+def test_session_reopens_committed_locator_before_response(tmp_path, tier, append_only, blocked):
+    from contextlib import closing
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.kernel.context_engine import _compaction_plan
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="locator", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        runtime.select(["analysis"])
+        original = context.prepare_request(history, budget_chars=50000).messages
+        body = runtime.state.reads["analysis"].prompt
+        runtime.begin_turn()
+        if tier in (2, 3):
+            runtime.select([] if tier == 2 else ["slides"])
+        original.append(Message(role="user", content="Continue"))
+        log.append_unlogged_messages(original[1:], turn=1, step=1)
+        head = Message(role="user", source="runtime", content="Summary", compaction_node="summary_head")
+        compacted = context.compact_history(original, [original[0], head, original[-1]], max_skill_bodies=0)
+        entry, = compacted[-1].skill_compaction_ranges
+        assert not entry["has_body"]
+        if tier == "missing":
+            del entry["tier"]
+        elif tier is True or tier is None:
+            entry["tier"] = tier
+        else:
+            assert entry["tier"] == tier
+        plan, _ = _compaction_plan(original, None, len(original) - 1, compacted)
+        log.append("compaction/start", {"format": 2, "turn": 1, "step": 1})
+        log.commit_compaction(plan, turn=1, step=1)
+        log.append("compaction/end", {"format": 2, "turn": 1, "step": 1, "mode": "summary"})
+
+    with closing(SessionLog.open(root, session_id="locator", cwd=tmp_path)) as log:
+        saved = log.replay()
+        restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=append_only)
+        restored.restore_records(saved.skills)
+        restored.begin_turn()
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=restored, session_store=log)
+        if blocked:
+            engine.bind_skill_reader({"get_skill": GetSkillTool(runtime.loader, blocked_skill_names={"analysis"})})
+        request = engine.prepare_request([history[0], *saved.messages], prepared_tools=prepare_tools([]),
+                                         token_limit=42000)
+        assert not request.blocked_reason
+        pending = ("analysis",) if type(tier) is int and tier == 1 else ()
+        assert restored._restore_pending == restored.restoring_names == pending
+        text = "".join(m.content if isinstance(m.content, str) else "".join(b["text"] for b in m.content)
+                       for m in request.messages)
+        assert text.count(body) == text.count("ANALYSIS_BODY") == int(bool(pending) and not blocked)
+        if request.on_committed:
+            request.on_committed()
+        assert restored._restore_pending == pending
+        request.on_response()
+        restored.begin_turn()
+        assert restored._restore_pending == restored.restoring_names == (pending if blocked else ())
+
+
 @pytest.mark.parametrize("difference", ["revision", "source", "path", "partial"])
 def test_reloading_only_demotes_complete_reads_with_matching_locator(tmp_path, difference):
     runtime, context, history = skill_context(tmp_path)
     read(context, history, "analysis", limit=1 if difference == "partial" else None)
     compacted = context.compact_history(history, history[:2], max_skill_bodies=0)
+    compacted[-1].skill_compaction_ranges[0]["tier"] = 3
     if difference != "partial":
         compacted[-1].skill_compaction_ranges[0][difference] = "previous"
     runtime.restore_records(runtime.log_records())

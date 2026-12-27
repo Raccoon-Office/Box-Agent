@@ -81,7 +81,7 @@ class SkillRuntime:
         return Message(role="user", source="runtime", runtime_kind="skill_catalog", content=content)
 
     def reconcile_restored_history(self, messages: list[Any]) -> None:
-        """A saved locator is a read fact, not an outstanding delivery on reload."""
+        """Keep Tier 1 deliveries pending when compaction omitted their bodies."""
         if not self._restore_history_pending or not messages:
             return
         self._restore_history_pending = False
@@ -89,6 +89,7 @@ class SkillRuntime:
         demoted = {
             name for name, entry in locators.items()
             if (record := self.state.reads.get(name)) is not None and record.delivered_complete
+            and not (type(entry.get("tier")) is int and entry.get("tier") == 1)
             and all(entry.get(key) == getattr(record, key) for key in ("revision", "source", "path"))
         }
         self._restore_pending = tuple(name for name in self._restore_pending if name not in demoted)
@@ -104,14 +105,19 @@ class SkillRuntime:
 
     @property
     def required_dependency_names(self) -> frozenset[str]:
+        return self._required_dependencies((*self.selected_names, *self.restoring_names, *self.turn_deliveries))
+
+    def _required_dependencies(self, roots: tuple[str, ...]) -> frozenset[str]:
         """Resolve each root independently. A dependency may itself be a turn read."""
         validation = self._reference_validation
         loader = validation.catalog if validation is not None else self.loader
         dependencies = set()
         if loader is not None:
-            for name in dict.fromkeys((*self.selected_names, *self.restoring_names, *self.turn_deliveries)):
+            for name in dict.fromkeys(roots):
                 record = self.state.reads.get(name)
                 if record is not None and record.source == "caller":
+                    continue
+                if validation is not None and isinstance(validation.references.get(name), SkillDependencyError):
                     continue
                 try:
                     closure = resolve_required_skills(loader, [name])
@@ -141,8 +147,9 @@ class SkillRuntime:
         validation = self._reference_validation
         timed_out = validation is not None and validation.timed_out
         if reader is None:
+            host_roots = (*self.selected_names, *self.restoring_names)
             return caller or (self.loader is not None and not timed_out
-                              and (name in self.selected_names or name in self.restoring_names))
+                              and (name in host_roots or name in self._required_dependencies(host_roots)))
         if not caller and timed_out:
             return False
         try:
