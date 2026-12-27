@@ -1313,6 +1313,52 @@ def test_session_keeps_required_restore_when_every_locator_is_omitted(tmp_path, 
         assert restored.state.reads["analysis"].prompt in text and "SLIDES_BODY" not in text
 
 
+@pytest.mark.parametrize("omitted", [False, True])
+@pytest.mark.parametrize("policy", ["blocked", "scope", "filter", "exception"])
+@pytest.mark.parametrize("with_reader", [False, True])
+def test_restored_skill_rechecks_policy_even_when_locator_is_omitted(tmp_path, omitted, policy, with_reader):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    body = runtime.state.reads["analysis"].prompt
+    head = Message(role="user", source="runtime", content="Summary", compaction_node="summary_head")
+    compacted = context.compact_history(
+        history, [history[0], head, history[1]], max_skill_bodies=0, target=100 if omitted else 42000,
+    )
+    entry, = [e for m in compacted for e in m.skill_compaction_ranges or ()]
+    assert entry["tier"] == 1 and not entry["has_body"]
+    assert entry.get("omitted", False) is omitted
+    assert any("### Skill: analysis" in m.content for m in compacted) is not omitted
+    runtime.restore_records(runtime.log_records())
+    runtime.begin_turn()
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+
+    def access(skill):
+        if policy == "exception":
+            raise RuntimeError("filter unavailable")
+        return policy != "filter"
+
+    denied = GetSkillTool(runtime.loader, blocked_skill_names={"analysis"} if policy == "blocked" else set(),
+                          allowed_skill_names=frozenset({"slides"}) if policy == "scope" else None,
+                          skill_access_filter=access)
+    readers = [GetSkillTool(runtime.loader)] if with_reader else []
+    for allowed, tools in ((False, prepare_tools([denied])), (True, prepare_tools(readers))):
+        engine.bind_skill_reader(tools.targets)
+        request = engine.prepare_request(compacted, prepared_tools=tools, token_limit=42000)
+        assert not request.blocked_reason
+        text = "".join(m.content for m in request.messages)
+        assert text.count(body) == text.count("ANALYSIS_BODY") == int(allowed)
+        request.on_committed()
+        assert runtime._restore_pending == runtime.restoring_names == ("analysis",)
+        request.on_response()
+        runtime.begin_turn()
+        assert runtime._restore_pending == runtime.restoring_names == (() if allowed else ("analysis",))
+
+
 @pytest.mark.parametrize("failure", ["exception", "denied"])
 @pytest.mark.parametrize("reopen", ["reader", "no_reader", "still_blocked"])
 def test_session_retries_restore_after_compaction_policy_failure(tmp_path, failure, reopen):

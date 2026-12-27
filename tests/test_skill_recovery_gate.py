@@ -63,6 +63,46 @@ async def test_missing_skill_never_blocks_execution_or_completion(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reread_after_compaction_still_requires_independent_recheck(tmp_path):
+    from box_agent.agent import Agent
+    from box_agent.events import DoneEvent, StopReason, ToolCallResult
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+    from box_agent.tools.file.read_tool import ReadTool
+    from box_agent.tools.file_tools import WriteTool
+    from tests.test_receipt_with_final_reply import COMPLETED, ScriptedLLM, reply_with_receipt
+    from tests.test_validate_table_tool import scripted_call
+
+    runtime, _, history = compacted(tmp_path)
+    assert "### Skill: analysis" in history[-1].content and "ANALYSIS_BODY" not in str(history)
+    failed = {**COMPLETED, "checks": [{"name": "readback", "status": "failed"}]}
+    llm = ScriptedLLM([
+        scripted_call("get_skill", {"skill_name": "analysis"}, "method"),
+        scripted_call("write_file", {"path": "draft.md", "content": "Analysis complete."}, "write"),
+        reply_with_receipt("", failed, "failed"),
+        reply_with_receipt("", COMPLETED, "unverified"),
+        scripted_call("read_file", {"path": "draft.md"}, "inspect"),
+        reply_with_receipt("Draft verified.", COMPLETED, "verified"),
+    ])
+    agent = Agent(llm_client=llm, system_prompt="BASE", skill_runtime=runtime,
+                  tool_interface_version=2, workspace_dir=str(tmp_path), max_steps=8,
+                  tools=[GetSkillTool(runtime.loader), WriteTool(workspace_dir=str(tmp_path)),
+                         ReadTool(workspace_dir=str(tmp_path)), ReportExecutionResultTool()])
+    agent.messages[:] = history
+    agent.add_user_message("Use the analysis method to write and verify draft.md")
+    events = [event async for event in agent.run_events()]
+    results = {event.tool_call_id: event for event in events if isinstance(event, ToolCallResult)}
+    assert results["method"].success and results["method"].raw_output["skill_reference"]["complete"]
+    assert "ANALYSIS_BODY" in next(m.content for m in agent.messages if m.tool_call_id == "method")
+    assert results["write"].success and (tmp_path / "draft.md").read_text() == "Analysis complete."
+    for key in ("failed", "unverified"):
+        assert not results[key].success and "Required check still unresolved: readback" in results[key].error
+    assert results["inspect"].success and "Analysis complete." in results["inspect"].content
+    assert results["verified"].success and results["verified"].raw_output["outcome"] == "completed"
+    done = next(event for event in events if isinstance(event, DoneEvent))
+    assert done.stop_reason == StopReason.END_TURN and done.final_content == "Draft verified."
+
+
+@pytest.mark.asyncio
 async def test_custom_get_skill_checkpoint_survives_repeated_suspension(tmp_path):
     class Gate:
         def __init__(self, resumes):

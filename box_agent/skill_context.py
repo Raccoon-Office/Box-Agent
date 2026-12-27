@@ -111,10 +111,13 @@ def compacted_skill_locators(
             and not entry.get("has_body", entry.get("spans")) and isinstance(entry.get("name"), str)}
 
 
-def has_compacted_skill_reference(messages: Iterable[Message], snapshot: Any) -> bool:
-    """The model can see this exact version in a body or locator."""
+def has_compacted_skill_reference(
+    messages: Iterable[Message], snapshot: Any, *, include_omitted: bool = False,
+) -> bool:
+    """Match an exact visible reference, optionally including metadata for replay authorization."""
     return any(
-        not entry.get("omitted") and entry.get("name") == snapshot.name and entry.get("revision") == snapshot.revision
+        (include_omitted or not entry.get("omitted"))
+        and entry.get("name") == snapshot.name and entry.get("revision") == snapshot.revision
         and entry.get("source") == snapshot.source and entry.get("path") == snapshot.path
         for message in messages for entry in _invoked_skill_entries(message)
     )
@@ -840,7 +843,9 @@ class SkillReferenceContext:
                     pending.append(name)
                     continue
                 in_system = _skill_in_effective_system(projected, current, suffixes)
-                if not (in_system or has_compacted_skill_reference(messages, current)):
+                visible_ref = has_compacted_skill_reference(messages, current)
+                compacted_ref = visible_ref or has_compacted_skill_reference(messages, current, include_omitted=True)
+                if not (in_system or compacted_ref):
                     pending.append(name)
                     continue
                 lines = current.prompt.splitlines(keepends=True)
@@ -856,7 +861,7 @@ class SkillReferenceContext:
                         metadata.update(end_offset=len(lines), complete=True, reused=True)
                         stage_delivery(current, metadata, reason="restored")
                 elif not visible and supports_replay and (can_replay is None or can_replay(current)) and (
-                    can_page is None or not can_page((name,))
+                    not visible_ref or can_page is None or not can_page((name,))
                 ):
                     pending.append(name)
             selected = tuple(pending)
