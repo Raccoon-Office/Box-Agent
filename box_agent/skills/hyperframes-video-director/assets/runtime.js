@@ -140,6 +140,7 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
     }
     const extra = api.check?.(t) ?? [];
     if (!Array.isArray(extra) || extra.some(x=>typeof x!=='string')) throw Error('check(t) must return string[]');
+    if (typeof api.motionWarnings==='function') notes.push(...api.motionWarnings());
     return {issues:issues.concat(extra),notes,samples};
   }
   // Scan main-frame state in batches. A custom render() can still change it.
@@ -180,9 +181,12 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
       camera.updateProjectionMatrix();
     }
     const auditResult = audit(t);
+    if (typeof api.measureMotion==='function') auditResult.subjectMotion=api.measureMotion(index);
     const data=(samples===1 && !resize ? canvas : output).toDataURL(encoding,.965);
     if(!data.startsWith('data:image/')) throw Error('Empty capture at '+index);
     return {data:data.split(',')[1],...auditResult};
   };
-  return {gpu,revision:THREE.REVISION};
+  const info={gpu,revision:THREE.REVISION};
+  if (Array.isArray(api.subjectSizes)) info.subjectSizes=api.subjectSizes;
+  return info;
 }

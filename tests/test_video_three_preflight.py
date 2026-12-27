@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+from zipfile import ZipFile
 
 from PIL import Image
 import pytest
@@ -64,6 +66,525 @@ def failed_preview(tmp_path):
                             capture_output=True, text=True, timeout=60)
     assert failed.returncode != 0 and not (out / 'review.json').exists()
     return (out / 'error.txt').read_text(encoding='utf-8')
+
+
+def init_motion(tmp_path):
+    root = tmp_path / 'move'
+    result = subprocess.run([PYTHON, THREE, 'init', root, '--example', 'motion'],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return root
+
+
+def test_motion_compiles_jump_and_drop_with_frame_aligned_contacts(tmp_path):
+    root = init_motion(tmp_path)
+    assert not (root / 'scene.js').exists() and not (root / 'lib/motion.js').exists()
+    jump = dict(type='jump', start=.25, end=1.25, height=.7)
+    drop = dict(type='drop', start=0, end=2, height=1.2, rebounds=1, restitution=.5)
+    film = dict(width=144, height=96, fps=12, duration=2.25, samples=1,
+                actors=[dict(id='one', lift=jump, path=[[0,-1,0],[1,-2,0]],
+                             turn=[[0,0,0,0],[1,0,90,0],[2,0,0,0]]),
+                        dict(id='two', lift=drop, path=[[0,1,0]])])
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'lib/design.js').write_text("""
+export function build({film,THREE:T}, {id,lift}) {
+  const expected=id==='one'?[[3,0],[9,.7],[15,0]]:[[0,1.2],[12,0],[18,.3],[24,0]];
+  if (expected.length!==lift.length || expected.some(([i,h],k)=>
+      i!==lift[k][0]*film.fps || Math.abs(h-lift[k][1])>1e-6)) throw Error('flight');
+  return new T.Mesh(new T.BoxGeometry(),new T.MeshNormalMaterial());
+}
+""")
+    draft = run(root, 'first', action='preview', extra=['--draft'])
+    assert {3, 9, 12, 15, 18, 24} <= set(draft['sampleFrames'])
+    movie = run(root, 'movie')
+    assert movie['stateFramesChecked'] == 27
+    first, second = movie['subjectMotion']
+    assert first['id'] == 'one' and first['travel'] == 1
+    assert first['rotationDeg'] == pytest.approx(180)
+    assert first['clearance'] == [0, .7] and first['landings'] == [15]
+    assert second['rotationDeg'] == 0 and second['landings'] == [12, 24]
+    assert second['clearance'] == [0, 1.2]
+    assert draft['subjectMotion'][0]['id'] == 'one'
+    assert json.loads((root / 'film.json').read_text()) == film
+    drop['rebounds'] = 50
+    (root / 'film.json').write_text(json.dumps(film))
+    result = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0 and 'actors[1].lift' in result.stderr
+
+
+def test_motion_spaces_unpositioned_subjects_without_changing_authored_positions(tmp_path):
+    root = init_motion(tmp_path)
+    film = dict(width=192,height=96,duration=1,fps=10,samples=1,
+                actors=[dict(id='wide',size=1.25),dict(id='small',size=.6)],
+                view=[[0,70,12,.8],[1,110,15,.85]])
+    (root / 'film.json').write_text(json.dumps(film))
+    report = run(root, 'lineup', action='preview')
+    first, second = report['subjectSizes']
+    # From +X the left side of the image is +Z.
+    assert first['defaultPath'][0][2] > 0 > second['defaultPath'][0][2]
+    assert abs(first['defaultPath'][0][1]) < 1e-6
+    assert not any('bounds overlap' in f['reason'] for f in report['findings'])
+    assert all(a['travel']==0 for a in report['subjectMotion'])
+    assert [a['leftRank'] for a in report['subjectMotion']] == [[1,1],[2,2]]
+    assert all(a['nearRank']==[1,2] for a in report['subjectMotion'])
+    assert json.loads((root / 'film.json').read_text()) == film
+    # Shift one of the actors towards a +X camera. No change of order.
+    film['actors'][0]['path'] = [[0,-1,1]]
+    film['actors'][1]['path'] = [[0,1,-1]]
+    (root / 'film.json').write_text(json.dumps(film))
+    staggered = run(root, 'staggered', action='preview')
+    assert [a['nearRank'] for a in staggered['subjectMotion']] == [[2,2],[1,1]]
+    assert all('supportRise' not in a for a in staggered['subjectMotion'])
+    del film['actors'][1]['path']
+    film['actors'][0]['path'] = [[0,0,0]]
+    (root / 'film.json').write_text(json.dumps(film))
+    explicit = run(root, 'chosen', action='preview')
+    assert all('defaultPath' not in x for x in explicit['subjectSizes'])
+    assert any('bounds overlap' in f['reason'] for f in explicit['findings'])
+
+
+def test_motion_lowers_the_named_end_in_all_four_directions(tmp_path):
+    root = init_motion(tmp_path)
+    keys = [[0,0],[.5,30,'smooth'],[1,0]]
+    actors = [dict(id=end, turn=dict(lower=end, keys=keys), path=[[0,i*1.5,0]])
+              for i,end in enumerate(('+X','-X','+Z','-Z'))]
+    film = dict(width=192, height=96, duration=1.25, fps=12, samples=1, actors=actors)
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'lib/design.js').write_text("""
+export function build({THREE:T}, {id}) {
+  const mesh = new T.Mesh(new T.BoxGeometry(),new T.MeshNormalMaterial());
+  const end = new T.Vector3();
+  end[id[1].toLowerCase()] = id[0]==='+' ? 1 : -1;
+  mesh.onBeforeRender = ()=>{
+    const y = end.clone().transformDirection(mesh.matrixWorld).y;
+    const up = new T.Vector3(0,1,0).transformDirection(mesh.matrixWorld).y;
+    if (y>1e-6 || y<-.500001 || Math.abs(y*y+up*up-1)>1e-6)
+      throw Error(id+' tilted in the wrong direction');
+  };
+  return mesh;
+}
+""")
+    draft = run(root, 'look', action='preview', extra=['--draft'])
+    assert 6 in draft['sampleFrames'] and 12 in draft['sampleFrames']
+    assert [a['rotationDeg'] for a in draft['subjectMotion']] == pytest.approx([60]*4)
+    for actor in draft['subjectMotion']:
+        assert actor['peakTilt']['lower'] == actor['id']
+        assert actor['peakTilt']['degrees'] == pytest.approx(30)
+        assert actor['peakTilt']['frame'] == 6
+    assert json.loads((root / 'film.json').read_text()) == film
+    for turn in (dict(lower='+Y',keys=keys), dict(lower='+Z',keys=[[0]])):
+        actors[1]['turn'] = turn
+        (root / 'film.json').write_text(json.dumps(film))
+        result = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True, timeout=30)
+        assert result.returncode and 'actors[1].turn' in result.stderr
+
+
+def test_motion_measures_the_lower_end_in_the_actual_view_for_raw_euler_keys(tmp_path):
+    root = init_motion(tmp_path)
+    actor = dict(id='housing', turn=[[0,0,0,0],[.5,-24,0,0],[1,0,20,0]])
+    film = dict(width=160,height=90,fps=12,duration=1.25,samples=1,
+                actors=[actor],view=[[0,90,12,.7],[.5,90,12,.7],[1,40,12,.7]])
+    (root / 'film.json').write_text(json.dumps(film))
+    report = run(root, 'right', action='preview')
+    subject, = report['subjectMotion']
+    assert subject['peakTilt'] == dict(lower='-Z',side='right',degrees=24,frame=6)
+    assert subject['endAzimuth'] == pytest.approx(20)
+    film['view'] = [[0,-90,12,.7]]
+    (root / 'film.json').write_text(json.dumps(film))
+    other, = run(root, 'left', action='preview', extra=['--draft'])['subjectMotion']
+    assert other['peakTilt'] == dict(lower='-Z',side='left',degrees=24,frame=6)
+    assert other['endAzimuth'] == pytest.approx(-110)
+
+
+def test_motion_identifies_nonfinite_vertices_in_a_custom_shape(tmp_path):
+    root = init_motion(tmp_path)
+    (root / 'lib/design.js').write_text("""
+export function build({THREE:T}) {
+  const geo = new T.BoxGeometry();
+  geo.attributes.position.setX(3, NaN);
+  const mesh = new T.Mesh(geo,new T.MeshNormalMaterial());
+  mesh.name = 'outer rim';
+  return mesh;
+}
+""")
+    message = failed_preview(root)
+    assert all(text in message for text in ['sample','outer rim','vertex 3','finite','build'])
+
+
+def test_motion_plan_copies_only_selected_inputs_and_keeps_cinema_review(tmp_path):
+    source = tmp_path / '输入'
+    source.mkdir()
+    Image.new('RGB', (4, 4), '#444444').save(source / '石 板.png')
+    (source / 'other.png').write_bytes(b'not requested')
+    plan = tmp_path / 'plan.json'
+    settings = dict(width=160, height=90, fps=12, duration=1, quality='cinema',
+                    imageFallback={'reason':'offline', 'detail':'Local test only'},
+                    actors=[dict(id='sample', path=[[0, 0, 0], [1, 2, 1]])],
+                    surface={'color':'输入/石 板.png', 'repeat':[3, 3]})
+    plan.write_text(json.dumps(settings))
+    root = tmp_path / 'shot'
+    cmd = [PYTHON, THREE, 'init', root, '--plan', plan, '--draft']
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((root / 'film.json').read_text()) == settings
+    assert (root / 'media/输入/石 板.png').read_bytes() == (source / '石 板.png').read_bytes()
+    assert not (root / 'media/输入/other.png').exists()
+    review = json.loads((root / 'draft/review.json').read_text())
+    assert review['mode'] == 'draft' and review['quality'] == 'cinema'
+    assert not (root / 'draft/visual.json').exists()
+    assert subprocess.run(cmd, capture_output=True).returncode != 0
+
+
+def offset_model(tmp_path):
+    # One off-centre, nested mesh. The stock placeholder must not be used.
+    triangle = struct.pack('<9f', -1,0,0, 1,0,0, 0,1,0)
+    doc = dict(asset={'version':'2.0'}, scene=0, scenes=[{'nodes':[0]}],
+               nodes=[{'translation':[12,4,3], 'children':[1]}, {'mesh':0}],
+               meshes=[{'primitives':[{'attributes':{'POSITION':0}}]}],
+               accessors=[{'bufferView':0, 'componentType':5126, 'count':3, 'type':'VEC3',
+                           'min':[-1,0,0], 'max':[1,1,0]}],
+               bufferViews=[{'buffer':0, 'byteLength':len(triangle)}],
+               buffers=[{'byteLength':len(triangle)}])
+    header = json.dumps(doc).encode()
+    header += b' ' * (-len(header) % 4)
+    glb = (struct.pack('<4s4I', b'glTF', 2, 28+len(header)+len(triangle), len(header), 0x4E4F534A)
+           + header + struct.pack('<II', len(triangle), 0x004E4942) + triangle)
+    model = tmp_path / '部件.glb'
+    model.write_bytes(glb)
+    return model
+
+
+def test_motion_archive_reopens_with_the_rendered_files_only(tmp_path):
+    root = init_motion(tmp_path)
+    model = offset_model(root / 'media')
+    (root / 'lib/design.js').write_text("import './part.js';")
+    (root / 'lib/part.js').write_text("export const ready = true;")
+    (root / 'lib/old.js').write_text("throw Error('unrelated draft');")
+    (root / 'media/old.png').write_bytes(b'unused')
+    config = dict(width=160, height=90, duration=1, fps=8, samples=1,
+                  actors=[dict(id='part', model=model.name, turn=[[0,0,0,0],[1,0,45,0]])])
+    (root / 'film.json').write_text(json.dumps(config))
+    report = run(root, 'movie')
+    assert set(report['projectFiles']) == {'film.json','lib/design.js','lib/part.js','media/'+model.name}
+    archive = tmp_path / 'source.zip'
+    subprocess.run([PYTHON, THREE.with_name('package.py'), root, '--include', *report['projectFiles'],
+                    '--out', archive], check=True, capture_output=True, timeout=20)
+    copy = tmp_path / 'copy'
+    with ZipFile(archive) as source:
+        assert set(source.namelist()) == set(report['projectFiles'])
+        source.extractall(copy)
+    replay = run(copy, 'movie')
+    assert replay['subjectMotion'] == report['subjectMotion']
+    assert replay['loadedMedia'] == [model.name]
+
+
+def test_motion_inspection_starts_from_supplied_geometry_and_reports_its_size(tmp_path):
+    model = offset_model(tmp_path)
+    root = tmp_path / 'inspect'
+    result = subprocess.run([PYTHON, THREE, 'init', root, '--model', model, '--draft'],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    config = json.loads((root / 'film.json').read_text())
+    assert len(config['actors']) == 1 and config['actors'][0]['model'] == model.name
+    assert {'turn', 'path', 'lift'} <= config['actors'][0].keys()
+    assert not (root / 'scene.js').exists() and not (root / 'lib/motion.js').exists()
+    assert (root / 'lib/design.js').is_file()
+    assert (root / 'media' / model.name).read_bytes() == model.read_bytes()
+    report = json.loads((root / 'draft/review.json').read_text())
+    assert report['loadedMedia'] == [model.name]
+    assert report['subjectSizes'][0]['original'] == [2, 1, 0]
+    assert report['subjectSizes'][0]['scaled'] == [1, .5, 0]
+    # Before posing an unfamiliar object, the author must see what its axes mean.
+    assert config['actors'][0]['turn'] == [[0, 0, 0, 0]]
+    views = report['inspectionViews']
+    assert [v['from'] for v in views] == ['+Z', '+X', '-Z', '-X']
+    assert [v['left'] for v in views] == ['-X', '+Z', '+X', '-Z']
+    assert [v['right'] for v in views] == ['+X', '-Z', '-X', '+Z']
+    for i, v in enumerate(views):
+        assert config['view'][i][1] == 90 * i
+        assert v['frame'] == round(config['fps'] * config['view'][i][0])
+        assert v['frame'] in report['sampleFrames']
+    assert 'inspectionViews' in result.stdout
+    # Moving only the camera must not be reported as subject motion.
+    assert 'subjectMotion' in result.stdout
+    assert report['subjectMotion'][0]['travel'] == report['subjectMotion'][0]['rotationDeg'] == 0
+    config.update(width=160, height=90, samples=1, duration=5)
+    config['actors'][0].update(turn=[[0,0,0,0]], lift=[[0,.3],[1,0,'in']])
+    (root / 'film.json').write_text(json.dumps(config))
+    next_report = run(root, 'next', action='preview')
+    assert next_report['status'] == 'inspect-images'
+    assert 'inspectionViews' not in next_report
+    (root / 'lib/design.js').write_text("export function create() { throw Error('not the entry'); }")
+    unused = run(root, 'unused', action='preview', extra=['--draft'])
+    assert any(x['level'] == 'warning' and 'decorate' in x['reason'] and 'design.js' in x['reason']
+               for x in unused['findings'])
+    # A custom entry still takes precedence when the author deliberately adds one.
+    (root / 'scene.js').write_text("export function create() { throw Error('custom entry'); }")
+    assert 'custom entry' in failed_preview(root)
+
+
+def test_motion_plan_imports_an_offset_glb_and_samples_the_landing(tmp_path):
+    model = offset_model(tmp_path)
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps(dict(
+        width=160, height=90, fps=24, duration=1, samples=1,
+        lighting=dict(sun=dict(color='#fcaa63', position=[3,2,-4], intensity=4.7),
+                      ambient=.18, exposure=.84, background='#352743'),
+        actors=[dict(id='sheet', model='部件.glb', lift=[[0, .6], [.5, 0, 'in']])])))
+    root = tmp_path / 'shot'
+    result = subprocess.run([PYTHON, THREE, 'init', root, '--plan', plan, '--draft'],
+                            capture_output=True, text=True, timeout=40)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / 'media/部件.glb').read_bytes() == model.read_bytes()
+    report = json.loads((root / 'draft/review.json').read_text())
+    assert '部件.glb' in report['loadedMedia']
+    assert 12 in report['sampleFrames'] and len(report['sampleFrames']) <= 12
+    (root / 'lib/design.js').write_text("""
+export function decorate({THREE:T,scene,renderer}, {sun, rim, ground}) {
+  if (!sun.isDirectionalLight || !rim.isDirectionalLight || !ground.isMesh) throw Error('stage');
+  if (sun.color.getHex()!==0xfcaa63 || sun.intensity!==4.7 || !sun.position.equals(new T.Vector3(3,2,-4))
+      || scene.environmentIntensity!==.18 || renderer.toneMappingExposure!==.84
+      || scene.background.getHex()!==0x352743) throw Error('lighting');
+}
+""")
+    assert run(root, 'final')['stateFramesChecked'] == 24
+
+
+@pytest.mark.parametrize('model', ['../item.glb', '/abs.glb', 'missing.glb', 'note.txt'])
+def test_motion_plan_rejects_bad_sources_before_creating_project(tmp_path, model):
+    plan = tmp_path / 'plan.json'
+    (tmp_path / 'note.txt').write_text('unrelated')
+    plan.write_text(json.dumps({'actors':[{'id':'part','model':model}]}))
+    root = tmp_path / 'shot'
+    result = subprocess.run([PYTHON, THREE, 'init', root, '--plan', plan],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode and 'actors[0].model' in result.stderr
+    assert not root.exists()
+
+
+def test_motion_plan_can_select_an_asset_root_without_searching_or_overwriting(tmp_path):
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    output = tmp_path / 'output'
+    output.mkdir()
+    plan = output / 'plan.json'
+    plan.write_text(json.dumps(dict(actors=[dict(id='part', model='shape.glb')])))
+    (inputs / 'shape.glb').write_bytes(b'local model')
+    project = output / 'project'
+    command = [PYTHON, THREE, 'init', project, '--plan', plan]
+    attempt = subprocess.run(command, capture_output=True, text=True)
+    assert attempt.returncode and '--assets' in attempt.stderr and not project.exists()
+    command.extend(['--assets', inputs])
+    subprocess.run(command, check=True, capture_output=True)
+    model = project / 'media/shape.glb'
+    assert model.read_bytes() == b'local model'
+    (inputs / 'shape.glb').write_bytes(b'changed')
+    assert subprocess.run(command, capture_output=True).returncode != 0
+    assert model.read_bytes() == b'local model'
+
+
+def test_motion_explains_bad_decimals_without_changing_the_file(tmp_path):
+    root = init_motion(tmp_path)
+    config = root / 'film.json'
+    original = '{"actors": [{"id": "subject", "path": [[0,-.28,.5]]}]}'
+    config.write_text(original)
+    for args in (['preview', root], ['init', tmp_path/'new', '--plan', config]):
+        result = subprocess.run([PYTHON, THREE, *args], capture_output=True, text=True, timeout=30)
+        assert result.returncode and 'film.json' in result.stderr and '-0.28' in result.stderr
+    assert config.read_text() == original and not (tmp_path/'new').exists()
+
+
+def test_motion_detects_undrawable_mesh_even_when_trim_is_visible(tmp_path):
+    root = init_motion(tmp_path)
+    design = root / 'lib/design.js'
+    program = """
+export function build({THREE:T}) {
+  const main=new T.CylinderGeometry(.5,.5,.4,32);
+  main.clearGroups();
+  const body=new T.Mesh(main, [new T.MeshNormalMaterial()]);
+  body.add(new T.Mesh(new T.TorusGeometry(.48,.01), new T.MeshNormalMaterial()));
+  return body;
+}
+"""
+    design.write_text(program)
+    error = failed_preview(root)
+    assert 'sample' in error and 'addGroup' in error and 'material' in error
+    design.write_text(program.replace('main.clearGroups();', 'main.clearGroups(); main.addGroup(0,main.index.count,0);'))
+    assert run(root, 'fixed', action='preview', extra=['--draft'])['status'] == 'inspect-images'
+
+
+def test_motion_project_is_editable_and_invalid_tracks_identify_the_key(tmp_path):
+    root = init_motion(tmp_path)
+    settings = root / 'film.json'
+    film = json.loads(settings.read_text())
+    film.update(width=160, height=90, samples=1)
+    settings.write_text(json.dumps(film))
+    assert run(root, 'look', action='preview', extra=['--draft'])['status'] == 'inspect-images'
+    film['actors'][0]['path'] = [[0, 0, 0], [0, 3, 0]]
+    settings.write_text(json.dumps(film))
+    assert 'path[1]' in failed_preview(root)
+
+
+@pytest.mark.parametrize('width,height', [(96, 180), (180, 96)])
+def test_motion_follows_rotating_offset_meshes_at_their_actual_height(tmp_path, width, height):
+    root = init_motion(tmp_path)
+    shutil.copyfile(THREE.parents[1] / 'assets/examples/motion/lib/motion.js', root / 'lib/motion.js')
+    film = dict(width=width, height=height, fps=16, duration=1, samples=2, groundY=.25,
+                view=[[0, 25, 7, .9], [1, -40, 30, .8]],
+                actors=[dict(id='first', size=1.2, path=[[0, -3, 1], [1, 3, 1]],
+                             turn=[[0, 0, 0, 0], [1, 0, 120, 90]], lift=[[0, .5], [.5, 0, 'in']]),
+                        dict(id='other', size=.7, path=[[0, 0, -1], [1, 4, -1]], rollRadius=.5)])
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'scene.js').write_text("""
+import {direct} from './lib/motion.js';
+export async function create(ctx) {
+  const {THREE:T, scene, camera} = ctx;
+  const meshes = [];
+  const shot = await direct(ctx, () => {
+    const holder = new T.Group();
+    holder.position.set(7, -4, 3);
+    const mesh = new T.Mesh(new T.BoxGeometry(3, 1, 2), new T.MeshNormalMaterial());
+    mesh.position.set(5, .8, -2);
+    mesh.scale.y = .4;
+    meshes.push(mesh);
+    holder.add(mesh);
+    return holder;
+  });
+  shot.seek(.75);
+  shot.seek(0);
+  return {seek:shot.seek, check(t) {
+    const issues = shot.check(t);
+    for (const [i, mesh] of meshes.entries()) {
+      const box = new T.Box3().setFromObject(mesh, true);
+      const gap = i ? 0 : .5*(1-Math.min(1, 2*t)**2);
+      if (Math.abs(box.min.y-.25-gap)>1e-6) issues.push('floor');
+      if (Math.abs(box.getCenter(new T.Vector3()).x-(i ? 4*t : 6*t-3))>1e-6) issues.push('path');
+      if (i && mesh.getWorldQuaternion(new T.Quaternion()).angleTo(
+          new T.Quaternion().setFromAxisAngle(new T.Vector3(0,0,-1),8*t))>1e-5) issues.push('spin');
+      for(let j=0;j<mesh.geometry.attributes.position.count;j++){
+        const v=mesh.getVertexPosition(j,new T.Vector3()).applyMatrix4(mesh.matrixWorld).project(camera);
+        if (Math.max(Math.abs(v.x),Math.abs(v.y))>.901 || Math.abs(v.z)>1) issues.push('cropped');
+      }
+    }
+    return issues;
+  }};
+}
+""")
+    assert run(root, 'movie')['stateFramesChecked'] == 16
+
+
+def test_motion_axle_aligns_to_travel_and_uses_scaled_radius(tmp_path):
+    root = init_motion(tmp_path)
+    shutil.copyfile(THREE.parents[1] / 'assets/examples/motion/lib/motion.js', root / 'lib/motion.js')
+    actor = dict(id='roller', size=2, rollAxis='y', path=[[0,0,0],[.25,0,0],[.75,1.5,2],[1,0,0]])
+    (root / 'film.json').write_text(json.dumps(dict(
+        width=144, height=96, duration=1, fps=16, samples=1, actors=[actor])))
+    (root / 'scene.js').write_text("""
+import {direct} from './lib/motion.js';
+export async function create(ctx) {
+  const T=ctx.THREE;
+  const mesh=new T.Mesh(new T.CylinderGeometry(1,1,4,64),new T.MeshNormalMaterial());
+  mesh.position.x=5;
+  const shot=await direct(ctx,()=>mesh);
+  const body=ctx.scene.getObjectByName('roller');
+  const v=(...args)=>new T.Vector3(...args);
+  shot.seek(0);
+  const initial=v(1,0,0).applyQuaternion(body.quaternion);
+  shot.seek(.9);
+  return {seek:shot.seek, check(t) {
+    const issues=shot.check(t);
+    const q=mesh.getWorldQuaternion(new T.Quaternion()), axis=v(.8,0,-.6);
+    if (Math.abs(v(0,1,0).applyQuaternion(q).dot(axis))<.99999) issues.push('wrong axle');
+    const spin=t<.25?0:t<=.75?10*(t-.25):20*(1-t);
+    if (v(1,0,0).applyQuaternion(q).distanceTo(initial.clone().applyAxisAngle(axis,spin))>1e-5)
+      issues.push('slipping');
+    if (Math.abs(body.position.y-.5)>.001) issues.push('tumbling');
+    return issues;
+  }};
+}
+""")
+    assert run(root, 'movie')['stateFramesChecked'] == 16
+
+
+def test_continuous_slowdown_keeps_waypoints_stops_and_direction_changes(tmp_path):
+    root = init_motion(tmp_path)
+    shutil.copyfile(THREE.parents[1] / 'assets/examples/motion/lib/motion.js', root / 'lib/motion.js')
+    path = [[0,0,0],[.5,2,1],[1,3.5,1.75,'out'],[1.8,4.5,2.25,'out'],
+            [2,4.5,2.25],[2.5,3.5,1.75,'out'],[3,3.5,2.25,'out']]
+    (root / 'film.json').write_text(json.dumps(dict(
+        actors=[dict(id='part',path=path)],width=144,height=96,fps=8,duration=3,samples=1)))
+    (root / 'scene.js').write_text("""
+import {direct} from './lib/motion.js';
+export async function create(ctx) {
+  const T=ctx.THREE;
+  const shot=await direct(ctx,()=>new T.Mesh(new T.BoxGeometry(),new T.MeshNormalMaterial()));
+  const body=ctx.scene.getObjectByName('part');
+  function at(t) { shot.seek(t); return body.position.clone(); }
+  let last=at(0), speed=Infinity;
+  for (let i=1;i<=180;i++) {
+    const p=at(i/100), next=last.distanceTo(p)*100;
+    if (next>speed+1e-6) throw Error('accelerated during slowdown at '+i);
+    last=p; speed=next;
+  }
+  for (const [t,x,z] of [...ctx.film.actors[0].path,[1.9,4.5,2.25],[2.25,3.75,1.875],[2.75,3.5,2.125]]) {
+    const p=at(t);
+    if (Math.hypot(p.x-x,p.z-z)>1e-6) throw Error('missed key or changed turn at '+t);
+  }
+  return shot;
+}
+""")
+    assert run(root, 'look', action='preview')['status'] == 'inspect-images'
+
+
+def test_motion_draft_includes_motion_between_matching_key_poses(tmp_path):
+    root = init_motion(tmp_path)
+    settings = dict(width=160, height=90, fps=24, duration=1, samples=1,
+                    actors=[dict(id='part', turn=[[i/6, 0, 360*i, 0] for i in range(6)])])
+    (root / 'film.json').write_text(json.dumps(settings))
+    out = run(root, 'first', action='preview', extra=['--draft'])
+    assert {*range(0, 24, 4), 23} < set(out['sampleFrames'])
+    assert len(out['sampleFrames']) <= 12
+
+
+def test_motion_flags_scenery_above_the_contact_plane_only_along_the_path(tmp_path):
+    root = init_motion(tmp_path)
+    film = dict(width=160, height=90, fps=12, duration=1, samples=1, groundY=.4,
+                actors=[dict(id='moving', path=[[0,-2,0],[1,2,0]])])
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'lib/design.js').write_text("""
+export function build({THREE:T}) {
+  return new T.Mesh(new T.BoxGeometry(),new T.MeshNormalMaterial());
+}
+// Place a raised support along the path and one flush with the ground.
+export function decorate({THREE:T,scene}) {
+  for (const [x,y] of [[0,.4],[-1,.3]]) {
+    const support=new T.Mesh(new T.BoxGeometry(.8,.2,1),new T.MeshNormalMaterial());
+    support.position.set(x,y,0);
+    scene.add(support);
+  }
+}
+""")
+    draft = run(root, 'look', action='preview', extra=['--draft'])
+    issue, = [f for f in draft['findings'] if 'groundY' in f['reason']]
+    assert issue['level'] == 'warning' and 'moving' in issue['reason']
+    assert issue['spans'] == [[5, 7]]
+    actor, = draft['subjectMotion']
+    assert actor['supportRise'] == pytest.approx(.1)
+    assert 'nearRank' not in actor and 'leftRank' not in actor
+
+
+def test_motion_overlap_and_radius_disagreements_are_reviewable_not_blocking(tmp_path):
+    root = init_motion(tmp_path)
+    film = dict(width=160, height=90, fps=12, duration=1, samples=1,
+                actors=[dict(id='one', size=1, path=[[0,-2,0],[1,2,0]], rollRadius=.2),
+                        dict(id='two', size=1, path=[[0,0,0]])])
+    (root / 'film.json').write_text(json.dumps(film))
+    report = run(root, 'movie')
+    assert report['stateFramesChecked'] == 12 and report['status'] == 'inspect-images'
+    warnings = [f for f in report['findings'] if f['level'] == 'warning']
+    hit, = [f for f in warnings if 'bounds overlap: one / two' in f['reason']]
+    assert any(a <= 6 <= b and a > 0 and b < 11 for a, b in hit['spans'])
+    assert any('rollRadius' in f['reason'] and 'one' in f['reason'] for f in warnings)
 
 
 def test_misplaced_module_identifies_path_and_recovers_with_official_preview(tmp_path):
@@ -262,3 +783,12 @@ def test_point_on_camera_plane_preserves_valid_review_json(tmp_path):
     report = run(tmp_path, 'camera', action='preview', success=False)
     assert 'out-of-frame' in report['findings'][0]['reason']
     json.dumps(report, allow_nan=False)
+
+
+def test_custom_tracking_draft_preserves_failure_and_points_to_motion_plan(tmp_path):
+    project(tmp_path, seek="marker.position.x += 12;")
+    result = subprocess.run([PYTHON, THREE, 'preview', tmp_path, '--draft'],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0 and '--plan plan.json --draft' in result.stdout
+    report = json.loads((tmp_path / 'draft/review.json').read_text())
+    assert report['status'] == 'repair' and 'preview_checks' in report['verification']['failed']

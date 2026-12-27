@@ -3,7 +3,13 @@
 
 已有工程先看 film.json 并在副本上修改。新作按需求选画质，先试最能判断效果的机位。
 
-工程入口是 `scene.js`。拆分场景时把自定义脚本放到 `lib/`，例如在入口中用 `import { pose } from './lib/motion.js'`。模型和贴图放到 `media/`。预览和成片都用下面的命令加载同一套文件，无需自写浏览器或资源加载脚本。
+motion 工程直接读 `film.json` 的 actors，接地和跟拍由插件处理。模型和贴图放到 `media/`，额外造型与布景用 `lib/design.js`。预览和成片用同一套文件。
+
+## 先选运动方式
+
+能用关键姿态描述的整体运动用 [动作表](actors.md)。有一个 GLB 先用 `init shot --model "附件.glb" --draft`，多个主体可用 `init shot --plan plan.json --draft`，自建实体用 `init shot --example motion`。可以组合平移、转向、自动起落和回弹、固定轮轴 rollAxis 或指定半径 rollRadius 的滚动和跟拍。插件在内部调用 `direct(ctx,build)`，工程中无需写 scene.js。
+
+需要独立关节、形变或物理模拟时再按 [场景接口](scene.md) 写 seek。已有工程保留原先可用的代码。
 
 ## 选定画质和主镜头
 
@@ -25,56 +31,30 @@
 ## 从参考到实体
 
 1. 新工程用 init。模拟实拍默认用真实材质贴图，用户指定其他风格时按其要求制作。优先复用匹配的授权纹理，缺少时用 generate_image 生成可平铺、无投影的表面纹理，按实际尺度应用到模型并核对光照与接缝，见 [模型和材质](materials.md)。电影版在建模前读 [素材与记录要求](art.md)，填 references 和 sceneAssets。生图受限时记录 imageFallback 并说明限制。
-2. 把模型和贴图接到实体，独立运动的部件分开建模。按 [场景接口](scene.md) 用 watch 标记焦点，watchJoint 核对连接，check(t) 检查能计算的关系或读数。造型和运动见 [运动和摄影](direction.md)。
+2. 把模型和贴图接到实体。动作表工程自动登记和检查每个主体，修改 film.json 即可。只有自定义场景才按 [场景接口](scene.md) 用 watch 标记焦点，watchJoint 核对连接，check(t) 检查能计算的关系或读数。造型和运动见 [运动和摄影](direction.md)。
 3. preview 后读 review.json，按 [验收与修正](review.md) 检查全部对照图、拼图及警告对应大图，可同批查看。电影版须按 visual.json 的 images 看全并逐项填写记录，render 时用 --review 指向本次预览。工程改变后换目录重新预览，不降档或删掉检查点。
 4. render 在编码前自动预检已登记的逐帧状态。repair 时按 [报告](review.md) 修复，inspect-images 表示待看图。导出后看解码图，确认遮挡、动作、读数、末帧和音画同步。不能看图或试听时如实说明。
 
-## 移动主体的接触和取景
-
-先让主镜头跟住主体，再加特写。用同一条时间轴算位置、转角、机位和检查点。已知起落时刻的简单运动优先分段求解。例如无阻力、同高度起落时，在 `[a,b]` 内离地高度为 `g*(t-a)*(b-t)/2`，其中 `g` 为重力加速度的大小，慢放时统一换算到物理时间。无滑动滚动的转角等于行程除以半径。
-
-导入的 GLB 可能自带位置偏移。若刚体要绕外形中心旋转，在 `create` 中先用外层组居中，保留原有节点变换。带关节的部件按实际转轴处理。
-
-```js
-const {THREE:T, studio, scene} = ctx;
-const {root} = await studio.model('主体.glb');
-const body = new T.Group(), offset = new T.Group();
-offset.add(root);
-offset.position.sub(new T.Box3().setFromObject(root, true).getCenter(new T.Vector3()));
-body.add(offset);
-scene.add(body);
-```
-
-旋转后最低点可能改变。下例适用于水平地面和未变换的场景。在 `seek` 中先设置本帧的 `body` 位置、旋转和缩放，再按实际顶点调整。贴地时 `gap` 为零，腾空时保留离地高度。
-
-```js
-body.updateWorldMatrix(true, true);
-const bottom = new T.Box3().setFromObject(body, true).min.y;
-body.position.y += floorY + gap - bottom;
-```
-
-在 `check` 中复测网格最低点，区分离地与贴地时段。若报告出画，先用 `camera.lookAt(body.position)` 确认镜头跟住这个组，再调整构图和距离，保留原有可见性检查。切镜也要更新 `cuts`。见 [运动和摄影](direction.md)。
-
 ## 执行命令
 
-以下以电影版赛车为例，精细版把 cinema 换成 detail，去掉 --review 和它的目录参数。逐步执行，中间完成上述制作与检查。脚本路径以加载后的技能根目录为准。路径都相对于同一任务目录，已在工程目录时把工程名换成 "."。已有输出用新编号。仅修改项目副本。
+以下以精细版跟拍为例。电影版在 init 加 `--quality cinema`，看图并填写 visual.json 后在 render 加 `--review "shot/look-01"`。逐步执行，中间完成上述制作与检查。脚本路径以加载后的技能根目录为准。路径都相对于同一任务目录，已在工程目录时把工程名换成 "."。已有输出用新编号。仅修改项目副本。
 
 只想先看机位时，可把下面的预览参数换成 `preview "shot" --draft --out "shot/draft-01"`。它按原画质抽取最多 12 帧，优先检查标记的动作。电影版定稿前仍要去掉 `--draft` 做完整预览并填写 `visual.json`。加载失败先读输出目录里的 `error.txt`，修正工程后换新目录重试。
 
 macOS
 
 ```sh
-"$BOX_AGENT_PYTHON" scripts/three.py init "shot" --example race --quality cinema
+"$BOX_AGENT_PYTHON" scripts/three.py init "shot" --example motion
 "$BOX_AGENT_PYTHON" scripts/three.py preview "shot" --out "shot/look-01"
-"$BOX_AGENT_PYTHON" scripts/three.py render "shot" --review "shot/look-01" --out "shot/movie-01"
+"$BOX_AGENT_PYTHON" scripts/three.py render "shot" --out "shot/movie-01"
 ```
 
 Windows PowerShell
 
 ```powershell
-& "$env:BOX_AGENT_PYTHON" scripts/three.py init "shot" --example race --quality cinema
+& "$env:BOX_AGENT_PYTHON" scripts/three.py init "shot" --example motion
 & "$env:BOX_AGENT_PYTHON" scripts/three.py preview "shot" --out "shot/look-01"
-& "$env:BOX_AGENT_PYTHON" scripts/three.py render "shot" --review "shot/look-01" --out "shot/movie-01"
+& "$env:BOX_AGENT_PYTHON" scripts/three.py render "shot" --out "shot/movie-01"
 ```
 
 - init 把档位写入 film.json。preview 和 render 直接继承。临时传 --quality 只影响这一条命令，保持预览和导出一致。用户未要求时不擅自降档。抽帧预览没有音轨，也不作为成片交付。

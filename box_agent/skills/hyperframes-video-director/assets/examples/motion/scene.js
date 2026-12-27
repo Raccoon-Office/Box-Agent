@@ -1,0 +1,55 @@
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import * as design from './lib/design.js';
+import {direct} from './lib/motion.js';
+
+export async function create(ctx) {
+  const {THREE:T, scene, camera, renderer, studio, film}=ctx;
+  const pmrem=new T.PMREMGenerator(renderer), room=new RoomEnvironment();
+  scene.environment=pmrem.fromScene(room,.025).texture;
+  room.dispose(); pmrem.dispose();
+  const light=film.lighting ?? {};
+  scene.environmentIntensity=light.ambient ?? .48;
+  renderer.toneMappingExposure=light.exposure ?? 1;
+  scene.background=new T.Color(light.background ?? 0x394144);
+  scene.fog=new T.FogExp2(scene.background,.046);
+  camera.fov=34;
+
+  function source(name,color,intensity,position) {
+    const options=light[name] ?? {};
+    const lamp=new T.DirectionalLight(options.color ?? color,options.intensity ?? intensity);
+    const xyz=options.position ?? position;
+    if (!Array.isArray(xyz) || xyz.length!==3 || !xyz.every(Number.isFinite) || !Math.hypot(...xyz))
+      throw Error('lighting.'+name+'.position needs a nonzero [x,y,z]');
+    lamp.position.fromArray(xyz);
+    return lamp;
+  }
+  const sun=source('sun',0xffe1bd,3.2,[-5,6,3]);
+  sun.castShadow=true;
+  sun.shadow.mapSize.set(2048,2048);
+  sun.shadow.normalBias=.001;
+  sun.shadow.bias=-.00004;
+  Object.assign(sun.shadow.camera,{left:-6,right:6,bottom:-6,top:6,near:.1,far:25});
+  const rim=source('rim',0xc7deff,1.65,[1,2,-3]);
+  scene.add(sun,rim);
+
+  const maps=film.surface ? await studio.maps(film.surface) : {};
+  const ground=new T.Mesh(new T.PlaneGeometry(80,80),new T.MeshStandardMaterial({
+    color:maps.map?0xffffff:0x333c3f, roughness:maps.roughnessMap?1:.48, ...maps
+  }));
+  ground.position.y=film.groundY ?? 0;
+  ground.rotation.x=-Math.PI/2;
+  ground.receiveShadow=true;
+  scene.add(ground);
+
+  await design.decorate?.(ctx,{sun,rim,ground});
+  const shot=await direct(ctx,spec=>{
+    if (typeof design.build!=='function')
+      throw Error(spec.id+': specify model or export build(ctx,spec) from lib/design.js');
+    return design.build(ctx,spec);
+  });
+  if (design.create && !design.decorate) {
+    const warning='lib/design.js: create(ctx) is unused. Put scenery in decorate(ctx,{sun,rim,ground}).';
+    return {...shot,motionWarnings:()=>[warning,...shot.motionWarnings()]};
+  }
+  return shot;
+}

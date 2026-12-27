@@ -1,0 +1,11 @@
+{
+  "width": 1280, "height": 720, "duration": 5, "fps": 24,
+  "review": [0.8, 2, 3.5, 4.7],
+  "actors": [{
+    "id": "sample", "size": 1,
+    "path": [[0,-2,0], [3,1,0], [4.5,1.75,0,"out"]],
+    "lift": {"type":"jump", "start":1, "end":2, "height":0.5},
+    "turn": [[0,0,-30,0], [3.5,0,120,0,"smooth"]]
+  }],
+  "view": [[0,30,16,0.68], [4.5,-10,9,0.84,"smooth"]]
+}

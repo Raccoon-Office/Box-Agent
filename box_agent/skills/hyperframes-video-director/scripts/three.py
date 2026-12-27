@@ -1,4 +1,4 @@
-"""Plugin usage: three.py init PROJECT [--example NAME]
+"""Plugin usage: three.py init PROJECT [--example NAME | --model PART.glb | --plan PLAN.json] [--draft]
 Use preview PROJECT --out NEW_DIRECTORY before render PROJECT --out NEW_DIRECTORY.
 Cinema render also requires --review REVIEWED_PREVIEW. See references/three.md.
 Use only for a Three.js project. Canvas drawing selects the host browser internally.
@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess as sp
 import sys
@@ -28,8 +29,19 @@ MIME={'js':'text/javascript','mjs':'text/javascript','json':'application/json',
       'hdr':'application/octet-stream','jpg':'image/jpeg','jpeg':'image/jpeg','png':'image/png',
       'svg':'image/svg+xml','webp':'image/webp','woff2':'font/woff2','ttf':'font/ttf'}
 
+def read_settings(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8-sig'))
+    except json.JSONDecodeError as exc:
+        bad=re.match(r'(-?)\.(\d+)',exc.doc[exc.pos:exc.pos+30])
+        reason=exc.msg
+        if bad:
+            fixed=f'{bad[1]}0.{bad[2]}'
+            reason=f'JSON 小数点前要有数字，把 {bad[0]} 写成 {fixed}，同时检查其余小数'
+        raise ValueError(f'{path.name} line {exc.lineno}, column {exc.colno}: {reason}') from None
+
 def read_film(project,quality=None):
-    f=json.loads((project/'film.json').read_text(encoding='utf-8-sig'))
+    f=read_settings(project/'film.json')
     mode=quality or f.get('quality','detail')
     if not isinstance(mode,str) or mode not in PROFILES:
         raise ValueError('quality must be detail or cinema')
@@ -50,6 +62,9 @@ def read_film(project,quality=None):
     if not f['frames']:
         raise ValueError('Duration less than one frame')
     f['duration']=f['frames']/f['fps']
+    if not (project/'scene.js').is_file():
+        from actors import prepare_actions
+        prepare_actions(f)
     for start,end in f.get("sharp",[]):
         if not 0<=start<end<=f['duration']+.5/f['fps']:
             raise ValueError("Check sharp time range")
@@ -81,6 +96,10 @@ def resolve_route(url,project):
     name=unquote(u.path).lstrip('/')
     if name in ('runtime.js','studio.js') or name.startswith('vendor/'):
         root=ASSETS
+    elif name in ('scene.js','lib/motion.js') and not (project/'scene.js').is_file():
+        # Motion plans use the plugin's director. A custom scene still owns
+        # its entire module tree, including its own lib/motion.js.
+        root=ASSETS/'examples/motion'
     elif name=='scene.js' or name.startswith(('media/','lib/')):
         root=project
     elif name.lower().endswith(('.js','.mjs')):
@@ -187,6 +206,7 @@ def shoot(project,film,review,software,record,*,preflight=False):
     from PIL import Image
     problems=[]
     loaded=set()
+    sources={'film.json'}
     def resolve(route):
         url=route.request.url
         if url==HOST+'/':
@@ -197,6 +217,8 @@ def shoot(project,film,review,software,record,*,preflight=False):
             route.fulfill(content_type=MIME[file.suffix[1:].lower()],path=str(file))
             if file.is_relative_to(project/'media'):
                 loaded.add(file.relative_to(project/'media').as_posix())
+            if file==project/'scene.js' or file.is_relative_to(project/'lib'):
+                sources.add(file.relative_to(project).as_posix())
         except (ValueError,OSError) as exc:
             problems.append(str(exc))
             route.abort()
@@ -236,6 +258,11 @@ def shoot(project,film,review,software,record,*,preflight=False):
             meta.update(quality=film['quality'],renderSize=[rw,rh],samples=samples,
                         captureFormat='png' if review.preview or film['losslessCapture'] else 'jpeg')
             print(browser_name,'Three.js',meta['revision'],meta['gpu'],film['quality'],f'{rw}x{rh}',flush=True)
+            if meta.get('subjectSizes'):
+                print('主体尺寸 [X, Y, Z]，原始与缩放后',json.dumps(meta['subjectSizes'],ensure_ascii=False),flush=True)
+                if any(isinstance(item, dict) and 'defaultPath' in item for item in meta['subjectSizes']):
+                    print('所有主体都未填位置，已按中间机位从左到右分开。需要前后层次时，将上面的 defaultPath'
+                          ' 分别写进每个主体的 path，调整 X 和 Z。',flush=True)
             fail_fast(0)
             if preflight:
                 return check_states(page,review,load_scene)
@@ -257,7 +284,32 @@ def shoot(project,film,review,software,record,*,preflight=False):
                     if index%film['fps']==0:
                         print(f"frame {index}/{film['frames']}",flush=True)
             fail_fast(film['frames']-1)
+            if r.get('subjectMotion'):
+                meta['subjectMotion']=r['subjectMotion']
+                print('subjectMotion', '抽帧估计' if review.preview else '逐帧实测',
+                      '水平路程、累计转角（度）、离地范围、落地帧。按要求核对是否漏掉位移或转动。',
+                      json.dumps(meta['subjectMotion'],ensure_ascii=False),flush=True)
+                if isinstance(r['subjectMotion'],list):
+                    measurements=[m for m in r['subjectMotion'] if isinstance(m,dict)]
+                    for item in measurements:
+                        tilt=item.get('peakTilt')
+                        if isinstance(tilt,dict) and tilt.get('side') in ('left','right','centre'):
+                            side={'left':'画面左侧','right':'画面右侧','centre':'主体中线附近'}[tilt['side']]
+                            print(f"{item.get('id')} 第 {tilt.get('frame')} 帧压低的是{side}的 {tilt.get('lower')} 端，"
+                                  '相反一端正在抬高。请看这一帧确认方向。单轴倾斜反了就把角度取反，或改用 turn.lower。')
+                    if any('endAzimuth' in m for m in measurements):
+                        print('endAzimuth 是收尾时相机相对主体的水平角。0° 看向原模型 +Z 面，'
+                              '90° 看向 +X 面，−90° 看向 −X 面，±180° 看向 −Z 面。')
+                    if any('nearRank' in m for m in measurements):
+                        print('leftRank 和 nearRank 分别是从左、从近数的名次范围。[1,1] 表示始终第一。'
+                              '对照要求检查前后次序，调整各自的 path 或 view。正面机位下，+Z 更近。')
+                    if any(m.get('supportRise') for m in measurements):
+                        print('supportRise 是中心下方布景高于物体底部的最大实测值。若发生穿插，'
+                              '将支撑面相应降低，或把 groundY 设为实际台面高度，重新预览。')
             meta['loadedMedia']=sorted(loaded)
+            if not review.preview:
+                sources.update('media/'+name for name in loaded)
+                meta['projectFiles']=sorted(sources)
             return meta
         finally:
             browser.close()
@@ -298,6 +350,14 @@ def encode(project,film,review,software,temp,music):
             enc.stdin.close()
         if enc.wait():
             raise ValueError('FFmpeg could not encode video')
+    # Sound and reference images are read in Python, outside the browser.
+    sources=set(meta['projectFiles'])
+    for entry in [*film['audio'],*film.get('references',[]),music]:
+        if isinstance(entry,dict) and isinstance(entry.get('file'),str):
+            path=(project/'media'/entry['file']).resolve()
+            if path.is_relative_to(project/'media') and path.is_file():
+                sources.add(path.relative_to(project).as_posix())
+    meta['projectFiles']=sorted(sources)
     meta.update(verify(stage,review,ff,probe,audio is not None),crf=crf,stateFramesChecked=checked)
     if full_mix:
         combined=temp/'combined.mp4'
@@ -316,13 +376,22 @@ def encode(project,film,review,software,temp,music):
     if generated:
         generated.rename(review.out/'tracks')
     stage.rename(review.out/'video.mp4')
+    if not (project/'scene.js').is_file():
+        print('这是完整的内置动作工程。不要给它补写 scene.js 或查看器。看过成片后可直接交付。'
+              '如需归档，核对以下工程文件后传给 package.py 的 --include，见 references/package.md。')
+        print('projectFiles',json.dumps(meta['projectFiles'],ensure_ascii=False))
     print(review.out/'video.mp4')
 
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('action',choices=['init','preview','render'])
     ap.add_argument('project',type=Path)
-    ap.add_argument('--example',choices=['starter','orrery','race','product'])
+    ap.add_argument('--example',choices=['starter','orrery','race','product','motion'])
+    inputs=ap.add_mutually_exclusive_group()
+    inputs.add_argument('--plan',type=Path,
+                        help='Init a motion project from film JSON, copying its local GLBs and surface maps')
+    inputs.add_argument('--model',type=Path,help='Init an editable motion project to inspect a local GLB')
+    ap.add_argument('--assets',type=Path,help='Base directory for --plan inputs (default: beside the JSON)')
     ap.add_argument('--quality',choices=PROFILES,help='Set on init (default: detail), override for one preview/render')
     ap.add_argument('--out',type=Path)
     ap.add_argument('--review',type=Path,help='Cinema render: reviewed preview directory')
@@ -343,6 +412,12 @@ def main():
         ap.error('--review is for cinema render only')
     if args.action!='init' and args.example:
         ap.error('Use --example with init')
+    if args.plan or args.model:
+        if args.action!='init' or args.example not in (None,'motion'):
+            ap.error('--plan and --model are for motion init only')
+        args.example='motion'
+    if args.assets and not args.plan:
+        ap.error('Use --assets with --plan')
     if args.action!='render' and (args.music or args.music_file is not None):
         ap.error('Use music options with render')
     if args.draft and args.action=='render':
@@ -354,21 +429,55 @@ def main():
             ap.error('Use a new project directory. Existing projects will not be replaced.')
         if args.out and args.out.exists():
             ap.error('Output directory already exists. Specify a new --out directory.')
-        shutil.copytree(ASSETS/'examples'/(args.example or 'starter'),project,
-                        ignore=shutil.ignore_patterns('__pycache__','*.pyc','.DS_Store'))
+        example=ASSETS/'examples'/(args.example or 'starter')
+        try:
+            settings=read_settings(args.plan or example/'film.json')
+            sources={}
+            if args.model or args.plan:
+                from actors import motion_sources
+            if args.model:
+                # Only the camera moves for inspection. Keep the original
+                # model axes visible so authors can choose a side or tilt.
+                settings['actors']=[dict(id='subject',model=args.model.name,size=1,
+                                         path=[[0,0,0]],lift=[[0,0]],turn=[[0,0,0,0]])]
+                settings['view']=[[settings['duration']*i/4,90*i,12,.92] for i in range(5)]
+                settings['review']=[]
+                sources=motion_sources(settings,args.model.parent.resolve())
+            elif args.plan:
+                sources=motion_sources(settings,(args.assets or args.plan.parent).resolve())
+        except (OSError,ValueError) as exc:
+            ap.error(str(exc))
+        if args.example=='motion':
+            (project/'lib').mkdir(parents=True)
+            shutil.copyfile(example/'lib/design.js',project/'lib/design.js')
+        else:
+            shutil.copytree(example,project,
+                            ignore=shutil.ignore_patterns('__pycache__','*.pyc','.DS_Store'))
+            print(project/'scene.js')
         (project/'media').mkdir(exist_ok=True)
         (project/'lib').mkdir(exist_ok=True)
+        for name,source in sources.items():
+            target=project/'media'/name
+            target.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(source,target)
         config=project/'film.json'
-        settings=json.loads(config.read_text(encoding='utf-8'))
-        settings['quality']=args.quality or 'detail'
+        settings['quality']=args.quality or settings.get('quality','detail')
         config.write_text(json.dumps(settings,indent=2,ensure_ascii=False)+'\n',encoding='utf-8')
-        print(project/'scene.js',project/'film.json',sep='\n')
+        print(config)
+        if args.example=='motion':
+            print('编辑 film.json 的 actors。path 控制平移，turn 控制角度，lift 控制离地或编排跳跃、落下和回弹。'
+                  'view 控制跟拍。自建主体放在 lib/design.js 的 build 中，布景放在 decorate 中。'
+                  '工程已包含接地和跟拍。不要新建 scene.js，它会替换内置场景。'
+                  '直接 preview 或 render。见 references/actors.md。')
         if not args.draft:
             return
-    if not all((project/file).is_file() for file in ['film.json','scene.js']):
-        ap.error(f'Expected film.json and scene.js in {project}. From the project directory use "." as project.')
+    if not (project/'film.json').is_file():
+        ap.error(f'Expected film.json in {project}. From the project directory use "." as project.')
     from review import Review
-    film=read_film(project,args.quality)
+    try:
+        film=read_film(project,args.quality)
+    except ValueError as exc:
+        ap.error(str(exc))
     import cinema
     cinematic=film['quality']=='cinema'
     if cinematic:
@@ -396,7 +505,20 @@ def main():
         review.visual=None if preview else notes
     try:
         if preview:
-            review.finish(shoot(project,film,review,args.software,None))
+            meta=shoot(project,film,review,args.software,None)
+            if args.model:
+                axes=['+Z','+X','-Z','-X']
+                meta['inspectionViews']=[{'frame':round(film['view'][i][0]*film['fps']),
+                                          'from':axis,'left':axes[i-1],'right':axes[(i+1)%4]}
+                                         for i,axis in enumerate(axes)]
+                print('inspectionViews 原始朝向，from 是机位，left 和 right 分别是画面左右两端',
+                      json.dumps(meta['inspectionViews'],ensure_ascii=False))
+            review.finish(meta)
+            if args.model:
+                print('此预览只展示原始朝向。下一步保留 model，直接把 film.json 的静止姿态改成用户要求的动作。'
+                      '倾斜时用 turn.lower 指定要压低的一端（+X、-X、+Z 或 -Z），turn.keys 写时间和下倾角。'
+                      '固定轴滚动只需 rollAxis 和直线路径，任意方向滚动填 rollRadius。'
+                      '无需自写运动和相机脚本。用 preview --draft 看动作，再布景。')
             if cinematic and not args.draft:
                 cinema.prepare(out,film)
         else:

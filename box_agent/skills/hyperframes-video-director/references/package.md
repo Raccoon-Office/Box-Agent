@@ -16,6 +16,14 @@
 "$BOX_AGENT_PYTHON" scripts/package.py film --out film-source.zip
 ```
 
+三维片用成片 review.json 中的 projectFiles 核对工程内容。下面以只有一个附件的动作表工程为例，把 --include 后的路径替换为实际清单，路径有空格时逐个加引号。确认工程目录没有混放无关的 timeline.json。需要时另附重建命令、电影版预览记录和有权分发的辅助资料。
+
+```sh
+"$BOX_AGENT_PYTHON" scripts/package.py shot --include film.json lib/design.js "media/部件.glb" --out shot-source.zip
+```
+
+使用同一视频插件即可重新预览。动作表工程的入口和跟拍代码由插件提供，不能自行添加 scene.js。自定义场景则须保留加载的 scene.js。修改文件以后重新预览和导出，再用最新清单。
+
 - 专用分轨目录可加 --audio-dir audio，收集该子目录直接包含的音频，不递归。仅用于确认过的本片分轨目录。检查清单中的混音与各分轨，必需文件可用 --include 逐个点名，缺少即报错。
 - 自制视频镜头写明来源，如 `{"duration":2,"file":"clips/a.mp4","sourceScene":"scenes/open.json"}`。同名场景统一用 --scene-dir scenes。动态加载的脚本、模型、纹理、遮罩、运动计划和额外素材用 --include 明确列出。不要传目录、隐藏文件、链接或工程外路径。
 - 将 ZIP 解压至新建的 film 目录，在上一级运行重建命令，注明工具和需另取的文件。只运行可信代码。回读证明包内文件完整。承诺重建时再用副本从对应源文件生成，核对切点、字幕、画面和声音。可换乐版需保留原画面与音效。

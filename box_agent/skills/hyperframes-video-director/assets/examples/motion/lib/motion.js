@@ -1,0 +1,345 @@
+// Absolute time in seconds. The easing on a key describes the approach to it.
+import * as T from 'three';
+
+const curves = {linear:x=>x, in:x=>x*x, out:x=>x*(2-x), smooth:x=>x*x*(3-2*x)};
+const radians = T.MathUtils.degToRad;
+
+// Consecutive "out" segments otherwise brake to zero at each waypoint and
+// restart. Join velocities only on the same line with decreasing mean speed.
+// Repeated positions (holds), reversals and corners keep their own easing.
+function joinSlowdowns(rows) {
+  const legs=rows.slice(1).map((row,i)=>{
+    const dx=row.v[0]-rows[i].v[0], dz=row.v[1]-rows[i].v[1];
+    const length=Math.hypot(dx,dz);
+    return {row,dx,dz,length,speed:length/(row.t-rows[i].t)};
+  });
+  for (let i=1;i<legs.length;i++) {
+    const a=legs[i-1], b=legs[i];
+    if (b.row.ease!==curves.out || !(a.speed>b.speed && b.speed>0)) continue;
+    if (a.dx*b.dx+a.dz*b.dz < (1-1e-9)*a.length*b.length) continue;
+    if (a.row.ease===curves.linear) b.start=a.speed;
+    if (a.row.ease===curves.out) a.end=b.start=(a.speed+b.speed)/2;
+  }
+  for (const {row,speed,start,end=0} of legs) {
+    if (start===undefined && !end) continue;
+    // Normalized progress goes from 0 to 1. Its endpoint derivatives,
+    // multiplied by mean speed, give the shared entry and exit velocities.
+    const ratio=end/speed, power=start===undefined ? 2 : (start-end)/(speed-end);
+    row.ease=t=>ratio*t+(1-ratio)*(1-(1-t)**power);
+  }
+}
+
+function track(name, keys, initial, valid=()=>true, join) {
+  if (keys===undefined) keys=[[0,...initial]];
+  if (!Array.isArray(keys) || !keys.length) throw Error(name+' needs at least one key');
+  const n=initial.length;
+  const rows=keys.map((row,i)=>{
+    const label=name+'['+i+']';
+    if (!Array.isArray(row) || ![n+1,n+2].includes(row.length) ||
+        !row.slice(0,n+1).every(Number.isFinite) || !valid(row))
+      throw Error(label+': expected [seconds, '+n+' values, optional easing]');
+    if (row[0]<0 || (i && row[0]<=keys[i-1][0])) throw Error(label+': times must increase');
+    const ease=row.length===n+1?'linear':row[n+1];
+    if (typeof ease!=='string' || !Object.hasOwn(curves,ease))
+      throw Error(label+': use linear, in, out or smooth');
+    return {t:row[0],v:row.slice(1,n+1),ease:curves[ease]};
+  });
+  join?.(rows);
+  return (t,travel)=>{
+    let a=rows[0];
+    if (t<=a.t) return a.v;
+    for (let i=1;i<rows.length;i++) {
+      const b=rows[i], f=b.ease(Math.min(1,(t-a.t)/(b.t-a.t)));
+      const v=a.v.map((x,j)=>x+(b.v[j]-x)*f);
+      travel?.(v[0]-a.v[0],v[1]-a.v[1]);
+      if (t<=b.t) return v;
+      a=b;
+    }
+    return a.v;
+  };
+}
+
+// Measure the actual mesh, including nested transforms and repeated parts.
+function vertices(root, visit) {
+  root.updateWorldMatrix(true,true);
+  const v=new T.Vector3(), matrix=new T.Matrix4();
+  root.traverseVisible(mesh=>{
+    if (!mesh.isMesh || mesh.material.visible===false) return;
+    const count=mesh.isInstancedMesh ? mesh.count : 1;
+    for (let i=0;i<count;i++) {
+      if (mesh.isInstancedMesh) {
+        mesh.getMatrixAt(i,matrix);
+        matrix.premultiply(mesh.matrixWorld);
+      } else matrix.copy(mesh.matrixWorld);
+      for (let j=0;j<mesh.geometry.attributes.position.count;j++)
+        visit(mesh.getVertexPosition(j,v).applyMatrix4(matrix),mesh,j);
+    }
+  });
+}
+
+function actor({scene,watch}, root, spec, floor) {
+  const {id,size=1,rollAxis}=spec;
+  let {rollRadius}=spec;
+  if (!root?.isObject3D || root.parent) throw Error(id+': return one unattached Object3D from build');
+  if (!(Number.isFinite(size) && size>0)) throw Error(id+': size must be positive');
+  if (rollRadius!==undefined && !(Number.isFinite(rollRadius) && rollRadius>0))
+    throw Error(id+': rollRadius must be positive');
+  if (rollAxis!==undefined && !['x','y','z'].includes(rollAxis))
+    throw Error(id+': use x, y or z for the original rollAxis');
+
+  // Keep the source pivot and hierarchy intact. Pose an independent outer group.
+  // Three.js draws material arrays by geometry group. With none, the mesh
+  // disappears from the image but would still determine size and contact.
+  root.traverseVisible(mesh=>{
+    if (mesh.isMesh && Array.isArray(mesh.material) && !mesh.geometry.groups.length)
+      throw Error(id+': '+mesh.geometry.type+' has a material array without groups. '+
+                  'Use a single material or geometry.addGroup(start,count,materialIndex).');
+  });
+  const bounds=new T.Box3();
+  vertices(root,(p,mesh,index)=>{
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z))
+      throw Error(id+': '+(mesh.name||mesh.geometry.type)+' vertex '+index+
+                  ' is not finite. Check geometry and transforms in build() or the source model.');
+    bounds.expandByPoint(p);
+  });
+  const original=bounds.getSize(new T.Vector3()).toArray();
+  const scale=size/Math.max(...original);
+  if (!Number.isFinite(scale) || scale<=0) throw Error(id+': no measurable mesh');
+  const body=new T.Group(), offset=new T.Group();
+  body.name=id;
+  offset.scale.setScalar(scale);
+  bounds.getCenter(offset.position).multiplyScalar(-scale);
+  offset.add(root);
+  body.add(offset);
+  let radius=0, radial=0;
+  vertices(body,p=>{
+    radius=Math.max(radius,p.length());
+    if (rollAxis) {
+      p[rollAxis]=0;
+      radial=Math.max(radial,p.length());
+    }
+  });
+  root.traverse(node=>{ if (node.isMesh) node.castShadow=node.receiveShadow=true; });
+  scene.add(body);
+  watch(id,body,.01);
+
+  const rest=[0,0];
+  const path=spec.path===undefined ? ()=>rest : track(id+'.path',spec.path,rest,undefined,joinSlowdowns);
+  const turn=track(id+'.turn',spec.turn,[0,0,0]);
+  const lift=track(id+'.lift',spec.lift,[0],row=>row[1]>=0);
+  const axis=new T.Vector3(), spin=new T.Quaternion(), angles=new T.Euler();
+  // For a fixed axle, orient the source once, across the first moving segment.
+  // Reversing along the line must reverse the spin, not flip the model.
+  const alignment=new T.Quaternion();
+  if (rollAxis) {
+    rollRadius ??= radial;
+    if (!rollRadius) throw Error(id+': no radial extent around rollAxis');
+    const original=new T.Vector3();
+    original[rollAxis]=1;
+    path(Infinity,(dx,dz)=>{
+      if (!axis.lengthSq() && (dx||dz)) axis.set(-dz,0,dx).normalize();
+    });
+    if (axis.dot(original)<0) axis.negate();
+    if (axis.lengthSq()) alignment.setFromUnitVectors(original,axis);
+  }
+  function roll(dx,dz) {
+    const distance=Math.hypot(dx,dz);
+    if (distance) body.quaternion.premultiply(
+      spin.setFromAxisAngle(axis.set(dz,0,-dx).normalize(),distance/rollRadius));
+  }
+  function pose(t) {
+    body.quaternion.setFromEuler(angles.set(...turn(t).map(radians))).premultiply(alignment);
+    const [x,z]=path(t,rollRadius ? roll : undefined);
+    body.position.set(x,0,z);
+    let low=Infinity;
+    vertices(body,p=>{ low=Math.min(low,p.y); });
+    body.position.y=floor+lift(t)[0]-low;
+  }
+  function check(t,camera) {
+    let outside=false;
+    bounds.makeEmpty();
+    vertices(body,p=>{
+      bounds.expandByPoint(p);
+      p.project(camera);
+      if (!(Math.max(Math.abs(p.x),Math.abs(p.y),Math.abs(p.z))<=1)) outside=true;
+    });
+    const errors=[];
+    if (outside) errors.push('out-of-frame: '+id+' mesh');
+    if (!(Math.abs(bounds.min.y-floor-lift(t)[0])<=size*1e-5)) errors.push('ground clearance: '+id);
+    return errors;
+  }
+  const dimensions={id,original,scaled:original.map(x=>x*scale)};
+  // Observe actual frame poses, not camera motion, shutter samples or preflight
+  // seeks. A move that returns to its starting pose must still be measurable.
+  const last=new T.Vector3(), rotation=new T.Quaternion(), landings=[];
+  let travel=0, degrees=0, low=Infinity, high=-Infinity, airborne=false;
+  const round=x=>Math.round(x*1e5)/1e5;
+  let peakTilt;
+  function measure(index,camera) {
+    const gap=bounds.min.y-floor;
+    if (low!==Infinity) {
+      travel+=Math.hypot(body.position.x-last.x,body.position.z-last.z);
+      const angle=rotation.angleTo(body.quaternion);
+      if (angle>1e-7) degrees+=T.MathUtils.radToDeg(angle);
+    }
+    low=Math.min(low,gap);
+    high=Math.max(high,gap);
+    const clear=gap>size*1e-5;
+    if (airborne && !clear) landings.push(index);
+    airborne=clear;
+    last.copy(body.position);
+    rotation.copy(body.quaternion);
+    const result={id,travel:round(travel),rotationDeg:round(degrees),
+                  clearance:[round(low),round(high)],landings};
+    if (!rollRadius) {
+      // Compare authored axes with gravity and the actual view, including
+      // camera orbits. Euler signs alone do not say which side went down.
+      const inverse=rotation.clone().invert();
+      const eye=camera.position.clone().sub(body.position).applyQuaternion(inverse);
+      result.endAzimuth=round(T.MathUtils.radToDeg(Math.atan2(eye.x,eye.z)));
+      const up=new T.Vector3(0,1,0).applyQuaternion(inverse);
+      const key=Math.abs(up.x)>Math.abs(up.z)?'x':'z';
+      const angle=round(T.MathUtils.radToDeg(Math.asin(Math.min(1,Math.abs(up[key])))));
+      if (angle>(peakTilt?.degrees??0)) {
+        const lower=(up[key]>0?'-':'+')+key.toUpperCase();
+        const tip=new T.Vector3();
+        tip[key]=-Math.sign(up[key])*radius;
+        tip.applyQuaternion(rotation).add(body.position).project(camera);
+        const dx=tip.x-body.position.clone().project(camera).x;
+        const side=Math.abs(dx)<.02?'centre':dx<0?'left':'right';
+        peakTilt={lower,degrees:angle,frame:index,side};
+      }
+      if (peakTilt) result.peakTilt=peakTilt;
+    }
+    return result;
+  }
+  return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,dimensions};
+}
+
+// World-aligned boxes can overlap even when surfaces do not. Flag the time
+// for inspection without rejecting intentional contact or hollow shapes.
+function motionWarnings(cast,scenery) {
+  const notes=[];
+  const down=new T.Raycaster();
+  down.ray.direction.set(0,-1,0);
+  for (let i=0;i<cast.length;i++) {
+    const {id,bounds,center,rollRadius,radius}=cast[i];
+    if (rollRadius && Math.abs(center.y-bounds.min.y-rollRadius)>.1*rollRadius)
+      notes.push('check rollAxis and rollRadius: '+id+' support height differs by over 10%');
+    // A custom surface can protrude above the declared floor. Sample the
+    // centre column only. A hollow object may legitimately surround it.
+    down.ray.origin.copy(center).setY(bounds.max.y);
+    down.far=bounds.max.y-bounds.min.y-radius*1e-4;
+    const hit=down.far>0 && down.intersectObjects(scenery,false)[0];
+    cast[i].rise=hit ? hit.point.y-bounds.min.y : 0;
+    if (hit)
+      notes.push('check groundY: scenery inside the vertical range of '+id+' at its centre');
+    for (let j=0;j<i;j++) {
+      const other=cast[j];
+      if (['x','y','z'].every(k=>Math.min(bounds.max[k],other.bounds.max[k]) >
+                                 Math.max(bounds.min[k],other.bounds.min[k])))
+        notes.push('bounds overlap: '+other.id+' / '+id+' (check paths and timing)');
+    }
+  }
+  return notes;
+}
+
+// Compare centres in camera space. A moving camera can reverse the apparent
+// order of two stationary objects. Only accumulate frames shown in the review.
+function measureCast(cast,camera,index) {
+  const points=cast.length>1 && cast.map(({center})=>center.clone().applyMatrix4(camera.matrixWorldInverse));
+  return cast.map((item,i)=>{
+    const result=item.measure(index,camera);
+    if (item.rise>0) item.maxRise=Math.max(item.maxRise??0,item.rise);
+    if (item.maxRise) result.supportRise=Number(item.maxRise.toPrecision(5));
+    if (points) {
+      const point=points[i];
+      const left=1+points.filter(p=>p.x/-p.z < point.x/-point.z-1e-6).length;
+      const near=1+points.filter(p=>p.z > point.z+1e-6).length;
+      for (const [key,n] of [['leftRank',left],['nearRank',near]]) {
+        const [lo,hi]=item[key]??[n,n];
+        result[key]=item[key]=[Math.min(lo,n),Math.max(hi,n)];
+      }
+    }
+    return result;
+  });
+}
+
+// Fit every subject's enclosing sphere against all four perspective planes.
+// A fixed radius avoids zooming in and out as a rigid body turns.
+function frame(camera, actors, home, [yaw,pitch,fill]) {
+  const a=radians(yaw), b=radians(pitch);
+  const back=new T.Vector3(Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b));
+  const right=new T.Vector3(Math.cos(a),0,-Math.sin(a));
+  const up=new T.Vector3().crossVectors(back,right);
+  const box=new T.Box3(), sphere=new T.Sphere();
+  for (const {center,radius} of actors)
+    box.union(sphere.set(center,radius).getBoundingBox(new T.Box3()));
+  const focus=box.getCenter(new T.Vector3()), delta=new T.Vector3();
+  // Track part of the travel in the frame as well as in the background.
+  // Keep the offset bounded even for a long move, then fit the actual subjects.
+  delta.subVectors(home,focus).multiplyScalar(.35);
+  const limit=box.min.distanceTo(box.max)*.12;
+  focus.addScaledVector(delta,1/Math.hypot(1,delta.length()/limit));
+  const sy=fill*Math.tan(radians(camera.getEffectiveFOV()/2)), sx=sy*camera.aspect;
+  let distance=0;
+  for (const {center,radius} of actors) {
+    delta.subVectors(center,focus);
+    const fit=(axis,slope)=>Math.abs(delta.dot(axis))/slope+radius*Math.hypot(1,1/slope);
+    distance=Math.max(distance,delta.dot(back)+Math.max(fit(right,sx),fit(up,sy),radius+2*camera.near));
+  }
+  camera.position.copy(focus).addScaledVector(back,distance);
+  camera.lookAt(focus);
+}
+
+export async function direct(ctx,build) {
+  const {film,camera,studio}=ctx;
+  const {actors,groundY=0}=film;
+  if (!Array.isArray(actors) || !actors.length) throw Error('film.actors needs at least one subject');
+  if (!Number.isFinite(groundY)) throw Error('groundY must be finite');
+  const view=track('view',film.view,[20,15,.78],k=>Math.abs(k[2])<90 && k[3]>0 && k[3]<=.96);
+  const cast=[], names=new Set();
+  const scenery=[];
+  ctx.scene.traverseVisible(node=>{
+    if (node.isMesh && node.material.visible!==false && node.material.opacity!==0) scenery.push(node);
+  });
+  for (const spec of actors) {
+    if (typeof spec?.id!=='string' || !spec.id.trim() || names.has(spec.id))
+      throw Error('actors need unique non-empty ids');
+    names.add(spec.id);
+    const model=spec.model===undefined ? await build(spec) : (await studio.model(spec.model)).root;
+    cast.push(actor(ctx,model,spec,groundY));
+  }
+  // All paths omitted: show the cast side by side, left to right at the
+  // middle view. A single authored path opts out so stacking remains possible.
+  if (cast.length>1 && actors.every(a=>a.path===undefined)) {
+    const angle=radians(view(film.duration/2)[0]);
+    const halfWidths=cast.map(item=>item.radius*1.05);
+    let cursor=-halfWidths.reduce((sum,w)=>sum+w,0);
+    cast.forEach((item,i)=>{
+      cursor+=halfWidths[i];
+      item.rest[0]=cursor*Math.cos(angle);
+      item.rest[1]=-cursor*Math.sin(angle);
+      item.dimensions.defaultPath=[[0,...item.rest]];
+      cursor+=halfWidths[i];
+    });
+  }
+  const home=new T.Vector3();
+  for (const item of cast) {
+    item.pose(0);
+    home.add(item.center);
+    item.pose(film.duration);
+    home.add(item.center);
+  }
+  home.multiplyScalar(.5/cast.length);
+  return {
+    subjectSizes:cast.map(item=>item.dimensions),
+    measureMotion:index=>measureCast(cast,camera,index),
+    motionWarnings:()=>motionWarnings(cast,scenery),
+    seek(t) {
+      for (const item of cast) item.pose(t);
+      frame(camera,cast,home,view(t));
+    },
+    check(t) { return cast.flatMap(item=>item.check(t,camera)); }
+  };
+}
