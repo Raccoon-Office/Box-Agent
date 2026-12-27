@@ -3,13 +3,13 @@
 
 已有工程先看 film.json 并在副本上修改。新作按需求选画质，先试最能判断效果的机位。
 
-motion 工程直接读 `film.json` 的 actors，接地和跟拍由插件处理。模型和贴图放到 `media/`，额外造型与布景用 `lib/design.js`。预览和成片用同一套文件。
+普通新片优先用 `three.py make plan.json --out output/name.mp4`。motion 工程直接读 `film.json` 的 actors，接地和跟拍由插件处理。模型和贴图放到 `media/`，额外造型与布景用 `lib/design.js`。预览和成片用同一套文件。
 
 ## 先选运动方式
 
-能用关键姿态描述的整体运动用 [动作表](actors.md)。有一个 GLB 先用 `init shot --model "附件.glb" --draft`，多个主体可用 `init shot --plan plan.json --draft`，自建实体用 `init shot --example motion`。可以组合平移、转向、自动起落和回弹、固定轮轴 rollAxis 或指定半径 rollRadius 的滚动和跟拍。插件在内部调用 `direct(ctx,build)`，工程中无需写 scene.js。
+能用关键姿态描述的整体运动用 [动作表](actors.md)。模型用 model，自建实体用 parts，一份计划可混用。只在需要判断朝向时用 `init shot --model "附件.glb" --draft`，复杂编排可用 `init shot --plan plan.json --draft`。可以组合平移、转向、自动起落和回弹、固定轮轴 rollAxis 或指定半径 rollRadius 的滚动和跟拍。插件在内部调用 `direct(ctx,build)`，工程中无需写 scene.js。
 
-需要独立关节、形变或物理模拟时再按 [场景接口](scene.md) 写 seek。已有工程保留原先可用的代码。
+独立关节、形变或动作表无法描述的模拟才按 [场景接口](scene.md) 写 seek。新动作工程在 lib/director.json 选择 motion。额外添加的 scene.js 或 lib/motion.js 不会切换入口。自定义项目从 `init shot --example starter` 开始。若确需把新工程副本改为自写入口，应在副本准备 scene.js 后在 lib/director.json 显式指定 `{"entry":"scene"}`。没有入口配置的旧工程仍优先用已有 scene.js。
 
 ## 选定画质和主镜头
 

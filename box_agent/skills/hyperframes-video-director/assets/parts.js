@@ -1,0 +1,103 @@
+// Static geometry only. Motion, framing and contact stay with the director.
+import * as T from 'three';
+import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+function vector(label,v,n) {
+  if (!Array.isArray(v) || v.length!==n || !v.every(Number.isFinite))
+    throw Error(label+' needs '+n+' finite numbers');
+  return v;
+}
+
+// Keep planar cap UVs for photographs. Round only the two side rims.
+function cylinder(top,bottom,height,radius) {
+  if (!radius) return new T.CylinderGeometry(top,bottom,height,64);
+  if (top!==bottom || !Number.isFinite(radius) || radius<0 || radius>=Math.min(top,height/2))
+    throw Error('cylinder radius needs equal ends and must be smaller than the width and height halves');
+  const sides=64, steps=4;
+  const geo=new T.CylinderGeometry(top-radius,top-radius,height,sides,2*steps+1);
+  const {position,normal,uv}=geo.attributes;
+  for (let row=0;row<=2*steps+1;row++) {
+    const sign=row<=steps ? 1 : -1;
+    const angle=Math.max(steps-row,row-steps-1)*Math.PI/(2*steps);
+    const c=Math.cos(angle), s=Math.sin(angle);
+    const r=top-radius+radius*c, y=sign*(height/2-radius+radius*s);
+    for (let j=0;j<=sides;j++) {
+      const i=row*(sides+1)+j, x=normal.getX(i), z=normal.getZ(i);
+      position.setXYZ(i,x*r,y,z*r);
+      normal.setXYZ(i,x*c,sign*s,z*c);
+      uv.setY(i,.5+y/height);
+    }
+  }
+  return geo;
+}
+
+function geometry({shape,size,radius=0,profile}) {
+  if (shape==='lathe') {
+    if (!Array.isArray(profile) || profile.length<2)
+      throw Error('lathe needs a profile of [radius,y] pairs from bottom to top');
+    return new T.LatheGeometry(profile.map(p=>{
+      const [r,y]=vector('profile',p,2);
+      if (r<0) throw Error('negative profile radius');
+      return new T.Vector2(r,y);
+    }),64);
+  }
+  const dims={box:3,cylinder:3,cone:2,sphere:1,torus:2}[shape];
+  if (!dims) throw Error('shape must be box, cylinder, cone, sphere, torus or lathe');
+  const [a,b,c]=vector(shape+'.size',size,dims);
+  if (size.some(x=>x<=0)) throw Error('use positive dimensions, cone for a pointed tip');
+  switch (shape) {
+    case 'box':
+      if (!Number.isFinite(radius) || radius<0 || radius>Math.min(...size)/2)
+        throw Error('box radius must be between 0 and half the smallest side');
+      return radius ? new RoundedBoxGeometry(a,b,c,4,radius) : new T.BoxGeometry(a,b,c);
+    case 'cylinder': return cylinder(a,b,c,radius);
+    case 'cone': return new T.ConeGeometry(a,b,64);
+    case 'sphere': return new T.SphereGeometry(a,48,32);
+    case 'torus': return new T.TorusGeometry(a,b,16,64).rotateX(-Math.PI/2);
+  }
+}
+
+async function material(studio,{color='#ffffff',metalness,roughness,clearcoat,clearcoatRoughness,maps}) {
+  const options=maps ? await studio.maps(maps) : {};
+  for (const [key,value] of Object.entries({metalness,roughness,clearcoat,clearcoatRoughness})) {
+    if (value===undefined) continue;
+    if (!Number.isFinite(value) || value<0 || value>1) throw Error(key+' must be between 0 and 1');
+    options[key]=value;
+  }
+  const Material=clearcoat!==undefined || clearcoatRoughness!==undefined
+    ? T.MeshPhysicalMaterial : T.MeshStandardMaterial;
+  return new Material({color,roughness:options.roughnessMap?1:.4,...options});
+}
+
+export function builder({film,studio}) {
+  const cache=new Map();
+  return async ({id,parts})=>{
+    if (!Array.isArray(parts) || !parts.length) throw Error(id+': expected non-empty parts');
+    const group=new T.Group();
+    for (const [index,p] of parts.entries()) {
+      try {
+        const {at=[0,0,0],rotate=[0,0,0],count=1,step,material:name}=p;
+        if (!Number.isInteger(count) || count<1 || count>256) throw Error('count must be 1 to 256');
+        const origin=new T.Vector3(...vector('at',at,3));
+        const spacing=new T.Vector3(...vector('step',count>1?step:[0,0,0],3));
+        const rotation=vector('rotate',rotate,3).map(T.MathUtils.degToRad);
+        const geo=geometry(p);
+        if (name!==undefined) {
+          if (typeof name!=='string' || !Object.hasOwn(film.materials??{},name))
+            throw Error('unknown material '+name+'; define it in film.materials');
+          if (!cache.has(name)) cache.set(name,await material(studio,film.materials[name]));
+        }
+        const mat=name===undefined ? await material(studio,p) : cache.get(name);
+        for (let j=0;j<count;j++) {
+          const mesh=new T.Mesh(geo,mat);
+          mesh.position.copy(origin).addScaledVector(spacing,j);
+          mesh.rotation.set(...rotation);
+          group.add(mesh);
+        }
+      } catch (e) {
+        throw Error(id+'.parts['+index+']: '+e.message);
+      }
+    }
+    return group;
+  };
+}

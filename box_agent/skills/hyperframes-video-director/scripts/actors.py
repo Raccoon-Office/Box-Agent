@@ -1,5 +1,6 @@
 """Local inputs and authored rigid-body actions for the Three.js director."""
 import math
+import re
 from pathlib import Path
 
 
@@ -56,13 +57,42 @@ def tilt_keys(spec):
     return result
 
 
+def surface_inputs(value):
+    """The ground can use scalar PBR values alongside file-backed channels."""
+    if not isinstance(value,dict):
+        raise ValueError('surface expects an object')
+    maps=dict(value)
+    params={}
+    color=maps.get('color')
+    if isinstance(color,str) and color.startswith('#'):
+        if not re.fullmatch(r'#[0-9a-fA-F]{6}',color):
+            raise ValueError('surface.color: specify #RRGGBB or an image path')
+        params['color']=maps.pop('color')
+    for name in ('roughness','metalness'):
+        if name in maps and not isinstance(maps[name],str):
+            v=maps.pop(name)
+            if type(v) not in (float,int) or not 0<=v<=1:
+                raise ValueError(f'surface.{name}: specify 0 to 1 or an image path')
+            params[name]=v
+    return maps,params
+
+
 def prepare_actions(film):
+    # Leave existing map-only plans intact, including their cinema review stamp.
+    film.pop('surfaceValues',None)
+    if film.get('surface') is not None:
+        maps,params=surface_inputs(film['surface'])
+        if params:
+            film['surface']=maps if maps.keys()-{'repeat','flipY'} else None
+            film['surfaceValues']=params
     actors=film.get('actors')
     if not isinstance(actors,list) or not actors:
         raise ValueError('Keep a non-empty actors list in film.json. See references/actors.md.')
     for i,actor in enumerate(actors):
         if not isinstance(actor,dict):
             raise ValueError(f'actors[{i}]: expected an object')
+        if 'parts' in actor and 'model' in actor:
+            raise ValueError(f'actors[{i}]: choose parts or model, not both')
         for field in ('lift','turn'):
             spec=actor.get(field)
             if isinstance(spec,dict):
@@ -74,7 +104,7 @@ def prepare_actions(film):
 
 
 def motion_sources(settings,root):
-    """Collect only explicitly named local models and floor maps."""
+    """Collect explicitly referenced models and texture maps."""
     actors=settings.get('actors') if isinstance(settings,dict) else None
     if not isinstance(actors,list) or not actors or not all(isinstance(a,dict) for a in actors):
         raise ValueError('--plan expects a film with a non-empty actors list')
@@ -93,13 +123,39 @@ def motion_sources(settings,root):
                              'Use --assets DIR to specify the input directory, e.g. --assets .')
         sources[name]=source
 
+    def textures(field,maps):
+        if not isinstance(maps,dict):
+            raise ValueError(field+' expects a texture map')
+        for role in ('color','normal','roughness','metalness','ao','emissive'):
+            if role in maps:
+                add(field+'.'+role,maps[role],{'.jpg','.jpeg','.png','.webp'})
+
     for i,item in enumerate(actors):
         if 'model' in item:
             add(f'actors[{i}].model',item['model'],{'.glb'})
-    surface=settings.get('surface',{})
-    if not isinstance(surface,dict):
-        raise ValueError('surface expects a texture map')
-    for role in ('color','normal','roughness','metalness','ao','emissive'):
-        if role in surface:
-            add('surface.'+role,surface[role],{'.jpg','.jpeg','.png','.webp'})
+        if not isinstance(item.get('parts',[]),list):
+            raise ValueError(f'actors[{i}].parts must be a list')
+        for j,part in enumerate(item.get('parts',[])):
+            field=f'actors[{i}].parts[{j}]'
+            if not isinstance(part,dict):
+                raise ValueError(field+' must be an object')
+            if 'material' in part:
+                name=part['material']
+                materials=settings.get('materials',{})
+                if not isinstance(name,str) or not isinstance(materials,dict) or not isinstance(materials.get(name),dict):
+                    raise ValueError(field+': use a name defined in materials')
+                part=materials[name]
+                field='materials.'+name
+            textures(field+'.maps',part.get('maps',{}))
+    maps,_=surface_inputs(settings.get('surface',{}))
+    textures('surface',maps)
+    if 'audio' in settings or 'references' in settings:
+        from assemble import AUDIO,VIDEO,IMAGES
+        for field,formats in [('audio',AUDIO.keys() | VIDEO.keys()),('references',IMAGES)]:
+            entries=settings.get(field,[])
+            if not isinstance(entries,list):
+                raise ValueError(field+' must be a list')
+            for i,entry in enumerate(entries):
+                if isinstance(entry,dict) and 'file' in entry:
+                    add(f'{field}[{i}].file',entry['file'],formats)
     return sources

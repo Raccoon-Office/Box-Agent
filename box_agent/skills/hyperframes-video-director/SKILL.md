@@ -18,13 +18,13 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 | 设计镜头、引导视线 | 比较前后保留参照，看不清细节或空间关系再换景别或角度。见 `references/shots.md`。 |
 | 连续动作、电影化转场 | 沿动作、轮廓或遮挡切镜，避免反复闪白淡黑。二维关节与跨镜衔接用 `await continuity(c)`，见 `references/continuity.md`。 |
 | 物理实验、数学公式、讲解 | 优先 HTML 动画，图形、公式和读数共用计算结果，见 `references/hyperframes-render.md`。 |
-| 3D 物件、GLB、模拟实拍、产品 | 默认写实和真实材质贴图。按下方「三维动作」先做动作预览。编排、跟拍、布景和导出只读 `references/actors.md`。 |
+| 3D 物件、GLB、模拟实拍、产品 | 默认写实和真实材质贴图。按下方「三维动作」用 make 编排与导出。 |
 | 独立关节、网格形变、已有自定义三维工程 | 见 `references/three.md`。用户要求 Blender 时按 `references/blender.md` 探测本机，不可用就跳过。 |
 | 原片剪辑、字幕、合成 | 先看原片和音轨。保留同期声时在 shots 中直接写原片 file、in 和 duration，按原时间戳同步裁切，无需拆音轨或补偿起点差。常规字幕用 overlays 中的 text 图层，直接保留文字和起止时间。导出后对照 soundAfterSilence（静音结束时刻）和动作帧。按 `references/assembly.md` 写 `film/timeline.json`，分层见 `references/motion.md`。用 `"$BOX_AGENT_PYTHON" "scripts/produce.py" film --out film/movie-01`。 |
 | 网页、实操演示 | 录制原页面和操作，保留原动画，见 `references/recording.md`。 |
 | 明确要求相册、幻灯片或逐页图文 | 见 `references/slides.md`。动效用 `assets/slides.js`，静图按时切换。 |
 
-先做低成本预览。二维抽关键帧，剪辑看切点两侧，三维检查主体动作、镜头、遮挡和光照。电影版在正式渲染前仍要完整预览。长渲染放后台，先做其他独立工作。
+二维先抽关键帧做低成本预览，剪辑看切点两侧，三维用成片拼图检查动作、镜头、遮挡和光照。电影版在正式渲染前仍要完整预览。长渲染放后台，先做其他独立工作。
 
 生图计费由宿主确认。不可用时说明并选现有素材或绘制。通常 1080p、30 帧，画幅和时长按平台与内容定。
 
@@ -34,20 +34,24 @@ keywords: [分镜, 剪辑, 配音, 字幕, 宣传片, 动图, videos, animation,
 
 ## 三维动作
 
-物件整体运动直接编排 `shot/film.json`。引擎自动居中、接地、跟拍和逐帧检查。动作工程只改 film.json、lib/design.js 和素材。不要新建 scene.js，它会覆盖内置场景。先完成用户要求的动作，再修饰布景。
+**普通三维新片优先用内置编排。** 写一份 plan.json，在同目录运行 make，再看成片拼图。用用户要求的输出名。要可编辑工程就加 --archive。常规镜头按这里即可，先不建工程、读参考文档或单独测试环境。默认 detail，不填 quality。
 
-1. 在任务目录选一条命令建新工程。一个 GLB 用 `"$BOX_AGENT_PYTHON" "scripts/three.py" init shot --model "附件.glb" --draft`，先看 shot/draft/review-01.jpg 判断原始朝向。多个模型用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --plan plan.json --draft`。自建主体用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --example motion`，在 shot/lib/design.js 的 build 里按 id 返回造型。
-2. 直接改 film.json 的规格和 actors。每个主体一项，把用户的动词按时间写成平移 path、离地 lift 和转角 turn。保留实际 model 文件名，自建主体省略 model。下面一项演示部件移到装配位，转向后落稳。
+`"$BOX_AGENT_PYTHON" "scripts/three.py" make plan.json --out output/name.mp4 --archive`
 
 ```json
-{"id":"part","model":"部件.glb","size":1.2,
- "path":[[0,-2,0],[2,0,0,"out"]],"lift":[[0,0.7],[2,0.7],[3,0,"in"]],
- "turn":[[0,0,-60,0],[2,0,0,0,"smooth"]]}
+{"width":1280,"height":720,"fps":24,"duration":4,
+ "actors":[{"id":"part","size":1,"parts":[
+   {"shape":"box","size":[1,0.35,0.6],"radius":0.06,"color":"#335c6b","metalness":0.4},
+   {"shape":"sphere","size":[0.2],"at":[0,0.28,0],"color":"#efd4ab"}],
+   "path":[[0,-1,0],[2,0,0,"out"]],"turn":[[0,0,0,0],[3,0,90,0,"smooth"]]}],
+ "view":[[0,26,19,0.7],[3.6,5,12,0.9,"smooth"]]}
 ```
 
-3. 跳起用 `"lift":{"type":"jump","start":1,"end":3,"height":0.6}`。落下用 drop，回弹次数填 rebounds。下倾用 `"turn":{"lower":"-X","keys":[[0,0],[1,25],[2,0]]}`，按原模型朝向替换要压低的那一端。固定轴滚动用 rollAxis 配直线路径，任意方向滚动填 rollRadius。用 view 运镜，surface 绑定地面贴图。无需另写求解器、相机或场景入口。
-4. 执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/look-01`。核对 subjectMotion 的路程、转角和落地次数，多物体还要看从左、从近数的名次。要倾斜时看 peakTilt 帧，核对提示里实际压低的一侧与目标部件。展示某一面时查 endAzimuth 和尾帧。方向或先后有误就改动作表重新预览。用 lighting 打光，额外布景放在 lib/design.js 的 decorate 中。确认台面高度与 groundY 一致。
-5. 草稿里主体、材质、动作和镜头都符合要求，就去掉 `--draft` 完整预览，核对后执行 `render`，复看成片并交付。调整细节前保留最近能运行的 film.json 和 lib。新改动让画面变差或脚本跑不通时，回到可用版本，只修仍未满足的要求。
+- 每个整体一个 actor。附件 GLB 用 `"model":"原始路径.glb"` 替换 parts。自己搭造型就组合 parts，局部位置 at，三轴角度 rotate。size 填 box 长高深、sphere 半径、cylinder 顶半径底半径高度、cone 底半径高度、torus 环半径管半径。默认都以 Y 向上，圆环平放，竖立加 `"rotate":[90,0,0]`。重复件写 count 和 step 三维间距。actor.size 是整体最长边。
+- 部件用 `"maps":{"color":"颜色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg"}`。地面在顶层 surface 填相同贴图字段和 `"repeat":[32,32]`，纯色用 groundColor。素材路径相对计划。box 和等径 cylinder 加较小的 radius 倒圆角。金属用 metalness、roughness，光亮涂层加 `"clearcoat":1,"clearcoatRoughness":0.12`。可复用材质和灯光见 `references/actors.md`。
+- 动作用 path [秒,X,Z]、turn [秒,X角,Y角,Z角]、lift [秒,离地高度]。跳起用 `"lift":{"type":"jump","start":1,"end":3,"height":0.6}`，落下用 drop，回弹次数填 rebounds。转动用度，最后一帧略早于片长。直线滚动只填原模型轴向 rollAxis（x、y 或 z）和 path，末行加 `"out"` 减速，自动对齐、测半径和旋转，无需叠加 turn。自由滚动用 rollRadius。view [秒,方位角,仰角,占比] 自动跟拍，固定镜头用一行 view 加顶层 `"lockCamera":true`。
+- make 已逐帧预检、渲染、解码和校验。用 inspect_images 一次看命令末尾的所有成片拼图，结合输出的 subjectMotion 核对用户要求。达标就交付指定 MP4 和可选的 -source.zip。无需另写场景、查看器、检查或打包脚本。确有问题时直接改计划或工程，用 `make plan.json` 或 `make 工程目录` 配新 --out 和 --archive 重做，保留前版。
+- 需要先判断模型朝向时用 `init shot --model "附件.glb" --draft` 看各面，再用原始附件和计划 make。要预览复杂编排用 `init shot --plan plan.json --draft`。只有复杂造型需要手写时，`init shot --example motion` 后在 lib/design.js 建模，动作仍在 film.json。电影版按 `references/three.md` 完整预览、看图记录后再 render。
 
 ## 独立绘制
 
@@ -90,7 +94,7 @@ async ({canvas,images,event,contact}) => {
 
 预览和成片都用 inspect_images 同看全景与 DETAIL 局部。按播放尺寸对齐同一动作前、中、后的主体和参照物，检查部件连接、接触点、遮挡和切点衔接。整图推拉和装饰动效不能代替主体动作。缺局部用 --focus 和 --from-preview 复用原帧。抽帧未覆盖所需片段时，用 read_video 补看画面。它不处理音频。
 
-- `three.py render` 已逐帧解码并检查规格。比对 review.json 的 subjectMotion 和解码拼图，逐项确认题目要求。动作表工程按 projectFiles 交付，无需补写场景、查看器或重复检查脚本。额外试验放在另一目录，保留导出时的工程。
+- `three.py make` 和 `three.py render` 已逐帧解码并检查规格。对照命令输出的 subjectMotion 和解码拼图确认动作，详情见 review.json。动作表工程按 projectFiles 交付，无需补写场景、查看器或重复检查脚本。额外试验放在另一目录，保留导出时的工程。
 - 使用 `scripts/render.py` 首次导出时按连续动作加 `--expect-motion 起秒 止秒`，避开切点和停顿。整片静止可用 `--allow-still`。查退出状态、issues、warnings。按 verification 修复 failed，复用通过项，补查 needs_review 和缺项。motion 只测帧差。先用已有报告和相邻帧核对动作、声音与读数。自写检查报错时，分清是成片有误还是检查方法失效。若同一检查反复报错，改用原始画面、声音或时间戳交叉核实，保留已导出的版本，说明仍未核实的部分。不要放宽标准。
 - 看成片拼图，核对切点、文字、读数。数据动画用同一组数值绘制图形和标签，核对合计、最大位数和片尾所需内容，检查最后一帧是否仍然可读。试听关键动作，未听要说明。只换声音用 `--reuse-video 原片.mp4`，动作时刻改变需重绘。见 `references/finish.md`。
-- 交付可编辑工程时保留场景代码、时间线、素材和实际重建命令。用户指定成片路径时，把核对过的成片复制到该路径，并确认文件可用。直接调用插件的渲染和检查脚本，无需复制到工程里改写。独立绘制用 `"$BOX_AGENT_PYTHON" "scripts/package.py" film --scene scene.json --out source.zip`，时间线省去 --scene。其他素材见 `references/package.md`。
+- 交付可编辑工程时保留场景代码、时间线、素材和实际重建命令。用户指定路径时直接导出到该路径。若后来修订，再把核对过的新版交付到指定位置。直接调用插件的渲染和检查脚本，无需复制到工程里改写。独立绘制用 `"$BOX_AGENT_PYTHON" "scripts/package.py" film --scene scene.json --out source.zip`，时间线省去 --scene。其他素材见 `references/package.md`。

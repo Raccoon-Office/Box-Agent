@@ -1,16 +1,25 @@
 # 用动作表编排三维镜头
 
-动作、跟拍、打光和贴图均可写在 film.json，用合法 JSON，小数写 0.5。只有自建模型和额外布景才需要改 lib/design.js。保留内置入口，添加 scene.js 会改用自定义场景，丢失自动接地和跟拍。
+动作、跟拍、打光和贴图都能写成 JSON，小数写 0.5。新工程默认内置编排，选择保存在 lib/director.json。只需制作计划。编辑已有工程时改 film.json，保留原来的入口。
 
-## 出第一版
+## 普通新片
+
+用一份 plan.json 定义所有主体、镜头和素材。在计划旁运行 `"$BOX_AGENT_PYTHON" scripts/three.py make plan.json --out output/name.mp4 --archive`，换成指定文件名。输出目录不存在时自动创建。需要归档才传 --archive。该命令按精细版逐帧预检、渲染、解码复查，输出 MP4、同名 -project 工程目录和可选的 -source.zip。一次 inspect_images 复看命令列出的成片拼图和主体动作。达标就交付。确有问题时，修复计划再导出到新文件名。已经有精细版动作工程时用 `three.py make 工程目录 --out output/revised.mp4 --archive`，直接用目录下的 film.json、lib 和 media。电影版、需要手写造型或独立音轨时按下节分步制作。
+
+- `model` 直接载入附件 GLB。无附件的实体用 `parts` 组合。每个部件给 shape、size，选填局部中心 at 和 rotate 三轴角度，Y 向上，原点以造型方便为准。自动按整体包围盒居中、缩放和接地。多个部件组成一个运动整体。重复排列用 count 和 step，例如 `"count":4,"step":[0,0.1,0]`。
+- box 填 [宽,高,深]，可加圆角 radius。sphere 填 [半径]。cylinder 填 [顶半径,底半径,高]，cone 填 [底半径,高]。torus 填 [环半径,管半径]，默认轴向和圆柱一致，平放在 XZ 面，竖立用 `"rotate":[90,0,0]`。等径圆柱可用 radius 倒圆角，须小于半径和一半高度。回转体用 lathe 和 profile，由底向顶写 [半径,Y] 点列，端点半径 0 可封底封顶。
+- 单个部件可写 color、metalness、roughness、clearcoat（透明亮漆强度）、clearcoatRoughness（亮漆粗糙度）及 maps，数值范围 0 到 1，或用 `"material":"名称"` 引用顶层 materials 中同名的整组参数。例如 `"materials":{"oak":{"maps":{"color":"纹理.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[2,1]}}}`。只复制使用的材质贴图。贴图为相对计划的文件路径，或用 --assets 指定共同目录。地面贴图放顶层 surface。groundColor 为地面底色，无纹理时也可直接调色。灯光用 lighting，fog 为非负雾密度，0 关闭。
+- `"lockCamera":true` 配一行 view 固定机位，按各主体轨迹和起落时间一次取景。不要再添加运镜行。缺省会随物体位置调整构图。
+
+## 分步编辑或先看角度
 
 新片默认 `detail`。用户要求电影级、广告大片、精密特写或最高画质时用 `cinema`，先按 [素材要求](art.md) 填写记录。已有工程沿用原档位。以下命令在任务目录执行，脚本用技能提供的完整路径，PowerShell 用 `& "$env:BOX_AGENT_PYTHON"`。
 
-- **单个 GLB**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --model "附件.glb" --draft` 看模型各面和原始尺寸。打开 shot/film.json，保留 model，改写主体动作和相机路径并核对规格。其他贴图复制到 shot/media/ 后按下文绑定。填了 model 就直接加载附件，不会调用 build。纯导入工程的 lib/design.js 只用 decorate 搭布景。
+- **判断原模型朝向**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --model "附件.glb" --draft` 看模型各面和原始尺寸。打开 shot/film.json，保留 model，改写主体动作和相机路径并核对规格。其他贴图复制到 shot/media/ 后按下文绑定。填了 model 就直接加载附件，不会调用 build。纯导入工程的 lib/design.js 只用 decorate 搭布景。
 - **多模型或现成计划**。在素材旁写 plan.json，按下例替换规格、动作和文件名。执行 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --plan plan.json --draft`。命令创建全新工程，复制指定的内嵌材质 GLB 和地面贴图到 media/，渲染 shot/draft/。路径可含子目录，用正斜线。如果计划在 output/、素材在任务根目录，从任务根目录运行 `init output/shot --plan output/plan.json --assets . --draft`。无需先建目录或写 JS。
-- **自己建模**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --example motion`，按需求修改 shot/film.json 和 shot/lib/design.js。将模型所用的其他素材复制到 shot/media/。替换示意物后执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/draft-01`。
+- **手写复杂造型**。用 `"$BOX_AGENT_PYTHON" scripts/three.py init shot --example motion`，按需求修改 shot/film.json 和 shot/lib/design.js。将模型所用的其他素材复制到 shot/media/。替换示意物后执行 `"$BOX_AGENT_PYTHON" scripts/three.py preview shot --draft --out shot/draft-01`。
 
-`size` 是物体原始包围盒最长边缩放后的长度，默认 1。水平面高度 `groundY` 默认 0。地面有贴图时在 film 顶层放 `"surface":{"color":"底色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[32,32]}`，地面宽、深各 80 单位，repeat 为两个方向的平铺次数。
+`size` 是物体原始包围盒最长边缩放后的长度，默认 1。水平面高度 `groundY` 默认 0。地面有贴图时在 film 顶层放 `"surface":{"color":"底色.jpg","normal":"法线.jpg","roughness":"粗糙度.jpg","repeat":[32,32]}`，地面宽、深各 80 单位，repeat 为两个方向的平铺次数。也可用纯色 `"surface":{"color":"#dcd7ce","roughness":0.6}`，按需要单独替换任一贴图通道。颜色用 #RRGGBB，roughness 和 metalness 用 0 到 1 的数值。
 
 **先判断原模型的朝向**。`--model --draft` 的拼图只移动相机。黄色标注 from 是机位，两侧的 LEFT 和 RIGHT 指出画面左右对应的轴。review.json 的 inspectionViews 给出对应帧和方向。+Z、+X、−Z、−X 分别对应 view 方位角 0、90、180、270。看清长边和突出部件后把 view 改成实际镜头。
 

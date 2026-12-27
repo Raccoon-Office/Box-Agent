@@ -76,6 +76,177 @@ def init_motion(tmp_path):
     return root
 
 
+def test_motion_entry_survives_replaced_plan_and_stray_scripts(tmp_path):
+    root = init_motion(tmp_path)
+    plan = dict(width=160, height=90, duration=1, fps=8, samples=1,
+                actors=[dict(id='box', path=[[0, 0, 0], [.75, 1, 0]])])
+    (root / 'film.json').write_text(json.dumps(plan))
+    stray = "throw Error('wrong director');"
+    for name in ('scene.js', 'lib/motion.js'):
+        (root / name).write_text(stray)
+
+    preview = run(root, 'look', action='preview')
+    movie = run(root, 'movie')
+    for report in (preview, movie):
+        assert report['entry'] == 'motion'
+        assert report['subjectMotion'][0]['travel'] == 1
+        assert any('scene.js' in issue['reason'] and 'lib/motion.js' in issue['reason']
+                   for issue in report['findings'] if issue['level'] == 'warning')
+    assert set(movie['projectFiles']) == {'film.json', 'lib/design.js', 'lib/director.json'}
+    assert all((root / name).read_text() == stray for name in ('scene.js', 'lib/motion.js'))
+
+
+def test_motion_default_and_explicit_custom_route(tmp_path):
+    root = tmp_path / 'default'
+    subprocess.run([PYTHON, THREE, 'init', root], check=True, capture_output=True)
+    entry = root / 'lib/director.json'
+    assert json.loads(entry.read_text()) == {'entry': 'motion'}
+    assert not (root / 'scene.js').exists()
+    entry.write_text('{"entry":"unknown"}')
+    result = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True)
+    assert result.returncode != 0 and 'director.json' in result.stderr
+    entry.write_text('{"entry":"scene"}')
+    project(root, actors=[dict(id='extra', lift={'type': 'invalid'})])
+    assert run(root, 'custom', action='preview')['entry'] == 'scene'
+    other = tmp_path / 'starter'
+    subprocess.run([PYTHON, THREE, 'init', other, '--example', 'starter'], check=True, capture_output=True)
+    assert (other / 'scene.js').is_file()
+
+
+def test_motion_make_validates_decoded_frames_and_reopens_from_archive(tmp_path):
+    inputs = tmp_path / '素材'
+    inputs.mkdir()
+    asset = offset_model(inputs)
+    Image.new('RGB', (8, 8), '#a47554').save(inputs / 'grain.jpg')
+    (inputs / 'unrelated.txt').write_text('unrelated')
+    plan = tmp_path / 'plan.json'
+    conf = dict(width=160, height=90, duration=1, fps=8, samples=1,
+                materials={'wood': {'maps': {'color': 'grain.jpg'}}},
+                actors=[dict(id='import', model=asset.name, path=[[0, -1, 0]]),
+                        dict(id='parts', parts=[
+                            {'shape': 'box', 'size': [1, .5, .8], 'radius': .05, 'material': 'wood'},
+                            {'shape': 'cylinder', 'size': [.2, .3, .25], 'at': [0, .4, 0], 'color': '#bb3355'},
+                        ], path=[[0, 1, 0]], turn=[[0,0,0,0], [.75,0,90,0]])])
+    plan.write_text(json.dumps(conf))
+    output = tmp_path / 'new folder' / 'show.mp4'
+    cmd = [PYTHON, THREE, 'make', plan, '--assets', inputs, '--out', output, '--archive']
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    review = output.parent / 'show-project' / 'render'
+    report = json.loads((review / 'review.json').read_text())
+    assert output.stat().st_size and (review / 'review-01.jpg').is_file()
+    assert report['mode'] == 'encoded' and report['status'] == 'inspect-images'
+    assert report['framesChecked'] == report['stateFramesChecked'] == 8
+    assert report['entry'] == 'motion' and report['subjectMotion'][1]['rotationDeg'] == pytest.approx(90)
+    assert set(report['loadedMedia']) == {asset.name, 'grain.jpg'}
+    saved = output.read_bytes()
+    assert subprocess.run(cmd, capture_output=True).returncode != 0 and output.read_bytes() == saved
+    unpacked = tmp_path / 'unpacked'
+    with ZipFile(output.with_name('show-source.zip')) as z:
+        assert set(z.namelist()) == set(report['projectFiles'])
+        assert 'media/unrelated.txt' not in z.namelist()
+        z.extractall(unpacked)
+    replay = run(unpacked, 'movie')
+    assert replay['entry'] == 'motion' and replay['subjectMotion'] == report['subjectMotion']
+
+
+def test_motion_parts_use_consistent_axis_finish_and_surface_inputs(tmp_path):
+    plan = tmp_path / 'plan.json'
+    Image.new('RGB', (4, 4), '#8080ff').save(tmp_path / 'n.png')
+    settings = dict(width=160, height=112, fps=8, duration=1, samples=1,
+                    surface=dict(color='#908080', normal='n.png', roughness=.6, metalness=0),
+                    actors=[dict(id='cap', parts=[
+                        dict(shape='cylinder', size=[.4, .4, .15], radius=.02,
+                             color='#334488', clearcoat=.8, clearcoatRoughness=.12),
+                        dict(shape='torus', size=[.45, .05], at=[0, .12, 0], count=2, step=[0, .12, 0])
+                    ], path=[[0, -.25, 0], [.875, .25, 0]])])
+    plan.write_text(json.dumps(settings))
+    movie = tmp_path / 'item.mp4'
+    result = subprocess.run([PYTHON, THREE, 'make', plan, '--out', movie, '--archive'],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = tmp_path / 'item-project'
+    report = json.loads((root / 'render/review.json').read_text())
+    assert report['subjectSizes'][0]['original'] == pytest.approx([1, .365, 1], abs=1e-5)
+    assert report['loadedMedia'] == ['n.png']
+    assert 'package.py' not in result.stdout and '成片 item.mp4' in result.stdout
+    assert 'item-project/render/review-01.jpg' in result.stdout and 'item-source.zip' in result.stdout
+    (root / 'lib/design.js').write_text("""
+export function decorate({scene},{ground}) {
+  if (ground.material.roughness!==.6 || ground.material.color.getHex()!==0x908080 ||
+      !ground.material.normalMap) throw Error('surface values missing');
+  scene.onBeforeRender=()=>{
+    let matches=0;
+    scene.traverse(obj=>{
+      if (obj.material?.clearcoat===.8 && obj.material.clearcoatRoughness===.12) matches++;
+    });
+    if (matches!==1) throw Error('finish missing');
+  };
+}
+""")
+    (root / 'timeline.json').write_text('unrelated')
+    updated = tmp_path / 'updated.mp4'
+    rerun = subprocess.run([PYTHON, THREE, 'make', root, '--out', updated, '--archive'],
+                           cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+    assert updated.stat().st_size and movie.is_file()
+    with ZipFile(tmp_path / 'updated-source.zip') as z:
+        assert z.read('lib/design.js') == (root / 'lib/design.js').read_bytes()
+        assert set(z.namelist()) == set(report['projectFiles'])
+
+
+def test_motion_surface_accepts_untextured_material_and_rejects_unsafe_files(tmp_path):
+    plan = tmp_path / 'plan.json'
+    job = dict(width=160, height=90, duration=1, fps=8, samples=1,
+               actors=[dict(id='basic', parts=[dict(shape='box', size=[1, .4, 1])],
+                            path=[[0, -.6, 0], [.75, .6, 0]])])
+    for i, val in enumerate(({'roughness': '../x.jpg'}, {'color': '#not-a-colour'}, {'roughness': 1.5})):
+        plan.write_text(json.dumps(dict(job, surface=val)))
+        output = tmp_path / f'bad-{i}.mp4'
+        error = subprocess.run([PYTHON, THREE, 'make', plan, '--out', output],
+                               capture_output=True, text=True, timeout=60)
+        assert error.returncode and 'surface.' in error.stderr and not output.exists()
+    plan.write_text(json.dumps(dict(job, surface=dict(color='#f1eada', roughness=.8))))
+    movie = tmp_path / 'solid.mp4'
+    result = subprocess.run([PYTHON, THREE, 'make', plan, '--out', movie],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0 and movie.is_file(), result.stdout + result.stderr
+
+
+def test_motion_locked_camera_keeps_projected_background_still_over_a_jump(tmp_path):
+    root = init_motion(tmp_path)
+    settings = dict(width=160, height=90, duration=2, fps=12, samples=1, lockCamera=True,
+                    actors=[dict(id='bead', parts=[dict(shape='sphere', size=[.5])],
+                                 lift={'type': 'jump', 'start': .25, 'end': 1.75, 'height': 1.5})])
+    (root / 'film.json').write_text(json.dumps(settings))
+    (root / 'lib/design.js').write_text("""
+export function decorate({scene,camera}) {
+  let first;
+  scene.onBeforeRender=()=>{
+    const state=camera.matrixWorld.elements.toString();
+    if (first && first!==state) throw Error('camera moved');
+    first=state;
+  };
+}
+""")
+    report = run(root, 'jump')
+    assert report['subjectMotion'][0]['clearance'] == [0, 1.5]
+    assert report['subjectMotion'][0]['landings'] == [21]
+
+
+def test_motion_make_does_not_downgrade_or_publish_a_failed_job(tmp_path):
+    plan = tmp_path / 'plan.json'
+    data = dict(width=160, height=90, duration=1, fps=8, samples=1,
+                actors=[dict(id='fixed', parts=[dict(shape='sphere', size=[.5])])])
+    path = tmp_path / 'out.mp4'
+    cmd = [PYTHON, THREE, 'make', plan, '--out', path, '--archive']
+    for quality, error in [('cinema', '--review'), ('detail', 'no movement')]:
+        plan.write_text(json.dumps(dict(data, quality=quality)))
+        fail = subprocess.run(cmd, text=True, capture_output=True, timeout=60)
+        assert fail.returncode != 0 and error in fail.stderr + fail.stdout
+        assert not path.exists() and not (tmp_path / 'out-source.zip').exists()
+
+
 def test_motion_compiles_jump_and_drop_with_frame_aligned_contacts(tmp_path):
     root = init_motion(tmp_path)
     assert not (root / 'scene.js').exists() and not (root / 'lib/motion.js').exists()
@@ -261,6 +432,28 @@ def test_motion_plan_copies_only_selected_inputs_and_keeps_cinema_review(tmp_pat
     assert subprocess.run(cmd, capture_output=True).returncode != 0
 
 
+def test_motion_plan_collects_reference_and_audio_files_without_scanning_directories(tmp_path):
+    plan = tmp_path / 'plan.json'
+    image = tmp_path / 'match.png'
+    Image.new('RGB', (4, 4), '#333333').save(image)
+    audio = tmp_path / 'cue.wav'
+    audio.write_bytes(b'only copied by init')
+    (tmp_path / 'unrelated.wav').write_bytes(b'unrelated')
+    settings = dict(actors=[dict(id='a', parts=[dict(shape='sphere', size=[.5])])],
+                    references=[dict(file=image.name, time=0)], audio=[dict(file=audio.name, time=0)])
+    root = tmp_path / 'shot'
+    command = [PYTHON, THREE, 'init', root, '--plan', plan]
+    for field in ('references', 'audio'):
+        ref = settings[field][0]
+        plan.write_text(json.dumps(dict(settings, **{field: [dict(ref, file='../'+ref['file'])]})))
+        failed = subprocess.run(command, capture_output=True, text=True)
+        assert failed.returncode and f'{field}[0].file' in failed.stderr and not root.exists()
+    plan.write_text(json.dumps(settings))
+    subprocess.run(command, capture_output=True, check=True)
+    assert {f.name for f in (root / 'media').iterdir()} == {image.name, audio.name}
+    assert (root / 'media/cue.wav').read_bytes() == audio.read_bytes()
+
+
 def offset_model(tmp_path):
     # One off-centre, nested mesh. The stock placeholder must not be used.
     triangle = struct.pack('<9f', -1,0,0, 1,0,0, 0,1,0)
@@ -291,7 +484,8 @@ def test_motion_archive_reopens_with_the_rendered_files_only(tmp_path):
                   actors=[dict(id='part', model=model.name, turn=[[0,0,0,0],[1,0,45,0]])])
     (root / 'film.json').write_text(json.dumps(config))
     report = run(root, 'movie')
-    assert set(report['projectFiles']) == {'film.json','lib/design.js','lib/part.js','media/'+model.name}
+    assert set(report['projectFiles']) == {'film.json','lib/design.js','lib/director.json',
+                                           'lib/part.js','media/'+model.name}
     archive = tmp_path / 'source.zip'
     subprocess.run([PYTHON, THREE.with_name('package.py'), root, '--include', *report['projectFiles'],
                     '--out', archive], check=True, capture_output=True, timeout=20)
@@ -344,8 +538,11 @@ def test_motion_inspection_starts_from_supplied_geometry_and_reports_its_size(tm
     unused = run(root, 'unused', action='preview', extra=['--draft'])
     assert any(x['level'] == 'warning' and 'decorate' in x['reason'] and 'design.js' in x['reason']
                for x in unused['findings'])
-    # A custom entry still takes precedence when the author deliberately adds one.
+    # A new model project keeps its chosen entry. Unmarked older projects
+    # still resolve their custom module before the bundled director.
     (root / 'scene.js').write_text("export function create() { throw Error('custom entry'); }")
+    assert run(root, 'pinned', action='preview', extra=['--draft'])['entry'] == 'motion'
+    (root / 'lib/director.json').unlink()
     assert 'custom entry' in failed_preview(root)
 
 

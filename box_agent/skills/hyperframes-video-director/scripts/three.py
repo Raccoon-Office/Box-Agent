@@ -1,4 +1,5 @@
-"""Plugin usage: three.py init PROJECT [--example NAME | --model PART.glb | --plan PLAN.json] [--draft]
+"""Plugin usage: three.py make PLAN.json --out OUTPUT.mp4 [--archive] for a detail motion plan.
+Or: three.py init PROJECT [--example NAME | --model PART.glb | --plan PLAN.json] [--draft]
 Use preview PROJECT --out NEW_DIRECTORY before render PROJECT --out NEW_DIRECTORY.
 Cinema render also requires --review REVIEWED_PREVIEW. See references/three.md.
 Use only for a Three.js project. Canvas drawing selects the host browser internally.
@@ -40,6 +41,23 @@ def read_settings(path):
             reason=f'JSON 小数点前要有数字，把 {bad[0]} 写成 {fixed}，同时检查其余小数'
         raise ValueError(f'{path.name} line {exc.lineno}, column {exc.colno}: {reason}') from None
 
+def project_entry(project):
+    # The plan and the shape module are routinely replaced wholesale. Keep
+    # the choice of director separate, including in the editable archive.
+    path=project/'lib/director.json'
+    if not path.is_file():
+        return 'scene' if (project/'scene.js').is_file() else 'motion'
+    if not path.resolve().is_relative_to(project.resolve()):
+        raise ValueError('lib/director.json must be inside the project')
+    config=read_settings(path)
+    entry=config.get('entry') if isinstance(config,dict) else None
+    if entry not in ('motion','scene'):
+        raise ValueError('lib/director.json: use {"entry":"motion"} or {"entry":"scene"}')
+    if entry=='scene' and not (project/'scene.js').is_file():
+        raise ValueError('lib/director.json selects scene but scene.js is missing. Use entry "motion" for actors.')
+    return entry
+
+
 def read_film(project,quality=None):
     f=read_settings(project/'film.json')
     mode=quality or f.get('quality','detail')
@@ -62,7 +80,7 @@ def read_film(project,quality=None):
     if not f['frames']:
         raise ValueError('Duration less than one frame')
     f['duration']=f['frames']/f['fps']
-    if not (project/'scene.js').is_file():
+    if project_entry(project)=='motion':
         from actors import prepare_actions
         prepare_actions(f)
     for start,end in f.get("sharp",[]):
@@ -89,14 +107,14 @@ def tool(name):
         raise ValueError('Missing '+name+' in Raccoon video runtime')
     return path
 
-def resolve_route(url,project):
+def resolve_route(url,project,entry=None):
     u=urlparse(url)
     if u.scheme!='https' or u.netloc!='studio.invalid':
         raise ValueError('External request blocked')
     name=unquote(u.path).lstrip('/')
-    if name in ('runtime.js','studio.js') or name.startswith('vendor/'):
+    if name in ('runtime.js','studio.js','parts.js') or name.startswith('vendor/'):
         root=ASSETS
-    elif name in ('scene.js','lib/motion.js') and not (project/'scene.js').is_file():
+    elif name in ('scene.js','lib/motion.js') and (entry or project_entry(project))=='motion':
         # Motion plans use the plugin's director. A custom scene still owns
         # its entire module tree, including its own lib/motion.js.
         root=ASSETS/'examples/motion'
@@ -206,14 +224,22 @@ def shoot(project,film,review,software,record,*,preflight=False):
     from PIL import Image
     problems=[]
     loaded=set()
+    entry=project_entry(project)
     sources={'film.json'}
+    if (project/'lib/director.json').is_file():
+        sources.add('lib/director.json')
+    if not preflight and entry=='motion':
+        unused=[name for name in ('scene.js','lib/motion.js') if (project/name).is_file()]
+        if unused:
+            review.issue('内置编排已生效，未执行 '+', '.join(unused)+
+                         '。动作和镜头请改 film.json，造型和布景用 lib/design.js。',0,'warning')
     def resolve(route):
         url=route.request.url
         if url==HOST+'/':
             route.fulfill(content_type='text/html',body=HTML)
             return
         try:
-            file=resolve_route(url,project)
+            file=resolve_route(url,project,entry)
             route.fulfill(content_type=MIME[file.suffix[1:].lower()],path=str(file))
             if file.is_relative_to(project/'media'):
                 loaded.add(file.relative_to(project/'media').as_posix())
@@ -253,12 +279,14 @@ def shoot(project,film,review,software,record,*,preflight=False):
             except Exception:
                 fail_fast(0)
                 raise
+            meta['entry']=entry
             meta['browser']=browser_name
             meta['captureSize']=[w,h]
             meta.update(quality=film['quality'],renderSize=[rw,rh],samples=samples,
                         captureFormat='png' if review.preview or film['losslessCapture'] else 'jpeg')
-            print(browser_name,'Three.js',meta['revision'],meta['gpu'],film['quality'],f'{rw}x{rh}',flush=True)
-            if meta.get('subjectSizes'):
+            if not preflight:
+                print(browser_name,'Three.js',meta['revision'],meta['gpu'],film['quality'],f'{rw}x{rh}',flush=True)
+            if not preflight and meta.get('subjectSizes'):
                 print('主体尺寸 [X, Y, Z]，原始与缩放后',json.dumps(meta['subjectSizes'],ensure_ascii=False),flush=True)
                 if any(isinstance(item, dict) and 'defaultPath' in item for item in meta['subjectSizes']):
                     print('所有主体都未填位置，已按中间机位从左到右分开。需要前后层次时，将上面的 defaultPath'
@@ -376,16 +404,59 @@ def encode(project,film,review,software,temp,music):
     if generated:
         generated.rename(review.out/'tracks')
     stage.rename(review.out/'video.mp4')
-    if not (project/'scene.js').is_file():
-        print('这是完整的内置动作工程。不要给它补写 scene.js 或查看器。看过成片后可直接交付。'
+    return meta
+
+
+def render_summary(meta,out):
+    if meta['entry']=='motion':
+        print('这是完整的内置动作工程。看过成片后可直接交付。'
               '如需归档，核对以下工程文件后传给 package.py 的 --include，见 references/package.md。')
         print('projectFiles',json.dumps(meta['projectFiles'],ensure_ascii=False))
-    print(review.out/'video.mp4')
+    print(out/'video.mp4')
+
+
+def display(path):
+    return path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path
+
+
+def deliver(project,out,target,archive,meta):
+    """Only publish checked frames. Retain the project and readable review on failure."""
+    if archive:
+        from package import package
+        package(project,meta['projectFiles'],display(archive),exact=True)
+    with (out/'video.mp4').open('rb') as source, target.open('xb') as stream:
+        try:
+            shutil.copyfileobj(source,stream)
+            stream.flush()
+        except BaseException:
+            stream.close()
+            target.unlink(missing_ok=True)
+            raise
+    print('成片',display(target))
+    print('可编辑工程',display(archive or project))
+    print('已完成逐帧预检、编码和解码校验。用 inspect_images 一次查看以下成片拼图。')
+    print(*(display(p) for p in sorted([*out.glob('review-*.jpg'),*out.glob('compare-*.jpg')])),sep='\n')
+    if any(x['reason'].startswith('possible freeze') for x in read_settings(out/'review.json')['findings']):
+        print('possible freeze 是连续变化很小的帧段。核对是否为要求的停顿或停稳，检查运动中途是否意外静止。')
+    print('结合 subjectMotion 和拼图核对需求。达标后直接交付上述文件，无需重复验证、打包或改写脚本。')
+
+
+def fresh_folder(target,suffix):
+    # Keep failed inspections and earlier edits intact on retries.
+    base=target.with_name(target.stem+suffix)
+    path=base
+    i=1
+    while path.exists() or path.is_symlink():
+        i+=1
+        path=base.with_name(base.name+f'-{i}')
+    return path
+
 
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument('action',choices=['init','preview','render'])
-    ap.add_argument('project',type=Path)
+    ap.add_argument('action',choices=['make','init','preview','render'])
+    ap.add_argument('project',type=Path,help='For make, supply a plan JSON or motion project. Otherwise a project folder.')
+    ap.add_argument('--archive',action='store_true',help='make: also save the loaded project files as a ZIP')
     ap.add_argument('--example',choices=['starter','orrery','race','product','motion'])
     inputs=ap.add_mutually_exclusive_group()
     inputs.add_argument('--plan',type=Path,
@@ -408,6 +479,30 @@ def main():
     if Path(sys.executable).is_relative_to(agent) and (agent/'browsers').is_dir():
         os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH',str(agent/'browsers'))
     project=args.project.resolve()
+    target=archive=None
+    if args.action=='make':
+        if not args.out or args.out.suffix.lower()!='.mp4':
+            ap.error('make PLAN.json --out NEW.mp4 [--archive]')
+        if args.model or args.plan or args.example or args.draft or args.review or args.quality:
+            ap.error('make uses the supplied plan directly. For a preview use init PROJECT --plan PLAN.json --draft.')
+        target=args.out.absolute()
+        if args.archive:
+            archive=target.with_name(target.stem+'-source.zip')
+        for path in (target,archive):
+            if path and (path.exists() or path.is_symlink()):
+                ap.error(f'{path} already exists. Choose a new --out path.')
+        if project.is_dir():
+            if not (project/'film.json').is_file() or project_entry(project)!='motion':
+                ap.error('make expects a motion plan JSON or a motion project. Use render for a custom scene.')
+            args.action='render'
+            args.out=fresh_folder(target,'-check')
+        else:
+            args.plan=project
+            args.action='init'
+            args.out=None
+            project=fresh_folder(target,'-project')
+    elif args.archive:
+        ap.error('--archive is for make only')
     if args.review and args.action!='render':
         ap.error('--review is for cinema render only')
     if args.action!='init' and args.example:
@@ -429,7 +524,8 @@ def main():
             ap.error('Use a new project directory. Existing projects will not be replaced.')
         if args.out and args.out.exists():
             ap.error('Output directory already exists. Specify a new --out directory.')
-        example=ASSETS/'examples'/(args.example or 'starter')
+        args.example=args.example or 'motion'
+        example=ASSETS/'examples'/args.example
         try:
             settings=read_settings(args.plan or example/'film.json')
             sources={}
@@ -445,12 +541,21 @@ def main():
                 sources=motion_sources(settings,args.model.parent.resolve())
             elif args.plan:
                 sources=motion_sources(settings,(args.assets or args.plan.parent).resolve())
+                if target:
+                    if settings.get('quality','detail')!='detail':
+                        raise ValueError('make handles detail. For cinema use init PROJECT --plan PLAN.json, '
+                                         'full preview and render --review REVIEWED_DIRECTORY.')
+                    if not all('model' in item or 'parts' in item for item in settings['actors']):
+                        raise ValueError('make: each actor needs a model or parts. For a custom build() '
+                                         'use init PROJECT --plan PLAN.json and edit lib/design.js.')
         except (OSError,ValueError) as exc:
             ap.error(str(exc))
         if args.example=='motion':
             (project/'lib').mkdir(parents=True)
+            (project/'lib/director.json').write_text('{"entry":"motion"}\n',encoding='utf-8')
             imported=all('model' in a for a in settings['actors'])
-            template='imported.js' if imported else 'design.js'
+            ready=all('model' in a or 'parts' in a for a in settings['actors'])
+            template='imported.js' if ready else 'design.js'
             shutil.copyfile(example/'lib'/template,project/'lib/design.js')
         else:
             shutil.copytree(example,project,
@@ -459,24 +564,27 @@ def main():
         (project/'media').mkdir(exist_ok=True)
         (project/'lib').mkdir(exist_ok=True)
         for name,source in sources.items():
-            target=project/'media'/name
-            target.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copyfile(source,target)
+            asset=project/'media'/name
+            asset.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(source,asset)
         config=project/'film.json'
         settings['quality']=args.quality or settings.get('quality','detail')
         config.write_text(json.dumps(settings,indent=2,ensure_ascii=False)+'\n',encoding='utf-8')
-        print(config)
-        if args.example=='motion':
+        if not target:
+            print(config)
+        if args.example=='motion' and not target:
             print('编辑 film.json 的 actors。path 控制平移，turn 控制角度，lift 控制离地或编排跳跃、落下和回弹。'
                   'view 控制跟拍。布景放在 lib/design.js 的 decorate 中。'
-                  '工程已包含接地和跟拍。不要新建 scene.js，它会替换内置场景。'
+                  '工程已选择内置接地和跟拍，添加 scene.js 不会切换入口。'
                   '直接 preview 或 render。见 references/actors.md。')
             if imported:
                 print('所有主体均直接加载 model 文件。动作只写在 film.json 的 actors 中，'
                       '不会调用 lib/design.js 里的 build 或 seek。')
-            else:
-                print('未填 model 的主体由 lib/design.js 的 build 返回造型。')
-        if not args.draft:
+            elif not ready:
+                print('未填 model 或 parts 的主体由 lib/design.js 的 build 返回造型。')
+        if target:
+            args.action='render'
+        elif not args.draft:
             return
     if not (project/'film.json').is_file():
         ap.error(f'Expected film.json in {project}. From the project directory use "." as project.')
@@ -488,6 +596,8 @@ def main():
     import cinema
     cinematic=film['quality']=='cinema'
     if cinematic:
+        if target:
+            ap.error('Cinema requires full preview and render --review REVIEWED_DIRECTORY.')
         cinema.plan(film)
         stamp=cinema.fingerprint(project,film)
         if args.action=='render':
@@ -522,15 +632,19 @@ def main():
                       json.dumps(meta['inspectionViews'],ensure_ascii=False))
             review.finish(meta)
             if args.model:
-                print('此预览只展示原始朝向。下一步保留 model，直接把 film.json 的静止姿态改成用户要求的动作。'
-                      '倾斜时用 turn.lower 指定要压低的一端（+X、-X、+Z 或 -Z），turn.keys 写时间和下倾角。'
-                      '固定轴滚动只需 rollAxis 和直线路径，任意方向滚动填 rollRadius。'
-                      '无需自写运动和相机脚本。用 preview --draft 看动作，再布景。')
+                print('此预览只展示原始朝向。普通新片下一步写 plan.json，保留原 model 文件名，直接 '
+                      'make plan.json --out output/name.mp4 --archive。可在同一计划加 surface 贴图和 lighting。'
+                      '倾斜用 turn.lower 和 turn.keys。固定轴滚动只填原模型的 rollAxis（x、y 或 z）'
+                      '和直线 path，内置接地和旋转。无需改模型或自写脚本。')
             if cinematic and not args.draft:
                 cinema.prepare(out,film)
         else:
             with tempfile.TemporaryDirectory(dir=out) as tmp:
-                encode(project,film,review,args.software,Path(tmp),music)
+                meta=encode(project,film,review,args.software,Path(tmp),music)
+            if target:
+                deliver(project,out,target,archive,meta)
+            else:
+                render_summary(meta,out)
     except Exception as exc:
         (out/'error.txt').write_text(str(exc),encoding='utf-8')
         raise

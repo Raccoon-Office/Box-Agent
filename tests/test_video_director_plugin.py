@@ -130,6 +130,11 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     # The general entry stays independent of the 3D renderer's checks.
     three = (root / "references/three.md").read_text(encoding="utf-8")
     assert "watchJoint" in three and "check(t)" in three and "编码前" in three
+    assert "three.py make" in entry.content and "make plan.json --out" in body
+    assert '--archive' in body and 'lib/director.json' in three
+    example = json.loads(body.split("```json")[1].split("```")[0])
+    assert example["view"] and example["actors"][0]["parts"]
+    assert (root / "assets/parts.js").is_file()
     assert "--example motion" in body and "--example motion" in three
     assert "rollRadius" in three and "direct(ctx,build)" in three
     guide = root / "references/actors.md"

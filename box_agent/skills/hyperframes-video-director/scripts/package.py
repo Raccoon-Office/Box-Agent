@@ -24,7 +24,7 @@ def looks_like_cut(data):
         ) for s in shots)
 
 
-def collect(root, include, *, timelines=(), scene_dir=None, scene_file=None, audio_dir=None):
+def collect(root, include, *, timelines=(), scene_dir=None, scene_file=None, audio_dir=None, exact=False):
     files = {}
     if root.is_symlink() or not root.is_dir():
         raise ValueError('请指定实际工程目录')
@@ -98,6 +98,14 @@ def collect(root, include, *, timelines=(), scene_dir=None, scene_file=None, aud
                 path = add(source, {'.json'})
                 scene(source, json.loads(path.read_text(encoding='utf-8-sig')))
 
+    if exact:
+        # A rendered 3D project already has the complete set of files it read.
+        # Never pull in a neighbouring timeline or infer extra files from JSON.
+        if not include:
+            raise ValueError('缺少工程文件清单')
+        for name in include:
+            add(name)
+        return files
     timeline = root / 'timeline.json'
     if scene_file is not None:
         path = add(scene_file, {'.json'})
@@ -135,11 +143,12 @@ def collect(root, include, *, timelines=(), scene_dir=None, scene_file=None, aud
     return files
 
 
-def package(root, include, out, *, timelines=(), scene_dir=None, scene_file=None, audio_dir=None):
+def package(root, include, out, *, timelines=(), scene_dir=None, scene_file=None, audio_dir=None, exact=False):
     files = collect(root, include, timelines=timelines, scene_dir=scene_dir,
-                    scene_file=scene_file, audio_dir=audio_dir)
-    for name in sorted(files):
-        print(name)
+                    scene_file=scene_file, audio_dir=audio_dir, exact=exact)
+    if not exact:
+        for name in sorted(files):
+            print(name)
     if out is None:
         return
     if out.suffix.lower() != '.zip':

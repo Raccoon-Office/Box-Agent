@@ -293,7 +293,7 @@ function frame(camera, actors, home, [yaw,pitch,fill]) {
   const focus=box.getCenter(new T.Vector3()), delta=new T.Vector3();
   // Track part of the travel in the frame as well as in the background.
   // Keep the offset bounded even for a long move, then fit the actual subjects.
-  delta.subVectors(home,focus).multiplyScalar(.35);
+  if (home) delta.subVectors(home,focus).multiplyScalar(.35);
   const limit=box.min.distanceTo(box.max)*.12;
   focus.addScaledVector(delta,1/Math.hypot(1,delta.length()/limit));
   const sy=fill*Math.tan(radians(camera.getEffectiveFOV()/2)), sx=sy*camera.aspect;
@@ -340,20 +340,36 @@ export async function direct(ctx,build) {
     });
   }
   const home=new T.Vector3();
-  for (const item of cast) {
-    item.pose(0);
-    home.add(item.center);
-    item.pose(film.duration);
-    home.add(item.center);
+  if (film.lockCamera) {
+    // Fit the full move once, including the expanded peaks and contacts.
+    // The usual per-frame mesh checks still apply between authored poses.
+    if (film.view?.length>1) throw Error('lockCamera needs a single view key');
+    const coverage=[];
+    for (const [i,item] of cast.entries()) {
+      const {path=[],lift=[],turn=[]}=actors[i];
+      const times=new Set([0,film.duration,...[...path,...lift,...turn].map(key=>key[0])]);
+      for (const t of times) {
+        item.pose(t);
+        coverage.push({center:item.center.clone(),radius:item.radius});
+      }
+    }
+    frame(camera,coverage,null,view(0));
+  } else {
+    for (const item of cast) {
+      item.pose(0);
+      home.add(item.center);
+      item.pose(film.duration);
+      home.add(item.center);
+    }
+    home.multiplyScalar(.5/cast.length);
   }
-  home.multiplyScalar(.5/cast.length);
   return {
     subjectSizes:cast.map(item=>item.dimensions),
     measureMotion:index=>measureCast(cast,camera,index),
     motionWarnings:()=>motionWarnings(cast,scenery),
     seek(t) {
       for (const item of cast) item.pose(t);
-      frame(camera,cast,home,view(t));
+      if (!film.lockCamera) frame(camera,cast,home,view(t));
     },
     check(t) { return cast.flatMap(item=>item.check(t,camera)); }
   };

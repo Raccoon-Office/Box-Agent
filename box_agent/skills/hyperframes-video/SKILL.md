@@ -9,7 +9,7 @@ related_skills: [html-templates, hyperframes-video-director]
 
 按用户指定的工具、素材和规格制作。制作三维动画、设计镜头、剪辑、配音或检查成片时，读取 `get_skill("hyperframes-video-director")`。只分析视频或讨论方案时无需启动渲染。
 
-3D 由导演技能内置的 Three.js 离线渲染。支持自建模型、GLB 附件、真实贴图、物体动作和相机编排。先按它的三维动作说明生成预览，无需安装软件或寻找其他渲染器。
+3D 由导演技能内置的 Three.js 离线渲染。支持自建模型、GLB 附件、真实贴图、物体动作和相机编排。普通三维新片按导演技能的「三维动作」写 plan.json，用 three.py make 直接生成 MP4、检查拼图和可编辑工程。先用内置几何部件或导入模型，运动和取景交给动作表。无需安装软件或另写渲染器。
 
 仅自建 HyperFrames HTML 或保真录制网页时看 `references/authoring.md`。自建合成严格渲染，Canvas 随注册的 GSAP 时间轴同步绘制，单靠 seekHyperframes 预览回调可能导出静帧。
 

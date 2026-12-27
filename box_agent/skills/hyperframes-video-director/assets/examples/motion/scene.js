@@ -1,6 +1,7 @@
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
 import * as design from './lib/design.js';
 import {direct} from './lib/motion.js';
+import {builder} from '/parts.js';
 
 export async function create(ctx) {
   const {THREE:T, scene, camera, renderer, studio, film}=ctx;
@@ -11,7 +12,9 @@ export async function create(ctx) {
   scene.environmentIntensity=light.ambient ?? .48;
   renderer.toneMappingExposure=light.exposure ?? 1;
   scene.background=new T.Color(light.background ?? 0x394144);
-  scene.fog=new T.FogExp2(scene.background,.046);
+  const fog=light.fog ?? .046;
+  if (!Number.isFinite(fog) || fog<0) throw Error('lighting.fog must be a non-negative density');
+  scene.fog=fog ? new T.FogExp2(scene.background,fog) : null;
   camera.fov=34;
 
   function source(name,color,intensity,position) {
@@ -36,7 +39,8 @@ export async function create(ctx) {
   const ground=new T.Mesh(new T.PlaneGeometry(80,80),new T.MeshStandardMaterial({
     // Let flush scenery win the depth test without moving the contact plane.
     polygonOffset:true, polygonOffsetFactor:1, polygonOffsetUnits:2,
-    color:maps.map?0xffffff:0x333c3f, roughness:maps.roughnessMap?1:.48, ...maps
+    color:film.groundColor ?? (maps.map?0xffffff:0x333c3f), roughness:maps.roughnessMap?1:.48,
+    ...maps, ...film.surfaceValues
   }));
   ground.position.y=film.groundY ?? 0;
   ground.rotation.x=-Math.PI/2;
@@ -44,7 +48,9 @@ export async function create(ctx) {
   scene.add(ground);
 
   await design.decorate?.(ctx,{sun,rim,ground});
+  const buildParts=builder(ctx);
   const shot=await direct(ctx,spec=>{
+    if (spec.parts!==undefined) return buildParts(spec);
     if (typeof design.build!=='function')
       throw Error(spec.id+': specify model or export build(ctx,spec) from lib/design.js');
     return design.build(ctx,spec);
