@@ -133,10 +133,6 @@ def _todo_snapshot_preview(snapshot: dict[str, Any]) -> dict[str, Any]:
     return preview
 
 
-class _InvalidTodoCreate(ValueError):
-    """The create payload itself needs correction, independent of existing IDs."""
-
-
 class _MultipleInProgress(ValueError):
     """The proposed batch would leave more than one active task."""
 
@@ -211,7 +207,7 @@ class TodoStore:
                 raise ValueError("Each todo must be an object with string fields.")
             if action == "create":
                 if "id" in patch or "task" not in patch or "status" not in patch:
-                    raise _InvalidTodoCreate("Retry create with task and status. Omit id from every item.")
+                    raise ValueError("Create requires task and status. Omit id.")
                 key = str(next_id)
                 next_id += 1
                 row = candidate[key] = {"id": key, "created_at": now}
@@ -294,11 +290,10 @@ class TodoWriteTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Track multi-step work in a user-visible task list.\n\n"
+            "Create and update a user-visible task list for multi-step work.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
-            "On create, supply task and status but omit id. "
             "Mark a task in_progress before starting it and completed once verified. "
-            "Keep at most one task in_progress. You can switch tasks in one call. "
+            "Keep at most one task in_progress. You can complete the current task and start the next in one update. "
             "Provide a reason for blocked or cancelled tasks. "
             "Only call this tool when the list changes."
         )
@@ -336,9 +331,6 @@ class TodoWriteTool(Tool):
             retry = "Update them together." if action == "update" else "Retry create with the other tasks pending."
             message = f"{exc} Keep at most one. No changes applied. {retry}"
             return ToolResult(success=False, error=f"MULTIPLE_IN_PROGRESS: {message}", model_context=message)
-        except _InvalidTodoCreate as exc:
-            message = f"No changes applied. {exc}"
-            return ToolResult(success=False, error=message, model_context=message)
         except ValueError as exc:
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}

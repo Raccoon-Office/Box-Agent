@@ -7,6 +7,55 @@ from pathlib import Path
 
 from template_catalog import HEX, load_templates
 
+VOID_TAGS = set("area base br col embed hr img input link meta param source track wbr".split())
+HEAD_TAGS = set("base link meta noscript script style template title".split())
+TEXT_BREAKS = set(
+    "address article aside blockquote br caption dd details div dl dt fieldset figcaption figure footer form "
+    "h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section summary table td th tr ul".split()
+)
+# Common optional end tags in compact pages. A hidden sibling must not hide the next one.
+IMPLICIT_END = {
+    "p": TEXT_BREAKS - {"br", "caption", "td", "th", "tr"},
+    "li": {"li"},
+    "dt": {"dt", "dd"},
+    "dd": {"dt", "dd"},
+    "td": {"td", "th", "tr"},
+    "th": {"td", "th", "tr"},
+    "tr": {"tr"},
+}
+HIDDEN_STYLE = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!\s*important\s*)?(?:;|$)", re.I
+)
+SRCSET_URL = re.compile(r"[^,\s]\S*")
+
+
+def srcset_urls(value):
+    # A URL can contain commas (especially data:). Skip descriptors after the URL.
+    pos = 0
+    while match := SRCSET_URL.search(value, pos):
+        url = match.group()
+        yield url.rstrip(",")
+        pos = match.end()
+        if not url.endswith(","):
+            comma = value.find(",", pos)
+            if comma < 0:
+                return
+            pos = comma + 1
+
+
+def resource_urls(tag, fields):
+    names = ["src", "poster"]
+    if tag in ("link", "image", "use", "feimage"):
+        names.extend(("href", "xlink:href"))
+    elif tag == "object":
+        names.append("data")
+    for name in names:
+        if fields.get(name):
+            yield fields[name].strip()
+    if tag in ("img", "source", "link"):
+        name = "imagesrcset" if tag == "link" else "srcset"
+        yield from srcset_urls(fields.get(name) or "")
+
 
 class Page(HTMLParser):
     def __init__(self):
@@ -15,27 +64,55 @@ class Page(HTMLParser):
         self.classes = set()
         self.css = []
         self.references = []
-        self.hidden = []
+        self.stack = []  # (tag, hidden including ancestors)
+        self.in_head = False
+
+    @property
+    def hidden(self):
+        return bool(self.stack and self.stack[-1][1])
 
     def handle_starttag(self, tag, attrs):
         fields = dict(attrs)
-        if tag in ("style", "script", "title", "template", "head"):
-            self.hidden.append(tag)
         self.classes.update((fields.get("class") or "").split())
-        self.css.append(fields.get("style") or "")
-        resources = ("src", "poster", "href") if tag == "link" else ("src", "poster")
-        for attr in resources:
-            if fields.get(attr):
-                self.references.append(fields[attr].strip())
+        style = fields.get("style") or ""
+        self.css.append(style)
+        # Hidden elements can still load resources.
+        self.references.extend(resource_urls(tag, fields))
+
+        if tag == "head":
+            self.in_head = True
+            return
+        # Both </head> and <body> may be omitted before the first body element.
+        if self.in_head and not self.hidden and tag not in HEAD_TAGS:
+            self.in_head = False
+        while self.stack and tag in IMPLICIT_END.get(self.stack[-1][0], ()):
+            self.stack.pop()
+        hidden = (
+            self.hidden or tag in ("style", "script", "title", "template")
+            or "hidden" in fields or HIDDEN_STYLE.search(style) is not None
+        )
+        if tag not in VOID_TAGS:
+            self.stack.append((tag, hidden))
+        if not hidden and not self.in_head and tag in TEXT_BREAKS:
+            self.text.append(" ")
 
     def handle_endtag(self, tag):
-        if self.hidden and self.hidden[-1] == tag:
-            self.hidden.pop()
+        if tag == "head":
+            self.in_head = False
+            return
+        for index in range(len(self.stack) - 1, -1, -1):
+            opened, hidden = self.stack[index]
+            if opened == tag:
+                del self.stack[index:]
+                if not hidden and not self.in_head and tag in TEXT_BREAKS:
+                    self.text.append(" ")
+                break
 
     def handle_data(self, data):
-        if self.hidden and self.hidden[-1] == "style":
+        if self.stack and self.stack[-1][0] == "style":
             self.css.append(data)
-        elif not self.hidden:
+        elif not self.hidden and (not self.in_head or data.strip()):
+            self.in_head = False
             self.text.append(data)
 
 

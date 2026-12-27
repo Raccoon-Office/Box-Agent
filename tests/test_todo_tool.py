@@ -28,17 +28,6 @@ async def update(tools, *changes):
     return await tools.write.invoke({"action": "update", "todos": list(changes)})
 
 
-async def test_create_with_ids_explains_how_to_recover_without_reading_or_mutating(tools):
-    invalid = await tools.write.invoke({"action": "create", "todos": [
-        {"id": "1", "task": "Check HTML", "status": "in_progress"},
-        {"id": "2", "task": "Publish", "status": "pending"},
-    ]})
-    assert not invalid.success
-    assert "Omit id" in invalid.model_context and "todo_read" not in invalid.error
-    assert not tools.store.list()
-    assert (await create(tools, "in_progress", "pending")).success
-
-
 def test_todo_contract_has_no_policy_switch(tools):
     assert {"enable_plan", "todo_active_policy"}.isdisjoint(ToolsConfig.model_fields)
     params = tools.write.to_schema()["input_schema"]
@@ -49,7 +38,6 @@ def test_todo_contract_has_no_policy_switch(tools):
     assert "plan_write" not in description
     assert "user-visible task list" in description
     assert "Use 'create' to append tasks and 'update' to modify existing tasks by ID" in description
-    assert "On create, supply task and status but omit id" in description
     assert "in_progress before starting it and completed once verified" in description
     assert "Keep at most one task in_progress" in description
     assert "Provide a reason for blocked or cancelled tasks" in description

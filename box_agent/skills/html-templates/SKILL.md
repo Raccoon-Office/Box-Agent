@@ -9,7 +9,8 @@ keywords: [html, template, visual, mood, style, identity, 模板, 网页风格, 
 A style-constraint library. Match the user's request to one of 32 pre-analyzed design profiles, then apply its color, typography, and decoration rules inside the caller's HTML structure.
 
 For a new PPT/PPTX or HTML slide deck, load `get_skill(skill_name="ppt-fast")`
-before composing slides. Use this library directly for webpages, posters and reports.
+before composing slides unless that workflow is already active. Use this library directly
+for webpages, posters and reports.
 
 ## Workflow
 
@@ -45,9 +46,9 @@ carry the message.
 
 ### 2. Match
 
-If the user supplied an exact `template_id`, go straight to step 3. Otherwise run this
+If the user supplied a `template_id`, fetch it directly in step 3. Otherwise run this
 command once to compare all 32 styles. It returns one row per ID with industries, mood,
-density, background and accent colors. Keep the full catalog out of the conversation.
+density, background and accent colors.
 
 ```sh
 python scripts/template_catalog.py
@@ -60,30 +61,34 @@ into the user-facing reply. Score the rows together using these weights:
 - mood_tone fit (semantic similarity to `mood_signals`) — **×3**
 - industry_fit overlap with `industry_signals` — **×2**
 - visual_density alignment with `density_hint` — **×2**
-- color_palette alignment with `scheme_hint` / `color_hint` — **×1**
+- background and accent alignment with `scheme_hint` / `color_hint` — **×1**
 - formality fit (inferred from mood_tone + industry_fit) — **×1**
 
-Pick the highest-scoring entry. Ties broken by mood_tone, then by industry_fit, then alphabetically. State the chosen `template_id` and one sentence on why it won — then proceed without asking.
+Pick the highest-scoring entry. Break ties by mood_tone, then industry_fit, then ID.
+If the response format allows it, briefly explain the choice.
 
 ### 3. Inject
 
 Fetch only the winner. Replace `soft-editorial` with the chosen ID. Reuse the result
-throughout this artifact. If an ID is unknown, use the available IDs in the diagnostic.
+throughout this artifact. For an unknown ID, use the index in step 2 to select a valid
+alternative and disclose the substitution. Do not retry the same invalid ID.
 
 ```sh
 python scripts/template_catalog.py soft-editorial
 ```
 
-The result is one complete JSON object. Its `typography` is a string. There is no `font`
-field. Palette descriptions may contain multiple hex colors, labels or no hex at all.
-Use the full palette here for generation. Treat these fields as **hard constraints**:
+Use the complete JSON object to guide the design within the user's requirements.
 
-- `color_palette` — these are the only colors allowed. No drift.
-- `style_rules_text` — every qualitative rule (粗/细、紧凑/宽松、对称/错位、圆角形态、网格比例) must be honored. The DNA is canvas-agnostic; you choose the absolute pixel/rem values that fit the user's canvas while preserving the described proportions and contrasts.
-- `typography` — font families, weights, role-based sizing intent, letter-spacing, line-height are non-negotiable. Translate role labels (display 巨大 / 正文级 / 标签级 etc.) into concrete sizes consistent with the canvas.
-- `decoration_tokens` — class names + described CSS are the vocabulary for cards, labels, dividers, etc. Reuse the token names verbatim so the visual identity stays coherent.
-
-Do not soften these into suggestions. The output should be visually indistinguishable from a slide in the source template, even though no template code was copied.
+- `color_palette` gives color descriptions. Each may contain multiple hex values, labels
+  or no hex at all. Use the relevant colors and any variants specified by the profile.
+- `style_rules_text` defines spacing, contrast, corners, symmetry and grid proportions.
+  Choose dimensions that preserve those relationships on the target canvas.
+- `typography` is a descriptive string. There is no `font` field. Translate role names
+  into sizes, weights, line heights and tracking. Use local fallback fonts for missing
+  glyphs or unavailable families, especially on offline pages.
+- `decoration_tokens` describes components. Reuse matching styles and simple class names
+  where possible. Interpret compound selectors, descendants and pseudo-elements as CSS.
+  For example, `card.lemon` corresponds to `class="card lemon"`.
 
 ### 4. Compose
 
@@ -93,39 +98,31 @@ For copy limits such as “最多 1000 字”, count the human-readable text on 
 Only impose a source-length or UTF-8 byte limit when the user specifies that unit.
 Keep the design intact once the requested text, layout and resource constraints are met.
 
-**Conflict resolution:**
-
-- User's structural conventions > visual DNA visual rules — always.
-- If the user specifies a layout primitive that contradicts the template's decoration vocabulary, keep the user's primitive but restyle it with the template's CSS values.
-- If the user has not specified something (e.g. how cards should look), the visual DNA fills the gap.
+Preserve required structure, content, accessibility and resource constraints. When a
+component differs from the profile, apply the profile's styles to the existing component.
 
 ### 5. Verify
 
-For a static page, use one verification pass. The bundled offline helper covers body text
-and linked resources together. Skip duplicate custom assertions, rereads and a second tool
-call for checks already performed. Supply the actual path, chosen ID and requested text.
-Use `--standalone` for a self-contained page and `--max-text-chars` for a copy limit
-only when requested. The example checks a card with a 1000-character copy limit.
+For a static, text-based page, check the saved UTF-8 file once. Substitute the actual path
+and ID. Add `--require "TEXT"` for each exact phrase the user requires, `--max-text-chars N`
+for a requested character limit on body copy and `--standalone` for a self-contained page.
 
 ```sh
-python scripts/check_html.py invite.html soft-editorial --standalone --max-text-chars 1000 --require "读书会" --require "19:00" --require "19:30"
+python scripts/check_html.py page.html soft-editorial
 ```
 
-Run the command directly in a shell. If using Python, capture and print both stdout and
-stderr from the subprocess. The helper reports missing text and common linked resources together.
-It lists matched colors and classes for review. Compare the design to the profile qualitatively.
-Avoid hard-coding tag counts, requiring every tag to have a style attribute or requiring all
-palette colors. CSS may be inherited or set in a stylesheet. After editing the file, read the
-current properties with optional lookups such as `props.get("font-weight")`. If a check
-fails, inspect its diagnostic and fix the page or the check before repeating it. Recheck only
-affected requirements after a change. For offline work use local fallback fonts. A static
-check cannot prove visual layout. Follow the caller's publication instructions after review.
+The helper normalizes whitespace across line breaks and blocks, preserves inline words,
+and ignores text hidden by `hidden` or simple inline styles. Standalone mode also flags
+common linked resources including image candidates and SVG references. The helper does
+not render the page, execute scripts or compute the CSS cascade.
 
-Review the following:
+Review colors, typography, spacing and relevant decorations against the profile. Exact
+class and hex matches are hints. Styles can be inherited or defined in a stylesheet.
+Avoid tag counts, mandatory inline properties such as `font-weight`, and quotas for
+colors or classes. Follow any rendering and publication steps required by the caller.
 
-- Every color in the output appears in `color_palette` (or is a documented variant like opacity adjustment).
-- Type families, weights, and size ranges match `typography`.
-- At least 2-3 `decoration_tokens` are actually used; otherwise the output looks generic.
+Skip duplicate checks and rereads. If a check fails, inspect the diagnostics, correct
+the page or command, then recheck only the affected requirements.
 
 ## When to Extend vs. Restart
 
@@ -137,8 +134,8 @@ Review the following:
 
 - Mixing two profiles in one artifact. Pick one.
 - Treating `style_rules_text` as inspiration. It is a spec.
-- Inventing class names. Use the names in `decoration_tokens` so the user can recognize the vocabulary across artifacts.
+- Replacing required wrapper classes to force a token match.
 
 ## Attribution
 
-Visual DNA was distilled from [`zarazhangrui/beautiful-html-templates`](https://github.com/zarazhangrui/beautiful-html-templates) (MIT, © 2026 Zara Zhang). The original license is preserved at `references/UPSTREAM_LICENSE`.
+Visual DNA was distilled from [`zarazhangrui/beautiful-html-templates`](https://github.com/zarazhangrui/beautiful-html-templates) (MIT, © 2026 Zara Zhang).
