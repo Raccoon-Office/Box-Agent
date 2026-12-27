@@ -432,7 +432,7 @@ class DefaultContextEngine:
             compacted = self.references.compact_history(
                 original, compacted, count_text_tokens=context_text_counter(self.llm),
                 max_skill_bodies=max_skill_bodies, target=limit, active_skills=active_skills,
-                can_replay=self._can_replay_skill, **kwargs,
+                can_replay=self._can_replay_skill, fallback=skills_only, **kwargs,
             )
         if skills_only:
             return compacted
@@ -781,7 +781,10 @@ class DefaultContextEngine:
                 def commit_materialized() -> None:
                     if previous_on_committed is not None:
                         previous_on_committed()
-                    if "request_messages" in inspect.signature(acknowledge).parameters:
+                    parameters = inspect.signature(acknowledge).parameters
+                    if "history_messages" in parameters:
+                        acknowledge(request_messages=provider_messages, history_messages=messages)
+                    elif "request_messages" in parameters:
                         acknowledge(request_messages=provider_messages)
                     else:
                         acknowledge()

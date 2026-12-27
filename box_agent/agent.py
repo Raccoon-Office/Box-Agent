@@ -25,7 +25,6 @@ from .events import (
     DoneEvent,
     ErrorEvent,
     InjectedMessageEvent,
-    LLMOutputEvent,
     LogFileEvent,
     MemoryProposalEvent,
     PermissionRequestEvent,
@@ -1662,15 +1661,8 @@ class Agent:
                     session_step_open = False
             elif isinstance(event, DoneEvent):
                 if event.stop_reason is StopReason.END_TURN:
-                    acknowledge = getattr(
-                        self.skill_runtime,
-                        "acknowledge_pending_materialized",
-                        None,
-                    )
-                    if callable(acknowledge):
-                        acknowledge()
-                    if self.session_log is not None:
-                        self._persist_active_skills()
+                    # Only the request commit sees which materialized bodies were sent.
+                    self._persist_active_skills()
                 self._persist_unlogged_messages(
                     turn=session_turn,
                     step=session_step,
@@ -1710,20 +1702,6 @@ class Agent:
 
                 await run_session_write(self.session_log, start_turn)
             async for event in events:
-                # LLMOutputEvent is emitted only after the kernel has flushed
-                # request/context and invoked the projection commit callback.
-                # Acknowledge materialized Skill messages at this boundary so
-                # ACP can attribute preloaded usage before it handles the
-                # response, while cancelled or blocked requests remain
-                # unacknowledged.
-                if isinstance(event, LLMOutputEvent):
-                    acknowledge = getattr(
-                        self.skill_runtime,
-                        "acknowledge_pending_materialized",
-                        None,
-                    )
-                    if callable(acknowledge):
-                        await run_session_write(self.session_log, acknowledge)
                 if (isinstance(event, DoneEvent) and event.stop_reason is StopReason.CANCELLED
                         and effective_options.user_stop_requested is not None
                         and effective_options.user_stop_requested()):

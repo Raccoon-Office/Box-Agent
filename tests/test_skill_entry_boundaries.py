@@ -719,3 +719,123 @@ async def test_fallback_does_not_acknowledge_reselected_skill_before_delivery(tm
     assert metadata["truncated"] and not metadata["complete"]
     assert upgraded.startswith(body) and len(body) < len(upgraded)
     assert "END_OF_METHOD" not in str(provider.requests[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["blocked", "allowed", "filter"])
+async def test_denied_materialized_skill_stays_unread_across_requests_and_reload(tmp_path, policy):
+    from contextlib import closing
+    from box_agent.events import StopReason
+    from box_agent.skill_context import SkillReferenceContext
+
+    loader = loader_at(tmp_path / "skills")
+    provider = CapturingProvider()
+    reader = GetSkillTool(loader)
+
+    def deny(denied):
+        if policy == "blocked":
+            reader.blocked_skill_names = {"demo"} if denied else set()
+        elif policy == "allowed":
+            reader.allowed_skill_names = frozenset() if denied else None
+        else:
+            reader.skill_access_filter = lambda skill: not denied
+
+    def host(log):
+        return Agent(llm_client=provider, system_prompt="BASE", tools=[reader], session_log=log,
+                     workspace_dir=str(tmp_path), tool_interface_version=1,
+                     deferred_mcp_loading_enabled=False, max_steps=1)
+
+    async def run(agent, *, visible):
+        count = len(provider.requests)
+        events = [event async for event in agent.run_events()]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert len(provider.requests) == count + 1
+        text = str(provider.requests[-1])
+        assert text.count("METHOD_BODY") == int(visible)
+        if visible:
+            assert agent.skill_runtime.state.reads["demo"].delivered_complete
+        else:
+            assert "was omitted" in text
+            assert not agent.skill_runtime.state.reads and not agent.session_log.replay().skills
+
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="pending", cwd=tmp_path)) as log:
+        agent = host(log)
+        agent.skill_runtime.select(["demo"])
+        agent.add_user_message("use the selected method")
+        assert "METHOD_BODY" in str(log.replay().messages)
+        deny(True)
+        await run(agent, visible=False)
+        agent.add_user_message("continue")
+        await run(agent, visible=False)
+        assert len(agent.skill_runtime._pending_materialized_messages) == 1
+
+    with closing(SessionLog.open(root, session_id="pending", cwd=tmp_path)) as log:
+        agent = host(log)
+        assert "METHOD_BODY" in str(agent.messages)
+        agent.add_user_message("continue after reload")
+        await run(agent, visible=False)
+        # A preview can be abandoned before the request commits. Granting
+        # access briefly must not turn the durable input into a read fact.
+        preview = SkillReferenceContext(agent.skill_runtime).prepare_request(
+            agent.messages, budget_chars=50000, can_replay=lambda record: True, defer_delivery=True,
+        )
+        assert "METHOD_BODY" in str(preview.messages) and not agent.skill_runtime.state.reads
+        await run(agent, visible=False)
+        deny(False)
+        agent.add_user_message("permission restored")
+        await run(agent, visible=True)
+        assert not agent.skill_runtime._pending_materialized_messages
+        deny(True)
+        agent.add_user_message("retain previously delivered history")
+        await run(agent, visible=True)
+
+
+@pytest.mark.asyncio
+async def test_offline_summary_keeps_large_explicit_suffix_without_reader(tmp_path):
+    from dataclasses import replace
+    from box_agent.events import StopReason, SummarizationEvent
+    from box_agent.skill_context import compacted_skill_locators, read_reference
+
+    root = tmp_path / "skills"
+    loader = loader_at(root)
+    path = root / "demo" / "SKILL.md"
+    path.write_text(path.read_text() + "x" * 6465 + "\nEND_OF_METHOD\n")
+    (root / "small").mkdir()
+    (root / "small" / "SKILL.md").write_text("---\nname: small\ndescription: small\n---\nSMALL_BODY\n")
+    loader.discover_skills()
+    runtime = SkillRuntime(loader)
+    provider = CapturingProvider()
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], skill_runtime=runtime,
+                  workspace_dir=str(tmp_path), tool_interface_version=1, token_limit=5000,
+                  deferred_mcp_loading_enabled=False, max_steps=1)
+    agent.set_system_prompt("BASE")
+    runtime.select(["small"])
+    agent.add_user_message("earlier task")
+    _ = [event async for event in agent.run_events()]
+    assert "SMALL_BODY" in str(provider.requests.pop())
+    runtime.select(["small", "demo"])
+    agent.add_user_message("use both methods")
+    _ = [event async for event in agent.run_events()]
+    body = runtime.state.reads["demo"].prompt
+    assert 2000 < provider.estimate_text_tokens(body) < 2500
+    assert any(body in m.content for m in provider.requests.pop())
+    # Resume at the last dispatched input, with a large earlier round that
+    # forces the local cut between the two selections.
+    assert agent.messages.pop().role == "assistant"
+    next(m for m in agent.messages if m.role == "assistant").content = "旧" * 16000
+
+    summary = offline_summary()
+    options = replace(agent.default_run_options(), summary_llm=summary)
+    events = [event async for event in agent.run_events(options=options)]
+    compacted, = [event for event in events if isinstance(event, SummarizationEvent)]
+    assert summary.requests and compacted.mode == "fallback"
+    assert 2500 < compacted.estimated_after <= 5000
+    assert events[-1].stop_reason == StopReason.END_TURN
+    request, = provider.requests
+    assert str(request).count("METHOD_BODY") == str(request).count("END_OF_METHOD") == 1
+    assert "demo" not in compacted_skill_locators(request)
+    assert any(isinstance(m.content, str) and (ref := read_reference(m.content)) and ref[1] == body
+               for m in request)
+    attachment, = [m for m in request if m.name == "invoked_skills"]
+    assert "SMALL_BODY" in attachment.content and "METHOD_BODY" not in attachment.content

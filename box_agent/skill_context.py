@@ -310,7 +310,7 @@ class SkillReferenceContext:
                 names.append(parsed[0]["name"].strip())
         return tuple(dict.fromkeys(names))
 
-    def observe_history(self, messages: list[Message]) -> None:
+    def observe_history(self, messages: list[Message], *, include_materialized: bool = True) -> None:
         """Recover read facts from source-verified text already in history."""
         reconcile = getattr(self.runtime, "reconcile_restored_history", None)
         if callable(reconcile):
@@ -323,6 +323,8 @@ class SkillReferenceContext:
                 # The attachment itself is ordered most recent first.
                 entries = reversed(_invoked_skill_entries(message))
             else:
+                if not include_materialized and message.role == "user":
+                    continue
                 parsed = self._compaction_reference(message)
                 entries = (parsed[0],) if parsed is not None else ()
             for metadata in entries:
@@ -342,7 +344,9 @@ class SkillReferenceContext:
     def bind_history(self, messages: list[Message]) -> None:
         """Refresh committed text without resetting this request's budget/projection."""
         self._messages = messages
-        self.observe_history(messages)
+        # Binding precedes request policy. A logged host input may never have
+        # reached the provider, so observe it only after the access check.
+        self.observe_history(messages, include_materialized=False)
 
     @staticmethod
     def _skill_locator(name: str, path: str, *, stale: bool) -> str:
@@ -389,8 +393,11 @@ class SkillReferenceContext:
         target: int | None = None,
         active_skills: frozenset[str] | None = None,
         can_replay: Callable[[Any], bool] | None = None,
+        fallback: bool = False,
     ) -> list[Message]:
         """Restore only verified pages, newest invocation first, in one runtime message."""
+        original = self._project_unconfirmed_inputs(original, can_replay)
+        compacted = self._project_unconfirmed_inputs(compacted, can_replay)
         self.observe_history(original)
         pending = getattr(self.runtime, "_pending_materialized_messages", {})
         candidates = {}
@@ -406,6 +413,7 @@ class SkillReferenceContext:
         suffixes = verified_system_suffixes(self.runtime)
         restore_diagnostics = self.runtime.restore_diagnostics
         sections = []
+        replayable = {}
         active = self._tier1_names()
         continuing = set(self._tier2_names(original, active))
         if active_skills is not None:
@@ -439,6 +447,8 @@ class SkillReferenceContext:
             tier = 1 if record.name in active else 2 if record.name in continuing else 3
             if stale or not delivered or (can_replay is not None and not can_replay(record)):
                 tier = 3
+            elif fallback:
+                replayable[record.name] = record
             sections.append((tier, identity, locator, record))
 
         for name, entry in reversed(candidates.items()):
@@ -446,12 +456,25 @@ class SkillReferenceContext:
             sections.append((3, identity, self._skill_locator(name, identity["path"], stale=True), None))
 
         rebuilt = []
-        for message in compacted:
+        # The local fallback already paid for these pages. The attachment
+        # quota limits newly restored material, not the validated suffix.
+        suffix_pages = {}
+        for index, message in enumerate(compacted):
             assert not _is_invoked_skills(message), "compaction cut must follow the previous Invoked Skills"
             if pending and materialized_skill_key(message) in pending:
-                rebuilt.append(self._project_pending_input(message, can_replay))
-            else:
-                rebuilt.append(self.compact_reference_message(message))
+                rebuilt.append(message)
+                continue
+            rebuilt.append(self.compact_reference_message(message))
+            if not replayable or (parsed := self._compaction_reference(message)) is None:
+                continue
+            record = replayable.get(parsed[0]["name"])
+            if record is None:
+                continue
+            covered = visible_ranges([message], name=record.name, revision=record.revision,
+                                     lines=record.prompt.splitlines(keepends=True),
+                                     source=record.source, path=record.path)
+            if covered:
+                suffix_pages.setdefault(record.name, []).append((index, covered))
 
         chunks = [_INVOKED_SKILLS_HEADER]
         entries = []
@@ -465,7 +488,8 @@ class SkillReferenceContext:
             attachment_limit = min(attachment_limit, int(target * 0.30))
         for tier, identity, locator, record in sorted(sections, key=lambda row: row[0]):
             # Separate rounded section counts can each undercount by a token.
-            locator_cost = count_text_tokens("\n\n" + locator) + 1
+            # An uncovered suffix page will stay in place and needs no locator.
+            locator_cost = 0 if identity["name"] in suffix_pages else count_text_tokens("\n\n" + locator) + 1
             if used_tokens + locator_cost > attachment_limit:
                 continue
             used_tokens += locator_cost
@@ -484,6 +508,13 @@ class SkillReferenceContext:
             if has_body:
                 used_tokens += section_cost - locator_cost
                 body_count += 1
+                if identity["name"] in suffix_pages:
+                    covered = {line for start, end, *_ in spans for line in range(start, end)}
+                    suffix_pages[identity["name"]] = [
+                        (index, page) for index, page in suffix_pages[identity["name"]] if not page <= covered
+                    ]
+            elif identity["name"] in suffix_pages:
+                continue
             else:
                 section, spans = locator, []
             offset = length + 2
@@ -493,6 +524,9 @@ class SkillReferenceContext:
                 (start, end, offset + text_start, offset + text_end)
                 for start, end, text_start, text_end in spans
             )})
+        for pages in suffix_pages.values():
+            for index, _ in pages:
+                rebuilt[index] = compacted[index]
         if entries:
             invoked = Message(role="user", source="runtime", name=_INVOKED_SKILLS,
                               compaction_node="appended", content="".join(chunks), skill_compaction_ranges=tuple(entries))
@@ -521,15 +555,44 @@ class SkillReferenceContext:
             return None
         return parsed
 
-    def _project_pending_input(self, message: Message, can_replay: Callable[[Any], bool] | None) -> Message:
-        """Preserve uncommitted input unless the current reader denies it."""
-        if can_replay is None or (parsed := self._compaction_reference(message)) is None:
-            return message
+    def _project_unconfirmed_inputs(
+        self, messages: list[Message], can_replay: Callable[[Any], bool] | None,
+    ) -> list[Message]:
+        """A logged host input alone is not proof of a committed request."""
+        if can_replay is None:
+            return messages
+        pending = getattr(self.runtime, "_pending_materialized_messages", {})
+        delivered = {r.name: r for r in self.runtime.read_facts if r.delivered_complete or r.delivered_ranges}
+        projected = []
+        for message in messages:
+            if message.role == "user" and (parsed := self._compaction_reference(message)) is not None:
+                meta, body = parsed
+                record = delivered.get(meta["name"])
+                if (materialized_skill_key(message) in pending or record is None
+                        or any(meta.get(k) != getattr(record, k) for k in ("revision", "source", "path"))):
+                    message = self._project_pending_input(message, meta, body, can_replay)
+            projected.append(message)
+        return projected
+
+    def _project_pending_input(
+        self, message: Message, meta: dict[str, Any], body: str, can_replay: Callable[[Any], bool],
+    ) -> Message:
         try:
-            current = self.runtime.resolve_reference(parsed[0]["name"])
+            current = self.runtime.resolve_reference(meta["name"])
         except SkillDependencyError:
             return self.compact_reference_message(message)
-        return message if can_replay(current) else self.compact_reference_message(message)
+        if (not can_replay(current)
+                or any(meta.get(k) != getattr(current, k) for k in ("revision", "source", "path"))):
+            return self.compact_reference_message(message)
+        # Rebuild the v1 delivery guard after log replay. An authorized preview
+        # may still be discarded before the request commits.
+        defer = getattr(self.runtime, "defer_materialized_acknowledgement", None)
+        if (message._surface_seq is not None and not getattr(self.runtime, "append_only_context", False)
+                and message._surface_seq not in getattr(self.runtime, "_pending_materialized_messages", {})
+                and callable(defer) and body == current.prompt
+                and meta.get("offset") == 0 and meta.get("end_offset") == len(body.splitlines())):
+            defer([message])
+        return message
 
     @classmethod
     def compact_reference_message(cls, message: Message) -> Message:
@@ -741,6 +804,7 @@ class SkillReferenceContext:
                         count_text_tokens: Callable[[str], int] | None = None,
                         project_system: bool = True) -> ReferenceProjection:
         append_only = bool(getattr(self.runtime, "append_only_context", False))
+        messages = self._project_unconfirmed_inputs(messages, can_replay)
         pending_messages = getattr(self.runtime, "_pending_materialized_messages", {})
         pending_inputs = set()
         for message in pending_messages.values():
@@ -748,13 +812,6 @@ class SkillReferenceContext:
             if parsed is not None:
                 meta, _ = parsed
                 pending_inputs.add((meta["name"], meta["revision"], meta.get("source"), meta.get("path")))
-        if pending_inputs and can_replay is not None:
-            # A local fallback can retain its unprojected suffix. Check access
-            # again before the main request, even if compaction was skipped.
-            messages = [
-                self._project_pending_input(m, can_replay) if materialized_skill_key(m) in pending_messages else m
-                for m in messages
-            ]
         original_messages = messages
         if append_only:
             # The caller must persist this tail at a legal request boundary.

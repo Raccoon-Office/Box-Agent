@@ -378,7 +378,15 @@ def _extract_active_skills(text: str, candidates: tuple[str, ...]) -> tuple[str,
         return text, None
     # Only the trailing line is metadata. Literal tags in the summary are
     # ordinary quoted content. Discard malformed metadata without retrying.
-    if not re.search(r"active_skills", suffix, re.IGNORECASE):
+    tail = suffix.strip()
+    if tail.startswith(("```", "~~~")):
+        fence = tail[:3]
+        tail = tail.partition("\n")[2].removesuffix(fence).strip()
+    # A misspelled or unfinished tag is still optional. Prose mentioning
+    # the field, or following a closed tag, is outside the envelope.
+    if not re.fullmatch(r"(?:</?active_skills?\b[^<]*)+", tail, re.IGNORECASE):
+        return text, None
+    if re.search(r"</active_skills?>\s*[^<\s]", tail, re.IGNORECASE):
         return text, None
     cleaned = body + end
     match = re.fullmatch(r"[ \t]*\r?\n[ \t]*<active_skills>([^<>\r\n]*)</active_skills>\s*", suffix)

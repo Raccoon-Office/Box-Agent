@@ -16,7 +16,8 @@ from .skill_state import SkillReferenceSnapshot, SkillRead, SkillSessionState
 from .skill_restore import invalid_restore, recover_available_records, validate_restore_records
 from .tools.base import ToolResult
 from .skill_context import (
-    compacted_skill_locators, has_compacted_skill_reference, materialized_skill_key, read_reference, render_reference,
+    SkillReferenceContext, compacted_skill_locators, has_compacted_skill_reference,
+    materialized_skill_key, read_reference, render_reference,
 )
 
 from box_agent.tools.skill_loader import (
@@ -273,13 +274,15 @@ class SkillRuntime:
                 key = message._materialized_skill_id = uuid4().hex
             self._pending_materialized_messages[key] = message
 
-    def acknowledge_pending_materialized(self, *, request_messages: list[Any] | None = None) -> None:
+    def acknowledge_pending_materialized(
+        self, *, request_messages: list[Any] | None = None, history_messages: list[Any] | None = None,
+    ) -> None:
         pending = self._pending_materialized_messages
         if not pending:
             return
-        self._pending_materialized_messages = {}
         if request_messages is None:
             self.acknowledge_materialized_messages(list(pending.values()))
+            pending.clear()
             return
         # A compacted receipt still occupies the original position. Only the
         # unchanged body counts here. Projected prefixes have their own budget.
@@ -295,6 +298,16 @@ class SkillRuntime:
             )):
                 delivered.append(original)
         self.acknowledge_materialized_messages(delivered)
+        for message in delivered:
+            pending.pop(materialized_skill_key(message), None)
+        if pending and history_messages is not None:
+            # Compaction may have cut the input or committed an omission receipt.
+            # A receipt in the provider copy alone must never retire protection.
+            retained = {materialized_skill_key(m): m for m in history_messages
+                        if materialized_skill_key(m) in pending}
+            for key, original in list(pending.items()):
+                if key not in retained or retained[key] == SkillReferenceContext.compact_reference_message(original):
+                    del pending[key]
 
     def deactivate_reference(self, name: str) -> bool:
         """Withdraw an active or pending host reference without editing history."""
@@ -694,8 +707,6 @@ class SkillRuntime:
 
     def read(self, name: str, **kwargs: Any) -> ToolResult:
         """Standalone compatibility read; request state belongs to its Context."""
-        from .skill_context import SkillReferenceContext
-
         return SkillReferenceContext(self).read(name, **kwargs)
 
     def _metadata(self, skill: Any, prompt: str, *, offset: int, reason: str) -> dict[str, Any]:

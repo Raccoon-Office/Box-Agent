@@ -656,6 +656,8 @@ async def test_summary_prompt_only_nominates_tier_two(tmp_path, earlier):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tag,keep_history", [
     ("", True), ("<active_skills></active_skills>", True), ("<active_skills>slides", True),
+    ("<active_skill>docx</active_skill>", True), ("<active_skill>slides", True),
+    ("<active_skills>none</active_skill>", True), ("<active_skill", True),
     ("<active_skills>slides, unknown</active_skills>", False),
     ("<active_skills>unknown</active_skills>", True),
     ("~~~xml\n<active_skills>none</active_skills>\n~~~", True),
@@ -1055,3 +1057,50 @@ async def test_caller_filter_receives_skill_and_isolates_failure(tmp_path, versi
     request, = provider.requests
     assert ("CALLER_METHOD" in str(request)) == (not fails)
     assert "ANALYSIS_BODY" in str(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", [
+    "<summary>Another block</summary>", "Here is some extra prose",
+    "Here is some extra prose about active_skills", "<active_skill>none</active_skill>\nMore prose",
+])
+async def test_summary_rejects_extra_blocks_or_prose_after_metadata(suffix):
+    from box_agent.kernel.context_engine import _create_summary, _SummaryOutputInvalid
+    from box_agent.schema import StreamEvent
+
+    class Provider(_SummaryProvider):
+        async def generate_stream(self, messages, **kwargs):
+            yield StreamEvent(type="text", delta=f"<summary>Continue.</summary>\n{suffix}")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    with pytest.raises(_SummaryOutputInvalid):
+        await _create_summary(Provider(), [Message(role="user", content="task")], 1, skill_names=("docx",))
+
+
+def test_compaction_rechecks_unconfirmed_runtime_input_before_observation(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    runtime.select(["analysis"])
+    (_, content), = runtime.materialize_selected_messages(history)
+    history.append(Message(role="user", source="runtime", content=content))
+    result = context.compact_history(history, history, can_replay=lambda record: False)
+    assert "was omitted" in str(result) and "ANALYSIS_BODY" not in str(result)
+    assert not runtime.state.reads
+
+
+def test_mixed_materialized_batch_only_acknowledges_sent_bodies(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    runtime.append_only_context = False
+    runtime.select(["analysis", "slides"])
+    inputs = [Message(role="user", source="runtime", content=text)
+              for _, text in runtime.materialize_selected_messages(history)]
+    runtime.defer_materialized_acknowledgement(inputs)
+    history.extend(inputs)
+    request = context.prepare_request(history, budget_chars=50000, can_replay=lambda r: r.name == "analysis")
+    runtime.acknowledge_pending_materialized(request_messages=request.messages, history_messages=history)
+    assert set(runtime.state.reads) == {"analysis"}
+    assert list(runtime._pending_materialized_messages.values()) == [inputs[1]]
+    retry = context.prepare_request(history, budget_chars=50000, can_replay=lambda r: True)
+    assert str(retry.messages).count("SLIDES_BODY") == 1
+    assert "slides" not in runtime.state.reads
+    runtime.acknowledge_pending_materialized(request_messages=retry.messages, history_messages=history)
+    assert runtime.state.reads["slides"].delivered_complete and not runtime._pending_materialized_messages

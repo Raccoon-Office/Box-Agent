@@ -635,3 +635,49 @@ async def test_fallback_projector_cannot_mutate_original_history_or_replay(tmp_p
             assert _tool_ids(view) == _tool_ids(expected)
             assert [m.content for m in view if m.role == "tool"] == [m.content for m in expected[1:]]
             assert next(m for m in view if m.tool_calls).tool_calls == expected[0].tool_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["budget", "count", "attached", "denied", "stale"])
+async def test_fallback_preserves_only_authorized_uncovered_suffix_bodies(tmp_path, case):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.skill_context import compacted_skill_locators
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    setup = _CompactionCase(tmp_path)
+    runtime = setup.references.runtime
+    reader = GetSkillTool(runtime.loader)
+    engine = DefaultContextEngine(llm=setup.llm)
+    engine.configure_run(skill_engine=runtime)
+    engine.bind_skill_reader({"get_skill": reader})
+    original = [*setup.history[:4], Message(role="assistant", content="旧" * 16000),
+                setup.latest, *setup.history[4:6]]
+    suffix = original[-1]
+    assert suffix.name == "get_skill" and "ALBATROSS_BODY" in suffix.content
+    if case == "denied":
+        reader.blocked_skill_names = {"albatross"}
+    elif case == "stale":
+        path = tmp_path / "skills/albatross/SKILL.md"
+        path.write_text(path.read_text().replace("ALBATROSS_BODY", "UPDATED_BODY"))
+        runtime.loader.discover_skills()
+
+    def project(history, *, target, fallback, max_skill_bodies):
+        assert fallback
+        return engine.compact_history(original, history, skills_only=True, token_limit=target,
+                                      max_skill_bodies=0 if case == "count" else max_skill_bodies,
+                                      defer_skill_budget=True)
+
+    target = 1800 if case == "budget" else 5000
+    history, tokens, _, cut = await context_engine._fit_fallback(
+        original, llm=setup.llm, target=target, budget_tools=None, calibration=None,
+        session_log=None, log_hint="", projector=project,
+    )
+    assert tokens <= target and cut == original.index(setup.latest)
+    retained, = [m for m in history if m.tool_call_id == suffix.tool_call_id]
+    assert (retained == suffix) == (case in {"budget", "count"})
+    assert ("albatross" in compacted_skill_locators(history)) == (case in {"denied", "stale"})
+    attachment, = [m for m in history if m.name == "invoked_skills"]
+    assert ("ALBATROSS_BODY" in attachment.content) == (case == "attached")
+    assert "UPDATED_BODY" not in str(history)
+    if case == "attached":
+        assert "was read" in retained.content
