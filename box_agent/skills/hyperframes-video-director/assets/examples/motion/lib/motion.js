@@ -147,6 +147,8 @@ function actor({scene,watch,film}, root, spec, groundY, support) {
 
   const rest=[0,0];
   const path=spec.path===undefined ? ()=>rest : track(id+'.path',spec.path,rest,undefined,joinSlowdowns);
+  const flatPath=!support && spec.path?.length>1 &&
+    spec.path.every(([,x,z])=>x===spec.path[0][1] && z===spec.path[0][2]);
   const turn=track(id+'.turn',spec.turn,[0,0,0]);
   const lift=track(id+'.lift',spec.lift,[0],row=>row[1]>=0);
   const axis=new T.Vector3(), spin=new T.Quaternion(), angles=new T.Euler();
@@ -264,7 +266,22 @@ function actor({scene,watch,film}, root, spec, groundY, support) {
     return result;
   }
   return {id,center:body.position,radius,rest,pose,check,measure,bounds,rollRadius,
-          dimensions,turnsWhileRolling,gap,support,topAt};
+          dimensions,turnsWhileRolling,gap,support,topAt,flatPath};
+}
+
+// A ray may hit both triangles of a single face. Count only distinct opaque
+// supports without a depth bias (the studio floor already has one).
+function sharedPlane(hits,epsilon) {
+  const meshes=new Set();
+  for (const {object,face,distance} of hits) {
+    if (distance>hits[0].distance+epsilon) break;
+    const m=Array.isArray(object.material)?object.material[face?.materialIndex]:object.material;
+    if (!face || !m?.visible || m.transparent || !m.depthWrite || !m.depthTest ||
+        (m.polygonOffset && (m.polygonOffsetFactor || m.polygonOffsetUnits))) continue;
+    const n=face.normal.clone().applyNormalMatrix(new T.Matrix3().getNormalMatrix(object.matrixWorld));
+    if (Math.abs(n.y)>.99999) meshes.add(object);
+    if (meshes.size===2) return [...meshes].map(mesh=>mesh.name || mesh.geometry.type).sort().join(' / ');
+  }
 }
 
 // World-aligned boxes can overlap even when surfaces do not. Flag the time
@@ -275,6 +292,9 @@ function motionWarnings(cast,scenery) {
   down.ray.direction.set(0,-1,0);
   for (let i=0;i<cast.length;i++) {
     const {id,bounds,center,rollRadius,radius}=cast[i];
+    if (cast[i].flatPath)
+      notes.push(id+'.path 的所有坐标相同，主体没有水平位移。需要平移时改变目标行的 X 或 Z。'+
+                 '固定镜头的 focusAt 只控制居中时刻。若要原地静止可保留。');
     if (cast[i].gap)
       notes.push('part gap: '+id+' '+cast[i].gap+'。放大核对细节是否悬空，检查局部偏移或重复的父级变换。'+
                  '贴合 box 表面可用 parts 的 mount 指定 face 和 points。有意分离可保留。');
@@ -285,8 +305,16 @@ function motionWarnings(cast,scenery) {
     // A custom surface can protrude above the declared floor. Sample the
     // centre column only. A hollow object may legitimately surround it.
     down.ray.origin.copy(center).setY(bounds.max.y);
-    down.far=bounds.max.y-bounds.min.y-radius*1e-4;
-    const hit=down.far>0 && down.intersectObjects(scenery,false)[0];
+    const height=bounds.max.y-bounds.min.y;
+    const inside=height-radius*1e-4;
+    down.far=scenery.length>1 ? height+radius*1e-5 : inside;
+    const hits=down.far>0 ? down.intersectObjects(scenery,false) : [];
+    const hit=hits.length && hits[0].distance<=inside && hits[0];
+    if (hits.length>1 && scenery.length>1) {
+      const pair=sharedPlane(hits,radius*1e-5);
+      if (pair) notes.push('coplanar: '+pair+'。'+id+' 下方有两个不透明表面重合，可能闪烁或出现斑块。'+
+                           '保留一层或错开高度。普通台面只需 surface 贴图，保留原动作和机位。');
+    }
     cast[i].rise=hit ? hit.point.y-bounds.min.y : 0;
     if (hit)
       notes.push('check groundY: scenery inside the vertical range of '+id+' at its centre');

@@ -667,8 +667,13 @@ def execute(ap,args,staging):
         ap.error(str(exc))
     import cinema
     cinematic=film['quality']=='cinema'
-    if not cinematic and film.get('actors') and project_entry(project)=='scene':
-        print(scene_route(project),flush=True)
+    if not cinematic and project_entry(project)=='scene':
+        if film.get('actors'):
+            print(scene_route(project),flush=True)
+        elif args.action=='preview':
+            print('当前由独立 scene.js 控制动作。自定义工程可继续预览和渲染。若仅需整体运动或运镜，'
+                  '保留此目录，在素材旁另写 plan.json，主体用 model 或 parts，台面用 surface，'
+                  '直接运行 three.py make plan.json --out output/automatic.mp4 --archive --check-plan。',flush=True)
     if cinematic:
         if target:
             ap.error('Cinema requires full preview and render --review REVIEWED_DIRECTORY.')

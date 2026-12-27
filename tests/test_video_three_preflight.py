@@ -540,6 +540,24 @@ def test_motion_new_plan_can_check_arrangement_before_spending_a_render(tmp_path
             assert report['subjectMotion'][1]['on'] == 'stand'
 
 
+def test_motion_reports_a_flat_path_without_rejecting_a_stationary_hold(tmp_path):
+    root = init_motion(tmp_path)
+    actor = dict(id='unit', path=[[0, -2, 0], [.4, -2, 0, 'smooth'], [1, -2, 0]],
+                 lift=[[0, 0], [.5, .5], [1, 0]])
+    film = dict(width=160, height=120, fps=8, duration=1, samples=1,
+                actors=[actor], lockCamera=True, focusAt=0)
+    (root / 'film.json').write_text(json.dumps(film))
+    report = run(root, 'hold', action='preview')
+    assert report['subjectMotion'][0]['travel'] == 0
+    issue, = [f for f in report['findings'] if 'unit.path' in f['reason']]
+    assert issue['level'] == 'warning' and 'focusAt' in issue['reason']
+    actor['path'][1][1] = -.5
+    (root / 'film.json').write_text(json.dumps(film))
+    back = run(root, 'back', action='preview')
+    assert back['subjectMotion'][0]['travel'] > 0
+    assert not any('unit.path' in f['reason'] for f in back['findings'])
+
+
 def test_fixed_camera_can_centre_a_chosen_pose_while_fitting_the_full_path(tmp_path):
     root = init_motion(tmp_path)
     film = dict(width=224, height=120, duration=1, fps=12, samples=1, lockCamera=True,
@@ -583,6 +601,15 @@ def test_motion_plan_check_reports_between_frame_contacts_together(tmp_path):
     subprocess.run(cmd, capture_output=True, check=True, timeout=60)
     report = json.loads((tmp_path / 'shot-check/review.json').read_text())
     assert report['subjectMotion'][0]['landings'] == [3, 8]
+
+
+def test_manual_preview_without_actors_reports_the_active_route(tmp_path):
+    project(tmp_path)
+    result = subprocess.run([PYTHON, THREE, 'preview', tmp_path], capture_output=True,
+                            text=True, check=True, timeout=60)
+    assert 'scene.js' in result.stdout and 'make plan.json' in result.stdout
+    assert 'make film.json' not in result.stdout
+    assert json.loads((tmp_path / 'preview/review.json').read_text())['entry'] == 'scene'
 
 
 def test_manual_scene_with_actors_points_back_to_builtin_without_touching_the_scene(tmp_path):
@@ -689,6 +716,39 @@ export function build({film,THREE:T}, {id,lift}) {
     (root / 'film.json').write_text(json.dumps(film))
     result = subprocess.run([PYTHON, THREE, 'preview', root], capture_output=True, text=True, timeout=30)
     assert result.returncode != 0 and 'actors[1].lift' in result.stderr
+
+
+def test_motion_distinguishes_fighting_custom_surfaces_from_a_flush_stage(tmp_path):
+    root = init_motion(tmp_path)
+    film = dict(width=160, height=120, fps=8, duration=1, samples=1,
+                groundY=.3, lockCamera=True, actors=[dict(id='unit', path=[[0, -.5, 0], [.75, .5, 0]],
+                                                          parts=[dict(shape='sphere', size=[.5])])])
+    (root / 'film.json').write_text(json.dumps(film))
+    (root / 'lib/design.js').write_text("""
+export function decorate({THREE:T,scene,film}) {
+  const top=new T.Mesh(new T.BoxGeometry(5,.2,5),new T.MeshNormalMaterial());
+  top.name='slab';
+  top.position.y=film.groundY-.1;
+  scene.add(top);
+  const layer=new T.Mesh(new T.PlaneGeometry(5,5),new T.MeshNormalMaterial());
+  layer.name='panel';
+  layer.rotation.x=-Math.PI/2;
+  layer.position.y=film.groundY;
+  scene.add(layer);
+}
+""")
+    report = run(root, 'double', action='preview')
+    issue, = [f for f in report['findings'] if 'coplanar' in f['reason']]
+    assert issue['level'] == 'warning' and 'surface' in issue['reason']
+    assert 'slab' in issue['reason'] and 'panel' in issue['reason']
+    source = root / 'lib/design.js'
+    colliding = source.read_text()
+    for name, fix in [('offset', 'layer.material.polygonOffset=true; layer.material.polygonOffsetUnits=2;'),
+                      ('blend', 'layer.material.transparent=true; layer.material.opacity=.3;'),
+                      ('below', 'layer.position.y-=.21;'), ('hidden', 'layer.visible=false;')]:
+        source.write_text(colliding.replace('scene.add(layer);', 'scene.add(layer);' + fix))
+        ok = run(root, name, action='preview')
+        assert not any('coplanar' in f['reason'] for f in ok['findings'])
 
 
 def test_motion_keeps_flush_scenery_visible_above_the_default_floor(tmp_path):
