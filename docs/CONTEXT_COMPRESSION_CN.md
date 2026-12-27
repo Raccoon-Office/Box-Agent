@@ -153,7 +153,7 @@ Session Log 恢复后也执行相同检查。
 
 - 已采用 `model_context` 的成功结果在消息上记录预算豁免。
 - `read_file`、`query_jsonl`、`search_files` 通过 Infinity 明确退出，它们分别依赖行/字符分页、cursor/结构化摘要、结果数/字符分页；
-- `bash`、`bash_output` 也通过 Infinity 退出，因为工具内部已经执行一次 50,000 字符的 40% head + 60% tail 截断。
+- `bash`、`job_output`、`job_kill` 也通过 Infinity 退出，因为工具内部已经执行一次 50,000 字符的 40% head + 60% tail 截断。
 
 读取类工具成功返回的页面跳过单条长度检查，避免每个普通分页结果都落盘后又诱导模型重新读取。Infinity 只退出这条即时检查；当多个并行结果的合计内容超过请求总预算时，聚合检查仍可外置其中最大的页面。工具也可通过 `ToolResult.persistence_content` 请求统一落盘完整内容。
 
@@ -249,8 +249,7 @@ thinking 预算，确保低于本次输出上限。窗口未知时使用配置�
 输出上限。
 
 子 Agent 在实际模型路由完成后使用同一公式。`sub_agent_token_limit` 默认 `null`
-（自动），显式正数仅作为额外上限；Skill 预检、子循环及预取后的 batch_files
-完整请求共用该子模型推导的额度，并发子任务不共享可变的派生预算。
+（自动），显式正数仅作为额外上限。并发子任务各自推导自己的上下文预算。
 
 ACP 模型绑定可以通过当前所选模型的 `contextWindow` 和 `maxTokens` 覆盖这两个值。Agent 在创建会话时推导输入阈值，并在轮次之间切换模型绑定时重新计算。绑定缺少能力声明时，使用适用于当前模型的 profile、客户端、目录或 `config.yaml` 配置。
 

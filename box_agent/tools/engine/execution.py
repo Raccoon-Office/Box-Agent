@@ -65,11 +65,12 @@ async def invoke_tool_once(
     *,
     approved_permission_request: dict[str, Any] | None = None,
     on_invoke: Callable[[], None] | None = None,
+    prepared: bool = False,
     admission_check: Callable[[], str | None] | None = None,
 ) -> ToolResult:
     """Invoke the validated tool interface once, preserving legacy overrides."""
     context = context or ToolInvocationContext()
-    if isinstance(tool, Tool):
+    if isinstance(tool, Tool) and not prepared:
         arguments = tool.normalize_arguments(arguments)
     if (approval_turn_id() and approved_permission_request is not None
             and not _matches_bound_permission(approved_permission_request, tool, arguments)):
@@ -93,8 +94,9 @@ async def invoke_tool_once(
     denials = context.deletion_denials
     check_denials = denials is not None and bool(denials.paths) and tool.name in {"bash", "execute_code"}
     ledgers = current_budgets()
-    if getattr(tool, "name", "") == "sub_agent" and (ledgers or context.child_budgets):
-        if not (getattr(tool, "supports_delegated_budget", False) and (
+    delegates = getattr(tool, "supports_delegated_budget", False)
+    if (ledgers or context.child_budgets) and (delegates or getattr(tool, "name", "") == "sub_agent"):
+        if not (delegates and (
             isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False)
         )):
             return ToolResult(success=False, error="DELEGATED_BUDGET_UNSUPPORTED: sub_agent must honor invocation context budgets")
@@ -102,7 +104,7 @@ async def invoke_tool_once(
         if (any(ledger.used >= ledger.limit for ledger in context.child_budgets)
                 and not (callable(management) and management(arguments) is True)):
             return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: no child execution quota remains")
-    if ledgers or check_denials:
+    if (ledgers or check_denials) and not prepared:
         try:
             issues = validate_tool_arguments(tool.parameters, arguments)
         except ToolSchemaValidationError:
@@ -136,10 +138,11 @@ async def invoke_tool_once(
         context.budget_charge.release_unexecuted()
         raise
     with bind_deletion_denials(denials), capture_permission_requests() as issued:
+        invoke = tool.invoke_validated if prepared and type(tool).invoke is Tool.invoke else tool.invoke
         if isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False):
-            result = await tool.invoke(arguments, context=context)
+            result = await invoke(arguments, context=context)
         else:
-            result = await tool.invoke(arguments)
+            result = await invoke(arguments)
     if issued is not None and result.permission_request:
         result.permission_request = (_BoundPermission(result.permission_request, tool, arguments)
                                      if result.permission_request in issued else None)

@@ -18,9 +18,9 @@ def _prompt() -> str:
 def test_system_prompt_guides_observable_background_work():
     prompt = render_system_prompt_template(_prompt())
     assert "可观察进度的后台执行" in prompt
-    assert "避免使用长时间固定 sleep" in prompt
-    assert "进程状态、输出变化和实际耗时" in prompt
-    assert "先做能独立推进的工作，确需等待时再单独调用" in prompt
+    assert "先推进独立工作" in prompt
+    assert "任务完成后本轮自动继续" in prompt
+    assert "避免轮询或固定 sleep" in prompt
 
 
 def test_system_prompt_keeps_the_stable_template_compact():
@@ -249,9 +249,9 @@ def test_system_prompt_pauses_only_for_blocking_input_or_sensitive_decisions():
 def test_system_prompt_checks_explicit_requirements_before_completion():
     prompt = _prompt()
 
-    assert "严格遵循用户指令" in prompt
-    assert "交付前对照用户目标、要求和约束" in prompt
-    assert "产物存在或工具执行成功不代表任务完成" in prompt
+    assert "交付前对照用户原话和后续补充" in prompt
+    assert "冲突处以最新更正为准" in prompt
+    assert "已满足、未验证和明确失败" in prompt
     assert "非关键检查或增强失败时保留可用成果" in prompt
     assert "如实说明未验证项和交付缺口，不得将未完成的任务宣称为已完成" in prompt
     assert "明确标记未完成和证据缺口" in prompt
@@ -259,13 +259,13 @@ def test_system_prompt_checks_explicit_requirements_before_completion():
 
 def test_verification_uses_evidence_appropriate_to_the_requested_outcome():
     workflow = _prompt().split("<workflow>", 1)[1].split("</workflow>", 1)[0]
-    assert "主动检查遗漏、错误假设和结果不一致之处" in workflow
-    assert "先验证内容和功能，再按需检查视觉效果" in workflow
-    assert "文字和数据优先读回，视觉要求检查实际呈现" in workflow
-    assert "复用已有有效证据，修改后只复核受影响部分" in workflow
-    assert "不省略必要的全量校验和独立审计" in workflow
-    assert "视觉自检只修复明确缺陷，同一产物最多修补两轮" in workflow
-    assert "满足用户要求且视觉可接受后停止打磨" in workflow
+    assert "先验证内容和功能，有视觉要求时再看实际呈现" in workflow
+    assert "复用有效证据，只补查缺项" in workflow
+    assert "必要的全量校验和独立审计" in workflow
+    assert "待办和自选方案只辅助执行" in workflow
+    assert "发现具体缺陷再修改" in workflow and "复核受影响的部分" in workflow
+    assert "自选方案失败可舍弃" in workflow and "先核对检查方法" in workflow
+    assert "最多修补" not in workflow
 
 
 def test_runtime_confirmation_is_explicit_and_not_duplicated_in_image_guidance():

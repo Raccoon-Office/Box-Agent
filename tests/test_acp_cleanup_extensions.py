@@ -77,7 +77,7 @@ async def test_ping_replies_without_session_binding_or_model_work(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_old_cleanup_retry_survives_two_replacements_and_busy_new_turn(tmp_path, monkeypatch):
+async def test_cleanup_retry_required_before_each_replacement(tmp_path, monkeypatch):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     monkeypatch.setattr("box_agent.acp._CANCELLED_CLEANUP_RETRY_DELAYS", (60,))
     host = adapter(tmp_path, CaptureLLM())
@@ -107,21 +107,19 @@ async def test_old_cleanup_retry_survives_two_replacements_and_busy_new_turn(tmp
             host._start_cancelled_retirement(session.session_id, old)
             await host._wait_for_retirement(session.session_id)
             await asyncio.gather(*tuple(host._cancelled_session_cleanup))
+            with pytest.raises(RequestError) as error:
+                await prompt(host, session, "too early", "next")
+            assert error.value.data["code"] == "SESSION_BUSY"
+            with pytest.raises(RequestError) as error:
+                await host.resume_session(str(tmp_path), session.session_id)
+            assert error.value.data["code"] == "SESSION_BUSY"
 
-        await prompt(host, session, "newest", "t3")
-        newest = host._sessions[session.session_id]
-        host._waking_prompts[session.session_id] = ("t3", asyncio.Event())
-        host._session_bindings_in_progress["same"] = (session.session_id,)
-        identity = host._config.agent.memory_user_id
-        host._config.agent.memory_user_id = "foreign-host"
-        try:
-            with pytest.raises(RequestError):
-                await host.ext_method("session/retry_cleanup", {
-                    "sessionId": session.session_id, "turn_id": "t1",
-                })
-        finally:
-            host._config.agent.memory_user_id = identity
-        for turn in ("t1", "t2"):
+            with monkeypatch.context() as identity:
+                identity.setattr(host._config.agent, "memory_user_id", "foreign-host")
+                with pytest.raises(RequestError):
+                    await host.ext_method("session/retry_cleanup", {
+                        "sessionId": session.session_id, "turn_id": turn,
+                    })
             failures[turn] = False
             result = await host.ext_method("session/retry_cleanup", {
                 "sessionId": session.session_id, "turn_id": turn,
@@ -133,6 +131,11 @@ async def test_old_cleanup_retry_survives_two_replacements_and_busy_new_turn(tmp
             })
             assert host._retired_cleanups[(session.session_id, turn)].requested_attempt is attempt
             await asyncio.gather(*tuple(host._cancelled_session_cleanup))
+        await prompt(host, session, "newest", "t3")
+        newest = host._sessions[session.session_id]
+        host._waking_prompts[session.session_id] = ("t3", asyncio.Event())
+        host._session_bindings_in_progress["same"] = (session.session_id,)
+        for turn in ("t1", "t2"):
             repeated = await host.ext_method("session/retry_cleanup", {
                 "sessionId": session.session_id, "turn_id": turn,
             })

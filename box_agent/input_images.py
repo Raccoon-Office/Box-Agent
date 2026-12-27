@@ -10,6 +10,23 @@ NATIVE_IMAGE_PROMPT = (
     "Use your built-in vision to answer the user."
 )
 
+INSPECTION_HEADER = "[Host tool result: inspect_images. Agent self-check, not a user request.]"
+
+
+def inspection_content(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep tool provenance on providers that require images in user messages."""
+    if not blocks or blocks[0].get("type") != "text":
+        return [{"type": "text", "text": INSPECTION_HEADER}, *blocks]
+    text = blocks[0]["text"].removeprefix(NATIVE_IMAGE_PROMPT + "\n\n")
+    # Old snapshots contain our own question followed by one or more image
+    # notices. Keep the notices, without reissuing a completed inspection.
+    question, separator, notices = text.partition("\n\n[")
+    if (len(blocks) == 1 and question.startswith("Question: ") and separator
+            and "[Earlier visual inspection:" in text):
+        text = "[" + notices
+    return [{**blocks[0], "text": INSPECTION_HEADER + "\n" + text}, *blocks[1:]]
+
+
 @dataclass(frozen=True)
 class ImageAttachmentContext:
     text: str

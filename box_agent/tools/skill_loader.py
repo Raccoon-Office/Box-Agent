@@ -373,10 +373,19 @@ class _SkillCatalog:
     # Keep the manifest-selected builtin even when a user method wins the
     # ordinary lookup. An expert may explicitly require that builtin.
     builtins: dict[str, tuple[Skill, bool]] = field(default_factory=dict)
+    # Lookup only. A previous name must not create a second recommendation or card.
+    legacy_names: dict[str, str] = field(default_factory=dict)
 
     def get_skill(self, name: str, *, include_disabled: bool = False) -> Optional[Skill]:
         pool = (self.all_skills or self.enabled) if include_disabled else self.enabled
-        return pool.get(name)
+        if name in pool or name not in self.legacy_names:
+            return pool.get(name)
+        target = pool.get(self.legacy_names[name])
+        if target is None or target.source != "builtin" or target.broken:
+            return None
+        # Keep the requested identity in session references, and apply access
+        # policy to the declared Skill just as for qualified selectors.
+        return replace(target, name=name, declared_skill=target)
 
 
 @dataclass(frozen=True)
@@ -1624,8 +1633,20 @@ class SkillLoader:
                     if name in loaded:
                         loaded[name] = unavailable
 
+        # Never let a renamed builtin shadow an installed, disabled or bound Skill.
+        reserved = set(all_skills) | disabled_skill_names | self._desktop_names | self._market_skill_bindings.keys()
+        for bindings in self._dependency_market_skill_bindings.values():
+            reserved.update(bindings)
+        for entry in sources:
+            reserved.update(entry.unavailable_skills)
+        legacy_names = {}
+        for skill, _ in builtins.values():
+            for old in self._parse_skill_name_list((skill.metadata or {}).get("legacy_names")) or ():
+                if old not in reserved:
+                    legacy_names[old] = skill.name
         catalog = self._filter_expert_sources(
-            _SkillCatalog(loaded, all_skills, sources, self.parse_errors, settings_signature, builtins=builtins)
+            _SkillCatalog(loaded, all_skills, sources, self.parse_errors, settings_signature,
+                          builtins=builtins, legacy_names=legacy_names)
         )
         dependency_errors: dict[str, SkillDependencyError] = {}
         if published is None and self._dependency_market_skill_bindings:
@@ -2079,7 +2100,7 @@ class SkillLoader:
 
     def get_skill(self, name: str, *, include_disabled: bool = False) -> Optional[Skill]:
         """Get a loaded skill by name."""
-        return self._skill_pool(include_disabled=include_disabled).get(name)
+        return self._catalog.get_skill(name, include_disabled=include_disabled)
 
     def list_skills(self, *, include_disabled: bool = False) -> List[str]:
         """List one usable name per Skill, qualifying ambiguous connector names."""

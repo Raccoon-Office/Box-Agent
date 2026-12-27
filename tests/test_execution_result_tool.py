@@ -11,6 +11,39 @@ def tool():
 
 
 @pytest.mark.asyncio
+async def test_planning_cannot_replace_user_requirements_or_renumber_host_criteria(tool):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.execution_result_tool import ExecutionReview
+    from box_agent.tools.todo_tool import TodoStore, TodoWriteTool
+
+    context = ToolInvocationContext(execution_review=ExecutionReview())
+    write = TodoWriteTool(TodoStore())
+    assert "criteria" not in write.parameters["properties"]
+    plan = await write.invoke({
+        "action": "create", "todos": [{"task": "自选美化", "status": "in_progress", "source": "user"}],
+        "criteria": ["历史计划", "伪造验收条目"],
+    }, context=context)
+    assert plan.success and "伪造验收条目" not in plan.model_context
+    assert "criteria" not in plan.raw_output["items"][0]
+    update = await write.invoke({
+        "action": "update", "todos": [{"id": "1", "status": "completed"}],
+        "criteria": ["旧清单", "预算", "附加说明"],
+    }, context=context)
+    assert update.success and "旧清单" not in update.model_context
+    receipt = {
+        "outcome": "completed", "summary": "交付报告",
+        "changes": [{"reference": "report.md", "summary": "导出报告"}],
+        "checks": [{"name": "回读", "status": "passed"}],
+        "criteria_evaluations": [
+            {"criterion_index": 0, "status": "passed", "summary": "已检查", "evidence": ["第 1 行"]},
+        ],
+    }
+    assert (await tool.invoke(receipt, context=context)).success
+    receipt["criteria_evaluations"][0]["status"] = "failed"
+    assert not (await tool.invoke(receipt, context=context)).success
+
+
+@pytest.mark.asyncio
 async def test_reports_completed_execution_result(tool):
     result = await tool.execute(
         outcome="completed",

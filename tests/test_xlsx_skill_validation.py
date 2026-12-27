@@ -20,7 +20,7 @@ from box_agent.tools.skill_loader import SkillLoader
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-XLSX_SKILL_DIR = REPO_ROOT / "box_agent" / "skills" / "document-skills" / "xlsx"
+XLSX_SKILL_DIR = REPO_ROOT / "box_agent" / "skills" / "data-analysis-workflow"
 VALIDATOR_PATH = XLSX_SKILL_DIR / "scripts" / "validate_xlsx.py"
 DATES_PATH = XLSX_SKILL_DIR / "scripts" / "inspect_dates.py"
 
@@ -215,8 +215,14 @@ def test_preservation_compares_formula_definitions_across_independent_reads(tmp_
     assert checked["issues"] == [{"code": "changed_source_cell", "sheet": "Sheet", "cell": "B1"}]
 
 
+def _excel_reference(skill):
+    path = XLSX_SKILL_DIR / "references/excel.md"
+    assert str(path) in skill.content
+    return path.read_text(encoding="utf-8")
+
+
 def test_header_example_keeps_calculation_bound_to_reordered_columns():
-    instructions = (XLSX_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    instructions = (XLSX_SKILL_DIR / "references/excel.md").read_text(encoding="utf-8")
     example = instructions.split("### Bind formulas to headers", 1)[1]
     code = re.search(r"```python\n(.*?)\n```", example, re.DOTALL).group(1)
     sheet = Workbook().active
@@ -431,10 +437,11 @@ def test_calc_recomputes_stale_results_and_accepts_intentionally_blank_formulas(
 
 
 def test_xlsx_skill_requires_excel_compatibility_validation() -> None:
-    instructions = (XLSX_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    instructions = (XLSX_SKILL_DIR / "references/excel.md").read_text(encoding="utf-8")
 
     assert "Never set `worksheet.auto_filter.ref`" in instructions
-    assert "python scripts/validate_xlsx.py <excel_file>" in instructions
+    instructions = (XLSX_SKILL_DIR / "references/verification.md").read_text(encoding="utf-8") + instructions
+    assert '"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/validate_xlsx.py" <excel_file>' in instructions
     assert "--expect checks.json" in instructions
     assert "--preserve original.xlsx" in instructions
     assert "workbook epoch" in instructions
@@ -527,11 +534,11 @@ def test_loaded_xlsx_skill_explains_keyword_only_export_and_chained_failure() ->
     skill = loader.get_skill("xlsx")
 
     assert skill is not None
-    assert 'sheet_name="关键结论"' in skill.content
-    assert "Series.to_excel()" in skill.content
-    assert "keyword-only" in skill.content
-    assert "At least one sheet must be visible" in skill.content
-    assert "fix the first write failure" in skill.content
+    assert 'sheet_name="关键结论"' in _excel_reference(skill)
+    assert "Series.to_excel()" in _excel_reference(skill)
+    assert "keyword-only" in _excel_reference(skill)
+    assert "At least one sheet must be visible" in _excel_reference(skill)
+    assert "fix the first write failure" in _excel_reference(skill)
 
 
 def test_xlsx_skill_export_example_round_trips_named_sheets(tmp_path: Path) -> None:
@@ -544,7 +551,7 @@ def test_xlsx_skill_export_example_round_trips_named_sheets(tmp_path: Path) -> N
     loader.discover_skills()
     skill = loader.get_skill("xlsx")
     assert skill is not None
-    section = skill.content.split("#### Multiple-sheet export example", 1)[1]
+    section = _excel_reference(skill).split("#### Multiple-sheet export example", 1)[1]
     match = re.search(r"```python\n(.*?)\n```", section, re.DOTALL)
     assert match is not None
 
@@ -657,3 +664,254 @@ def test_named_header_check_reopens_the_complete_ordered_range(tmp_path):
         assert path.read_bytes() == original
     checks["columns"]["header"][1] = "A2:B3"
     assert VALIDATOR.validate_workbook(path, checks)["status"] != "valid"
+
+
+def test_saved_chart_references_must_not_contain_unresolved_row_placeholders(tmp_path):
+    from openpyxl.chart import BarChart, Reference
+
+    path = tmp_path / "chart.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Sales {US}"
+    sheet.append(["A", 10])
+    sheet.append(["B", 20])
+    chart = BarChart()
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=2))
+    sheet.add_chart(chart, "D1")
+    book.save(path)
+    assert VALIDATOR.validate_workbook(path)["status"] == "valid"
+    chart.series[0].val.numRef.f = "'Sales {US}'!$B${start}:$B${end}"
+    book.save(path)
+    report = VALIDATOR.validate_workbook(path)
+    assert report["status"] == "invalid"
+    assert report["issues"][0]["code"] == "invalid_chart_reference"
+
+
+def test_static_excel_errors_and_missing_chart_sources_are_not_certified(tmp_path):
+    from openpyxl.chart import BarChart, Reference
+
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    data = book.create_sheet("Bob's sales")
+    data.append([25])
+    chart = BarChart()
+    chart.add_data(Reference(data, min_col=1, min_row=1))
+    book.active.add_chart(chart)
+    book.save(path)
+    assert VALIDATOR.validate_workbook(path)["status"] == "valid"
+    book.remove(data)
+    book.active["A1"] = "#DIV/0!"
+    book.save(path)
+    result = VALIDATOR.validate_workbook(path)
+    assert result["status"] == "invalid"
+    assert {issue["code"] for issue in result["issues"]} == {"invalid_chart_reference", "cell_error"}
+    book.active["A1"] = "ok"
+    chart.series[0].val.numRef.f = "DynamicSales"
+    book.save(path)
+    result = VALIDATOR.validate_workbook(path)
+    assert result["status"] == "unverified" and not result["issues"]
+    assert result["unverified_chart_links"][0]["reference"] == "DynamicSales"
+
+
+def test_external_checks_do_not_reject_literal_text_or_local_table_references():
+    assert not VALIDATOR._external_formula('="WEBSERVICE("&A1')
+    assert not VALIDATOR._external_formula("SUM(Report[Cost])+Other!A1")
+    assert VALIDATOR._external_formula("='[source.xlsx]Costs'!A1")
+    assert VALIDATOR._external_formula("=_xlfn.IMAGE(A1)")
+
+
+@pytest.mark.parametrize("kind", ["macro", "external_link", "connection", "function"])
+def test_active_or_external_input_never_reaches_office(tmp_path, monkeypatch, kind):
+    path = tmp_path / "source.xlsx"
+    book = Workbook()
+    book.active["A1"] = "=1+1" if kind != "function" else '=WEBSERVICE("https://invalid.example")'
+    book.save(path)
+    if kind != "function":
+        with ZipFile(path, "a") as archive:
+            if kind == "external_link":
+                archive.writestr("xl/worksheets/_rels/sheet1.xml.rels",
+                                 '<Relationships><Relationship TargetMode="External" Type="image" '
+                                 'Target="file:///nonexistent"/></Relationships>')
+            else:
+                archive.writestr("xl/vbaProject.bin" if kind == "macro" else "xl/connections.xml", b"")
+    before = path.read_bytes()
+    monkeypatch.setattr(VALIDATOR.shutil, "which", lambda *args: "soffice")
+    monkeypatch.setattr(VALIDATOR.subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected render"))
+    report = VALIDATOR.validate_workbook(path)
+    assert report["status"] == "unverified" and not report["issues"]
+    assert "external or active content" in report["formula_check"]["reason"]
+    assert path.read_bytes() == before
+
+
+def test_invalid_scenario_range_does_not_launch_recalculation(tmp_path, monkeypatch):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Stock"
+    sheet["A1"] = 2
+    sheet["B1"] = "=A1*2"
+    path = tmp_path / "check.xlsx"
+    book.save(path)
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: pytest.fail("invalid scenario ran"))
+    with pytest.raises(ValueError, match="B1"):
+        VALIDATOR._scenario_total(path, [["Stock", "A1", 5]], [["Stock", "Stock!B1"]])
+    assert load_workbook(path).active["A1"].value == 2
+
+
+def test_xlsx_table_example_uses_inclusive_bounds_and_separates_row_ids():
+    loader = SkillLoader(REPO_ROOT / "box_agent" / "skills")
+    loader.discover_skills()
+    skill = loader.get_skill("xlsx")
+    assert skill is not None
+    assert "sheet.add_table(0, 0, len(rows), len(headers) - 1, options)" in _excel_reference(skill)
+    assert "look up the record ID" in _excel_reference(skill)
+    assert "Keep the baseline inputs unchanged" in _excel_reference(skill)
+
+
+def test_cells_compare_each_saved_input_and_recalculated_formula_once(tmp_path, monkeypatch):
+    path = tmp_path / "sales.xlsx"
+    book = Workbook()
+    for row in [["id", "qty", "cost"], ["01", 3, "=B2*2"], ["02", 4, "=B3*2"]]:
+        book.active.append(row)
+    book.save(path)
+    saved = path.read_bytes()
+    calls = []
+    calc = Workbook()
+
+    def recalculate(source, stack):
+        calls.append(source)
+        return calc
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalculate)
+    checks = {
+        "source": {"cells": ["Sheet", "A2:B3"], "expected": [["01", 3], ["02", 4]]},
+        "cost": {"cells": ["Sheet", "C2:C3"], "expected": [[6], [8]], "formulas": True},
+        "total": {"ranges": [["Sheet", "C2:C3"]], "expected": 14},
+    }
+    calc.active["C2"], calc.active["C3"] = 8, 6
+    report = VALIDATOR.validate_workbook(path, checks)
+    assert calls == [path] and report["totals"]["total"] == 14
+    assert report["status"] == "invalid"
+    issue, = report["issues"]
+    assert issue["code"] == "cell_mismatch" and issue["count"] == 2
+    assert issue["cell"] == "C2" and issue["expected"] == 6 and issue["actual"] == 8
+    calc.active["C2"], calc.active["C3"] = 6, 8
+    assert VALIDATOR.validate_workbook(path, checks)["status"] == "valid"
+    assert path.read_bytes() == saved
+    book.active["C2"] = 6
+    book.save(path)
+    assert "formula" in VALIDATOR.validate_workbook(path, checks)["issues"][0]["message"]
+
+
+@pytest.mark.parametrize("expected", [[], [1], [[1, 2]], [[True]], [["1"]], [[None]], [[float("inf")]]])
+def test_cells_reject_bad_shape_or_type(tmp_path, expected):
+    path = tmp_path / "data.xlsx"
+    book = Workbook()
+    book.active["A1"] = 1
+    book.save(path)
+    check = {"source": {"cells": ["Sheet", "A1"], "expected": expected}}
+    assert VALIDATOR.validate_workbook(path, check)["status"] == "invalid"
+
+
+def test_cells_without_calculator_stay_unverified(tmp_path, monkeypatch):
+    path = tmp_path / "data.xlsx"
+    book = Workbook()
+    book.active["A1"] = "=1+1"
+    book.save(path)
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: (_ for _ in ()).throw(ValueError("missing")))
+    checks = {"cost": {"cells": ["Sheet", "A1"], "expected": [[2]], "formulas": True}}
+    assert VALIDATOR.validate_workbook(path, checks)["status"] == "unverified"
+
+
+def test_scenario_cells_compare_outputs_individually_and_reuse_same_edit(tmp_path, monkeypatch):
+    path = tmp_path / "sales.xlsx"
+    wb = Workbook()
+    wb.active.append([3, "=A1+1", "=B1*10"])
+    wb.save(path)
+    saved = path.read_bytes()
+    calls = []
+
+    def recalc(file, stack):
+        data = load_workbook(file)
+        stack.callback(data.close)
+        value = data.active["A1"].value
+        calls.append(value)
+        data.active["B1"], data.active["C1"] = value + 1, (value + 1) * 10
+        return data
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    edit = {"set_inputs": [["Sheet", "A1", 0]]}
+    block = {"cells": ["Sheet", "B1:C1"], "expected": [[1, 10]]}
+    result = VALIDATOR.validate_workbook(path, {
+        "zero": {**edit, **block},
+        "same": {**edit, "cells": ["Sheet", "C1"], "expected": [[10]], "formulas": True},
+        "other": {**block, "set_inputs": [["Sheet", "A1", 2]]},
+        "base": {**block, "expected": [[4, 40]]},
+    })
+    assert calls == [3, 0, 2]
+    issue, = result["issues"]
+    assert issue["name"] == "other" and issue["cell"] == "B1" and issue["actual"] == 3
+    assert issue["count"] == 2 and path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("extra", [
+    {"cells": ["Sheet", "A1"]}, {"formulas": False, "cells": ["Sheet", "A1"]},
+    {"ranges": [["Sheet", "B1"]]}, {"expected": [1]}, {"set_inputs": [["Sheet", "B1", 0]]},
+    {"set_inputs": [["Sheet", "A1", True]]}, {"set_inputs": []},
+])
+def test_scenario_cells_invalid_configuration_never_launches_scenario(tmp_path, monkeypatch, extra):
+    path = tmp_path / "check.xlsx"
+    wb = Workbook()
+    wb.active.append([3, "=A1+1"])
+    wb.save(path)
+    calls = []
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda f, _: calls.append(f) or wb)
+    check = {"set_inputs": [["Sheet", "A1", 0]], "cells": ["Sheet", "B1"], "expected": [[1]], **extra}
+    report = VALIDATOR.validate_workbook(path, {"bad": check})
+    assert calls == [path] and report["issues"][0]["code"] == "invalid_detail"
+
+
+def test_scenario_cells_recalculation_failure_is_unverified(tmp_path, monkeypatch):
+    path = tmp_path / "check.xlsx"
+    wb = Workbook()
+    wb.active.append([3, "=A1+1"])
+    wb.save(path)
+
+    def recalc(file, stack):
+        if file != path:
+            raise subprocess.TimeoutExpired("soffice", 60)
+        wb.active["B1"] = 4
+        return wb
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    check = {"set_inputs": [["Sheet", "A1", 0]], "cells": ["Sheet", "B1"], "expected": [[4]]}
+    assert VALIDATOR.validate_workbook(path, {"edit": check})["status"] == "unverified"
+
+
+def test_cell_mismatch_shows_formula_and_recalculated_scenario_inputs(tmp_path, monkeypatch):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Units", "Tax", "Unit price", "Extended"])
+    sheet.append([4, 1, 9, "=IF(A2>0,$A2*B$2,0)"])
+    book.save(path)
+    original = path.read_bytes()
+
+    def recalc(file, stack):
+        data = load_workbook(file)
+        stack.callback(data.close)
+        data.active["D2"] = data.active["A2"].value * data.active["B2"].value
+        return data
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    check = {"cells": ["Sheet", "D2"], "expected": [[36]]}
+    result = VALIDATOR.validate_workbook(path, {
+        "base": check, "scenario": {**check, "set_inputs": [["Sheet", "B2", 3]]},
+    })
+    assert result["status"] == "invalid"
+    assert [issue["actual"] for issue in result["issues"]] == [4, 12]
+    for issue, tax in zip(result["issues"], (1, 3)):
+        sample = issue["formula_sample"]
+        assert sample["formula"] == sheet["D2"].value
+        assert sample["row_1_by_reference"] == {"A2": "Units", "B2": "Tax"}
+        assert sample["value_by_reference"] == {"A2": 4, "B2": tax}
+    assert path.read_bytes() == original

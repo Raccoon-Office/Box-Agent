@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from box_agent.tools.file_tools import MAX_FILE_TOOL_CONTENT_CHARS
+from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS, JupyterSandboxTool
 
 
-def test_execute_code_limit_is_not_looser_than_file_chunk_limit():
-    assert MAX_EXECUTE_CODE_CHARS <= MAX_FILE_TOOL_CONTENT_CHARS
+def test_execute_code_fits_recommended_write_file_chunk():
+    assert MAX_EXECUTE_CODE_CHARS <= RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 
 
 @pytest.mark.asyncio
@@ -43,12 +43,14 @@ prs.save("deck.pptx")
 
 
 @pytest.mark.asyncio
-async def test_pptx_workflow_error_preserves_no_install_constraints(monkeypatch):
+@pytest.mark.parametrize("padding", [0, 15_102])
+async def test_pptx_workflow_error_preserves_no_install_constraints(monkeypatch, padding):
     def fail_if_sandbox_requested(self):
         raise AssertionError("workflow rejection must precede sandbox startup")
 
     monkeypatch.setattr(JupyterSandboxTool, "_get_sandbox_env", fail_if_sandbox_requested)
-    result = await JupyterSandboxTool().execute(code="from pptx import Presentation\nPresentation()")
+    code = "#" * padding + "\nfrom pptx import Presentation\nPresentation()"
+    result = await JupyterSandboxTool().execute(code=code)
 
     assert not result.success
     assert result.error.startswith("PYTHON_PPTX_NEW_DECK_BLOCKED")

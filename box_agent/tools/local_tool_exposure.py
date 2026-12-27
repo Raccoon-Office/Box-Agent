@@ -9,6 +9,7 @@ from ..events import ArtifactEvent, SubAgentEvent, ToolCallResult
 from .base import Tool, build_tool_name_index
 
 
+PLANNING_TOOL_NAMES = frozenset({"todo_read", "todo_write", "goal_read", "goal_write"})
 _COMMON_DISCOVERABLE_LOCAL_NAMES = frozenset({
     "append_file", "query_jsonl", "sandbox_status",
     # device_list stays direct and points to these operations by exact name.
@@ -28,6 +29,7 @@ _COMMON_DISCOVERABLE_LOCAL_NAMES = frozenset({
     # Delivered once a table completion gate detects an explicit CSV/TSV input;
     # the same detection enforces validation, so exposure and gate cannot diverge.
     "validate_table",
+    "verify_excel",
 })
 
 # V1 discovers Todo until a list exists. V2 offers registered Todo tools from the first request.
@@ -50,6 +52,8 @@ V2_DISCOVERABLE_LOCAL_NAMES = _COMMON_DISCOVERABLE_LOCAL_NAMES | frozenset(V2_CA
     "search_connectors", "suggest_connectors",
 }
 
+_SPREADSHEET_TOOLS = frozenset({"query_jsonl", "report_execution_result", "verify_excel"})
+
 # These audited method hints change schema visibility only. They never register
 # tools, enable configurations, or grant permission to resources or side effects.
 SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
@@ -60,7 +64,8 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
     "ppt-fast": frozenset({"append_file", "query_jsonl", "report_execution_result"}),
     "docx": frozenset({"append_file", "report_execution_result"}),
     "pdf": frozenset({"append_file", "report_execution_result"}),
-    "xlsx": frozenset({"query_jsonl", "report_execution_result"}),
+    "data-analysis-workflow": _SPREADSHEET_TOOLS,
+    "xlsx": _SPREADSHEET_TOOLS,
     "hyperframes-video": frozenset({"append_file"}),
     "hyperframes-video-director": frozenset({"append_file"}),
     "obsidian": frozenset({"obsidian_create_note", "obsidian_update_note", "obsidian_daily_note"}),

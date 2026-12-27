@@ -2068,7 +2068,7 @@ async def test_managed_local_qa_keeps_completed_checks_without_file_count_caps(r
     shot = Screenshot("managed_browser_take_screenshot")
     snapshot = RecordingTool("managed_browser_snapshot", "Preview")
     runtime.agent.tools = {t.name: t for t in (tabs, snapshot, shot)}
-    budget = ToolBudgetState({}, None, None, 3)
+    budget = ToolBudgetState({}, None, 3)
     deliverable = str(runtime.workspace / "index.html")
     budget.deliverable_verified_since_write[deliverable] = False
     ctx = ToolInvocationContext(browser_qa_budget=budget)

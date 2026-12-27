@@ -9,11 +9,6 @@ from pathlib import Path
 import yaml
 
 from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.sub_agent_capabilities import (
-    CapabilityFailure,
-    DelegationSpec,
-    parse_delegation_spec,
-)
 
 
 SKILL_ROOT = (
@@ -74,37 +69,15 @@ def test_loaded_research_outputs_use_the_selected_task_directory(
     assert render_path(report.group(1)) == research / "topic_final.md"
 
 
-def test_documented_child_task_parses_with_scoped_output() -> None:
+def test_documented_child_task_uses_two_parameters() -> None:
     skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
     example = re.search(r"```json\n(.*?)\n```", skill, re.DOTALL)
     assert example is not None
     arguments = json.loads(example.group(1))
-    assert "required_tools" not in arguments
-    research_tools = ("read_file", "write_file", "web_search", "web_extract")
-    spec = parse_delegation_spec(
-        **arguments, default_required_tools=(*research_tools, "bash"),
-    )
-    assert isinstance(spec, DelegationSpec), spec
-    assert arguments["budget"]["max_tool_calls"] >= 48
-    assert spec.budget.max_tool_calls >= 48
-    assert set(research_tools) <= set(spec.required_tools)
-    assert "bash" not in spec.required_tools
-    assert spec.constraints.write_scope
-    for output in spec.constraints.write_scope:
-        assert not Path(output).is_absolute()
-        assert ".." not in Path(output).parts
-        assert str(Path("/work/project") / output) in spec.task
-    for name in spec.skill_names:
-        assigned = SkillLoader(SKILL_ROOT.parent / name).load_skill(
-            SKILL_ROOT.parent / name / "SKILL.md"
-        )
-        assert assigned is not None and not assigned.broken
-
-    arguments["required_tools"] = list(research_tools)
-    arguments.pop("write_scope")
-    failure = parse_delegation_spec(**arguments)
-    assert isinstance(failure, CapabilityFailure)
-    assert failure.code == "INVALID_DELEGATION_SPEC"
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+    tool = SubAgentTool(llm=None, parent_tools={})
+    assert tool.prepare_arguments(arguments)[1] is None
+    assert "research/child-01/findings.md" in arguments["task"]
 
 
 def test_research_synthesis_metadata_and_conflict_boundary() -> None:

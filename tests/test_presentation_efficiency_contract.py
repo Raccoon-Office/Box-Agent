@@ -57,8 +57,8 @@ def test_box_delegation_uses_source_files_without_mandatory_input_packaging():
     text = (STANDARD / "references/box-agent-tool-contract.md").read_text()
     commands = re.findall(r"^.*python.*scripts/group_input\.py[^\n]*$", text, re.M)
     assert not commands, "New page groups must not require the formatting-sensitive packager"
-    assert "files" in text and "write_scope" in text and "task_pack.deck_dir" in text
-    assert "budget" in text and "省略" in text
+    assert "sub_agent(task, run_in_background)" in text and "write_scope" not in text and "task_pack.deck_dir" in text
+    assert "required_tools" not in text and "互不重叠的输出路径" in text
     assert not re.search(r"max_(?:steps|tool_calls)[\"']?\s*[:=]\s*\d+", text)
 
 
@@ -71,9 +71,9 @@ def test_page_writer_tool_route_has_complete_unique_sections():
         rest = text.split(heading + "\n", 1)[1]
         sections.append(re.split(r"(?m)^#{1," + str(level) + r"} ", rest, maxsplit=1)[0])
     selected = "\n".join(sections)
-    for required in ("write_scope", "task_pack.deck_dir", "chunk", "未完成",
+    for required in ("输出绝对路径", "task_pack.deck_dir", "chunk", "未完成",
                      "父级产物核验", "Style Lock", "base.css", "全部 HTML 首稿",
-                     "files", "不自动注入文件内容", "截断", "上下文压缩",
+                     "已有输入", "不自动注入文件内容", "截断", "上下文压缩",
                      "不递归委派", "不读运行轨迹", "相同失败再次出现", "不得搜索或修改 Box-Agent 源码"):
         assert required in selected
     assert "--generator-model" not in selected
@@ -154,7 +154,7 @@ def test_box_static_creation_defaults_to_parent_without_changing_design_groups()
     policy = text.split("### Box-Agent 静态新建的执行方式", 1)[1].split("### 1.2", 1)[0]
     assert "主 Agent 默认连续制作" in policy
     assert "设计分组不等于执行分组" in policy
-    assert "production_group" in policy and "write_scope" in policy
+    assert "production_group" in policy and "独占输出路径" in policy
     assert "所有写页子任务返回后" in policy
     assert "素材" in policy and "最终像素" in policy
 

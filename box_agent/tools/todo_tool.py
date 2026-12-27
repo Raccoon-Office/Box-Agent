@@ -12,6 +12,7 @@ Design:
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -44,12 +45,20 @@ def _todo_snapshot(items: list[dict]) -> dict[str, Any]:
 # ── Shared store ────────────────────────────────────────────
 
 
+def _todo_key(value: str, aliases: dict[str, str]) -> str:
+    value = value.strip()
+    if value.startswith("#") and value[1:].isdigit():
+        return value[1:]
+    return aliases.get(value, value)
+
+
 def _validate_todo_records(items: Any) -> None:
     """Validate todo record shapes without enforcing workflow state."""
     if not isinstance(items, list):
         raise ValueError("Todo data must be a list.")
 
     seen_ids: set[str] = set()
+    aliases: set[str] = set()
     for index, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"Todo #{index} must be an object.")
@@ -65,6 +74,13 @@ def _validate_todo_records(items: Any) -> None:
         if todo_id in seen_ids:
             raise ValueError(f"Duplicate todo id: {todo_id}.")
         seen_ids.add(todo_id)
+        if "alias" in item:
+            alias = item["alias"]
+            if not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", alias):
+                raise ValueError(f"Todo #{todo_id} requires a short symbolic alias.")
+            if alias in aliases:
+                raise ValueError(f"Duplicate todo alias: {alias}.")
+            aliases.add(alias)
 
         task = item.get("task")
         if not isinstance(task, str) or not task.strip():
@@ -88,6 +104,10 @@ def _restored_items(items: list[dict]) -> dict[str, dict]:
     """Read historical snapshots without choosing a task or rewriting history."""
     _validate_todo_records(items)
     restored = {item["id"]: dict(item) for item in items}
+    # Preserve known labels from older logs as metadata only.
+    for row in restored.values():
+        if row.get("source") not in ("user", "required", "optional"):
+            row.pop("source", None)
     # Older snapshots could have multiple active rows. Retain their original
     # order and the first active row, leaving any additional ones pending.
     active = [row for row in restored.values() if row["status"] == "in_progress"]
@@ -103,6 +123,7 @@ def _context_item(item: dict) -> dict[str, Any]:
         task = task[:497] + "..."
     return {
         "id": item.get("id"),
+        **({"alias": item["alias"]} if "alias" in item else {}),
         "task": task,
         "status": item.get("status"),
         "priority": item.get("priority", "medium"),
@@ -194,27 +215,41 @@ class TodoStore:
 
     # -- public API --------------------------------------------------------
 
+    def _aliases(self) -> dict[str, str]:
+        return {row["alias"]: key for key, row in self._items.items() if "alias" in row}
+
     def apply_batch(self, action: str, todos: list[dict]) -> list[dict]:
         """Merge a model-directed batch on copies, then check the entire final state."""
         if action not in ("create", "update") or not isinstance(todos, list) or not todos:
             raise ValueError("Supply create or update and a non-empty todos array.")
         candidate = {key: dict(row) for key, row in self._items.items()}
         next_id = max(map(int, candidate), default=0) + 1
+        aliases = self._aliases()
         touched: set[str] = set()
         now = datetime.now().isoformat()
         for patch in todos:
             if not isinstance(patch, dict) or not all(isinstance(v, str) for v in patch.values()):
                 raise ValueError("Each todo must be an object with string fields.")
             if action == "create":
-                if "id" in patch or "task" not in patch or "status" not in patch:
+                if "task" not in patch or "status" not in patch:
                     raise ValueError("Create requires task and status. Omit id.")
                 key = str(next_id)
                 next_id += 1
                 row = candidate[key] = {"id": key, "created_at": now}
+                # Keep canonical numeric IDs stable for hosts and session recovery.
+                # A supplied number must agree with the allocated ID.
+                if "id" in patch and patch["id"].strip() != key:
+                    alias = patch["id"].strip()
+                    if not alias or alias.startswith("#") or alias.isdigit():
+                        raise ValueError("Omit id on create. Numeric IDs are assigned automatically.")
+                    row["alias"] = alias
             else:
-                key = patch.get("id", "").strip()
+                key = _todo_key(patch.get("id", ""), aliases)
                 if key not in candidate:
-                    raise ValueError("Update requires an existing id. Use todo_read for IDs.")
+                    raise ValueError(
+                        'Each update needs its own existing id. Copy the id from todo_read, '
+                        'e.g. {"id":"1","status":"completed"}.'
+                    )
                 if key in touched:
                     raise ValueError(f"Duplicate todo id: {key}.")
                 if not ({"task", "status", "reason"} & patch.keys()):
@@ -223,7 +258,7 @@ class TodoStore:
                 if row["status"] in ("completed", "cancelled") and any(
                     row.get(field) != patch[field].strip() for field in patch if field != "id"
                 ):
-                    raise ValueError(f"Todo #{key} is closed. Add a follow-up task if needed.")
+                    raise ValueError(f"Todo #{key} is closed. Add a follow-up only for an unmet request or defect.")
             touched.add(key)
             if "task" in patch:
                 row["task"] = patch["task"].strip()
@@ -250,7 +285,7 @@ class TodoStore:
         return self.list()
 
     def get(self, todo_id: str) -> dict | None:
-        item = self._items.get(todo_id)
+        item = self._items.get(_todo_key(todo_id, self._aliases()))
         return dict(item) if item is not None else None
 
     def list(self, status: str | None = None) -> list[dict]:
@@ -264,6 +299,7 @@ class TodoStore:
 
 class TodoWriteTool(Tool):
     """Append tasks or update existing tasks by ID in one validated batch."""
+
 
     def __init__(self, store: TodoStore):
         self._store = store
@@ -324,6 +360,17 @@ class TodoWriteTool(Tool):
             },
         }
 
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        # Accept previous planning metadata without letting it set requirements.
+        normalized = dict(arguments)
+        normalized.pop("criteria", None)
+        if isinstance(items := normalized.get("todos"), list):
+            normalized["todos"] = [
+                {k: v for k, v in item.items() if k != "source"} if isinstance(item, dict) else item
+                for item in items
+            ]
+        return normalized
+
     async def execute(self, action: str, todos: list[dict]) -> ToolResult:
         try:
             items = await run_session_write(self._session_log, self._store.apply_batch, action, todos)
@@ -335,16 +382,8 @@ class TodoWriteTool(Tool):
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}
         summary = snapshot["summary"]
-        if summary["in_progress"]:
-            hint = "Verify actual work before completing it and select the next task."
-        elif summary["pending"]:
-            hint = "No task is in_progress. Mark the next task in_progress when you start it."
-        elif summary["blocked"]:
-            hint = "Only blocked work remains. Review alternatives or report what is needed."
-        else:
-            hint = "No open tasks. Check actual deliverables against the user's request."
         preview = _todo_snapshot_preview(snapshot)
-        context = f"Todo {action} succeeded. {summary}\n{hint}\n"
+        context = f"Todo {action} succeeded. {summary}\n"
         omitted_hint = "Use todo_read for omitted tasks."
         for item in preview["items"]:
             line = json.dumps(item, ensure_ascii=False) + "\n"

@@ -24,7 +24,7 @@ async def make_failed_child(monkeypatch):
     original = RunControl()
     with bind_tool_cancellation(lambda: False, original):
         with pytest.raises(OSError, match="temporary child"):
-            await child.execute(task="Inspect the input", required_tools=[])
+            await child.execute(task="Inspect the input")
     assert original.cleanup_failed
     return child, original, close
 
@@ -96,7 +96,7 @@ async def test_child_retry_captures_old_browser_and_skips_already_closed_kernel(
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
         with pytest.raises(OSError, match="old browser"):
-            await child.execute(task="Run Python", required_tools=["execute_code"])
+            await child.execute(task="Run Python")
     await child.shutdown_owned_resources()
     assert old_close.await_count == 2
     close_kernel.assert_awaited_once()
@@ -123,7 +123,7 @@ async def test_retirement_started_before_child_finally_keeps_cleanup_handle(monk
     child._run_general_loop = run
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
-        execution = asyncio.create_task(child.execute(task="Inspect input", required_tools=[]))
+        execution = asyncio.create_task(child.execute(task="Inspect input"))
     await running.wait()
     retirement = asyncio.create_task(child.shutdown_owned_resources())
     await asyncio.sleep(0)

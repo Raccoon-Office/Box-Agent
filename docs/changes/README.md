@@ -6,6 +6,71 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-28 — Delivery checks and spreadsheet workflow
+
+This replaces the experiment in [PR #572](https://github.com/Raccoon-Office/Box-Agent/pull/572).
+[Todo snapshots](../integration/host-progress-events.md#todo-snapshots) track
+progress. User requests and corrections determine what to check. A recorded
+failure survives an edit to the plan or a retry of the completion report.
+The Agent can fix the problem, report a partial result or explain a limitation.
+Repeat-failure feedback observes terminal results, including background jobs.
+Polling a job or mentioning a file name in a command is not a verification.
+
+### Spreadsheet and analysis Skill
+
+`data-analysis-workflow` now handles both Excel workbooks and data analysis.
+The catalog lists one entry. The entry links to separate guides for building
+workbooks, checking results, analysis and document extraction.
+
+Previous `xlsx` selections, slash commands and session references resolve
+to the same builtin instructions. An installed method with the old name
+keeps its identity. A disabled entry or a user override of the new name
+cannot redirect a legacy request to a different method. The Excel tool
+also supports desktop manifests that still ship the two Skills separately.
+
+The optional [visual preview](../../box_agent/skills/data-analysis-workflow/references/preview.md)
+renders a visible sheet from a temporary copy, ignoring the print area. The
+preview cannot establish formula correctness or actual print pagination.
+It needs LibreOffice and PyMuPDF and adds no new tool to the runtime.
+
+### Saved Excel verification
+
+Activating the [spreadsheet and analysis Skill](../../box_agent/skills/data-analysis-workflow/SKILL.md)
+exposes the `verify_excel` file tool. A path alone checks the saved structure and recalculates
+formulas on a copy. CSV/TSV row checks also require the original source,
+the sheet, a unique key and numeric rules. Optional grouped sums and chart
+references use those same source records. The Agent chooses the rules and
+remains responsible for requirements outside the declared comparisons.
+
+The report lists the checked rules. Optional `text_sheet` returns up to
+120 static text cells and 3,000 characters for the Agent to review. It
+does not establish that the explanations are correct. The tool records
+findings for each checked scope and file version. A structural check alone
+cannot clear a failed or unfinished business comparison. A verified copy
+can replace the deliverable when its content, input and checks match.
+
+The completion report and the final reply use the same findings. A
+`completed` report can be retried after correcting the output or the rule.
+For unresolved issues, the Agent can describe the limitations and report a
+partial result. A command failure alone does not prove a workbook defect.
+
+The tool checks read permissions on every call and uses the managed Python
+runtime with openpyxl. A running ACP session picks up a prepared Python
+interpreter from the host. Recalculation requires LibreOffice. Both recalculation
+and preview skip files with detected active content or external data dependencies.
+These checks cover common workbook features and provide no OS isolation.
+Unavailable calculations leave formulas unverified and the Agent can continue.
+The last successful report and up to 4 MiB of recalculated workbook data stay in
+memory per tool instance. Identical inputs and checks can reuse the report.
+A change to the workbook or `refresh: true` requires a new calculation.
+Use fresh calculations for volatile inputs. The command-line validator
+remains available for explicit scenarios.
+
+See [regressions](../../tests/test_verify_excel_tool.py) and
+[tool contracts](../../tests/test_tool_engine_compatibility.py).
+Ship or revert tool registration, worker scripts and Skill instructions together.
+No ACP or session migration is required.
+
 ## 2026-12-25 — Concurrent tool groups
 
 The [tool workflow](../design/tool-skill-workflows.md#同一条回复中的工具调度)
@@ -128,6 +193,21 @@ or host schema migration is required.
   An older runtime can still transcribe if given credentials independently.
 - Verify with `tests/test_video_tool.py` and `tests/test_tool_engine_compatibility.py`.
   Check the host's launch environment separately when testing a packaged build.
+
+## Simplified sub-agent delegation
+
+- `sub_agent` now accepts only `task` and optional `run_in_background`. Migrate callers and plugin instructions together using the [field migration guide](../SUB_AGENT_DELEGATION.md#migration). Registered local progress channels use `plugin_delegate` for scoped jobs and collection.
+- Children use the parent's tool hooks, live permissions and execution limits. They cannot modify the parent's todos or goal. Each child uses the existing job tools with its own registry. The default 512 delegated executions are shared across all children in a turn. Assign distinct output paths to parallel tasks. The removed per-call write scope no longer restricts ordinary child file operations.
+
+## 2026-12-22 — Unified asynchronous background tool jobs (`job_output`, `job_list`, `job_kill`)
+
+- **Breaking tool contract change:** `bash_output` (`BashOutputTool`) and `bash_kill` (`BashKillTool`) are removed without compatibility aliases and replaced by the unified static control tools `job_output`, `job_list`, and `job_kill` backed by a session-scoped `BackgroundJobRegistry` (`box_agent/tools/jobs/`). Remove `timeout` and `temporary_files` from Bash calls. Use `$BOX_AGENT_SCRATCH_DIR` for disposable script outputs. See [file cleanup](../FILESYSTEM_POLICY_PROTOCOL.md#本会话临时文件清理). The configured foreground threshold still applies. Bash jobs default to `lifetime=turn`. For a requested preview across turns use `run_in_background=true` with `lifetime=runtime` and stop it with `job_kill` or runtime shutdown. The shell exit code determines the result and inherited pipes drain for at most 500 ms after exit.
+- `job_output` accepts only `job_id`, `wait` and `timeout_ms`. Remove `wait_for` and `filter_str`. Read progress without waiting or set `wait=true` to wait for completion. `job_list` omits `lifetime` and `cause` in both text and structured output. Session Log still records lifecycle data.
+- **Turn-open & steering integration:** When turn-scoped background jobs remain active and the model emits no tool calls, the agent loop stays open in an async parked wait instead of ending the turn and killing jobs. Job completions enqueue `InjectionKind.BACKGROUND_JOB` (`source="runtime"`, `user_visible=False`) into `InjectionManager` (with a 100 ms coalesce window), while user steering (`USER_SUPPLEMENT`) wakes the parked turn and releases `job_output(wait=true)` early without killing background jobs. Host-managed runtime jobs do not block turn completion. `InjectionManager.terminal_receipts()` now filters out non-user-visible internal runtime IDs so internal job notices never leak into ACP `inputStatus`.
+- Cancellation during task registration or finalization leaves the task record cancelled before reusing the session. If cancellation overlaps a background result write, the session stays busy until the job settles. Other sessions can continue. Explicit background Python cells respect their requested execution timeout.
+- **Foreground timeout handoff, P1 tools & plugin delegation unification:** `bash` foreground timeouts promote live processes into turn-scoped background jobs by default (`promote_on_timeout=True`, falling back to timeout kill when capacity is full). `sub_agent` and `execute_code` opt into `background_capable` with `run_in_background`, timeout promotion via `CancelScope` / `adopt_task_job`, and a per-session `KERNEL_BUSY` guard on `execute_code`. Opted-in local plugin `TurnJobs` (`box_agent/tools/background_delegation.py`) adapts its lifecycle onto `BackgroundJobRegistry` while preserving plugin channel, write-scope, and collection semantics.
+- **Session Log & crash recovery:** Adds `job/registered`, `job/settled`, and `job/notice` to `KNOWN_EVENT_TYPES` ([SESSION_LOG_FORMAT_CN.md](../SESSION_LOG_FORMAT_CN.md#327-jobregisteredjobsettledjobnotice)). `prepare_resume()` closes unsettled jobs as `status="lost", cause="interrupted"` (never auto-re-run) and surfaces them once on the resumed turn.
+- **Migration & rollback:** Update callers/prompts/tests referencing `bash_output`/`bash_kill` to `job_output`/`job_list`/`job_kill`. Existing historical Session Logs containing past `bash_output`/`bash_kill` tool messages remain readable. Rollback reverts the tool/loop/Session Log additions together; older runtimes that honor `ignorable` can skip `job/*` events and read the conversation history. They cannot take over these jobs.
 
 ## 2026-12-20 — Local plugin progress and per-card reads
 

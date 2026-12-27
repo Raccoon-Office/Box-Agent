@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, MutableMapping, MutableSequence
+from collections.abc import Callable, Iterable, MutableMapping, MutableSequence
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
@@ -160,8 +160,20 @@ class SkillRuntime:
         active = self.tier1_names
         return frozenset(self._compaction_candidates - active) if active else frozenset()
 
+    def _distinct_names(self, names: Iterable[str]) -> tuple[str, ...]:
+        """Send one body if a host or an old session names both sides of a builtin rename."""
+        selected = dict.fromkeys(names)
+        catalog = self._reference_validation.catalog if self._reference_validation else self.loader
+        if catalog is not None and len(selected) > 1:
+            for name in tuple(selected):
+                skill = catalog.get_skill(name)
+                if (skill and skill.source == "builtin" and skill.declared_skill
+                        and skill.declared_skill.name in selected):
+                    del selected[name]
+        return tuple(selected)
+
     def select(self, names: list[str] | tuple[str, ...]) -> None:
-        self.state.selected = tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
+        self.state.selected = self._distinct_names(name.strip() for name in names if name.strip())
 
     def allows_replay(self, reader: Any, name: str) -> bool:
         """Authorize retained bodies and optional replay without changing explicit delivery."""
@@ -443,7 +455,7 @@ class SkillRuntime:
         self.state = SkillSessionState(reads=restored,
                                        sequence=max((item.order for item in restored.values()), default=0))
         self._restore_diagnostics = diagnostics
-        self._restore_pending = tuple(restored)
+        self._restore_pending = self._distinct_names(restored)
         self._restoring = ()
         self._restore_generation += 1
         self._deferred_restore_records = []

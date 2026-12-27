@@ -118,19 +118,19 @@ async def test_cancelled_browser_releases_peer_without_followup_or_cleanup(tmp_p
         assert not call_exited.is_set()
         assert any(key == b.session_id for key, _ in navigations)
 
-        # Reusing A's key creates a fresh instance before the old close returns.
-        assert (await asyncio.wait_for(prompt(host, a, "open-browser A again", "a-new"), 3)).stop_reason == "end_turn"
+        following = asyncio.create_task(prompt(host, a, "open-browser A again", "a-new"))
+        if phase == "warmup":
+            await asyncio.wait_for(closing.wait(), 2)
+        release_call.set()
+        await asyncio.wait_for(closing.wait(), 2)
+        assert not following.done()
+        release_close.set()
+        assert (await asyncio.wait_for(following, 3)).stop_reason == "end_turn"
         assert any(key == a.session_id for key, _ in navigations), model.requests[-2:]
         replacement = next(browser for key, browser in reversed(navigations) if key == a.session_id)
         peer_browser = next(browser for key, browser in navigations if key == b.session_id)
         assert replacement is not sessions[0]
         assert not replacement.closed
-        if phase == "warmup":
-            await asyncio.wait_for(closing.wait(), 2)
-        release_call.set()
-        await asyncio.wait_for(closing.wait(), 2)
-        assert not replacement.closed
-        release_close.set()
         await asyncio.wait_for(call_exited.wait(), 2)
         await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_session_cleanup)), 3)
         assert sessions[0].closed

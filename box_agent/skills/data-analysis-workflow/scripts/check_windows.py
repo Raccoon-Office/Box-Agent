@@ -38,6 +38,7 @@ def audit_event_counts(source, exported, events, *, cutoff, hours, zone, group="
     span = timedelta(hours=hours)
     windows, expected, observed = {}, {}, {}
     excluded, included = {}, {}
+    latest = earliest_excluded = None
     for key, row in starts.items():
         start = instant(row["timestamp"]).astimezone(timezone.utc)
         end = start + span
@@ -47,13 +48,18 @@ def audit_event_counts(source, exported, events, *, cutoff, hours, zone, group="
         label = day.isoformat()[:7] if group == "month" else day.isoformat()
         if end > limit or (end == limit and not inclusive):
             excluded[label] = excluded.get(label, 0) + 1
+            if earliest_excluded is None or start < earliest_excluded:
+                earliest_excluded = start
             continue
+        if latest is None or start > latest:
+            latest = start
         included[label] = included.get(label, 0) + 1
         bucket = (label, row.get("segment", ""))
         windows[key] = (start, end, bucket)
         expected.setdefault(bucket, [0, 0])[0] += 1
 
     target_events = 0
+    matched, at_end = set(), set()
     for event in events:
         target_events += 1
         when = instant(event["timestamp"]).astimezone(timezone.utc)
@@ -62,9 +68,11 @@ def audit_event_counts(source, exported, events, *, cutoff, hours, zone, group="
             raise ValueError("empty event id")
         if key in windows:
             start, end, bucket = windows[key]
-            if start <= when < end:
+            if when == end:
+                at_end.add(key)
+            if start <= when < end and key not in matched:
                 expected[bucket][1] += 1
-                del windows[key]  # count each ID once, even with unsorted events
+                matched.add(key)  # still inspect later events at the excluded endpoint
 
     for row in exported:
         if not row["group"] or row["eligible"] in ("", None) or row["matched"] in ("", None):
@@ -78,6 +86,10 @@ def audit_event_counts(source, exported, events, *, cutoff, hours, zone, group="
     return {
         "ok": not errors, "errors": len(errors),
         "boundary_local": (limit - span).astimezone(target).isoformat(), "inclusive": inclusive,
+        "latest_eligible_start_local": latest.astimezone(target).isoformat() if latest else None,
+        "earliest_excluded_start_local": earliest_excluded.astimezone(target).isoformat() if earliest_excluded else None,
+        "eligible_with_event_at_end": len(at_end),
+        "additional_matches_if_end_included": len(at_end - matched),
         "last_eligible_group": {"group": last, "count": included[last]} if last else None,
         "excluded": sum(excluded.values()), "excluded_by_group": dict(sorted(excluded.items())),
         "eligible": sum(n for n, _ in expected.values()),

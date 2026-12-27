@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import Tool, ToolInvocationContext, ToolResult
+from .completion_checks import CompletionContext, CompletionIssue
 
 _OUTCOMES = ("completed", "partial", "blocked", "needs_input")
 _CHANGE_KINDS = ("code", "document", "design", "configuration", "other")
@@ -62,7 +63,7 @@ def _json_report(content: str) -> dict[str, Any]:
 
 @dataclass
 class ExecutionReview:
-    """Run-local record of required checks the agent itself reported as failed."""
+    """Record explicitly failed checks independently of the mutable work plan."""
 
     pending: dict[str, set[str]] = field(default_factory=dict)
     verified: set[str] = field(default_factory=set)
@@ -71,6 +72,24 @@ class ExecutionReview:
     recovered: set[str] = field(default_factory=set)
     # Next line expected from a paged read of each output.
     _read_to: dict[str, int] = field(default_factory=dict)
+
+    _acknowledged: bool = False
+
+    async def check(self) -> CompletionIssue | None:
+        if self.pending and not self._acknowledged:
+            return CompletionIssue(
+                "REQUIRED_CHECK_UNRESOLVED",
+                f"{next(iter(self.pending))}: 仍有未解决的必需检查，请提交复验结果或如实报告限制。",
+                advisory=True,
+            )
+        return None
+
+    def snapshot(self) -> dict:
+        # Recheck on resume. Never save command strings or unconfirmed passes.
+        return {"pending": {name: sorted(refs) for name, refs in self.pending.items()}}
+
+    def execution_result_reported(self, outcome: str) -> None:
+        self._acknowledged = True
 
     def _invalidate(self) -> None:
         """A possible edit makes earlier inspections and passing reruns stale."""
@@ -95,7 +114,7 @@ class ExecutionReview:
             self._invalidate()
         elif name in {"bash", "execute_code"}:
             self._observe_command(args, result, workspace, unchanged)
-        elif name in {"read_file", "validate_table", "inspect_images"}:
+        elif name in {"read_file", "validate_table", "verify_excel", "inspect_images"}:
             refs = self._matching(args.get("image_paths") or [args.get("path")], workspace)
             meta = getattr(result, "raw_output", None) or {}
             if not result.success:
@@ -150,19 +169,26 @@ class ExecutionReview:
                 self.verified.add(ref)
 
     def review(self, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
+        self._acknowledged = False
         checks = arguments.get("checks") or []
+        reported_failure = False
         outputs = {c["reference"] for c in arguments.get("changes") or []}
         for check in checks:
             if check["status"] == "failed" and not check.get("advisory"):
                 refs = {check["reference"]} if check.get("reference") else outputs
                 if refs:
+                    reported_failure = True
                     original = self.pending.setdefault(check["name"], refs)
                     self.verified -= original
                     for ref in original:
                         self._read_to.pop(ref, None)
                     # Only a rerun after this report can answer it.
                     self.recovered.clear()
+        # An explicit failed check already invalidates "completed". Give the
+        # same recovery options on the first rejection as on a resubmission.
         if arguments["outcome"] != "completed" or not self.pending:
+            return result
+        if not result.success and not reported_failure:
             return result
         passed = {
             c["name"]: {c["reference"]} if c.get("reference") else outputs
@@ -202,17 +228,31 @@ class ReportExecutionResultTool(Tool):
     partial_supported: bool = True
     uses_invocation_context = True
 
+    async def create_completion_gate(self, context: CompletionContext) -> ExecutionReview:
+        return ExecutionReview()
+
+    async def restore_completion_gate(self, context: CompletionContext, state: dict) -> ExecutionReview:
+        return ExecutionReview(pending={name: set(refs) for name, refs in state["pending"].items()})
+
     async def _invoke_validated(
         self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
     ) -> ToolResult:
         result = await super()._invoke_validated(arguments, context=context)
-        if context is not None and context.execution_review is not None:
-            result = context.execution_review.review(arguments, result)
+        if context is not None and result.success and arguments["outcome"] == "completed":
+            outputs = {change["reference"] for change in arguments["changes"]}
+            for gate in context.capability_gates:
+                check = getattr(gate, "check_delivery", None)
+                if check is not None and (issue := await check(outputs)) is not None:
+                    return ToolResult(success=False, error=f"{issue.code}: {issue.message}")
+        if context is not None:
+            review = context.execution_review or context.completion_gate
+            if isinstance(review, ExecutionReview):
+                result = review.review(arguments, result)
         if result.success and context is not None:
             for gate in context.capability_gates:
                 reported = getattr(gate, "execution_result_reported", None)
                 if reported is not None:
-                    reported()
+                    reported(arguments["outcome"])
         return result
 
     @property

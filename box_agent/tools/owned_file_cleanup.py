@@ -63,37 +63,6 @@ class OwnedFileCleanup:
         except (OSError, ValueError):
             return
 
-    def reserve(self, values: list[str]) -> dict:
-        """Exclusively reserve declared new outputs before running a script."""
-        reservations = {}
-        try:
-            for value in values:
-                path = self.path(value)
-                with path.open("xb"):
-                    pass
-                reservations[path] = self.fingerprint(path)
-            return reservations
-        except (OSError, ValueError):
-            self.discard_empty(reservations)
-            raise
-
-    def finish(self, reservations: dict) -> None:
-        for path, (signature, _) in reservations.items():
-            try:
-                current = self.fingerprint(self.path(str(path)))
-                if current[0][:2] == signature[:2]:
-                    self.files[path] = current
-            except (OSError, ValueError):
-                continue
-
-    def discard_empty(self, reservations: dict) -> None:
-        for path, expected in reservations.items():
-            try:
-                if path not in self.files and self.fingerprint(self.path(str(path))) == expected:
-                    path.unlink()
-            except (OSError, ValueError):
-                continue
-
     def may_remove(self, value: str, cwd: Path) -> bool:
         try:
             path = self.path(value, cwd)

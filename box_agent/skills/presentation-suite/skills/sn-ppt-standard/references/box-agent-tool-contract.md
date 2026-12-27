@@ -10,7 +10,7 @@
 
 - `<SKILL_ROOT>` 只取 `get_skill(skill_name="sn-ppt-standard")` 返回的 `Skill Root Directory` 绝对路径；它是 Standard 的目录，不是 `pptx` 公共入口、Entry、Story 或最后加载的任意 Skill 目录。所有确定性命令使用 `python "<SKILL_ROOT>/scripts/<name>.py" ...`；不得依赖 `${SKILL_DIR:-skills/sn-ppt-standard}` 或当前目录中存在 `skills/`。批量渲染与正式待审成功回执中的 `skill_root`、`deck_dir`、`next_instructions` 和 `review_ledger` 分别给出本次实际方法、任务根与既有账本的绝对定位；确认任务根与当前 task pack 一致后，直接使用回执，原文已完整且未变则复用。压缩后回执也已丢失时，直接重新加载 `sn-ppt-standard` 恢复，不从其他 Skill 根目录猜测、扫描其他 workspace 或硬编码某台机器的安装路径。
 - 父 Orchestrator 不在 Standard 阶段执行材料解析；Standard 只读取 Entry/Story 已交接的 `raw_documents.json`、`info_pack.json` 和 `outline.md`。父级使用 `bash` 执行 `deck.py`、`render.py`、`font_bundle.py`、`image_cutout.py` 和本契约的 `serper_images.py`。Box-Agent 子代理不请求 `bash`；父级负责转换、渲染、联系表、来源登记和 build。
-- 所有 bash/脚本命令的任务根参数必须传入已验证的绝对 `"$DECK_DIR"`；禁止以当前工作目录、`.`或未解析的 `output/` 代替任务根。`write_scope` 由 Box-Agent 按文件工具的工作区解析，不经过 Skill 脚本；统一传入从同一个 `task_pack.deck_dir` 派生的绝对路径。只有 CLI 明确要求的资产键（例如 `assets/<file>`）使用 deck 内相对路径，由脚本解析。产物直接写 `plan/`、`assets/`、`slides/`、`renders/`、`speech.md`、`present.html`，并可由 Standard exporter 生成 `<DECK_ID>.pptx`；不要添加 `output/` 层。
+- 所有 bash/脚本命令的任务根参数必须传入已验证的绝对 `"$DECK_DIR"`；禁止以当前工作目录、`.`或未解析的 `output/` 代替任务根。在 `task` 中列出从同一个 `task_pack.deck_dir` 派生的输入和输出绝对路径。只有 CLI 明确要求的资产键（例如 `assets/<file>`）使用 deck 内相对路径，由脚本解析。产物直接写 `plan/`、`assets/`、`slides/`、`renders/`、`speech.md`、`present.html`，并可由 Standard exporter 生成 `<DECK_ID>.pptx`；不要添加 `output/` 层。
 
 ## 2. 工具映射
 
@@ -33,10 +33,10 @@
 
 | 旧 harness 写法 | Box-Agent 写法 |
 | --- | --- |
-| `terminal(command, ...)` | 父级 `bash(command, timeout)`；不用旧 `workdir/background` 参数 |
+| `terminal(command, ...)` | 父级 `bash(command)`；不用旧 `workdir/background` 参数 |
 | `vision_analyze(image_url, question)` | `inspect_images(image_paths=[...], question=...)` |
 | `image_generate(prompt, aspect_ratio)` | `generate_image(prompt, output_path, size, watermark=false)` |
-| `delegate_task(...)` | `sub_agent(title, task, required_tools, files, write_scope, budget)` |
+| `delegate_task(...)` | `sub_agent(task, run_in_background)` |
 
 HTML/CSS 修改后必须先重渲再看。
 
@@ -53,9 +53,8 @@ HTML/CSS 修改后必须先重渲再看。
 ## 3. Box-Agent 委派合同
 
 - 一次 `sub_agent` 只委派一个完整工作单元；需要并行时，在同一模型回合发出多个互相独立的 `sub_agent` 调用，不使用旧 `tasks` 数组。
-- `title` 对应旧 `label`；`task` 只组织执行信息：语言、所属组与页码、输入/输出绝对路径、写入边界、所需阅读章节和返回要求。页面文案、设计决定与制作规则通过原文或精确引用交接，不另写一套 SLIDE NOTES、风格摘要或制作教程。静态新建时，父级已掌握且适合直接传入的短原文（本组合同、`boundary_handoff`、Style Lock、逐页计划）可随任务提供，标明来源路径与章节，不改写；区分“已提供原文”和“仍需读取”，后者给出精确定位，不再要求把前者读一遍。
-- `required_tools` 只给完成任务所需的 canonical 工具。凡包含 `write_file`、`append_file` 或 `edit_file`，必须给精确且互不重叠的 `write_scope`。
-- 普通页面生产委派省略 `budget`，使用本次运行时工具说明中的默认额度；只有主动限制小任务时才显式收紧。Skill 不保存额度数字，不读取配置或另查预算；父级以工具说明及实际回执为准，只读文件批处理保留其独立限制。
+- `task` 只组织执行信息：语言、所属组与页码、输入/输出绝对路径、写入边界、所需阅读章节和返回要求。页面文案、设计决定与制作规则通过原文或精确引用交接，不另写一套 SLIDE NOTES、风格摘要或制作教程。静态新建时，父级已掌握且适合直接传入的短原文（本组合同、`boundary_handoff`、Style Lock、逐页计划）可随任务提供，标明来源路径与章节，不改写；区分“已提供原文”和“仍需读取”，后者给出精确定位，不再要求把前者读一遍。
+- 子任务继承当前会话的工具权限与预算。并行任务要在 `task` 中明确互不重叠的输出路径，独立任务可设置 `run_in_background=true`。
 - 父级以子代理自然语言合同为交接，并用 `read_file` / `search_files` 验证声明的正式产物。
 - Research 可用 `read_file/search_files/web_search/web_extract/write_file`；Material 只在父级 staging 后读取解析产物并写指定摘要；Image 优先用 `generate_image/inspect_images/read_file`；Slide/Review 用文件工具和 `inspect_images`，由父级在两次委派之间完成渲染。
 
@@ -69,7 +68,7 @@ Image 子任务可用 `generate_image/inspect_images/read_file`，没有 `bash` 
 
 Box-Agent 的 `sub_agent` 没有父子交错的暂停/续跑协议。实际委派制作时，一次任务仍负责一个完整 Production group，在本次任务内写完组内全部 HTML 首稿，一次返回全部待渲染页码；不在首张后结束任务等待父级。父级随后批量渲染并逐页看图；静态新建在所有写页子任务返回后由主 Agent 集中修复，不默认再按组重派。首次交回待渲染页面不算返修，实际像素问题修复计入根 Skill 的预算。简单编辑仍由唯一 Review 集中改文件后以 `pending_parent_verification` 交回待渲染页码，由父级完成渲染、build 和最终检查；子代理不能在父级执行前声称像素或交付已通过。
 
-素材完成并回填计划后，直接使用当前原文件，不要求先生成 `group_input.py` 分片。所有 deck 内输入路径与 HTML 目标都从同一个已验证的 `task_pack.deck_dir` 派生为绝对路径；本角色说明、此契约和参考文档从已加载的 `<SKILL_ROOT>` 派生。`sub_agent.files` 只列已存在的输入文件，预计 HTML 输出只进入 `write_scope`，不能放进 `files`；两者使用同一组页码与任务根，不另猜目录或缩短成相对写域。含写工具的子任务中，`files` 只提供路径，不自动注入文件内容；父级读过也不表示子任务已读。
+素材完成并回填计划后，直接使用当前原文件，不要求先生成 `group_input.py` 分片。所有 deck 内输入路径与 HTML 目标都从同一个已验证的 `task_pack.deck_dir` 派生为绝对路径；本角色说明、此契约和参考文档从已加载的 `<SKILL_ROOT>` 派生。`task` 中分开列出已有输入和预计 HTML 输出，注明同一组页码与任务根。路径不自动注入文件内容，父级读过也不表示子任务已读。
 
 实际新建子任务必须完整掌握所属组合同、Style Lock、`base.css`、必要逐页计划与命中参考。随 `task` 已完整提供、未变化的原文满足对应读取要求，不能仅因是新子任务而回源重读；其余输入仍按路径读取。较大的 CSS、说明或参考保留精确路径并按需分段读完整，不为减少读取次数把全册或长 CSS 重复输出到每个 task。静态新建允许在容量合适时同回合读取多页输入，再连续提交多页 HTML；不强制逐页读写往返。选中文件或章节截断、修改或上下文压缩丢失时补读原文，不能用摘要补齐；工具明确拒绝输入或缺失原文时如实返回阻塞。
 
@@ -111,7 +110,7 @@ python "<SKILL_ROOT>/scripts/serper_images.py" fetch --url '<图片直链>' --ro
 
 静态新建仍先完成 `deck.py prepare`、素材验收、catalog ready 状态与实际路径/crop 合同回填；`prepare` 不代替素材验收。随后由主 Agent 完成闭环：
 
-1. 主 Agent 连续制作一批页面；实际委派的 Slide 则写完自己 `write_scope` 内的全部首稿，一次返回全部待渲染页码。
+1. 主 Agent 连续制作一批页面；实际委派的 Slide 则写完自己负责的全部首稿，一次返回全部待渲染页码。
 2. 父级运行 `render.py --batch`，使用成功回执 `images` 中本批实际 PNG，按 `next_instructions`（Slide §3）的首次检查或修复复验范围调用 `inspect_images(image_paths=[...], question=...)`。一次响应只提交本契约允许的一批，模型实际形成页码/问题结论后才继续；回执不是看图通过。
 3. 有硬伤时一次汇总新鲜像素证据和精确问题，所有写页子任务返回后由主 Agent 集中修复；子任务未返回前不改其页面或共享 CSS。遵守根 Skill 规定的修复预算，不因执行者变化重置次数。
 4. 制作期重渲复看完成后进入根 Skill 阶段 5，先执行下方 `review-prep`，再按成功回执 `next_instructions` 指向的 `subagents/review.md` 执行正式 Review。正式 Review 与最终验收是同一轮，不先独立 Review 一遍；修复与复验顺序只按该方法。最终全册像素、播放器、原账本合同和 Standard exporter 均保留；命令不代替 Review 或 Entry 验收，不因此新增子任务。

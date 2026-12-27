@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import os
 from pathlib import Path
 import stat
 import sys
-from typing import BinaryIO
+from typing import BinaryIO, Iterator
+from uuid import uuid4
 
 
 def _darwin_acl(destination: int, source: int | None) -> None:
@@ -65,6 +67,21 @@ def open_draft(path: Path, *, append: bool = False) -> BinaryIO:
         path.unlink(missing_ok=True)
         raise
     return stream
+
+
+@contextmanager
+def draft_bytes(target: Path, data: bytes) -> Iterator[Path]:
+    path = target.with_name(f".box-patch-{uuid4().hex}.tmp")
+    stream = open_draft(path)
+    try:
+        with stream:
+            if stream.write(data) != len(data):
+                raise OSError("Incomplete file write.")
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def replace_preserving_access(draft: Path, target: Path) -> None:
