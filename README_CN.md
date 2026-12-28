@@ -99,8 +99,10 @@ pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
 print([len(page) for page in pages])
 ```
 
-需要分页信息时传入 `with_meta=True`。调用 MCP 工具前，先在脚本外用 `tool_search`
-获取引用，再在脚本内用 `await tools.call(ref, args)` 调用。子调用沿用主循环的权限、
+需要分页信息时传入 `with_meta=True`。先在脚本外用 `tool_search` 发现 MCP 工具，按返回的方式调用。
+对标明使用 `tools.call` 的工具，V3 用返回的完整名称调用 `await tools.call(name, args)`，
+V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `args` 都是符合
+`input_schema` 的 Python 字典。子调用沿用主循环的权限、
 审批、Hook 和预算。批准后继续执行等待中的调用，拒绝后脚本停止。
 
 当本轮提供 `write_file`、`edit_file`、`append_file`、`apply_patch` 和 Bash 工具时，
@@ -117,7 +119,7 @@ print([len(page) for page in pages])
 | `off` | 保留原有工具，关闭 `run_code`。 |
 | `coexist` | 开启 `run_code`，保留全部外层工具。 |
 | `hide_readonly` | 将本轮可用的 `web_search`、`web_extract`、`read_file`、`search_files`、`glob`、`grep` 转到脚本内调用。 |
-| `hide_all_eligible` | 所有可用快捷工具和已发现的 MCP 引用均在脚本内调用。发现、交互和其他只能直调的工具保留在外层。 |
+| `hide_all_eligible` | 可用快捷工具和已发现且支持脚本调用的 MCP 工具均在脚本内调用。发现、交互和其他只能直调的工具保留在外层。 |
 
 隐藏模式下，`run_code` 说明开头会列出本轮转入脚本的工具。
 `tools.run_code_direct_call_policy` 默认值 `strict` 会拒绝误直调并提示脚本写法。

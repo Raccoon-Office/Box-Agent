@@ -688,14 +688,14 @@ async def test_shortcut_requires_discovery_for_deferred_web_tools(tmp_path):
     assert extract._session.call_tool.await_count == 2
 
 
-def document_tools(*, deferred=True):
+def document_tools(*, deferred=True, version=2):
     catalog, active = MCPToolCatalog(), OrderedDict()
     allowed = {"docs"}
     options = {"allowed_connector_ids_provider": lambda: frozenset(allowed)}
     manager = MCPToolExposureManager(catalog, active, deferred_mcp=deferred, **options)
     search = ToolSearchTool(catalog, active, **options)
-    manager.enable_stable_prefix(search)
-    tools = {"run_code": RunCodeTool(), "tool_search": search, "call_tool": CallTool()}
+    manager.enable_stable_prefix(search, version=version)
+    tools = {"run_code": RunCodeTool(), "tool_search": search, "call_tool": CallTool(by_name=manager.by_name)}
 
     async def invoke(name, arguments):
         text = '[{"id": "42"}]' if name == "find" else '{"title": "Report"}'
@@ -719,8 +719,9 @@ def document_tools(*, deferred=True):
 
 @requires_monty
 @pytest.mark.parametrize("deferred", [True, False])
-async def test_model_can_chain_discovered_mcp_tools_by_reference(tmp_path, deferred):
-    docs = document_tools(deferred=deferred)
+@pytest.mark.parametrize("version", [2, 3])
+async def test_model_can_chain_discovered_mcp_tools(tmp_path, deferred, version):
+    docs = document_tools(deferred=deferred, version=version)
 
     class Model:
         async def generate_stream(self, messages, **kwargs):
@@ -729,8 +730,8 @@ async def test_model_can_chain_discovered_mcp_tools_by_reference(tmp_path, defer
                 name = "tool_search"
                 args = {"tool_names": [t.name for t in docs.readers]}
             elif len(replies) == 1:
-                items = json.loads(replies[0].content)["activated"]
-                refs = {item["name"]: item["tool_ref"] for item in items}
+                items = json.loads(replies[0].content)["tools" if version == 3 else "activated"]
+                refs = {item["name"]: item["name" if version == 3 else "tool_ref"] for item in items}
                 name = "run_code"
                 args = {"description": "Find reports and read titles", "code": (
                     f'docs = await tools.call({refs["mcp__docs__find"]!r}, {{"query": "reports"}})\n'
@@ -761,8 +762,11 @@ async def test_model_can_chain_discovered_mcp_tools_by_reference(tmp_path, defer
 
 async def document_reference(docs, *, acknowledge=True):
     DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager).prepare_tools()
-    result = await docs.search.execute(tool_names=[docs.readers[0].name])
-    ref = json.loads(result.content)["activated"][0]["tool_ref"]
+    result = await docs.search.invoke(
+        {"tool_names": [docs.readers[0].name]}, context=ToolInvocationContext(parent_tool_call_id="discovery"),
+    )
+    payload = json.loads(result.content)
+    ref = payload["tools"][0]["name"] if docs.manager.by_name else payload["activated"][0]["tool_ref"]
     if acknowledge:
         docs.manager.record_search_result("discovery", result.content)
         docs.manager.acknowledge_search_results([Message(
@@ -772,12 +776,13 @@ async def document_reference(docs, *, acknowledge=True):
 
 
 @requires_monty
-@pytest.mark.parametrize("case", ["name", "unseen", "replaced", "revoked", "denied", "schema", "budget"])
-async def test_mcp_calls_fail_before_remote_execution(tmp_path, case):
-    docs = document_tools()
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("case", ["wrong_key", "unseen", "replaced", "revoked", "denied", "schema", "budget"])
+async def test_mcp_calls_fail_before_remote_execution(tmp_path, case, version):
+    docs = document_tools(version=version)
     ref = await document_reference(docs, acknowledge=case != "unseen")
-    if case == "name":
-        ref = docs.readers[0].name
+    if case == "wrong_key":
+        ref = "0" if version == 3 else docs.readers[0].name
     if case == "replaced":
         docs.catalog.replace_server("docs", document_tools().readers)
 
@@ -3025,17 +3030,21 @@ print(await tools.read_file("nested.txt"))
 
 
 @requires_monty
-async def test_hide_all_routes_acknowledged_mcp_refs_only_through_script(tmp_path):
-    docs = document_tools()
+@pytest.mark.parametrize("version", [2, 3])
+async def test_hide_all_routes_acknowledged_mcp_refs_only_through_script(tmp_path, version):
+    docs = document_tools(version=version)
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
     ref = await document_reference(docs)
     opts = dict(tools=docs.tools, tool_exposure_manager=docs.manager)
-    direct = FunctionCall(name="call_tool", arguments={"tool_ref": ref, "arguments_json": '{"query":"find"}'})
+    wrapper = ({"name": ref, "arguments": {"query": "find"}} if version == 3 else
+               {"tool_ref": ref, "arguments_json": '{"query":"find"}'})
+    direct = FunctionCall(name="call_tool", arguments=wrapper)
     denied = await run(tmp_path, "", direct=direct, **opts)
     assert not denied.success and "await tools.call(" in denied.error
     docs.remote.assert_not_awaited()
     result = await run(tmp_path, f'print(await tools.call({ref!r}, {{"query": "find"}}))', **opts)
     assert result.success and "42" in result.content, result.error
+    assert result.raw_output["calls"][0]["name"] == docs.readers[0].name
     docs.remote.assert_awaited_once()
 
 
@@ -3132,6 +3141,9 @@ def test_monty_examples_use_python_literals_and_preserve_non_python_text(tmp_pat
     assert "replace_all=True" in code and "replace_all=true" not in code
     assert "run_in_background=True" in code and "run_in_background=true" not in code
     assert "tools.bash(timeout=" not in view.description and "bash_id" not in code
+    assert "use separate calls in one response" in tools["bash"].description
+    assert "use separate calls in one response" not in code
+    assert "in the same script" in code and "Call directly once" not in code
     assert "{'/data/success': False}" in code
     assert "string|number|boolean|None" in code
     assert "write_verified=true" in code
@@ -3293,7 +3305,7 @@ async def test_full_hiding_search_and_dispatch_agree_for_mixed_hits(tmp_path):
     assert hits[remote]["callable_function"] == hits[local.name]["callable_function"] == "run_code"
     assert "await tools.call(" in hits[remote]["invocation"]
     assert "await tools.extract_email_attachment(" in hits[local.name]["invocation"]
-    assert "Use the returned tool_ref with call_tool" not in payload["notice"]
+    assert "follow each hit's invocation" in payload["notice"]
     assert not before.script_routes
     docs.manager.record_search_result("discovery", result.content)
     docs.manager.acknowledge_search_results([Message(
@@ -3391,8 +3403,9 @@ async def test_legacy_discovery_matches_full_hiding(tmp_path):
     assert "callable by their real name" not in payload["notice"]
 
 
-def test_hidden_bootstrap_uses_same_route_after_acknowledgment():
-    docs = document_tools()
+@pytest.mark.parametrize("version", [2, 3])
+def test_hidden_bootstrap_uses_same_route_after_acknowledgment(version):
+    docs = document_tools(version=version)
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
     docs.readers[0]._always_load = True
     docs.catalog.replace_server("docs", docs.readers)
@@ -3401,6 +3414,8 @@ def test_hidden_bootstrap_uses_same_route_after_acknowledgment():
     descriptions = docs.manager.pending_bootstrap_descriptions()
     item = next(json.loads(d) for d in descriptions if json.loads(d).get("name") == docs.readers[0].name)
     assert item["callable_function"] == "run_code" and "await tools.call(" in item["invocation"]
+    assert ("tool_ref" in item) == (version == 2)
+    assert ("tools.call(name," in item["invocation"]) == (version == 3)
     assert not initial.script_routes
     docs.manager.ack_bootstrap_descriptions(descriptions)
     assert engine.prepare_tools().script_routes[item["name"]] in item["invocation"]
@@ -3458,6 +3473,7 @@ async def test_search_for_already_hidden_method_never_issues_a_bypass_ref(tmp_pa
     payload = json.loads(reply.content)
     hit, = payload["activated"]
     assert hit["callable_function"] == "run_code" and not payload["missing"]
+    assert "script-only" in payload["notice"].lower()
     assert "tool_ref" not in hit and step.script_routes["read_file"] in hit["invocation"]
     assert not manager._stable_refs
     if stable:

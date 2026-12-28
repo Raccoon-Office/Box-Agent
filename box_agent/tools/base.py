@@ -260,6 +260,8 @@ class Tool:
     # Ordinary registered tools can also be called from a program. Host-only
     # controls and tools needing their own user-facing event can opt out.
     allow_in_run_code: bool = True
+    # Optional wording for scripts. Parameters and execution stay native.
+    script_description: str | None = None
     parallel_safe: bool = False
     supports_parallel_handoff: bool = False
     background_capable: bool = False

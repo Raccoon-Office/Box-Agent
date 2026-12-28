@@ -694,7 +694,13 @@ class Agent:
                     "找不到工具时，先用外层 `tool_search` 搜索，下一步查看最新工具列表。"
                     "`run_code` 列出的快捷方法在脚本里调用。"
                 )
-                if self.stable_prefix:
+                if self.mcp_tool_exposure.by_name:
+                    discovery_instructions += (
+                        "对声明用 `await tools.call(name, args)` 的工具，name 使用发现结果的完整名称，"
+                        "args 按 input_schema 传字典。其余已发现的外层工具按当前工具列表直接调用，"
+                        "未列出的用 `call_tool(name, arguments)`，arguments 传对象。 "
+                    )
+                elif self.stable_prefix:
                     discovery_instructions += (
                         "对 `run_code` 声明按引用调用的 MCP 工具，在脚本里用 `await tools.call(ref, args)`，"
                         "ref 原样取返回的 tool_ref，args 按 input_schema 传字典。"

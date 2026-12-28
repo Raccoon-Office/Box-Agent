@@ -126,8 +126,11 @@ pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
 print([len(page) for page in pages])
 ```
 
-Use `with_meta=True` for pagination. For MCP, discover a reference with
-`tool_search` first, then use `await tools.call(ref, args)`. Child calls use the
+Use `with_meta=True` for pagination. Discover MCP tools with `tool_search`
+outside the script and follow the returned invocation. For tools routed through
+`tools.call`, pass the exact discovered name in V3 (`await tools.call(name, args)`)
+or the returned `tool_ref` in V2 (`await tools.call(ref, args)`). In both cases,
+`args` is a Python dictionary matching `input_schema`. Child calls use the
 main loop's permissions, approvals, hooks and budgets. Approval resumes the
 pending call. A denial stops the script.
 
@@ -147,7 +150,7 @@ For exposure experiments, set `tools.run_code_exposure_mode`. If omitted,
 | `off` | Keep the normal tools without `run_code`. |
 | `coexist` | Add `run_code` and keep all direct tools. |
 | `hide_readonly` | Route available `web_search`, `web_extract`, `read_file`, `search_files`, `glob` and `grep` through scripts. |
-| `hide_all_eligible` | Route all available shortcuts and discovered MCP references through scripts. Keep discovery, control and other direct-only tools outside. |
+| `hide_all_eligible` | Route available shortcuts and eligible discovered MCP tools through scripts. Keep discovery, control and other direct-only tools outside. |
 
 Hidden tools are listed in the script description. In the two hiding modes,
 `tools.run_code_direct_call_policy` defaults to `strict`, which rejects a direct

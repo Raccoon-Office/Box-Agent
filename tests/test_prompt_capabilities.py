@@ -264,6 +264,7 @@ def test_excel_instructions_stay_in_the_tool_and_skill():
     ("hide_all_eligible", False, 2),
     ("hide_all_eligible", True, 1),
     ("hide_all_eligible", True, 2),
+    ("hide_all_eligible", True, 3),
 ])
 async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch, mode, worker, version):
     from box_agent.tools import run_code
@@ -293,6 +294,18 @@ async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch,
         assert ("read_file" in outer) == (not enabled or mode == "coexist")
         assert ("write_file" in outer) == (not hidden)
         assert ("## 工具调用" in prompt) == hidden
+        assert ("独立调用尽量同一次响应发出" in prompt) == (not hidden)
+        assert "依赖前一步结果、写同一文件或复用同一 Python 内核时，等前一步完成" in prompt
+        assert ("run_in_background=true" in prompt) == (not hidden)
+        assert ("run_in_background=True" in prompt) == hidden
+        assert ('lifetime="runtime"' in prompt) == hidden
+        assert ("lifetime=runtime" in prompt) == (not hidden)
+        if hidden:
+            assert prompt.count("## 工具调用") == 1
+            assert prompt.index("# Role") < prompt.index("## 工具调用") < prompt.index("## Working Guidelines")
+            assert "用外层 `tool_search` 发现工具" not in agent.tools["sub_agent"]._parent_system_prompt
+        elif enabled:
+            assert prompt.index("</workflow>") < prompt.index("## 工具选择")
         assert ("\n## 工具选择\n" in prompt) == (enabled and not hidden)
         if enabled:
             runner = next(d for d in step.definitions if d.name == "run_code")
@@ -313,8 +326,9 @@ async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch,
 
         assert {"tool_search", "publish_artifact", "request_user_input"} <= outer
         assert {"read_file", "write_file", "search_files", "bash"} <= step.script_routes.keys()
-        assert ("todo_write" in step.script_routes) == (version == 2)
-        assert ("await tools.call(ref, args)" in prompt) == ("call_tool" in outer)
+        assert ("todo_write" in step.script_routes) == (version >= 2)
+        assert ("await tools.call(ref, args)" in prompt) == (version == 2)
+        assert ("await tools.call(name, args)" in prompt) == (version == 3)
         assert "call them via `call_tool`" not in prompt
         assert "added by their real tool name" not in prompt
         for phrase in ("只能在脚本中", "仅外层", "保持脚本简单", "减少模型往返", "同一脚本", "改完即测",
@@ -362,9 +376,11 @@ def test_hidden_prompt_requires_registered_runner_and_keeps_sandbox_separate(tmp
     assert "工具入口" in prompt and "tools.call(" not in prompt
 
 
-async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path):
+@pytest.mark.parametrize("version", [2, 3])
+async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path, version):
     from box_agent.schema import Message
     from box_agent.tools.engine.engine import DefaultToolEngine
+    from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.file import JsonlQueryTool
     from box_agent.tools.file.email_tool import ExtractEmailAttachmentTool
     from box_agent.tools.mcp_loader import MCPTool
@@ -372,7 +388,7 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path)
 
     config = Config(
         llm=LLMConfig(api_key="test"),
-        agent=AgentConfig(enable_memory=False, workspace_dir=str(tmp_path), tool_interface_version=2,
+        agent=AgentConfig(enable_memory=False, workspace_dir=str(tmp_path), tool_interface_version=version,
                           system_prompt_path=str(Config.get_bundled_config_dir() / "system_prompt.md")),
         tools=ToolsConfig(enable_mcp=False, enable_skills=False),
     )
@@ -390,7 +406,10 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path)
     try:
         agent = session.agent
         prompt = agent.system_prompt
-        assert "await tools.call(ref, args)" in prompt and "其余引用走外层 `call_tool`" in prompt
+        key = "name" if version == 3 else "ref"
+        assert f"await tools.call({key}, args)" in prompt
+        if version == 2:
+            assert "其余引用走外层 `call_tool`" in prompt
         assert "asyncio.gather" not in prompt
         manager = agent.mcp_tool_exposure
         engine = DefaultToolEngine(tools=agent.tools, tool_exposure=manager)
@@ -399,13 +418,15 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path)
         runner = next(d for d in initial.definitions if d.name == "run_code")
         assert "Prefer direct tools" not in runner.description
         # References can be available before discovery exposes named web shortcuts.
-        guidance = "independent web searches and page fetches, including those via tools.call(ref, args)"
+        guidance = f"independent web searches and page fetches, including those via tools.call({key}, args)"
         for description in (runner.to_schema()["description"], runner.to_openai_schema()["function"]["description"]):
             assert guidance in description
             assert "import asyncio" in description and "await asyncio.gather(...)" in description
             assert "Do not pass return_exceptions" in description
         names = ["web_extract", "mcp__docs__lookup", "query_jsonl", "extract_email_attachment"]
-        result = await agent.tools["tool_search"].execute(tool_names=names)
+        result = await agent.tools["tool_search"].invoke(
+            {"tool_names": names}, context=ToolInvocationContext(parent_tool_call_id="lookup"),
+        )
         manager.record_search_result("lookup", result.content)
         manager.acknowledge_search_results([
             Message(role="tool", name="tool_search", tool_call_id="lookup", content=result.content),
@@ -418,7 +439,17 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path)
         assert "Do not pass return_exceptions" in runner.description
         assert step.script_routes["web_extract"] == "await tools.web_extract(...)"
         assert step.script_routes["query_jsonl"] == "await tools.query_jsonl(...)"
-        assert step.script_routes["mcp__docs__lookup"].startswith("await tools.call(")
+        route = step.script_routes["mcp__docs__lookup"]
+        assert route == f"await tools.call({'name' if version == 3 else 'tool_ref'}, arguments_dict)"
+        code = runner.parameters["properties"]["code"]["description"]
+        assert route in result.content and route in code
+        wrapper = next(d for d in step.definitions if d.name == "call_tool")
+        if version == 3:
+            assert set(wrapper.parameters["properties"]) == {"name", "arguments"}
+            for text in (prompt, wrapper.description, code, result.content):
+                assert "tool_ref" not in text and "arguments_json" not in text
+        else:
+            assert set(wrapper.parameters["properties"]) == {"tool_ref", "arguments_json"}
         assert step.script_routes["extract_email_attachment"] == "await tools.extract_email_attachment(...)"
         assert prompt == agent.system_prompt
     finally:

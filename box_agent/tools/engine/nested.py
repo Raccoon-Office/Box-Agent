@@ -134,13 +134,17 @@ def script_method(target: Tool, *, routed: bool) -> str | None:
     return name
 
 
-def script_route(target: Tool, mode: str | None, *, routed: bool) -> str | None:
+def script_call_signature(*, by_name: bool) -> str:
+    return f"await tools.call({'name' if by_name else 'tool_ref'}, arguments_dict)"
+
+
+def script_route(target: Tool, mode: str | None, *, routed: bool, by_name: bool = False) -> str | None:
     """One routing decision for discovery, model schemas and dispatch."""
     if mode != "hide_all_eligible" and not (mode == "hide_readonly" and target.name in _HIDE_READONLY):
         return None
     method = script_method(target, routed=routed)
     if method == "call":
-        return "await tools.call(tool_ref, arguments_dict)"
+        return script_call_signature(by_name=by_name)
     return f"await tools.{method}(...)" if method else None
 
 

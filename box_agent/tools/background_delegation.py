@@ -343,6 +343,10 @@ class _WriteScopedTool(Tool):
         return self._tool.allow_in_run_code
 
     @property
+    def script_description(self) -> str | None:
+        return self._tool.script_description
+
+    @property
     def parallel_safe(self) -> bool:
         return self._tool.parallel_safe
 

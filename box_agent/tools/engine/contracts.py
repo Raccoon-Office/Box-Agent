@@ -58,6 +58,7 @@ class ToolDefinitionView:
     _identity: tuple[Any, ...] = field(repr=False)
     _compaction_state_reader: Callable[[], tuple[str, str] | None] = field(repr=False)
     _deduplicate_within_batch: bool = field(default=False, repr=False)
+    script_description: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_tool(cls, tool: Tool) -> ToolDefinitionView:
@@ -73,6 +74,7 @@ class ToolDefinitionView:
             _identity=_execution_identity(tool),
             _compaction_state_reader=tool.compaction_state,
             _deduplicate_within_batch=getattr(tool, "deduplicate_within_batch", False) is True,
+            script_description=getattr(tool, "script_description", None),
         )
 
     @property
@@ -133,6 +135,11 @@ class PreparedTools:
         )
 
     @property
+    def routes_by_name(self) -> bool:
+        """Use the discovery protocol pinned to this session, even before any hits."""
+        return self._tool_exposure is not None and self._tool_exposure.by_name
+
+    @property
     def native_route_names(self) -> frozenset[str]:
         """Discovered tools listed in this provider request, with their routed checks intact."""
         return frozenset(self._definitions_by_name.keys() & self.routed_definitions.keys())
@@ -164,7 +171,7 @@ class PreparedTools:
                 return result, True, self.validate_routed_call(name)
             return result, False, None
         args = result.function.arguments
-        if self._tool_exposure.by_name:
+        if self.routes_by_name:
             if (not isinstance(args, dict) or args.keys() != {"name", "arguments"}
                     or not isinstance(args["name"], str) or not args["name"].strip()
                     or not isinstance(args["arguments"], dict)):

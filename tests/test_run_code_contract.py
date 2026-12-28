@@ -15,7 +15,7 @@ from box_agent.plugins.hooks import HookSpec
 from box_agent.plugins.repl.tools import ReplTool
 from box_agent.schema import FunctionCall, Message, ToolCall
 from box_agent.tools import mcp_loader
-from box_agent.tools.base import Tool, ToolResult
+from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.engine.nested import SHORTCUTS
 from box_agent.tools.file_tools import WriteTool
@@ -61,10 +61,12 @@ class SampleTool(Tool):
 @requires_monty
 async def test_unregistered_shortcut_uses_public_schema_and_all_result_channels(tmp_path):
     target = SampleTool()
+    target.script_description = "Use the program's result directly."
     assert target.name not in SHORTCUTS
     tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
     view, = DefaultToolEngine(tools=tools).prepare_tools().definitions
     for schema in (view.to_schema(), view.to_openai_schema()):
+        assert target.script_description in str(schema) and target.description not in str(schema)
         assert "legacy" not in str(schema)
         assert "mode: 'structured'|'model'|'text'" in str(schema)
     reply = await run(tmp_path, """
@@ -297,12 +299,14 @@ async def _discover_hidden(docs, *names):
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
     engine.prepare_tools()
-    found = await docs.search.execute(tool_names=list(names))
+    found = await docs.search.invoke(
+        {"tool_names": list(names)}, context=ToolInvocationContext(parent_tool_call_id="search"),
+    )
     docs.manager.record_search_result("search", found.content)
     docs.manager.acknowledge_search_results([Message(
         role="tool", name="tool_search", tool_call_id="search", content=found.content,
     )])
-    hits = {item["name"]: item for item in json.loads(found.content)["activated"]}
+    hits = {item["name"]: item for item in json.loads(found.content)["tools" if docs.manager.by_name else "activated"]}
     return hits, engine.prepare_tools()
 
 
@@ -409,8 +413,9 @@ async def test_child_agent_handoff_recognizes_completed_writes_without_artifact_
 
 @requires_monty
 @pytest.mark.parametrize("surface", ["card", "aux_pane"])
-async def test_host_mcp_surface_keeps_direct_event_while_plain_query_uses_script(tmp_path, surface, monkeypatch):
-    docs = document_tools()
+@pytest.mark.parametrize("version", [2, 3])
+async def test_host_mcp_surface_keeps_direct_event_while_plain_query_uses_script(tmp_path, surface, monkeypatch, version):
+    docs = document_tools(version=version)
     plain = docs.readers[0]
     descriptor = {"name": "panel", "description": "Open panel", "inputSchema": plain.parameters}
     standard = None
@@ -432,17 +437,20 @@ async def test_host_mcp_surface_keeps_direct_event_while_plain_query_uses_script
     )
     docs.catalog.replace_server("docs", [panel, plain])
     hits, prepared = await _discover_hidden(docs, panel.name, plain.name)
-    assert hits[panel.name]["callable_function"] == "call_tool"
+    if version == 3:
+        assert "callable_function" not in hits[panel.name] and "tool_ref" not in hits[panel.name]
+    else:
+        assert hits[panel.name]["callable_function"] == "call_tool"
     assert hits[plain.name]["callable_function"] == "run_code"
     assert set(prepared.script_routes) == {plain.name}
     opts = dict(tools=docs.tools, tool_exposure_manager=docs.manager)
-    ref = hits[panel.name]["tool_ref"]
+    ref = hits[panel.name]["name" if version == 3 else "tool_ref"]
     refused = await run(tmp_path, f'await tools.call({ref!r}, {{"query": "show"}})', **opts)
     assert not refused.success
     docs.remote.assert_not_awaited()
-    reply = await run(tmp_path, "", direct=FunctionCall(name="call_tool", arguments={
-        "tool_ref": ref, "arguments_json": '{"query":"show"}',
-    }), **opts)
+    wrapper = ({"name": ref, "arguments": {"query": "show"}} if version == 3 else
+               {"tool_ref": ref, "arguments_json": '{"query":"show"}'})
+    reply = await run(tmp_path, "", direct=FunctionCall(name="call_tool", arguments=wrapper), **opts)
     assert reply.success, reply.error
     assert reply.tool_name == panel.name and reply.tool_call_id == "parent"
     docs.remote.assert_awaited_once()
@@ -535,6 +543,8 @@ def test_scoped_writer_preserves_dynamic_scheduling_and_turn_contracts(tmp_path)
 
     target = SampleTool()
     wrapped = _WriteScopedTool(target, str(tmp_path), ("output",))
+    target.script_description = "Script-specific guidance."
+    assert wrapped.script_description == target.script_description
     target.parallel_safe = target.may_require_user_input = True
     target.ends_turn_on_success = target.transient_followup_allowed = True
     target.is_concurrency_safe = lambda args: not args.get("exclusive", False)

@@ -211,12 +211,12 @@ def _visible_server_instruction_keys(messages: Iterable[Message]) -> set[tuple[s
     return visible
 
 
-def _script_invocation(tool: Tool, mode: str | None, *, routed: bool) -> dict:
+def _script_invocation(tool: Tool, mode: str | None, *, routed: bool, by_name: bool = False) -> dict:
     if mode not in {"hide_all_eligible", "hide_readonly"}:
         return {}
     from .engine.nested import script_route
 
-    route = script_route(tool, mode, routed=routed)
+    route = script_route(tool, mode, routed=routed, by_name=by_name)
     if not route:
         return {}
     return {
@@ -226,9 +226,11 @@ def _script_invocation(tool: Tool, mode: str | None, *, routed: bool) -> dict:
     }
 
 
-def _tool_call_description(tool_ref: str | None, parameters: dict, *, tool: Tool, mode: str | None = None) -> dict:
+def _tool_call_description(
+    tool_ref: str | None, parameters: dict, *, tool: Tool, mode: str | None, by_name: bool,
+) -> dict:
     """Pair a capability schema with its actual provider-facing entry point."""
-    if instruction := _script_invocation(tool, mode, routed=True):
+    if instruction := _script_invocation(tool, mode, routed=True, by_name=by_name):
         if tool_ref is None:
             return {"input_schema": parameters, **instruction}
         return {"tool_ref": tool_ref, "input_schema": parameters, **instruction}
@@ -1010,13 +1012,6 @@ class ToolSearchTool(Tool):
             "missing": missing,
             "notice": "No matching tools found.",
         }
-        has_script_hits = any(item.get("callable_function") == "run_code" for item in activated_results)
-        if has_script_hits:
-            payload["notice"] = (
-                "Next step: follow each hit's invocation. Script-only tools require run_code."
-                if self._stable_manager is not None else
-                "Next step: use the listed run_code methods for script-only hits. Call other hits directly."
-            )
         if self._stable_manager is not None:
             payload["omitted_for_size_count"] = omitted_count
             payload["oversized_schema_count"] = oversized_count
@@ -1042,7 +1037,13 @@ class ToolSearchTool(Tool):
                     "Some complete tool schemas were omitted due to the size limit. "
                     "Search exact tool_names or use a smaller top_k; an individually oversized schema cannot be delivered."
                 )
-            elif activated_results and not has_script_hits:
+            elif any(item.get("callable_function") == "run_code" for item in activated_results):
+                payload["notice"] = (
+                    "Next step: follow each hit's invocation. Script-only tools require run_code."
+                    if self._stable_manager is not None else
+                    "Next step: use the listed run_code methods for script-only hits. Call other hits directly."
+                )
+            elif activated_results:
                 payload["notice"] = (
                     discovery_guidance(2).strip() if self._stable_manager is not None else
                     f"Activated {len(activated_results)} returned or required companion "
@@ -1330,7 +1331,7 @@ class MCPToolExposureManager:
     def call_description(self, ref: str | None, parameters: dict, tool: Tool) -> dict:
         # Budget previews, search results and bootstrap descriptors must agree
         # before the exact issued payload is recorded for acknowledgment.
-        return _tool_call_description(ref, parameters, tool=tool, mode=self._script_mode())
+        return _tool_call_description(ref, parameters, tool=tool, mode=self._script_mode(), by_name=self.by_name)
 
     def _describe(self, tool: Tool, generation: int | None) -> tuple[str, dict]:
         from .engine.contracts import ToolDefinitionView

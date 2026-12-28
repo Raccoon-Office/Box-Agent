@@ -428,9 +428,16 @@ def resolve_capability_placeholders(
     design = render_visual_design_guidance(tools)
     approval = _RUNTIME_APPROVAL_GUIDANCE.format(action="按本轮工具入口执行" if script_first else "直接调用工具")
     write = "大文件有序分块写入（`write_file`）" if script_first else _LARGE_FILE_WRITING_FULL
+    selection = _render_tool_selection(tools, script_first=script_first)
     replacements = {
         "{VISUAL_DESIGN_GUIDANCE}": f"\n   - {design}" if design else "",
-        "{TOOL_SELECTION}": _render_tool_selection(tools, script_first=script_first),
+        "{SCRIPT_TOOL_SELECTION}": selection if script_first else "",
+        "{STANDARD_TOOL_SELECTION}": "" if script_first else selection,
+        "{TOOL_SELECTION}": selection,  # Single slot in existing custom templates.
+        "{TOOL_CALL_ORDER}": (
+            "**执行顺序**：用户要求串行、" if script_first else
+            "**并行执行**：默认尽快完成任务，能同时做的就同时做。独立的耗时任务一起启动，全部完成后再汇总。用户要求串行、"
+        ),
         "{USER_DECISION}": (_USER_DECISION_FULL if _has(tools, "request_user_decision") else
             "需要用户选择或新增敏感事项授权时，直接询问并等待回复；已授权操作继续执行，不重复确认，不得绕过拒绝。")
             + (approval if _has(tools, "bash") or _has(tools, "generate_image") else ""),

@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import tokenize
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
@@ -20,7 +20,7 @@ from .base import EventEmittingTool, ToolInvocationContext, ToolInvocationReject
 from .engine.contracts import PreparedTools, ToolDefinitionView
 from .engine.nested import (
     DEFAULT_SHORTCUT, FILE_BODY_FIELDS, SHORTCUTS, ChildReply, ChildToolScope,
-    available_shortcuts, child_argument_summary, script_route,
+    available_shortcuts, child_argument_summary, script_call_signature, script_route,
 )
 
 if TYPE_CHECKING:
@@ -65,22 +65,24 @@ def _script_routes(prepared: PreparedTools, names: tuple[str, ...], mode: str) -
     for name in names:
         routed = name not in prepared.targets
         target = (prepared.routed_targets if routed else prepared.targets)[name]
-        if route := script_route(target, mode, routed=routed):
+        if route := script_route(target, mode, routed=routed, by_name=prepared.routes_by_name):
             routes[name] = route
     if "call_tool" in prepared.targets and mode == "hide_all_eligible":
         for name, target in sorted(prepared.routed_targets.items()):
             if name in names or prepared.validate_routed_call(name):
                 continue
-            if route := script_route(target, mode, routed=True):
+            if route := script_route(target, mode, routed=True, by_name=prepared.routes_by_name):
                 routes[name] = route
     return routes
 
 
-def _discovery_view(view: ToolDefinitionView, mode: str) -> ToolDefinitionView:
+def _discovery_view(view: ToolDefinitionView, mode: str, *, by_name: bool) -> ToolDefinitionView:
     # Project both provider schemas without changing the cached original.
     if mode == "coexist" or view.name not in {"tool_search", "call_tool"}:
         return view
-    if view.name == "tool_search":
+    if by_name:
+        text = view.description + " Script-only tools require run_code. Follow each result's invocation."
+    elif view.name == "tool_search":
         text = ("Search allowed tools by exact tool_names or capability queries. Follow each hit's "
                 "invocation on the next model step. Use run_code for script-only tools, never call "
                 "them by name or via call_tool. Discovery does not execute tools or grant permission.")
@@ -218,9 +220,6 @@ def _script_schema(name: str, schema: dict[str, Any], description: str) -> tuple
             where.get("description", ""),
         )
         props["where"] = {**where, "description": hint}
-    elif name == "bash":
-        # The hidden command must run through tools.bash, never via a direct call.
-        description = "\n".join(line for line in description.splitlines() if not line.startswith("Call directly "))
     if name in {"read_file", "glob"}:
         props["with_meta"] = {"type": "boolean", "default": False, "description": "True returns the metadata dict."}
 
@@ -373,7 +372,7 @@ def _looks_like_javascript(code: str, cause: BaseException) -> bool:
     return False
 
 
-def _hidden_program_description(names: tuple[str, ...], *, can_call_refs: bool) -> str:
+def _hidden_program_description(names: tuple[str, ...], *, call_example: str | None) -> str:
     lines = [
         "Keep Python simple. Combine related steps, pass results directly between calls and print only what you need.",
         "Use top-level await tools.<name>(...). No async main() or asyncio.run() needed.",
@@ -381,10 +380,10 @@ def _hidden_program_description(names: tuple[str, ...], *, can_call_refs: bool) 
     ]
     if "read_file" in names or "search_files" in names:
         lines.append("Use plain loops for local files.")
-    if can_call_refs or "web_search" in names or "web_extract" in names:
-        via_ref = ", including those via tools.call(ref, args)" if can_call_refs else ""
+    if call_example or "web_search" in names or "web_extract" in names:
+        via_call = f", including those via {call_example}" if call_example else ""
         lines.append(
-            f"For independent web searches and page fetches{via_ref}, "
+            f"For independent web searches and page fetches{via_call}, "
             "import asyncio and use await asyncio.gather(...). "
             "Handle errors inside each coroutine. Do not pass return_exceptions."
         )
@@ -510,7 +509,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
         view = views[name]
         public = view.to_schema()
         lines.append(_signature(name, public["input_schema"], expanded=name in routes,
-                                description=public["description"]))
+                                description=view.script_description or public["description"]))
     if not names:
         lines.append("None.")
     if "read_file" in names:
@@ -539,9 +538,15 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
         lines.append('web_search: for dicts, data["Result"]["WebResults"] is a list of items with Url, Title, Snippet.')
     if "validate_table" in names:
         lines.append("A partial table parse raises RuntimeError. Check data_valid on completed scans.")
-    can_call_refs = "call_tool" in prepared.targets
-    if can_call_refs:
-        if full_hiding:
+    call_example = None
+    if "call_tool" in prepared.targets:
+        call_example = "tools.call(name, args)" if prepared.routes_by_name else "tools.call(ref, args)"
+        if prepared.routes_by_name:
+            lines.append(
+                "Use tool_search outside run_code. For discovered MCP tools enabled for scripts, "
+                "use await tools.call(name, args) with the exact returned name and a dict matching input_schema."
+            )
+        elif full_hiding:
             lines.append(
                 "Follow each tool_search result. Use await tools.call(ref, args) only for MCP references "
                 "explicitly enabled in run_code. Pass the exact tool_ref and a dict matching input_schema."
@@ -559,8 +564,8 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
                 continue
             public = view.to_schema()
             schema = public["input_schema"]
-            lines.append(f"# {name}: {' '.join(public['description'].split())}")
-            lines.append("await tools.call(tool_ref, arguments_dict) -> dict | list | str")
+            lines.append(f"# {name}: {' '.join((view.script_description or public['description']).split())}")
+            lines.append(f"{routes[name]} -> dict | list | str")
             lines.append(f"    # arguments_dict: {_parameter_type({'type': 'object', **schema})}")
             for key, prop in schema.get("properties", {}).items():
                 lines.extend(f"    # {path}: {text}" for path, text in _field_help(prop, key))
@@ -568,7 +573,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     if full_hiding or routes:
         inventory = "Use run_code for these tools: " + ", ".join(routes) + ". " if routes else ""
         guidance = (
-            _hidden_program_description(names, can_call_refs=can_call_refs) if full_hiding else target.batch_description
+            _hidden_program_description(names, call_example=call_example) if full_hiding else target.batch_description
         )
         description = _PYTHON_ONLY + inventory + guidance
     view = replace(_RunCodeDefinition.from_tool(target), description=description,
@@ -577,8 +582,10 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
         prepared, script_routes=routes,
         allow_direct_fallback=target.exposure_mode != "hide_all_eligible" and target.direct_call_policy == "remind",
         script_definitions=tuple(d for d in prepared.definitions if d.name in routes),
-        definitions=tuple(view if d.name == "run_code" else _discovery_view(d, target.exposure_mode)
-                          for d in prepared.definitions if d.name not in routes),
+        definitions=tuple(
+            view if d.name == "run_code" else _discovery_view(d, target.exposure_mode, by_name=prepared.routes_by_name)
+            for d in prepared.definitions if d.name not in routes
+        ),
     )
 
 
@@ -750,14 +757,24 @@ def _check_arguments(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
 
 
 def _request(
-    name: str, args: tuple[Any, ...], kwargs: dict[str, Any], refs: Mapping[str, str],
-) -> tuple[str, dict[str, Any]]:
+    name: str, args: tuple[Any, ...], kwargs: dict[str, Any], prepared: PreparedTools | None,
+) -> tuple[str, dict[str, Any], str]:
     if name == "call":
+        by_name = prepared is not None and prepared.routes_by_name
         if len(args) != 2 or kwargs or not isinstance(args[0], str) or not isinstance(args[1], dict):
-            raise ValueError("Use await tools.call(tool_ref, arguments_dict)")
-        summary = child_argument_summary(refs.get(args[0], ""), args[1])
-        _check_arguments((args[0], summary), kwargs)
-        return "call_tool", {"tool_ref": args[0], "arguments_json": json.dumps(args[1], allow_nan=False)}
+            raise ValueError("Use " + script_call_signature(by_name=by_name))
+        key, arguments = args
+        # Label only known targets. The engine resolves and rechecks the wrapper itself.
+        label = name
+        if prepared is not None:
+            if by_name:
+                label = key if key in prepared.routed_targets else name
+            else:
+                label = prepared.route_refs.get(key, name)
+        _check_arguments((key, child_argument_summary(label, arguments)), kwargs)
+        if by_name:
+            return "call_tool", {"name": key, "arguments": arguments}, label
+        return "call_tool", {"tool_ref": key, "arguments_json": json.dumps(arguments, allow_nan=False)}, label
     key = SHORTCUTS.get(name, DEFAULT_SHORTCUT).first
     if key is None and args:
         raise ValueError(f"tools.{name} takes no positional arguments")
@@ -770,7 +787,7 @@ def _request(
     if name in FILE_BODY_FIELDS:
         # Normalize positional patches before excluding the natively limited body.
         _check_arguments((), child_argument_summary(name, kwargs))
-    return name, kwargs
+    return name, kwargs, name
 
 
 class _ChildStopped(Exception):
@@ -994,7 +1011,7 @@ class RunCodeTool(EventEmittingTool):
     ) -> ToolResult:
         import pydantic_monty as monty
 
-        refs = dispatch.prepared.route_refs if isinstance(dispatch, ChildToolScope) else {}
+        prepared = dispatch.prepared if isinstance(dispatch, ChildToolScope) else None
         pending: dict[int, asyncio.Task[dict[str, Any]]] = {}
         output_before_call = 0
         try:
@@ -1038,7 +1055,7 @@ class RunCodeTool(EventEmittingTool):
                     return progress.failure("run_code child call limit reached", keep_output=True)
                 name = state.function_name.removeprefix("tools.")
                 try:
-                    tool, args = _request(name, state.args, state.kwargs, refs)
+                    tool, args, label = _request(name, state.args, state.kwargs, prepared)
                     with_meta = name in {"read_file", "glob"} and args.pop("with_meta", False)
                     if not isinstance(with_meta, bool):
                         raise ValueError(f"{name} with_meta must be a boolean")
@@ -1046,7 +1063,6 @@ class RunCodeTool(EventEmittingTool):
                     progress.calls.append({"name": name, "status": "failed"})
                     state = await state.resume({"exception": RuntimeError(f"INVALID_TOOL_ARGUMENTS: {exc}")})
                     continue
-                label = refs.get(args["tool_ref"], name) if name == "call" else name
                 # Snapshot bounded, guest-printed text only between settled calls. A later
                 # timeout must not discard earlier results or expose a pending call's data.
                 if (self.exposure_mode == "hide_all_eligible" and not pending

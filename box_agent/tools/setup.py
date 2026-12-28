@@ -222,9 +222,10 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None, *, script_f
     image = tools is None or "generate_image" in tools
     background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
     shell = (
-        "在后台运行命令（`bash`，`run_in_background=true` 和 `service=true`）"
+        "在后台运行命令（`bash`，`run_in_background=True` 和 `service=True`）"
         if script_first else "用 bash 设置 `run_in_background=true` 和 `service=true`"
     )
+    lifetime = 'lifetime="runtime"' if script_first else "lifetime=runtime"
     read_port = (
         "通过 `job_output` 读取端口并访问页面，无需等服务退出"
         if script_first else "用 `job_output` 读端口并访问页面，无需等服务退出"
@@ -233,7 +234,7 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None, *, script_f
     preview_guidance = (
         f"\n- **本地 HTML 预览**：不要用浏览器打开 `file://`。{shell}，用托管 Python 运行 "
         f"`-u -m http.server 0 --bind 127.0.0.1 --directory 预览目录`，{read_port}。"
-        f"临时检查后{stop_job}。仅当用户需跨轮访问时加上 `lifetime=runtime`，"
+        f"临时检查后{stop_job}。仅当用户需跨轮访问时加上 `{lifetime}`，"
         "验证后告知地址和 job_id，运行时退出自动停止。"
     )
     prompt = (
