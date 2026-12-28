@@ -781,6 +781,8 @@ async def test_text_call_does_not_replace_native_calls_or_explicit_dsml_examples
     'Example:\n~~~\n<｜DSML｜invoke name="echo"/>\n~~~\nVerified the input.\n',
     '10. ~~~xml\n    <｜DSML｜invoke name="echo"/>\n    ~~~\nVerified the input.\n',
     '10. ~~~xml\n\t<｜DSML｜invoke name="echo"/>\n\t~~~\n',
+    '10. ~~~xml\n    <｜DSML｜invoke name="echo"/>\n\n',
+    '1. ```xml\n   <｜DSML｜invoke name="echo"/>\nVerified.\n',
     '  123) ```xml\r\n       <｜DSML｜invoke name="echo"/>\r\n        ```\r\n',
 ])
 async def test_recovery_preserves_a_quoted_example_before_the_actual_text_call(prefix):
@@ -873,6 +875,61 @@ async def test_recovery_preserves_prose_after_a_closed_text_call(prefix, suffix,
     assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == expected + "Done."
     assert messages[2].content.startswith(expected)
     assert "hello-dsml" not in messages[2].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("second", ["", '\n<｜DSML｜parameter name="more">ignored</｜DSML｜parameter>'])
+async def test_closed_parameters_preserve_independent_answer_without_outer_tags(retry, second):
+    markup = _DSML_ECHO.split("\n</｜DSML｜invoke>")[0] + second
+    suffix = "\n\nVerified finding.\n```python\nprint(42)\n```"
+    expected = "Before.\n" + suffix
+
+    class Provider(MockLLM):
+        async def generate_stream(self, messages, **kwargs):
+            if self._idx:
+                assert messages[-2].content.startswith(expected)
+            async for event in super().generate_stream(messages, **kwargs):
+                yield event
+
+    llm = Provider([LLMResponse(content="Before.\n" + markup + suffix, finish_reason="stop"),
+                    LLMResponse(content="Done.", finish_reason="stop")])
+    messages, echo = _msgs(), CountingEchoTool()
+    events = await _collect(run_agent_loop(
+        llm=llm, messages=messages, tools={"echo": echo}, max_steps=2 if retry else 1,
+    ))
+    assert not echo.calls and llm._idx == 1 + int(retry)
+    streamed = "".join(e.content for e in events if isinstance(e, ContentEvent))
+    snapshot = next(e.content for e in events if isinstance(e, LLMOutputEvent))
+    for content in (streamed, snapshot, messages[2].content):
+        assert content.startswith(expected)
+        assert "DSML" not in content and "ignored" not in content
+    assert events[-1].final_content == ("Done." if retry else snapshot)
+
+
+@pytest.mark.asyncio
+async def test_completion_repair_after_two_text_calls_does_not_report_unverified():
+    from box_agent.tools.completion_checks import CompletionIssue
+
+    class CheckedEcho(CountingEchoTool):
+        async def create_completion_gate(self, context):
+            return self
+
+        async def check(self):
+            if not self.calls:
+                return CompletionIssue("PENDING", "Call echo to verify.")
+
+    echo = CheckedEcho()
+    llm = MockLLM([
+        LLMResponse(content=_DSML_ECHO, finish_reason="stop"),
+        LLMResponse(content=_DSML_ECHO, finish_reason="stop"),
+        LLMResponse(content="", tool_calls=[_echo_call("structured")], finish_reason="tool_calls"),
+        LLMResponse(content="Verified.", finish_reason="stop"),
+    ])
+    events = await _collect(run_agent_loop(llm=llm, messages=_msgs(), tools={"echo": echo}, max_steps=5))
+    assert echo.calls == ["structured"]
+    assert events[-1].stop_reason == StopReason.END_TURN and events[-1].final_content == "Verified."
+    assert not any(isinstance(e, ErrorEvent) and e.error_code == "COMPLETION_GATE_UNSATISFIED" for e in events)
 
 
 @pytest.mark.asyncio

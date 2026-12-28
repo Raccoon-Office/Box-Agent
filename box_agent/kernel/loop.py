@@ -3322,22 +3322,15 @@ async def _run_agent_loop_impl(
         if not response.tool_calls:
             jobs = current_jobs() if not nested else None
             reminder = None
-            if cleaned_content is not None and not cancelled():
-                if retry_textual_call:
-                    textual_call_retried = True
-                    reminder = MessageInjection(
-                        InjectionKind.OUTPUT_RECOVERY,
-                        "The last reply printed a tool invocation as text. Nothing in it ran. "
-                        "Continue from verified results. If a tool is needed, use the provided "
-                        "structured tool interface. Never repeat completed or uncertain writes. "
-                        "If unable to proceed, explain what remains undone.",
-                    )
-                elif not nested:
-                    if hook_mgr.hooks:
-                        await hook_mgr.fire_error(message=_TEXTUAL_CALL_NOTICE, is_fatal=False, exception=None)
-                    yield ErrorEvent(
-                        message=_TEXTUAL_CALL_NOTICE, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED",
-                    )
+            if retry_textual_call and not cancelled():
+                textual_call_retried = True
+                reminder = MessageInjection(
+                    InjectionKind.OUTPUT_RECOVERY,
+                    "The last reply printed a tool invocation as text. Nothing in it ran. "
+                    "Continue from verified results. If a tool is needed, use the provided "
+                    "structured tool interface. Never repeat completed or uncertain writes. "
+                    "If unable to proceed, explain what remains undone.",
+                )
             if (reminder is None and not step_budget_exhausted and not collection_reminder_sent
                   and jobs is not None and jobs.pending):
                 collection_reminder_sent = True
@@ -3525,6 +3518,14 @@ async def _run_agent_loop_impl(
                     yield DoneEvent(stop_reason=StopReason.ERROR, final_content=response.content)
                     return
 
+            # A completion repair or queued input may still have recovered
+            # the call above. Only flag the reply that actually ends the turn.
+            if cleaned_content is not None and not nested and not cancelled():
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_error(message=_TEXTUAL_CALL_NOTICE, is_fatal=False, exception=None)
+                yield ErrorEvent(
+                    message=_TEXTUAL_CALL_NOTICE, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED",
+                )
             elapsed = perf_counter() - step_start
             total = perf_counter() - run_start
             stop_reason = StopReason.MAX_STEPS if step_budget_exhausted else StopReason.END_TURN

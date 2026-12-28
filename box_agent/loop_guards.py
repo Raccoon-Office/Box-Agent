@@ -105,14 +105,21 @@ _DSML_CALL = (
 )
 _DSML_LINES = re.compile(
     r'^(?:(?P<indent>[ \t]*)(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|'
-    + r' {0,3}' + _DSML_CALL + r')',
+    + r'(?P<spaces> {0,3})' + _DSML_CALL + r'|(?P<other>[ \t]*)\S)',
     re.MULTILINE,
 )
 _DSML_SIBLING = re.compile(r'\s*' + _DSML_INVOKE)
 _DSML_ADJACENT = re.compile(r'[ \t]*' + _DSML_CALL)
 _DSML_WRAPPER_END = r"</[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>"
-_DSML_CALL_END = re.compile(r"\s*" + _DSML_WRAPPER_END)
-_DSML_BLOCK_END = re.compile(r"(?P<invoke></[｜|]DSML[｜|]invoke\s*>)|" + _DSML_WRAPPER_END)
+# Some malformed replies repeat the opening invoke instead of closing it.
+_DSML_CALL_END = re.compile(
+    r'\s*(?:<[｜|]DSML[｜|]invoke\s+name\s*=\s*"[^"\n]+"\s*>\s*)?' + _DSML_WRAPPER_END
+)
+_DSML_FIELD_END = re.compile(
+    r"(?P<parameter></[｜|]DSML[｜|]parameter\s*>)|</[｜|]DSML[｜|]invoke\s*>|" + _DSML_WRAPPER_END
+)
+_DSML_NEXT_PARAMETER = re.compile(r'\s*<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"')
+_DSML_INVOKE_END = re.compile(r"\s*</[｜|]DSML[｜|]invoke\s*>")
 # A request for a literal example can legitimately produce unfenced markup.
 # Mentioning a previous DSML failure while asking to continue is not such a request.
 _DSML_EXAMPLE_REQUEST = re.compile(
@@ -126,7 +133,13 @@ _DSML_EXAMPLE_REQUEST = re.compile(
 
 def _next_fence(fence: tuple[str, int] | None, match: re.Match[str]) -> tuple[str, int] | None:
     marker, info = match["fence"], match["info"]
-    indent = len(match["indent"].expandtabs(4))
+    # A nonblank line outside the list ends its code block even without
+    # a closing marker. Blank lines do not match _DSML_LINES.
+    indent = len((match["indent"] or match["spaces"] or match["other"] or "").expandtabs(4))
+    if fence and indent < fence[1]:
+        fence = None
+    if not marker:
+        return fence
     if fence is None:
         # A backtick fence cannot itself contain a backtick in its info string.
         if indent > 3 or (marker.startswith("`") and "`" in info):
@@ -165,6 +178,8 @@ class DsmlStreamGuard:
             elif self._indent is not None:
                 suffix = part.lstrip(" ")
                 self._indent += len(part) - len(suffix)
+                if self._fence and self._indent < self._fence[1] and suffix and not suffix[0].isspace():
+                    self._fence = None
                 max_indent = 3 + (self._fence[1] if self._fence else 0)
                 if self._indent <= max_indent and suffix and suffix[0] in "~`-+*0123456789\t":
                     self._fence_line.append(" " * self._indent + suffix)
@@ -188,6 +203,23 @@ class DsmlStreamGuard:
         return text
 
 
+def _parameter_span_end(text: str, start: int) -> int:
+    """Skip values without reading their contents as instructions."""
+    while True:
+        close = _DSML_FIELD_END.search(text, start)
+        if close is None:
+            # No confirmed boundary within this value.
+            return len(text)
+        if not close["parameter"]:
+            return close.end()
+        following = _DSML_NEXT_PARAMETER.match(text, close.end())
+        if following is None:
+            # Do not search past prose for a missing end tag.
+            end = _DSML_INVOKE_END.match(text, close.end())
+            return end.end() if end else close.end()
+        start = following.end()
+
+
 def _textual_call_span(text: str, first: re.Match[str], offered: dict[str, Any]) -> tuple[int, bool]:
     """Inspect sibling names, skipping parameter contents and adjacent wrappers as a unit."""
     known = False
@@ -199,13 +231,7 @@ def _textual_call_span(text: str, first: re.Match[str], offered: dict[str, Any])
             known |= invoke["name"] in offered
             end = invoke.end()
             if text[end - 1] != ">":
-                # A parameter starts here. Never scan its value for tool names.
-                close = _DSML_BLOCK_END.search(text, end)
-                if close is None:
-                    return len(text), known
-                end = close.end()
-                if not close["invoke"]:
-                    break
+                end = _parameter_span_end(text, end)
             if not wrapper:
                 break
             # A missing outer end tag must not consume prose or the next block.
@@ -227,9 +253,8 @@ def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: 
     for match in _DSML_LINES.finditer(text):
         if match.start() < scanned:
             continue
-        if match["fence"]:
-            fence = _next_fence(fence, match)
-        elif not fence:
+        fence = _next_fence(fence, match)
+        if not fence and match["call"]:
             scanned, known = _textual_call_span(text, match, offered)
             if not known:
                 continue
