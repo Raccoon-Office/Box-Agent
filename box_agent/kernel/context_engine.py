@@ -398,6 +398,11 @@ def _extract_active_skills(text: str, candidates: tuple[str, ...]) -> tuple[str,
     # An unfinished metadata block can contain nested tags. Never swallow
     # independent text following a closed block.
     remainder = tail[pos:]
+    # Only discard a partial tag name if it accounts for the entire remainder.
+    if len(remainder) >= 7 and any(prefix.startswith(remainder.lower()) for prefix in (
+        "<active_skills", "<active-skills", "</active_skills", "</active-skills",
+    )):
+        return body + end, None
     if remainder and (not re.match(rf"</?{tag}\b", remainder, re.IGNORECASE)
                       or re.search(rf"</{tag}>\s*\S", remainder, re.IGNORECASE)):
         return text, None

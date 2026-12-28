@@ -158,7 +158,9 @@ class GetSkillTool(Tool):
         return read(name, **kwargs)
 
     async def execute(self, skill_name: str, offset: int = 0, limit: int | None = None,
-                      revision: str | None = None) -> ToolResult:
+                      revision: str | None = None, not_needed_reason: str | None = None) -> ToolResult:
+        if not_needed_reason is not None:
+            return ToolResult(success=False, error="not_needed_reason is retired; omit it to read the Skill.")
         return await self._aread(skill_name, offset=offset, limit=limit, revision=revision)
 
     async def _aread(self, skill_name: str, *, reader=None, **arguments: Any) -> ToolResult:

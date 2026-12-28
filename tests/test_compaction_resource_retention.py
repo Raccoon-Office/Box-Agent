@@ -781,6 +781,8 @@ async def test_summary_prompt_only_nominates_tier_two(tmp_path, earlier):
     ("<active_skills><skill>demo</skill>", True), ("<active_skills>slides,</active_skills>", True),
     ("<active_skill>docx</active_skill>", True), ("<active_skill>slides", True),
     ("<active_skills>none</active_skill>", True), ("<active_skill", True),
+    ("<active", True), ("<active_", True), ("<active_ski", True), ("<active-ski", True),
+    ("</active_ski", True), ("</ACTIVE-SKI", True), ("```xml\n<active_ski", True),
     ("<active_skills><skill>docx</skill></active_skills>", True),
     ("<active_skills><skill>slides</skill></active_skills>\n<active_skill>none</active_skill>", True),
     ("```xml\n<active_skills><skill>slides</skill></active_skills>\n```", True),
@@ -2055,6 +2057,8 @@ def test_caller_replay_filter_receives_skill_and_isolates_failure(tmp_path, fail
 @pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", [
     "<summary>Another block</summary>", "Here is some extra prose",
+    "<activ", "<active_ski\nMore prose", "<active_ski extra", "<active_ski>prose",
+    "<active_ski\n<summary>Another block</summary>", "```xml\n<active_ski\n```\nMore prose",
     "<active_skills/>\nextra prose", "<active_skills>demo</active_skills >\nextra prose",
     "<active-skills>docx</active-skills>\nMore prose",
     "<active_skills><skill>docx</skill>\n<summary>Another block</summary>",

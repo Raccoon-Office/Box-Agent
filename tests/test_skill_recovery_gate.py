@@ -180,6 +180,24 @@ async def test_filled_optional_fields_read_the_page_without_deferring(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_direct_skill_read_accepts_only_null_retired_reason(tmp_path):
+    path = tmp_path / "skills" / "demo" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nname: demo\ndescription: demo method\n---\nDEMO_BODY\n")
+    runtime, _, _ = skill_context(tmp_path)
+    tool = GetSkillTool(runtime.loader)
+    assert "not_needed_reason" not in tool.parameters["properties"]
+    assert "not_needed_reason" not in json.dumps(tool.to_openai_schema())
+
+    result = await tool.execute("demo", not_needed_reason=None)
+    assert result.success and "DEMO_BODY" in result.content
+    for reason in ("done", ""):
+        result = await tool.execute("demo", not_needed_reason=reason)
+        assert not result.success
+        assert result.error == "not_needed_reason is retired; omit it to read the Skill."
+
+
+@pytest.mark.asyncio
 async def test_skill_read_fallback_respects_scope_and_version(tmp_path):
     runtime, _, _ = skill_context(tmp_path)
     args = dict(skill_name='analysis', limit=200, offset=0, revision='', not_needed_reason='x')
