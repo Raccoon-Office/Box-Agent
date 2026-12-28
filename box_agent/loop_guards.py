@@ -94,14 +94,22 @@ STREAM_REPEAT_MIN_CHUNKS: Final[int] = 4
 _DSML_PREFIXES = tuple(
     f"<{bar}DSML{bar}{name}" for bar in ("｜", "|") for name in ("call", "tool_call", "function_call", "invoke")
 )
-_DSML_LINES = re.compile(
-    r'^ {0,3}(?:(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|'
-    r'(?P<call>(?P<wrapper><[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>[ \t]*(?:\r?\n {0,3})?)?'
+_DSML_INVOKE = (
     r'<[｜|]DSML[｜|]invoke\s+name\s*=\s*"(?P<name>[^"\n]+)"\s*'
     r'(?:/>|>\s*(?:</[｜|]DSML[｜|]invoke\s*>|'
-    r'<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"))))',
+    r'<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"))'
+)
+_DSML_CALL = (
+    r'(?P<call>(?P<wrapper><[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>\s*)?'
+    + _DSML_INVOKE + r')'
+)
+_DSML_LINES = re.compile(
+    r'^ {0,3}(?:(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|'
+    + _DSML_CALL + r')',
     re.MULTILINE,
 )
+_DSML_SIBLING = re.compile(r'\s*' + _DSML_INVOKE)
+_DSML_ADJACENT = re.compile(r'[ \t]*' + _DSML_CALL)
 _DSML_CALL_END = re.compile(r"</[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>")
 _DSML_INVOKE_END = re.compile(r"</[｜|]DSML[｜|]invoke\s*>")
 # A request for a literal example can legitimately produce unfenced markup.
@@ -171,31 +179,53 @@ class DsmlStreamGuard:
         return text
 
 
+def _textual_call_span(text: str, first: re.Match[str], offered: dict[str, Any]) -> tuple[int, bool]:
+    """Inspect sibling names, skipping parameter contents and adjacent wrappers as a unit."""
+    known = False
+    call = first
+    while call is not None:
+        wrapper = call["wrapper"]
+        closing = _DSML_CALL_END.search(text, call.end()) if wrapper else None
+        limit = closing.start() if closing else len(text)
+        invoke = call
+        while invoke is not None:
+            known |= invoke["name"] in offered
+            end = invoke.end()
+            if text[end - 1] != ">":
+                # A parameter starts here. Never scan its value for tool names.
+                close = _DSML_INVOKE_END.search(text, end, limit)
+                if close is None:
+                    end = limit
+                    break
+                end = close.end()
+            if not wrapper or known:
+                break
+            invoke = _DSML_SIBLING.match(text, end, limit)
+        if wrapper:
+            end = closing.end() if closing else len(text)
+        call = _DSML_ADJACENT.match(text, end)
+    return end, known
+
+
 def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: str) -> str | None:
     """Keep prose around a rejected invocation. Never interpret its arguments."""
     fence = ""
     kept = []
     cursor = 0
+    scanned = 0
     for match in _DSML_LINES.finditer(text):
-        if match.start() < cursor:
+        if match.start() < scanned:
             continue
         if match["fence"]:
             fence = _next_fence(fence, match)
-        elif not fence and match["name"] in offered:
+        elif not fence:
+            scanned, known = _textual_call_span(text, match, offered)
+            if not known:
+                continue
             if not kept and _DSML_EXAMPLE_REQUEST.search(user_text):
                 return None
             kept.append(text[cursor:match.start("call")])
-            wrapper = match["wrapper"]
-            # Only release a distinct suffix after a closed block. An incomplete
-            # invocation can still contain arbitrary parameter text.
-            if not wrapper and match["call"].endswith(("/>", ">")):
-                cursor = match.end()
-            else:
-                closing = _DSML_CALL_END if wrapper else _DSML_INVOKE_END
-                close = closing.search(text, match.end())
-                if close is None:
-                    return "".join(kept)
-                cursor = close.end()
+            cursor = scanned
     return "".join(kept) + text[cursor:] if kept else None
 
 

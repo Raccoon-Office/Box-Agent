@@ -614,11 +614,14 @@ _TEXT_CALL = _DSML_ECHO.replace("tool_calls>", "calls>").replace("｜calls>", "�
     ("hi", _DSML_ECHO.replace("\n", "")),
     ("hi", _DSML_ECHO.replace("tool_calls", "function_calls")),
     ("hi", _DSML_ECHO.replace("tool_calls", "function_calls").replace("\n", "")),
+    ("hi", '<｜DSML｜function_calls><｜DSML｜invoke name="unknown"/><｜DSML｜invoke name="echo"/></｜DSML｜function_calls>'),
+    ("hi", _DSML_ECHO + _DSML_ECHO),
+    ("hi", '<｜DSML｜invoke name="echo"/> <｜DSML｜invoke name="echo"/>'),
     ("hi", '<｜DSML｜invoke name="echo">\n</｜DSML｜invoke>'),
     ("hi", '<｜DSML｜calls><｜DSML｜invoke name="echo" /></｜DSML｜calls>'),
     ("刚才怎么吐 DSML 了，帮我继续跑测试", _TEXT_CALL),
     ("The DSML example failed. Continue testing.", _TEXT_CALL),
-], ids=["multiline", "inline-call", "inline-tool-calls", "function", "inline-function",
+], ids=["multiline", "inline-call", "inline-tool-calls", "function", "inline-function", "mixed", "adjacent", "bare-pair",
         "empty", "self-closing", "mention", "failed-example"])
 async def test_text_call_regenerates_only_through_structured_tools(delimiter, prompt, markup):
     text = "Next step.\n" + markup.replace("｜", delimiter)
@@ -657,8 +660,8 @@ async def test_text_call_regenerates_only_through_structured_tools(delimiter, pr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("corrected", [False, True])
-async def test_delegated_text_call_requires_structured_recovery(tmp_path, corrected):
+@pytest.mark.parametrize("outcome", ["repeat", "mixed", "adjacent", "corrected"])
+async def test_delegated_text_call_requires_structured_recovery(tmp_path, outcome):
     from box_agent.tools.file.read_tool import ReadTool
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
@@ -666,6 +669,7 @@ async def test_delegated_text_call_requires_structured_recovery(tmp_path, correc
     markup = _DSML_ECHO.replace("echo", "read_file").replace('name="text"', 'name="path"')
     malformed = LLMResponse(content=markup, finish_reason="stop")
     responses = [malformed]
+    corrected = outcome == "corrected"
     if corrected:
         responses.extend([
             LLMResponse(content="", finish_reason="tool_calls", tool_calls=[
@@ -675,6 +679,12 @@ async def test_delegated_text_call_requires_structured_recovery(tmp_path, correc
             LLMResponse(content="Verified.", finish_reason="stop"),
         ])
     else:
+        if outcome == "mixed":
+            unknown = '<｜DSML｜invoke name="unknown"><｜DSML｜parameter name="x">1</｜DSML｜parameter></｜DSML｜invoke>'
+            markup = markup.replace("tool_calls", "function_calls").replace("\n", "")
+            markup = markup.replace("<｜DSML｜invoke", unknown + "<｜DSML｜invoke")
+        elif outcome == "adjacent":
+            markup += markup
         responses.append(LLMResponse(content="One item pending.\n" + markup, finish_reason="stop"))
     llm = MockLLM(responses)
     child = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(str(tmp_path))},
@@ -730,7 +740,9 @@ async def test_repeated_malformed_text_calls_are_unverified_and_never_run(steps,
     '> <｜DSML｜call><｜DSML｜invoke name="echo"/>',
     '~~~xml\n<｜DSML｜call><｜DSML｜invoke name="echo"/>\n~~~',
     '`<｜DSML｜invoke name="echo"/>`',
-    _TEXT_CALL.replace("echo", "unknown"), "See `<｜DSML｜invoke name=\"echo\">`.", "x < y <|D",
+    _TEXT_CALL.replace("echo", "unknown"),
+    _DSML_ECHO.replace("echo", "unknown").replace("hello-dsml", '<｜DSML｜invoke name="echo"/>'),
+    "See `<｜DSML｜invoke name=\"echo\">`.", "x < y <|D",
 ])
 async def test_quoted_or_unoffered_text_is_unchanged(text):
     llm = MockLLM([LLMResponse(content=text, finish_reason="stop")])
