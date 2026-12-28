@@ -839,17 +839,26 @@ async def test_reactive_reprojects_in_same_step_and_never_retries_output(tmp_pat
         compactions = [entry for entry in traced if entry.get("type") == "compaction/end"]
         if not partial:
             assert len(compactions) == 2
-            assert len(provider.summary_provider.requests) == 2
             assert all("summaryRetries" in entry["data"] and "headTruncated" in entry["data"]
                        for entry in compactions)
-            # The first request fits after trimming tool groups. After the second
-            # reported overflow, only the smaller independent system prompt fits.
-            expected_paths = ["shared", "independent"]
-            assert [entry["data"]["summaryPath"] for entry in compactions] == expected_paths
-            assert [event.summary_path for event in events if isinstance(event, SummarizationEvent)] == expected_paths
-            first, second = provider.summary_provider.requests
+            # Catalog size determines whether the independent retry fits.
+            # In either case the submitted history must fit the learned budget.
+            summaries = [event for event in events if isinstance(event, SummarizationEvent)]
+            assert [entry["data"]["summaryPath"] for entry in compactions] == [e.summary_path for e in summaries]
+            # The second cut may retain fixed input above the proactive target.
+            assert summaries[0].estimated_after <= 8_800
+            assert all(e.token_limit == 8_800 for e in summaries)
+            assert all(e.estimated_after + provider.max_output_tokens
+                       + context_engine.REQUEST_INPUT_HEADROOM_TOKENS <= 12_000 for e in summaries)
+            assert summaries[0].summary_path == "shared"
+            assert summaries[1].summary_path in {"independent", "deterministic"}
+            first, *independent = provider.summary_provider.requests
             assert first[0].content == provider.main_requests[0][0].content
-            assert second[0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
+            assert len(independent) <= 1
+            if independent:
+                assert independent[0][0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
+            else:
+                assert summaries[1].mode == "fallback" and summaries[1].summary_calls == 0
             assert all(any(m.content == "Current task" or "Current task" in (m.earlier_user_messages or ())
                            for m in request) for request in provider.main_requests)
             assert len(provider.main_requests[1]) < len(provider.main_requests[0])
@@ -1045,14 +1054,21 @@ async def test_each_successful_request_gets_a_new_reactive_budget_in_provider_un
     assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
     assert llm.main_calls == 6
     # Only the total-window fixture reports an actual input count. Repeating
-    # 13,000 against smaller requests eventually prices the summary over budget.
+    # 13,000 against shrinking requests prices even the first summary over
+    # budget. The last proactive fallback is skipped because the complete
+    # tool follow-up still fits the safe send limit.
     compactions = [event for event in events if isinstance(event, SummarizationEvent)]
-    expected_modes = ["summary", "fallback", "fallback"] if reserves_output else ["summary"] * 3
+    expected_modes = ["fallback"] * 3 if reserves_output else ["summary"] * 3
     assert [event.mode for event in compactions] == expected_modes
     assert len(llm.requests) == expected_modes.count("summary")
-    reserve = 1_000 if reserves_output else 0
-    expected = 12_000 - reserve - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
-    assert limits.count(expected) == 3, limits
+    # Tool follow-ups use the proactive target. After compaction the full
+    # projection may spend headroom, subject to a bounded output override.
+    cap = 12_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+    if reserves_output:
+        assert limits == [20_000, cap - 1, 8_800, cap - 1, 8_800, cap - 1, cap - 1], limits
+        assert all(event.token_limit == 8_800 for event in compactions)
+    else:
+        assert limits == [20_000] + [cap] * 5
 
 
 async def test_third_summary_request_still_contains_the_fact_from_the_first_summary():
@@ -1491,6 +1507,44 @@ class _LimitProvider:
         yield StreamEvent(type="finish", finish_reason="stop")
 
 
+def test_learned_window_never_increases_config_and_is_scoped_to_session_route():
+    calibration = context_engine.ContextTokenCalibration()
+    provider = _LimitProvider("", max_output_tokens=64_000)
+    provider.api_base = "https://one.invalid"
+    limits = calibration.limits(provider)
+    limits.observe({"actualInputTokens": 524_370, "contextWindowTokens": 524_288})
+    limits.observe({"contextWindowTokens": 1_000_000})
+    limits.observe({"contextWindowTokens": True, "inputLimitTokens": -1})
+    assert limits.bound_input(784_000, 64_000) == 403_430
+    assert limits.bound_input(128_000, 64_000) == 128_000
+    assert limits.request_limit(128_000, 1) == 128_000
+    assert context_engine.ContextTokenCalibration().limits(provider).window is None
+    for attr, value in (("api_base", "https://two.invalid"), ("model", "next"), ("provider", "other")):
+        previous = getattr(provider, attr)
+        setattr(provider, attr, value)
+        assert calibration.limits(provider).window is None
+        setattr(provider, attr, previous)
+    assert calibration.limits(provider).window == 524_288
+    limits.observe({"inputLimitTokens": 210_000})
+    assert limits.bound_input(784_000, 64_000) == 210_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+    assert limits.request_limit(784_000, 1) == 210_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+
+
+@pytest.mark.parametrize("window", [2_048, 8_192, 20_000, 20_480, 21_024, 32_768])
+def test_small_provider_window_leaves_room_for_both_input_and_output(window):
+    limits = context_engine.ProviderContextLimits(window=window)
+    budget = limits.bound_input(784_000, 64_000)
+    assert window // 4 <= budget < window
+    remaining = window - budget
+    headroom = min(context_engine.REQUEST_INPUT_HEADROOM_TOKENS, remaining // 2)
+    assert context_engine.request_output_room(window, budget, 64_000) == remaining - headroom
+
+
+def test_small_input_only_cap_does_not_spend_the_entire_budget_on_headroom():
+    limits = context_engine.ProviderContextLimits(input_cap=1_024)
+    assert 512 <= limits.bound_input(784_000, 64_000) < 1_024
+
+
 _INPUT_LIMIT_12K = "maximum input length is 12000 tokens"
 # The same input room reported as a total window: 12,000 + 8,000 output + 1,024 headroom.
 _WINDOW_21K = "This model's maximum context length is 21024 tokens. However, your messages resulted in 22000 tokens."
@@ -1533,6 +1587,275 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
     else:
         # An input-only limit says nothing about output room.
         assert retried in (None, 30_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_cap,window,output", [(8192, 32768, 20000), (16384, 20000, 16000)])
+async def test_retry_obeys_both_reported_limits_for_main_and_summary(input_cap, window, output):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    requests = []
+
+    class Provider(_LimitProvider):
+        api_base = "https://gateway.invalid"
+
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            size = context_engine.request_input_tokens(messages, {}, llm=self)
+            requests.append((call_kind, size, kwargs.get("max_output_tokens") or self.max_output_tokens))
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    provider = Provider(f"Maximum input length is {input_cap} tokens. Maximum context length is {window} tokens.",
+                        max_output_tokens=output)
+    context = DefaultContextEngine(llm=provider)
+    history = _history(rounds=8, size=400)
+    events = [e async for e in run_agent_loop(
+        llm=provider, context_engine=context, messages=history, tools={}, token_limit=50_000, max_steps=1,
+    )]
+    assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
+    assert len(provider.main_options) == 2
+    limits = context.token_calibration.limits(provider)
+    assert (limits.input_cap, limits.window) == (input_cap, window)
+    assert requests[0][1] > input_cap or sum(requests[0][1:]) > window
+    assert all(size <= input_cap and size + cap <= window for _, size, cap in requests[1:]), requests
+    if input_cap == 8192:
+        assert any(kind == "context_summary" for kind, _, _ in requests), requests
+
+
+@pytest.mark.asyncio
+async def test_output_headroom_retry_keeps_history_when_estimate_is_slightly_low():
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    sent = []
+
+    class Provider(_LimitProvider):
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                sent.append([m.content for m in messages])
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    history = _history(rounds=8, size=400)
+    provider = Provider("", max_output_tokens=20_000)
+    size = context_engine.request_input_tokens(history, {}, llm=provider)
+    window = size + provider.max_output_tokens + 256
+    provider.overflow = f"Maximum context length is {window} tokens."
+    events = [e async for e in run_agent_loop(
+        llm=provider, context_engine=DefaultContextEngine(llm=provider),
+        messages=history, tools={}, token_limit=50_000, max_steps=1,
+    )]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert not provider.summary_provider.requests
+    assert size + 512 + provider.main_options[1]["max_output_tokens"] <= window
+
+
+@pytest.mark.asyncio
+async def test_learned_window_reserves_fixed_output_before_each_request():
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    inputs = []
+
+    class FixedOutput:
+        max_output_tokens = 16_000
+        model = "fixed-model"
+        provider = "openai"
+
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, tools=None, thinking_enabled=False,
+                                  session_id="", turn_id="", title="", call_kind=""):
+            if call_kind == "context_summary":
+                async for chunk in _Summary().generate_stream(messages):
+                    yield chunk
+                return
+            inputs.append(context_engine.request_input_tokens(messages, {}, llm=self))
+            yield StreamEvent(type="text", delta="Done.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    provider = FixedOutput()
+    context = DefaultContextEngine(llm=provider)
+    context.token_calibration.limits(provider).observe({"contextWindowTokens": 20_000})
+    # The server limit is already known. No further rejection should be necessary.
+    history = [Message(role="system", content="System.")]
+    for _ in range(2):
+        history.extend([Message(role="user", content="Earlier question"),
+                        Message(role="assistant", content="X" * 10_000),
+                        Message(role="user", content="Follow up.")])
+        assert context_engine.request_input_tokens(history, {}, llm=provider) > 4_000
+        events = [event async for event in run_agent_loop(
+            llm=provider, context_engine=context, tools={}, messages=history, token_limit=50_000, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN, (inputs, events[-1].final_content)
+    assert len(inputs) == 2
+    assert all(size + provider.max_output_tokens <= 20_000 for size in inputs), inputs
+
+
+@pytest.mark.asyncio
+async def test_learned_window_keeps_a_sendable_latest_request_when_summary_cannot_fit():
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    sent = []
+
+    class Provider(_LimitProvider):
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                sent.append([m.content for m in messages])
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    provider = Provider("maximum context length is 32768 tokens", max_output_tokens=63_999)
+    context = DefaultContextEngine(llm=provider)
+    history = [Message(role="system", content="System."), Message(role="user", content="First request.")]
+
+    async def turn():
+        events = [event async for event in run_agent_loop(
+            llm=provider, context_engine=context, tools={}, messages=history, token_limit=50_000, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN
+
+    await turn()
+    prompt = "x" * 31_660 + "KEEP-MIDDLE" + "y" * 31_660
+    history.append(Message(role="user", content=prompt))
+    size = context_engine.request_input_tokens(history, {}, llm=provider)
+    assert size < 32_768 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+    await turn()
+    assert len(sent) == 3 and prompt in sent[-1]
+    assert 0 < provider.main_options[-1]["max_output_tokens"] <= 32_768 - size
+    assert any(m.content == prompt for m in history)
+
+
+@pytest.mark.asyncio
+async def test_reported_window_keeps_the_stricter_summary_input_budget():
+    provider = _Summary()
+    provider.estimate_text_tokens = lambda text: len(text.encode()) // 2
+    history = [Message(role="user", content="evidence " * 1_800)]
+    with pytest.raises(context_engine._SummaryInputBudgetExceeded) as rejected:
+        await context_engine._create_summary(
+            provider, history, 1, input_token_limit=6_000, reported_window=20_000,
+        )
+    assert rejected.value.input_limit == 6_000
+    assert not provider.requests
+
+
+@pytest.mark.asyncio
+async def test_learned_window_allows_fixed_prompt_above_compaction_threshold(tmp_path):
+    class Provider(_LimitProvider):
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                inputs.append(context_engine.request_input_tokens(messages, {}, llm=self))
+                assert messages[0].content.startswith(system)
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    inputs = []
+    provider = Provider("maximum context length is 32768 tokens", max_output_tokens=16_000)
+    system = "S" * 28_000
+    agent = Agent(llm_client=provider, system_prompt=system, tools=[], token_limit=50_000,
+                  workspace_dir=str(tmp_path), max_steps=1, deferred_mcp_loading_enabled=False)
+    agent.messages.extend(_history(rounds=5, size=1_300)[1:])
+    for turn in range(2):
+        if turn:
+            agent.add_user_message("Follow up.")
+        events = [event async for event in agent.run_events()]
+        assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
+    assert len(inputs) == 3
+    assert inputs[0] > 32_768
+    for size, opts in zip(inputs[1:], provider.main_options[1:]):
+        assert size > 13_414
+        assert size + opts.get("max_output_tokens", 16_000) + context_engine.REQUEST_INPUT_HEADROOM_TOKENS <= 32_768
+
+
+@pytest.mark.asyncio
+async def test_image_retry_keeps_the_window_admitted_with_reduced_output(tmp_path):
+    from tests.test_image_context import image_block, image_blocks, make_agent
+
+    class ImageLimit(Exception):
+        status_code = 400
+        body = {"message": "Exceeded maximum number of images (1) allowed in the request."}
+
+    class Provider(_LimitProvider):
+        capabilities = {"image_input": True}
+
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            counts.append(len(image_blocks(messages)))
+            if len(counts) == 2:
+                raise ImageLimit("bad request")
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    counts = []
+    provider = Provider("maximum context length is 32768 tokens", max_output_tokens=63_999)
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="image-retry", cwd=tmp_path)) as log:
+        agent = make_agent(tmp_path, provider, log, token_limit=50_000)
+        agent.add_user_message("x" * 38_000, image_content=[image_block(), image_block("blue")])
+        events = [event async for event in agent.run_events()]
+    assert counts == [2, 2, 1]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert 0 < provider.main_options[-1]["max_output_tokens"] < 16_000
+
+
+@pytest.mark.asyncio
+async def test_small_prompt_retries_with_output_headroom_without_summarizing(tmp_path):
+    inputs = []
+
+    class SmallWindow(_LimitProvider):
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                inputs.append([m.content for m in messages])
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    provider = SmallWindow("maximum context length is 16384 tokens", max_output_tokens=63_999)
+    agent = _agent(tmp_path, provider, token_limit=784_000, max_steps=1)
+    agent.add_user_message("Keep the prompt intact.")
+    events = [event async for event in agent.run_events()]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert len(inputs) == 2 and inputs[1] == inputs[0]
+    assert not any(isinstance(event, SummarizationEvent) for event in events)
+    assert not provider.summary_provider.requests
+    assert 0 < provider.main_options[1]["max_output_tokens"] < 16_384 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_server_ceiling_survives_user_turn_and_rebind_without_overwriting_settings(tmp_path):
+    provider = _LimitProvider("`inputs` tokens + `max_new_tokens` must be <= 25000", max_output_tokens=30_000)
+    provider.api_base = "https://one.invalid"
+    provider.context_window = 1_000_000
+    agent = _agent(tmp_path, provider, token_limit=784_000, max_steps=1)
+    agent.messages.extend(_history(rounds=3, size=100)[1:])
+    for endpoint in ("one", "one", "two", "one"):
+        provider.api_base = f"https://{endpoint}.invalid"
+        agent.add_user_message("continue")
+        events = [event async for event in agent.run_events()]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert agent.token_limit == 784_000 and provider.context_window == 1_000_000
+    assert len(provider.main_options) == 5
+    for index, options in enumerate(provider.main_options):
+        if index in (0, 3):
+            assert options.get("max_output_tokens") in (None, 30_000)
+        else:
+            assert 20_000 <= options["max_output_tokens"] < 25_000
 
 
 @pytest.mark.asyncio

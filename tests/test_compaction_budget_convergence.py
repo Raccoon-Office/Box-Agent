@@ -287,7 +287,8 @@ class _ReactiveProvider(_SummaryProvider):
     provider = "openai"
     model = "reactive-compaction-test"
     max_output_tokens = 1_000
-    summary = "Original summary beginning. " + "Evidence retained. " * 145 + "Original summary ending."
+    # Leave room for a recent tool round under the learned window.
+    summary = "Original summary beginning. " + "Evidence retained. " * 20 + "Original summary ending."
 
     def __init__(self):
         super().__init__()
@@ -321,6 +322,8 @@ async def test_reactive_degradation_retries_main_request_and_records_outcome(tmp
     assert not any(isinstance(event, ErrorEvent) for event in events)
     assert next(event for event in events if isinstance(event, DoneEvent)).stop_reason == StopReason.END_TURN
     (summary,) = [event for event in events if isinstance(event, SummarizationEvent)]
+    assert provider.estimate_text_tokens(f"<summary>{provider.summary}</summary>") <= provider.max_output_tokens
+    assert summary.estimated_after <= summary.token_limit == 4_960  # (7,200 - 1,000) * 0.8
     assert summary.mode == "summary" and summary.degradation["droppedRounds"] > 0
     assert provider.summary_calls == 1 and len(provider.main_requests) == 2
     initial, resumed = provider.main_requests

@@ -297,7 +297,7 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish", [
-    "length", "max_tokens", "eof", "disconnect", "empty_disconnect",
+    "length", "max_tokens", "eof", "disconnect", "empty_disconnect", "exception_only",
     "provider_stale", "stall", "mid_sentence", "provider_error",
 ])
 async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_path, finish, monkeypatch):
@@ -323,9 +323,13 @@ async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return
             yield StreamEvent(type="thinking", delta="PRIVATE")
-            yield StreamEvent(type="text", delta=text)
+            if finish == "exception_only":
+                raise StreamInterrupted(ConnectionError(), partial_text=text, partial_thinking="PRIVATE")
             if finish == "provider_error":
+                yield StreamEvent(type="text", delta=finding)
+                yield StreamEvent(type="text", delta=text[len(finding):])
                 raise RuntimeError("provider stream failed")
+            yield StreamEvent(type="text", delta=text)
             if finish == "mid_sentence":
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return

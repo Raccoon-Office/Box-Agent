@@ -9,13 +9,13 @@ import logging
 import math
 import re
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import Any, Callable, Final
 from uuid import uuid4
 
 from ..cache_fingerprint import sha256_fingerprint
-from ..config import OUTPUT_RESERVE_CAP_TOKENS
+from ..config import CONTEXT_INPUT_SAFETY_RATIO, OUTPUT_RESERVE_CAP_TOKENS
 from ..events import CompactionDegradation, ErrorEvent
 from ..image_context import limit_projected_image_count
 from ..llm.capabilities import image_input_support, model_context_window
@@ -359,9 +359,10 @@ def accepts_request_output_tokens(llm: Any, *, allow_kwargs: bool = True) -> boo
 
 
 def request_output_room(window: int, input_tokens: int, configured_output: int) -> int:
-    """Get output room after input preflight, retaining the reserved output."""
-    reserve = min(configured_output, OUTPUT_RESERVE_CAP_TOKENS)
-    return max(reserve, window - input_tokens - REQUEST_INPUT_HEADROOM_TOKENS)
+    """Leave space for estimation error even inside the normal output reserve."""
+    remaining = window - input_tokens
+    headroom = min(REQUEST_INPUT_HEADROOM_TOKENS, max(0, remaining // 2))
+    return max(1, min(configured_output, remaining - headroom))
 
 
 def _summary_output_tokens(llm: Any) -> int:
@@ -801,11 +802,53 @@ def _matches_usage_route(llm: Any, stored: str) -> bool:
     return any(stored == sha256_fingerprint((writer, provider, model, api_base)) for writer in writers)
 
 
+@dataclass
+class ProviderContextLimits:
+    """Explicit provider ceilings, distinct from a measured prompt size."""
+
+    window: int | None = None
+    input_cap: int | None = None
+
+    def observe(self, details: dict[str, object]) -> None:
+        window = details.get("contextWindowTokens")
+        if type(window) is int and window > 0:
+            self.window = min(self.window or window, window)
+        cap = details.get("inputLimitTokens")
+        if type(cap) is int and cap > 0:
+            self.input_cap = min(self.input_cap or cap, cap)
+
+    def bound_input(self, limit: int, output_tokens: int) -> int:
+        """Proactive compaction target with the normal output reserve."""
+        if self.window is None:
+            return self.request_limit(limit, 0)
+        reserve = min(output_tokens, OUTPUT_RESERVE_CAP_TOKENS, self.window // 2)
+        target = int((self.window - reserve) * CONTEXT_INPUT_SAFETY_RATIO)
+        return self.request_limit(min(limit, target), reserve)
+
+    def request_limit(self, limit: int, required_output: int) -> int:
+        """Admit fixed input above the target only if the complete request fits."""
+        room = self.input_cap
+        if self.window is not None:
+            available = self.window - required_output
+            room = min(room or available, available)
+        if room is not None:
+            # An input-only ceiling includes no output reservation.
+            limit = min(limit, room - min(REQUEST_INPUT_HEADROOM_TOKENS, room // 2))
+        return max(1, limit)
+
+
 class ContextTokenCalibration:
-    """Keep the most recent measured input-to-estimate ratio per session route."""
+    """Keep token estimates and provider ceilings per route in this session."""
 
     def __init__(self) -> None:
         self._ratios: dict[str, float] = {}
+        self._limits: dict[str, ProviderContextLimits] = {}
+
+    def limits(self, llm: Any) -> ProviderContextLimits:
+        route = _usage_route(llm)
+        if route is None:
+            return ProviderContextLimits()
+        return self._limits.setdefault(route, ProviderContextLimits())
 
     def record(self, llm: Any, actual_input_tokens: int, local_input_tokens: int) -> None:
         if actual_input_tokens > 0 and local_input_tokens > 0 and (route := _usage_route(llm)) is not None:
@@ -1662,8 +1705,7 @@ async def _maybe_summarize(
     summary_input: tuple[int, int] | None = None
     last_summary_request: list[Message] = []
     summary_image_count_limit = None
-    reported_input_limit = None
-    reported_window = None
+    limits = calibration.limits(summary_client) if calibration is not None else ProviderContextLimits()
 
     def record_summary_input(source: list[Message]) -> None:
         nonlocal summary_input, last_summary_request
@@ -1691,7 +1733,7 @@ async def _maybe_summarize(
                 on_request=record_summary_input, input_estimate=input_estimate,
                 prefix_local_tokens=prefix_local_tokens if summary_retries == 0 else None,
                 max_image_count=summary_image_count_limit,
-                reported_input_limit=reported_input_limit, reported_window=reported_window,
+                reported_input_limit=limits.input_cap, reported_window=limits.window,
                 # The final independent attempt can use the reported hard limits directly.
                 reported_limit_headroom=0 if summary_path == "independent" else REQUEST_INPUT_HEADROOM_TOKENS,
             )
@@ -1713,10 +1755,7 @@ async def _maybe_summarize(
             if not local_overflow and input_overflow:
                 if type(actual := details.get("actualInputTokens")) is int:
                     input_estimate.record_reported_input(actual)
-                if type(cap := details.get("inputLimitTokens")) is int:
-                    reported_input_limit = min(reported_input_limit or cap, cap)
-                if type(window := details.get("contextWindowTokens")) is int:
-                    reported_window = min(reported_window or window, window)
+                limits.observe(details)
             if not (input_overflow or isinstance(exc, (_SummaryOutputInvalid, _SummaryOutputTruncated))):
                 failure = ErrorEvent(
                     message=str(details["message"]), is_fatal=True, exception=exc,

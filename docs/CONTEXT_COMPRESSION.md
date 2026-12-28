@@ -415,10 +415,12 @@ threshold of 128,000 tokens. A 256,000-token window with a 64,000-token output
 limit gives a threshold of 188,800, and a 1,000,000-token window with a
 100,000-token output limit gives a threshold of 784,000.
 
-Before sending a main request with a known window, Box-Agent computes the
-available output from the projected input and 1,024 tokens of envelope headroom,
-with `output_reserve` as the floor. The request's output limit is the smaller of
-the applicable output allowance and that available capacity. OpenAI-compatible
+The output reserve sets the proactive compaction target. For a known window,
+Box-Agent subtracts the full projected input and leaves up to 1,024 tokens of
+headroom, capped at half the remaining space. The output limit is the smaller
+of the requested allowance and available space, even below the reserve.
+Before committing a lossy fallback during proactive compaction, Box-Agent
+checks whether the original request fits with reduced output. OpenAI-compatible
 and Anthropic adapters apply the override to the current request only. Anthropic
 recomputes its thinking budget below the effective output limit. With an unknown
 window the request uses the configured allowance. Auxiliary requests still have
@@ -686,7 +688,9 @@ Local recovery favors the previous summary or initial task and tries to retain t
 
 An omission adds one final runtime user message with `runtime_kind="compaction_notice"`. When the log and omitted seqs can both be located, it lists the ranges and the absolute `session.jsonl` path. Otherwise it just reports the omission. Only when earlier information is needed should the model query those ranges with `query_jsonl` or paginate with `read_file`. The fallback head and notice carry the union of earlier and newly omitted sequence ranges in `omitted_ranges`. Subsequent compactions read this field. With no omissions there is no final notice. Both summary and fallback write their head once. Older logs now replay workflow checkpoint and mid-turn update text at their original positions.
 
-A pre-output rejection of a main request permits two reactive compactions for that individual request. Any successful response renews the allowance, including a tool-call response without usage. Reported input can calibrate the route. The reported limit keeps its kind. A total window (input plus max_tokens, such as OpenAI `maximum context length`) tightens the input limit in provider tokens after the output reserve and also clamps max_tokens for the rest of the run. An input-only limit (such as `Range of input length should be [1, N]` or `maximum input length is N`) tightens only the input limit, without an output reserve, and never clamps max_tokens. Exhaustion returns `CONTEXT_INPUT_BUDGET_EXCEEDED` with `reactiveCompactionAttempts`. Partial output ends the request and is preserved.
+A main request rejected before output has two recovery attempts. If only the requested output exceeds the window, the first attempt can reduce it without rewriting history. Any successful response renews the allowance, including a tool-call response without usage. Reported input can calibrate the route.
+
+The session remembers explicit provider limits in memory per endpoint and model for later turns and same-route summaries. Smaller configured limits still apply. A total window caps input plus output. The proactive target reserves at most half the reported window for output. An input-only ceiling applies without reserving output or reducing `max_tokens`. Exhaustion returns `CONTEXT_INPUT_BUDGET_EXCEEDED` with `reactiveCompactionAttempts`. Partial output ends the request and is preserved.
 
 Rapid refills still count once per distinct step. Three consecutive refills within one to three steps skip the next remote summary and use local recovery. The summary retry budget lives only for one compaction. Events expose `summary_retries`, `head_truncated` and `summary_path`. The corresponding Session Log fields are `summaryRetries`, `headTruncated` and `summaryPath` (`shared`, `independent` or `deterministic`). The `degradation` object records `droppedRounds`, `droppedSkillBodies`, `droppedEarlierUsers` and `droppedRuntimeState`.
 
