@@ -792,6 +792,51 @@ async def test_cancellation_at_final_verification_preserves_committed_receipt(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["record", "verify", "scoped_verify"])
+async def test_cancel_during_slow_external_append_keeps_committed_result(tmp_path, monkeypatch, phase):
+    import threading
+    from box_agent.tools import attachment_versions, file_change_receipts, file_tools
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "outside.txt"
+    target.write_bytes(b"a")
+    tool = file_tools.AppendTool(workspace_dir=str(workspace))
+    if phase == "scoped_verify":
+        from box_agent.tools.background_delegation import _WriteScopedTool
+        tool = _WriteScopedTool(tool, str(workspace), (str(target),))
+    control = RunControl()
+    engine = _engine({tool.name: tool}, is_cancelled=lambda: control.cancelled, run_control=control)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    release = threading.Event()
+    module, name = ((attachment_versions, "record_unrestricted_write") if phase == "record"
+                    else (file_change_receipts, "file_hash"))
+    original = getattr(module, name)
+
+    def cancel_after_commit(*args):
+        assert target.read_bytes() == b"ab"
+        loop.call_soon_threadsafe(control.request_cancel)
+        if threading.get_ident() != loop_thread:
+            assert release.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(module, name, cancel_after_commit)
+    request = ToolInvocationRequest("append", tool.name, {"path": str(target), "content": "b"})
+    try:
+        events = [event async for event in engine.invoke_serial(request)]
+        result = events[-1].result
+        assert control.cancelled and control.has_pending_cleanup
+        assert result.success and result.raw_output == {"type": "artifact", "path": str(target)}
+        assert not result._external_file_changed  # The version is not verified yet.
+    finally:
+        release.set()
+        await control.wait_cleanup(timeout=5)
+    assert control.cleanup_confirmed and target.read_bytes() == b"ab"
+    assert not result._external_file_changed  # A late worker must not mutate an emitted result.
+
+
+@pytest.mark.asyncio
 async def test_serial_cancellation_return_during_grace_keeps_synthetic_result() -> None:
     class CancelCleanupReturnsTool(EventEmittingTool, _TestTool):
         def __init__(self) -> None:

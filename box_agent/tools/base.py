@@ -196,8 +196,13 @@ class ToolInterruptionReceipt:
     """Latest completed steps, copied into an interrupted invocation's result."""
 
     result: ToolResult | None = None
+    # A completed operation may still be collecting optional evidence. Unlike
+    # a partial result, its commit must survive cancellation of the turn.
+    committed_result: ToolResult | None = None
 
     def capture(self, interrupted: ToolResult) -> ToolResult:
+        if self.committed_result is not None:
+            return self.committed_result
         if self.result is None:
             return interrupted
         return self.result.model_copy(deep=True, update={
