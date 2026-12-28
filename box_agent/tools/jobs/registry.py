@@ -230,6 +230,7 @@ class BackgroundJob:
     _discard_on_cancel: bool = field(default=False, repr=False)
     _run_token: object | None = field(default=None, repr=False)
     _completion_delivered: bool = field(default=False, init=False, repr=False, compare=False)
+    _cleanup_requested: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def unread_bytes(self) -> int:
@@ -330,6 +331,13 @@ class JobReadResult:
     output: str
     user_steered: bool = False
     timed_out: bool = False
+
+
+@dataclass(slots=True)
+class JobStopResult:
+    job: BackgroundJob
+    output: str
+    started_stop: bool
 
 
 @dataclass(slots=True)
@@ -969,6 +977,20 @@ class BackgroundJobRegistry:
         cause: JobCause = "model_kill",
         preserve_output: bool = True,
     ) -> tuple[BackgroundJob, str]:
+        result = await self.kill_with_status(
+            job_id, owner_id=owner_id, reason=reason, cause=cause, preserve_output=preserve_output,
+        )
+        return result.job, result.output
+
+    async def kill_with_status(
+        self,
+        job_id: str,
+        *,
+        owner_id: str | None = None,
+        reason: str | None = None,
+        cause: JobCause = "model_kill",
+        preserve_output: bool = True,
+    ) -> JobStopResult:
         job = self.get(job_id, owner_id)
         if job is None:
             raise KeyError(job_id)
@@ -981,8 +1003,8 @@ class BackgroundJobRegistry:
             job._unread_result_bytes = 0
         was_active = job.is_active
         needs_cancel = job.is_live
-        first_stop = job.status == "running"
-        if first_stop:
+        started_stop = job.status == "running"
+        if started_stop:
             job.status = "stopping"
             job.cancel_reason = reason
             job._cancel_cause = cause
@@ -991,14 +1013,14 @@ class BackgroundJobRegistry:
         if job._cancel_fn is None and job.task is not None and was_active:
             task = job.task
             control = self.cleanup_control
-            if first_stop and control is not None:
+            if started_stop and control is not None:
                 # The producer can hand off to a result writer even after cancellation.
                 # Only settlement covers both tasks, including the gap between them.
                 start_cleanup(
                     job._finished.wait(), name="background-job-settlement",
                     owner=("job-settlement", job_id), control=control,
                 )
-            if not task.done() and first_stop and not job._preparing_result:
+            if not task.done() and started_stop and not job._preparing_result:
                 if control is not None:
                     control.cancel_task(task)
                     control.retain_cleanup_task(task, owner=("job", job_id))
@@ -1006,17 +1028,22 @@ class BackgroundJobRegistry:
                     task.cancel()
             await job.wait(_CANCEL_GRACE_SECONDS, deliver_output=preserve_output and cause == "model_kill")
             if job.is_active:
-                return job, ""
+                return JobStopResult(job, "", started_stop)
         elif job._cancel_fn is not None and needs_cancel:
+            # A shell may exit before its process group. Claim the first cleanup
+            # before awaiting it, so joining a pending stop never counts again.
+            if not was_active and not job._cleanup_requested:
+                started_stop = True
+            job._cleanup_requested = True
             try:
                 await job._cancel_fn(reason, preserve_output)
             except CleanupPending:
                 # This is a bounded stop acknowledgement, not a producer error.
-                return job, ""
+                return JobStopResult(job, "", started_stop)
             except Exception as exc:
                 log.warning("jobs/cancel_failed job_id=%s error=%s", job_id, exc)
                 job.output_error = job.output_error or f"Job cancellation encountered an error: {exc}"
-                return job, ""
+                return JobStopResult(job, "", False)
 
         if job.is_active:
             self.settle(
@@ -1030,7 +1057,7 @@ class BackgroundJobRegistry:
         if not preserve_output:
             job.output.close()
         self._prune_completed()
-        return job, tail
+        return JobStopResult(job, tail, started_stop)
 
     async def _cancel_jobs(self, targets: list[BackgroundJob], *, cause: JobCause) -> list[str]:
         if not targets:

@@ -485,6 +485,55 @@ async def test_progress_counts_silent_completion_once_across_job_controls(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("leader_exited", [False, True])
+async def test_progress_counts_one_stop_per_bash_cleanup(tmp_path, monkeypatch, leader_exited):
+    from box_agent.injections import InjectionManager
+    from box_agent.run_control import RunControl
+    from box_agent.tools import bash_tool
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool
+
+    jobs, queue, control = BackgroundJobRegistry(), InjectionManager(), RunControl()
+    jobs.bind_run(inject_queue=queue, run_control=control)
+    process = SimpleNamespace(returncode=0 if leader_exited else None)
+    release = asyncio.Event()
+    starts = []
+
+    async def cleanup(proc):
+        starts.append(proc)
+        await release.wait()
+        proc.returncode = 0
+
+    monkeypatch.setattr(bash_tool.BashTool, "_kill_process_tree", cleanup)
+    monkeypatch.setattr(bash_tool, "_PROCESS_CLEANUP_TIMEOUT", 0.02)
+    monkeypatch.setattr(bash_tool, "is_process_group_alive", lambda *_: not release.is_set())
+    job = bash_tool.attach_process_job(jobs, process=process, command="check", start_monitor=False)
+    if leader_exited:
+        jobs.settle(job.job_id, status="completed", cause="producer", exit_code=0)
+        queue.get_nowait()
+        jobs.mark_notice_committed(job.job_id)
+        assert not job.is_active and job.is_live
+    tool = JobKillTool(job_registry=jobs)
+    progress = TodoProgress(open_items=(("1", "in_progress"),))
+    try:
+        for _ in range(2):
+            result = await tool.execute(job_id=job.job_id)
+            assert result.success and result.raw_output["was_active"] == (not leader_exited)
+            progress.observe(process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool.name)).events[0])
+            assert starts == [process] and control.has_pending_cleanup
+            assert progress.operations == 1 and progress.reminder() is None
+        if not leader_exited:
+            job.append_output(b"last line\n")
+    finally:
+        release.set()
+        assert await control.wait_cleanup(2)
+    assert not job.is_live
+    for _ in range(2):
+        result = await tool.execute(job_id=job.job_id)
+        progress.observe(process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool.name)).events[0])
+        assert progress.operations == (1 if leader_exited else 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("size, expected", [(4, 0), (4096, 1)])
 @pytest.mark.parametrize("kill_first", [False, True])
 async def test_progress_counts_only_unread_output_after_job_notice(tmp_path, size, expected, kill_first):

@@ -837,6 +837,56 @@ async def test_cancel_during_slow_external_append_keeps_committed_result(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("committed", [False, True])
+async def test_child_append_cancellation_at_atomic_replace(tmp_path, monkeypatch, external, committed):
+    import threading
+    from box_agent.tools import file_tools
+    from box_agent.tools.background_delegation import _WriteScopedTool
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    target = (tmp_path if external else root) / "note.txt"
+    target.write_bytes(b"a")
+    tool = _WriteScopedTool(file_tools.AppendTool(workspace_dir=str(root)), str(root), (str(target),))
+    control = RunControl()
+    engine = _engine({tool.name: tool}, is_cancelled=lambda: control.cancelled, run_control=control)
+    request = ToolInvocationRequest("append", tool.name, {"path": str(target), "content": "b"})
+    loop, release = asyncio.get_running_loop(), threading.Event()
+    loop_thread = threading.get_ident()
+    token = file_tools.child_file_versions.set({})
+    try:
+        file_tools.record_child_write(target.resolve())
+        # Stop at the worker's final version check or immediately after its atomic replace.
+        name = "record_child_write" if committed else "check_child_write"
+        original = getattr(file_tools, name)
+
+        def cancel_in_worker(path):
+            if threading.get_ident() != loop_thread:
+                loop.call_soon_threadsafe(control.request_cancel)
+                assert release.wait(10)
+            return original(path)
+
+        monkeypatch.setattr(file_tools, name, cancel_in_worker)
+        try:
+            events = [event async for event in engine.invoke_serial(request)]
+            result = events[-1].result
+            assert control.cancelled and control.has_pending_cleanup
+            assert target.read_bytes() == (b"ab" if committed else b"a")
+            assert result.success is committed
+            if committed:
+                assert result.raw_output == {"type": "artifact", "path": str(target)}
+                assert not result._external_file_changed
+        finally:
+            release.set()
+            assert await control.wait_cleanup(5)
+        assert target.read_bytes() == (b"ab" if committed else b"a")
+        assert file_tools.check_child_write(target) is None
+    finally:
+        file_tools.child_file_versions.reset(token)
+
+
+@pytest.mark.asyncio
 async def test_serial_cancellation_return_during_grace_keeps_synthetic_result() -> None:
     class CancelCleanupReturnsTool(EventEmittingTool, _TestTool):
         def __init__(self) -> None:

@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from ..events import ProgressEvent
 from ..model_history import is_model_history_placeholder
@@ -1732,24 +1732,30 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             if error := await asyncio.to_thread(check_pinned_version, file_path, source_version):
                 return ToolResult(success=False, error=error)
             external = not file_path.resolve().is_relative_to(self.workspace_dir.resolve())
-            check_tool_cancellation()
-            if child_file_versions.get() is not None:
-                if error := await run_session_io(_replace_child_file, file_path.resolve(), expected):
-                    return error
-            else:
-                with file_path.open("a", encoding="utf-8") as f:
-                    f.write(content)
             result = ToolResult(
                 success=True,
                 content=f"Successfully appended to {file_path}",
                 raw_output={"type": "artifact", "path": str(file_path)},
             )
-            if external:
-                # External writes have no workspace-relative receipt. Keep a
-                # separate snapshot if cancellation outlasts the scheduler's grace.
-                context = _active_write_context.get()
+            context = _active_write_context.get()
+
+            def record_commit() -> None:
+                # The write is committed even if version bookkeeping outlasts
+                # cancellation. Only final verification can claim a file change.
                 if context is not None and context.interruption_receipt is not None:
                     context.interruption_receipt.committed_result = result.model_copy()
+
+            check_tool_cancellation()
+            if child_file_versions.get() is not None:
+                if error := await run_session_io(
+                    _replace_child_file, file_path.resolve(), expected, on_commit=record_commit,
+                ):
+                    return error
+            else:
+                with file_path.open("a", encoding="utf-8") as f:
+                    f.write(content)
+                if external:
+                    record_commit()
             from .attachment_versions import record_unrestricted_write
             await run_session_io(record_unrestricted_write, self, file_path, digest)
             if self._perm:
@@ -1836,12 +1842,16 @@ def record_child_write(target: Path) -> None:
         versions[target] = _file_stamp(target.stat())
 
 
-def _replace_child_file(target: Path, data: bytes) -> ToolResult | None:
+def _replace_child_file(
+    target: Path, data: bytes, *, on_commit: Callable[[], None] | None = None,
+) -> ToolResult | None:
     with draft_bytes(target, data) as draft:
         if error := check_child_write(target):
             return error
         check_tool_cancellation()
         replace_preserving_access(draft, target)
+        if on_commit is not None:
+            on_commit()
         record_child_write(target)
     return None
 

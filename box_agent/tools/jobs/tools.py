@@ -268,13 +268,14 @@ class JobKillTool(_BaseJobTool):
         if existing is None or existing.externally_managed:
             return self._not_found(job_id, registry)
         was_active = existing.is_active
-        job, remaining = await registry.kill(
+        stop = await registry.kill_with_status(
             job_id,
             owner_id=self.process_owner_id,
             reason=reason,
             cause="model_kill",
             preserve_output=True,
         )
+        job, remaining = stop.job, stop.output
         if job.status == "stopping":
             summary = f"Stop requested for {job.job_id}. Cleanup is pending. Verify its outcome before retrying."
         elif was_active and job.status == "cancelled":
@@ -285,7 +286,7 @@ class JobKillTool(_BaseJobTool):
             summary = f"Job {job.job_id} had already finished."
         body = f"{summary}\n{remaining}".strip() if remaining else summary
         result = self._format_result(job, body, extra_raw={"was_active": was_active})
-        # Stopping a live job is an action. For an already finished job this is just a read.
+        # Record delivery even when this call also initiated cleanup.
         has_update = job.record_output_delivery(remaining)
-        result._empty_job_poll = not was_active and not has_update
+        result._empty_job_poll = not stop.started_stop and not has_update
         return result
