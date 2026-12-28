@@ -2491,6 +2491,8 @@ def test_write_shortcuts_require_real_available_tools(tmp_path, write_tools):
         assert f"await tools.{name}(" in text
     assert "edit_file(path, *, old_str, new_str" in text
     assert "exit_code" in text and "run_in_background" in text
+    assert "job_id" in text and "bash_id" not in text
+    assert "Only run_in_background" not in text
 
     class UntrustedWriter(WriteTool):
         pass
@@ -2602,19 +2604,37 @@ await tools.append_file("last.txt", content="continued")
 
 
 @requires_monty
-async def test_explicit_background_job_is_owned_and_can_be_read_and_stopped(tmp_path, write_tools):
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "promoted"])
+async def test_background_job_is_owned_and_can_be_read_and_stopped(tmp_path, write_tools, explicit):
     registry = write_tools["job_output"].job_registry
+    write_tools["bash"].default_timeout_seconds = 1
     try:
-        result = await run(tmp_path, """
-job = await tools.bash("echo started; sleep 30", run_in_background=True)
-print(job["bash_id"], job["lifetime"])
-print(await tools.job_output(job["bash_id"], wait=True, timeout_ms=2000))
-await tools.job_kill(job["bash_id"])
+        result = await run(tmp_path, f"""
+job = await tools.bash("echo started; sleep 30", run_in_background={explicit})
+print(job["job_id"], job["lifetime"], job["stdout"])
+print(await tools.job_output(job_id=job["job_id"], wait=True, timeout_ms=500))
+await tools.job_kill(job["job_id"])
 """, tools=write_tools)
         assert result.success, result.error
-        assert result.raw_output["calls"][0]["bash_id"] in result.content
+        receipt = result.raw_output["calls"][0]
+        assert receipt["job_id"] in result.content and "bash_id" not in receipt
         assert "started" in result.content and "turn" in result.content
+        if not explicit:
+            assert "started" in result.content.splitlines()[0]
         assert not registry.has_active_turn_jobs()
+    finally:
+        await registry.aclose()
+
+
+@requires_monty
+async def test_script_failure_reports_the_started_job_id(tmp_path, write_tools):
+    registry = write_tools["job_output"].job_registry
+    try:
+        result = await run(tmp_path, 'await tools.bash("echo done", run_in_background=True)\n1/0',
+                           tools=write_tools)
+        assert not result.success and "ZeroDivisionError" in result.error
+        job_id = result.raw_output["calls"][0]["job_id"]
+        assert job_id in result.error and "job_id" in result.error and "bash_id" not in result.error
     finally:
         await registry.aclose()
 

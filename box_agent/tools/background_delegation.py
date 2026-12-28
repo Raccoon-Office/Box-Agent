@@ -346,6 +346,9 @@ class _WriteScopedTool(Tool):
     def parallel_safe(self) -> bool:
         return self._tool.parallel_safe
 
+    def is_concurrency_safe(self, arguments: dict[str, Any]) -> bool:
+        return self._tool.is_concurrency_safe(arguments)
+
     @property
     def may_require_user_input(self) -> bool:
         return self._tool.may_require_user_input

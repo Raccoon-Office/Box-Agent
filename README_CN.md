@@ -106,8 +106,9 @@ print([len(page) for page in pages])
 当本轮提供 `write_file`、`edit_file`、`append_file`、`apply_patch` 和 Bash 工具时，
 脚本会串行执行这些调用。后续失败不会回滚已完成的写入，重试前先看回执。
 `await tools.bash(command)` 返回 `stdout`、`stderr` 和 `exit_code`，退出码非零时也会返回。
-若 Hook 改写了结果，脚本只收到过滤后的文本。前台命令随脚本停止。
-显式传入 `run_in_background=True` 时，可用返回的 `bash_id` 调用 `bash_output` 和 `bash_kill`。
+若 Hook 改写了结果，脚本只收到过滤后的文本。耗时命令可用 `run_in_background=True` 直接在后台启动。
+如果 Bash 的前台等待时间先于脚本到期，命令也可能自动转入后台。
+两种情况下都可用返回的 `job_id` 调用 `job_output` 或 `job_kill`。
 
 通过 `tools.run_code_exposure_mode` 选择实验组。未配置时沿用 `tools.enable_run_code`，显式设置模式后以模式为准。
 

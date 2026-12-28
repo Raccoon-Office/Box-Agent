@@ -2094,11 +2094,14 @@ async def test_promoted_bash_preserves_output_and_continues_writing(tmp_path):
                     "printf done > result.txt",
         )
         assert result.success and "BACKGROUND_JOB_PROMOTED" == result.raw_output["code"]
-        assert len(result.content) < 51000 and result.bash_id in result.content
+        assert len(result.content) < 51000 and result.job_id in result.content
+        assert result.job_id == result.raw_output["job_id"] == result.program_data["job_id"]
+        assert result.program_data["stdout"] in result.stdout
+        assert f"[job_id]:\n{result.job_id}" in result.persistence_content
         assert "0" * 80000 in result.persistence_content
         assert not (tmp_path / "result.txt").exists()
         (tmp_path / "go").touch()
-        completed = await registry.read_output(result.bash_id, wait=True, timeout_ms=3000)
+        completed = await registry.read_output(result.job_id, wait=True, timeout_ms=3000)
         assert completed.job.status == "completed"
         assert (tmp_path / "result.txt").read_text() == "done"
         assert not tool.owned_file_cleanup.may_remove("result.txt", tmp_path)

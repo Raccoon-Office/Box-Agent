@@ -81,7 +81,7 @@ async def test_monitor_bounds_inherited_pipes_and_retains_leader_exit_code(regis
     started = await tool.execute(
         f"(sleep .1; printf tail >&2; sleep 30) & exit {code}", run_in_background=True,
     )
-    job = registry.get(started.bash_id)
+    job = registry.get(started.job_id)
     try:
         result = await asyncio.wait_for(reader.execute(job.job_id, wait=True), 2)
         assert result.raw_output["job"]["exitCode"] == code
@@ -112,7 +112,7 @@ async def test_poll_during_drain_does_not_finish_or_duplicate_job(registry, tmp_
         "echo first; (while [ ! -f go ]; do sleep .01; done; echo tail) & exit 7",
         run_in_background=True,
     )
-    job = registry.get(started.bash_id)
+    job = registry.get(started.job_id)
     try:
         async def drained_leader():
             while job.process.returncode is None or not job.output.size:
@@ -807,7 +807,7 @@ async def test_stop_after_spool_failure_closes_paused_pipe_without_gc(
         monkeypatch.setattr(bash.BashTool, "_kill_process_tree_unix", kill_before_exit_callback)
     started = await tool.execute("synthetic flood", run_in_background=True)
     assert started.success
-    job = registry.get(started.bash_id)
+    job = registry.get(started.job_id)
     assert job is not None
     transport = job.process._transport
     pipe = transport.get_pipe_transport(1)
@@ -875,13 +875,13 @@ async def test_live_process_long_line_is_complete_before_exit(registry, tmp_path
     try:
         started = await tool.execute("synthetic producer", run_in_background=True)
         assert started.success
-        job = registry.get(started.bash_id)
+        job = registry.get(started.job_id)
         assert job is not None
         async def output_ready():
             while job.output.size < expected_bytes:
                 await asyncio.sleep(.01)
         await asyncio.wait_for(output_ready(), 5)
-        result = await reader.execute(started.bash_id)
+        result = await reader.execute(started.job_id)
         assert result.success
         assert result.raw_output["job"]["status"] == "running"
         assert "exitCode" not in result.raw_output["job"]
@@ -893,7 +893,7 @@ async def test_live_process_long_line_is_complete_before_exit(registry, tmp_path
         assert monitor is not None
         release.touch()
         await asyncio.wait_for(asyncio.shield(monitor), 5)
-        final = await reader.execute(started.bash_id)
+        final = await reader.execute(started.job_id)
         assert final.success
         assert "END" in final.content
         assert final.raw_output["job"]["exitCode"] == 0
@@ -909,9 +909,9 @@ async def test_promotion_preserves_split_utf8_character(registry, tmp_path):
     tool.default_timeout_seconds = .2
     try:
         started = await tool.execute(r"printf 'prefix\344'; while [ ! -f go ]; do sleep .01; done; printf '\270\255tail'")
-        assert started.bash_id and "prefix" in started.stdout and "�" not in started.stdout
+        assert started.job_id and "prefix" in started.stdout and "�" not in started.stdout
         (tmp_path / "go").touch()
-        output = await registry.read_output(started.bash_id, wait=True, timeout_ms=3000)
+        output = await registry.read_output(started.job_id, wait=True, timeout_ms=3000)
         assert output.output == "中tail"
     finally:
         await tool.cleanup_background_processes()

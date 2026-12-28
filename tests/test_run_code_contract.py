@@ -537,9 +537,12 @@ def test_scoped_writer_preserves_dynamic_scheduling_and_turn_contracts(tmp_path)
     wrapped = _WriteScopedTool(target, str(tmp_path), ("output",))
     target.parallel_safe = target.may_require_user_input = True
     target.ends_turn_on_success = target.transient_followup_allowed = True
+    target.is_concurrency_safe = lambda args: not args.get("exclusive", False)
     target.invocation_may_require_user_input = lambda args: args.get("confirm", False)
     target.ends_turn_after_success = lambda result: result.content == "stop"
     assert wrapped.parallel_safe and wrapped.may_require_user_input
+    assert wrapped.is_concurrency_safe({})
+    assert not wrapped.is_concurrency_safe({"exclusive": True})
     assert wrapped.ends_turn_on_success and wrapped.transient_followup_allowed
     assert wrapped.invocation_may_require_user_input({"confirm": True})
     assert not wrapped.invocation_may_require_user_input({})

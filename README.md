@@ -135,8 +135,9 @@ When available, `write_file`, `edit_file`, `append_file`, `apply_patch` and Bash
 calls run serially. Completed writes survive later failures. Check the receipt
 before retrying. `await tools.bash(command)` returns `stdout`, `stderr` and
 `exit_code`, including nonzero exits. A result hook can replace this with text.
-Foreground commands stop with the script. With `run_in_background=True`, use
-the returned `bash_id` with `bash_output` and `bash_kill`.
+Use `run_in_background=True` for long commands. A foreground command can also
+move to the background if the Bash wait limit is reached before the script deadline.
+In either case, pass the returned `job_id` to `job_output` or `job_kill`.
 
 For exposure experiments, set `tools.run_code_exposure_mode`. If omitted,
 `tools.enable_run_code` retains its original behavior. An explicit mode overrides it.

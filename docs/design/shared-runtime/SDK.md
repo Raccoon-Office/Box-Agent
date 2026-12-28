@@ -67,7 +67,7 @@ result = await client.run(RunRequest(
 用 `job_list` 查看任务 ID、类型、标签、状态、开始时间，以及已有的退出码和结束时间。
 列表不再返回 `lifetime` 和 `cause`。启动或超时转入后台时，从结果的
 `raw_output.job_id` 取任务 ID，传给 `job_output` 或 `job_kill`。
-Bash 结果的 `bash_id` 保留相同的值。已注册通道的本机插件通过 `plugin_delegate` 使用 `wait_for` 和
+Bash 结果使用 `job_id`，旧 Python 调用仍可通过只读属性 `bash_id` 取值。已注册通道的本机插件通过 `plugin_delegate` 使用 `wait_for` 和
 `read_result` 收取结果，避免同一任务被重复消费。
 
 - Bash 接受 `command`、`run_in_background`、`service` 和 `lifetime`。旧调用请移除 `timeout` 和 `temporary_files`。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。前台等待时间由 `bash_default_timeout_seconds` 配置。超时转入后台时，使用返回的 `job_id` 查询进度，避免重复执行。

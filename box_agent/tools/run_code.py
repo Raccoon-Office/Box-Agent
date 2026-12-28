@@ -156,7 +156,7 @@ _SCRIPT_RETURNS = {
     "web_search": "dict (web: Result.WebResults: list[{Url: str, Title: str, Snippet: str, "
                   "reference_tag?: str}]) | str",
     "web_extract": "str (page text or summary)",
-    "bash": "{stdout: str, stderr: str, exit_code: int|None, bash_id?: str, status?: str, lifetime?: str} | str",
+    "bash": "{stdout: str, stderr: str, exit_code: int|None, job_id?: str, status?: str, lifetime?: str} | str",
     "read_email": "{headers: dict[str, str], body: str, body_offset: int, body_char_count: int, "
                   "attachments: list[{index: int, filename: str, content_type: str, content_id: str, size_bytes: int}], "
                   "has_more: bool, next_offset: int|None, source_sha256: str, warnings: list[str]} | str",
@@ -390,8 +390,8 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     if "bash" in names:
         lines.append(
             "Bash runs serially. Check stdout, stderr and exit_code (including nonzero exits). "
-            "Foreground commands stop with the script. Only run_in_background=True starts a managed job "
-            "and returns bash_id, status and lifetime."
+            "Use run_in_background=True to start a job immediately. A foreground command may also "
+            "move to the background before the script deadline. Both return job_id, status and lifetime."
         )
     if "glob" in names and "glob" not in routes:
         lines.append("glob returns bounded paths. Use with_meta=True for paths and truncated.")
@@ -531,9 +531,9 @@ class _ChildProgress:
             for i, call in enumerate(self.calls, 1) if call.get("write_completed")
         ]
         error = f"{message}\n{status}"
-        jobs = [c["bash_id"] for c in self.calls if "bash_id" in c]
+        jobs = [c["job_id"] for c in self.calls if "job_id" in c]
         if jobs:
-            error = f"Background Bash started (bash_id): {', '.join(jobs)}.\n{error}"
+            error = f"Background Bash jobs (job_id): {', '.join(jobs)}.\n{error}"
         if writes:
             error = f"Completed writes before failure: {', '.join(writes)}.\n{error}"
         # Failed tool messages use the post-hook error channel. Never put guest output
@@ -680,8 +680,8 @@ async def _dispatch_child(
         if result.write_paths:
             record["paths"] = result.write_paths
     if isinstance(result, ChildReply) and result.result_kind == "bash" and result.program_data:
-        if bash_id := result.program_data.get("bash_id"):
-            record["bash_id"] = bash_id
+        if job_id := result.program_data.get("job_id"):
+            record["job_id"] = job_id
     if isinstance(result, ChildReply) and result.page:
         if result.page.get("has_more") or result.page.get("truncated"):
             record["truncated"] = True

@@ -138,11 +138,19 @@ def _truncate_bash_streams(
     return truncated, "", dropped
 
 
+def _background_program_data(job: BackgroundJob, stdout: str = "", stderr: str = "") -> dict[str, Any]:
+    """Both explicit starts and foreground handoffs return the same script receipt."""
+    return {
+        "job_id": job.job_id, "status": job.status, "lifetime": job.lifetime,
+        "stdout": stdout, "stderr": stderr, "exit_code": job.exit_code,
+    }
+
+
 def _format_bash_result_content(
     stdout: str,
     stderr: str,
     *,
-    bash_id: str | None = None,
+    job_id: str | None = None,
     status: str | None = None,
     exit_code: int | None = 0,
 ) -> str:
@@ -151,8 +159,8 @@ def _format_bash_result_content(
     output = stdout
     if stderr:
         output += f"\n[stderr]:\n{stderr}"
-    if bash_id:
-        output += f"\n[bash_id]:\n{bash_id}"
+    if job_id:
+        output += f"\n[job_id]:\n{job_id}"
     if status:
         output += f"\n[status]:\n{status}"
     if exit_code is not None and (status or exit_code):
@@ -548,7 +556,12 @@ class BashOutputResult(ToolResult):
     stderr: str = Field(description="The command's standard error output")
     exit_code: int | None = Field(description="The command's exit code, if known")
     status: str | None = Field(default=None, description="Background shell status")
-    bash_id: str | None = Field(default=None, description="Shell process ID (only when run_in_background=True)")
+    job_id: str | None = Field(default=None, description="Background job ID for job_output and job_kill")
+
+    @property
+    def bash_id(self) -> str | None:
+        """Legacy Python accessor. Only job_id is serialized."""
+        return self.job_id
 
     @model_validator(mode="after")
     def format_content(self) -> "BashOutputResult":
@@ -556,7 +569,7 @@ class BashOutputResult(ToolResult):
         self.content = _format_bash_result_content(
             self.stdout,
             self.stderr,
-            bash_id=self.bash_id,
+            job_id=self.job_id,
             status=self.status,
             exit_code=self.exit_code,
         )
@@ -1889,13 +1902,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
                 return BashOutputResult(
                     success=True,
-                    program_data={"bash_id": job.job_id, "status": job.status, "lifetime": lifetime,
-                                  "stdout": "", "stderr": "", "exit_code": job.exit_code},
+                    program_data=_background_program_data(job),
                     stdout=f"Background job started with ID: {job.job_id}",
                     stderr="",
                     status=job.status,
                     exit_code=job.exit_code,
-                    bash_id=job.job_id,
+                    job_id=job.job_id,
                     raw_output={
                         "code": "BACKGROUND_JOB_STARTED",
                         "job_id": job.job_id,
@@ -1998,21 +2010,23 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         partial_err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
                         notice, raw_output = format_promoted_notice(job, timeout_seconds=timeout)
                         stdout_display, stderr_display, dropped = _truncate_bash_streams(partial_out, partial_err)
+                        program_data = _background_program_data(job, stdout_display, stderr_display)
                         stdout_display = f"{stdout_display}\n{notice}" if stdout_display else notice
                         if dropped:
                             raw_output["dropped_chars"] = dropped
                         return BashOutputResult(
                             success=True,
+                            program_data=program_data,
                             stdout=stdout_display,
                             stderr=stderr_display,
                             persistence_content=(
-                                _format_bash_result_content(partial_out, partial_err, bash_id=job.job_id,
+                                _format_bash_result_content(partial_out, partial_err, job_id=job.job_id,
                                                             status=job.status, exit_code=None)
                                 if dropped else None
                             ),
                             status=job.status,
                             exit_code=None,
-                            bash_id=job.job_id,
+                            job_id=job.job_id,
                             raw_output=raw_output,
                         )
 
