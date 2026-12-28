@@ -636,7 +636,9 @@ class SubAgentTool(EventEmittingTool):
         cancelled = stop_reason in {StopReason.CANCELLED, StopReason.INTERRUPTED}
         timed_summary = parallel_window is not None and parallel_window.summary_started
         if handoff is not None and (timed_summary or exhausted) and not (filtered or cancelled):
-            answer = final_content if timed_summary and not fatal_error and stop_reason == StopReason.END_TURN else ""
+            # The final answer can arrive on the same step that exhausts max_steps.
+            answered = stop_reason in {StopReason.END_TURN, StopReason.MAX_STEPS}
+            answer = final_content if timed_summary and not fatal_error and answered else ""
             if timed_summary and stop_reason == StopReason.END_TURN:
                 raw_output["stop_reason"] = StopReason.INTERRUPTED.value
             reason = fatal_error.message if fatal_error else "The child reached the batch wrap-up window."

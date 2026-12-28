@@ -14,6 +14,7 @@ from box_agent.tool_result_storage import ToolResultStorage
 from box_agent.tools import sub_agent_tool
 from box_agent.tools.base import ParallelToolWindow, ToolInvocationContext
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
+from box_agent.tools.engine.call_contracts import ToolExecutionOptions
 from box_agent.tools.file.read_tool import ReadTool
 from box_agent.tools.sub_agent_handoff import SubAgentHandoff
 from box_agent.tools.sub_agent_tool import SubAgentTool
@@ -163,7 +164,7 @@ async def test_parent_can_continue_after_text_only_child_truncates(tmp_path, ste
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cross_at", ["step_log", "during_answer"])
+@pytest.mark.parametrize("cross_at", ["step_log", "step_limit", "during_answer"])
 async def test_timed_handoff_uses_the_request_decision_in_result_and_log(tmp_path, monkeypatch, cross_at):
     (tmp_path / "A.py").write_text("pass")
     remaining = 300
@@ -171,7 +172,7 @@ async def test_timed_handoff_uses_the_request_decision_in_result_and_log(tmp_pat
 
     async def write(log, fn, *args, **kwargs):
         nonlocal remaining
-        if cross_at == "step_log" and args and isinstance(args[0], StepStart) and args[0].step == 2:
+        if timed and args and isinstance(args[0], StepStart) and args[0].step == 2:
             remaining = 40
         return await original(log, fn, *args, **kwargs)
 
@@ -187,22 +188,32 @@ async def test_timed_handoff_uses_the_request_decision_in_result_and_log(tmp_pat
     root = tmp_path / "sessions"
     parent = SessionLog.create(root, session_id="top", cwd=tmp_path)
     llm = Review()
-    timed = cross_at == "step_log"
+    timed = cross_at != "during_answer"
     llm.answer = "Review incomplete. " + "details " * 400 + "B.py pending." if timed else "Review complete."
     child = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(str(tmp_path))},
                          workspace_dir=str(tmp_path), thinking_enabled=True)
     child.set_parent_session_log(parent)
     window = ParallelToolWindow(lambda: remaining, 50, 300)
+    options = ToolExecutionOptions(
+        tool_call_limits={}, max_tool_calls=48, max_delegated_tool_calls=None,
+        search_files_empty_result_limit=3, tool_concurrency_limits={"web_search": 1},
+        max_parallel_tools=2, batch_timeout_seconds=300, activity_interval_seconds=1,
+        event_poll_interval_seconds=.05, cancel_grace_seconds=1, max_steps=1,
+    ) if cross_at == "step_limit" else None
     try:
-        result = await child.execute(task="Review", _context=ToolInvocationContext(parallel_window=window))
+        result = await child.execute(
+            task="Review", _context=ToolInvocationContext(parallel_window=window, parent_options=options),
+        )
     finally:
         parent.close()
     normal = (True, 100_000, True)
     assert llm.requests == [normal, (False, 32_768, False) if timed else normal]
     assert result.success is not timed
+    reason = "max_steps" if cross_at == "step_limit" else "interrupted"
+    assert result.raw_output["stop_reason"] == (reason if timed else "end_turn")
     log = SessionLog.open(root, session_id=result.raw_output["child_session_id"], cwd=tmp_path)
     try:
-        assert log.events[-1]["data"]["reason"]["kind"] == ("interrupted" if timed else "completed")
+        assert log.events[-1]["data"]["reason"]["kind"] == (reason if timed else "completed")
     finally:
         log.close()
     if not timed:

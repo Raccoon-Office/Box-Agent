@@ -136,7 +136,7 @@ class TurnJobs:
         if len(result.content) > 1200:
             row["read_result"] = key
             row["offset"] = 1200
-        if (result.raw_output or {}).get("code") == "SUB_AGENT_WRAPUP" and len(result.error or "") > 600:
+        if (result.raw_output or {}).get("type") == "sub_agent_handoff" and len(result.error or "") > 600:
             row["read_result"] = key
             row["offset"] = 0
         if result.raw_output:
