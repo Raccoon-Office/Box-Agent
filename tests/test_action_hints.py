@@ -176,6 +176,24 @@ def test_playwright_env_context_absent_does_not_force_unavailable() -> None:
     assert is_playwright_unavailable_from_env_context(SimpleNamespace()) is False
 
 
+@pytest.mark.parametrize("browser_available", [True, False])
+@pytest.mark.parametrize("memory", [None, SimpleNamespace(read_core=lambda: "我叫小明")])
+def test_sh_omits_memory_onboarding_but_keeps_browser_hint(
+    monkeypatch, browser_available: bool, memory,
+) -> None:
+    config = SimpleNamespace(tools=SimpleNamespace(enable_mcp=True, mcp_config_path=None))
+    monkeypatch.setattr(session_assembly, "is_playwright_unavailable", lambda *a, **kw: not browser_available)
+
+    prompt = session_assembly._build_action_hints_prompt(config, memory)
+
+    if browser_available:
+        assert prompt == ""
+    else:
+        assert '"tab": "browser-tools"' in prompt
+        assert "onboarding" not in prompt
+        assert "个人记忆" not in prompt
+
+
 @pytest.mark.parametrize("user_file_exists", [True, False])
 @pytest.mark.parametrize("host_available", [True, None])
 def test_enabled_system_browser_does_not_request_enablement(
