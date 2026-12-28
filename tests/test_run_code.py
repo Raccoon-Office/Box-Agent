@@ -1118,8 +1118,25 @@ async def test_invalid_child_arguments_do_not_expose_host_tracebacks(tmp_path):
     result = await run(tmp_path, 'await tools.read_file({path: "a", unknown: true})')
     assert not result.success and "unknown" in result.error
     assert "Traceback" not in result.error
-    result = await run(tmp_path, 'await tools.read_file({path: "x".repeat(65536)})')
-    assert not result.success and "64 KiB" in result.error
+
+
+@requires_quickjs
+@pytest.mark.parametrize("catch", [False, True])
+async def test_large_child_arguments_and_business_errors_reach_their_destination(catch):
+    error = "E" * 3000 + "END"
+    dispatch = AsyncMock(return_value=ChildReply(
+        success=False, result_kind="text", error_kind="business", error=error,
+    ))
+    code = 'await tools.read_file({path: "文".repeat(22000)})'
+    if catch:
+        code = 'try { await tools.read_file({path: "文".repeat(22000)}) } catch (e) { return e.message }'
+    result = await RunCodeTool().invoke(
+        {"description": "test", "code": code},
+        context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    dispatch.assert_awaited_once_with("read_file", {"path": "文" * 22000})
+    assert result.success is catch
+    assert error in (result.content if catch else result.error)
 
 
 @requires_quickjs
@@ -1195,7 +1212,7 @@ async def test_agent_cancellation_stops_a_running_program():
 
 
 @pytest.mark.parametrize("invalid", [
-    {"code": "x" * 8001}, {"timeout": 0}, {"timeout": "120"}, {"tools": ["bash"]},
+    {"code": ""}, {"timeout": 0}, {"timeout": "120"}, {"tools": ["bash"]},
 ])
 async def test_invalid_inputs_are_rejected_before_worker_start(invalid):
     result = await RunCodeTool().invoke({"description": "test", "code": "pass", **invalid})
@@ -1591,50 +1608,30 @@ async def test_incomplete_output_is_visible_on_runtime_error(tmp_path):
 
 
 @requires_quickjs
-async def test_large_print_without_tools_succeeds_with_bounded_notice():
+async def test_large_print_without_tools_returns_full_output():
     result = await RunCodeTool().invoke({"description": "test", "code": 'console.log("x".repeat(32769))'})
-    assert result.success and result.raw_output["output_truncated"]
-    assert "32770 bytes" in result.content and len(result.content.encode()) <= 32768
+    assert result.success and result.content == "x" * 32769 + "\n"
+    assert "output_truncated" not in result.raw_output
 
 
 @requires_quickjs
-async def test_truncated_output_keeps_head_tail_and_runs_later_tools(tmp_path):
+async def test_large_unicode_output_and_later_tool_result_reach_model_intact(tmp_path):
     (tmp_path / "ok").write_text("completed")
     replies = []
     result = await run(tmp_path, 'console.log("start")\nconsole.log("文".repeat(12000))\nconsole.log(await tools.read_file({path: "ok"}))',
                        model_replies=replies)
-    assert result.success and len(result.content.encode()) <= 32768
-    assert result.content.startswith("Script completed. Output truncated:")
-    assert "start\n文" in result.content and result.content.endswith("completed\n")
-    assert "bytes omitted" in result.content and "�" not in result.content
-    assert result.raw_output["output_truncated"] is True
-    assert result.raw_output["output_bytes"] == len(("start\n" + "文" * 12000 + "\ncompleted\n").encode())
-    assert result.raw_output["child_calls_before_truncation"] == 0
+    expected = "start\n" + "文" * 12000 + "\ncompleted\n"
+    assert result.success and result.content == expected
     assert result.raw_output["successful_child_calls"] == 1
-    assert len(replies) == 1 and "Output truncated" in replies[0] and "completed" in replies[0]
-
-
-def test_output_budget_preserves_exact_limit_and_bounds_large_prints():
-    progress = run_code._ChildProgress()
-    text = "a" * (run_code._HEAD_BYTES - 1) + "文" + "b" * (run_code._TAIL_BYTES - 2)
-    progress.collect("stdout", text)
-    assert progress.render(completed=True) == text
-    assert "output_truncated" not in progress.receipt()
-    progress.collect("stdout", "!")
-    assert progress.render(completed=True).endswith("b!")
-    progress.collect("stdout", "🙂" * 100000)
-    assert len(progress.head) + len(progress.tail) <= run_code.MAX_OUTPUT_BYTES
-    output = progress.render(completed=True)
-    assert output.endswith("🙂") and "�" not in output
-    assert len(output.encode()) <= run_code.MAX_OUTPUT_BYTES
+    assert len(replies) == 1 and expected in replies[0]
 
 
 @requires_quickjs
-async def test_truncation_does_not_hide_later_error_or_bypass_denial(tmp_path):
+async def test_large_output_does_not_hide_later_error_or_bypass_denial(tmp_path):
     code = 'console.log("private".repeat(6000))\n'
     failure = await run(tmp_path, code + 'console.log("last")\nthrow Error("boom")')
     assert not failure.success and "boom" in failure.error
-    assert "Output truncated" in failure.error and "last" in failure.error
+    assert "private" * 6000 + "\nlast\n" in failure.error
     assert "Script completed" not in failure.error
 
     async def deny(ctx):
@@ -1645,12 +1642,11 @@ async def test_truncation_does_not_hide_later_error_or_bypass_denial(tmp_path):
     blocked = await run(tmp_path, code + 'await tools.read_file({path: "secret"})',
                         specs=(HookSpec("deny", ("tool.before_execution",), "before_tool", deny),))
     assert not blocked.success and "blocked" in blocked.error
-    assert blocked.raw_output["output_truncated"] and "truncated" in blocked.error
     assert "private" not in blocked.error and "private" not in str(blocked.raw_output)
 
 
 @requires_quickjs
-async def test_truncation_leaves_timeout_unconfirmed_and_withholds_output():
+async def test_large_output_leaves_timeout_unconfirmed_and_withholds_output():
     async def dispatch(name, args):
         await asyncio.Event().wait()
 
@@ -1661,11 +1657,10 @@ async def test_truncation_leaves_timeout_unconfirmed_and_withholds_output():
     assert not result.success and "timed out" in result.error
     assert "private" not in result.error and "private" not in str(result.raw_output)
     assert result.raw_output["calls"] == [{"name": "read_file", "status": "unconfirmed"}]
-    assert result.raw_output["output_truncated"]
 
 
 @requires_quickjs
-async def test_successful_truncated_output_passes_through_outer_hook(tmp_path):
+async def test_successful_large_output_passes_through_outer_hook(tmp_path):
     async def redact(ctx):
         return ResultTextDecision.replace("filtered success", None)
 
@@ -2710,6 +2705,16 @@ catch { await tools.append_file({path: "first.md", content: "should never run"})
 
 
 @requires_quickjs
+async def test_hidden_script_can_write_long_literal_in_one_call(tmp_path, write_tools):
+    tools = {**write_tools, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
+    text = "long article " * 1040
+    code = f'await tools.write_file({{path: "article.txt", content: "{text}"}});'
+    result = await run(tmp_path, code, tools=tools)
+    assert result.success, result.error
+    assert (tmp_path / "article.txt").read_text() == text
+
+
+@requires_quickjs
 async def test_generated_body_uses_native_write_limit_without_logging_body(tmp_path, write_tools, audit, monkeypatch):
     requests = []
 
@@ -2908,7 +2913,6 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
         write_sig = next(line for line in code.splitlines() if line.startswith("tools.write_file("))
         assert "cancel?:" in write_sig
         assert ("default true" in write_sig) == (mode == "hide_all_eligible")
-        assert ("ordered chunks" in code) == (mode == "hide_all_eligible")
     else:
         assert "tools.read_file(args: {path: string" in code
     limited = engine.prepare_tools(is_tool_visible=lambda n: n != "read_file")
@@ -3026,7 +3030,7 @@ def test_hidden_tool_help_includes_bounds_defaults_and_action_rules_without_chan
     assert "todos[].task: Required for create." in code
     assert "todos[].reason: Required for blocked or cancelled." in code
     assert "Tasks running concurrently can all be in_progress" in code
-    assert "8000-character limit applies to JavaScript source" in code
+    assert "8000-character limit" not in code and "in separate programs" not in code
     assert "next chunk_index in the text receipt" in code and "next_chunk_index" not in code
     assert "Discard an uncommitted transaction" in code and "up to 16 KiB" in code
     assert "Call directly for clear commands" not in code
@@ -3044,8 +3048,10 @@ def test_only_hidden_tools_inherit_current_descriptions_in_both_provider_schemas
     engine = DefaultToolEngine(tools=tools)
     step = engine.prepare_tools()
     view = next(d for d in step.definitions if d.name == "run_code")
-    code = view.to_schema()["input_schema"]["properties"]["code"]["description"]
-    assert code == view.to_openai_schema()["function"]["parameters"]["properties"]["code"]["description"]
+    code_schema = view.to_schema()["input_schema"]["properties"]["code"]
+    assert code_schema == view.to_openai_schema()["function"]["parameters"]["properties"]["code"]
+    assert "maxLength" not in code_schema and code_schema["minLength"] == 1
+    code = code_schema["description"]
     hidden = mode != "coexist"
     assert (search.description in code) == hidden
     assert (search.parameters["properties"]["pattern"]["description"] in code) == hidden
@@ -3160,23 +3166,21 @@ async def test_python_syntax_identifies_javascript_sandbox_on_first_line(code):
 
 
 @requires_quickjs
-async def test_es2023_log_and_return_share_one_bounded_output():
+async def test_es2023_log_and_return_share_one_complete_output():
     result = await RunCodeTool().execute(code="""
 console.log(typeof process, typeof require, typeof fs, typeof fetch, typeof __invoke, typeof __log, typeof __finish);
 console.log("文".repeat(12000));
 return {items: await Promise.resolve([3, 1, 2].toSorted())};
 """)
-    assert result.success and len(result.content.encode()) <= 32768
-    assert result.raw_output["output_truncated"]
+    assert result.success and "文" * 12000 in result.content
     assert "undefined undefined undefined undefined undefined undefined undefined" in result.content
     assert result.content.endswith('{"items":[1,2,3]}')
     assert "�" not in result.content
 
 
 @requires_quickjs
-@pytest.mark.parametrize("code", ["return 1n", "const a = {}; a.a = a; return a"])
-async def test_return_value_must_be_json_serializable(code):
-    result = await RunCodeTool().execute(code=code)
+async def test_circular_return_value_is_rejected():
+    result = await RunCodeTool().execute(code="const a = {}; a.a = a; return a")
     assert not result.success and "TypeError" in result.error
 
 
@@ -3405,6 +3409,77 @@ for (const args of [["a.txt"], []]) {
     assert result.success and result.content.count("INVALID_TOOL_ARGUMENTS") == 2
     assert "tools.read_file({path:" in result.content
     assert [c["status"] for c in result.raw_output["calls"]] == ["failed", "failed"]
+
+
+@requires_quickjs
+@pytest.mark.parametrize("version", [2, 3])
+async def test_mcp_preserves_integer_schema_and_large_result_in_hidden_mode(tmp_path, version):
+    docs = document_tools(version=version)
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.readers[0].parameters["properties"]["query"]["type"] = "integer"
+    docs.remote.side_effect = None
+    docs.remote.return_value = SimpleNamespace(
+        content=[SimpleNamespace(text='{"id":9223372036854775807}')], isError=False, structuredContent=None,
+    )
+    ref = await document_reference(docs)
+    result = await run(
+        tmp_path, f'const doc = await tools.call({ref!r}, {{query: 9007199254740993n}}); return doc.id + 1n;',
+        tools=docs.tools, tool_exposure_manager=docs.manager,
+    )
+    assert result.success, result.error
+    assert result.content == str(2**63)
+    assert docs.remote.await_args.kwargs["arguments"] == {"query": 2**53 + 1}
+
+
+@requires_quickjs
+async def test_large_integers_round_trip_through_tools_logs_and_return():
+    data = {
+        "ids": [2**53 - 1, -(2**53 - 1), 2**53, -(2**53), 2**53 + 1, -(2**53 + 1), 2**63 - 1, -(2**63)],
+        "other": ["9007199254740993", 12.5, None, True],
+    }
+    dispatch = AsyncMock(return_value=ChildReply(success=True, result_kind="json", program_data=data))
+    result = await RunCodeTool().invoke(
+        {"code": """
+const row = await tools.query_jsonl({path: "a.jsonl"});
+console.log(row);
+console.log(row.ids.map(id => typeof id));
+await tools.call("ref", {row, next: row.ids[4] + 1n});
+return row;
+"""},
+        context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert result.success, result.error
+    logged, types, returned = map(json.loads, result.content.splitlines())
+    assert logged == returned == data
+    assert types == ["number"] * 2 + ["bigint"] * 6
+    name, args = dispatch.await_args.args
+    assert name == "call_tool" and args["tool_ref"] == "ref"
+    assert json.loads(args["arguments_json"]) == {"row": data, "next": 2**53 + 2}
+
+
+@requires_quickjs
+async def test_unsafe_integer_argument_fails_before_dispatch_and_can_be_corrected():
+    dispatch = AsyncMock(return_value=ToolResult(success=True, content="ok"))
+    result = await RunCodeTool().invoke(
+        {"code": """
+try { await tools.query_jsonl({ids: [9007199254740993]}); }
+catch (error) { console.log(error.message); }
+await tools.query_jsonl({ids: [9007199254740993n, BigInt("-9223372036854775808")]});
+return 9007199254740993n;
+"""},
+        context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert result.success, result.error
+    assert "BigInt" in result.content and result.content.endswith("9007199254740993")
+    dispatch.assert_awaited_once_with("query_jsonl", {"ids": [2**53 + 1, -(2**63)]})
+
+
+@requires_quickjs
+@pytest.mark.parametrize("code", ["return {id: -9007199254740993}", "console.log([9007199254740993])"])
+async def test_unsafe_integer_output_explains_how_to_preserve_precision(code):
+    result = await RunCodeTool().execute(code=code)
+    assert not result.success and "BigInt" in result.error
+    assert "9007199254740992" not in result.error
 
 
 @requires_quickjs

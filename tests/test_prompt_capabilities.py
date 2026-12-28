@@ -332,9 +332,10 @@ async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatc
         assert ("await tools.call(ref, args)" in prompt) == (version == 2)
         assert ("await tools.call(name, args)" in prompt) == (version == 3)
         assert "call them via `call_tool`" not in prompt
+        assert "32 KiB" not in prompt + runner.description
         assert "added by their real tool name" not in prompt
         for phrase in ("只能在脚本中", "仅外层", "保持脚本简单", "减少模型往返", "同一脚本", "改完即测",
-                       "直接传递中间结果", "禁止用 Bash", "相关短命令合并", "32 KiB",
+                       "直接传递中间结果", "禁止用 Bash", "相关短命令合并",
                        "只返回必要结果与关键状态", "外层 `tool_search`",
                        "开始一项工作前标记进行中", "拒绝后本轮不得重试或绕过", "有序分块",
                        "不要为了通过校验修改输入文件", "权限拒绝和访问限制不能靠切换绕过"):

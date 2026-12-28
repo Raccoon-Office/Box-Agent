@@ -16,14 +16,30 @@ await (async (invoke, log, finish, names, source) => {
     delete globalThis.__invoke;
     delete globalThis.__log;
     delete globalThis.__finish;
-    const {stringify, parse} = JSON;
+    const {stringify, parse, rawJSON} = JSON;
+    // The parsed Number may already be rounded. Read integer tokens from the original JSON.
+    const decode = text => parse(text, (_, value, context) =>
+        typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/.test(context.source)
+            ? BigInt(context.source) : value);
+    class UnsafeIntegerError extends RangeError {}
+    const encode = data => stringify(data, (_, value) => {
+        if (typeof value === 'bigint') return rawJSON(String(value));
+        if (value instanceof Number) value = value.valueOf();
+        if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+            throw new UnsafeIntegerError("Unsafe integer Number. Use a BigInt literal like 9007199254740993n " +
+                                         "or BigInt('9007199254740993') from the original digits.");
+        }
+        return value;
+    });
     const format = value => {
         if (typeof value === 'string') return value;
         try {
             if (value instanceof Error) return value.name + ': ' + value.message;
-            const json = stringify(value);
+            const json = encode(value);
             if (json !== undefined) return json;
-        } catch {}
+        } catch (error) {
+            if (error instanceof UnsafeIntegerError) throw error;
+        }
         try { return String(value); } catch { return '[unprintable]'; }
     };
     const printLine = (...args) => log(args.map(format).join(' ') + '\n');
@@ -38,7 +54,7 @@ await (async (invoke, log, finish, names, source) => {
                 run = async () => {
                     if (finished) return reject(Error("Script has ended"));
                     unused--;
-                    try { resolve(parse(await invoke(name, stringify(args)))); }
+                    try { resolve(decode(await invoke(name, encode(args)))); }
                     catch (error) { reject(error); }
                 };
             });
@@ -85,7 +101,7 @@ await (async (invoke, log, finish, names, source) => {
     }
     if (unused) throw Error(hint);
     if (result === undefined) return '';
-    const output = typeof result === 'string' ? result : stringify(result);
+    const output = typeof result === 'string' ? result : encode(result);
     if (output === undefined) throw TypeError('Return a JSON-serializable value.');
     return output;
 })(__invoke, __log, __finish, %s, %s)
@@ -179,7 +195,7 @@ async def main() -> None:
     except js.TimeoutError:
         send("error", "run_code timed out")
     except Exception as exc:
-        send("error", f"{type(exc).__name__}: {str(exc)[:1024]}")
+        send("error", f"{type(exc).__name__}: {exc}")
     else:
         send("done", result)
 

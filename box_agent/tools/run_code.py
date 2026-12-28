@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import sys
@@ -16,16 +17,12 @@ from .base import EventEmittingTool, ToolInvocationContext, ToolInvocationReject
 from .engine.contracts import PreparedTools, ToolDefinitionView
 from .engine.nested import (
     DEFAULT_SHORTCUT, FILE_BODY_FIELDS, SHORTCUTS, ChildReply, ChildToolScope, available_shortcuts,
-    child_argument_summary, script_call_signature, script_route,
+    script_call_signature, script_route,
 )
 from .process_cleanup import await_cleanup, start_cleanup
 
 _WORKER = Path(__file__).with_name("_quickjs_worker.py")
 MAX_CALLS = 50
-MAX_OUTPUT_BYTES = 32 * 1024
-_NOTICE_BYTES = 256
-_HEAD_BYTES = (MAX_OUTPUT_BYTES - _NOTICE_BYTES) * 2 // 5
-_TAIL_BYTES = MAX_OUTPUT_BYTES - _HEAD_BYTES
 
 
 @dataclass(frozen=True)
@@ -381,11 +378,6 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
         lines.extend(_local_examples(names))
     else:
         lines.append(_TIMEOUT_HELP)
-    if routes:
-        limit = target.parameters["properties"]["code"]["maxLength"]
-        lines.append(f"The {limit}-character limit applies to JavaScript source, not generated file content.")
-        if "write_file" in routes:
-            lines.append("For longer literals send ordered chunks in separate programs.")
     lines.append("Pass one object. Omit only for empty args. TypeScript signatures for reference "
                  "(? optional, common options shown):")
     for name in sorted(names, key=lambda key: key not in routes):
@@ -454,39 +446,8 @@ def _strip_code_fence(code: str) -> str:
 class _ChildProgress:
     calls: list[dict[str, Any]] = field(default_factory=list)
     file_changes: list[dict[str, Any]] = field(default_factory=list)
-    head: bytearray = field(default_factory=bytearray)
-    tail: bytearray = field(default_factory=bytearray)
-    output_bytes: int = 0
-    calls_before_truncation: int | None = None
-    confirmed_output: str = ""
-
-    def collect(self, stream: str, text: str) -> None:
-        # Bound temporary encodings too, even for a single very large print.
-        for start in range(0, len(text), MAX_OUTPUT_BYTES):
-            data = text[start:start + MAX_OUTPUT_BYTES].encode("utf-8")
-            self.output_bytes += len(data)
-            if self.output_bytes > MAX_OUTPUT_BYTES and self.calls_before_truncation is None:
-                self.calls_before_truncation = len(self.calls)
-            take = min(len(data), _HEAD_BYTES - len(self.head))
-            self.head.extend(data[:take])
-            self.tail.extend(data[take:][-_TAIL_BYTES:])
-            if len(self.tail) > _TAIL_BYTES:
-                del self.tail[:-_TAIL_BYTES]
-
-    def render(self, *, completed: bool) -> str:
-        if self.calls_before_truncation is None:
-            # The head/tail boundary can split a UTF-8 code point.
-            return (self.head + self.tail).decode("utf-8")
-        # Leave room for the notice and marker inside the same 32 KiB budget.
-        head = self.head.decode("utf-8", errors="ignore")
-        tail = self.tail[_NOTICE_BYTES:].decode("utf-8", errors="ignore")
-        retained = len(head.encode()) + len(tail.encode())
-        status = "Script completed. " if completed else ""
-        return (
-            f"{status}Output truncated: {retained} of {self.output_bytes} bytes shown. "
-            "Do not repeat completed actions to recover output.\n"
-            f"{head}\n... {self.output_bytes - retained} bytes omitted ...\n{tail}"
-        )
+    output: io.StringIO = field(default_factory=io.StringIO)
+    confirmed_length: int = 0
 
     def receipt(self) -> dict[str, Any]:
         receipt: dict[str, Any] = {
@@ -496,9 +457,6 @@ class _ChildProgress:
         }
         if self.file_changes:
             receipt.update(file_changes_version=2, file_changes=self.file_changes)
-        if self.calls_before_truncation is not None:
-            receipt.update(output_truncated=True, output_bytes=self.output_bytes,
-                           child_calls_before_truncation=self.calls_before_truncation)
         return receipt
 
     def failure(self, message: str, *, keep_output: bool = False) -> ToolResult:
@@ -522,11 +480,11 @@ class _ChildProgress:
         pending = any(c["status"] == "unconfirmed" for c in self.calls)
         output = ""
         if keep_output:
-            output = self.confirmed_output if pending else self.render(completed=False)
+            output = self.output.getvalue()
+            if pending:
+                output = output[:self.confirmed_length]
         if output:
             error += f"\nPartial output (incomplete):\n{output}"
-        elif self.calls_before_truncation is not None:
-            error += "\nOutput truncated and withheld."
         return ToolResult(success=False, error=error, raw_output=receipt)
 
 
@@ -598,9 +556,6 @@ def _request(name: str, payload: str, prepared: PreparedTools | None) -> tuple[s
             label = argv[0] if argv[0] in prepared.routed_targets else name
         else:
             label = prepared.route_refs.get(argv[0], name)
-    summary = child_argument_summary(label, args)
-    if len(json.dumps([argv[0] if routed else None, summary], ensure_ascii=False).encode()) > 64 * 1024:
-        raise ValueError("Child arguments exceed 64 KiB")
     if routed:
         if by_name:
             return "call_tool", {"name": argv[0], "arguments": args}, False, label
@@ -643,8 +598,8 @@ async def _dispatch_child(
             missing = result.result_kind == "missing_file"
             if missing:
                 record["status"] = "missing"
-            return ("FileNotFoundError" if missing else "ToolError"), (result.error or tool)[:2048]
-        message = f"Child {index} ({record['name']}): {result.error}"[:2048]
+            return ("FileNotFoundError" if missing else "ToolError"), result.error or tool
+        message = f"Child {index} ({record['name']}): {result.error}"
         if (result.error or "").startswith("CHILD_TOOL_UNAVAILABLE:"):
             message += " Changing arguments cannot enable this tool. Use an available alternative."
         raise _ChildStopped(message, result.permission_request)
@@ -746,15 +701,16 @@ class RunCodeTool(EventEmittingTool):
         "properties": {
             "description": {"type": "string", "default": "", "description": "Optional purpose of this program"},
             "code": {
-                "type": "string", "minLength": 1, "maxLength": 8000,
+                "type": "string", "minLength": 1,
                 "description": (
                     "Top-level await. No Node, fs, fetch, process or direct external access. "
                     "Chain dependent steps in the same script. "
                     "Promise.all rejects on the first error. Use Promise.allSettled or try/catch per item "
                     "for missing files, invalid arguments, duplicate queries, failed pages and MCP business errors. "
                     "Report and skip verification challenges. Hooks may replace structured results with text. "
+                    "Use BigInt for integers outside the safe Number range. Tool results use BigInt for these. "
                     "Non-finite numbers become null. Fresh state per run. Up to 50 calls share the task budget. "
-                    "Logs and return share 32 KiB. Send only authorized data. "
+                    "Send only authorized data. "
                     "Normal approvals resume pending calls. Denials, hook blocks and exhausted budgets stop the script. "
                     "No rollback. Check receipts and never replay completed actions."
                 ),
@@ -855,19 +811,19 @@ class RunCodeTool(EventEmittingTool):
                         if len(progress.calls) >= MAX_CALLS:
                             raise _ChildStopped("run_code child call limit reached")
                         # Preserve only output captured between settled calls if the next call times out.
-                        if (self.exposure_mode == "hide_all_eligible" and progress.output_bytes > output_before_call
+                        if (self.exposure_mode == "hide_all_eligible" and progress.output.tell() > output_before_call
                                 and progress.calls and progress.calls[-1]["status"] == "ok"
                                 and all(child.done() for child in children)):
-                            progress.confirmed_output = progress.render(completed=False)
-                        output_before_call = progress.output_bytes
+                            progress.confirmed_length = progress.output.tell()
+                        output_before_call = progress.output.tell()
                         record = {"name": name, "status": "unconfirmed"}
                         progress.calls.append(record)
                         task = group.create_task(respond(key, name, payload, record, len(progress.calls)))
                         children.append(task)
                     elif kind == "log":
-                        progress.collect("stdout", data[0])
+                        progress.output.write(data[0])
                     elif kind == "done":
-                        progress.collect("stdout", data[0])
+                        progress.output.write(data[0])
                         for child in children:
                             if not child.done() and not child.cancelling():
                                 child.cancel()
@@ -877,7 +833,7 @@ class RunCodeTool(EventEmittingTool):
                 else:
                     raise _ChildStopped("QuickJS worker exited before completing the program")
             # Form the receipt after cancellation cleanup and all fatal checks.
-            return ToolResult(success=True, content=progress.render(completed=True), raw_output=progress.receipt())
+            return ToolResult(success=True, content=progress.output.getvalue(), raw_output=progress.receipt())
         except ExceptionGroup as errors:
             # TaskGroup has joined every child, including foreground Bash cleanup.
             error = next(

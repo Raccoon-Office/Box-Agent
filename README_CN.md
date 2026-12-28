@@ -103,7 +103,10 @@ for (const path of ["a.md", "b.md", "c.md"]) {
 }
 ```
 
-日志与可 JSON 序列化的返回值合计最多展示 32 KiB，超出时保留首尾。
+日志和可 JSON 序列化的返回值合并后，按通用工具输出规则交付。
+工具结构化结果中超出 JavaScript 安全整数范围的整数会转为 `BigInt`。
+写脚本时用 `9007199254740993n` 或 `BigInt("9007199254740993")` 保留精度。
+工具参数、日志和返回值会将 `BigInt` 保留为 JSON 整数，遇到超出安全范围的整数 `Number` 会报错。
 需要分页信息时传入 `with_meta: true`。先在脚本外用 `tool_search` 发现 MCP 工具，按返回的方式调用。
 对标明使用 `tools.call` 的工具，V3 用返回的完整名称调用 `await tools.call(name, args)`，
 V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `args` 都是符合

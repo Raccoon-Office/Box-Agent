@@ -131,7 +131,10 @@ for (const path of ["a.md", "b.md", "c.md"]) {
 }
 ```
 
-Logs and the final JSON-serializable return value share a 32 KiB output limit.
+Logs and the final JSON-serializable return value are delivered together through the standard tool output pipeline.
+Integers outside JavaScript's safe range in structured tool results arrive as `BigInt`.
+Use literals like `9007199254740993n` or `BigInt("9007199254740993")` for exact integers.
+Tool arguments, logs and returns preserve them as JSON integers and reject unsafe integer `Number` values.
 Use `with_meta: true` for pagination. Discover MCP tools with `tool_search`
 outside the script and follow the returned invocation. For tools routed through
 `tools.call`, pass the exact discovered name in V3 (`await tools.call(name, args)`)
