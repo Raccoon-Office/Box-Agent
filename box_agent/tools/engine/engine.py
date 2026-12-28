@@ -73,6 +73,7 @@ from ..file_result_adapter import (
 from ..skill_tool import GetSkillTool
 from ..web_search_policy import SearchBatch, WebSearchPolicy
 from .artifact_results import (
+    _RESULT_ONLY_TOOLS, _RECEIPT_TOOLS, _receipt_signatures,
     _snapshot_workspace_signatures, _detect_tool_artifacts, _detect_artifacts_in_chunks,
     _detect_regex_artifacts, _detect_changed_files, _detect_file_artifacts, _detect_text_artifacts,
 )
@@ -101,6 +102,13 @@ async def _discover_files(operation, *args, fallback=None, **kwargs):
     except (OSError, RuntimeError, ValueError):
         _log.warning("Tool file discovery unavailable", exc_info=True)
         return fallback
+
+
+def _needs_workspace_diff(call: ToolCallRecord) -> bool:
+    # A host extension can reuse a built-in name without its result contract.
+    return bool(call.server_name) or call.name not in _RESULT_ONLY_TOOLS or not (
+        type(call.target).__module__.startswith("box_agent.tools.")
+    )
 
 
 class DefaultToolEngine:
@@ -973,13 +981,18 @@ class DefaultToolEngine:
                 call.artifact_evidence_text = content
             if call.parallel:
                 if call.user_visible:
-                    artifacts, paths = _detect_regex_artifacts(
+                    artifacts, paths = await _discover_files(
+                        _detect_regex_artifacts,
                         call.call_id, call.name, visible_content, result.raw_output,
-                        context.workspace_dir,
+                        context.workspace_dir, fallback=([], set()),
                     )
                     emitted_paths.update(paths)
             else:
-                after = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
+                if _needs_workspace_diff(call):
+                    after = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
+                elif call.name in _RECEIPT_TOOLS:
+                    call.before_files = {}
+                    after = await _discover_files(_receipt_signatures, context.workspace_dir, raw)
                 if chunks is not None:
                     return await run_session_io(
                         _detect_artifacts_in_chunks, call.call_id, call.name, chunks, context.workspace_dir, call.before_files, after,
@@ -989,8 +1002,9 @@ class DefaultToolEngine:
                     call.before_files, after, context.workspace_dir, fallback=[],
                 )
                 if raw.get("type") == "intermediate_asset":
-                    _, protected = _detect_regex_artifacts(
-                        call.call_id, call.name, "", result.raw_output, context.workspace_dir,
+                    _, protected = await _discover_files(
+                        _detect_regex_artifacts, call.call_id, call.name, "", result.raw_output, context.workspace_dir,
+                        fallback=([], set()),
                     )
                     emitted_paths.update(protected)
             # Only use the tool-owned evidence when hooks did not replace its
@@ -1140,7 +1154,7 @@ class DefaultToolEngine:
             else:
                 # A reclassified call can wait for a preceding parallel batch.
                 if (self._options.artifact_detection_enabled and call.allowed
-                        and call.user_visible and context.workspace_dir):
+                        and call.user_visible and context.workspace_dir and _needs_workspace_diff(call)):
                     call.before_files = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
                 result = ToolResult(success=False, error="Tool execution interrupted — no result returned.")
                 async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared))) as records:
@@ -1167,10 +1181,17 @@ class DefaultToolEngine:
             async for event in finish_duplicates(call):
                 yield event
 
-        async def finish_parallel(
-            parallel: list[ToolCallRecord], before: dict[Path, tuple[int, int]] | None,
-        ) -> AsyncIterator[AgentEvent]:
+        async def finish_parallel(parallel: list[ToolCallRecord]) -> AsyncIterator[AgentEvent]:
             await run_session_write(context.session_log, context.flush_calls)
+            # Hooks may demote a call. Only snapshot an admitted batch with
+            # a producer that actually needs workspace change evidence.
+            diff_calls = {
+                call.call_id for call in parallel
+                if call.allowed and call.user_visible and _needs_workspace_diff(call)
+            }
+            before = None
+            if diff_calls and self._options.artifact_detection_enabled and context.workspace_dir:
+                before = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
             results = {}
             emitted = set()
             artifact_results = {}
@@ -1209,7 +1230,8 @@ class DefaultToolEngine:
                         async for event in events:
                             if isinstance(event, ToolCallResult):
                                 outcomes[call.call_id] = event.success
-                                if call.user_visible and not (event.raw_output or {}).get("temporary"):
+                                # Partial failures may still have committed usable outputs.
+                                if call.call_id in diff_calls and not (event.raw_output or {}).get("temporary"):
                                     artifact_results[call.call_id] = (
                                         event.content,
                                         call.artifact_evidence_files,
@@ -1222,31 +1244,31 @@ class DefaultToolEngine:
                             yield event
                     async for event in finish_duplicates(call):
                         yield event
-            if self._options.artifact_detection_enabled and context.workspace_dir:
+            if artifact_results and before is not None:
                 after = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
                 for call_id, (content, evidence_files, evidence_text, tool_name, call_artifacts) in artifact_results.items():
                     changed_paths = observed_paths.setdefault(call_id, set())
-                    for artifact in _detect_changed_files(
-                        call_id, before, after, emitted, context.workspace_dir, content=content,
-                        changed_paths=changed_paths,
+                    for artifact in await _discover_files(
+                        _detect_changed_files, call_id, before, after, emitted, context.workspace_dir, content=content,
+                        changed_paths=changed_paths, fallback=[],
                     ):
                         emitted.add(artifact.abs_path)
                         call_artifacts.append(artifact)
                         yield artifact
-                    extra = _detect_file_artifacts(
-                        call_id, tool_name, evidence_files,
+                    extra = await _discover_files(
+                        _detect_file_artifacts, call_id, tool_name, evidence_files,
                         context.workspace_dir, before, after, emitted,
-                        changed_paths=changed_paths,
+                        changed_paths=changed_paths, fallback=[],
                     )
                     for artifact in extra:
                         emitted.add(artifact.abs_path)
                         call_artifacts.append(artifact)
                         yield artifact
                     if evidence_text:
-                        extra = _detect_text_artifacts(
-                            call_id, tool_name, evidence_text,
+                        extra = await _discover_files(
+                            _detect_text_artifacts, call_id, tool_name, evidence_text,
                             context.workspace_dir, before, after, emitted,
-                            changed_paths=changed_paths,
+                            changed_paths=changed_paths, fallback=[],
                         )
                         for artifact in extra:
                             emitted.add(artifact.abs_path)
@@ -1269,9 +1291,6 @@ class DefaultToolEngine:
             # A skipped call needs only its ordered result, outside the batch timeout.
             if summary.completed_turn_ending_tool is not None:
                 pending[0].parallel = False
-            before = (await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
-                      if pending[0].parallel and self._options.artifact_detection_enabled
-                      and context.workspace_dir else None)
             while pending and (not parallel or self._can_join(parallel[0], pending[0])):
                 call = pending.popleft()
                 async for event in self._start_call(
@@ -1297,7 +1316,7 @@ class DefaultToolEngine:
                 for call in parallel or serial:
                     self._trace_call_request(call, control.step)
             if parallel:
-                async with aclosing(finish_parallel(parallel, before)) as events:
+                async with aclosing(finish_parallel(parallel)) as events:
                     async for event in events:
                         yield event
             for call in serial:
