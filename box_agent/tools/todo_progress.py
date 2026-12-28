@@ -62,7 +62,9 @@ class TodoProgress:
                 changes = raw.get("file_changes")
                 if result.external_file_changed or (isinstance(changes, list) and changes):
                     self.wrote_file = True
-                elif name in _FILE_WRITES or (name == "publish_artifact" and raw.get("type") != "artifact"):
+                elif name in _FILE_WRITES or (
+                    name == "publish_artifact" and (result.artifact_commit or raw.get("type") != "artifact")
+                ):
                     # Staging, cancellation, replay and no-op writes can all succeed.
                     return
             self.operations += 1

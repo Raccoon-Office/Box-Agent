@@ -229,6 +229,7 @@ class BackgroundJob:
     _cancel_cause: JobCause | None = field(default=None, repr=False)
     _discard_on_cancel: bool = field(default=False, repr=False)
     _run_token: object | None = field(default=None, repr=False)
+    _completion_delivered: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def unread_bytes(self) -> int:
@@ -319,6 +320,7 @@ class JobReadResult:
     output: str
     user_steered: bool = False
     timed_out: bool = False
+    has_update: bool = False
 
 
 @dataclass(slots=True)
@@ -850,6 +852,7 @@ class BackgroundJobRegistry:
         job = self._jobs.get(job_id)
         if job is not None:
             job.notice_pending = False
+            job._completion_delivered = True
             if job._notice_output is not None:
                 job._notice_output.close()
                 job._notice_output = None
@@ -938,11 +941,17 @@ class BackgroundJobRegistry:
             timed_out = job.is_active and not done
             user_steered = job.is_active and done
 
+        # A retained final result can be read again. A preview still leaves the full result unread.
+        replay = job._completion_delivered and job.final_result is not None and not job.unread_bytes
         combined = await self._take_output(job)
+        first_success = job.status == "completed" and not job._completion_delivered
+        if not job.is_active:
+            job._completion_delivered = True
         self._prune_completed()
         return JobReadResult(
             job=job,
             output=combined,
+            has_update=first_success or (bool(combined) and not replay),
             user_steered=user_steered,
             timed_out=timed_out,
         )

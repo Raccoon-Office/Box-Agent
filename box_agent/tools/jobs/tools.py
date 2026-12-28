@@ -175,8 +175,8 @@ class JobOutputTool(_BaseJobTool):
                 "timed_out": read_result.timed_out,
             },
         )
-        # The displayed placeholder can itself be genuine process output.
-        result._empty_job_poll = not read_result.output
+        # The first successful completion can be meaningful even without stdout.
+        result._empty_job_poll = not read_result.has_update
         return result
 
 
