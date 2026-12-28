@@ -1672,6 +1672,38 @@ async def test_learned_window_allows_fixed_prompt_above_compaction_threshold(tmp
 
 
 @pytest.mark.asyncio
+async def test_image_retry_keeps_the_window_admitted_with_reduced_output(tmp_path):
+    from tests.test_image_context import image_block, image_blocks, make_agent
+
+    class ImageLimit(Exception):
+        status_code = 400
+        body = {"message": "Exceeded maximum number of images (1) allowed in the request."}
+
+    class Provider(_LimitProvider):
+        capabilities = {"image_input": True}
+
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            counts.append(len(image_blocks(messages)))
+            if len(counts) == 2:
+                raise ImageLimit("bad request")
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    counts = []
+    provider = Provider("maximum context length is 32768 tokens", max_output_tokens=63_999)
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="image-retry", cwd=tmp_path)) as log:
+        agent = make_agent(tmp_path, provider, log, token_limit=50_000)
+        agent.add_user_message("x" * 38_000, image_content=[image_block(), image_block("blue")])
+        events = [event async for event in agent.run_events()]
+    assert counts == [2, 2, 1]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert 0 < provider.main_options[-1]["max_output_tokens"] < 16_000
+
+
+@pytest.mark.asyncio
 async def test_small_prompt_retries_with_output_headroom_without_summarizing(tmp_path):
     inputs = []
 

@@ -242,8 +242,10 @@ autoCompactThreshold = int(0.8 * (context_window - output_reserve))
 256,000 tokens 的窗口配合 64,000 tokens 的输出上限，阈值为 188,800 tokens。
 1,000,000 tokens 的窗口配合 100,000 tokens 的输出上限，阈值为 784,000 tokens。
 
-主模型窗口已知时，发送前从窗口扣除本次投影输入和 1,024 tokens 的组装余量，计算可用
-输出空间，并以 `output_reserve` 为下限。本次输出上限取适用的输出额度与可用空间的较小值。
+`output_reserve` 用于计算提前压缩的目标。主模型窗口已知时，发送前从窗口扣除完整投影
+输入，再留出最多 1,024 tokens 的估算余量，余量不超过剩余空间的一半。本次输出上限取
+适用的输出额度与可用空间的较小值，可以低于预留值。提前压缩需要有损回退时，先按发送上限
+复核原始请求，能放下就保留原文。
 Anthropic 和 OpenAI 兼容客户端仅在当前请求应用覆盖值。Anthropic 会按有效输出上限重算
 thinking 预算，确保低于本次输出上限。窗口未知时使用配置的输出额度。辅助请求沿用各自的
 输出上限。
@@ -399,7 +401,9 @@ path 须通过校验。`[Invoked Skills]` 提示模型以这些 Skill 为参考�
 
 常规兜底有省略时，在末尾放一条 `role="user", source="runtime", runtime_kind="compaction_notice"` 消息。能定位日志和受影响的 seq 时，给出区间和 `session.jsonl` 绝对路径；缺少定位信息时只说明发生了省略。只有当前任务需要早期信息时才查询这些区间，优先用 `query_jsonl`，否则用 `read_file` 分页读取。兜底头部和通知的 `omitted_ranges` 保存前次省略与本次新增区间的并集，后续兜底直接读取该字段。全部内容均保留时省去末尾通知。摘要和兜底均只写一条头部。旧日志内的工作流 checkpoint 和中途注入文本也会在原位置回放。
 
-主请求在产生输出前被拒绝，允许对该请求最多做两次反应式压缩。任一成功响应都会复位次数，包括没有 usage 的工具调用响应。报错中的实际输入可用于校准。报错给出的上限分两类，解析时保留类型：总窗口型（输入与 max_tokens 合计，如 OpenAI `maximum context length`）按 provider tokens 收紧输入预算，扣除输出预留，并在本次运行余下的请求里参与 max_tokens 收紧；输入上限型（只限制输入，如 `Range of input length should be [1, N]`、`maximum input length is N`）只收紧输入预算，不扣输出预留，也不影响 max_tokens。用尽后返回 `CONTEXT_INPUT_BUDGET_EXCEEDED` 和 `reactiveCompactionAttempts`。已有部分输出时保留并结束本轮。
+主请求在产生输出前被拒绝时，每个请求最多有两次超限恢复机会。若仅输出额度过大，第一次可直接降低额度重试。任一成功响应都会复位次数，包括没有 usage 的工具调用响应。报错中的实际输入可用于校准。
+
+会话在内存中按接口和模型记录服务端明确报告的上限，后续轮次和同路由的摘要会复用它，用户配置更小时仍按配置执行。总窗口限制输入和输出之和。按获知的窗口计算提前压缩目标时，输出预留最多占窗口一半。纯输入上限只约束输入，不扣输出预留，也不收紧 `max_tokens`。用尽恢复次数后返回 `CONTEXT_INPUT_BUDGET_EXCEEDED` 和 `reactiveCompactionAttempts`。已有部分输出时保留并结束本轮。
 
 快速回填在同一步内只计一次。连续三次在后续一至三步内再次填满时，跳过这次远程摘要，在本地整理后继续。摘要重试计数只在单次压缩内有效。Python 事件记录 `summary_retries`、`head_truncated` 和 `summary_path`，Session Log 对应 `summaryRetries`、`headTruncated` 和 `summaryPath`（`shared`、`independent`、`deterministic`）。`degradation` 记录被移除的轮次、Skill 正文、用户原文条目数及运行时区块。
 

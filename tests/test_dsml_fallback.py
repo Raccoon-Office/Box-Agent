@@ -811,6 +811,46 @@ async def test_recovery_preserves_prose_after_a_closed_text_call(prefix, suffix)
 
 
 @pytest.mark.asyncio
+async def test_usage_for_removed_dsml_does_not_compact_verified_tool_history():
+    from box_agent.events import SummarizationEvent
+    from box_agent.kernel import context_engine
+
+    class Provider(MockLLM):
+        provider = "openai"
+
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if self._idx == 0:
+                prompt = context_engine._fallback_context_estimate(messages, {t.name: t for t in tools}, llm=self)
+                output = self.estimate_text_tokens(body)
+                self._responses[0].usage = TokenUsage(
+                    prompt_tokens=prompt, completion_tokens=output, total_tokens=prompt + output,
+                )
+            else:
+                assert kwargs.get("call_kind") != "context_summary"
+                assert any(m.role == "tool" and m.content == "verified result" for m in messages)
+                assert messages[-2].usage.completion_tokens > 6_000
+                assert "DSML" not in messages[-2].content
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                yield event
+
+    call = _echo_call("first")
+    messages = [*_msgs(), Message(role="assistant", content="", tool_calls=[call]),
+                Message(role="tool", tool_call_id=call.id, name="echo", content="verified result")]
+    body = _DSML_ECHO.replace("hello-dsml", "x" * 14_000)
+    llm = Provider([LLMResponse(content=body, finish_reason="stop"),
+                    LLMResponse(content="Done.", finish_reason="stop")], model="test")
+    echo = CountingEchoTool()
+    events = await _collect(run_agent_loop(
+        llm=llm, messages=messages, tools={"echo": echo}, token_limit=6_000, max_steps=2,
+    ))
+    assert not any(isinstance(e, SummarizationEvent) for e in events)
+    assert events[-1].final_content == "Done." and llm._idx == 2 and not echo.calls
+
+
+@pytest.mark.asyncio
 async def test_cancelled_text_call_never_retries():
     echo = CountingEchoTool()
     llm = MockLLM([LLMResponse(content=_TEXT_CALL, finish_reason="stop")])

@@ -2520,7 +2520,9 @@ async def _run_agent_loop_impl(
                     if (not generated_output and not retried_image_count and callable(limit_images)
                             and type(count) is int and type(limit) is int and count > limit):
                         limit_images(limit)
-                        projection = await prepare_request(messages)
+                        # A reduced-output request may already use the send
+                        # limit. Count the smaller image set on the same basis.
+                        projection = await prepare_request(messages, allow_headroom=True)
                         retry_manifest = getattr(projection, "image_context", None) or {}
                         retry_count = (retry_manifest.get("requestSize") or {}).get("image_count")
                         if not projection.blocked_reason and type(retry_count) is int and retry_count <= limit:
@@ -2829,9 +2831,16 @@ async def _run_agent_loop_impl(
 
         if assistant_msg.usage is not None and request_usage_snapshot is not None and assistant_msg.usage.context_tokens > 0:
             assistant_msg.usage = assistant_msg.usage.model_copy()
+            # Provider totals include the original reply. Compare later edits
+            # with that version, without persisting the rejected invocation.
+            measured_reply = assistant_msg
+            if cleaned_content is not None:
+                measured_reply = assistant_msg.model_copy(update={
+                    "content": text_content, "thinking": thinking_content or None,
+                })
             assistant_msg.usage._request_snapshot = replace(
                 request_usage_snapshot,
-                local_reply_tokens=_local_message_tokens(assistant_msg, context_text_counter(llm)),
+                local_reply_tokens=_local_message_tokens(measured_reply, context_text_counter(llm)),
             )
 
         if response.finish_reason == "content_filter" or (child_handoff and response.finish_reason == "refusal"):
