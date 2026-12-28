@@ -94,8 +94,9 @@ def render_visual_design_guidance(tools: Collection[str] | None) -> str:
     if not _has(tools, "get_skill"):
         return ""
     return (
-        '需要自行设计或调整配色、版式或视觉风格时，即使只给文字方案，也先读 `get_skill("visual-design")`。'
-        "上下文已有规范则复用，不可用则继续。沿用指定主题和配色。仅改内容、转换格式或忠实还原时跳过。"
+        '需自行决定或调整配色、版式或视觉风格时，先调用 `get_skill("visual-design")`，只给文字方案也适用。'
+        "这份内置参考不在推荐列表中，直接按名读取，无需搜索。上下文已有则复用，读取失败则继续。"
+        "沿用指定主题和配色。仅改内容、转换格式或忠实还原时跳过。"
     )
 
 
@@ -106,7 +107,6 @@ def render_skill_routing(tools: Collection[str] | None) -> str:
     return (
         f"读改代码、调试、测试、构建或使用 git 等软件工程任务，先 `get_skill(\"{CODE_ENGINEERING_SKILL}\")` "
         "加载工程规范再动手。"
-        + render_visual_design_guidance(tools)
     )
 
 
@@ -325,7 +325,9 @@ def resolve_capability_placeholders(text: str, tools: Collection[str] | None, *,
         text = text.replace(CODE_SEARCH_TOOLS_PLACEHOLDER, render_code_search_tools(tools))
     if SKILL_ROUTING_PLACEHOLDER in text:
         text = text.replace(SKILL_ROUTING_PLACEHOLDER, render_skill_routing(tools))
+    design = render_visual_design_guidance(tools)
     replacements = {
+        "{VISUAL_DESIGN_GUIDANCE}": f"\n   - {design}" if design else "",
         "{USER_DECISION}": (_USER_DECISION_FULL if _has(tools, "request_user_decision") else
             "需要用户选择或新增敏感事项授权时，直接询问并等待回复；已授权操作继续执行，不重复确认，不得绕过拒绝。")
             + (_RUNTIME_APPROVAL_GUIDANCE if _has(tools, "bash") or _has(tools, "generate_image") else ""),

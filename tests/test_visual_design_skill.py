@@ -27,13 +27,16 @@ def loader(tmp_path):
 
 
 def test_visual_design_routes_only_when_skill_reads_are_available():
-    template = "before{SKILL_ROUTING}after"
+    template = (SKILLS.parent / "config/system_prompt.md").read_text(encoding="utf-8")
     prompt = resolve_capability_placeholders(template, {"get_skill"})
     assert prompt.count(POINTER) == 1
-    assert "文字方案" in prompt
-    assert "仅改内容" in prompt and "不可用" in prompt
+    assert prompt.index("**解析**") < prompt.index(POINTER) < prompt.index("直接作答") < prompt.index("**规划**")
+    assert "文字方案" in prompt and "不在推荐列表" in prompt and "无需搜索" in prompt
+    assert "仅改内容" in prompt and "读取失败" in prompt and "复用" in prompt
     assert "#63E8C0" not in prompt
-    assert resolve_capability_placeholders(template, {"read_file"}) == "beforeafter"
+    without_reader = resolve_capability_placeholders(template, {"read_file"})
+    assert POINTER not in without_reader and "不在推荐列表" not in without_reader
+    assert "{VISUAL_DESIGN_GUIDANCE}" not in without_reader
 
 
 def test_bundled_guide_matches_the_shared_document():
@@ -98,6 +101,6 @@ def test_child_preserves_the_assigned_palette_and_uses_its_own_tools(loader):
         assert task in messages[1].content
         assert "#63E8C0" not in messages[0].content
 
-    child.set_parent_system_prompt(resolve_capability_placeholders("{SKILL_ROUTING}", {"get_skill"}))
+    child.set_parent_system_prompt(resolve_capability_placeholders("{VISUAL_DESIGN_GUIDANCE}", {"get_skill"}))
     inherited = child._child_messages(task, child._resolve_child_tools())
     assert inherited[0].content.count(POINTER) == 1
