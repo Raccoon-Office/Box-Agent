@@ -591,6 +591,8 @@ def test_hosted_auth_errors_keep_canonical_message():
 
 @pytest.mark.parametrize(("message", "status", "expected"), [
     ("prompt is too long: 210,000 tokens > 200,000 maximum", 413, (210_000, 200_000)),
+    ("This model's maximum context length is 524288 tokens. However, your prompt contains 524370 input tokens, "
+     "which exceeds this limit even without any output tokens.", 400, (524_370, 524_288)),
     ("This model's maximum context length is 128000 tokens. However, your messages resulted in 130500 tokens.", 400,
      (130_500, 128_000)),
     ("This model's maximum context length is 128000 tokens. However, you requested 130500 tokens "
@@ -652,6 +654,7 @@ def test_image_count_recovery_requires_an_explicit_http_400_limit(message, statu
 
 
 @pytest.mark.parametrize(("message", "key", "limit"), [
+    ("This model's maximum context length is 524,288 tokens.", "contextWindowTokens", 524_288),
     ("Range of input length should be [1, 129024]", "inputLimitTokens", 129_024),
     ("`inputs` tokens + `max_new_tokens` must be <= 32768", "contextWindowTokens", 32_768),
     ("exceeded model token limit: 262144", "contextWindowTokens", 262_144),

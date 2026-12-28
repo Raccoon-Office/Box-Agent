@@ -7,10 +7,12 @@ from box_agent.dsml_fallback import (
     parse_dsml_tool_calls,
     recover_dsml_tool_calls,
 )
-from box_agent.events import DoneEvent, InjectedMessageEvent, StopReason, ToolCallResult
+from box_agent.events import (
+    ContentEvent, DoneEvent, ErrorEvent, InjectedMessageEvent, LLMOutputEvent, StopReason, ToolCallResult,
+)
 from box_agent.hooks import HookManager
 from box_agent.runtime import run_agent_loop
-from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
+from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
 from box_agent.tools.base import Tool, ToolResult
 
 DSML_SINGLE = (
@@ -599,3 +601,143 @@ async def test_user_hooks_observe_the_recovered_response():
     assert observed[1].tool_calls[0].function.name == "echo"
     done = [e for e in events if isinstance(e, DoneEvent)]
     assert done[-1].final_content == "结论：完成。"
+
+
+_TEXT_CALL = _DSML_ECHO.replace("tool_calls>", "calls>").replace("｜calls>", "｜call>", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delimiter", ["｜", "|"])
+@pytest.mark.parametrize("prompt,markup", [
+    ("hi", _TEXT_CALL),
+    ("hi", _TEXT_CALL.replace("\n", "")),
+    ("hi", _DSML_ECHO.replace("\n", "")),
+    ("hi", '<｜DSML｜invoke name="echo">\n</｜DSML｜invoke>'),
+    ("hi", '<｜DSML｜calls><｜DSML｜invoke name="echo" /></｜DSML｜calls>'),
+    ("刚才怎么吐 DSML 了，帮我继续跑测试", _TEXT_CALL),
+    ("The DSML example failed. Continue testing.", _TEXT_CALL),
+], ids=["multiline", "inline-call", "inline-tool-calls", "empty", "self-closing", "mention", "failed-example"])
+async def test_text_call_regenerates_only_through_structured_tools(delimiter, prompt, markup):
+    text = "Next step.\n" + markup.replace("｜", delimiter)
+    echo = CountingEchoTool()
+    messages = _msgs()
+    messages[-1].content = prompt
+
+    class SplitStream(MockLLM):
+        async def generate_stream(self, messages, **kwargs):
+            if self._idx == 0:
+                for char in text:
+                    yield StreamEvent(type="text", delta=char)
+                yield StreamEvent(type="finish", finish_reason="stop", usage=TokenUsage(prompt_tokens=42))
+                self._idx += 1
+                return
+            if self._idx == 1:
+                assert [m.role for m in messages[-3:]] == ["user", "assistant", "user"]
+                assert messages[-2].usage.prompt_tokens == 42
+                assert messages[-1].source == "runtime"
+                assert messages[-3].content == prompt
+                assert all("DSML" not in m.content and "hello-dsml" not in m.content for m in messages[-2:])
+            async for event in super().generate_stream(messages, **kwargs):
+                yield event
+
+    llm = SplitStream([
+        None,
+        LLMResponse(content="", tool_calls=[_echo_call("structured")], finish_reason="tool_calls"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await _collect(run_agent_loop(llm=llm, messages=messages, tools={"echo": echo}, max_steps=4))
+    assert echo.calls == ["structured"]
+    assert all("DSML" not in e.content for e in events if isinstance(e, LLMOutputEvent))
+    assert sum(isinstance(e, InjectedMessageEvent) and e.kind == "output_recovery" for e in events) == 1
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == "Next step.\ndone"
+    assert events[-1].final_content == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps,tool_limit,expected", [(1, None, 1), (4, 0, 1), (4, None, 2)])
+async def test_repeated_malformed_text_calls_are_unverified_and_never_run(steps, tool_limit, expected):
+    echo = CountingEchoTool()
+    text = _TEXT_CALL.replace("</｜DSML｜invoke>", '<｜DSML｜invoke name="echo">')
+    llm = MockLLM([LLMResponse(content=text, finish_reason="stop")] * expected)
+    messages = _msgs()
+    events = await _collect(run_agent_loop(
+        llm=llm, messages=messages, tools={"echo": echo}, max_steps=steps, max_tool_calls=tool_limit,
+    ))
+    assert not echo.calls and llm._idx == expected
+    assert sum(isinstance(e, InjectedMessageEvent) and e.kind == "output_recovery" for e in events) == expected - 1
+    assert any(isinstance(e, ErrorEvent) and not e.is_fatal and e.error_code == "COMPLETION_GATE_UNSATISFIED"
+               for e in events)
+    assert "没有执行" in events[-1].final_content
+    assert not any("DSML" in str(m.content) for m in messages)
+    assert all("DSML" not in e.content for e in events if isinstance(e, (ContentEvent, LLMOutputEvent)))
+    assert [e.content for e in events if isinstance(e, LLMOutputEvent)][-1] == events[-1].final_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "~~~xml\n" + _TEXT_CALL + "\n~~~", "```xml\n" + _TEXT_CALL + "\n```",
+    "\n".join("> " + line for line in _TEXT_CALL.splitlines()),
+    "\n".join("    " + line for line in _TEXT_CALL.splitlines()),
+    '<｜DSML｜invoke name="echo">',
+    '<｜DSML｜invoke name="unknown"/>',
+    '> <｜DSML｜call><｜DSML｜invoke name="echo"/>',
+    '~~~xml\n<｜DSML｜call><｜DSML｜invoke name="echo"/>\n~~~',
+    '`<｜DSML｜invoke name="echo"/>`',
+    _TEXT_CALL.replace("echo", "unknown"), "See `<｜DSML｜invoke name=\"echo\">`.", "x < y <|D",
+])
+async def test_quoted_or_unoffered_text_is_unchanged(text):
+    llm = MockLLM([LLMResponse(content=text, finish_reason="stop")])
+    events = await _collect(run_agent_loop(llm=llm, messages=_msgs(), tools={"echo": CountingEchoTool()}))
+    assert events[-1].final_content == text
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == text
+    assert not any(isinstance(e, InjectedMessageEvent) and e.kind == "output_recovery" for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native,prompt", [
+    (True, "hi"),
+    (False, "Show me a DSML example."),
+    (False, "请给我一个 DSML 调用示例。"),
+    (False, "請展示 DSML 範例。"),
+    (False, "DSML の例を見せてください。"),
+])
+async def test_text_call_does_not_replace_native_calls_or_explicit_dsml_examples(native, prompt):
+    echo = CountingEchoTool()
+    messages = _msgs()
+    messages[-1].content = prompt
+    llm = MockLLM([
+        LLMResponse(content=_TEXT_CALL, tool_calls=[_echo_call("native")] if native else None, finish_reason="stop"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await _collect(run_agent_loop(llm=llm, messages=messages, tools={"echo": echo}))
+    assert echo.calls == (["native"] if native else [])
+    assert events[-1].final_content == ("done" if native else _TEXT_CALL)
+    assert not any(isinstance(e, InjectedMessageEvent) and e.kind == "output_recovery" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_recovery_preserves_a_quoted_example_before_the_actual_text_call():
+    prefix = 'Example:\n~~~\n<｜DSML｜invoke name="echo"/>\n~~~\nVerified the input.\n'
+    llm = MockLLM([
+        LLMResponse(content=prefix + _TEXT_CALL, finish_reason="stop"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    messages = _msgs()
+    echo = CountingEchoTool()
+    events = await _collect(run_agent_loop(llm=llm, messages=messages, tools={"echo": echo}))
+    assert not echo.calls
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == prefix + "done"
+    assert [e.content for e in events if isinstance(e, LLMOutputEvent)] == [prefix, "done"]
+    assert messages[2].content.startswith(prefix) and "hello-dsml" not in messages[2].content
+
+
+@pytest.mark.asyncio
+async def test_cancelled_text_call_never_retries():
+    echo = CountingEchoTool()
+    llm = MockLLM([LLMResponse(content=_TEXT_CALL, finish_reason="stop")])
+    events = await _collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={"echo": echo}, is_cancelled=lambda: llm._idx > 0,
+    ))
+    assert not echo.calls and llm._idx == 1
+    assert events[-1].stop_reason == StopReason.CANCELLED
+    assert not any(isinstance(e, InjectedMessageEvent) and e.kind == "output_recovery" for e in events)

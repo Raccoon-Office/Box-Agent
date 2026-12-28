@@ -91,6 +91,52 @@ STREAM_REPEAT_WINDOW_CHARS: Final[int] = 4096
 STREAM_REPEAT_MIN_CHUNKS: Final[int] = 4
 
 
+_DSML_PREFIXES = ("<｜DSML｜", "<|DSML|")
+_DSML_LINES = re.compile(
+    r'^ {0,3}(?:(~{3,}|`{3,})([^\n]*)|'
+    r'(?P<call>(?:<[｜|]DSML[｜|](?:tool_)?calls?\s*>[ \t]*(?:\r?\n {0,3})?)?'
+    r'<[｜|]DSML[｜|]invoke\s+name\s*=\s*"([^"\n]+)"\s*'
+    r'(?:/>|>\s*(?:</[｜|]DSML[｜|]invoke\s*>|'
+    r'<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"))))',
+    re.MULTILINE,
+)
+# A request for a literal example can legitimately produce unfenced markup.
+# Mentioning a previous DSML failure while asking to continue is not such a request.
+_DSML_EXAMPLE_REQUEST = re.compile(
+    r"(?:(?:\bdsml\s+(?:tool[ -]call\s+)?(?:examples?|samples?|syntax)|\b(?:examples?|samples?)\s+of\s+dsml)"
+    r"(?:,?\s+please)?"
+    r"|dsml\s*(?:[的の]\s*)?(?:(?:调用|呼叫|調用)\s*)?(?:示例|样例|範例|語法|语法|例(?:を見せて(?:ください)?)?))"
+    r"[\s。.!！?？]*\Z",
+    re.IGNORECASE,
+)
+
+
+def split_dsml_prefix(delta: str) -> tuple[str, str]:
+    """Hold possible markup across chunk boundaries until the finish is known."""
+    for index in range(len(delta)):
+        if delta[index] != "<":
+            continue
+        suffix = delta[index:index + len(_DSML_PREFIXES[0])]
+        if any(prefix.startswith(suffix) for prefix in _DSML_PREFIXES):
+            return delta[:index], delta[index:]
+    return delta, ""
+
+
+def textual_tool_call_start(text: str, offered: dict[str, Any], *, user_text: str) -> int | None:
+    """Locate the first unquoted DSML invocation without parsing its arguments."""
+    fence = ""
+    for match in _DSML_LINES.finditer(text):
+        marker, info, _, name = match.groups()
+        if marker:
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not info.strip():
+                fence = ""
+        elif not fence and name in offered:
+            return match.start("call") if _DSML_EXAMPLE_REQUEST.search(user_text) is None else None
+    return None
+
+
 def repeated_stream_pattern(text: str) -> str | None:
     """Return a short suffix pattern repeated pathologically in ``text``.
 

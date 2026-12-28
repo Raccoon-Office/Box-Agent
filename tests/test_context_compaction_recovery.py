@@ -839,17 +839,22 @@ async def test_reactive_reprojects_in_same_step_and_never_retries_output(tmp_pat
         compactions = [entry for entry in traced if entry.get("type") == "compaction/end"]
         if not partial:
             assert len(compactions) == 2
-            assert len(provider.summary_provider.requests) == 2
             assert all("summaryRetries" in entry["data"] and "headTruncated" in entry["data"]
                        for entry in compactions)
-            # The first request fits after trimming tool groups. After the second
-            # reported overflow, only the smaller independent system prompt fits.
-            expected_paths = ["shared", "independent"]
-            assert [entry["data"]["summaryPath"] for entry in compactions] == expected_paths
-            assert [event.summary_path for event in events if isinstance(event, SummarizationEvent)] == expected_paths
-            first, second = provider.summary_provider.requests
+            # Catalog size determines whether the independent retry fits.
+            # In either case the submitted history must fit the learned budget.
+            summaries = [event for event in events if isinstance(event, SummarizationEvent)]
+            assert [entry["data"]["summaryPath"] for entry in compactions] == [e.summary_path for e in summaries]
+            assert all(e.estimated_after <= e.token_limit == 8_800 for e in summaries)
+            assert summaries[0].summary_path == "shared"
+            assert summaries[1].summary_path in {"independent", "deterministic"}
+            first, *independent = provider.summary_provider.requests
             assert first[0].content == provider.main_requests[0][0].content
-            assert second[0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
+            assert len(independent) <= 1
+            if independent:
+                assert independent[0][0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
+            else:
+                assert summaries[1].mode == "fallback" and summaries[1].summary_calls == 0
             assert all(any(m.content == "Current task" or "Current task" in (m.earlier_user_messages or ())
                            for m in request) for request in provider.main_requests)
             assert len(provider.main_requests[1]) < len(provider.main_requests[0])
@@ -1045,14 +1050,15 @@ async def test_each_successful_request_gets_a_new_reactive_budget_in_provider_un
     assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
     assert llm.main_calls == 6
     # Only the total-window fixture reports an actual input count. Repeating
-    # 13,000 against smaller requests eventually prices the summary over budget.
+    # 13,000 against shrinking requests prices even the first summary over
+    # budget and triggers a preflight compaction before the last tool follow-up.
     compactions = [event for event in events if isinstance(event, SummarizationEvent)]
-    expected_modes = ["summary", "fallback", "fallback"] if reserves_output else ["summary"] * 3
+    expected_modes = ["fallback"] * 4 if reserves_output else ["summary"] * 3
     assert [event.mode for event in compactions] == expected_modes
     assert len(llm.requests) == expected_modes.count("summary")
-    reserve = 1_000 if reserves_output else 0
-    expected = 12_000 - reserve - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
-    assert limits.count(expected) == 3, limits
+    # All later projections, including ordinary tool follow-ups, obey the learned cap.
+    expected = 8_800 if reserves_output else 12_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+    assert limits == [20_000] + [expected] * (6 if reserves_output else 5)
 
 
 async def test_third_summary_request_still_contains_the_fact_from_the_first_summary():
@@ -1491,6 +1497,40 @@ class _LimitProvider:
         yield StreamEvent(type="finish", finish_reason="stop")
 
 
+def test_learned_window_never_increases_config_and_is_scoped_to_session_route():
+    calibration = context_engine.ContextTokenCalibration()
+    provider = _LimitProvider("", max_output_tokens=64_000)
+    provider.api_base = "https://one.invalid"
+    limits = calibration.limits(provider)
+    limits.observe({"actualInputTokens": 524_370, "contextWindowTokens": 524_288})
+    limits.observe({"contextWindowTokens": 1_000_000})
+    limits.observe({"contextWindowTokens": True, "inputLimitTokens": -1})
+    assert limits.bound_input(784_000, 64_000) == 403_430
+    assert limits.bound_input(128_000, 64_000) == 128_000
+    assert context_engine.ContextTokenCalibration().limits(provider).window is None
+    for attr, value in (("api_base", "https://two.invalid"), ("model", "next"), ("provider", "other")):
+        previous = getattr(provider, attr)
+        setattr(provider, attr, value)
+        assert calibration.limits(provider).window is None
+        setattr(provider, attr, previous)
+    assert calibration.limits(provider).window == 524_288
+    limits.observe({"inputLimitTokens": 210_000})
+    assert limits.bound_input(784_000, 64_000) == 210_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+
+
+@pytest.mark.parametrize("window", [2_048, 8_192, 20_000, 20_480, 21_024])
+def test_small_provider_window_leaves_room_for_both_input_and_output(window):
+    limits = context_engine.ProviderContextLimits(window=window)
+    budget = limits.bound_input(784_000, 64_000)
+    assert window // 4 <= budget < window
+    assert 0 < context_engine.request_output_room(window, budget, 64_000) <= window - budget
+
+
+def test_small_input_only_cap_does_not_spend_the_entire_budget_on_headroom():
+    limits = context_engine.ProviderContextLimits(input_cap=1_024)
+    assert 512 <= limits.bound_input(784_000, 64_000) < 1_024
+
+
 _INPUT_LIMIT_12K = "maximum input length is 12000 tokens"
 # The same input room reported as a total window: 12,000 + 8,000 output + 1,024 headroom.
 _WINDOW_21K = "This model's maximum context length is 21024 tokens. However, your messages resulted in 22000 tokens."
@@ -1533,6 +1573,27 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
     else:
         # An input-only limit says nothing about output room.
         assert retried in (None, 30_000)
+
+
+@pytest.mark.asyncio
+async def test_server_ceiling_survives_user_turn_and_rebind_without_overwriting_settings(tmp_path):
+    provider = _LimitProvider("`inputs` tokens + `max_new_tokens` must be <= 25000", max_output_tokens=30_000)
+    provider.api_base = "https://one.invalid"
+    provider.context_window = 1_000_000
+    agent = _agent(tmp_path, provider, token_limit=784_000, max_steps=1)
+    agent.messages.extend(_history(rounds=3, size=100)[1:])
+    for endpoint in ("one", "one", "two", "one"):
+        provider.api_base = f"https://{endpoint}.invalid"
+        agent.add_user_message("continue")
+        events = [event async for event in agent.run_events()]
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert agent.token_limit == 784_000 and provider.context_window == 1_000_000
+    assert len(provider.main_options) == 5
+    for index, options in enumerate(provider.main_options):
+        if index in (0, 3):
+            assert options.get("max_output_tokens") in (None, 30_000)
+        else:
+            assert 20_000 <= options["max_output_tokens"] < 25_000
 
 
 @pytest.mark.asyncio

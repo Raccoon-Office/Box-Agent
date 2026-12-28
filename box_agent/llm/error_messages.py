@@ -190,10 +190,15 @@ _CONTEXT_TOKEN_PATTERNS = tuple(
         (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
          rf"however,?\s+your messages resulted in\s+(?P<actual>{_TOKEN_NUMBER})\s+tokens", "window"),
         (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
+         rf"however,?\s+your prompt contains\s+(?P<actual>{_TOKEN_NUMBER})\s+input tokens\b", "window"),
+        (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
          rf"however,?\s+you requested\s+{_TOKEN_NUMBER}\s+tokens\s*\((?P<actual>{_TOKEN_NUMBER})\s+in the messages",
          "window"),
         (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
          rf"however,?\s+you requested\s+(?P<actual>{_TOKEN_NUMBER})\s+tokens in the messages", "window"),
+        # Some compatible gateways state only the total window. The more
+        # specific forms above also supply the measured prompt size.
+        (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens\b", "window"),
         (rf"input prompt token len\s+(?P<actual>{_TOKEN_NUMBER})\s*\+\s*max_new_tokens\s+{_TOKEN_NUMBER}"
          rf"\s*>\s*(?P<limit>{_TOKEN_NUMBER})", "window"),
         (rf"`inputs`\s+tokens\s*\+\s*`max_new_tokens`\s+must be\s*<=\s*(?P<limit>{_TOKEN_NUMBER})"
