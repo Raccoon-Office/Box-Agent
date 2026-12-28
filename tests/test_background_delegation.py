@@ -74,3 +74,45 @@ async def test_no_async_schema_or_dispatch_by_default():
     child = SubAgentTool(llm=None, parent_tools={})
     assert "background" not in child.parameters["properties"]
     assert not (await child.invoke({"task": "do", "background": True})).success
+
+
+async def test_background_wrapup_can_page_through_the_complete_handoff():
+    from box_agent.tools.sub_agent_handoff import SubAgentHandoff
+
+    jobs = TurnJobs()
+    answer = "review " * 700 + "B.py pending."
+
+    async def review(window):
+        return SubAgentHandoff().result("SUB_AGENT_WRAPUP", "incomplete", child_id="child", answer=answer)
+
+    try:
+        key = json.loads(jobs.start("review", "a", (), 90, review).content)["job"]
+        row = json.loads((await jobs.wait(key)).content)["completed"][0]
+        assert not row["success"] and row["read_result"] == key and row["offset"] == 0
+        assert "B.py pending." not in row["error"]
+        first = json.loads(jobs.read(key, row["offset"]).content)
+        last = json.loads(jobs.read(key, first["next_offset"]).content)
+        assert last["next_offset"] is None
+        assert json.loads(first["text"] + last["text"])["partial_answer"] == answer
+    finally:
+        await jobs.close()
+
+
+async def test_background_timeout_points_to_partial_notes_beyond_error_preview():
+    from box_agent.tools.sub_agent_handoff import SubAgentHandoff
+
+    jobs = TurnJobs()
+
+    async def review(window):
+        notes = SubAgentHandoff(partial_answer="review " * 120 + "B.py pending.")
+        window.timeout_result = lambda done: notes.result("SUB_AGENT_TIMEOUT", "timeout", child_id="child")
+        await asyncio.Event().wait()
+
+    try:
+        key = json.loads(jobs.start("review", "a", (), .05, review).content)["job"]
+        row = json.loads((await jobs.wait(key)).content)["completed"][0]
+        assert "SUB_AGENT_TIMEOUT" in row["error"] and "B.py pending." not in row["error"]
+        page = json.loads(jobs.read(row["read_result"], row["offset"]).content)
+        assert not page["success"] and "B.py pending." in page["text"]
+    finally:
+        await jobs.close()

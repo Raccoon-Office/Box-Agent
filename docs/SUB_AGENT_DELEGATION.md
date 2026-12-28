@@ -43,6 +43,12 @@ All foreground, background and parallel children in a turn share `tool_limits.ge
 
 Manual routing keeps the parent model. Automatic routing selects from the host's allowed models. The actual child model determines its context budget, optionally capped by `sub_agent_token_limit`.
 
+When a child exhausts its total tool quota, shared delegation quota or explicit step budget, its handoff request omits tools and requests thinking off. Clients supporting per-request output limits receive a cap of 32,768 tokens or their lower configured limit. In the reserved batch window, a child with prior tool activity can attempt one short summary within the existing deadline. An individual tool limit does not restrict other tools.
+
+If a handoff hits the output limit or the stream ends early, the parent receives the available public text as incomplete work. For answers over 2,000 characters, use tool result storage or background paging to read the full text. A hard timeout can preserve only a bounded excerpt.
+
+A handoff may include up to five public notes supplied by the child (`checkpoints`) and an incomplete answer excerpt (`partial_answer`). Verify both before use. Neither indicates success. If the child provided no public findings, only files or a failure reason may be available.
+
 Children use the standard Agent loop and their own Session Log. Results include tool counts, routing and the stop reason when available. Errors, interruptions and cancellation preserve partial output. On `SUB_AGENT_WRAPUP` or `SUB_AGENT_TIMEOUT`, check saved files and confirm that prior work has stopped before assigning the remainder. [Host progress](integration/host-progress-events.md) uses a 50-character task preview for the title.
 
 ## Migration

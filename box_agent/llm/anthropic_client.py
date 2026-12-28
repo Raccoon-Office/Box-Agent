@@ -644,7 +644,9 @@ class AnthropicClient(LLMClientBase):
         text_content = ""
         thinking_content = ""
         tool_calls: list[ToolCall] = []
-        finish_reason = "stop"
+        # Preserve an absent upstream stop reason through EOF, as the OpenAI
+        # client does. The loop applies its normal fallback outside handoffs.
+        finish_reason: str | None = None
 
         # Token tracking
         input_tokens = 0
@@ -671,7 +673,7 @@ class AnthropicClient(LLMClientBase):
             text_content = ""
             thinking_content = ""
             tool_calls = []
-            finish_reason = "stop"
+            finish_reason = None
             input_tokens = 0
             output_tokens = 0
             cache_read_tokens = 0
@@ -807,7 +809,7 @@ class AnthropicClient(LLMClientBase):
                         # ── Message delta (stop reason + output tokens) ──
                         elif event.type == "message_delta":
                             if hasattr(event, "delta") and hasattr(event.delta, "stop_reason"):
-                                finish_reason = event.delta.stop_reason or "stop"
+                                finish_reason = event.delta.stop_reason or finish_reason
                             if hasattr(event, "usage") and event.usage:
                                 output_tokens = getattr(event.usage, "output_tokens", 0) or 0
             except Exception as exc:

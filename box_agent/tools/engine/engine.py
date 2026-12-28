@@ -271,6 +271,14 @@ class DefaultToolEngine:
                 self._job_registry.unbind_run()
                 self._job_registry = None
 
+    @property
+    def remaining_tool_calls(self) -> int | None:
+        """Hard limits only. Shared reservations may change between steps."""
+        remaining = [budget.limit - budget.used for budget in self._ancestor_budgets]
+        if self._options.max_tool_calls is not None:
+            remaining.append(self._options.max_tool_calls - self._budget.tool_call_total)
+        return min(remaining, default=None)
+
     def budget_guidance(self) -> list[str]:
         """Return original one-shot budget notices at the next request boundary."""
         budget, options = self._budget, self._options
@@ -296,12 +304,7 @@ class DefaultToolEngine:
             self._empty_search_guidance = True
             guidance.append(search_files_empty_result_guidance(options.search_files_empty_result_limit))
         has_publish = "publish_artifact" in self._tools
-        remaining_candidates: list[int] = []
-        if options.max_tool_calls is not None:
-            remaining_candidates.append(options.max_tool_calls - budget.tool_call_total)
-        for ancestor in self._ancestor_budgets:
-            remaining_candidates.append(ancestor.limit - ancestor.used)
-        effective_remaining = min(remaining_candidates) if remaining_candidates else None
+        effective_remaining = self.remaining_tool_calls
 
         if (options.max_tool_calls is not None and budget.tool_call_total >= options.max_tool_calls
                 and "__total__" not in budget.tool_budget_wrapup_injected):

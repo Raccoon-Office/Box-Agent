@@ -974,7 +974,7 @@ selected 的每项按存在性选择 imageId/contentRef/sha256/media_type/width/
 | 主 Agent 取消 | aborted，同时 message:cancelled |
 | 主 Agent 其他停止 | error/interrupted/max_steps/max_tokens/waiting_for_user |
 | 恢复补闭 | interrupted |
-| 子代理流式分支 | end_turn→completed；其他保留 StopReason.value，因此取消可能是 cancelled |
+| 子代理流式分支 | 正常 end_turn 记为 completed，进入限时收尾后的 end_turn 记为 interrupted。其他情况保留 StopReason.value，包括 max_steps 和 cancelled |
 | 子代理简化分支 | completed 或 error |
 
 这些是内部日志值，不等同 ACP stopReason，也不能只用 kind 判断目标完成。step、turn 为数字，业务 turn_id 为字符串，模型 modelRound 为另一条计数轴。
