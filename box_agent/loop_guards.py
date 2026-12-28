@@ -91,10 +91,12 @@ STREAM_REPEAT_WINDOW_CHARS: Final[int] = 4096
 STREAM_REPEAT_MIN_CHUNKS: Final[int] = 4
 
 
-_DSML_PREFIXES = ("<｜DSML｜", "<|DSML|")
+_DSML_PREFIXES = tuple(
+    f"<{bar}DSML{bar}{name}" for bar in ("｜", "|") for name in ("call", "tool_call", "function_call", "invoke")
+)
 _DSML_LINES = re.compile(
     r'^ {0,3}(?:(~{3,}|`{3,})([^\n]*)|'
-    r'(?P<call>(?:<[｜|]DSML[｜|](?:tool_)?calls?\s*>[ \t]*(?:\r?\n {0,3})?)?'
+    r'(?P<call>(?:<[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>[ \t]*(?:\r?\n {0,3})?)?'
     r'<[｜|]DSML[｜|]invoke\s+name\s*=\s*"([^"\n]+)"\s*'
     r'(?:/>|>\s*(?:</[｜|]DSML[｜|]invoke\s*>|'
     r'<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"))))',
@@ -111,15 +113,57 @@ _DSML_EXAMPLE_REQUEST = re.compile(
 )
 
 
-def split_dsml_prefix(delta: str) -> tuple[str, str]:
-    """Hold possible markup across chunk boundaries until the finish is known."""
-    for index in range(len(delta)):
-        if delta[index] != "<":
-            continue
-        suffix = delta[index:index + len(_DSML_PREFIXES[0])]
-        if any(prefix.startswith(suffix) for prefix in _DSML_PREFIXES):
-            return delta[:index], delta[index:]
-    return delta, ""
+def _next_fence(fence: str, marker: str, info: str) -> str:
+    if not fence:
+        return marker
+    return "" if marker.startswith(fence) and not info.strip() else fence
+
+
+class DsmlStreamGuard:
+    """Hold only possible unquoted calls. The loop owns the full response."""
+
+    def __init__(self) -> None:
+        self._fence = ""
+        self._fence_line: list[str] = []
+        self._indent: int | None = 0
+        self._pending = ""
+        self._holding = False
+
+    def feed(self, delta: str) -> str:
+        if self._holding:
+            return ""
+        if self._indent is None and not self._fence_line and "\n" not in delta:
+            return delta
+        text = self._pending + delta
+        self._pending = ""
+        start = 0
+        for part in text.split("\n"):
+            end = start + len(part)
+            if self._fence_line:
+                self._fence_line.append(part)
+            elif self._indent is not None:
+                suffix = part.lstrip(" ")
+                self._indent += len(part) - len(suffix)
+                if self._indent <= 3 and suffix.startswith(("~", "`")):
+                    self._fence_line.append(suffix)
+                elif self._indent <= 3 and not self._fence and suffix.startswith("<"):
+                    if suffix.startswith(_DSML_PREFIXES):
+                        self._holding = True
+                        return text[:end - len(suffix)]
+                    if end == len(text) and any(prefix.startswith(suffix) for prefix in _DSML_PREFIXES):
+                        self._pending = suffix
+                        return text[:end - len(suffix)]
+                if suffix or self._indent > 3:
+                    self._indent = None
+            if end < len(text):
+                if self._fence_line:
+                    match = _DSML_LINES.match("".join(self._fence_line))
+                    if match:
+                        self._fence = _next_fence(self._fence, match[1], match[2])
+                    self._fence_line.clear()
+                self._indent = 0
+            start = end + 1
+        return text
 
 
 def textual_tool_call_start(text: str, offered: dict[str, Any], *, user_text: str) -> int | None:
@@ -128,10 +172,7 @@ def textual_tool_call_start(text: str, offered: dict[str, Any], *, user_text: st
     for match in _DSML_LINES.finditer(text):
         marker, info, _, name = match.groups()
         if marker:
-            if not fence:
-                fence = marker
-            elif marker.startswith(fence) and not info.strip():
-                fence = ""
+            fence = _next_fence(fence, marker, info)
         elif not fence and name in offered:
             return match.start("call") if _DSML_EXAMPLE_REQUEST.search(user_text) is None else None
     return None

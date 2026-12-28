@@ -1518,12 +1518,14 @@ def test_learned_window_never_increases_config_and_is_scoped_to_session_route():
     assert limits.bound_input(784_000, 64_000) == 210_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
 
 
-@pytest.mark.parametrize("window", [2_048, 8_192, 20_000, 20_480, 21_024])
+@pytest.mark.parametrize("window", [2_048, 8_192, 20_000, 20_480, 21_024, 32_768])
 def test_small_provider_window_leaves_room_for_both_input_and_output(window):
     limits = context_engine.ProviderContextLimits(window=window)
     budget = limits.bound_input(784_000, 64_000)
     assert window // 4 <= budget < window
-    assert 0 < context_engine.request_output_room(window, budget, 64_000) <= window - budget
+    remaining = window - budget
+    headroom = min(context_engine.REQUEST_INPUT_HEADROOM_TOKENS, remaining // 2)
+    assert context_engine.request_output_room(window, budget, 64_000) == remaining - headroom
 
 
 def test_small_input_only_cap_does_not_spend_the_entire_budget_on_headroom():
@@ -1573,6 +1575,28 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
     else:
         # An input-only limit says nothing about output room.
         assert retried in (None, 30_000)
+
+
+@pytest.mark.asyncio
+async def test_small_prompt_retries_with_output_headroom_without_summarizing(tmp_path):
+    inputs = []
+
+    class SmallWindow(_LimitProvider):
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                inputs.append([m.content for m in messages])
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    provider = SmallWindow("maximum context length is 16384 tokens", max_output_tokens=63_999)
+    agent = _agent(tmp_path, provider, token_limit=784_000, max_steps=1)
+    agent.add_user_message("Keep the prompt intact.")
+    events = [event async for event in agent.run_events()]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert len(inputs) == 2 and inputs[1] == inputs[0]
+    assert not any(isinstance(event, SummarizationEvent) for event in events)
+    assert not provider.summary_provider.requests
+    assert 0 < provider.main_options[1]["max_output_tokens"] < 16_384 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
 
 
 @pytest.mark.asyncio

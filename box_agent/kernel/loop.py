@@ -109,13 +109,14 @@ from ..llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from ..loop_guards import (
     WEB_SEARCH_TOOL_NAME,
     STREAM_REPEAT_MIN_CHUNKS,
+    STREAM_REPEAT_WINDOW_CHARS,
+    DsmlStreamGuard,
     format_runtime_context_update,
     looks_like_truncated_output,
     near_limit_wrapup_text,
     no_progress_wrapup_text,
     repeated_stream_pattern,
     reply_is_substantial,
-    split_dsml_prefix,
     textual_tool_call_start,
     truncation_continuation_text,
 )
@@ -1791,7 +1792,10 @@ async def _run_agent_loop_impl(
             async def prepare_request(history):
                 nonlocal token_limit
                 # A same-route summary can also reveal a tighter ceiling.
-                token_limit = limits.bound_input(token_limit, output_budget)
+                bounded_limit = limits.bound_input(token_limit, output_budget)
+                if bounded_limit != token_limit and initial_context_transition is None:
+                    result_storage.set_context_token_limit(bounded_limit)
+                token_limit = bounded_limit
                 projection = prepare(
                     history, prepared_tools=prepared_tools, token_limit=token_limit,
                     output_tokens=output_budget,
@@ -2063,9 +2067,9 @@ async def _run_agent_loop_impl(
                     else request_input_tokens(provider_request_messages, budget_tools_by_name, llm=llm,
                                               calibration=calibration)
                 )
-                available_output = request_output_room(window, input_tokens, request_max_output)
+                available_output = request_output_room(window, input_tokens, output_override or request_max_output)
                 if output_override is not None or available_output < request_max_output:
-                    output_override = min(output_override or request_max_output, available_output)
+                    output_override = available_output
             if output_override is not None:
                 request_max_output = output_override
 
@@ -2172,8 +2176,11 @@ async def _run_agent_loop_impl(
                 # yields them. Structured progress surfaces such as Todo are
                 # emitted as separate events, so visible text does not need a
                 # leading buffer to protect host UI ordering.
-                text_content = ""
-                pending_prefix = ""
+                text_parts: list[str] = []
+                text_tail = ""
+                sent_chars = 0
+                placeholder = ""
+                dsml = DsmlStreamGuard() if tool_list else None
                 thinking_content = ""
                 finish_event: StreamEvent | None = None
                 generated_output = False
@@ -2243,7 +2250,7 @@ async def _run_agent_loop_impl(
                         elif chunk.type == "text":
                             text_chunk_count += 1
                             visible_delta = signed_image_url_rewriter.feed(chunk.delta or "")
-                            candidate = text_content + visible_delta
+                            candidate = (text_tail + visible_delta)[-STREAM_REPEAT_WINDOW_CHARS:]
                             stream_repeat_pattern = (
                                 repeated_stream_pattern(candidate)
                                 if text_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
@@ -2251,19 +2258,21 @@ async def _run_agent_loop_impl(
                             )
                             if stream_repeat_pattern is not None:
                                 break
-                            text_content = candidate
-                            # Keep possible placeholders and DSML out of the visible stream.
-                            # A quoted example or ordinary angle bracket is released intact.
+                            text_tail = candidate
+                            if not visible_delta:
+                                continue
+                            text_parts.append(visible_delta)
                             if (visible_tool_call_total and len(candidate) <= 8
                                     and candidate.strip() in {"", ".", "..", "...", "…", "……"}):
-                                pending_prefix = candidate
-                            elif visible_delta:
-                                visible = pending_prefix + visible_delta
-                                pending_prefix = ""
-                                if tool_list and "<" in visible:
-                                    visible, pending_prefix = split_dsml_prefix(visible)
-                                if visible:
-                                    yield ContentEvent(content=visible, _streaming=True)
+                                placeholder = candidate
+                                continue
+                            visible = placeholder + visible_delta
+                            placeholder = ""
+                            if dsml is not None:
+                                visible = dsml.feed(visible)
+                            if visible:
+                                sent_chars += len(visible)
+                                yield ContentEvent(content=visible, _streaming=True)
                         elif chunk.type == "activity" and chunk.activity:
                             yield LLMActivityEvent(step=step + 1, payload=dict(chunk.activity))
                         elif chunk.type == "finish":
@@ -2272,8 +2281,9 @@ async def _run_agent_loop_impl(
                 if stream_repeat_pattern is None and not cancelled():
                     final_visible_delta = signed_image_url_rewriter.flush()
                     if final_visible_delta:
-                        text_content += final_visible_delta
-                        pending_prefix += final_visible_delta
+                        text_parts.append(final_visible_delta)
+                text_content = "".join(text_parts)
+                pending_prefix = text_content[sent_chars:]
 
                 if stream_repeat_pattern is not None:
                     closer = getattr(llm_stream, "aclose", None)
@@ -2520,6 +2530,18 @@ async def _run_agent_loop_impl(
                         projected_tokens = request_input_tokens(
                             provider_request_messages, budget_tools_by_name, llm=llm, calibration=calibration,
                         )
+                        # If only the requested output overflows, spend the first
+                        # bounded retry on a smaller output before rewriting history.
+                        if (reactive_compaction_attempts == 1 and request_output_override
+                                and limits.window is not None and request_max_output
+                                and projected_tokens <= token_limit
+                                and (rejected_request_input is None or actual_input <= token_limit)
+                                and projected_tokens + request_max_output > limits.window):
+                            if context_engine is not None:
+                                projection = await prepare_request(messages)
+                            if context_engine is None or not projection.blocked_reason:
+                                reactive_request_retry = reactive_compaction_attempts
+                                continue
                         fixed_tokens = _calibrated_context_estimate(
                             messages[:1], budget_tools_by_name, llm=llm, calibration=calibration,
                         )
@@ -2554,7 +2576,7 @@ async def _run_agent_loop_impl(
                                 reactive_request_retry = reactive_compaction_attempts
                                 continue
                             error_details["projectionBlockedReason"] = projection.blocked_reason
-                    partial_text = text_content or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
+                    partial_text = "".join(text_parts) or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
                     partial_thinking = thinking_content or (exc.partial_thinking if isinstance(exc, StreamInterrupted) else "")
                     if partial_text or partial_thinking:
                         await commit_model_response(Message(
@@ -2564,6 +2586,16 @@ async def _run_agent_loop_impl(
                 elif isinstance(exc, StreamInterrupted):
                     partial_text = exc.partial_text or ""
                     partial_thinking = exc.partial_thinking or ""
+                    if dsml is not None and not placeholder and not cancelled():
+                        streamed = "".join(text_parts)
+                        if sent_chars < len(streamed):
+                            start = textual_tool_call_start(
+                                streamed, budget_tools_by_name, user_text=_latest_user_text(messages),
+                            )
+                            if unsent := streamed[sent_chars:start]:
+                                yield ContentEvent(content=unsent, _streaming=True)
+                            if start is not None:
+                                partial_text = streamed[:start]
                     if partial_text or partial_thinking:
                         await commit_model_response(
                             Message(
@@ -3264,6 +3296,8 @@ async def _run_agent_loop_impl(
                         "If unable to proceed, explain what remains undone.",
                     )
                 else:
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_error(message=_TEXTUAL_CALL_NOTICE, is_fatal=False, exception=None)
                     yield ErrorEvent(
                         message=_TEXTUAL_CALL_NOTICE, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED",
                     )

@@ -359,10 +359,10 @@ def accepts_request_output_tokens(llm: Any, *, allow_kwargs: bool = True) -> boo
 
 
 def request_output_room(window: int, input_tokens: int, configured_output: int) -> int:
-    """Keep the output reserve only when it actually fits the provider window."""
+    """Leave space for estimation error even inside the normal output reserve."""
     remaining = window - input_tokens
-    reserve = min(configured_output, OUTPUT_RESERVE_CAP_TOKENS, remaining)
-    return max(1, reserve, remaining - REQUEST_INPUT_HEADROOM_TOKENS)
+    headroom = min(REQUEST_INPUT_HEADROOM_TOKENS, max(0, remaining // 2))
+    return max(1, min(configured_output, remaining - headroom))
 
 
 def _summary_output_tokens(llm: Any) -> int:
