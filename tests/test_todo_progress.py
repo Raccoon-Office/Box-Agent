@@ -363,3 +363,44 @@ def test_same_batch_completion_clears_due_check_and_paused_items_stay_quiet():
         progress.observe(result("write_file"))
         progress.observe(result())
         assert not progress.reminder()
+
+
+@pytest.mark.asyncio
+async def test_parallel_progress_tracks_independent_updates_in_the_same_batch():
+    create = call("create", "todo_write", action="create", todos=[
+        {"id": "1", "task": "Research", "status": "in_progress"},
+        {"id": "draft", "task": "Write", "status": "in_progress"},
+        {"task": "Verify", "status": "pending"},
+    ])
+    handoff = call("handoff", "todo_write", action="update", todos=[
+        {"id": "draft", "status": "completed"}, {"id": "#3", "status": "in_progress"},
+    ])
+    llm = CapturingStreamLLM([
+        response(create, call("a", text="a"), call("b", text="b")),
+        response(*(call(f"c{i}", text=str(i)) for i in range(5)), handoff),
+        response(call("d", text="d"), call("e", text="e")),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    store = TodoStore()
+    messages = _msgs()
+    events = await collect(run_agent_loop(
+        llm=llm, messages=messages, tools={"todo_write": TodoWriteTool(store), "echo": EchoTool()},
+        max_steps=12,
+    ))
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert all(e.success for e in events if isinstance(e, ToolCallResult))
+    assert [row["status"] for row in store.list()] == ["in_progress", "completed", "in_progress"]
+    hints = [(i, m.content) for i, request in enumerate(llm.message_calls)
+             for m in request if "待办进度核对" in str(m.content)]
+    assert [i for i, _ in hints] == [1, 3]
+    assert "ID 1、2" in hints[0][1] and "ID 1、3" in hints[1][1]
+    assert not any("待办进度核对" in str(m.content) for m in messages)
+
+
+def test_parallel_progress_bounds_large_lists_without_singling_out_one_task():
+    progress = TodoProgress()
+    progress.observe(snapshot(*(["in_progress"] * 100)))
+    progress.observe(result())
+    progress.observe(result())
+    hint = progress.reminder()
+    assert "100 项" in hint and "ID 1" not in hint and "private title" not in hint

@@ -8,6 +8,7 @@ from ..loop_guards import FINAL_SUMMARY_EXCLUDED_TOOLS
 _EXCLUDED = FINAL_SUMMARY_EXCLUDED_TOOLS | {"tool_search", "report_execution_result", "goal_read", "goal_write"}
 _FILE_WRITES = {"write_file", "staged_file_write", "append_file", "edit_file", "apply_patch"}
 _MAX_CHECKS = 3
+_MAX_HINT_IDS = 4
 _CHECK_AFTER = 2
 _RECHECK_AFTER = 5
 
@@ -73,14 +74,18 @@ class TodoProgress:
             threshold = 1
         if self.operations < threshold:
             return None
-        active = next((key for key, s in self.open_items if s == "in_progress"), None)
-        state = f"清单仍显示 ID {active} 进行中" if active else "清单中没有进行中项"
+        active = [key for key, status in self.open_items if status == "in_progress"]
+        if not active:
+            state = "清单中没有进行中项"
+        elif len(active) <= _MAX_HINT_IDS:
+            state = f"清单显示 ID {'、'.join(active)} 进行中"
+        else:
+            state = f"清单有 {len(active)} 项进行中"
         return (
             f"待办进度核对：已有 {self.operations} 次操作成功，{state}。"
-            "请逐项核对刚才已完成的工作和接下来要做的事。若进度有变化，下一次工具调用请先用 "
-            "todo_write(action='update')，同批标记已核实的 completed 和接下来实际要做的 in_progress，"
-            "再执行对应操作。若清单单列了文件生成与回读验证，请在回读前切到验证项。"
-            "仍在同一步时直接继续，不要虚报完成或重做工作。"
+            "若进度有变化，下一次工具调用请先用 todo_write(action='update') 同批更新相关项："
+            "已核实完成的标为 completed，实际开始的标为 in_progress，保留其他并行项的状态。"
+            "若清单单列了回读验证，请在开始验证时更新该项。进度未变就继续，不要虚报完成或重做工作。"
         )
 
     def mark_sent(self) -> None:

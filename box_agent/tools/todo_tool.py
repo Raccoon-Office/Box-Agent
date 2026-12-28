@@ -230,7 +230,9 @@ class TodoStore:
                 if "id" in patch and patch["id"].strip() != key:
                     alias = patch["id"].strip()
                     if not alias or alias.startswith("#") or alias.isdigit():
-                        raise ValueError(f"Omit id on create. Numeric IDs are assigned automatically. Example: {_CREATE_EXAMPLE}")
+                        raise ValueError(
+                            f"Omit id on create. Numeric IDs are assigned automatically. Example: {_CREATE_EXAMPLE}"
+                        )
                     row["alias"] = alias
             else:
                 key = _todo_key(patch.get("id", ""), aliases)
