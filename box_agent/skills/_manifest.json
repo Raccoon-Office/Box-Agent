@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "box_agent_version": "1.0.10",
-  "generated_at": "2026-12-27T16:14:22Z",
+  "generated_at": "2026-12-28T11:33:33Z",
   "skills": [
     {
       "name": "browser-use",
@@ -114,6 +114,10 @@
     {
       "name": "scheduled-task",
       "path": "scheduled-task/SKILL.md"
+    },
+    {
+      "name": "visual-design",
+      "path": "visual-design/SKILL.md"
     }
   ]
 }

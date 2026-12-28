@@ -89,17 +89,24 @@ CODE_ENGINEERING_SKILL = "code-engineering"
 SKILL_ROUTING_PLACEHOLDER = "{SKILL_ROUTING}"
 
 
-def render_skill_routing(tools: Collection[str] | None) -> str:
-    """Point software-engineering work at the on-demand engineering Skill.
+def render_visual_design_guidance(tools: Collection[str] | None) -> str:
+    """Offer the same optional design reference to parent and child sessions."""
+    if not _has(tools, "get_skill"):
+        return ""
+    return (
+        '需要自行设计或调整配色、版式或视觉风格时，即使只给文字方案，也先读 `get_skill("visual-design")`。'
+        "上下文已有规范则复用，不可用则继续。沿用指定主题和配色。仅改内容、转换格式或忠实还原时跳过。"
+    )
 
-    General and code_agent sessions share one template; the engineering
-    method is loaded only when a turn actually works on code.
-    """
+
+def render_skill_routing(tools: Collection[str] | None) -> str:
+    """Point the model at task-specific methods without preloading their bodies."""
     if not _has(tools, "get_skill"):
         return ""
     return (
         f"读改代码、调试、测试、构建或使用 git 等软件工程任务，先 `get_skill(\"{CODE_ENGINEERING_SKILL}\")` "
         "加载工程规范再动手。"
+        + render_visual_design_guidance(tools)
     )
 
 
@@ -350,6 +357,7 @@ __all__ = [
     "render_image_generation_policy",
     "render_planning_tools",
     "render_skill_routing",
+    "render_visual_design_guidance",
     "render_web_access_policy",
     "resolve_capability_placeholders",
 ]

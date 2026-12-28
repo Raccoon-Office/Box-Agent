@@ -31,7 +31,7 @@ from ..events import (
     WebSearchEvent,
 )
 from ..llm.model_routing import resolve_model_client
-from ..prompt_capabilities import render_apply_patch_guidance
+from ..prompt_capabilities import render_apply_patch_guidance, render_visual_design_guidance
 from ..schema import Message
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
 from .file_tools import WriteTool, child_file_versions
@@ -313,6 +313,11 @@ class SubAgentTool(EventEmittingTool):
             )
 
         if guidance := render_apply_patch_guidance(tools):
+            system_parts.append(guidance)
+
+        # The parent's workflow block is not inherited by delegated tasks.
+        guidance = render_visual_design_guidance(tools)
+        if guidance and guidance not in (self._parent_system_prompt or ""):
             system_parts.append(guidance)
 
         for tool in tools.values():

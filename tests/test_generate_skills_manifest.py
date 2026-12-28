@@ -30,6 +30,7 @@ EXPECTED_BUILTIN_SKILLS = {
     **{name: f"presentation-design/skills/{name}/SKILL.md" for name in
        ("sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl")},
     "code-engineering": "code-engineering/SKILL.md",
+    "visual-design": "visual-design/SKILL.md",
     "research-synthesis": "research-synthesis/SKILL.md",
     "recommend-connectors": "recommend-connectors/SKILL.md",
     "roadmap": "roadmap/SKILL.md",
