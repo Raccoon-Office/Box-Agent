@@ -141,7 +141,7 @@ MAX_REACTIVE_COMPACTION_ATTEMPTS: Final[int] = 2
 _PROVIDER_STALE_SECONDS_ENV: Final[str] = "BOX_AGENT_PROVIDER_STALE_SECONDS"
 
 
-_CHILD_HANDOFF_TOKENS: Final[int] = 4096
+_CHILD_HANDOFF_TOKENS: Final[int] = 32_768
 _CHILD_HANDOFF_GUIDANCE = (
     "No more tools are available for this delegation. Give the parent a short handoff now. "
     "Include verified findings and their sources, saved files, and any gaps. Do not repeat work."

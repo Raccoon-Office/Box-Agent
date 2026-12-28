@@ -48,7 +48,7 @@ class Reviewer:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", ["local", "shared", "step", "parent", "ordinary"])
-@pytest.mark.parametrize("cap", [100_000, 512])
+@pytest.mark.parametrize("cap", [100_000, 8_192, 512])
 async def test_only_child_final_request_changes(tmp_path, limit, cap):
     (tmp_path / "A.py").write_text("pass")
     llm = Reviewer()
@@ -64,7 +64,7 @@ async def test_only_child_final_request_changes(tmp_path, limit, cap):
         )]
     assert isinstance(events[-1], DoneEvent) and events[-1].final_content == "A.py:12 needs a guard."
     normal = (True, cap, True)
-    final = normal if limit in {"parent", "ordinary"} else (False, min(4096, cap), False)
+    final = normal if limit in {"parent", "ordinary"} else (False, min(32_768, cap), False)
     assert llm.requests == [normal, final]
     assert quota.used == 1 and llm.max_output_tokens == cap
 
@@ -80,7 +80,7 @@ async def test_retries_keep_cap_and_handoff(tmp_path, truncate):
     assert not result.success
     assert "A.py:12" in result.error and "PRIVATE" not in result.error
     assert result.raw_output["code"] == "SUB_AGENT_WRAPUP"
-    assert llm.requests[1:] and all(r == (False, 4096, False) for r in llm.requests[1:])
+    assert llm.requests[1:] and all(r == (False, 32_768, False) for r in llm.requests[1:])
     assert not llm.boosts
 
 
@@ -101,7 +101,7 @@ async def test_batch_window_allows_one_short_summary_after_work(tmp_path):
     child = SubAgentTool(llm=llm, parent_tools={"read_file": TimedRead(str(tmp_path))},
                          workspace_dir=str(tmp_path), thinking_enabled=True)
     result = await child.execute(task="Review", _context=ToolInvocationContext(parallel_window=window))
-    assert llm.requests == [(True, 100_000, True), (False, 4096, False)]
+    assert llm.requests == [(True, 100_000, True), (False, 32_768, False)]
     assert not result.success and result.raw_output["code"] == "SUB_AGENT_WRAPUP"
     assert "A.py:12 needs a guard" in result.error
 
@@ -153,4 +153,4 @@ async def test_parent_can_continue_after_text_only_child_truncates(tmp_path, ste
         max_delegated_tool_calls=1, max_steps=steps,
     )]
     assert parent.calls == 2 and events[-1].final_content == "Verify the reported guard."
-    assert llm.requests == [(True, 100_000, True)] + [(False, 4096, False)] * attempts
+    assert llm.requests == [(True, 100_000, True)] + [(False, 32_768, False)] * attempts

@@ -43,7 +43,7 @@ All foreground, background and parallel children in a turn share `tool_limits.ge
 
 Manual routing keeps the parent model. Automatic routing selects from the host's allowed models. The actual child model determines its context budget, optionally capped by `sub_agent_token_limit`.
 
-When a child exhausts its total tool quota, shared delegation quota or explicit step budget, its handoff request omits tools and requests thinking off. Clients supporting per-request output limits receive a cap of 4,096 tokens or their lower configured limit. In the reserved batch window, a child with prior tool activity can attempt one short summary within the existing deadline. An individual tool limit does not restrict other tools.
+When a child exhausts its total tool quota, shared delegation quota or explicit step budget, its handoff request omits tools and requests thinking off. Clients supporting per-request output limits receive a cap of 32,768 tokens or their lower configured limit. In the reserved batch window, a child with prior tool activity can attempt one short summary within the existing deadline. An individual tool limit does not restrict other tools.
 
 A handoff may include up to five public notes supplied by the child (`checkpoints`) and an incomplete answer excerpt (`partial_answer`). Verify both before use. Neither indicates success. If the child provided no public findings, only files or a failure reason may be available.
 
